@@ -23,13 +23,14 @@ import type {
   SharedProvider,
   SharedVolume,
 } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 
 import { callerFromRequest, SHARED_VOLUME_PVC_MISSING } from '../agents/access.js';
 import { type AgentVolumes, ATTACHABLE_WORKSPACE_LABEL_KEY } from '../agents/volumes.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import { SharedRegistryConflictError } from '../db/index.js';
-import type { GatewayClient, ProviderProfileCategory } from '../gateway/client.js';
+import type { GatewayClient, ProfileLive, ProviderProfileCategory } from '../gateway/client.js';
 import { PROFILE_CATEGORY_MAP } from '../ops/profiles.js';
 import { adminRouteErrorHandlerFor } from './routes.js';
 import type { SharedRegistryStore } from './store.js';
@@ -72,6 +73,56 @@ const CATEGORY_TO_SNAKE_CASE: ReadonlyMap<ProviderProfileCategory, string> = new
   Object.entries(PROFILE_CATEGORY_MAP).map(([spelling, value]) => [value, spelling]),
 );
 
+// #208 — the available-profiles listing's platform-profile cache window. The
+// listing is UNCHANGED between a page load and its reload, so a reload inside
+// the window costs no gateway round-trip; 30 s keeps the modal responsive
+// after a profile edit in ANOTHER module (the credentials import writes
+// profiles and has no wire into this one — its result surfaces within the
+// TTL). Only the READ path caches: the registration POST resolves its
+// profile LIVE, so a profile imported a second ago is registrable
+// immediately (a cached read would 409 `shared_provider_unknown`).
+const PLATFORM_PROFILES_TTL_MS = 30_000;
+
+interface PlatformProfileCache {
+  list(): Promise<ProfileLive[]>;
+  invalidate(): void;
+}
+
+/**
+ * #208 — a short-TTL, single-flight cache of the platform-profile listing
+ * (the `agents/network-request-counts.ts` TTL shape). `list()` hands every
+ * caller inside the window the SAME promise, so concurrent page loads
+ * collapse into one gateway call; a REJECTED read is never cached (the
+ * identity-guarded catch clears the slot), keeping a gateway failure
+ * fail-closed per request rather than sticky for the TTL.
+ */
+function createPlatformProfileCache(
+  gateway: Pick<GatewayClient, 'listPlatformProfiles'>,
+  ttlMs: number = PLATFORM_PROFILES_TTL_MS,
+): PlatformProfileCache {
+  let entry: { value: Promise<ProfileLive[]>; expiresAt: number } | undefined;
+  return {
+    list() {
+      const now = Date.now();
+      if (entry !== undefined && entry.expiresAt > now) {
+        return entry.value;
+      }
+      const value = gateway.listPlatformProfiles();
+      const slot = { value, expiresAt: now + ttlMs };
+      entry = slot;
+      value.catch(() => {
+        if (entry === slot) {
+          entry = undefined;
+        }
+      });
+      return value;
+    },
+    invalidate() {
+      entry = undefined;
+    },
+  };
+}
+
 const SHARED_PROVIDER_UNKNOWN = {
   error: {
     code: 'shared_provider_unknown',
@@ -113,6 +164,10 @@ export function registerSharedRegistryRoutes(
   deps: SharedRegistryRouteDeps,
 ): void {
   const { store, gateway, volumes, configWorkspace } = deps;
+  // #208 — one cache per app instance: the available listing's profile read
+  // is shared, the registration POST reads live and drops the window after a
+  // successful insert.
+  const platformProfiles = createPlatformProfileCache(gateway);
 
   // 1. Admin provider list — every registry row, display-name order (the
   //    store's order).
@@ -136,14 +191,21 @@ export function registerSharedRegistryRoutes(
   //    anywhere in the projection. A gateway failure is the handler's 500
   //    `internal` with the cause logged (honest: the section shows its
   //    load-failure alert; the POST re-validates against the live state,
-  //    fail-safe).
+  //    fail-safe). #208 — the profile listing rides the 30 s single-flight
+  //    cache (a reload inside the window costs no gateway round-trip; a
+  //    rejected read is never cached), while the instance list and the
+  //    registry rows are read live on every request.
   app.get(
     '/api/admin/shared-providers/available',
     { preHandler: app.requireAdmin, errorHandler: ERROR_HANDLER },
     async (_req, reply) => {
       const [instances, profiles, registered] = await Promise.all([
         gateway.listProviders(),
-        gateway.listPlatformProfiles(),
+        // #208 — the profile listing is cached for PLATFORM_PROFILES_TTL_MS
+        // (30 s, single-flight): an Administration page reload inside the
+        // window costs no gateway round-trip. The instance list and the
+        // registry rows stay live, so `registered` is never stale.
+        platformProfiles.list(),
         store.listSharedProviders(),
       ]);
       const registeredNames = new Set(registered.map((row) => row.providerName));
@@ -187,7 +249,11 @@ export function registerSharedRegistryRoutes(
   //    an ENDPOINT of that profile AT PORT 443 (the composer emits 443 for
   //    `shared-provider` rules — a host only reachable on 8443 would
   //    register green and never be reachable) and the env var must be one
-  //    of the profile's credential envVars.
+  //    of the profile's credential envVars. #208 — this path's profile read
+  //    is deliberately LIVE (not the available listing's 30 s cache): a
+  //    profile imported a moment ago must be registrable at once; a
+  //    successful registration drops the cache window so the modal's next
+  //    load is a fresh read.
   app.post<{ Body: unknown }>(
     '/api/admin/shared-providers',
     { preHandler: app.requireAdmin, errorHandler: ERROR_HANDLER },
@@ -247,8 +313,11 @@ export function registerSharedRegistryRoutes(
         }
         throw err;
       }
-      // Names + changed field names only, never a payload (invariant 3).
-      req.log.info({ provider: row.providerName }, 'shared provider registered');
+      // #208 — a write boundary in this module: the modal's next listing
+      // must not be a snapshot taken before the registration.
+      platformProfiles.invalidate();
+      // The provider name only (invariant 3).
+      auditWrite(req, AUDIT_EVENTS.sharedProviderCreate, { provider: row.providerName });
       return reply.code(201).send(row);
     },
   );
@@ -274,7 +343,7 @@ export function registerSharedRegistryRoutes(
       if (!outcome.deleted) {
         return reply.code(404).send(SHARED_PROVIDER_NOT_FOUND);
       }
-      req.log.info({ provider: req.params.providerName }, 'shared provider deleted');
+      auditWrite(req, AUDIT_EVENTS.sharedProviderDelete, { provider: req.params.providerName });
       return reply.code(204).send();
     },
   );
@@ -374,7 +443,7 @@ export function registerSharedRegistryRoutes(
         throw err;
       }
       // The PVC name only (invariant 3).
-      req.log.info({ pvc: row.pvcName }, 'shared volume registered');
+      auditWrite(req, AUDIT_EVENTS.sharedVolumeCreate, { pvc: row.pvcName });
       return reply.code(201).send(row);
     },
   );
@@ -407,7 +476,7 @@ export function registerSharedRegistryRoutes(
       if (!outcome.deleted) {
         return reply.code(404).send(SHARED_VOLUME_NOT_FOUND);
       }
-      req.log.info({ pvc: req.params.pvcName }, 'shared volume deleted');
+      auditWrite(req, AUDIT_EVENTS.sharedVolumeDelete, { pvc: req.params.pvcName });
       return reply.code(204).send();
     },
   );

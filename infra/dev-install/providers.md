@@ -24,20 +24,48 @@ Leave this running in its own terminal for the next step.
 
 ## 2. Add the gateway and log in
 
-In a second terminal:
+In a second terminal, install the gateway's mTLS trust anchor first (a
+port-forward then works with no TLS override: the server certificate
+carried the `127.0.0.1`/`::1` IP SANs on 0.1.5 and still does on 0.1.10 —
+verified at M19-a checkpoint 1):
+
+```bash
+mkdir -p ~/.config/openshell/gateways/<name>/mtls
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.ca\.crt}'  | base64 -d > ~/.config/openshell/gateways/<name>/mtls/ca.crt
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.crt
+oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' | base64 -d > ~/.config/openshell/gateways/<name>/mtls/tls.key
+```
+
+The `openshell` CLI always registers the **public**
+`agents-jukebox-console` client (`--oidc-client-id agents-jukebox-console`
+below), so the device poll needs no client secret in either flag state.
+The opt-in confidential console mode
+(`CONSOLE_CLIENT_CONFIDENTIAL=true`; see the *Confidential console
+client* section of [`README.md`](README.md)) puts the **console** on the
+separate `agents-jukebox-console-web` client and does not touch this
+registration — `agents-jukebox-console` stays public with its
+device-grant attribute.
+
+Then register the gateway under that same explicit name, so the `mtls/`
+directory is predictable (the S1 spike used `--name k8s-s1-oidc`):
 
 ```bash
 OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080 \
-  --gateway-insecure \
+  --name <name> \
   --oidc-issuer "$KEYCLOAK_URL/realms/$REALM" \
   --oidc-client-id agents-jukebox-console \
   --oidc-audience agents-jukebox-gateway
 ```
 
 Follow the device-code prompt (open the URL it prints, in a browser,
-and log in as your Keycloak admin-group user). `--gateway-insecure`
-also disables TLS verification toward the issuer — fine for a
-port-forwarded dev gateway, never for a real deployment.
+and log in as your Keycloak admin-group user). There is no TLS override:
+the CA in `mtls/` is the trust anchor (#156, verified on 0.1.10 at
+checkpoint 1). `gateway login` without `OPENSHELL_NO_BROWSER=1` opens a
+browser with a `127.0.0.1` callback the console client rejects — always
+use the device-code flow. The device-grant token is gateway-session
+state: a gateway restart invalidates it (observed at checkpoint 1 after
+the 0.1.10 rollout), so re-run the same `openshell gateway login`; do
+not add `--gateway-insecure`.
 
 ## 3. GitHub token provider (`github`)
 
@@ -67,8 +95,12 @@ openshell provider get github >/dev/null 2>&1 || \
 ```
 
 To rotate an existing token, use `openshell provider update` if your
-gateway CLI build has it (check `openshell provider update --help`;
-0.1.5's `main.rs` is the reference if the flag set is unclear).
+gateway CLI build has it — check `openshell provider update --help` on
+the installed 0.1.10 CLI and treat its flag set as authoritative. After
+a gateway upgrade run `./install.sh profiles` **before** creating or
+rotating providers: editing profile YAML alone does not update the
+gateway catalog, and a provider whose placement/catalog entry changed
+may need delete + re-create (0.1.8+).
 
 ## 4. MaaS providers (five inference profiles)
 
@@ -108,6 +140,43 @@ To rotate a MaaS key for a profile that already has a provider, use
 `openshell provider update <id> --credential <KEY>` (same env-var
 convention) if your CLI build supports it; otherwise delete and
 re-create.
+
+### With the MaaS Anthropic proxy enabled (#230)
+
+The chart's opt-in `maasProxy` workload translates Claude Code's inline
+`role:"system"` message entries into the top-level `system` field that
+vLLM's Anthropic-compatible route accepts (`deployment.md` § MaaS
+Anthropic proxy). With `MAAS_PROXY_ENABLED=true` in the params file,
+`install.sh profiles` points `m8-ccbox-claude-maas` at the proxy Route
+host with `path: /maas/v1/**` — only that profile; the other four keep
+MaaS and `/v1/**`. The provider's credential env-var name and value do
+not change: the same bearer rides the proxy's `Authorization` header,
+which the proxy forwards verbatim.
+
+- Flip the flag, then re-run `./install.sh profiles` (and `console`, which
+  renders the proxy objects). Until both ran, `verify` reports the ccbox
+  profile as drift, and a sandbox talks to the old host.
+- Read the host the chart rendered:
+  `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
+  (it always equals the params file's `MAAS_PROXY_HOST`, or the derived
+  `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`).
+- A provider is bound to the profile catalog entry it was created
+  against; if a ccbox turn still fails with a 403 naming
+  `_provider_aj_*` / `credential_endpoint_mismatch`, delete and re-create
+  the provider (the ADR-012 2026-10-23 rule 3: the profile governs
+  connect-time egress). Sandboxes created before that keep the old
+  binding — delete and relaunch them.
+- The console's credential UI now works for ccbox on a proxy-enabled
+  deployment (#302): the relay composes the endpoint path from the
+  shared env's `JUKEBOX_ANTHROPIC_BASE_URL` — `/maas/v1/**` with the
+  proxy on, `/v1/**` without — snapshotted at console boot. The console
+  Deployment rolls with the chart's `sharedEnv` change, so a proxy flip
+  needs no extra step beyond the install; a ccbox credential created
+  before the flip shows `needs re-entry` until it is re-entered or
+  converged with
+  `oc -n "$NS" exec deploy/agents-jukebox-console -c console -- node apps/backend/dist/ops/cli.js credential-profiles`
+  (that command exits 2 when it cannot read the shared env). The
+  platform provider above remains the operator-created route.
 
 ## 4b. After a credential env var rename (upgrading a pre-#70 install)
 

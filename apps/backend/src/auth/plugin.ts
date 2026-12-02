@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import fp from 'fastify-plugin';
 import type { AuthConfig } from './config.js';
 import type { OidcClient } from './oidc.js';
+import { isSameOrigin } from './origin.js';
 import { registerAuthRoutes } from './routes.js';
 import { isAdmin, SESSION_AUDIENCE, SESSION_COOKIE, SESSION_ISSUER } from './session.js';
 import type { AuthStores } from './stores.js';
@@ -28,9 +29,35 @@ export const PUBLIC_API_ROUTES: ReadonlySet<string> = new Set([
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+/** #113 — the optional third argument of `authenticate`: a document
+ *  navigation gets a 302 to the sign-in route instead of the raw 401 JSON
+ *  (the proxied app's tabs are plain browser navigations). `/api` callers
+ *  never pass it, so their behaviour is unchanged. */
+export interface AuthenticateOptions {
+  redirectTo?: string;
+}
+
+/** A browser document navigation: GET/HEAD with `Sec-Fetch-Mode: navigate`,
+ *  or (no such header) an `Accept` that includes `text/html`. */
+function isNavigationRequest(request: FastifyRequest): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return false;
+  }
+  const mode = request.headers['sec-fetch-mode'];
+  if (mode !== undefined) {
+    return mode === 'navigate';
+  }
+  const accept = request.headers.accept;
+  return typeof accept === 'string' && accept.includes('text/html');
+}
+
 declare module 'fastify' {
   interface FastifyInstance {
-    authenticate: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
+    authenticate: (
+      request: FastifyRequest,
+      reply: FastifyReply,
+      opts?: AuthenticateOptions,
+    ) => Promise<void>;
     requireAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
     authRouteTable: Array<{ method: string; url: string }>;
   }
@@ -82,13 +109,20 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
     });
   }
 
-  app.decorate('authenticate', async (request: FastifyRequest, reply: FastifyReply) => {
-    try {
-      await request.jwtVerify();
-    } catch {
-      reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
-    }
-  });
+  app.decorate(
+    'authenticate',
+    async (request: FastifyRequest, reply: FastifyReply, opts?: AuthenticateOptions) => {
+      try {
+        await request.jwtVerify();
+      } catch {
+        if (opts?.redirectTo !== undefined && isNavigationRequest(request)) {
+          reply.header('location', opts.redirectTo).code(302).send();
+          return;
+        }
+        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
+      }
+    },
+  );
 
   app.decorate('requireAdmin', async (request: FastifyRequest, reply: FastifyReply) => {
     await app.authenticate(request, reply);
@@ -147,16 +181,30 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       if (reply.sent) {
         return;
       }
+      // #194 — one child logger per session-bearing request: every line a
+      // handler writes (`req.log`) and Fastify's own completion/error lines
+      // (`reply.log`, captured at Reply construction — fastify lib/route.js:523-524,
+      // lib/reply.js:65-78 — and used by lib/log-controller.js:66-68) name the
+      // acting user. Both are plain instance properties (`log` is in
+      // Request/Reply.instanceProperties, lib/request.js:31-41), so assignment
+      // is the hook — `decorateRequest` runs before the session exists.
+      // `email` is deliberately not bound: identity, not PII. Public routes
+      // never reach this branch. A `logger: false` app uses abstract-logging,
+      // whose `child()` is a no-op (lib/logger-factory.js:86-91), so tests stay
+      // silent and `auditWrite` still runs.
+      const child = request.log.child({
+        actor: request.user.sub,
+        actorName: request.user.username,
+        admin: isAdmin(request.user, deps.config),
+      });
+      request.log = child;
+      reply.log = child;
     }
 
     if (UNSAFE_METHODS.has(request.method)) {
-      const origin = request.headers.origin;
-      const secFetchSite = request.headers['sec-fetch-site'];
-      const publicOrigin = deps?.config.publicOrigin;
-      const sameOrigin =
-        (origin !== undefined && origin === publicOrigin) ||
-        (origin === undefined && secFetchSite === 'same-origin');
-      if (!sameOrigin) {
+      // The ONE same-origin rule — shared with the upgrade dispatcher
+      // (`auth/origin.ts`), so the two surfaces cannot drift.
+      if (!isSameOrigin(request, deps?.config.publicOrigin)) {
         reply
           .code(403)
           .send({ error: { code: 'origin_mismatch', message: 'origin check failed' } });

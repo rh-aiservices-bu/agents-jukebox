@@ -2,6 +2,7 @@ import type { Queryable } from '../db/connection.js';
 import {
   consumeOAuthState,
   deleteExpiredOAuthStates,
+  deleteExpiredTermTickets,
   saveOAuthState,
   type User,
   upsertUser,
@@ -14,11 +15,13 @@ export interface AuthStores {
     codeVerifier: string;
     nonce: string;
     ttlSeconds: number;
+    maxRows?: number; // #105 — Postgres store's row cap (tests only)
   }): Promise<void>;
   consumeOAuthState(
     state: string,
   ): Promise<{ codeVerifier: string; nonce: string; live: boolean } | undefined>;
   deleteExpiredOAuthStates(): Promise<number>;
+  deleteExpiredTermTickets(): Promise<number>;
 }
 
 export function bindAuthStores(db: Queryable): AuthStores {
@@ -27,5 +30,6 @@ export function bindAuthStores(db: Queryable): AuthStores {
     saveOAuthState: (p) => saveOAuthState(db, p),
     consumeOAuthState: (state) => consumeOAuthState(db, state),
     deleteExpiredOAuthStates: () => deleteExpiredOAuthStates(db),
+    deleteExpiredTermTickets: () => deleteExpiredTermTickets(db),
   };
 }

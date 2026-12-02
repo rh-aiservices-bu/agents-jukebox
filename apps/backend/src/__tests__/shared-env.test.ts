@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+} from '../config.js';
 import { readSharedEnv, type SharedEnvRequest } from '../shared-env.js';
 
 // The two SA credential file PATHS `readSharedEnv` forwards through the
-// `SharedEnvRequest` seam (shared-env.ts: SA_CA_PATH / SA_TOKEN_PATH) —
+// `SharedEnvRequest` seam (`kube/request.ts`: SA_CA_PATH / SA_TOKEN_PATH) —
 // asserted as passthrough so the test still proves credential forwarding
 // without touching the filesystem.
 const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
@@ -20,10 +25,13 @@ function makeConfig(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     sharedEnvNamespace: 'test-ns',
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],
+    networkPolicyPushMaxAgents: 100,
+    networkPolicyPushBudgetMs: 45_000,
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
@@ -35,7 +43,6 @@ function makeConfig(): BackendConfig {
     credentialMaxPerAgent: 20, // #184
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    ticketMaxEntries: 10_000,
   };
 }
 
@@ -81,6 +88,18 @@ describe('readSharedEnv', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0]?.[0]).toContain('shared-env');
     warn.mockRestore();
+  });
+
+  // #302 — the credential-path composition cannot tell "no inference
+  // wiring" from "the chart's ConfigMap is missing", and guessing wrong
+  // composes the wrong provider path; the boot read and the ops repair ask
+  // for the strict arm.
+  it('rejects on 404 when requireConfigMap is set (naming the ConfigMap, no value)', async () => {
+    const { request } = makeFakeRequest({ status: 404, body: 'not found' });
+
+    await expect(readSharedEnv(makeConfig(), request, { requireConfigMap: true })).rejects.toThrow(
+      /SHARED_ENV_CONFIGMAP shared-env not found in namespace test-ns/,
+    );
   });
 
   it('resolves an empty env on 200 with empty data (no warn)', async () => {

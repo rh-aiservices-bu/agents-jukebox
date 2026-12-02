@@ -78,21 +78,32 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
   const [savedGrants, setSavedGrants] = useState<ShareGrantRequest[]>(() => toGrants(agent.shares));
   const dirty = isDirty(draft, savedGrants);
 
-  // Re-seed `savedGrants` whenever `agent.shares` actually changes content
-  // (e.g. the owner renamed the agent via the Edit modal, which hands this
-  // component a new `agent` object with a fresh `updatedAt` but usually the
-  // same shares) without remounting the component — a `key`-driven remount
-  // would also wipe out an unsaved `draft` (review r2 N2). Compared by
-  // content, not by the `agent` object's identity, so a save's own
-  // `onSaved` round-trip (which already matches `savedGrants`) is a no-op.
+  // Re-seed whenever `agent.shares` actually changes content (e.g. the owner
+  // renamed the agent via the Edit modal, which hands this component a new
+  // `agent` object with a fresh `updatedAt` but usually the same shares, or
+  // another writer changed the shares) without remounting the component — a
+  // `key`-driven remount would also wipe out an unsaved `draft` (review r2
+  // N2). Compared by content, not by the `agent` object's identity, so a
+  // save's own `onSaved` round-trip (which already matches `savedGrants`) is a
+  // no-op. Both halves follow the server: `savedGrants` always, and a *clean*
+  // `draft` too — otherwise Save would offer to overwrite the other writer's
+  // change. An unsaved draft is preserved as-is; two concurrent writers are
+  // not reconciled here (no conflict dialog).
   const sharesSignature = agent.shares.map(key).sort().join('|');
   const lastSharesSignature = useRef(sharesSignature);
   useEffect(() => {
-    if (sharesSignature !== lastSharesSignature.current) {
-      lastSharesSignature.current = sharesSignature;
-      setSavedGrants(toGrants(agent.shares));
+    if (sharesSignature === lastSharesSignature.current) {
+      return;
     }
-  }, [sharesSignature, agent.shares]);
+    lastSharesSignature.current = sharesSignature;
+    const next = toGrants(agent.shares);
+    // `savedGrants` here is the pre-change baseline — the functional form
+    // keeps a stale `draft` closure out of the decision.
+    setDraft((prev) => (isDirty(prev, savedGrants) ? prev : next));
+    setSavedGrants(next);
+    setInputError(undefined);
+    setSaveError(undefined);
+  }, [sharesSignature, agent.shares, savedGrants]);
 
   const add = (): void => {
     const p = value.trim();
@@ -161,11 +172,13 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
             id="share-principal"
             value={value}
             aria-label={
-              principalType === 'user' ? 'Share with: user sub' : 'Share with: group name'
+              principalType === 'user' ? 'Share with: user sub' : 'Share with: group path'
             }
             aria-describedby="share-principal-helper"
             placeholder={
-              principalType === 'user' ? 'Keycloak user sub (UUID)' : 'Keycloak group name'
+              principalType === 'user'
+                ? 'Keycloak user sub (UUID)'
+                : 'Keycloak group path (e.g. /devs)'
             }
             validated={inputError ? 'error' : 'default'}
             onChange={(_e, v) => {
@@ -182,7 +195,8 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
                 id="share-principal-helper"
                 variant={inputError ? 'error' : undefined}
               >
-                {inputError ?? "Enter the user's Keycloak sub or the exact group name."}
+                {inputError ??
+                  "Enter the user's Keycloak sub or the group's full path (e.g. /devs)."}
               </HelperTextItem>
             </HelperText>
           </FormHelperText>

@@ -7,17 +7,16 @@
 // "Preserve those SDK errors instead of remapping them"), which is enough
 // to drive the facade's own classification without a live gateway.
 import { randomUUID } from 'node:crypto';
-import { OpenShellClient, SdkError } from '@nvidia/openshell-sdk';
-import { DeletionOutcome } from '@nvidia/openshell-sdk/raw';
+import { OpenShellClient, SdkError } from '@ai-openshell/sdk';
+import { DeletionOutcome, SandboxPhase, ServiceAuthorizationMode } from '@ai-openshell/sdk/raw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BackendConfig, HarnessRuntimeConfig } from '../config.js';
-import { DEFAULT_PROVIDERS } from '../config.js';
+import { DEFAULT_PROVIDERS, DEFAULT_STATIC_DIR } from '../config.js';
 import {
   type AgentCreateRequest,
   createGatewayClient,
   deterministicChunkDecisionRequestId,
-  deterministicStopRequestId,
   errorCode,
   isMutatingOutcomeUncertain,
   isReplayBumpTrigger,
@@ -25,6 +24,7 @@ import {
   isStaleDraftDecision,
   isWorkloadPodUidMismatch,
   MUTATING_ABORT_MESSAGE,
+  SERVICE_AUTHORIZATION_STRIP,
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 
@@ -48,9 +48,12 @@ function configFixture(): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     harnessCatalog: harnessCatalogFixture() as BackendConfig['harnessCatalog'],
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],
+    networkPolicyPushMaxAgents: 100,
+    networkPolicyPushBudgetMs: 45_000,
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
@@ -62,7 +65,6 @@ function configFixture(): BackendConfig {
     credentialMaxPerAgent: 20, // #184
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    ticketMaxEntries: 10_000,
   };
 }
 
@@ -449,6 +451,23 @@ describe('listSandboxes (raw per-page rework, #181)', () => {
     expect(result[0]?.phase).toBe('unspecified');
   });
 
+  it.each([
+    [SandboxPhase.SUSPENDING, 'suspending'],
+    [SandboxPhase.SUSPENDED, 'suspended'],
+  ] as const)('phase %i projects to %s (#265)', async (phase, expected) => {
+    const listSandboxes = vi.fn().mockResolvedValue({
+      sandboxes: [rawSandbox('a', { phase })],
+      nextPageToken: '',
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listSandboxes } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.listSandboxes();
+    expect(result[0]?.phase).toBe(expected);
+  });
+
   it('rejects past the page cap', async () => {
     const listSandboxes = vi.fn();
     let page = 0;
@@ -575,6 +594,91 @@ describe('#87 provider instances', () => {
       .catch((err: unknown) => err);
     expect(caught).toBeInstanceOf(SdkError);
     expect(errorCode(caught)).toBe('rpc');
+  });
+});
+
+// #248 — the workspace-scoped `DetachSandboxProvider` facade: the request
+// carries the sandbox, the provider and the named workspace scope, and
+// omits `expectedResourceVersion` (proto 0 = server-current) and
+// `requestId` (detach is idempotent by observable state); `detached: false`
+// is a success; a refusal propagates unmapped and a deadline abort carries
+// the mutating outcome-uncertain marker.
+describe('#248 detachSandboxProvider', () => {
+  const SANDBOX = 'agent-0123456789abc';
+  const PROVIDER = 'aj-01234567-1234-4123-8123-456789abcdef';
+
+  it('sends sandbox + provider + the named workspace scope with the read deadline', async () => {
+    const detachSandboxProvider = vi.fn().mockResolvedValue({ detached: true });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.detachSandboxProvider(SANDBOX, PROVIDER);
+    expect(detachSandboxProvider).toHaveBeenCalledTimes(1);
+    const [req, opts] = detachSandboxProvider.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    // Deep equality proves the absence of `expectedResourceVersion` and
+    // `requestId` — the proto defaults must stay unwritten.
+    expect(req).toEqual({
+      sandbox: SANDBOX,
+      provider: PROVIDER,
+      workspaceScope: { selection: { case: 'workspace', value: 'default' } },
+    });
+    expect(opts).toEqual({ timeoutMs: 15_000 });
+  });
+
+  it('maps the response: detached:false -> receiptId null; a receipt -> its id', async () => {
+    const detachSandboxProvider = vi
+      .fn()
+      .mockResolvedValueOnce({ detached: false })
+      .mockResolvedValueOnce({ detached: true, receipt: { receiptId: 'r-1' } });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    expect(await gateway.detachSandboxProvider(SANDBOX, PROVIDER)).toEqual({
+      detached: false,
+      receiptId: null,
+    });
+    expect(await gateway.detachSandboxProvider(SANDBOX, PROVIDER)).toEqual({
+      detached: true,
+      receiptId: 'r-1',
+    });
+  });
+
+  it('a gateway refusal propagates unchanged (errorCode discernible, no remap)', async () => {
+    const refusal = new SdkError('rpc', `provider '${PROVIDER}' is attached to sandbox(es)`);
+    const detachSandboxProvider = vi.fn().mockRejectedValue(refusal);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .detachSandboxProvider(SANDBOX, PROVIDER)
+      .catch((err: unknown) => err);
+    expect(caught).toBe(refusal);
+    expect(errorCode(caught)).toBe('rpc');
+  });
+
+  it('a local deadline abort is marked outcome-uncertain', async () => {
+    const detachSandboxProvider = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { detachSandboxProvider } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .detachSandboxProvider(SANDBOX, PROVIDER)
+      .catch((err: unknown) => err);
+    expect(caught).toMatchObject({ code: 'aborted' });
+    expect((caught as Error).message).toContain(MUTATING_ABORT_MESSAGE);
   });
 });
 
@@ -807,6 +911,320 @@ describe('#236 delete admission bound', () => {
   });
 });
 
+// #113 — the exposed-service facade: the numeric-enum trap, the raw
+// request shapes (workspace scope, domain:true, caller requestId, per-call
+// deadline), the address projection (applicationUrl → url → gatewayUrl,
+// #321) and the bounded list loop.
+describe('#113 service exposure facade', () => {
+  const SANDBOX = 'agent-0123456789abc';
+  const WORKSPACE = { selection: { case: 'workspace', value: 'default' } } as const;
+  // configFixture()'s gateway: the address a `domain: false` endpoint
+  // returns, which the projection must never accept as a service host.
+  const GATEWAY_URL = 'http://127.0.0.1:1';
+
+  function rawEndpoint(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      sandbox: SANDBOX,
+      sandboxId: 'sbx-1',
+      name: 'web',
+      targetPort: 3000,
+      ...over,
+    };
+  }
+
+  function rawServiceResponse(
+    endpoint: Record<string, unknown> | undefined,
+    applicationUrl: string,
+    over: { url?: string; gatewayUrl?: string } = {},
+  ): Record<string, unknown> {
+    return {
+      endpoint,
+      applicationUrl,
+      url: over.url ?? applicationUrl,
+      gatewayUrl: over.gatewayUrl ?? GATEWAY_URL,
+    };
+  }
+
+  it('SERVICE_AUTHORIZATION_STRIP is the numeric proto STRIP (the string-enum trap)', () => {
+    expect(SERVICE_AUTHORIZATION_STRIP).toBe(1);
+    expect(ServiceAuthorizationMode.STRIP).toBe(1);
+  });
+
+  it('exposeService sends the workspace scope, domain:true, numeric strip and the caller requestId', async () => {
+    const exposeService = vi
+      .fn()
+      .mockResolvedValue(
+        rawServiceResponse(rawEndpoint(), 'https://default--agent--web.example:8080'),
+      );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(exposeService).toHaveBeenCalledTimes(1);
+    const [request, options] = exposeService.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    expect(request).toEqual({
+      workspaceScope: WORKSPACE,
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      domain: true,
+      authorizationMode: 1,
+      requestId: 'req-1',
+    });
+    expect(options).toEqual({ timeoutMs: 15_000 });
+    expect(view).toEqual({
+      sandbox: SANDBOX,
+      sandboxId: 'sbx-1',
+      name: 'web',
+      targetPort: 3000,
+      hostname: 'default--agent--web.example',
+      port: 8080,
+    });
+  });
+
+  // #321 — gateway 0.1.10 with service routing and no public application
+  // address returns an EMPTY applicationUrl and puts the routed host in
+  // `url`/`gatewayUrl`; the projection must use it, but never when it is
+  // the gateway's own address (the `domain: false` shape).
+  it('a 0.1.10 gateway-routed response (empty applicationUrl, url set) is usable', async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), '', {
+        url: 'https://default--agent--web.openshell.localhost:18081/',
+        gatewayUrl: 'https://default--agent--web.openshell.localhost:18081/',
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view).toEqual({
+      sandbox: SANDBOX,
+      sandboxId: 'sbx-1',
+      name: 'web',
+      targetPort: 3000,
+      hostname: 'default--agent--web.openshell.localhost',
+      port: 18081,
+    });
+  });
+
+  it('applicationUrl still wins over url when both are usable', async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), 'https://public.example:8443', {
+        url: 'https://routed.openshell.localhost:18081',
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('public.example');
+    expect(view?.port).toBe(8443);
+  });
+
+  it("skips a candidate on the gateway's own host and uses the next one", async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), GATEWAY_URL, {
+        url: 'https://default--agent--web.openshell.localhost:18081',
+        gatewayUrl: GATEWAY_URL,
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('default--agent--web.openshell.localhost');
+  });
+
+  it('an unparsable url falls through to gatewayUrl', async () => {
+    const exposeService = vi.fn().mockResolvedValue(
+      rawServiceResponse(rawEndpoint(), '', {
+        url: 'not a url',
+        gatewayUrl: 'https://default--agent--web.openshell.localhost:18081',
+      }),
+    );
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('default--agent--web.openshell.localhost');
+  });
+
+  it('every candidate on the gateway host stays unusable (domain:false shape)', async () => {
+    const exposeService = vi
+      .fn()
+      .mockResolvedValue(rawServiceResponse(rawEndpoint(), '', { url: GATEWAY_URL }));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+
+    expect(view?.hostname).toBe('');
+    expect(view?.port).toBeNull();
+  });
+
+  it('an absent endpoint projects an unusable view (never cached by the caller)', async () => {
+    const exposeService = vi.fn().mockResolvedValue(rawServiceResponse(undefined, 'https://x:1'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    const view = await gateway.exposeService({
+      sandbox: SANDBOX,
+      name: 'web',
+      targetPort: 3000,
+      requestId: 'req-1',
+    });
+    expect(view).toEqual({
+      sandbox: SANDBOX,
+      sandboxId: '',
+      name: 'web',
+      targetPort: 3000,
+      hostname: '',
+      port: null,
+    });
+  });
+
+  it('listServices pages by token, filters by sandbox, skips an absent endpoint and splits applicationUrl', async () => {
+    const listServices = vi
+      .fn()
+      .mockResolvedValueOnce({
+        services: [
+          rawServiceResponse(rawEndpoint(), 'https://default--agent--web.example:8443'),
+          rawServiceResponse(undefined, 'https://ignored.example'),
+          rawServiceResponse(rawEndpoint({ sandboxId: 'sbx-2', name: 'bad' }), 'not a url'),
+        ],
+        nextPageToken: 'p2',
+      })
+      .mockResolvedValueOnce({
+        services: [rawServiceResponse(rawEndpoint({ name: 'other' }), '')],
+        nextPageToken: '',
+      });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listServices } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const views = await gateway.listServices(SANDBOX);
+
+    expect(listServices).toHaveBeenCalledTimes(2);
+    const [firstRequest, firstOptions] = listServices.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    const [secondRequest] = listServices.mock.calls[1] as unknown as [Record<string, unknown>];
+    expect(firstRequest).toEqual({
+      pageSize: 0,
+      pageToken: '',
+      sandbox: SANDBOX,
+      workspaceScope: WORKSPACE,
+    });
+    expect(firstOptions).toEqual({ timeoutMs: 15_000 });
+    expect(secondRequest).toMatchObject({ pageToken: 'p2' });
+    expect(views).toEqual([
+      {
+        sandbox: SANDBOX,
+        sandboxId: 'sbx-1',
+        name: 'web',
+        targetPort: 3000,
+        hostname: 'default--agent--web.example',
+        port: 8443,
+      },
+      // No usable address, only the gateway's own: unusable hostname
+      // (#321; the gateway address is never dialled).
+      {
+        sandbox: SANDBOX,
+        sandboxId: 'sbx-2',
+        name: 'bad',
+        targetPort: 3000,
+        hostname: '',
+        port: null,
+      },
+      {
+        sandbox: SANDBOX,
+        sandboxId: 'sbx-1',
+        name: 'other',
+        targetPort: 3000,
+        hostname: '',
+        port: null,
+      },
+    ]);
+  });
+
+  it('listServices is bounded by the page cap', async () => {
+    let pages = 0;
+    const listServices = vi.fn(async () => {
+      pages += 1;
+      return { services: [], nextPageToken: `page-${pages}` };
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { listServices } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    await expect(gateway.listServices(SANDBOX)).rejects.toThrow('exceeded 100 pages');
+  });
+
+  it('a gateway not_found propagates unchanged (the caller maps it)', async () => {
+    const exposeService = vi.fn().mockRejectedValue(new SdkError('not_found', 'no sandbox'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      sandbox: { raw: { exposeService } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+    await expect(
+      gateway.exposeService({ sandbox: SANDBOX, name: 'web', targetPort: 1, requestId: 'r' }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  });
+});
+
 // #111 round-1 H1/H2/H3 — the pending network-rule facade: request shapes
 // (workspaceScope, statusFilter, no requestId on the read), the
 // deterministic decision ids (token-mixed), the bump-once retry with its
@@ -981,7 +1399,7 @@ describe('#111 draft policy', () => {
     expect(defaulted.reason).toBe('');
   });
 
-  it('decision ids are stable, differ per decision, differ per review token and from the stop id', () => {
+  it('decision ids are stable, differ per decision and differ per review token', () => {
     const approve = deterministicChunkDecisionRequestId(
       WORKSPACE,
       SANDBOX,
@@ -1000,11 +1418,10 @@ describe('#111 draft policy', () => {
     expect(
       deterministicChunkDecisionRequestId(WORKSPACE, SANDBOX, CHUNK, 'approve', 'rt-fresh'),
     ).not.toBe(approve);
-    // UUIDv5 shape + dice-variant bits, and domain-separated from stop/start.
+    // UUIDv5 shape + dice-variant bits.
     expect(approve).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     );
-    expect(approve).not.toBe(deterministicStopRequestId(WORKSPACE, SANDBOX));
   });
 
   it('bumps once on an uncertain outcome; the retry id is random and the retry failure stays string-coded', async () => {

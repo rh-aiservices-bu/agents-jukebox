@@ -3,11 +3,14 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SHELL_SPECIAL_WORDS } from '../agents/presence/shell-commands.js';
 import { AGENT_HOME_MOUNT_PATH } from '../driver-config.js';
 import {
   agentBootstrapRecipe,
   attachCommand,
+  effectiveHarnessArgv,
   harnessCliShim,
   harnessNewWindowCommand,
   harnessWrapperScript,
@@ -17,7 +20,7 @@ import {
 // The CLI each harness image puts on PATH (#68 L2 verification) — written
 // out as literals here, not derived from HARNESS_CLI, so the test fails if
 // the shared map ever drifts from the released images.
-const HARNESS_CLI_TABLE: Record<string, string> = {
+const HARNESS_CLI_TABLE: Record<Harness, string> = {
   ccbox: 'claude',
   ocbox: 'opencode',
   qcbox: 'qwen',
@@ -38,9 +41,11 @@ const SHIM_TABLE: Record<string, string> = {
     'codex() { if [ -n "$' +
     '{JUKEBOX_LLM_MODEL:-}" ]; then command codex ' +
     '-c model_provider=maas -c model_providers.maas.name=MaaS ' +
-    '-c "model_providers.maas.base_url=$JUKEBOX_LLM_BASE_URL" ' +
+    '-c "model_providers.maas.base_url=$' +
+    '{JUKEBOX_ANTHROPIC_BASE_URL:-$JUKEBOX_LLM_BASE_URL}" ' +
     '-c model_providers.maas.env_key=CODEX_API_KEY ' +
-    '-c model_providers.maas.wire_api=responses -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
+    '-c model_providers.maas.wire_api=responses ' +
+    '-c sandbox_mode=danger-full-access -c "model=$JUKEBOX_LLM_MODEL" "$@"; ' +
     'else command codex "$@"; fi; }; export -f codex; ',
   omp:
     'omp() { if [ -n "$' +
@@ -57,6 +62,72 @@ const SHIM_TABLE: Record<string, string> = {
 // gateway exec path).
 const TEST_SB = 'agent-0123456789abc';
 
+// #198 review r1 — `/^[a-z]+$/` property names that a bracket lookup on a
+// plain object can walk to on the prototype chain (`constructor` is a real
+// inherited key; `tostring` is the lowercase spelling of `toString`). Both
+// must behave like any other no-shim word: no throw, no shim, bare run.
+const PROTOTYPE_WORDS = ['constructor', 'tostring'] as const;
+
+// #198 review r2 — command-position words bash treats specially. The
+// reserved words are shell grammar: in the composed `bash -lc` script a
+// `while`/`for`/`if` is a parse error that kills the pane before the tap,
+// trap, exit hint and login shell; `exit`/`logout` end it at that word. The
+// listed builtins terminate, replace or shadow the command (`echo` shadows a
+// same-named binary), and the stdin consumers (`mapfile`/`readarray`) read
+// the pty to EOF so the harness never starts (r3). Written out here, not
+// derived from SHELL_SPECIAL_WORDS, so the table drives the behavioral
+// assertions; the drift-pin case below asserts the set and the table are
+// equal in BOTH directions, so a word added to the module cannot ship
+// untested and a table row cannot go stale.
+const SHELL_SPECIAL_WORD_TABLE = [
+  'if',
+  'then',
+  'else',
+  'elif',
+  'fi',
+  'for',
+  'while',
+  'until',
+  'do',
+  'done',
+  'case',
+  'esac',
+  'in',
+  'select',
+  'function',
+  'time',
+  'coproc',
+  'exit',
+  'logout',
+  'return',
+  'exec',
+  'eval',
+  'source',
+  'cd',
+  'set',
+  'unset',
+  'trap',
+  'alias',
+  'unalias',
+  'shift',
+  'export',
+  'readonly',
+  'declare',
+  'typeset',
+  'local',
+  'read',
+  'mapfile',
+  'readarray',
+  'wait',
+  'break',
+  'continue',
+  'jobs',
+  'fg',
+  'bg',
+  'kill',
+  'echo',
+] as const;
+
 function tapPrefixFor(sb: string): string {
   return (
     `tmux -L jukebox-${sb} pipe-pane -o -t "$TMUX_PANE" ` +
@@ -65,54 +136,187 @@ function tapPrefixFor(sb: string): string {
 }
 
 function wrapperFor(cli: string): string {
-  const shim = SHIM_TABLE[cli] ?? '';
+  const shim = Object.hasOwn(SHIM_TABLE, cli) ? (SHIM_TABLE[cli] ?? '') : '';
   return (
     tapPrefixFor(TEST_SB) +
     `trap : INT; ${shim}${cli}; rc=$?; ` +
-    `printf "\\n[%s exited with status %s; run %s to start it again]\\n" ${cli} "$rc" ${cli}; ` +
+    `printf "\\n[%s exited with status %s; run %s to start it again]\\n" '${cli}' "$rc" '${cli}'; ` +
     'exec bash -l'
   );
 }
 
 function newWindowFor(cli: string): string[] {
-  const shim = SHIM_TABLE[cli];
+  const shim = Object.hasOwn(SHIM_TABLE, cli) ? SHIM_TABLE[cli] : undefined;
   return shim === undefined
     ? []
     : ['set-option', '-g', 'default-command', `exec bash -c '${shim}exec bash -l'`, ';'];
 }
 
-describe('harnessWrapperScript', () => {
-  it('rejects a non-bare-word cli', () => {
-    expect(() => harnessWrapperScript('claude; rm', TEST_SB)).toThrow();
+// #198 review r3 — the pin is bidirectional: the table drives the behavioral
+// assertions below (fallback + throw), and this case proves the module set and
+// the literal table name the same words, so a word added to SHELL_SPECIAL_WORDS
+// cannot ship without a table row exercising it, and a stale row cannot claim a
+// word the module no longer rejects.
+describe('SHELL_SPECIAL_WORDS drift pin (#198 r3)', () => {
+  it('the module set and the literal table match in both directions', () => {
+    const moduleWords = Object.keys(SHELL_SPECIAL_WORDS).sort();
+    const tableWords: string[] = [...SHELL_SPECIAL_WORD_TABLE].sort();
+    expect(
+      {
+        addedToSetButUntested: moduleWords.filter((word) => !tableWords.includes(word)),
+        inTableButNotInSet: tableWords.filter((word) => !moduleWords.includes(word)),
+      },
+      'every SHELL_SPECIAL_WORDS entry needs a SHELL_SPECIAL_WORD_TABLE row (and vice versa)',
+    ).toEqual({ addedToSetButUntested: [], inTableButNotInSet: [] });
+  });
+});
+
+describe('effectiveHarnessArgv (#198)', () => {
+  for (const harness of HARNESS_NAMES) {
+    it(`${harness}: a non-empty defaultCommand wins verbatim`, () => {
+      const cli = HARNESS_CLI_TABLE[harness];
+      expect(effectiveHarnessArgv(harness, [cli, 'extra'])).toEqual([cli, 'extra']);
+    });
+  }
+
+  for (const harness of HARNESS_NAMES) {
+    it(`${harness}: undefined and [] yield the compiled word`, () => {
+      const cli = HARNESS_CLI_TABLE[harness];
+      expect(effectiveHarnessArgv(harness, undefined)).toEqual([cli]);
+      expect(effectiveHarnessArgv(harness, [])).toEqual([cli]);
+    });
+  }
+
+  it('returns a copy of the stored value', () => {
+    const stored = ['claude', 'extra'];
+    const argv = effectiveHarnessArgv('ccbox', stored);
+    argv.push('mutated');
+    expect(stored).toEqual(['claude', 'extra']);
   });
 
-  it('rejects an empty cli', () => {
-    expect(() => harnessWrapperScript('', TEST_SB)).toThrow();
+  it('16 words are accepted, 17 fall back with one warn', () => {
+    const sixteen = ['claude', ...Array(15).fill('arg')];
+    expect(effectiveHarnessArgv('ccbox', sixteen)).toEqual(sixteen);
+    const warn = vi.fn();
+    expect(effectiveHarnessArgv('ccbox', ['claude', ...Array(16).fill('arg')], { warn })).toEqual([
+      'claude',
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('a hostile value falls back with one warn and never throws', () => {
+    for (const hostile of [
+      ['claude;rm'],
+      ['claude', '$(id)'],
+      ['claude', 'two words'],
+      ['CLAUDE'],
+      ['x'.repeat(65)],
+      ['claude', ...Array(16).fill('arg')],
+    ]) {
+      const warn = vi.fn();
+      expect(effectiveHarnessArgv('ccbox', hostile, { warn })).toEqual(['claude']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        { harness: 'ccbox', reason: 'invalid' },
+        expect.any(String),
+      );
+    }
+    // An empty stored value is the legitimate "use the compiled word" case:
+    // no warning.
+    const warnEmpty = vi.fn();
+    expect(effectiveHarnessArgv('ccbox', [], { warn: warnEmpty })).toEqual(['claude']);
+    expect(warnEmpty).not.toHaveBeenCalled();
+  });
+
+  it('a SHELL_COMMANDS argv[0] falls back with one warn', () => {
+    for (const shell of [['bash'], ['sh', 'x']]) {
+      const warn = vi.fn();
+      expect(effectiveHarnessArgv('ccbox', shell, { warn })).toEqual(['claude']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        { harness: 'ccbox', reason: 'shell-command' },
+        expect.any(String),
+      );
+    }
+    // The shell word is only rejected as argv[0].
+    expect(effectiveHarnessArgv('ccbox', ['claude', 'bash'])).toEqual(['claude', 'bash']);
+  });
+
+  it('a bash reserved word or builtin argv[0] falls back with one warn (#198 r2/r3)', () => {
+    for (const word of SHELL_SPECIAL_WORD_TABLE) {
+      const warn = vi.fn();
+      expect(effectiveHarnessArgv('ccbox', [word], { warn })).toEqual(['claude']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        { harness: 'ccbox', reason: 'shell-special' },
+        expect.any(String),
+      );
+    }
+    // The words named in the findings, with a multi-word row: same fallback.
+    // `mapfile`/`readarray` read stdin to EOF at command position (r3).
+    for (const argv of [
+      ['while'],
+      ['exit'],
+      ['echo'],
+      ['mapfile'],
+      ['readarray'],
+      ['while', 'x'],
+    ]) {
+      const warn = vi.fn();
+      expect(effectiveHarnessArgv('ccbox', argv, { warn })).toEqual(['claude']);
+      expect(warn).toHaveBeenCalledTimes(1);
+    }
+    // Only argv[0] is grammar: the same word as an argument is safe.
+    expect(effectiveHarnessArgv('ccbox', ['claude', 'while'])).toEqual(['claude', 'while']);
+  });
+
+  it('ordinary and multi-word CLI rows are still accepted (#198 r2)', () => {
+    expect(effectiveHarnessArgv('ccbox', ['claude'])).toEqual(['claude']);
+    expect(effectiveHarnessArgv('ompbox', ['omp'])).toEqual(['omp']);
+    expect(effectiveHarnessArgv('ompbox', ['omp', 'x'])).toEqual(['omp', 'x']);
+  });
+
+  it('a prototype-chain word is a plain word, not an inherited map member', () => {
+    for (const word of PROTOTYPE_WORDS) {
+      const warn = vi.fn();
+      expect(effectiveHarnessArgv('ccbox', [word], { warn })).toEqual([word]);
+      expect(warn).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe('harnessWrapperScript', () => {
+  it('rejects a non-bare-word cli', () => {
+    expect(() => harnessWrapperScript(['claude; rm'], TEST_SB)).toThrow();
+  });
+
+  it('rejects an empty argv', () => {
+    expect(() => harnessWrapperScript([], TEST_SB)).toThrow();
   });
 
   for (const bad of ['ccbox-repo', 'agent-XYZ0000000000', 'agent-0123', '']) {
     it(`rejects an invalid sandbox name ${JSON.stringify(bad)}`, () => {
-      expect(() => harnessWrapperScript('claude', bad)).toThrow();
+      expect(() => harnessWrapperScript(['claude'], bad)).toThrow();
     });
   }
 
   for (const cli of Object.values(HARNESS_CLI_TABLE)) {
     it(`is syntactically valid bash for ${cli}`, () => {
-      const script = harnessWrapperScript(cli, TEST_SB);
+      const script = harnessWrapperScript([cli], TEST_SB);
       const result = spawnSync('bash', ['-n', '-c', script]);
       expect(result.status).toBe(0);
     });
   }
 
   it('installs the OSC 7501 tap before trap : INT (#201)', () => {
-    const script = harnessWrapperScript('claude', TEST_SB);
+    const script = harnessWrapperScript(['claude'], TEST_SB);
     const tap = tapPrefixFor(TEST_SB);
     expect(script.startsWith(tap)).toBe(true);
     expect(script.indexOf('pipe-pane -o')).toBeLessThan(script.indexOf('trap : INT'));
   });
 
   it('resolves the tap pane id at install time (#215)', () => {
-    const script = harnessWrapperScript('claude', TEST_SB);
+    const script = harnessWrapperScript(['claude'], TEST_SB);
     // The cat command must be inside DOUBLE quotes — the wrapper shell
     // expands $TMUX_PANE into the literal pane id before tmux records the
     // pipe command, so the server-spawned pipe child's environment (which
@@ -125,6 +329,83 @@ describe('harnessWrapperScript', () => {
     );
     // No single-quoted region around the tap path (the old, broken form).
     expect(script).not.toContain("'cat >>");
+  });
+
+  it('a multi-word argv joins with single spaces', () => {
+    const script = harnessWrapperScript(['claude', 'extra'], TEST_SB);
+    expect(script).toContain('trap : INT; claude extra; rc=$?;');
+    // Three substitutions, argv[0] single-quoted: the unquoted form would
+    // pass five printf arguments against three %s and print a second,
+    // mangled hint line.
+    expect(script).toContain(
+      `printf "\\n[%s exited with status %s; run %s to start it again]\\n" 'claude' "$rc" 'claude';`,
+    );
+    expect(script).not.toContain('claude "$rc" claude');
+  });
+
+  it('defines no shim for a word without one', () => {
+    expect(harnessWrapperScript(['claude', 'extra'], TEST_SB)).not.toContain('export -f');
+  });
+
+  it('runs a prototype-chain word bare, with the word in the exit hint (#198 r1)', () => {
+    for (const word of PROTOTYPE_WORDS) {
+      const script = harnessWrapperScript([word], TEST_SB);
+      expect(script).toContain(`trap : INT; ${word}; rc=$?;`);
+      expect(script).toContain(`'${word}' "$rc" '${word}'`);
+      expect(script).not.toContain('export -f');
+      expect(spawnSync('bash', ['-n', '-c', script]).status).toBe(0);
+    }
+  });
+
+  it('keys the shim on argv[0]', () => {
+    const script = harnessWrapperScript(['omp', 'extra'], TEST_SB);
+    expect(script).toContain('export -f omp;');
+    expect(script.indexOf('export -f omp;')).toBeLessThan(script.indexOf('omp extra;'));
+  });
+
+  for (const argv of [
+    ['claude'],
+    ['omp'],
+    ['omp', 'x'],
+    ['claude', 'extra'],
+    ['omp', 'extra'],
+    ['extra'],
+    ['claude', ...Array(15).fill('arg')],
+  ]) {
+    it(`is syntactically valid bash for the argv ${argv.join(' ')}`, () => {
+      const result = spawnSync('bash', ['-n', '-c', harnessWrapperScript(argv, TEST_SB)]);
+      expect(result.status).toBe(0);
+    });
+  }
+
+  it('rejects a hostile or oversized argv', () => {
+    for (const argv of [
+      ['claude;rm'],
+      ['claude', '$(id)'],
+      ['claude', 'two words'],
+      ['-x'],
+      ['CLAUDE'],
+      ['x'.repeat(65)],
+      [],
+      ['claude', ...Array(16).fill('arg')],
+      ['while'],
+      ['exit'],
+      ['echo'],
+      ['eval'],
+      ['mapfile'],
+      ['readarray'],
+      ['for', 'x'],
+    ]) {
+      expect(() => harnessWrapperScript(argv, TEST_SB)).toThrow();
+    }
+  });
+
+  it('rejects every shell-special word as argv[0] (#198 r2/r3)', () => {
+    for (const word of SHELL_SPECIAL_WORD_TABLE) {
+      expect(() => harnessWrapperScript([word], TEST_SB)).toThrow();
+    }
+    // Only argv[0]: as an argument the same word stays a plain token.
+    expect(() => harnessWrapperScript(['claude', 'while'], TEST_SB)).not.toThrow();
   });
 });
 
@@ -140,6 +421,12 @@ describe('harnessCliShim', () => {
     expect(harnessCliShim('opencode')).toBe('');
     expect(harnessCliShim('unknown')).toBe('');
   });
+
+  it("returns '' for a prototype-chain property name (own-property only)", () => {
+    for (const word of PROTOTYPE_WORDS) {
+      expect(harnessCliShim(word)).toBe('');
+    }
+  });
 });
 
 describe('harnessNewWindowCommand', () => {
@@ -149,6 +436,12 @@ describe('harnessNewWindowCommand', () => {
 
   it('rejects an empty cli', () => {
     expect(() => harnessNewWindowCommand('')).toThrow();
+  });
+
+  it('returns the empty string for a prototype-chain word (#198 r1)', () => {
+    for (const word of PROTOTYPE_WORDS) {
+      expect(harnessNewWindowCommand(word)).toBe('');
+    }
   });
 });
 
@@ -242,10 +535,28 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
       '-c',
       'model_providers.maas.wire_api=responses',
       '-c',
+      'sandbox_mode=danger-full-access',
+      '-c',
       'model=publishers/prelude-maas/models/gemma4',
       'a',
       'b c',
     ]);
+  });
+
+  it('codex: JUKEBOX_ANTHROPIC_BASE_URL wins over the MaaS base (the #125 proxy)', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'codex', 'a', {
+      JUKEBOX_LLM_BASE_URL: 'https://maas.example.invalid/v1',
+      JUKEBOX_ANTHROPIC_BASE_URL: 'https://proxy.example.invalid/maas/v1',
+      JUKEBOX_LLM_MODEL: 'publishers/prelude-maas/models/gemma4',
+    });
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n').filter(Boolean);
+    const base = 'model_providers.maas.base_url=https://proxy.example.invalid/maas/v1';
+    const index = lines.indexOf(base);
+    expect(index).toBeGreaterThan(0);
+    expect(lines[index - 1]).toBe('-c');
+    expect(lines).not.toContain('model_providers.maas.base_url=https://maas.example.invalid/v1');
   });
 
   it('codex: env unset runs the bare CLI, argv unchanged', async () => {
@@ -354,6 +665,81 @@ describe('agentBootstrapRecipe (#81, D7)', () => {
 
   it('throws for an unknown harness', () => {
     expect(() => agentBootstrapRecipe('agent-0123456789abc', 'nope')).toThrow();
+  });
+
+  it('runs the catalog argv in the bootstrap pane', () => {
+    const script =
+      agentBootstrapRecipe('agent-0123456789abc', 'ccbox', ['claude', 'extra']).at(-1) ?? '';
+    expect(script).toContain(' claude extra; ');
+  });
+
+  it('omits set-option when argv[0] has no shim', () => {
+    const recipe = agentBootstrapRecipe('agent-0123456789abc', 'ompbox', ['extra']);
+    expect(recipe.join(' ')).not.toContain('set-option');
+  });
+
+  it("keeps the shim's default-command when argv[0] has one", () => {
+    const recipe = agentBootstrapRecipe('agent-0123456789abc', 'ompbox', ['omp', 'extra']);
+    expect(recipe).toContain('set-option');
+    expect(recipe.join(' ')).toContain('omp extra');
+  });
+
+  it('a prototype-chain word runs bare: no throw, no default-command, no shim (#198 r1)', () => {
+    for (const word of PROTOTYPE_WORDS) {
+      const recipe = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', [word]);
+      expect(recipe.join(' ')).not.toContain('set-option');
+      expect(recipe.join(' ')).not.toContain('export -f');
+      const script = recipe.at(-1) ?? '';
+      expect(script).toContain(`trap : INT; ${word};`);
+      expect(script).toContain(`'${word}' "$rc" '${word}'`);
+    }
+  });
+
+  it('a hostile stored value falls back instead of failing the open', () => {
+    for (const hostile of [['claude;rm'], ['while'], ['exit'], ['echo'], ['mapfile']]) {
+      expect(() => agentBootstrapRecipe('agent-0123456789abc', 'ccbox', hostile)).not.toThrow();
+      const script = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', hostile).at(-1) ?? '';
+      expect(script).toContain('trap : INT; claude;');
+      expect(script).not.toContain(`trap : INT; ${hostile[0] ?? ''}`);
+    }
+  });
+
+  it('an unusable stored value falls back with exactly one warn per bootstrap (#262)', () => {
+    const warn = vi.fn();
+    const recipe = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', ['bash'], { warn });
+    expect(recipe.at(-1) ?? '').toContain('trap : INT; claude;');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      { harness: 'ccbox', reason: 'shell-command' },
+      expect.stringContaining('defaultCommand unusable'),
+    );
+    // The over-long-word rejection is the same single warn, the `invalid` reason.
+    const warnInvalid = vi.fn();
+    const invalid = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', ['x'.repeat(65)], {
+      warn: warnInvalid,
+    });
+    expect(invalid.at(-1) ?? '').toContain('trap : INT; claude;');
+    expect(warnInvalid).toHaveBeenCalledTimes(1);
+    expect(warnInvalid).toHaveBeenCalledWith(
+      { harness: 'ccbox', reason: 'invalid' },
+      expect.any(String),
+    );
+  });
+
+  it('a reserved word or builtin never reaches command position (#198 r2/r3)', () => {
+    for (const word of ['while', 'exit', 'echo', 'mapfile', 'readarray']) {
+      const script = agentBootstrapRecipe('agent-0123456789abc', 'ccbox', [word]).at(-1) ?? '';
+      expect(script).toContain('trap : INT; claude;');
+      expect(script).not.toContain(`trap : INT; ${word}`);
+      expect(script).toContain(`'claude' "$rc" 'claude'`);
+      expect(spawnSync('bash', ['-n', '-c', script]).status).toBe(0);
+    }
+    // A shimmed harness falls back to the compiled shim and word too.
+    const joined = agentBootstrapRecipe('agent-0123456789abc', 'ompbox', ['while']).join(' ');
+    expect(joined).toContain('set-option');
+    expect(joined).toContain('export -f omp;');
+    expect(joined).toContain('; omp; rc=$?;');
+    expect(joined).not.toContain('while');
   });
 });
 

@@ -93,6 +93,8 @@ describeWithDatabase('harness catalog store (integration)', () => {
         expect(row.profileTemplate).toBeNull();
         expect(row.exposedPort).toBeNull();
         expect(row.serviceName).toBeNull();
+        // #194 — a boot-seeded row has no console provenance.
+        expect(row.updatedBy).toBeNull();
         expect(row.enabled).toBe(true);
       }
       expect(await listEnabledHarnesses(pool)).toHaveLength(5);
@@ -160,6 +162,53 @@ describeWithDatabase('harness catalog store (integration)', () => {
       expect(new Date(String(updated?.updatedAt)).getTime()).toBeGreaterThan(
         Date.parse('2020-01-01T00:00:00Z'),
       );
+    });
+  });
+
+  it('insertHarness/updateHarness stamp updated_by; the boot seed leaves it NULL', async () => {
+    await withSchema(async (pool) => {
+      await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
+      // The create path (a harness deleted earlier, then re-created).
+      await deleteHarness(pool, 'ocbox');
+      const inserted = await insertHarness(pool, {
+        key: 'ocbox',
+        displayName: null,
+        image: DEFAULT_HARNESS_CATALOG.ocbox.image,
+        tag: null,
+        digest: null,
+        defaultCommand: [],
+        cpu: DEFAULT_HARNESS_CATALOG.ocbox.cpu,
+        memory: DEFAULT_HARNESS_CATALOG.ocbox.memory,
+        volumeSize: null,
+        enabled: true,
+        profileTemplate: null,
+        exposedPort: null,
+        serviceName: null,
+        updatedBy: 'admin-sub',
+      });
+      expect(inserted.updatedBy).toBe('admin-sub');
+      expect((await getHarness(pool, 'ocbox'))?.updatedBy).toBe('admin-sub');
+
+      // The update path stamps the editing administrator and moves the date.
+      await pool.query(
+        "UPDATE harnesses SET updated_at = '2020-01-01T00:00:00Z' WHERE key = 'qcbox'",
+      );
+      const updated = await updateHarness(pool, 'qcbox', {
+        enabled: false,
+        updatedBy: 'other-admin',
+      });
+      expect(updated?.updatedBy).toBe('other-admin');
+      expect(new Date(String(updated?.updatedAt)).getTime()).toBeGreaterThan(
+        Date.parse('2020-01-01T00:00:00Z'),
+      );
+
+      // Re-seeding never invents provenance: every boot-seeded row stays NULL.
+      await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
+      for (const row of await listHarnesses(pool)) {
+        if (row.key === 'ccbox' || row.key === 'cxbox' || row.key === 'ompbox') {
+          expect(row.updatedBy, row.key).toBeNull();
+        }
+      }
     });
   });
 

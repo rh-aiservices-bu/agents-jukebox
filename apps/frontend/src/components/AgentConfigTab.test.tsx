@@ -9,6 +9,9 @@ import { renderWithProviders } from '../test/renderWithProviders';
 import { AgentConfigTab } from './AgentConfigTab';
 import { AlertToastGroup } from './AlertToastGroup';
 
+const L4_ONLY_COPY =
+  'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host';
+
 function makeConfig(over: Partial<AgentConfig> = {}): AgentConfig {
   return {
     allowedHosts: [],
@@ -45,6 +48,12 @@ function configHandlers(
     [`GET /api/agents/${AGENT_OWNED.id}/shared-providers`]: {
       status: 200,
       body: { attached: [], available: [] },
+    },
+    // #193 — the Configuration tab mounts the approved-rules section; the
+    // default is an empty approval set (individual cases override this key).
+    [`GET /api/agents/${AGENT_OWNED.id}/approved-rules`]: {
+      status: 200,
+      body: { rules: [] },
     },
   };
 }
@@ -246,6 +255,18 @@ describe('AgentConfigTab', () => {
     expect(await screen.findByText('Unexpected error. Try again.')).toBeInTheDocument();
   });
 
+  it('a recreate 502 credential_rule_l4_only toasts the fixed copy', async () => {
+    const handlers = configHandlers({ restartRequired: true });
+    handlers[`POST /api/agents/${AGENT_OWNED.id}/recreate`] = {
+      status: 502,
+      body: { error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY } },
+    };
+    stubApi(handlers);
+    renderWithToasts(<AgentConfigTab {...tabProps({ status: 'running' })} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restart' }));
+    expect(await screen.findByText(L4_ONLY_COPY)).toBeInTheDocument();
+  });
+
   it('Save is disabled until dirty and disabled again immediately after a successful save', async () => {
     const handlers = configHandlers();
     stubApi(handlers);
@@ -391,6 +412,32 @@ describe('AgentConfigTab', () => {
     expect(await screen.findByText('Configuration saved for demo')).toBeInTheDocument();
   });
 
+  it('renders a stubbed approved rule inside the tab (#193)', async () => {
+    const handlers = configHandlers();
+    handlers[`GET /api/agents/${AGENT_OWNED.id}/approved-rules`] = {
+      status: 200,
+      body: {
+        rules: [
+          {
+            chunkId: 'chunk_api_example_8443',
+            ruleName: 'allow_api_example_8443',
+            host: 'api.example.com',
+            port: 8443,
+            binaries: ['/usr/bin/curl'],
+            origin: 'denial',
+            approvedBy: 'owner-sub',
+            approvedAt: '2026-11-01T00:00:00.000Z',
+          },
+        ],
+      },
+    };
+    stubApi(handlers);
+    renderWithProviders(<AgentConfigTab {...tabProps()} />);
+    expect(await screen.findByText('Approved network rules')).toBeInTheDocument();
+    expect(await screen.findByText('api.example.com:8443')).toBeInTheDocument();
+    expect(screen.getByText(/owner-sub/)).toBeInTheDocument();
+  });
+
   it('a shared user sees no Save/Reset, no add forms, env rows as text and no credential actions', async () => {
     const shared = AGENT_SHARED;
     stubApi({
@@ -407,6 +454,10 @@ describe('AgentConfigTab', () => {
         },
       },
       [`GET /api/agents/${shared.id}/credentials`]: { status: 200, body: [] },
+      // #193 — the tab mounts the approved-rules section; the default
+      // empty approval set keeps this case about the shared-user view
+      // instead of surfacing an unrelated load error.
+      [`GET /api/agents/${shared.id}/approved-rules`]: { status: 200, body: { rules: [] } },
     });
     renderWithProviders(
       <AgentConfigTab agent={shared} status="running" canManage={false} isAdmin={false} />,

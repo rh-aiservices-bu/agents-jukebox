@@ -4,10 +4,13 @@
 // session succeeds, an authenticated non-admin gets 403 (`requireAdmin`), an
 // anonymous caller gets the global gate's 401. Every refusal pins the
 // unified `{ error: { code, message } }` shape.
+import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
+import { buildLoggerOptions } from '../logging.js';
+import { GROUP_MEMBER, SHARED_USER, STRANGER } from './helpers/agents.js';
 import {
   sessionHeaders,
   TEST_ADMIN,
@@ -16,12 +19,41 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
-import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import {
+  createFakeHarnessProfileRefresh,
+  createMemoryHarnessStore,
+  type FakeHarnessProfileRefresh,
+} from './helpers/harnesses.js';
 import { createMemoryNetworkPolicyStore } from './helpers/network-policy.js';
+import {
+  createFakePolicyPush,
+  FAKE_PUSH_REPORT,
+  type FakePolicyPush,
+} from './helpers/policy-push.js';
 
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
+}
+
+/** Capturing pino stream: one parsed record per JSON line (#194). */
+function captureStream(): { stream: Writable; lines: () => Array<Record<string, unknown>> } {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return {
+    stream,
+    lines: () =>
+      chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>),
+  };
 }
 
 const CCBOX = DEFAULT_HARNESS_CATALOG.ccbox;
@@ -36,16 +68,25 @@ const VALID_CREATE = {
 
 interface Ctx {
   store: ReturnType<typeof createMemoryHarnessStore>;
+  refresh: FakeHarnessProfileRefresh;
+  exposureCatalogChanged: Mock;
   app: FastifyInstance;
 }
 
-async function setup(): Promise<Ctx> {
+async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const store = createMemoryHarnessStore();
+  const refresh = createFakeHarnessProfileRefresh();
+  const exposureCatalogChanged = vi.fn();
   const app = await createApp({
     auth: await testAuthDeps(),
-    admin: { harnessStore: store },
+    admin: {
+      harnessStore: store,
+      refreshHarnessProfiles: refresh.refreshHarnessProfiles,
+      exposureCatalogChanged,
+    },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
-  return { store, app };
+  return { store, refresh, exposureCatalogChanged, app };
 }
 
 let ctx: Ctx;
@@ -219,6 +260,22 @@ describe('POST /api/admin/harnesses', () => {
 });
 
 describe('PUT /api/admin/harnesses/:key', () => {
+  it('invalidates the proxy exposure catalog cache on a successful edit', async () => {
+    // The only way to switch the /apps surface off: the proxy caches the
+    // catalog predicate for the TTL, so the write path must invalidate it.
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/qcbox',
+      payload: { exposedPort: null, serviceName: null },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.exposureCatalogChanged).toHaveBeenCalledWith('qcbox');
+    expect(ctx.exposureCatalogChanged).toHaveBeenCalledTimes(1);
+  });
+
   it('unknown key -> 404 harness_not_found', async () => {
     const res = await withSession(
       ctx.app,
@@ -407,6 +464,112 @@ describe('PUT /api/admin/harnesses/:key', () => {
   });
 });
 
+describe('PUT /api/admin/harnesses/:key (#191 profile refresh)', () => {
+  const TEMPLATE = {
+    displayName: 'Claude Code profile',
+    category: 'inference',
+    inferenceCapable: true,
+    binaries: [{ path: '/usr/local/bin/claude' }],
+  };
+
+  it('an effective template change fires the hook once and answers the stored row without a report', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { profileTemplate: TEMPLATE },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toEqual([{ harness: 'ccbox', profileTemplate: TEMPLATE }]);
+    const stored = await ctx.store.getHarness('ccbox');
+    expect(res.json()).toEqual(stored);
+    expect(res.json()).not.toHaveProperty('refresh');
+    expect(res.json()).not.toHaveProperty('report');
+  });
+
+  it('image/description/enabled/identical-template PUTs make no refresh call', async () => {
+    const seeded = await ctx.store.getHarness('ccbox');
+    const base = { method: 'PUT' as const, url: '/api/admin/harnesses/ccbox' };
+    const image = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { image: seeded?.image, tag: seeded?.tag, digest: seeded?.digest } });
+    expect(image.statusCode).toBe(200);
+    const description = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { displayName: 'Renamed box' } });
+    expect(description.statusCode).toBe(200);
+    const enabled = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { enabled: false } });
+    expect(enabled.statusCode).toBe(200);
+
+    const set = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: TEMPLATE } });
+    expect(set.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toHaveLength(1);
+
+    const identical = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: TEMPLATE } });
+    expect(identical.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toHaveLength(1);
+  });
+
+  it('clearing a stored template with null fires the hook with null', async () => {
+    const base = { method: 'PUT' as const, url: '/api/admin/harnesses/ccbox' };
+    const set = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: TEMPLATE } });
+    expect(set.statusCode).toBe(200);
+    const cleared = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ ...base, payload: { profileTemplate: null } });
+    expect(cleared.statusCode).toBe(200);
+    expect(ctx.refresh.calls).toEqual([
+      { harness: 'ccbox', profileTemplate: TEMPLATE },
+      { harness: 'ccbox', profileTemplate: null },
+    ]);
+  });
+
+  it('a throwing refresh still answers 200 with the stored row (never a 500 or partial body)', async () => {
+    const store = createMemoryHarnessStore();
+    const failing = createFakeHarnessProfileRefresh({ fail: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      admin: {
+        harnessStore: store,
+        refreshHarnessProfiles: failing.refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/ccbox',
+        payload: { profileTemplate: TEMPLATE },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(await store.getHarness('ccbox'));
+      expect(failing.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('DELETE /api/admin/harnesses/:key', () => {
   it('a referenced harness -> 409 harness_in_use, zero rows deleted', async () => {
     ctx.store.agentHarnesses.push('qcbox');
@@ -472,6 +635,102 @@ describe('DELETE /api/admin/harnesses/:key', () => {
   });
 });
 
+// #194 — one structured `audit` line per committed catalog mutation and the
+// admin-only `updatedBy` provenance (migration 017).
+describe('#194 audit lines and provenance', () => {
+  it('create/update/delete each emit one audit line with the event and the harness key', async () => {
+    const { stream, lines } = captureStream();
+    const app = (await setup({ logStream: stream })).app;
+    try {
+      const admin = withSession(app, TEST_ADMIN);
+      const del = await admin({ method: 'DELETE', url: '/api/admin/harnesses/qcbox' });
+      expect(del.statusCode).toBe(204);
+      const post = await admin({
+        method: 'POST',
+        url: '/api/admin/harnesses',
+        payload: { ...VALID_CREATE, key: 'qcbox' },
+      });
+      expect(post.statusCode).toBe(201);
+      const put = await admin({
+        method: 'PUT',
+        url: '/api/admin/harnesses/qcbox',
+        payload: { displayName: 'Quick box' },
+      });
+      expect(put.statusCode).toBe(200);
+
+      const audit = lines().filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(3);
+      expect(audit[0]).toMatchObject({ audit: true, event: 'harness.delete', harness: 'qcbox' });
+      expect(audit[1]).toMatchObject({ audit: true, event: 'harness.create', harness: 'qcbox' });
+      expect(audit[2]).toMatchObject({
+        audit: true,
+        event: 'harness.update',
+        harness: 'qcbox',
+        fields: ['displayName'],
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('POST and PUT stamp updatedBy from the session; the enabled-only read omits it', async () => {
+    const { app } = await setup();
+    try {
+      const admin = withSession(app, TEST_ADMIN);
+      // qcbox is boot-seeded: delete it first so the create path can run.
+      expect(
+        (await admin({ method: 'DELETE', url: '/api/admin/harnesses/qcbox' })).statusCode,
+      ).toBe(204);
+      const post = await admin({
+        method: 'POST',
+        url: '/api/admin/harnesses',
+        payload: { ...VALID_CREATE, key: 'qcbox' },
+      });
+      expect(post.statusCode).toBe(201);
+
+      const secondAdmin = {
+        sub: 'admin-two-sub',
+        username: 'admin2',
+        email: 'admin2@example.com',
+        groups: [TEST_ADMIN_GROUP],
+      };
+      const put = await withSession(
+        app,
+        secondAdmin,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/qcbox',
+        payload: { displayName: 'Quick box' },
+      });
+      expect(put.statusCode).toBe(200);
+
+      const adminList = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'GET',
+        url: '/api/admin/harnesses',
+      });
+      const row = (adminList.json() as Array<Record<string, unknown>>).find(
+        (entry) => entry.key === 'qcbox',
+      );
+      expect(row?.updatedBy).toBe('admin-two-sub');
+
+      const publicList = await withSession(
+        app,
+        TEST_USER,
+      )({ method: 'GET', url: '/api/harnesses' });
+      const publicRow = (publicList.json() as Array<Record<string, unknown>>).find(
+        (entry) => entry.key === 'qcbox',
+      );
+      expect(publicRow).toBeDefined();
+      expect(publicRow).not.toHaveProperty('updatedBy');
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 // #91 — `/api/admin/network-policy`: the effective-ceiling read (the stored
 // row, or the deployment default before the first save), the whole-document
 // write, the boundary validation and the provider invalidation. Its own app:
@@ -479,9 +738,25 @@ describe('DELETE /api/admin/harnesses/:key', () => {
 describe('/api/admin/network-policy (#91)', () => {
   const PATH = '/api/admin/network-policy';
 
-  async function setup(opts?: { envGlobalAllow?: readonly string[]; withProvider?: boolean }) {
+  async function setup(opts?: {
+    envGlobalAllow?: readonly string[];
+    withProvider?: boolean;
+    push?: FakePolicyPush;
+    logStream?: Writable;
+  }) {
+    // #192 — ONE ordering log shared by the store's upsert ('upsert'), the
+    // ceiling provider's invalidate ('invalidate') and the push fake's
+    // listAllAgents ('push'); the case below pins the exact order.
+    const events: string[] = [];
     const store = createMemoryNetworkPolicyStore();
-    const invalidate = vi.fn();
+    const upsert = store.upsert.bind(store);
+    store.upsert = async (input) => {
+      events.push('upsert');
+      return upsert(input);
+    };
+    const invalidate = vi.fn(() => {
+      events.push('invalidate');
+    });
     const provider = {
       get: vi.fn(async () => ({
         globalAllow: ['*'] as readonly string[],
@@ -490,19 +765,24 @@ describe('/api/admin/network-policy (#91)', () => {
       })),
       invalidate,
     };
+    const push = opts?.push ?? createFakePolicyPush({ events });
     const app = await createApp({
       auth: await testAuthDeps(),
       admin: {
         harnessStore: createMemoryHarnessStore(),
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         networkPolicy: {
           store,
           ...(opts?.withProvider === false ? {} : { networkCeiling: provider }),
           envGlobalAllow: opts?.envGlobalAllow ?? ['*'],
           adminGroup: TEST_ADMIN_GROUP,
+          push,
         },
       },
+      logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
     });
-    return { app, store, provider, invalidate };
+    return { app, store, provider, invalidate, events, push };
   }
 
   it('GET with no row -> the env fallback as an open ceiling, updatedBy null', async () => {
@@ -578,6 +858,54 @@ describe('/api/admin/network-policy (#91)', () => {
     }
   });
 
+  it('the PUT emits one global-policy.update audit line (counts, no updatedBy)', async () => {
+    const { stream, lines } = captureStream();
+    const { app } = await setup({ logStream: stream });
+    try {
+      const put = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: {
+          mode: 'allowlist',
+          allowedHosts: ['GitHub.com', 'github.com', '*.example.com'],
+          blockedHosts: ['evil.example.com'],
+        },
+      });
+      expect(put.statusCode).toBe(200);
+      const audit = lines().filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'global-policy.update',
+        mode: 'allowlist',
+        allowedHosts: 2,
+        blockedHosts: 1,
+        pushStatus: FAKE_PUSH_REPORT.status,
+        pushCandidates: FAKE_PUSH_REPORT.candidates,
+        pushApplied: FAKE_PUSH_REPORT.applied,
+        pushNotApplied: FAKE_PUSH_REPORT.notApplied,
+      });
+      expect(audit[0]).not.toHaveProperty('updatedBy');
+
+      // A refused PUT (empty allowlist in allowlist mode) emits nothing.
+      const refused = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: [] },
+      });
+      expect(refused.statusCode).toBe(400);
+      expect(lines().filter((line) => line.msg === 'audit')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('PUT mode open clears the allowlist semantics and keeps the blocklist', async () => {
     const { app } = await setup();
     try {
@@ -634,13 +962,14 @@ describe('/api/admin/network-policy (#91)', () => {
     ],
     ['a non-object body', [], 'invalid_body'],
   ])('%s -> 400', async (_label, payload, code) => {
-    const { app, store } = await setup();
+    const { app, store, push } = await setup();
     try {
       const res = await withSession(app, TEST_ADMIN)({ method: 'PUT', url: PATH, payload });
       expect(res.statusCode).toBe(400);
       expectErrorBody(res.json(), code);
-      // Nothing written.
+      // Nothing written and, #192, nothing pushed: validation runs FIRST.
       expect(store.current()).toBeUndefined();
+      expect(push.calls).toEqual([]);
     } finally {
       await app.close();
     }
@@ -708,5 +1037,297 @@ describe('/api/admin/network-policy (#91)', () => {
     } finally {
       await app.close();
     }
+  });
+
+  // #192 — the save-time live push: the 200 carries the per-agent report,
+  // the push runs AFTER the invalidation (it must compose the NEW row),
+  // every authorization refusal answers before the push, and a push that
+  // throws never costs the save.
+  it('PUT answers the live-push report; one push per running agent and the stored row is unchanged', async () => {
+    const { app, store, push } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: {
+          mode: 'allowlist',
+          allowedHosts: ['github.com'],
+          blockedHosts: ['evil.example.com'],
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        blockedHosts: ['evil.example.com'],
+        updatedBy: 'admin-sub',
+        source: 'database',
+        push: FAKE_PUSH_REPORT,
+      });
+      expect(push.calls).toHaveLength(1);
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        blockedHosts: ['evil.example.com'],
+        updatedBy: 'admin-sub',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('PUT orders the write, the invalidation and the push (the push must compose the new row)', async () => {
+    const { app, events, push } = await setup();
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'open', allowedHosts: [], blockedHosts: ['telemetry.example.com'] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(events).toEqual(['upsert', 'invalidate', 'push']);
+      expect(push.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('authorization: every rejected PUT answers before the push; the admin save pushes once', async () => {
+    const { app, push } = await setup();
+    const payload = { mode: 'open', allowedHosts: [], blockedHosts: [] };
+    try {
+      for (const claims of [SHARED_USER, STRANGER, GROUP_MEMBER]) {
+        const res = await withSession(app, claims)({ method: 'PUT', url: PATH, payload });
+        expect(res.statusCode, claims.username).toBe(403);
+        expectErrorBody(res.json(), 'forbidden');
+        expect(push.calls, `${claims.username} must not push`).toEqual([]);
+      }
+      const anon = await app.inject({ method: 'PUT', url: PATH, payload });
+      expect(anon.statusCode).toBe(401);
+      expectErrorBody(anon.json(), 'unauthenticated');
+      expect(push.calls).toEqual([]);
+
+      const admin = await withSession(app, TEST_ADMIN)({ method: 'PUT', url: PATH, payload });
+      expect(admin.statusCode).toBe(200);
+      expect(push.calls).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a listing failure answers 200 with an unavailable report and keeps the stored row', async () => {
+    const push = createFakePolicyPush({
+      listAllAgents: async () => {
+        throw new Error('agent store down');
+      },
+    });
+    const { app, store } = await setup({ push });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: ['github.com'], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        push: {
+          status: 'unavailable',
+          candidates: 0,
+          applied: 0,
+          notApplied: 0,
+          truncated: false,
+          agents: [],
+        },
+      });
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        updatedBy: 'admin-sub',
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a throw escaping the push module answers 200 with an unavailable report and keeps the stored row', async () => {
+    // The handler's own try/catch is the net for a throw `runPolicyPush`
+    // does not swallow (a sweep/per-candidate throw is caught inside the
+    // module). The injected clock is read outside every module-level try,
+    // so this reaches the handler branch.
+    const push = createFakePolicyPush({
+      now: () => {
+        throw new Error('clock exploded');
+      },
+    });
+    const { app, store } = await setup({ push });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: PATH,
+        payload: { mode: 'allowlist', allowedHosts: ['github.com'], blockedHosts: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        push: {
+          status: 'unavailable',
+          candidates: 0,
+          applied: 0,
+          notApplied: 0,
+          truncated: false,
+          agents: [],
+        },
+      });
+      expect(store.current()).toMatchObject({
+        mode: 'allowlist',
+        allowedHosts: ['github.com'],
+        updatedBy: 'admin-sub',
+      });
+      expect(push.calls).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('#113 exposed-service pair validation', () => {
+  it.each([['My Service!'], ['UPPER'], ['-x'], ['a'.repeat(20)], ['a'.repeat(64)]])(
+    'rejects the service name %s with 400 invalid_service_name',
+    async (serviceName) => {
+      const res = await withSession(
+        ctx.app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/ccbox',
+        payload: { exposedPort: 3000, serviceName },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_service_name');
+    },
+  );
+
+  // #322 — 19 is the gateway's own cap with sandbox service routing; the
+  // console must accept exactly at the boundary.
+  it('accepts a 19-character service name', async () => {
+    const serviceName = 'a'.repeat(19);
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 3000, serviceName },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ exposedPort: 3000, serviceName });
+  });
+
+  it('a port without a name is a 400 on create and on the merged-row PUT', async () => {
+    const created = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/harnesses',
+      payload: { ...VALID_CREATE, key: 'cxbox', exposedPort: 3000 },
+    });
+    // The boot seed owns ccbox..ompbox, so POST is a 409 for a seeded key;
+    // delete first so the create branch is reachable.
+    expect([400, 409]).toContain(created.statusCode);
+    const deleted = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ method: 'DELETE', url: '/api/admin/harnesses/cxbox' });
+    expect(deleted.statusCode).toBe(204);
+    const retried = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/harnesses',
+      payload: { ...VALID_CREATE, key: 'cxbox', exposedPort: 3000 },
+    });
+    expect(retried.statusCode).toBe(400);
+    expectErrorBody(retried.json(), 'invalid_service_name');
+
+    const put = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 8080 },
+    });
+    expect(put.statusCode).toBe(400);
+    expectErrorBody(put.json(), 'invalid_service_name');
+  });
+
+  it('a name without a port is stored and unused', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { serviceName: 'ok-name' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ exposedPort: null, serviceName: 'ok-name' });
+  });
+
+  it('the merged-row PUT refuses clearing the name of a row that keeps its port', async () => {
+    const seeded = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 3000, serviceName: 'web' },
+    });
+    expect(seeded.statusCode).toBe(200);
+    const cleared = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { serviceName: null },
+    });
+    expect(cleared.statusCode).toBe(400);
+    expectErrorBody(cleared.json(), 'invalid_service_name');
+  });
+
+  it('the merged-row PUT keeps an existing name when only the port is set', async () => {
+    const named = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { serviceName: 'ok-name' },
+    });
+    expect(named.statusCode).toBe(200);
+    const ported = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/ccbox',
+      payload: { exposedPort: 8080 },
+    });
+    expect(ported.statusCode).toBe(200);
+    expect(ported.json()).toMatchObject({ exposedPort: 8080, serviceName: 'ok-name' });
   });
 });

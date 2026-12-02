@@ -7,6 +7,10 @@ ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
 · amended 2026-11-06 (#92): the shared-volume registry and the mount name
 · amended 2026-11-12 (#183): the running cap reads the single-flight
   3 s TTL status sweep, not a live count
+· amended 2026-11-27 (#262): presence never reads `default_command`; the
+  pane-command annotation is retired
+· amended 2026-11-30 (#256): the console's PVC writes are admission-guarded
+  (a chart-shipped ValidatingAdmissionPolicy), not RBAC-scoped
 
 ## Context
 
@@ -39,7 +43,9 @@ Option 2.
   stopped and resumed without losing state, **recreated** (generation
   bump) when a startup-only setting changes.
 - The agent's **volume** is a PVC the backend creates through the
-  Kubernetes API with the admission labels, mounted at `/sandbox`: it is
+  Kubernetes API with the admission labels, mounted at `/sandbox` (see
+  the 2026-10-23 #79 amendment below: it mounts at `/sandbox/home`
+  instead, and `environment.HOME` is set there): it is
   `HOME`, the harness state and the workspace at once. It lives as long
   as the agent; deleting the agent deletes it after explicit
   confirmation.
@@ -140,6 +146,9 @@ Option 2.
 > `agent-<uuid>` name, but the namespace also holds the gateway's and
 > the database's own PVCs. Volume creation is now bounded (#139, see
 > the amendment below).
+> **Superseded (2026-11-30, #256):** the write half of this note no longer
+> stands — admission, not RBAC, is the write boundary (see the amendment at
+> the end of this file); the namespace-wide `get` remains.
 > Separately: `read_write: ['/sandbox']` in the per-sandbox policy grants
 > the whole image tree under `/sandbox`, not just the agent-home and
 > shared mounts — deliberate for Phase 3 (the container is the agent's
@@ -196,7 +205,7 @@ only bound on that storage; any install that relies on the per-user
 cap alone, with the quota left at its chart default of `false`, is not
 actually bounded. Tracked for a code fix (counting orphaned PVCs
 toward their owner, or disabling `deleteData=false` for non-admins) as
-issue #143.
+issue #143. *(Retired by the 2026-11-24 #143 amendment below.)*
 
 Both codes are new entries in the existing agent-creation error
 taxonomy (`docs/architecture/api.md`); neither reuses or replaces
@@ -245,7 +254,70 @@ axis:
   already catalog-driven by #90. Admin surface: `GET /api/quotas` (any
   session, the caller's own usage) and `PUT /api/admin/quotas`
   (`requireAdmin`). Per-user quota overrides remain #141; orphaned-volume
-  accounting remains #143.
+  accounting remains #143. *(Retired by the 2026-11-24 #143 amendment
+  below.)*
+
+**Amendment (2026-11-24, #143): kept volumes — bounded, visible,
+reclaimable.** The gap the #139 amendment left open is closed by a dedicated
+bound plus a ledger, without touching the agent cap:
+
+- **The `agent_kept_volumes` ledger** (migration `014`,
+  `db/stores/kept-volume-store.ts`): one row per PVC kept by
+  `DELETE /api/agents/:id?deleteData=false` — `pvc_name` (globally unique,
+  `agent-<uuid>`) is the primary key, with `owner_sub`, `agent_id`,
+  `agent_name` and `kept_at`. **No foreign keys** on `owner_sub` or
+  `agent_id`: the row is a historical record that outlives the agent row
+  written in the same request and must not cascade with a departed user's
+  account. No size column — `agents` never carried one, and a size
+  re-derived at delete time would be a guess that drifts with the catalog
+  or env.
+- **The bound is the third field of the `009` `quotas` singleton**
+  (`max_kept_volumes_per_user`, `DEFAULT 5` pinned to the compiled
+  `DEFAULT_MAX_KEPT_VOLUMES_PER_USER`, `0 = no bound`), seeded from
+  `AGENT_MAX_KEPT_VOLUMES_PER_USER` while `updated_by IS NULL` (the #94
+  sentinel — a restart with an unchanged env writes nothing, an admin edit
+  survives every restart), admin-writable through `PUT /api/admin/quotas`
+  and the Administration form. A DB-free app falls back to the env loader.
+  Per-user quota overrides remain #141.
+- **The check is a preflight inside the DELETE's existing per-agent lock,
+  before any destruction** — before the provider-name read, `runtime.remove`,
+  the credential teardown and the volume step. It counts the AGENT OWNER's
+  ledger rows (never the caller's) against the row's limit, always
+  excluding the volume this delete is about to keep, so a retried
+  keep-data delete is guaranteed never to be refused by the ledger row its
+  own failed attempt wrote; at the bound the route answers
+  `409 kept_volume_limit_reached` and nothing is touched: the agent row,
+  the sandbox, every credential and the PVC stay exactly as they were.
+  The admin exemption covers only an admin's OWN agents — an admin
+  deleting another user's agent is refused against that user's bound. A
+  failed quotas or count read fails closed (5xx), never an unbounded delete.
+- **Order after the preflight is K8s-first:** `volumes.orphan` PATCH →
+  ledger `INSERT … ON CONFLICT (pvc_name) DO NOTHING` → `store.deleteAgent`.
+  A ledger-insert failure is a 500 with the agent row intact and the PATCH
+  idempotent, so a retried delete converges without a duplicate row.
+  `store.deleteAgent` never touches the ledger (no FK).
+- **`deleteData=true` is never refused** — the bound is on *kept* volumes;
+  a destructive delete frees storage and is the in-modal remedy.
+- **Residual (documented, not fixed):** the preflight count and the later
+  insert are separate statements and the lock is per agent (and per
+  process, #179), so *k* concurrent keep-data deletes of one owner's
+  different agents can overshoot by *k − 1* (the plan's pair case: one). A
+  serializing fix was rejected: the only per-owner lock
+  (`createAgentWithinLimit`'s `users` row) cannot be held across a gateway
+  teardown, and a new transaction/owner lock is not worth its cost. The
+  agent cap's semantics (`maxAgentsPerUser`, `createAgentWithinLimit`,
+  `agent_limit_reached`) are unchanged.
+- **Pre-existing orphans** (kept before this release, or purged outside the
+  console) have no ledger row: the console cannot enumerate them (the Role
+  still has no PVC `list`) and does not count them. A stale ledger row after
+  an out-of-band `kubectl delete pvc` is conservative — it holds a slot
+  until purged. The owner sees and purges their own rows
+  (`GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`), an
+  administrator sees and purges any (`GET /api/admin/kept-volumes`), and a
+  purge always deletes exactly one PVC by name through
+  `assertAgentVolumeName`. A share is a grant on the agent row, which is
+  gone in the same request that writes the ledger row — a former shared user
+  has no claim on the kept data.
 
 **Amendment (2026-10-23, #80): runtime lifecycle.** `agents/runtime.ts` is
 now the only path that calls the gateway's sandbox RPCs for agents (the
@@ -347,6 +419,17 @@ longer the runtime shape source — it is the seed and the fallback:
   deliberately ignores `enabled`: disabling gates NEW creates (the route's
   `400 harness_disabled`, the server-side half of invariant 8 — the create
   modal hides the row too), never an existing agent's start or recreate.
+- **2026-11-26 (#198): `default_command` reaches `/term`.** A non-empty
+  value that passes the read-path re-assertion (≤ 16 words, each
+  `/^[a-z]+$/` and ≤ 64 characters, `argv[0]` not a login-shell word, a bash
+  reserved word or a builtin that would shadow, replace or block the harness)
+  is the argv the tmux bootstrap runs; empty, a missing row, or an unusable
+  value falls back to the compiled `HARNESS_CLI` word (one warning per
+  bootstrap for the unusable case — the presence tier never reads the value,
+  per the 2026-11-27 #262 amendment below; a store error still fails the
+  attach as `internal`). The
+  read happens only when a fresh session is bootstrapped, so a catalog edit
+  reaches the agent's next fresh terminal, not a live pane.
 - 9.4: a non-NULL `profile_template` is the base of the relayed provider
   profile (`applyProfileTemplate`); the credential request's `env_var` and
   `hosts` still drive the credential entry and the endpoint list, and the
@@ -354,6 +437,20 @@ longer the runtime shape source — it is the seed and the fallback:
   against the templateable `ProfileInit` subset on write (no `id`, no
   `envVars`, no `host`, no credential value — invariant 3) and re-validated
   on read (an invalid stored template is ignored with a warn).
+
+**Amendment (2026-11-26, #197): the registry is not the rule; the digest
+pin is.** The 2026-11-04 #90 amendment above is the catalog's contract,
+but invariant 5's old wording read the `quay.io/guimou/<box>` prefix as a
+rule. What the code enforces (and always did since #90) is narrower and
+stronger: one catalog entry per harness key, always a full digest pin
+(`<registry>/<repo>:<tag>@sha256:<digest>`, `HARNESS_IMAGE_PATTERN`,
+`admin/validation.ts`); two keys may share an image; the registry is an
+administrator's choice, so a private mirror or an air-gapped registry is
+a legitimate deployment (immutable content, not the registry, is the
+supply-chain guarantee); and the shipped defaults are the five
+`quay.io/guimou/<box>` seeds in `config.ts` — defaults, not an allowlist.
+A catalog image change is security-sensitive and audited (#194). No
+enforcement changed with this amendment.
 
 **Amendment (2026-11-06, #92): the shared-volume registry and the mount
 name.** A shared-volume registry row is an administrator-registered
@@ -404,3 +501,71 @@ on the quotas read this can under-report `runningAgents` until the next
 sweep. The advisory-strength classification above is unchanged; the
 contract home for the freshness semantics is
 `docs/architecture/api.md` § Status projection.
+
+**Amendment (2026-11-27, #262): presence does not re-read
+`default_command`, and the pane-command annotation is retired.** The
+2026-11-26 (#198) bullet above is corrected: `/term` reads
+`default_command` only when it bootstraps a fresh session, so an
+unusable stored value falls back with exactly one warning per bootstrap.
+The presence collector never reads the catalog row — its manifest tier
+logs pane/byte counts and the `shell_panes` diagnostic only — so the
+per-sweep warning the #198 wiring introduced cannot occur. The
+pane-command annotation (`harness_panes`) is removed with it: every
+agent pane reports `pane_current_command` = `bash` (the multi-command
+wrapper leaves the CLI in bash's process group), and `bash` is refused
+as an `argv[0]` by the read path, so the comparison could never match;
+the tmux capture still carries the field for the `shell_panes`
+diagnostic. No API surface changes: `harness_panes` was a backend log
+field, never a response field.
+
+## Amendment 2026-11-30 — console PVC write boundary
+
+**Context.** The #79 security note above (and #256) records that the console
+Role grants `get`/`create`/`delete`/`patch` on `persistentvolumeclaims`
+namespace-wide: `create` cannot be narrowed with `resourceNames`, and the
+release namespace also holds `data-<release>-postgresql-0` and the gateway's
+sandbox claims, so a compromised console — or a caller-influenced name
+reaching `delete` — could destroy the database's data volume. Names are
+dynamic (`agent-<uuid>`, `apps/backend/src/agents/volumes.ts`), so RBAC
+cannot express the boundary.
+
+**Decision.** The chart ships a cluster-scoped `ValidatingAdmissionPolicy`
+and `ValidatingAdmissionPolicyBinding` (`templates/console-pvc-guard.yaml`,
+names `<release>-<namespace>-console-pvc-guard` and `-binding` so two
+releases in two namespaces never collide), bound to the release namespace
+(`matchResources.namespaceSelector`) and to exactly this release's console
+ServiceAccount (`matchConditions` on `request.userInfo.username`). One CEL
+validation, `failurePolicy: Fail`, binding action `Deny`: every
+`CREATE`/`UPDATE`/`DELETE` of a `persistentvolumeclaim` by that
+ServiceAccount is refused unless the object is named `agent-*` and carries
+the `agents-jukebox.io/agent` label — on `DELETE` the existing object
+(`oldObject`) is checked, on create/update the submitted one (`object`),
+which is why the `deleteData=false` orphan relabel (it keeps the agent
+label) still passes. The Role is deliberately unchanged: the verbs stay
+(admission is the boundary, and `create` cannot be name-scoped in RBAC),
+`get` stays namespace-wide, and no value or toggle exists — the guard is
+unconditional, so the chart requires Kubernetes ≥ 1.30
+(`admissionregistration.k8s.io/v1` GA; `docs/architecture/deployment.md`
+§ Prerequisites).
+
+**Consequences.** The console keeps working unchanged: the backend already
+guards every write by exact `agent-<uuid>` name
+(`apps/backend/src/agents/volumes.ts`), `orphan` keeps the agent label, and
+the admin shared-volume delete removes only a registry row. The database's
+and the gateway's PVCs are now unreachable for the console ServiceAccount
+even with a compromised console, and admins, operators and the gateway's
+controllers are untouched (the policy matches only that one ServiceAccount).
+Residuals: namespace-wide `get` (PVC metadata remains readable — dynamic
+agent names plus the shared-volume registration cannot be name-scoped, and
+`list` stays ungranted), and a PVC written by this ServiceAccount outside
+the backend's shape would be refused (there is no such path). A CEL type
+error does not fail the install — the policy is stored and enforced
+(`failurePolicy: Fail`), so the operator reads back
+`status.typeChecking.expressionWarnings` after every install/upgrade and,
+if it is non-empty, corrects the expression or removes the two objects
+before re-installing (`docs/architecture/deployment.md`, § Console
+release — `console`, subsection "PVC write boundary — read back the type
+check").
+Invariants 2, 4 and 8 are unaffected: per-sandbox filesystem policies,
+authentication and backend authorization are untouched, and the guard is
+defence in depth behind them.

@@ -1,0 +1,102 @@
+{{- if .Values.maasProxy.enabled }}
+{{- /* #230 (M19-b) — the opt-in MaaS Anthropic translating proxy: a second
+       Deployment of the SAME image whose entrypoint is
+       `apps/backend/dist/maas-proxy.js` (shipped by the console image's
+       wholesale `COPY apps/backend/dist`). It serves only `GET /health`
+       (kubelet probes, outside the Route's /maas prefix) and
+       `POST /maas/v1/messages`; every other method/path is answered by the
+       proxy itself, never forwarded. No DB, no gateway, no ServiceAccount
+       token, no SPA. Rendered only when `maasProxy.enabled=true`: the
+       default object set stays byte-identical (CONTRIBUTING § Quality
+       gate). */}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agents-jukebox.maasProxy.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "maas-proxy") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "maas-proxy") | nindent 8 }}
+      # Same rollout trick as the console (console-deployment.yaml:38-44):
+      # the quay tags are mutable, so an unchanged template would never
+      # reschedule the pods after a same-tag rebuild.
+      annotations:
+        agents-jukebox.io/deploy-rollout: {{ randAlphaNum 8 | quote }}
+    spec:
+      # The proxy talks to MaaS only — no Kubernetes API access.
+      automountServiceAccountToken: false
+      # Must exceed SHUTDOWN_GRACE_MS (30 s default) + margin: the kubelet
+      # SIGKILLs the container when the total grace expires
+      # (console-deployment.yaml:50-53).
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: maas-proxy
+          # The console image verbatim (same tag/digest expression).
+          image: "{{ .Values.console.image.repository }}:{{ required "console.image.tag is required" .Values.console.image.tag }}{{- if .Values.console.image.digest }}@{{ .Values.console.image.digest }}{{- end }}"
+          imagePullPolicy: Always
+          command: ["node", "apps/backend/dist/maas-proxy.js"]
+          # Restricted-v2 requirements, identical to the console container
+          # (values.yaml console.containerSecurityContext) plus a read-only
+          # root filesystem: the proxy writes nothing to disk — logs go to
+          # stdout and there is no DB, cache or SPA dir (review D). deepCopy
+          # so the merge cannot mutate the console's map for any later
+          # template in the same render.
+          securityContext:
+            {{- toYaml (mergeOverwrite (deepCopy .Values.console.containerSecurityContext) (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
+          env:
+            - name: PORT
+              value: {{ .Values.maasProxy.port | quote }}
+            # The fixed upstream: the MaaS OpenAI-compatible base, which the
+            # proxy calls as `{UPSTREAM_BASE_URL}/messages`. The key is
+            # required only when the proxy is on — an install that never
+            # enables the proxy keeps rendering without it.
+            - name: UPSTREAM_BASE_URL
+              value: {{ required "sharedEnv.data.JUKEBOX_LLM_BASE_URL is required when maasProxy.enabled=true (the proxy's upstream)" ((.Values.sharedEnv.data | default dict).JUKEBOX_LLM_BASE_URL) | quote }}
+            - name: LOG_LEVEL
+              value: {{ .Values.console.logLevel | quote }}
+            - name: MAAS_PROXY_MAX_BODY_BYTES
+              value: {{ .Values.maasProxy.bodyLimitBytes | int | quote }}
+            - name: MAAS_PROXY_UPSTREAM_TIMEOUT_MS
+              value: {{ .Values.maasProxy.upstreamTimeoutMs | int | quote }}
+            # Review round 2 — the whole-request receive deadline: a stalled
+            # upload is closed and its in-flight slot freed.
+            - name: MAAS_PROXY_REQUEST_TIMEOUT_MS
+              value: {{ .Values.maasProxy.requestTimeoutMs | int | quote }}
+            # Review A — the public Route's concurrency bound; the proxy
+            # answers 429 retry-after: 1 above it, before reading the body.
+            - name: MAAS_PROXY_MAX_INFLIGHT
+              value: {{ .Values.maasProxy.maxInflight | int | quote }}
+            # #180: nil-safe like the console's (console-deployment.yaml):
+            # a release predating this key renders nothing, so the proxy's
+            # compiled-in default (30000) applies.
+            {{- $shutdown := .Values.shutdown | default dict }}
+            {{- if not (kindIs "invalid" $shutdown.graceMs) }}
+            - name: SHUTDOWN_GRACE_MS
+              value: {{ $shutdown.graceMs | int | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.maasProxy.port }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            timeoutSeconds: 5
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.maasProxy.resources | nindent 12 }}
+{{- end }}

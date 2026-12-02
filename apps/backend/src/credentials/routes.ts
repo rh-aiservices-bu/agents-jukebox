@@ -15,13 +15,8 @@
 
 import { randomUUID } from 'node:crypto';
 
-import {
-  type AgentCredential,
-  type Harness,
-  type HarnessCatalogEntry,
-  parseProfileTemplate,
-} from '@agents-jukebox/shared';
-import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AgentCredential, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import {
   AGENT_BUSY,
@@ -29,31 +24,31 @@ import {
   type AgentErrorBody,
   agentError,
   type LoadAgentForUser,
+  routeErrorHandlerFor,
 } from '../agents/access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from '../agents/agent-lock.js';
-import type { GatewayClient, ProfileInit } from '../gateway/client.js';
-import { errorCode } from '../gateway/client.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
+import type { GatewayClient, ProfileLive } from '../gateway/client.js';
+import { profileContentEquals } from '../ops/profiles.js';
 import { adminCeilingAllows } from '../policy/network.js';
 import {
   type CeilingState,
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
-import {
-  applyProfileTemplate,
-  credentialProviderName,
-  generateCredentialProfile,
-  type ProfileTemplateInputs,
-} from './profiles.js';
+import { credentialProviderName, regenerateCredentialProfile } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
+import { type TeardownStep, teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
 
 export interface CredentialGateway {
   importPlatformProfiles: GatewayClient['importPlatformProfiles'];
+  listPlatformProfiles: GatewayClient['listPlatformProfiles'];
   createProvider: GatewayClient['createProvider'];
   deleteProvider: GatewayClient['deleteProvider'];
   deleteProviderProfile: GatewayClient['deleteProviderProfile'];
+  detachSandboxProvider: GatewayClient['detachSandboxProvider'];
 }
 
 export interface CredentialRouteDeps {
@@ -91,6 +86,12 @@ export interface CredentialRouteDeps {
   // `networkGlobalAllow` precedent): a forgotten wiring compiles nowhere.
   // 0 = the cap is disabled (the limits.ts 0-semantics).
   credentialMaxPerAgent: number;
+  // #302 — the endpoint path a relayed credential's profile grants for one
+  // harness, derived from the deployment's MaaS Anthropic base
+  // (`relayEndpointPath`). Optional: absent = `/v1/**`, the pre-#302
+  // composition (DB-free test apps). Production wires it from the
+  // shared-env ConfigMap read at boot.
+  endpointPathFor?: (harness: Harness) => string;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -134,40 +135,20 @@ const CREDENTIAL_LIMIT_REACHED: AgentErrorBody = agentError(
 // literal beside the other constants.
 const CREDENTIAL_HOST_REFUSED_CODE = 'credential_host_refused';
 
-function credentialRouteErrorHandler(
-  err: FastifyError,
-  req: FastifyRequest,
-  reply: FastifyReply,
-): void {
-  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
-    reply.code(err.statusCode).send(INVALID_BODY);
-    return;
-  }
-  req.log.error({ err }, 'credential route failed');
-  reply.code(500).send(agentError('internal', 'internal error'));
-}
+// #248 — the step names the failed leg; the union makes the map exhaustive
+// (a fourth step is a compile error, not a silently mislabelled log line).
+const DELETE_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
+  detach: 'agent credential delete failed: the provider could not be detached from the sandbox',
+  provider: 'agent credential delete failed: the provider could not be deleted',
+  profile: 'agent credential delete failed: the provider profile could not be deleted',
+};
+const COMPENSATION_TEARDOWN_MESSAGES: Record<TeardownStep, string> = {
+  detach: 'agent credential create compensated: provider detach failed',
+  provider: 'agent credential create compensated: provider delete failed',
+  profile: 'agent credential create compensated: provider profile delete failed',
+};
 
-/** The 9.4 profile-template merge: re-validate the stored template (defence
- *  in depth — the admin write path already enforced the allow-list) and use
- *  it as the profile base; an invalid stored template is ignored with a
- *  warn (field paths only, never a value) so the catalog can never block a
- *  credential create. */
-function profileWithTemplate(
-  req: FastifyRequest,
-  base: ProfileInit,
-  template: unknown,
-  inputs: ProfileTemplateInputs,
-): ProfileInit {
-  const parsed = parseProfileTemplate(template);
-  if (!parsed.ok) {
-    req.log.warn(
-      { reason: parsed.message },
-      'agent credential: harness profile template ignored (it failed validation)',
-    );
-    return base;
-  }
-  return applyProfileTemplate(base, parsed.value, inputs);
-}
+const credentialRouteErrorHandler = routeErrorHandlerFor('credential', INVALID_BODY);
 
 export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialRouteDeps): void {
   const {
@@ -180,6 +161,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     networkGlobalAllow,
     networkCeiling,
     credentialMaxPerAgent,
+    endpointPathFor,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
   // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
@@ -197,7 +179,52 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
         return reply.code(lookup.status).send(lookup.body);
       }
       const rows = await store.list(req.params.id);
-      return reply.code(200).send(rows);
+      if (rows.length === 0) {
+        return reply.code(200).send(rows); // no gateway call for zero credentials
+      }
+      // #191 — the derived needs-re-entry marker. One platform-profile list per
+      // non-empty read; never a stored column and never a 500: a failed read
+      // answers the reference rows UNMARKED (one warn) and the next successful
+      // list corrects the marker.
+      try {
+        const live = await gateway.listPlatformProfiles();
+        const harnessRow = await getHarness?.(lookup.agent.harness);
+        if (harnessRow === undefined) {
+          // No catalog row (or a DB-free app): a null template could fabricate
+          // a false marker, so the field is omitted.
+          req.log.warn(
+            { agentId: req.params.id, harness: lookup.agent.harness },
+            'agent credentials: needsReEntry derivation skipped (no harness catalog row)',
+          );
+          return reply.code(200).send(rows);
+        }
+        const profileTemplate = harnessRow.profileTemplate ?? null;
+        const liveById = new Map<string, ProfileLive>(live.map((profile) => [profile.id, profile]));
+        const marked = rows.map((row) => {
+          const desired = regenerateCredentialProfile({
+            harness: lookup.agent.harness,
+            providerName: credentialProviderName(row.id), // AgentCredential carries no providerName
+            credentialName: row.name,
+            envVar: row.envVar,
+            hosts: row.hosts,
+            profileTemplate,
+            endpointPath: endpointPathFor?.(lookup.agent.harness),
+          });
+          const liveProfile = liveById.get(desired.profile.id);
+          return {
+            ...row,
+            needsReEntry:
+              liveProfile === undefined || !profileContentEquals(liveProfile, desired.profile),
+          };
+        });
+        return reply.code(200).send(marked);
+      } catch (err) {
+        req.log.warn(
+          { agentId: req.params.id, err },
+          'agent credentials: needsReEntry derivation skipped (profile read or harness catalog lookup failed)',
+        );
+        return reply.code(200).send(rows);
+      }
     },
   );
 
@@ -302,28 +329,29 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               }
               throw err;
             }
-            const baseProfile = generateCredentialProfile({
+            // #191 — one composition for create, refresh and the list marker.
+            // #90 (9.4): a stored catalog profile template is the base; the
+            // request's env var and hosts still drive the credential entry and
+            // the endpoint list (applyProfileTemplate).
+            const harnessRow = await getHarness?.(lookup.agent.harness);
+            const regenerated = regenerateCredentialProfile({
               harness: lookup.agent.harness,
               providerName,
               credentialName: fields.name,
               envVar: fields.envVar,
               hosts: fields.hosts,
+              profileTemplate: harnessRow?.profileTemplate ?? null,
+              endpointPath: endpointPathFor?.(lookup.agent.harness),
             });
-            // #90 (9.4): the harness catalog's profile template, when set, is the
-            // profile base — the request's env var and hosts still drive the
-            // credential entry and the endpoint list (applyProfileTemplate).
-            const harnessRow = await getHarness?.(lookup.agent.harness);
-            const profile =
-              harnessRow?.profileTemplate == null
-                ? baseProfile
-                : profileWithTemplate(req, baseProfile, harnessRow.profileTemplate, {
-                    providerName,
-                    envVar: fields.envVar,
-                    hosts: fields.hosts,
-                  });
+            if (regenerated.templateIgnored) {
+              req.log.warn(
+                { reason: regenerated.reason },
+                'agent credential: harness profile template ignored (it failed validation)',
+              );
+            }
             try {
               const imported = await gateway.importPlatformProfiles([
-                { profile, source: 'console' },
+                { profile: regenerated.profile, source: 'console' },
               ]);
               const failed = imported.diagnostics.some((d) => d.severity === 'error');
               if (failed) {
@@ -350,16 +378,13 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             }
             // Always bumps (#85 § Design 4) — restartRequired becomes true.
             await bumpConfigVersion(req.params.id);
-            req.log.info(
-              {
-                agentId: req.params.id,
-                credentialName: fields.name,
-                providerName,
-                envVar: fields.envVar,
-                hostCount: fields.hosts.length,
-              },
-              'agent credential created',
-            );
+            auditWrite(req, AUDIT_EVENTS.credentialCreate, {
+              agentId: req.params.id,
+              credentialName: fields.name,
+              providerName,
+              envVar: fields.envVar,
+              hostCount: fields.hosts.length,
+            });
             return reply.code(201).send(row);
           } finally {
             release();
@@ -374,10 +399,18 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     },
   );
 
-  // 3. Delete — owner/admin only (requireOwner: true). Provider → profile →
-  // row: the row is deleted LAST, so any failure leaves it, every DELETE is
-  // retryable and partial gateway state is always reachable (ADR-012
-  // § Design 6, the DELETE invariant).
+  // 3. Delete — owner/admin only (requireOwner: true). Detach → provider →
+  // profile → row: the row is deleted LAST, so any failure leaves it, every
+  // DELETE is retryable and partial gateway state is always reachable
+  // (ADR-012 § Design 6, the DELETE invariant).
+  //
+  // #235 — the DELETE joins the same per-agent lock as the credential POST
+  // (#176): authorization stays before the acquisition (ADR-011 order), and
+  // the row read moves inside it, so a DELETE can no longer land between a
+  // create's row insert and its provider create (the orphaned provider that
+  // held the relayed secret with no row). A delete queued past the bound
+  // answers the shipped 409 `agent_busy` and its closure is cancelled — it
+  // wrote nothing, so a retry starts fresh.
   app.delete<{ Params: { id: string; credId: string } }>(
     '/api/agents/:id/credentials/:credId',
     { errorHandler: credentialRouteErrorHandler },
@@ -386,50 +419,70 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const existing = await store.get(req.params.id, req.params.credId);
-      // One constant body for "unknown" and "another agent's credential".
-      if (existing === undefined) {
-        return reply.code(404).send(CREDENTIAL_NOT_FOUND);
-      }
-      const providerName = credentialProviderName(existing.id);
       try {
-        await gateway.deleteProvider(providerName);
+        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+          // #235 — liveness only, NOT an auth re-run (the #176 shape above):
+          // a queued delete must not touch an agent whose own DELETE already
+          // released the gateway state.
+          if (!(await agentExists(req.params.id))) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          // #235 — the race's whole window: a credential POST holds this key
+          // from its row insert to its 201, so this read can only see a
+          // completed credential.
+          const existing = await store.get(req.params.id, req.params.credId);
+          // One constant body for "unknown" and "another agent's credential".
+          if (existing === undefined) {
+            return reply.code(404).send(CREDENTIAL_NOT_FOUND);
+          }
+          const providerName = credentialProviderName(existing.id);
+          const failures = await teardownCredentialProvider(gateway, providerName, {
+            sandboxName: lookup.agent.sandboxName,
+          });
+          if (failures.length > 0) {
+            for (const failure of failures) {
+              req.log.error(
+                {
+                  agentId: req.params.id,
+                  providerName,
+                  step: failure.step,
+                  code: failure.code,
+                },
+                DELETE_TEARDOWN_MESSAGES[failure.step],
+              );
+            }
+            return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
+          }
+          const deleted = await store.delete(req.params.id, existing.id);
+          if (!deleted) {
+            // Vanished after this handler's read (a concurrent DELETE in the
+            // cross-pod rollout window, #179): the gateway state is gone
+            // either way; answer 404 with the same body.
+            return reply.code(404).send(CREDENTIAL_NOT_FOUND);
+          }
+          await bumpConfigVersion(req.params.id);
+          auditWrite(req, AUDIT_EVENTS.credentialDelete, {
+            agentId: req.params.id,
+            credentialName: existing.name,
+            providerName,
+          });
+          return reply.code(204).send();
+        });
       } catch (err) {
-        req.log.error(
-          { agentId: req.params.id, providerName, code: errorCode(err) },
-          'agent credential delete failed: the provider could not be deleted',
-        );
-        return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
+        }
+        throw err;
       }
-      try {
-        await gateway.deleteProviderProfile(providerName);
-      } catch (err) {
-        req.log.error(
-          { agentId: req.params.id, providerName, code: errorCode(err) },
-          'agent credential delete failed: the provider profile could not be deleted',
-        );
-        return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
-      }
-      const deleted = await store.delete(req.params.id, existing.id);
-      if (!deleted) {
-        // Vanished between lookup and delete (a concurrent DELETE): the
-        // gateway state is gone either way; answer 404 with the same body.
-        return reply.code(404).send(CREDENTIAL_NOT_FOUND);
-      }
-      await bumpConfigVersion(req.params.id);
-      req.log.info(
-        { agentId: req.params.id, credentialName: existing.name, providerName },
-        'agent credential deleted',
-      );
-      return reply.code(204).send();
     },
   );
 }
 
 // Compensation order (ADR-012 § Design 6 step 8): provider → profile → row;
-// each step logged separately (provider name only, never the value), and a
-// failing compensation is an `error` log line naming what is left over —
-// the response is still 502 with the fixed body.
+// each failing step logged separately (provider name only, never the value),
+// and a failing compensation is an `error` log line naming what is left over —
+// the response is still 502 with the fixed body. Runs inside the POST's held
+// lock, so the teardown helper must never acquire it (#235, agent-lock.ts).
 async function compensate(
   store: CredentialStore,
   gateway: CredentialGateway,
@@ -438,20 +491,13 @@ async function compensate(
   providerName: string,
   credentialId: string,
 ): Promise<void> {
-  try {
-    await gateway.deleteProvider(providerName);
-  } catch (err) {
+  const failures = await teardownCredentialProvider(gateway, providerName, {
+    continueOnFailure: true,
+  });
+  for (const failure of failures) {
     req.log.error(
-      { agentId, providerName, code: errorCode(err) },
-      'agent credential create compensated: provider delete failed',
-    );
-  }
-  try {
-    await gateway.deleteProviderProfile(providerName);
-  } catch (err) {
-    req.log.error(
-      { agentId, providerName, code: errorCode(err) },
-      'agent credential create compensated: provider profile delete failed',
+      { agentId, providerName, step: failure.step, code: failure.code },
+      COMPENSATION_TEARDOWN_MESSAGES[failure.step],
     );
   }
   try {

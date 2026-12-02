@@ -8,6 +8,966 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-02
+
+The Phase 4 release: identity/session security with PostgreSQL-backed `/term`
+tickets (M16), administration depth and the structured audit trail (M17),
+console UX correctness (M18), OpenShell 0.1.11 with harness depth — the MaaS
+translating proxy, exposed web-UI services, the cxbox/ccbox fixes (M19-a,
+M19-b) — hardening (M19-c) and the release gate (M20). Live-verified on the
+dev cluster except where an entry says otherwise; the policy advisor's
+in-sandbox guide files (#335) and the ompbox grammar pre-bake (#117) remain
+tracked.
+
+### Added
+
+- feat: `POST /maas/v1/responses` on the opt-in translating proxy agent
+  (#125, M19-b) — the stateless **Responses ↔ chat-completions** translator
+  codex 0.172 needs since it dropped `wire_api="chat"`. One Responses
+  request is translated into one `/v1/chat/completions` request against the
+  same fixed upstream (roles, tool calls/outputs, function and freeform
+  tools, `tool_choice`, the sampling caps and a JSON-schema `text.format`;
+  reasoning/web-search/namespace/state options are dropped and counted, a
+  malformed body answers 400 locally, `stream:false` and
+  `previous_response_id` are local 400s), and the chat SSE stream is
+  reassembled as Responses SSE: item-added/text deltas, one
+  `output_item.done` per message/tool call with `output_index` and
+  monotonic `sequence_number`, and **exactly one** terminal event
+  (`completed`/`incomplete`/`failed`) even when the upstream closes with no
+  finish reason — the missing terminal was the #125 hang; an empty turn the
+  upstream explicitly terminated (`[DONE]`/`finish_reason`) completes with
+  one empty message item. Stream caps (4 MiB text, 128 tool calls, 1 MiB
+  arguments) and a 60 s upstream-idle bound (under the Route's 300 s) fail
+  the turn with the proxy's own `response.failed`; non-2xx upstreams are
+  relayed verbatim (id headers only when the value is a plain id); client
+  aborts never write after destroy. cxbox's shim now prefers
+  `JUKEBOX_ANTHROPIC_BASE_URL` for codex's `base_url` and its
+  relayed-credential path follows it to `/maas/v1/**` when the proxy is
+  enabled, exactly like ccbox (#302). No new dependency, no chart value, no
+  state. Live: a cxbox tool-call turn (`uname -s` → `Linux`) completes
+  through the proxy on the 0.1.11 dev cluster (2026-12-02, one streamed
+  `POST /maas/v1/responses` 200 with one tool call).
+- feat: web-UI harnesses are exposed through the console's own reverse
+  proxy (#113, M19-b) — a catalog row's `exposedPort` + `serviceName` makes
+  the agent page offer **Open app** at `/apps/<agentId>/` (new tab,
+  `noopener noreferrer`), served under the Keycloak session by a new
+  `/apps/:agentId/*` surface (HTTP + websockets) that authorizes per request
+  through the agent matrix (strangers get the indistinguishable 404),
+  checks the cached status sweep before resolving an endpoint
+  (`409 agent_not_running`, no dial), proxies only an endpoint whose
+  `sandboxId` is the agent-labelled sandbox's, and never forwards the
+  session cookie (every app `Set-Cookie` is forced into the agent prefix).
+  The exposure itself rides the create (the request's top-level
+  `serviceExposures`, numeric proto STRIP) and is re-adopted on start; the
+  endpoint is never deleted by the console. No new dependency, no DB
+  migration, no chart value. The
+  app shares the console origin — an accepted known limitation recorded in
+  the ADR-012 amendment — and the transport is the third ADR-015 audit
+  exemption (coverage test widened to every unsafe console route, 31 rows).
+
+- security: the console now sends `Content-Security-Policy` (console-scoped:
+  `script-src 'self'`; `'unsafe-inline'` only for styles, which xterm's
+  runtime `<style>` injection and the inline style attributes require;
+  same-origin `connect-src` for `/api` and the `/term` websocket),
+  `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and
+  `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and
+  the unified 404 — through one app-wide Fastify `onSend` hook
+  (`apps/backend/src/security-headers.ts`, no new dependency, no nonce, no
+  report endpoint), and the console Route sets
+  `haproxy.router.openshift.io/hsts_header: max-age=31536000` at the edge
+  (no `includeSubDomains`/`preload`: cluster-assigned host, irreversible
+  preload). The CSP is console-scoped so #113's proxied harness UI can be
+  scoped per path instead of widening this one. Live: the SPA and terminal
+  render with zero CSP violations in both themes (2026-12-01; #266, M19-c).
+- feat: ccbox presence gains `done`/`error` through two explicitly
+  heuristic manifest rules (#229, M19-b) — `heuristic_turn_done` (bottom
+  5 lines: claude's `<spinner> <verb> for <time> · done <time>` status
+  line) and `heuristic_turn_error` (bottom 15: the `● API Error: <code>`
+  block), because claude 2.1.303 emits no OSC 7501 state frames and would
+  otherwise never reach a completed-turn word (the done toast and the
+  `Done, unseen` marker stay dead for claude agents). The manifest-state
+  vocabulary and cross-pane severity widen to `done`/`error` (`blocked >
+  working > error > done > idle > unknown`), both rules sit below every
+  working/blocked rule, a heuristic word is not sticky (it refreshes while
+  the line is on screen and ages at the volatile window), and the pack
+  records the repo-local herdr deviation (version `2026.11.30.1`, notes).
+  Live: rows B/C pass on a real ccbox turn — presence `idle → working →
+  done`, the `Done` pill, and `done → idle` after `/clear` (2026-12-01).
+- feat: the opt-in MaaS Anthropic translating proxy (#230, M19-b) — a
+  second Deployment of the console image (`apps/backend/dist/maas-proxy.js`,
+  no Dockerfile change) that serves exactly `GET /health` and
+  `POST /maas/v1/messages`: it hoists every inline `role:"system"` message
+  entry into the top-level `system` field vLLM's Anthropic-compatible route
+  accepts (#227) and forwards the original bytes unchanged when nothing is
+  hoisted (a byte-identical no-op). The supervisor-substituted bearer is
+  inspected only for the `Bearer` scheme prefix (any other scheme answers
+  a local 401), then forwarded verbatim — never decoded, logged, stored or
+  cached. Concurrent requests are bounded by `maasProxy.maxInflight`
+  (default 32): above it the proxy answers 429 `retry-after: 1` before
+  reading the body and never calls the upstream, and a request still
+  uploading after `maasProxy.requestTimeoutMs` (default 120000) is closed
+  and its slot freed, so a stalled upload cannot hold a slot forever. A
+  non-POST carrying an unregistered `content-type` answers 405
+  `allow: POST` (415 for POST) instead of a 500. Malformed
+  bodies answer 400 locally with no upstream call, and an upstream 3xx is
+  refused with the proxy's own 502. `maasProxy.enabled=false` by default,
+  so the rendered object set is unchanged; the optional
+  `JUKEBOX_ANTHROPIC_BASE_URL` shared-env key (computed from
+  `maasProxy.host`) drives ccbox's `ANTHROPIC_BASE_URL` only and requires
+  the `JUKEBOX_LLM_*` pair. Live: a real ccbox turn through the proxy
+  completes (`TURN-OK`, 2026-12-01) and the cxbox tool-call turn passes
+  (2026-12-02); the proxy's broader live matrix was not run as a set.
+- infrastructure: the `maasProxy` chart surface and dev-install wiring
+  (#230, M19-b) — `maasProxy.*` values (Deployment/Service/edge Route
+  `<release>-maas-proxy` with the 63-char name bound, the Route's
+  `spec.host` from `maasProxy.host`, the console securityContext plus
+  `readOnlyRootFilesystem: true`, `maxInflight`/`MAAS_PROXY_MAX_INFLIGHT`,
+  `requestTimeoutMs`/`MAAS_PROXY_REQUEST_TIMEOUT_MS`,
+  and render guards: a hand-set `JUKEBOX_ANTHROPIC_BASE_URL` or a missing
+  `sharedEnv.data.JUKEBOX_LLM_BASE_URL` fail loud), the
+  `MAAS_PROXY_ENABLED`/`MAAS_PROXY_HOST` params, `step_console` waiting for
+  the proxy Deployment and an `Admitted` Route when enabled, the ccbox
+  profile rewrite to `<proxy-host>` + `/maas/v1/**` when enabled, and the
+  docs (`overview.md` § Inference wiring, `deployment.md` § MaaS Anthropic
+  proxy, `providers.md` § 4, ADR-006/ADR-012 dated amendments).
+  `lessons.md` records the live facts from the proxy turns (2026-12-01/02).
+- docs: the `v0.1.11-pre.2` scratch probe result (#295) — the prerelease
+  fails **identically** to 0.1.10 on the 5.14 kernel (same
+  `rustix …/auxv.rs:269` panic, `EIO` on an allowed host and on
+  `policy.local`, no `/etc/openshell`, no draft chunk); its broker and
+  identity code is byte-identical to 0.1.10, so it is not the fix.
+  Upstream #6069 carries the confirmation.
+- docs: the #295 egress preflight and known-limit note — `AGENTS.md`
+  § Verification now requires the egress preflight before any live row
+  that claims network works, and `deployment.md` gains § Sandbox egress:
+  on OpenShell 0.1.10 with a node kernel < 6.4 no sandbox can open an
+  outbound TCP connection (rustix auxv panic → `EIO` on an allowed host
+  and on `policy.local`), with the probe commands and the root-cause
+  chain (upstream c944adf5 / #5251 calling `clock_ticks_per_second`;
+  `v0.1.11-pre.2` ships the same code). Filed upstream as
+  ai-openshell/openshell#6069.
+- docs: the #283 reality-check spike (`spikes/S17-policy-advisor-0.1.10.md`)
+  — the policy-advisor surface cannot be enabled on this cluster on
+  OpenShell 0.1.10: no chart key exists (the setting is the only switch),
+  the guide is installed only on a false→true settings transition and then
+  into the separate, read-only-rootfs supervisor pod (upstream #3698,
+  closed `not_planned`), and every mediated sandbox `connect()` panics the
+  0.1.10 network broker on the node's 5.14 kernel and fails `EIO`, so
+  `policy.local`, allowed egress and draft chunks are all unreachable
+  (RFC-0012 regression vs 0.1.5; upstream #5231/#5179 open). `lessons.md`
+  gains the dated 0.1.10 facts; #249 and #112 stay blocked (#283).
+- docs: the M19-a wrap-up sync — `status.md` rewritten for the
+  branch-complete milestone (the six merged issue rows, the checkpoint-1
+  live evidence, #283 blocking #249/#112, #282, the next steps and the
+  debt); `lessons.md` gains the 0.1.10 advisor-absent fact (#283), the
+  device-login/gateway-restart fact, the admin-group mapper fact (#282),
+  the admission-default qualifiers and corrected `gateway/client.ts`
+  line citations; `api.md`'s 0.1.5 probe verdicts are marked not
+  re-verified on 0.1.10; `deployment.md` marks the sandbox runtime image
+  as the chart's built-in default, not an observation; ADR-007 (console
+  client mode), ADR-008 (SDK scoping) and ADR-009 (defaults) carry
+  dated corrections; `overview.md`, `apps/backend/AGENTS.md` and
+  `agent-profile.md` gain the `kube/` module and the accurate
+  SDK-import rule; the boundary-reviewer agent and the CLI runbook
+  (`providers.md`) are corrected (M19-a wrap-up sync).
+- infrastructure: `infra/dev-install` can make the console OIDC client
+  confidential (`CONSOLE_CLIENT_CONFIDENTIAL=true`, opt-in, default
+  `false`), so the backend's `client_secret_basic` reserved-character path
+  can be exercised against a real Keycloak instead of only in unit tests
+  (the flag-on live rows then passed: byte-equal secret, SPA login with
+  admin, idempotent re-run). The
+  `realm` step flips `agents-jukebox-console` to `publicClient: false` at
+  reconcile time (the tracked realm template keeps the public default),
+  then reads the secret Keycloak generated for it (`GET
+  /clients/{id}/client-secret`) and creates or patches Secret
+  `agents-jukebox-console-client`/`client-secret` — only when the value
+  differs, rotated once with `POST` if the read is empty, by pipe and
+  never printed or stored outside the Secret — so a re-run changes
+  nothing and a Credentials-tab *Regenerate* is picked up by
+  `install.sh realm`; the `console` step then renders the conditional
+  `console.auth.clientSecret` block and `verify` asserts the confidential
+  state secret-free. `params.env.example`, `infra/dev-install/README.md`,
+  `infra/dev-install/providers.md` and the deployment/Keycloak
+  configuration docs document the flag, the `realm`-before-`console`
+  order, the recovery path and the CLI client-auth consequence; flag-off
+  installs render exactly as before (#255, M19-a).
+- docs: the two ratified ADR amendments are written — ADR-012 records that
+  the console never enables or pre-flights gateway credential admission
+  (#212: create-legs-only `502 credential_rule_l4_only` on both gateway
+  message clauses, fixed copy, gateway text log-only, no escape hatch or
+  probe, the operator remedy in `deployment.md`) and ADR-013 records the
+  single theme source (`useTheme()` in `App`, `ThemeContext`'s
+  non-throwing `'light'` default, `readTerminalTheme()` at flip time,
+  in-place `term.options.theme`); `status.md` marks both ratified.
+- docs: `status.md` rewritten for M18 — the milestone's nine issue rows,
+  its gate and browser/live evidence, the M18 live rows added to the #268
+  release gate, the residuals and the owner actions; `overview.md` now
+  states the delivered terminal theming (#260), the banner/reconnect split
+  (#159), the agent page's store-truth probe (#187) and the clean
+  sharing-draft rule (#137); `overall-plan.md`'s M18 row and Phase 4
+  naming match the milestone split, and `lessons.md` gains the Helm 4
+  lint and gateway L4-only credential facts (M18 wrap-up sync).
+- docs: `status.md` and `overall-plan.md` now match the 2026-11-27 project
+  audit — M18, M19-a/b/c and M20 with their issue sets, #249 (M19-a) and
+  #112/#113 shipping in 0.6.0, the M16/M17 live rows as the #268 release
+  gate, the #269 back-merge and the #270 checklist, the #271 multi-replica
+  tracker, and the closed #188/#160; PR #33's S10 spike landed as PR #272
+  (#267 item 1).
+- administration: the harness catalog can add (re-create a missing key) and
+  delete rows from the UI; the create modal offers only the fixed five keys
+  with no catalog row, and the delete confirmation surfaces the
+  `harness_in_use` refusal plus the boot-seed semantics (#199, M17).
+- audit trail: every unsafe `/api` route emits exactly one structured
+  `audit` line on its success path, after its mutation commits — 25 events,
+  two exemptions (`/api/auth/logout`, `/term` ticket mint; the two agent
+  routes that commit and then answer 502 before their success path
+  emitted nothing at M17 — #263 adds their failure lines in M18), the
+  acting user bound on the request's child logger by the
+  auth gate (`actor`, `actorName`, `admin`);
+  `harnesses.updated_by` (migration `017`) exposed as `updatedBy` on the
+  admin list and shown on the catalog card; a route↔event coverage test
+  keeps the vocabulary total (#194, M17).
+- docs: spike S10 — Omnigent gap analysis
+  (`docs/project/spikes/S10-omnigent-gap-analysis.md`), a desk spike recorded
+  on 2026-10-12 with the build-vs-adopt verdict (pursue, don't adopt). It had
+  sat on PR #33 since then; only the spike document is landed, and
+  `overall-plan.md` now links to it.
+- chart: optional private CA for an external PostgreSQL (#107, M16). Set
+  `postgresql.caSecret.name` (and `.key`, default `ca.crt`) to an existing
+  Secret holding the CA that signs the database server certificate; the
+  console mounts exactly that key read-only at
+  `/etc/agents-jukebox-postgresql-ca` and exports
+  `NODE_EXTRA_CA_CERTS=/etc/agents-jukebox-postgresql-ca/<key>`, so
+  `sslmode=verify-full` works against a private-CA database. Off when unset;
+  the in-cluster, TLS-less path is unchanged. `NODE_EXTRA_CA_CERTS` is
+  process-global — the CA also anchors the console's Keycloak HTTPS (token,
+  JWKS); the gateway connection pins its own CA — and a rotated CA needs a
+  documented console rollout restart (`docs/architecture/deployment.md` §
+  PostgreSQL). Dev-install reads `POSTGRESQL_CA_SECRET` /
+  `POSTGRESQL_CA_SECRET_KEY` from the params file because
+  `helm upgrade --install --reset-values` erases a manual `--set`; a name or
+  key the YAML 1.1 values loader would read as a boolean (`on`, `no`, `y`, …)
+  is refused, and the generated values file double-quotes both scalars.
+- credentials: relayed credential platform profiles are no longer frozen at
+  creation (#191, M15). An admin `profileTemplate` PUT for a harness
+  re-generates and pushes every existing credential profile of that harness
+  in the same request (content compare; `updatePlatformProfile` with the live
+  `resourceVersion`; import only when the live profile is missing; the PUT
+  still answers the stored catalog row and never a report), a new
+  `ops/cli.js credential-profiles` command converges `HARNESS_BINARIES` drift
+  after a console upgrade (ids/counts only, exit 1 on failures, no
+  stdin/flags, never wired into startup), and `GET
+  /api/agents/:id/credentials` gains a derived `needsReEntry` boolean (also
+  `AgentCredential` in `packages/shared`) rendered as a "Profile out of date"
+  label: `true` means the live profile no longer matches the current
+  composition (drifted or missing) and the user must replace the credential to
+  re-enter its value. No stored column, no migration; a failed refresh is an
+  id-only log line plus the marker, never `restartRequired` alone.
+- agents: kept volumes (`DELETE /api/agents/:id?deleteData=false`) are now
+  bounded, visible and reclaimable (#143, M15). A keep-data delete is
+  refused with `409 kept_volume_limit_reached` when the agent OWNER
+  already keeps `maxKeptVolumesPerUser` volumes (default 5, `0` = no
+  bound; admins exempt for their own agents) — checked inside the delete's
+  lock BEFORE anything is destroyed, so a refusal leaves the sandbox, the
+  credentials, the PVC and the agent row untouched. An accepted delete
+  records the kept PVC in a new `agent_kept_volumes` ledger (migration
+  `014`, no foreign keys — the row outlives the agent) after the orphan
+  PATCH and before the row delete; a ledger failure is a 500 with the
+  agent row intact and a retried delete converges. The bound is the third
+  column on the `quotas` singleton (`AGENT_MAX_KEPT_VOLUMES_PER_USER` /
+  `agentLimits.maxKeptVolumesPerUser` are its boot seed/fallback), so an
+  administrator adjusts it at runtime in Administration → Quotas. New
+  routes: `GET /api/kept-volumes` (the caller's own rows),
+  `DELETE /api/kept-volumes/:pvcName` (owner or admin, one PVC by name —
+  the console Role still has no PVC `list`; unknown/not-yours/malformed
+  are one byte-identical 404) and `GET /api/admin/kept-volumes`
+  (`requireAdmin`, `?limit=` + `truncated`). The Agents page gains a
+  *Kept volumes* panel with a confirm-and-purge modal (a 404 means
+  already purged), Administration gains the cross-owner list, the Quotas
+  form a third field, and the delete modal's stale "volumes arrive in 8.3"
+  copy is replaced by what keeping the data actually does (including a
+  purged-out-of-band stale row and the concurrency residual, both
+  documented in ADR-010's 2026-11-24 amendment and the operator runbook).
+- agents: an administrator can now filter the Agents page and
+  `GET /api/agents` by owner with `?owner=<sub>` — an exact Keycloak user
+  sub that applies to both the list and the `total`/`truncated` envelope
+  (`total` is that owner's untruncated count); a non-admin's `owner` param
+  is ignored exactly as if it were absent (never a 400), an unknown sub
+  answers an empty 200 envelope, and a malformed admin value is 400
+  `invalid_owner` before any store read. The page gains the matching
+  admin-only control (trimmed exact sub, its own filtered empty state, a
+  filter-scoped truncation notice) and clears the filter on unmount. An
+  operator runbook in `docs/architecture/deployment.md` covers offboarding
+  a departed user end to end: inventory by `sub`, stop → delete with data
+  (which releases each relayed credential's provider and profile), the
+  group-share cleanup, the 8 h stateless-session window and its rotation
+  hard stop, and the no-owner-transfer decision (#195, M15).
+- policy: an administrator save of the global network policy now pushes
+  the recomposed ceiling to every running agent before the PUT answers —
+  blocklisting a host during an incident takes effect on running agents
+  without a recreate. The push reuses the one composition expression under
+  each agent's per-agent lock (a 2 s wait, so an incident save does not
+  queue behind a lifecycle holder), starts at most
+  `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` (100) pushes within
+  `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS` (45 s), and reports every candidate
+  in the 200 body (`applied` / `failed` / `busy` / `gone` / `not_running` /
+  `skipped`, with `restartRequired` set only on a failure). Non-running
+  agents and a failed or unavailable push never cost the save: the row
+  stands, the unattempted tail is named, and the Administration card
+  renders the partial/unavailable report (the ceiling applies at those
+  agents' next create, recreate or configuration save) (#192, M14).
+- approvals: the Configuration tab can now show and revoke an agent's
+  approved network rules. `GET /api/agents/:id/approved-rules` returns every
+  stored chunk-scoped approval with who approved it and when (owner, admin
+  and shared readers — the config-read matrix), and
+  `DELETE /api/agents/:id/approved-rules/:host/:port` (owner or admin)
+  deletes every stored row for one exact endpoint, recomposes the agent's
+  policy and live-applies it when the sandbox is running — the incident
+  response for a mistaken or prompt-injected approval, which was permanent
+  before. A host another source still declares (an allowed host, the
+  harness baseline, a shared provider, a relayed credential) keeps that
+  source's own rule; a failure after the delete answers the fixed 502 and
+  marks the change pending, and an idempotent retry converges. The tab
+  groups the chunk rows by host:port, shows every approver and the other
+  declaring sources, and gates Revoke on owner/admin (#193, M14).
+
+### Changed
+
+- infrastructure: the pinned OpenShell stack moved from 0.1.10 to
+  **0.1.11** (#295) — chart
+  `oci://quay.io/ai-openshell/charts/openshell:0.1.11` (tgz sha256
+  `d1a1694e…d4a6`, identical on two pulls) and `@ai-openshell/sdk@^0.1.11`
+  (its `client.d.ts` is byte-identical to 0.1.10's; the proto only gains
+  fields). 0.1.11 carries upstream #6076, which resolves clock ticks
+  without the rustix auxv path, so **sandbox egress works again on the
+  cluster's 5.14 kernel** — probed PASS in a scratch namespace before the
+  upgrade (`CONNECTED`, `POLICY_LOCAL`, a real `transparent_tcp_policy_denied`
+  denial, the supervisor's `NET:OPEN ALLOWED`, zero auxv panics). The
+  chart keeps 0.1.10's name/ref/values shape, still defaults
+  `enable_gateway_service_routing: false` (the dev-install override
+  stays) and adds an `agentSandbox.preflight` that requires the Agent
+  Sandbox CRD (served here); offline renders declare it with
+  `--api-versions agents.x-k8s.io/v1beta1`.
+
+- security: the console's PVC write boundary is now admission, not RBAC
+  (#256, M19-c) — the chart ships a cluster-scoped
+  `ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding`
+  `<release>-<namespace>-console-pvc-guard` (`failurePolicy: Fail`, action
+  `Deny`, unconditional: no value, no toggle) that matches only this
+  release's console ServiceAccount in the release namespace, so every PVC
+  `CREATE`/`UPDATE`/`DELETE` by that account is refused unless the claim is
+  named `agent-*` and carries the `agents-jukebox.io/agent` label (on DELETE
+  the existing object is checked, so the orphan relabel and the kept-volume
+  purge are unaffected). The database's `data-<release>-postgresql-0` and
+  the gateway's claims are out of a compromised console's reach;
+  `console-role.yaml` keeps its verbs (`create` cannot be name-scoped in
+  RBAC) and `get` stays namespace-wide as the documented residual. New
+  offline test `infra/dev-install/lib/chart-console-pvc-guard.test.sh`;
+  requires Kubernetes ≥ 1.30 (`admissionregistration.k8s.io/v1` GA), and
+  `helm rollback`/`uninstall` remove both objects.
+- infrastructure: `infra/dev-install` raises the OpenShell gateway's
+  per-caller mutation admission ceiling to `10_000`
+  (`[openshell.gateway] mutation_admission_limit_per_caller`, written as
+  the nested map the 0.1.10 chart requires — a dotted scalar top-level
+  key fails the render; the gateway's upstream-documented default stays
+  `1000`) in both
+  gateway values branches. The console calls the gateway as ONE service
+  principal, so every user's create/start/stop spends the same bucket;
+  the higher value buys headroom for one dev cluster and does not fix
+  the never-expire unresolved-admission leak (#80). A new offline
+  `infra/dev-install/lib/gateway-admission-limit.test.sh` pins the key
+  in both branches, and `lessons.md`, a dated ADR-009 amendment and
+  `deployment.md` § Gateway admission limit record the per-caller/
+  per-replica semantics, the out-of-range clamp and the operator
+  read-back (#145, M19-a).
+- agents: the runtime's create-path and status-map warnings now go through
+  an optional injected `warn` sink (default `console.warn`); `index.ts`
+  repoints it at `app.log.warn` once the app exists, so production warnings
+  reach the structured log stream and its credential scrubber instead of the
+  bare process console. The `agent_busy` copy also stops promising "try
+  again shortly" on both sides: an admitted but unresolved operation never
+  expires (ADR-009), so the backend body and the SPA's lifecycle and
+  approved-rule copy say a retry will not help until the operation resolves
+  (#148, M19-a). The in-memory agent store also frees `sandbox_name` when a
+  row is deleted (the unique index's cascade mirror), so a re-seeded fixture
+  id can be re-created instead of failing with `AgentSandboxNameTakenError`.
+- gateway facade: `GatewayClient.stopSandbox` / `startSandbox` now require
+  the caller's at-most-once `requestId` instead of deriving one from
+  workspace + sandbox name. The `deterministicStopRequestId` /
+  `deterministicStartRequestId` helpers and their `??` fallbacks are
+  deleted, so a caller that omits the id is a compile error rather than a
+  silently replayed no-op stop/start inside the gateway's 24 h replay
+  window; the agent runtime's per-transition `agentRequestId` is unchanged
+  and both production call sites already passed it. Wire contract
+  untouched (#144, M19-a).
+- infrastructure: the pinned OpenShell stack moved from 0.1.5 to 0.1.10
+  (#265, M19-a). The gateway chart is now `openshell-0.1.10` at
+  `oci://quay.io/ai-openshell/charts/openshell`, with the images moving
+  to `quay.io/ai-openshell`, pinned by the chart tgz's
+  sha256 `a9adf388…5625`; `helm pull` now writes
+  `openshell-0.1.10.tgz`, so one `GATEWAY_CHART_NAME` constant drives both
+  `_gateway_chart_tgz` and its CI test. The backend moved to the public
+  `@ai-openshell/sdk@^0.1.10` (it exports `.` and `./raw`), which removes
+  the GitHub Packages token story entirely: `.npmrc` is deleted, the
+  Dockerfile and both CI jobs no longer write an auth file or mount the
+  `npm_token` build secret, Dependabot loses its npm registry block, and
+  the console-image post-push check keeps only the `_authToken` scan. The
+  facade change is the import specifiers plus two new `SandboxPhase` map
+  entries (`suspending`/`suspended`), and the runtime projects a sandbox
+  suspended out of band as `stopping`/`off` instead of `error` (start on
+  it calls `StartSandbox`, discarding the frozen state). `lessons.md`
+  gains a dated 0.1.10 section — the 0.1.6→0.1.10 contract audit, whose
+  probe-required rows
+  #249/#112/#144/#145 consume — and the current-state docs move with it:
+  deployment (version table, step 3, SDK provenance and pinned runbook
+  URLs), overview, the Keycloak OIDC recipe, the dev-install README and
+  `providers.md` (the `--gateway-insecure` recipe is replaced by the
+  `openshell-client-tls` trust anchor), ADR-008, a dated ADR-013
+  amendment and the agent profile. The pulled 0.1.10 chart lints and
+  renders with both `_write_gateway_values` outputs and with the escaped
+  OIDC `--set` form (offline render gate). The dev cluster now runs
+  gateway 0.1.10 (chart rev 3), and the SDK-0.1.10 console image passed
+  the four-leg live check (login, create/start, `/term`, stop) plus
+  invariants 1/2/6 at checkpoint 1 (2026-11-28).
+- backend/platform: the control-char predicate, the two hand-rolled Kubernetes
+  REST clients and the six route error handlers are deduplicated — one shared
+  `hasControlChar` (`packages/shared`), one `apps/backend/src/kube/request.ts`
+  (4 MiB response cap, pod-lifetime CA cache, per-request SA-token re-read,
+  unchanged 10 s timeout) and one `routeErrorHandlerFor(label, invalidBody)`
+  in `agents/access.ts` (the admin factory delegates; the agents' 429 branch
+  stays in its wrapper). Wire contracts, log labels and the strict C1 presence
+  predicate are unchanged (#185, M19-a).
+- terminal: the xterm pane now follows the console's light/dark theme. Its
+  palette is an `ITheme` resolved from PatternFly 6 tokens for the applied
+  `pf-v6-theme-dark` class (no colour literals — ADR-013), and a toggle
+  rewrites `term.options.theme` in place, so the emulator, its scrollback and
+  the socket are never recreated; the M17 "Terminal colors are dark-only
+  today" note is gone (#260, M18).
+- administration, frontend: the remaining admin/quota UI lows are cleared
+  (#189, M17). A failed quota save keeps the typed draft (the section no
+  longer reloads) and carries a fixed sentence instead of the backend's
+  validator text, Save is disabled while its PUT is in flight, the quota
+  card title is a heading with each input `aria-describedby`-linked to its
+  helper, and the policy/quota/kept-volume block sits in a gutter `Stack`;
+  harness 400s are routed to the field their `invalid_*` code names by a new
+  `mapHarnessFormError` in `lib/adminApi.ts` (the `harness_exists` /
+  `harness_in_use` / unknown codes keep a fixed form sentence), with the
+  volume-size helper saying it applies to new agents only and the
+  `defaultCommand` helper naming the next fresh terminal session. The Agents
+  header shows "X of Y agents · N of M running" from `GET /api/quotas`,
+  refetched on a 30 s timer (skipped while the tab is hidden) and after a
+  lifecycle status transition, Create is `aria-disabled` with a cap tooltip
+  at the agent limit (`0` = no cap stays enabled), the terminal pane's
+  inline sizes became PF utilities and one page-local modifier class, and
+  the terminal states that its palette is dark-only (the PF-token xterm
+  theme is deferred to M18). No backend change; `running_limit_reached`
+  keeps its deliberate server copy.
+- harness catalog: invariant 5 now states what the code enforces — one
+  catalog entry per harness key, always a full digest pin, the registry an
+  administrator's choice (two keys may share an image, a private mirror is
+  legitimate), the five `quay.io/guimou/<box>` seeds as shipped defaults,
+  and a catalog image change security-sensitive and audited (#197, M17).
+  No enforcement changed; the code already admitted any registry.
+- term: the harness catalog's `defaultCommand` now reaches the terminal
+  bootstrap (#198, M17) — a non-empty catalog value is the pane's argv;
+  empty, missing, or a value whose first word is a shell reserved word or a
+  builtin that would shadow, replace or block the harness falls back to the
+  compiled `HARNESS_CLI` word; the value takes effect on the next fresh tmux
+  session, and the presence manifest counter now compares against the same
+  `argv[0]`.
+- chart: the in-cluster PostgreSQL now ships a default-on ingress
+  NetworkPolicy (#100, M16). `agents-jukebox-postgresql` admits 5432/TCP
+  only from this release's console pod (same namespace, `podSelector` on
+  `app.kubernetes.io/component: console` + `name`/`instance`); it adds no
+  egress rule and selects only the PostgreSQL pods, so the OpenShell sandbox
+  policies are untouched. Defence in depth independent of the gateway: a
+  sandbox supervisor (allow-all egress at the Kubernetes level), a debug pod
+  and an operator's `psql` pod are now denied. `oc port-forward` remains the
+  operator route (kubelet-injected, not evaluated as pod ingress; live row
+  R7a on the deploy cluster's OVN-Kubernetes — a blocking CNI takes the same
+  value + re-install); for pods/jobs set
+  `postgresql.networkPolicy.enabled=false` — dev-install
+  `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file — and
+  re-install (a manual `--set` is erased by `--reset-values`). Off
+  automatically with `postgresql.enabled=false` (external database).
+- security, auth: the #74 review lows are closed (#105, M16). `oauth_states` is
+  hard-capped at 1000 rows with an insert-and-trim (two statements; the
+  soonest-to-expire rows are dropped first, the 003 index covers the sort) — no
+  migration, and the expiry sweep stays; a repeated callback query parameter now
+  answers the unified 400 `invalid_callback` body instead of Fastify's default;
+  the terminal-ticket mint validates its ignored body with a route schema
+  (body-less and `{}` stay 200; an extra key, array or JSON string is 400
+  `invalid_body`, Fastify's Ajv `removeAdditional` default disabled app-wide so
+  `additionalProperties: false` rejects rather than strips).
+- terminal: the `/term` bootstrap threads an `AbortSignal` through
+  `gateway.execStream` and stops the remaining tmux-ensure calls when the client
+  leaves (debug only; a completed single-step bootstrap keeps the existing
+  attach-then-cancel path), and a failed session emits one error record instead
+  of two (the in-band error frame and 1011 close are unchanged).
+- auth, docs: logout keeps Keycloak's confirmation page — `id_token_hint` would
+  need a server-side ID token, which ADR-011's stateless session rules out — and
+  the Basic-client reserved-character row is tracked in #255; the route wiring is
+  one exported `registerRoutes` called after the rate-limit registration (the
+  enumeration sentinel keeps its explicit list: a new route module adds its
+  URLs as part of its issue).
+- auth, chart, docs: `/term` upgrade tickets are PostgreSQL-backed now
+  (#101, M16). A `term_tickets` table (migration `016`) holds only
+  `sha256(ticket)` — never the ticket (invariant 4) — and the upgrade consumes
+  a row with one atomic `DELETE … RETURNING`, so a ticket minted on one console
+  replica is consumable on another and stays single-use under concurrency. The
+  30 s TTL is unchanged; expired rows are purged on every mint (the actual
+  bound — the TTL alone bounds nothing) plus the login sweep, with no entry cap
+  — `consoleLimits.ticketMaxEntries` and `TICKET_MAX_ENTRIES` are removed (no
+  replacement, no new env var or chart key). The consume is bounded at 2 s on
+  the raw upgrade socket and fails closed with the same raw 401
+  `unauthenticated` on a rejection or timeout (never a hang); a store outage
+  answers the mint's 503 `auth_unavailable`, never a 500, and the ticket never
+  appears in a log line. `replicaCount: 1` is unchanged: the remaining per-pod
+  facts are #179's in-process locks, the revocation registry and the socket
+  caps (`docs/architecture/deployment.md` § Console topology). `016` is
+  additive and the console runs migrations at boot, so there is no separate
+  upgrade step; a rollback leaves an inert table.
+- release: the four version surfaces (`apps/frontend`, `apps/backend` and
+  `packages/shared` `package.json`, plus the chart's `version` and
+  `appVersion`) are back at **0.5.0**, the released version. The 0.5.0 bump
+  had landed on `main` only, so every image built from `dev` reported
+  `Version 0.4.0` in the footer — observed on the deployed M15 milestone
+  image. The 0.6.0 cut now starts from `0.5.0`, not `0.4.0`.
+- config: the config PUT's composition and live-apply (the one composition
+  expression, the running-guard, the drift loop) moved into
+  `agents/recompose.ts` so the new approved-rule revoke recomposes through
+  the identical inputs and the compose-before-persist ordering stays in the
+  PUT; behaviour is unchanged and the existing PUT suites pass as-is
+  (#193, M14).
+- chart, backend, docs: the 8.3 volume-review follow-ups (#140) — the
+  chart now fails the render when `route.timeoutSeconds` cannot outlast
+  `agentVolumes.bindTimeoutMs` (no new value; defaults unchanged, and a
+  `route.enabled=false` render is unaffected), so a bind-timeout raise
+  must raise the Route with it; the Bound wait treats an unparseable or
+  `null` 200 body as transient (an all-transient wait still ends in the
+  existing `bind_timeout`, naming the cause; `Lost` and definite statuses
+  still abort); the `#139` ResourceQuota refuses a zero or fractional
+  storage mantissa; `.markdownlint-cli2.jsonc` limits the Markdown sweep
+  to tracked files; ADR-010's Decision points at the #79 mount-path
+  amendment; the Keycloak OIDC recipe captures the release's values with
+  `helm get values` and upgrades with `--reset-values -f` instead of
+  recommending `--reuse-values`; and the quota docs and the 0.4.0 `#139`
+  entry record that a `deleteData=false` volume no longer holds a cap
+  slot while it still consumes `storageQuota.*` (#143).
+
+### Fixed
+
+- fix: the approved-rule approve path accepts the gateway's correlated L4
+  draft shape (#249, M19-c) — an endpoint with `protocol ''` (a plain
+  host:port rule) may carry `enforcement: UNSPECIFIED` and the request
+  approves, so a real denial draft records a row and the gateway merges
+  the rule live. The exception is correlated per endpoint (both fields
+  from the same endpoint); everything else still answers the unchanged 400
+  `network_request_unapproved_field` for every caller, admins included —
+  `AUDIT` anywhere, `UNSPECIFIED` with a non-empty `protocol`, non-empty
+  `allowedIps`, a non-empty `protocol`, `tls`/`access` presets, L7 `rules`,
+  and any other populated field. No frontend or wire-shape change
+  (`protocol` stays off the wire; the accepted endpoint carries
+  `enforcement: 'UNSPECIFIED'` for information, so `unapprovableFields` no
+  longer lists it). Live 0.1.11 probe: the approved host connects, an
+  unrelated out-of-policy host stays denied at connect time, and a fresh
+  denial still drafts a chunk
+  (`.omp/reports/live-probe-249-l4-unspecified.md`; ADR-012 § Amendment
+  2026-12-02).
+
+- docs: the #295 egress verdict — `v0.1.11`, the first release carrying
+  upstream #6076, **restores sandbox egress on this cluster's 5.14
+  kernel**. A scratch-namespace probe on 2026-12-01 (chart 0.1.11, node
+  kernel 5.14.0-570.154.1, CLI 0.1.11 over mTLS + OIDC) got `CONNECTED`
+  to an allowed host, `POLICY_LOCAL` on the gateway's policy endpoint, a
+  real `transparent_tcp_policy_denied` denial for a host outside the
+  policy, the supervisor's `NET:OPEN [INFO] ALLOWED … engine:opa`, and
+  zero `auxv` panics. `deployment.md` and `lessons.md` state the fix;
+  `aj-dev` moved to 0.1.11 on 2026-12-01 and the network rows (#227, #302,
+  #229 B/C) then ran and passed.
+
+- fix: a harness catalog `serviceName` longer than 19 characters is
+  rejected at PUT/POST instead of failing the agent's first start (#322,
+  M19-b) — the OpenShell 0.1.10 gateway caps a sandbox routing service name
+  at 19 (`[invalid_config] service must be at most 19 characters for sandbox
+  service routing`), so the shared bound and its RFC 1123 pattern tighten
+  from 63 to 19 and the console message follows; a legacy row in the old
+  20–63 range declares no exposure (the agent just offers no app) rather
+  than a start that answers a constant `502`. Boundary tests pin 19
+  accepted / 20 rejected, frontend validation follows the shared constant.
+- fix: the exposed-app proxy resolves the service address from
+  `applicationUrl`, else `url`, else `gatewayUrl` (#321, M19-b) — on
+  gateway 0.1.10 with gateway service routing and no public application
+  address, `applicationUrl` is empty by design and the routed host is in
+  `url`/`gatewayUrl`, so the console used to answer `503 app_unavailable`
+  for every exposure even though the gateway served it. A candidate whose
+  hostname is the configured gateway address (the `domain: false` shape) is
+  never dialled; the unit test pins the 0.1.10 response shape. All ten
+  #113 live rows (plus two probes) pass on the deployed image (2026-12-01).
+- dev-install: the gateway release now enables gateway-mediated service
+  routing (#320) — the `openshell-0.1.10` chart disables it for Kubernetes
+  by default, and with it off an exposed service has an empty
+  `applicationUrl`, so #113's `/apps/:agentId/*` proxy answered `503
+  app_unavailable` without dialing (the gateway: "No public URL is
+  configured for this service"). Both gateway-values branches carry the
+  key, the shell test pins it as a bool, and `deployment.md` states the
+  default and the symptom; the gateway server certificate already covers
+  `*.openshell.localhost`, so no SAN or DNS change is needed.
+- fix: M7 hardening leftovers (#99, M19-c) — explicit `dotfiles: 'ignore'`
+  on `@fastify/static`; a `.dockerignore` that also prunes secret-bearing
+  files at any depth (`.env`, `.env.*`, `*.pem`, `*.key`) plus `docs/`,
+  `infra/` and `.github/` from the build context; both Dockerfile stages
+  pinned to the `node:22-slim` digest with an `--ignore-scripts` pnpm
+  install; the CI `postgres:16` service pinned by digest; `STATIC_DIR`
+  folded into `BackendConfig` and `path.resolve`-safe; the gateway
+  client-secret file read through the shared trimming reader (a trailing
+  newline can no longer become `invalid_client`); the chart rejects
+  `postgresql.username` / `postgresql.database` values that pg's URL
+  parser cannot round-trip (defaults unchanged); operator docs stop
+  echoing typed secrets under `set -x`; invariant 6 now states its
+  sandbox-create-spec scope explicitly (the console DB Secret mount and
+  the PostgreSQL password env remain ADR-013 platform wiring). Tests cover
+  the dotfile, traversal-status, config-resolution, migration-rollback and
+  secret-trim paths.
+- agents: `getAgentWithShares` reads the agent row and its shares in one
+  aggregated statement (#134) — a found agent costs one round-trip instead of
+  two. The `AgentWithShares` shape, the share ordering, `grantedBy` and the
+  ISO-8601 `createdAt` strings are unchanged, an agent without shares still
+  reads `shares: []`, and an unknown id still answers the same 404 after that
+  one statement (a malformed id keeps its pre-SQL short-circuit). Not a timing
+  claim beyond the removed round-trip.
+- admin: the shared-provider registration modal's available-provider
+  listing no longer re-reads the gateway's platform profiles on every
+  request (#208) — the profile listing is cached for 30 s, so an
+  Administration page reload inside the window costs no gateway
+  round-trip, concurrent loads share one read and a failed read is never
+  cached (the next load retries). The registration itself keeps its live
+  read, so a profile imported a moment ago stays registrable immediately,
+  and a successful registration drops the cached listing. No wire change.
+- agents: the three owner mutations are owner-scoped in the write itself
+  (#133, M19-c) — `PATCH /api/agents/:id` (`updateAgent`), `DELETE
+  /api/agents/:id` (`deleteAgent`) and `PUT /api/agents/:id/shares`
+  (`replaceShares`' `owned` CTE) carry the loaded row's `owner_sub` in the
+  same statement that writes, and the store's owner argument is required, so
+  a row whose ownership changed after the authorization read can no longer
+  be renamed, deleted or re-shared. A zero-row write answers the existing
+  `404 agent_not_found` (the share list's `AgentNotFoundError`); this also
+  tightens one sub-case — an empty share list on a row the caller no longer
+  owns moves from `200 []` to `404` — a defense-in-depth tightening,
+  unreachable today (a non-owner is refused before the store) and
+  disclosure-reducing; the 403 owner-load path, the `#179` in-lock
+  re-checks, the audit lines and the status/body matrix are unchanged, and
+  no transaction or lock is added.
+  Real-PostgreSQL cases flip `owner_sub` out of band between the load and
+  each write. Defense in depth for the #78 review's low finding — no
+  ownership-transfer feature is introduced.
+- chart: `infra/helm/agents-jukebox/values.schema.json` now type-checks the
+  opt-in `maasProxy` block (#230) — `enabled` boolean; `host` a bare DNS
+  hostname or `""`; `port` `1..65535`; `timeoutSeconds` an integer
+  `1..86400` (a non-integer would render the Route annotation as `0s`);
+  `bodyLimitBytes` `1024..67108864`, `upstreamTimeoutMs` and
+  `requestTimeoutMs` `1000..600000`, `maxInflight` `1..256` (the proxy's
+  own fail-loud boot ranges); and `resources` an object. A typo now fails
+  `helm template`/`helm upgrade` naming the key and the bound/kind before
+  anything is applied, and the dev-install render test
+  (`infra/dev-install/lib/chart-values-schema.test.sh`) covers a valid
+  block plus the body-limit floor, a non-integer timeout, `port=0` and a
+  non-hostname host (#308, M19-c).
+- kept volumes: `GET /api/kept-volumes` is bounded like the other lists
+  (#251, M19-c) — `?limit=` goes through the shared list parser (default
+  and clamp `AGENTS_LIST_MAX` = 500; anything that is not a positive
+  integer → 400 `invalid_limit`), the response carries `truncated: true`
+  exactly when more of the caller's rows exist than fit in one list, and
+  the owner page renders that notice instead of silently cutting the
+  ledger. The store read bounds the query (`LIMIT limit + 1`) so a ledger
+  at the 10 000 `maxKeptVolumesPerUser` ceiling can no longer return every
+  row in one response; the admin list, ordering and authorization are
+  unchanged.
+- backend: every shared-registry listing is bounded — the provider and
+  volume lists behind `GET /api/admin/shared-providers`,
+  `GET /api/admin/shared-volumes`, the any-session `GET /api/shared-volumes`
+  and `GET /api/agents/:id/shared-providers` cap at
+  `SHARED_REGISTRY_LIST_MAX` = 100 rows (a hard cap, no pagination, so the
+  wire shape is unchanged); the orphan sweep's provider-name exclusion set
+  stays deliberately unbounded (#209, M19-c).
+- fix: relayed ccbox credentials follow the deployment's MaaS Anthropic
+  base (#302, M19-b) — the credential relay now composes each endpoint's
+  path from the shared env's `JUKEBOX_ANTHROPIC_BASE_URL` (read once at
+  console boot): `/maas/v1/**` when the opt-in translating proxy is
+  enabled, `/v1/**` otherwise, so a ccbox credential created through the
+  console is no longer denied at connect time by the proxy's path scope.
+  The other four harnesses stay byte-identical, a catalog profile
+  template's own `endpoints[].path` still wins, and
+  `ops/cli.js credential-profiles` composes the same value (and fails
+  rather than converging with the wrong path). The console snapshots the
+  ConfigMap at boot and fails its start when the ConfigMap is absent or
+  unreadable, instead of silently composing `/v1/**`; a hand-edited key
+  keeps that snapshot until the next start. An existing ccbox
+  credential shows `needsReEntry` until it is re-entered or converged.
+  Live: a console-created relayed credential completes a turn through the
+  proxy (`RELAY-OK`, 2026-12-01).
+- fix: cxbox runs codex with its inner sandbox disabled (#119, M19-b) —
+  the codex shim passes `-c sandbox_mode=danger-full-access`, because
+  codex's bubblewrap sandbox cannot start inside an OpenShell sandbox
+  and logged a startup warning; the OpenShell filesystem/network policy
+  is the boundary (AGENTS.md invariants 1/2), so the inner sandbox only
+  duplicated it. Approval prompts (`approval_policy`) are unchanged. The
+  issue's `CODEX_MANAGED_PACKAGE_ROOT` lead is closed: the npm launcher
+  overwrites that variable with its own package root. Live: a cxbox start
+  shows no bubblewrap warning (2026-12-01).
+- dev-install: `install.sh verify` detects a stale
+  `agents-jukebox-console-client` Secret — with
+  `CONSOLE_CLIENT_CONFIDENTIAL=true` it now compares the Secret
+  byte-for-byte (through pipes, value never printed) with the web client's
+  current Keycloak secret, so a Secret left behind by an earlier install
+  fails the step naming `install.sh realm console` (the step that owns the
+  value) instead of silently pairing `agents-jukebox-console-web` with the
+  wrong secret and 401ing `invalid_client`; an unreadable Keycloak secret is
+  reported separately as a read failure, and verify still never rotates
+  (#300, M19-c).
+- chart: `infra/helm/agents-jukebox/values.schema.json` validates
+  `agentLimits.maxPerUser` and `agentLimits.maxKeptVolumesPerUser` at render
+  (integer `0..10000`; `0` = no limit/bound), so an out-of-range or
+  non-integer value now fails `helm template`/`helm upgrade` naming the key
+  and the range before anything is applied instead of rendering cleanly and
+  then crash-looping the console at boot; the dev-install render test
+  (`infra/dev-install/lib/chart-values-schema.test.sh`) covers both keys
+  (#253, M19-c).
+- infrastructure: the confidential-console secret sync now fails closed
+  after the 2026-11-29 conformance review — the public-client guard reads
+  only jq's verdict through a pipe, so the just-flipped client
+  representation (which can carry `.secret`) never lands whole in a shell
+  variable; a failed `oc rollout restart` after a changed Secret is fatal
+  instead of being swallowed by step_realm's errexit-suppressed tree and
+  reporting `reconciled`; a failed byte-compare read can no longer fake
+  `unchanged` on a fresh namespace, and `secret_apply` refuses an empty
+  manifest so a last-moment read failure cannot patch the Secret to an
+  empty value (#255, M19-a).
+- infrastructure: `install.sh realm` no longer pushes a chosen secret into
+  Keycloak for the confidential console client — RHBK answers `PUT
+  /clients/{id}/client-secret` with 404 and ignores a `secret` field in
+  `PUT /clients/{id}`, so the first flag-on dev-install died after the
+  reconcile had already flipped `agents-jukebox-console` confidential,
+  leaving the console without the value it had not rendered yet (SPA
+  login 401). The step now reverses the sync: it reads the secret
+  Keycloak generated (`GET /clients/{id}/client-secret`) and creates or
+  patches Secret `agents-jukebox-console-client` only when the value
+  differs, rotating once with `POST` if the read is empty and restarting
+  the console when the mounted value changed; a still-public client
+  fails with a named cause instead of a bare 404. The shell test covers
+  equal/no-write, create, drift, one-POST rotation and the public-client
+  failure; the dev-install README, `params.env.example` and the
+  deployment/Keycloak docs describe the read-back, and `lessons.md`
+  records the verified endpoint behavior (#255, M19-a).
+- dev: `turbo.json`'s `dev` task now passes the exported `DATABASE_*`,
+  `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
+  `VITE_*` through turbo's `passThroughEnv` (dry-run verified with turbo
+  2.11.7), so strict mode no longer drops the documented local-recipe
+  variables (#103); the host-run confirmation is still pending (owner
+  row). CI gains a chart `helm lint` leg
+  (`infra/dev-install/lib/chart-lint.test.sh`) and Dependabot now covers
+  the pnpm workspace, GitHub Actions and the Dockerfile base image (#267,
+  M18).
+- term: a recovered automatic attach clears the terminal's "Connection
+  lost — reconnecting" banner on the first output frame of the current
+  socket generation, so the pane stops claiming a retry after it has
+  reattached; the retry budget still resets only on the 15 s stability
+  window (#159, M18).
+- agents: the agent page now reconciles its loaded detail with the polling
+  store instead of only painting the live status over it, so a deleted agent
+  (or one whose share was revoked) no longer keeps rendering a usable page
+  whose every action 404s (#187, M18). Once the list has loaded clean, an id
+  missing from it — including beyond the #183 cap — earns exactly one detail
+  re-read, and a stored `name`/`role` drift refreshes the detail too; a `404`
+  lands on "Agent not found", a `200` on the missing-id path writes
+  nothing (the name/role drift path applies the fresh detail), and a
+  transient list error or a failed probe never blanks a page. Keyed on
+  derived primitives, so one request per store transition, not per poll.
+- audit trail: the config PUT's failed live apply and the recreate's failed
+  create after the generation bump now emit their `agent.config` /
+  `agent.recreate` `audit` line — with `outcome: 'live-apply-failed'` /
+  `'create-failed'`, after the commit and before the 502 — while a refused
+  mutation still emits nothing (#263, M18).
+- presence: the presence collector no longer re-reads the catalog
+  `defaultCommand` on every manifest sweep, so an unusable stored value falls
+  back with exactly one warning per `/term` bootstrap instead of one per sweep
+  per running agent, and the never-matching `harness_panes` pane-command
+  annotation is removed (#262, M18).
+- administration: the harness catalog's `harness_in_use` delete refusal now
+  names the only possible remedies — delete the referencing agents or disable
+  the harness. An agent's harness is fixed at create time, so "move them" was
+  advice the API cannot follow (#199, M17).
+- administration: the empty harness catalog no longer blames the database
+  migration. A missing row means it was deleted after startup (or the boot
+  seed did not run); a console restart re-creates missing keys from the
+  compiled defaults, and the new Add harness action re-creates one on demand
+  (#199, M17).
+- admin: the global network policy form no longer loses or silently commits
+  work (#186, M17). The allowlist draft survives an open/allowlist toggle (the
+  PUT still carries `allowedHosts: []` in open mode), Save is disabled until
+  the draft differs from the loaded policy — with a Reset and an "Unsaved
+  changes" marker — so a no-op save can no longer freeze a deployment default
+  into a database row, the first save over that default (`source: 'env'`) asks
+  for confirmation first (Helm `networkPolicy.globalAllow` /
+  `AGENT_NETWORK_GLOBAL_ALLOW` stops applying from then on), adding a host past
+  `GLOBAL_NETWORK_HOSTS_MAX` (512) is refused in the chip input with fixed copy
+  instead of surfacing as a raw 400, the section's `invalid_allowed_hosts` /
+  `invalid_blocked_hosts` / `invalid_mode` / `invalid_body` 400s read as fixed
+  sentences rather than the server's validator text, a refused save keeps the
+  draft, and the card title is a heading.
+- security: Keycloak group claims are compared as **full paths** end to end
+  (#196, M16; ADR-011 amendment 2026-11-25), closing nested-group spoofing — a
+  delegated manager of `/teamX` could mint `/teamX/agents-jukebox-admins` (or
+  `…/devs`) and inherit the admin role or a group share while the mapper
+  reduced every membership to its leaf name. The dev-install realm template
+  sets the console client's groups mapper `full.path` (and the companion
+  `full.group.path`) to `"true"`, the chart default becomes
+  `/agents-jukebox-admins`, and `loadAuthConfig` refuses to start on an
+  `AUTH_ADMIN_GROUP` without a leading `/`; migration `015` rewrites
+  `agent_shares` group principals `name` → `/name` (the PK collision
+  `devs`+`/devs` keeps `/devs`), drops a stored `/` and adds
+  `CHECK (principal_type <> 'group' OR principal LIKE '/%')`; pathless or
+  malformed group shares are now `400 invalid_shares` and the sharing UI says
+  so. A share that genuinely meant a nested group is not recoverable and must
+  be re-shared; existing sessions keep short names until re-login, which the
+  cutover makes immediate by rotating the session secret (`deployment.md` §
+  Full-path group claims cutover: realm step first, then the console).
+- tests: the Administration quotas case (`renders the singleton values in all
+  three inputs`) awaited only the section heading and then read the three
+  inputs synchronously, so it raced the quotas fetch and failed ~15 % of
+  full-suite runs (`Unable to find a label with the text of: Maximum agents
+  per user`, #207). It now awaits each input the way its sibling case already
+  did — the flake is gone rather than retried (five consecutive local runs
+  green).
+- credentials: a credential `DELETE` on an agent whose sandbox still exists now
+  completes (204) instead of the fixed 502 `credential_delete_failed` — the
+  teardown **detaches** the provider from the agent's sandbox
+  (`DetachSandboxProvider`, OpenShell 0.1.5) before deleting provider →
+  profile → row, so rotation (delete + create) works on a started agent. The
+  detach is persisted but not installed into a running sandbox: the credential
+  stops applying at the sandbox's next create/recreate, never live in place. A
+  missing sandbox (`NOT_FOUND`) and an unattached provider (`detached: false`)
+  are successes; a gateway refusal or a deadline abort keeps the shipped 502
+  with the row kept and one `step: 'detach'` error log; the retry converges
+  once the sandbox is gone — an abort clears on the next attempt, a refusal
+  after the agent (and its sandbox) is deleted.
+  Only the credential `DELETE` detaches: the agent `DELETE`, the create
+  compensation and the orphan sweep are unchanged (#248, M15).
+- agents: the agent `DELETE`'s credential teardown is now bounded by the
+  request's single remaining Route budget — derived from the lock wait, the
+  two sandbox-delete legs and the volume step (`agents/delete-budget.ts`,
+  125 s at the chart defaults, inside the 130 s `route.timeoutSeconds`) —
+  and starts a credential row's provider+profile release only while that
+  budget funds both of its gateway calls plus the volume step's reserve. A
+  step the budget cannot fund makes neither call and answers the fixed 502
+  `credential_teardown_failed` with the agent row, the volume and the
+  credential rows kept, so a retry converges; the orphan sweep now releases
+  through the same shared helper (#236, M14).
+- approvals: the pending network-request approve path now serializes per
+  agent inside one console process, so two concurrent approvals of
+  distinct chunks can no longer both pass the `MAX_RULES` guard and both
+  record — the race that pushed the composed policy past its 512-rule
+  budget and 502'd the effective-policy report, the config PUT live
+  apply and every recreate; the second approval answers the shipped
+  `409 network_request_rule_budget_exceeded`, and a bounded lock wait
+  answers `409 agent_busy` (the refused approval never runs later). The
+  lock uses its own `network-approval:` key space, so an approval never
+  queues behind a lifecycle operation; the residual is the two-pod
+  RollingUpdate window (#175, M14).
+- config: the applied-config marker is now a compare-and-set —
+  `markConfigApplied` stamps only the `configVersion` the sandbox was
+  actually composed from (or that a config PUT actually wrote), so a config
+  write landing during a create or a running-sandbox PUT leaves
+  `restartRequired` true instead of silently clearing it; a refused stamp
+  writes nothing and never bumps the version (#169, M14).
+- agents: deleting an agent now releases its credential providers and
+  profiles in the gateway (provider → profile per row, before the volume
+  and the row, for both `deleteData` values); a failed release answers a
+  fixed 502 `credential_teardown_failed` and keeps the row, the volume
+  and the credential rows, so a retry converges. A credential create now
+  joins the per-agent lock, so it cannot interleave an agent delete's
+  provider-name read and teardown — the race that could orphan a
+  provider holding the user's secret (the credential delete's own race
+  against a concurrent create is closed by the `(#235, M14)` entry
+  below). The `ops/cli.js orphans [--delete]` sweep (dry run by default,
+  names only, registered shared providers excluded) releases the leaks
+  earlier deletes left (#176, M13).
+- credentials: a credential `DELETE` now joins the agent's per-agent
+  lifecycle/config lock, so it cannot land between a concurrent
+  credential POST's row insert and its provider create — the race that
+  left a gateway provider holding the relayed secret with no
+  `agent_credentials` row while the create answered `201` for a row
+  already gone. Its row read moved inside the lock; a delete queued past
+  the lock bound answers `409 agent_busy`, writes nothing and is
+  cancelled rather than deferred, so a retry starts fresh, and its wait
+  plus the two teardown RPCs stays inside `route.timeoutSeconds`
+  (#235, M14).
+- ui: four agent-console lows and an offline test baseline (#137, M18). A
+  *clean* sharing draft now follows the server's share list when it changes
+  elsewhere (renames still keep an unsaved draft), so Save can no longer
+  offer to overwrite another writer's change; deleting the last agent moves
+  focus to the empty state's Create agent button instead of `<body>`; the
+  delete confirmation focuses Cancel rather than PatternFly's Close button;
+  and `renderWithProviders` answers `/api/health` itself (new
+  `{ health: 'failed' }` option) while delegating every other path to the
+  `fetch` mock installed before render — else a `route_not_found` 404 — so a
+  stub-less test's provider stack stays offline, and tests using
+  `renderWithProviders` print no ECONNREFUSED lines.
+- start/recreate: a credentialed shared-provider host that the gateway
+  refuses because the rule is L4-only now answers `502 credential_rule_l4_only`
+  with a fixed remedy sentence (previously a bare `502 agent_runtime_failed`
+  that the console rendered as "Unexpected error"); the Start and Restart
+  toasts show the copy, and `deployment.md` documents the gateway-side
+  prerequisite (#212, M18).
+- dev-install: the opt-in confidential console mode no longer makes the
+  shared `agents-jukebox-console` client confidential — on the live RHBK
+  that refused the operator CLI's device grant with 401
+  `unauthorized_client` (#285). The realm template now declares a
+  dedicated confidential `agents-jukebox-console-web` client (standard
+  flow, no service account, no device grant, groups mapper), the console
+  renders `console.auth.clientId: agents-jukebox-console-web` when
+  `CONSOLE_CLIENT_CONFIDENTIAL=true`, and `realm` reads that client's
+  Keycloak-generated secret into the unchanged Secret
+  `agents-jukebox-console-client`/`client-secret`.
+  `agents-jukebox-console` stays public with its device-grant attribute
+  and the reconcile heals a realm an earlier flag-on run left
+  confidential; `verify` asserts the web client confidential, the Secret
+  key present and the public client still public, secret-free. Flag-off
+  values are byte-identical to before and mount no Secret. `README.md`,
+  `params.env.example`, `providers.md`, `keycloak-configuration.md`,
+  `deployment.md`, `lessons.md`, ADR-007 and the operator resume skill
+  document the two-client model (the CLI needs no client secret in
+  either state).
+
+### Upgrade notes
+
+- Full-path Keycloak groups (#196) move three surfaces in lock-step and
+  they are **not** atomic: run `install.sh realm` (the only writer of the
+  console client's groups mapper), rotate the session-signing Secret, then
+  run `install.sh console`. Rotating the secret invalidates every session
+  (everyone signs in again) — it is what makes the cutover immediate for
+  cookies minted with the old short-name `groups`; without it the stale
+  window is bounded by `console.auth.sessionHours` (default 8 h) and those
+  users lose admin/group-share access meanwhile. `install.sh all` cannot
+  perform the rotation, so run `realm` and `console` separately at a
+  cutover. Migration `015` rewrites stored group shares `name` → `/name`
+  (the least-privilege reading — a share that meant a nested group must be
+  re-shared) and adds a CHECK that makes a pre-#196 pod's short-name share
+  write fail closed; the rollback is the realm flip back **as a pair** with
+  the image/chart value, then the documented two-step SQL (drop the
+  constraint, strip the leading `/`). Commands, the consistency matrix, a
+  pre-check and the revert: `docs/architecture/deployment.md` § Full-path
+  group claims cutover.
+- A default-on PostgreSQL ingress NetworkPolicy (#100) blocks 5432 from
+  every pod except the console — an operator's `psql` pod, a job in the
+  namespace, a sidecar-style integration. `oc port-forward` keeps working
+  (kubelet-injected traffic is not pod ingress; live row R7a on
+  OVN-Kubernetes — if a CNI blocks it, the same value + re-install).
+  Set `postgresql.networkPolicy.enabled=false` (dev-install:
+  `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params file) and
+  re-install to opt out; the value must live in the values/params file,
+  because `helm upgrade --reset-values` discards a manual `--set`.
+
 ## [0.5.0] — 2026-11-23
 
 **M13 — Agent reliability.** The delete path never lies: a delete whose
@@ -621,7 +1581,10 @@ shape as current (#96).
   namespace; a create a quota rejects now answers `507
   storage_quota_exceeded` instead of the generic `502
   volume_provision_failed`. Runtime adjustment of the cap by a portal
-  admin is tracked separately as #141.
+  admin is tracked separately as #141. A `deleteData=false` delete keeps
+  the PVC but drops the agent row — and with it the cap slot: a kept
+  volume is **not** counted toward `agentLimits.maxPerUser` and still
+  consumes `storageQuota.*` until a cluster admin reclaims it (#143).
 - Agent API (#78): `GET`/`POST /api/agents`, `GET`/`PATCH`/`DELETE
   /api/agents/:id`, `PUT /api/agents/:id/shares` behind the session
   gate. Every by-id route goes through `loadAgentForUser` (owner, admin,

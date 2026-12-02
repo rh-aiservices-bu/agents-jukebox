@@ -10,11 +10,11 @@ harmful — prune it.
 | Console API | Which agent routes exist, who may call them, what they answer? | [`architecture/api.md`](architecture/api.md) |
 | Decision records | Why is it this way? | [`architecture/adrs/`](architecture/adrs/) |
 | Roadmap | What are we building, in what order? | [`project/overall-plan.md`](project/overall-plan.md) |
-| Detailed phase plan | What exactly does the current phase build, in what order? | [`project/plans/phase-<N>.md`](project/plans/phase-3.md) — one per phase, created after the previous phase finishes, revised with the user before execution, then mirrored as GitHub milestones and issues |
+| Detailed phase plan | What exactly does the current phase build, in what order? | [`project/plans/phase-<N>.md`](project/plans/phase-3.md) — one per phase, created after the previous phase finishes, revised with the user before execution, then mirrored as GitHub milestones and issues; Phase 4 is the section in [`project/overall-plan.md`](project/overall-plan.md) (there is no `phase-4.md`) |
 | Lessons | What did the platform teach us that we must not re-discover? | [`project/lessons.md`](project/lessons.md) — verified facts, append-mostly |
 | Status | Where are we right now? | [`project/status.md`](project/status.md) |
 | Spikes | What is unverified, and what did we learn? | [`project/spikes/`](project/spikes/) |
-| Workflow | How do we work? | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
+| Workflow | How do we work? | [`../CONTRIBUTING.md`](../CONTRIBUTING.md); several sessions on one checkout: [`development/parallel-sessions.md`](development/parallel-sessions.md) |
 | Changelog | What changed? | [`../CHANGELOG.md`](../CHANGELOG.md) |
 
 ## Rules

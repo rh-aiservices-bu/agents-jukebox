@@ -1,4 +1,14 @@
 {{- if .Values.route.enabled }}
+{{- /* #140 (B3/D5): guard, not derivation — the Route must outlast the
+       create + Bound wait + one in-flight GET + rollback. A bind-timeout
+       raise that makes that impossible fails the render here instead of
+       shipping a Route that 504s a create the backend completes; the
+       create/GET/rollback margin stays manual in the values.yaml formula. */}}
+{{- $routeTimeoutSeconds := .Values.route.timeoutSeconds | default 130 | int }}
+{{- $bindTimeoutMs := .Values.agentVolumes.bindTimeoutMs | default 60000 | int }}
+{{- if lt (mul $routeTimeoutSeconds 1000) $bindTimeoutMs }}
+{{- fail (printf "route.timeoutSeconds (%ds) must be >= agentVolumes.bindTimeoutMs (%dms): the Route's server timeout must outlast POST /api/agents' create + Bound wait + one in-flight GET + rollback (formula in values.yaml route.timeoutSeconds)" $routeTimeoutSeconds $bindTimeoutMs) }}
+{{- end }}
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
@@ -6,6 +16,22 @@ metadata:
   labels:
     {{- include "agents-jukebox.labels" . | nindent 4 }}
   annotations:
+    # #266 — HSTS. The Route terminates TLS at the router (spec.tls below),
+    # and the console serves plain HTTP behind it, so the edge is the only
+    # layer whose HSTS reaches the browser at all (browsers ignore HSTS over
+    # HTTP). Value `max-age=31536000` only, deliberately:
+    #   - no includeSubDomains: the host is router-assigned under the
+    #     cluster's shared `*.apps` wildcard (spec.host is omitted below) —
+    #     a name this chart does not own, so the policy must not spread to
+    #     the sub-hosts of a cluster-assigned name other workloads may use;
+    #   - no preload: preload requires includeSubDomains and the submission
+    #     is effectively irreversible (it outlives the release, and removal
+    #     from the browser lists takes months after max-age expires).
+    # One year is long enough to matter and ages out if the decision changes.
+    # Not a value: like `spec.tls.termination` below, this is a fixed policy,
+    # not an operator knob — contract in docs/architecture/deployment.md
+    # § Console security headers.
+    haproxy.router.openshift.io/hsts_header: "max-age=31536000"
     # #79 round-1 boundary F1 / round-2 L2: sets HAProxy's server timeout;
     # must stay above the worst case for POST /api/agents (create + Bound
     # wait + one in-flight GET + rollback — see values.yaml route.timeoutSeconds

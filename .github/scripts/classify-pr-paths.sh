@@ -4,11 +4,17 @@
 # code_affected=true  → Quality/Test MUST run (default; every abnormal path
 #                       in this script fails closed to true).
 # code_affected=false → the PR diff is entirely within the conservative
-#                       no-coverage set (docs/**, **/*.md, .github/**, .npmrc,
-#                       infra/helm/**) MINUS ci.yml (the gate definition
-#                       itself must re-run), so Quality/Test skip — a skipped
-#                       required check still reports a conclusion and the
-#                       merge-skip gate accepts `skipped` as satisfied.
+#                       no-coverage set (docs/**, **/*.md, .github/**)
+#                       MINUS ci.yml (the gate definition itself must re-run),
+#                       so Quality/Test skip — a skipped required check still
+#                       reports a conclusion and the merge-skip gate accepts
+#                       `skipped` as satisfied.
+#
+# The Helm chart (infra/helm/**) is deliberately NOT inert: nothing there is
+# compiled or type-checked, but it IS unit-tested — the render assertions in
+# infra/dev-install/lib/*.test.sh run only in the Quality job, so a
+# chart-only diff must run Quality. The inert set is about missing test
+# coverage, not about compilation alone.
 #
 # Fails closed: unset vars, API errors, empty file list → code_affected=true.
 set -euo pipefail
@@ -34,8 +40,9 @@ while IFS= read -r f; do
       inert=false; break ;;
     # Conservative no-coverage set: nothing here is compiled, type-checked,
     # unit-tested, or built. Extend only with the same guarantee, and keep
-    # the PR body's coverage claim in sync.
-    docs/*|*.md|infra/helm/*|.npmrc|LICENSE|.gitignore)
+    # the PR body's coverage claim in sync. The chart is NOT in this set —
+    # its render assertions run in the Quality job's lib/*.test.sh loop.
+    docs/*|*.md|LICENSE|.gitignore)
       inert=true ;;
     *)
       inert=false; break ;;

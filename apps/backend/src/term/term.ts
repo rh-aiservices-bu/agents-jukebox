@@ -17,8 +17,11 @@
  * (`tmux -L jukebox-<name> -f /dev/null`). The bridge idempotently bootstraps
  * a detached session on connect (durable setsid daemonization — S3) and then
  * attaches to it, so the PTY outlives any single websocket connection. The
- * bootstrap starts the agent's harness CLI cwd'd into its home mount
- * (#81, D7). It also sets the tmux server's `default-command` so a window
+ * bootstrap starts the agent's effective harness argv — the catalog row's
+ * `defaultCommand` when non-empty and valid, else the compiled CLI (#198) —
+ * cwd'd into its home mount (#81, D7), reading the catalog row only when the
+ * session is actually created. It also sets the tmux server's
+ * `default-command` so a window
  * or pane opened later carries the same CLI shim (#154). On exit the pane
  * drops to a login shell. Stop deletes the pod,
  * so the next attach after Start re-bootstraps a fresh harness session
@@ -47,19 +50,30 @@ import {
 } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { type WebSocket, WebSocketServer } from 'ws';
+import type { HarnessStore } from '../admin/store.js';
 import { decideAgentAccess } from '../agents/access.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TermTicket, TicketStore } from '../auth/tickets.js';
 import type { BackendConfig } from '../config.js';
-import type { AgentWithShares } from '../db/index.js';
 import {
   errorCode,
   type GatewayClient,
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
-import { agentBootstrapRecipe, attachCommand, nameSocket } from './bootstrap.js';
+import {
+  awaitUpgradeLookup,
+  installUpgradeDispatcher,
+  rejectUpgrade,
+  type UpgradeRoute,
+} from '../upgrade.js';
+import {
+  agentBootstrapRecipe,
+  attachCommand,
+  type HarnessArgvLog,
+  nameSocket,
+} from './bootstrap.js';
 import type { TermRevocation } from './revocation.js';
 
 export interface TermDeps {
@@ -73,12 +87,20 @@ export interface TermDeps {
   agents?: {
     store: Pick<AgentStore, 'getAgentWithShares'>;
     runtime: Pick<AgentRuntime, 'statusOf'>;
+    // #198 — the catalog row the bootstrap recipe reads when it creates a
+    // session (absent = the compiled HARNESS_CLI default, the pre-#198
+    // behavior; term-only/DB-free apps keep working).
+    harnessStore?: Pick<HarnessStore, 'getHarness'>;
   };
   // #150 — live revocation: app.ts creates one registry and hands the same
   // instance to the agent routes (whose share replacement and delete
   // re-decide it). Absent = no live revocation; the upgrade's own
   // fresh-row re-check still runs.
   revocation?: TermRevocation;
+  // #113 — the shared upgrade table (`upgrade.ts`): `registerRoutes` builds
+  // the array, this module pushes its `/term/` entry and installs the ONE
+  // dispatcher; the apps plugin pushes `/apps/` into the same array.
+  upgradeRoutes: UpgradeRoute[];
 }
 
 const TMUX_NO_SERVER_EXIT = 1;
@@ -89,13 +111,7 @@ const OUTPUT_BACKPRESSURE_INTERVAL_MS = 5;
 const GEOMETRY_MAX = 500;
 const CLOSE_EXEC_ERROR = 1011;
 const CLOSE_NORMAL = 1000;
-// #152 — an authenticated upgrade waits at most this long for its fresh-row
-// re-authorization read before answering a raw 503. Bounds this socket's
-// admission only: the store call is not cancelled. While it waits for a pool
-// client only the pool's own connection-acquire timeout (default 10 s)
-// bounds it, and a query that got a client keeps it until PostgreSQL
-// answers (no query or statement timeout — db/connection.ts).
-const AGENT_LOOKUP_TIMEOUT_MS = 5_000;
+const TICKET_LOOKUP_TIMEOUT_MS = 2_000;
 
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/;
 const NAME_MAX_LENGTH = 63;
@@ -121,10 +137,11 @@ async function drainExecStream(
   gateway: GatewayClient,
   sandboxName: string,
   command: string[],
+  signal?: AbortSignal,
 ): Promise<DrainResult> {
   let exitCode: number | null = null;
   const parts: string[] = [];
-  for await (const event of gateway.execStream(sandboxName, command)) {
+  for await (const event of gateway.execStream(sandboxName, command, { signal })) {
     if ('type' in event) {
       exitCode = event.exitCode;
     } else if (event.stream === 'stdout') {
@@ -161,60 +178,28 @@ function toFrameBuffer(data: Buffer | ArrayBuffer | Buffer[]): Buffer {
   return Buffer.from(data);
 }
 
-const REASON_PHRASES: Record<401 | 403 | 404 | 500 | 503, string> = {
-  401: 'Unauthorized',
-  403: 'Forbidden',
-  404: 'Not Found',
-  500: 'Internal Server Error',
-  503: 'Service Unavailable',
-};
-
-/** Raw HTTP rejection before the ws handshake completes — mirrors the `ws`
- * library's own `abortHandshake` pattern. Used so the browser never gets a
- * switched-protocol response for a request we are refusing; the ticket (and
- * any other auth detail) is never included in the body. */
-function rejectUpgrade(socket: Duplex, status: 401 | 403 | 404 | 500 | 503, code: string): void {
-  // The peer may already be gone (FIN/RST); never write to a dead socket.
-  if (!socket.writable) {
-    socket.destroy();
-    return;
-  }
-  const body = JSON.stringify({ error: { code } });
-  const response =
-    `HTTP/1.1 ${status} ${REASON_PHRASES[status]}\r\n` +
-    'Connection: close\r\n' +
-    'Content-Type: application/json\r\n' +
-    `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
-  socket.once('finish', () => socket.destroy());
-  socket.end(response);
-}
-
-type UpgradeLookup =
-  | { kind: 'done'; found: AgentWithShares | undefined }
+type UpgradeTicket =
+  | { kind: 'done'; ticket: TermTicket | undefined }
   | { kind: 'timeout' }
   | { kind: 'gone' };
 
-/** #152 — settles once with the first of: the agent lookup resolving, the
- * AGENT_LOOKUP_TIMEOUT_MS deadline, or the raw socket closing. A lookup
- * rejection that wins is re-thrown (the caller's error log and raw 500).
- * Every losing settlement — including a late rejection — is observed and
- * absorbed here without logging, so it can neither act on the socket nor
- * surface as an unhandled rejection. The timer and the lookup-only
- * 'close' listener are retired on every path; the upgrade's own 'error'
- * listener is never touched. Does not cancel the store call. A peer FIN
- * alone is not observed (the upgrade socket is half-open and not yet
- * read), so a half-closed peer waits out the deadline. */
-function awaitUpgradeLookup(
+/** #101 — settles once with the first of: the ticket consume resolving,
+ * TICKET_LOOKUP_TIMEOUT_MS, or the raw socket closing. A consume rejection
+ * that wins is re-thrown (the caller's one error log and raw 401). Every
+ * losing settlement — including a late rejection — is observed and absorbed
+ * here without logging, so it can neither act on the socket nor surface as an
+ * unhandled rejection. The timer and the consume-only 'close' listener are
+ * retired on every path; the upgrade's own 'error' listener is untouched.
+ * Does not cancel the DELETE. Mirrors awaitUpgradeLookup (#152). */
+function awaitUpgradeTicket(
   socket: Duplex,
-  lookup: Promise<AgentWithShares | undefined>,
-): Promise<UpgradeLookup> {
-  return new Promise<UpgradeLookup>((resolve, reject) => {
+  consume: Promise<TermTicket | undefined>,
+): Promise<UpgradeTicket> {
+  return new Promise<UpgradeTicket>((resolve, reject) => {
     let settled = false;
-    // `settle` and `onClose` are only ever invoked asynchronously or after
-    // every binding below is initialized.
     const timer = setTimeout(() => {
       settle(() => resolve({ kind: 'timeout' }));
-    }, AGENT_LOOKUP_TIMEOUT_MS);
+    }, TICKET_LOOKUP_TIMEOUT_MS);
     const onClose = (): void => {
       settle(() => resolve({ kind: 'gone' }));
     };
@@ -226,16 +211,16 @@ function awaitUpgradeLookup(
       finish();
     };
     socket.once('close', onClose);
-    lookup.then(
-      (found) => {
-        settle(() => resolve({ kind: 'done', found }));
+    consume.then(
+      (ticket) => {
+        settle(() => resolve({ kind: 'done', ticket }));
       },
       (err: unknown) => {
         settle(() => reject(err));
       },
     );
     // A socket destroyed before this ran may already have emitted 'close';
-    // the store promise stays observed through the handlers attached above.
+    // the consume promise stays observed through the handlers above.
     if (socket.destroyed) {
       settle(() => resolve({ kind: 'gone' }));
     }
@@ -246,18 +231,31 @@ function awaitUpgradeLookup(
  *  check for an agent terminal, consumed by `handleSocket` (D5). */
 interface TermTarget {
   sandboxName: string;
-  recipe: () => string[];
+  recipe: () => Promise<string[]>;
   precheck: () => Promise<'ok' | 'not_running'>;
   // Lets the 4409 precheck close log which agent a "not running" report
   // belongs to without a DB lookup (quality review L3).
   agentId: string;
 }
 
-function agentTarget(agent: Agent, runtime: Pick<AgentRuntime, 'statusOf'>): TermTarget {
+function agentTarget(
+  agent: Agent,
+  runtime: Pick<AgentRuntime, 'statusOf'>,
+  harnessStore: Pick<HarnessStore, 'getHarness'> | undefined,
+  log: HarnessArgvLog,
+): TermTarget {
   return {
     sandboxName: agent.sandboxName,
     agentId: agent.id,
-    recipe: () => agentBootstrapRecipe(agent.sandboxName, agent.harness),
+    // #198 — read only when the bootstrap actually runs (handleSocket calls
+    // this only after `tmux ls` exits 1): one query per FRESH session, never
+    // per attach. A store error propagates to the existing `internal` close
+    // path — never a silent fallback for a read failure.
+    recipe: async () => {
+      const row =
+        harnessStore === undefined ? undefined : await harnessStore.getHarness(agent.harness);
+      return agentBootstrapRecipe(agent.sandboxName, agent.harness, row?.defaultCommand, log);
+    },
     precheck: async () => {
       const status = await runtime.statusOf(agent);
       return status === 'running' ? 'ok' : 'not_running';
@@ -399,7 +397,7 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
           return;
         }
       }
-      const target = agentTarget(lookup.agent, agents.runtime);
+      const target = agentTarget(lookup.agent, agents.runtime, agents.harnessStore, app.log);
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', onEarlyWsError);
         // #150 — the socket becomes revocable the moment it exists. The
@@ -419,70 +417,72 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     }
   }
 
-  app.server.on('upgrade', (req, socket, head) => {
-    // Node removes its own 'error' listener from the socket before emitting
-    // 'upgrade'. Without one, a peer RST while we write a rejection (or at
-    // any point before `ws` installs its own) is an unhandled 'error' event
-    // that kills the process. Installed first so every path below — reject,
-    // destroy, handoff to ws — is covered. Never rethrows; logs only the
-    // error code (no request data).
-    socket.on('error', (err: NodeJS.ErrnoException) => {
-      app.log.debug({ code: err.code }, 'term upgrade socket error');
-      socket.destroy();
-    });
-    // Guard against an unparsable absolute-form request-target (e.g. a
-    // malformed host like `http://[::1`): the WHATWG URL parser throws,
-    // and this listener runs outside Fastify's error handling — an
-    // uncaught throw here would crash the whole process.
-    let url: URL;
+  /** #101 — the ticket leg's async half. The listener stays synchronous so the
+   * Origin check and the ticket-presence check keep their order; this wrapper
+   * owns only the consume and the binding check. Never lets a rejection escape
+   * (upgradeAgent's own contract: it catches and answers raw 500). */
+  async function handleTicketUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    url: URL,
+    pathname: string,
+    ticket: string,
+    store: TicketStore,
+  ): Promise<void> {
+    let consumed: TermTicket;
     try {
-      url = new URL(req.url ?? '/', 'http://localhost');
-    } catch {
-      socket.destroy();
-      return;
-    }
-    // Percent-decode defensively (mirrors plugin.ts's gate normalisation):
-    // an undecodable pathname is kept raw, which still fails the
-    // '/term/' prefix check or the ticket-binding check below — never a
-    // bypass, only fail-closed.
-    let pathname = url.pathname;
-    try {
-      pathname = decodeURIComponent(pathname);
-    } catch {
-      // keep raw pathname
-    }
-    if (req.method !== 'GET' || !pathname.startsWith('/term/')) {
-      // Once any upgrade listener exists, Node no longer destroys sockets
-      // it does not claim — a non-/term/ upgrade would hang the client
-      // (no response, no close) instead of being torn down.
-      socket.destroy();
-      return;
-    }
-
-    const origin = req.headers.origin;
-    if (origin !== undefined && origin !== allowedOrigin) {
-      rejectUpgrade(socket, 403, 'origin_mismatch');
-      return;
-    }
-
-    const ticket = url.searchParams.get('ticket');
-    const consumed = ticket === null || tickets === undefined ? undefined : tickets.consume(ticket);
-    if (consumed === undefined) {
+      const outcome = await awaitUpgradeTicket(socket, store.consume(ticket));
+      if (outcome.kind === 'gone') {
+        socket.destroy();
+        return;
+      }
+      if (outcome.kind === 'timeout' || outcome.ticket === undefined) {
+        rejectUpgrade(socket, 401, 'unauthenticated');
+        return;
+      }
+      consumed = outcome.ticket;
+    } catch (err) {
+      app.log.error({ err }, 'term upgrade: ticket lookup failed');
       rejectUpgrade(socket, 401, 'unauthenticated');
       return;
     }
-
-    const name = pathname.slice('/term/'.length);
-
     // A ticket bound to another agent id (or any other path): 401, never a
-    // shape check — the mint only ever binds ids that passed
-    // AGENT_ID_PATTERN via the store, so equality implies the same shape.
+    // shape check — the mint only ever binds ids that passed AGENT_ID_PATTERN
+    // via the store, so equality implies the same shape.
+    const name = pathname.slice('/term/'.length);
     if (name !== consumed.agentId) {
       rejectUpgrade(socket, 401, 'unauthenticated');
       return;
     }
-    void upgradeAgent(req, socket, head, consumed, url.searchParams);
-  });
+    await upgradeAgent(req, socket, head, consumed, url.searchParams);
+  }
+
+  // #113 — the ONE upgrade listener lives in `upgrade.ts`; this surface
+  // pushes its `/term/` entry (the ticket leg) and installs the dispatcher.
+  // The dispatcher owns the socket 'error' handler, URL parsing, the
+  // GET-only rule, prefix matching, the destroy-for-unknown-path rule and
+  // the shared Origin check; this handler runs only for a matched,
+  // origin-approved `/term/` upgrade.
+  function handleTermUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): void {
+    const ticket = url.searchParams.get('ticket');
+    if (ticket === null || tickets === undefined) {
+      rejectUpgrade(socket, 401, 'unauthenticated');
+      return;
+    }
+    const store = tickets; // narrowed once; the async wrapper needs a non-optional store
+    // The dispatcher already percent-decoded fail-closed; reuse the same
+    // normalisation for the ticket-binding check below.
+    let decodedPath = url.pathname;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      // keep raw pathname
+    }
+    void handleTicketUpgrade(req, socket, head, url, decodedPath, ticket, store);
+  }
+  deps.upgradeRoutes.push({ pathPrefix: '/term/', handle: handleTermUpgrade });
+  installUpgradeDispatcher(app, deps.upgradeRoutes, { allowedOrigin });
 }
 
 async function handleSocket(
@@ -493,6 +493,38 @@ async function handleSocket(
 ): Promise<void> {
   const { gateway, app } = deps;
   const { sandboxName } = target;
+  // #105 — a client that leaves during the async bootstrap must stop the
+  // gateway calls it already started and the ones it has not started yet.
+  const gone = new AbortController();
+  const onGone = (): void => {
+    gone.abort();
+  };
+  ws.once('close', onGone);
+  ws.once('error', onGone);
+  // #105 — one record for both abandonment sites (the pre-step guard and the
+  // aborted-RPC catch) so the wording cannot drift between them, with the
+  // cause distinguished: `gone` aborts when the client's 'close'/'error'
+  // reaches us, while a socket that is merely no longer OPEN (the peer
+  // started the close handshake; 'close' or 'error' has not fired yet) has
+  // no abort at all.
+  const logAbandoned = (): void => {
+    if (gone.signal.aborted) {
+      app.log.debug(
+        { agentId: target.agentId },
+        'term attach abandoned: client left during bootstrap',
+      );
+      return;
+    }
+    app.log.debug(
+      { agentId: target.agentId },
+      'term attach abandoned: socket no longer open during bootstrap',
+    );
+  };
+  const abandoned = (): boolean => {
+    if (!gone.signal.aborted && ws.readyState === 1) return false;
+    logAbandoned();
+    return true;
+  };
   try {
     if ((await target.precheck()) === 'not_running') {
       app.log.debug({ agentId: target.agentId }, 'term attach: agent not running, closing 4409');
@@ -500,29 +532,40 @@ async function handleSocket(
       return;
     }
 
-    const ls = await drainExecStream(gateway, sandboxName, [
-      'tmux',
-      '-L',
-      nameSocket(sandboxName),
-      'ls',
-    ]);
+    const ls = await drainExecStream(
+      gateway,
+      sandboxName,
+      ['tmux', '-L', nameSocket(sandboxName), 'ls'],
+      gone.signal,
+    );
     if (ls.exitCode === null) {
       throw new Error('bootstrap ls stream ended without an exit event');
     }
     if (ls.exitCode === TMUX_NO_SERVER_EXIT) {
+      // No pre-ls check on purpose: the signal covers the first call, and a
+      // completed single-step bootstrap keeps the existing attach-then-
+      // cancel path below (M2). Only a step that would START after the
+      // client left is skipped.
+      if (abandoned()) return;
       // Idempotent bootstrap: no tmux server on this socket yet.
-      const recipe = await drainExecStream(gateway, sandboxName, target.recipe());
+      const recipe = await drainExecStream(
+        gateway,
+        sandboxName,
+        await target.recipe(),
+        gone.signal,
+      );
       if (recipe.exitCode !== 0) {
         // #81 F5 — bootstrap race: two clients attaching at once both see
         // `tmux ls` exit 1 and both run `new-session`; the loser's
         // `new-session` fails with "duplicate session" (non-zero). Re-check
         // once rather than treating that as a real failure.
-        const recheck = await drainExecStream(gateway, sandboxName, [
-          'tmux',
-          '-L',
-          nameSocket(sandboxName),
-          'ls',
-        ]);
+        if (abandoned()) return;
+        const recheck = await drainExecStream(
+          gateway,
+          sandboxName,
+          ['tmux', '-L', nameSocket(sandboxName), 'ls'],
+          gone.signal,
+        );
         if (recheck.exitCode !== 0) {
           throw new Error(
             `tmux bootstrap recipe exited ${recipe.exitCode}: ${recipe.stdout.trim()}`,
@@ -550,6 +593,12 @@ async function handleSocket(
     }
     void runSession(ws, sandboxName, session, deps);
   } catch (err) {
+    // #105 — an aborted bootstrap RPC is a client that left, not an error:
+    // no in-band error frame, no error record (the socket is dead anyway).
+    if (gone.signal.aborted) {
+      logAbandoned();
+      return;
+    }
     const code = errorCode(err);
     if (code === 'not_found') {
       app.log.warn(`term attach: sandbox ${sandboxName} not found`);
@@ -563,6 +612,9 @@ async function handleSocket(
       message: fixedErrorMessage(code),
     });
     ws.close(CLOSE_EXEC_ERROR);
+  } finally {
+    ws.off('close', onGone);
+    ws.off('error', onGone);
   }
 }
 
@@ -585,6 +637,15 @@ function runSession(
   // else, so it also says whether the bridge had asked to end the exec when
   // `done` settles (#122).
   let closing = false;
+  // #105 — the done observer and the output pump both see the same genuine
+  // failure (the SDK settles `done` and rejects the in-flight pull together).
+  // Whichever settles first logs it; the other keeps its wire behaviour.
+  let failureReported = false;
+  function reportFailure(err: unknown, message: string): void {
+    if (failureReported) return;
+    failureReported = true;
+    app.log.error(err, message);
+  }
   let idleTimer: NodeJS.Timeout | null = null;
 
   // #122 — `done` is observed once, from the start. Every bridge cancel runs
@@ -602,7 +663,7 @@ function runSession(
       app.log.debug({ code }, `term session canceled by the bridge for sandbox ${sandboxName}`);
       return;
     }
-    app.log.error(err, `term session done (socket closed) for sandbox ${sandboxName}`);
+    reportFailure(err, `term session done (socket closed) for sandbox ${sandboxName}`);
   });
 
   function resetIdle(): void {
@@ -650,7 +711,7 @@ function runSession(
       // in-band error + 1011.
       if (!closing) {
         const code = errorCode(err);
-        app.log.error(err, `term output pump failed for sandbox ${sandboxName}`);
+        reportFailure(err, `term output pump failed for sandbox ${sandboxName}`);
         sendJson(ws, { type: 'error', code: code ?? 'internal', message: fixedErrorMessage(code) });
         ws.close(CLOSE_EXEC_ERROR);
       }

@@ -20,15 +20,29 @@ One namespace `$NS` holds:
   `agents-jukebox-console` (3000) and `agents-jukebox-postgresql` (5432);
   Deployment `agents-jukebox-console` (container `console`, readiness
   probe `/api/ready`, liveness probe `/api/health`); StatefulSet
-  `agents-jukebox-postgresql`; Route
+  `agents-jukebox-postgresql`; NetworkPolicy
+  `agents-jukebox-postgresql` (ingress 5432/TCP from the console pod only,
+  default on — `postgresql.networkPolicy.enabled`, #100); Route
   `agents-jukebox`; ResourceQuota `agents-jukebox-storage` (optional,
   off by default in the chart, turned on by dev-install —
   `storageQuota.*`, #139) — one image
   `quay.io/rh-aiservices-bu/agents-jukebox:<tag>` serving `/api/*`, the
-  `/term/<name>` websocket and the built SPA (SPA fallback for other GET
+  `/term/:agentId` websocket and the built SPA (SPA fallback for other GET
   paths, hashed `/assets/*` cached immutable, `index.html` `no-cache`).
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
+
+Cluster-scoped, installed by the charts but not held in `$NS`:
+
+- the gateway chart's `ClusterRole`/`ClusterRoleBinding`
+  `openshell-node-reader-$NS` (creating them needs the cluster-admin
+  grant in § Prerequisites);
+- the console chart's `ValidatingAdmissionPolicy` +
+  `ValidatingAdmissionPolicyBinding`
+  `<release>-<namespace>-console-pvc-guard` (the console's PVC write
+  boundary, #256; the name carries the namespace because a cluster-scoped
+  object cannot be per-namespace, so two releases in two namespaces never
+  collide).
 
 Traffic:
 
@@ -38,11 +52,28 @@ Traffic:
   from a browser and from inside the cluster;
 - console → gateway gRPC with the mTLS client cert **and** the OIDC
   bearer (client credentials of `agents-jukebox-gateway`);
-- console → PostgreSQL 5432;
+- console → PostgreSQL 5432 (the only admitted ingress to the database, #100);
+- `console`-owned `maasProxy` (only when `maasProxy.enabled=true`) →
+  `sharedEnv.data.JUKEBOX_LLM_BASE_URL` (MaaS) over HTTPS; and a sandbox →
+  the proxy Route → the proxy (the proxy itself never calls the gateway);
 - console → Kubernetes API (`get` on the shared-env ConfigMap;
   `get`/`create`/`delete`/`patch` on `persistentvolumeclaims` in the
   release namespace for the per-agent volumes, #79 — see
-  `console-role.yaml`).
+  `console-role.yaml`). The PVC **writes** are bounded by admission, not by
+  RBAC: the cluster-scoped ValidatingAdmissionPolicy +
+  ValidatingAdmissionPolicyBinding `<release>-<namespace>-console-pvc-guard`
+  (#256), bound to the release namespace and matching exactly this release's
+  console ServiceAccount, denies every create/update/delete
+  (`failurePolicy: Fail`, action `Deny`) unless the claim is named `agent-*`
+  and carries the `agents-jukebox.io/agent` label — on DELETE the existing
+  object is checked, so the agent and kept-volume deletes are unaffected,
+  while `data-<release>-postgresql-0` and the gateway's `openshell-data-*`
+  claims are out of reach. What it does not close: `get` stays
+  namespace-wide (agent names are dynamic and the admin shared-volume
+  registration reads an arbitrary claim name; RBAC cannot name-scope
+  either), so a compromised console can still READ PVC metadata; and
+  `create` cannot be name-scoped in RBAC, which is why the Role's verbs are
+  unchanged.
 
 Mounted Secrets (file paths, invariant 3 — never a value):
 
@@ -52,22 +83,409 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 | `agents-jukebox-oidc` | `/etc/openshell-oidc/client-secret` |
 | `agents-jukebox-postgresql` (or `agents-jukebox-db-url`) | `/etc/agents-jukebox-db/*` |
 | `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
-| `agents-jukebox-console-client` (confidential only) | `/etc/agents-jukebox-auth/client-secret` |
+| `agents-jukebox-console-client` (confidential mode only; the console **web** client's secret) | `/etc/agents-jukebox-auth/client-secret` |
 
-Single-replica: the session is an HttpOnly signed cookie (not
-server-side state) and `/term` upgrade tickets live in an in-memory,
-per-pod store — both are safe only because the console is ONE replica
-(`replicaCount: 1`); the per-agent lifecycle/config locks (#179) are
-in-process for the same reason. The chart pins no pod update strategy,
-so Kubernetes' default RollingUpdate briefly runs old and new pods side
-by side during a rollout — inside that window the locks serialize only
-per pod; scaling out (or a long-lived two-pod window) needs a shared
-ticket store (#101) and a DB-level lock guard, not built here.
+Single-replica: `replicaCount: 1` still stands, for three per-pod facts —
+not for the session or the tickets. The session is an HttpOnly signed
+cookie with no server-side state, so it was never a per-pod blocker.
+`/term` upgrade tickets are shared now (#101): PostgreSQL `term_tickets`
+(migration `016`) stores only `sha256(ticket)`, a mint on any pod is
+consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
+plus a purge of expired rows on every mint bounds the table — single use
+holds across replicas and under concurrency, so ticket statelessness is no
+longer a reason for one replica. What remains per pod: (1) `#179`'s
+per-agent lifecycle/config locks (`agents/agent-lock.ts`) — no DB-level
+lock guard is built; (2) the live-revocation registry
+(`term/revocation.ts`) — a share replacement closes only the sockets
+registered on the pod that served it; (3) the per-agent/per-user socket
+caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
+the effective cap. The chart pins no pod update strategy, so
+Kubernetes' default RollingUpdate briefly runs old and new pods side by
+side during a rollout — inside that window the locks, the registry and
+the caps are per pod. Scaling out (or a long-lived two-pod window) needs
+those three shared, not the ticket store.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
 operator deletes it, see
 [§ Upgrading a release that rendered `repos-pvc`](#upgrading-a-release-that-rendered-repos-pvc).
+
+## Console security headers (#266)
+
+Two layers, each owning what only it can set:
+
+| Layer | Header(s) | Where |
+|---|---|---|
+| Router (edge TLS) | `Strict-Transport-Security: max-age=31536000` | Route annotation `haproxy.router.openshift.io/hsts_header`, `templates/route.yaml` |
+| Console backend | `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` | one app-wide Fastify `onSend` hook (`apps/backend/src/security-headers.ts`) on every reply: `/api/*`, the SPA document, `/assets/*` and the unified 404 |
+
+HSTS belongs to the router because the Route terminates TLS and the console
+serves plain HTTP behind it — a browser ignores HSTS received over HTTP.
+`max-age=31536000` only: the Route host is router-assigned under the cluster's
+shared `*.apps` wildcard (`spec.host` stays omitted for the Keycloak redirect
+pattern), so `includeSubDomains` would push the policy onto sub-hosts of a
+cluster-assigned name this chart does not own, and `preload` is an effectively
+irreversible submission to the browsers' preload lists that would outlive the
+release. Neither is a value: like `spec.tls.termination`, this is a fixed
+policy, not an operator knob.
+
+The CSP is console-scoped, not a generic one:
+
+`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
+img-src 'self' data:; font-src 'self' data:; connect-src 'self';
+object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none';
+form-action 'self'`
+
+- `script-src 'self'`: the Vite build emits one external module script; the
+  app has no inline script and no `eval`/`new Function`.
+- `style-src 'unsafe-inline'`: xterm injects `<style>` elements at runtime and
+  both xterm and PatternFly set inline style attributes. There is no nonce —
+  the document is a static file, and a style nonce would make `'unsafe-inline'`
+  ignored, breaking the terminal.
+- `connect-src 'self'`: every API call is a same-origin `fetch`; the terminal
+  socket is `wss://<route-host>/term/<id>`, i.e. the same origin.
+- `frame-ancestors 'none'` with `X-Frame-Options: DENY` as the legacy
+  companion; `base-uri 'none'` (no `<base>`), `form-action 'self'` (no forms;
+  login is a top-level navigation), `object-src`/`frame-src 'none'`.
+- No `report-uri`/`report-to` and no collector; violations are read from the
+  browser devtools console in the #266 browser row.
+
+Issue #113 (a harness web UI proxied under the console origin) must ship its own
+per-path policy for that surface; do not widen this console policy for it.
+
+Development is unaffected: `pnpm dev` serves the SPA from Vite (5173, no CSP
+header) and proxies `/api` and `/term/` to the backend (`apps/frontend/vite.config.ts`);
+the header ships with the single image that serves `apps/frontend/dist`.
+
+## MaaS translating proxy (#230, #125)
+
+OPT-IN, default OFF. Two independent request/response mismatches between a
+harness and MaaS's vLLM build are answered here: vLLM's
+Anthropic-compatible route rejects Claude Code 2.1.303's inline
+`role:"system"` message entry with a 400 `literal_error` (#227), and codex
+0.172 speaks the OpenAI **Responses** wire API, whose tool-call turn never
+completes against MaaS's `/v1/responses` (#125) while
+`/v1/chat/completions` is reliable (qcbox/ocbox/ompbox). The proxy is the
+request-shape fallback that keeps both harnesses working independently of
+the MaaS release schedule. It is two transforms (a hoist and a
+Requests↔chat translator), one fixed upstream and three routes — never a
+general API gateway.
+
+What it is: a second Deployment of the console image whose entrypoint is
+`node apps/backend/dist/maas-proxy.js` (shipped by the image's wholesale
+`COPY apps/backend/dist`, so no Dockerfile change). It serves exactly
+`GET /health` (unauthenticated on purpose — the kubelet probes it, and the
+Route's `/maas` path prefix keeps it off the internet),
+`POST /maas/v1/messages` (#230) and `POST /maas/v1/responses` (#125) — both
+bearer required; any other method on those paths is 405 `Allow: POST`, any
+other path 404. The messages body is held as exact bytes: the proxy hoists
+every inline `role:"system"` entry into the top-level `system` field (an
+existing `system` first, hoisted content after it, message order preserved)
+and forwards the original bytes unchanged when nothing is hoisted; a
+malformed body answers 400 locally with no upstream call. The
+`Authorization` header is inspected only for the `Bearer` scheme prefix —
+any other scheme is answered with a local 401 and no upstream call — and is
+then forwarded verbatim: never decoded, logged, stored or cached. The proxy
+validates no key (a wrong bearer is MaaS's own 401, relayed). One structured
+`maas-proxy request` line per request carries method, the route template
+(never the caller's URL), status, duration, byte counts and — on the
+messages path — whether the body was transformed; the responses path logs
+its own fixed set (`toolCalls`, `textBytes`, `droppedItems`, `streamed`,
+`upstreamStatus`) instead. A 502/504 adds a status-only warning. The
+upstream status and an allowlist of response headers (`content-type`,
+`cache-control`, `retry-after`, and `request-id`/`x-request-id` only when
+the value is a plain id — a CR/LF-bearing value is dropped on both paths)
+reach the client, the body is streamed so SSE survives, and an upstream 3xx
+is refused with the proxy's own 502 (no `Location`, no redirect following).
+
+### Responses path (#125)
+
+`POST /maas/v1/responses` translates one **Responses** request into one
+`/v1/chat/completions` request against the same fixed upstream and
+translates the chat SSE stream back into Responses SSE events. It is
+stateless: codex replays the whole conversation in `input` every turn, there
+is no `previous_response_id` support (a non-null value answers 400 locally),
+no response store and no second upstream. `stream:false` is also a local 400
+— codex always streams, and a non-streamed response is a second contract
+nobody uses.
+
+Request translation (local 400 for a malformed body, no upstream call):
+
+| Responses input | chat request |
+|---|---|
+| `model` (required, non-empty string) | `model` |
+| `input` string | one `user` message |
+| `message` with `role` `developer`/`system` | `system` (never mislabelled) |
+| `message` with `role` `user`/`assistant` | same role; text parts joined into one string, or chat content parts when an `input_image` URL rides along |
+| `instructions` (older clients) | one `system` message ahead of the input |
+| `function_call` / `custom_tool_call` | assistant `tool_calls` entry, coalesced into the immediately preceding assistant message or a new one; a custom call's `input` becomes `{"input": …}` (a history call is always replayed as a function call) |
+| `function_call_output` / `custom_tool_call_output` | `role:"tool"` message with the text (array form joined by newlines) |
+| `reasoning`, `local_shell_call`, `agent_message`, `additional_tools`, `tool_search_call`, unknown items | dropped and counted |
+| `tools[]` `function` | `{type:"function", function:{name, description, parameters}}` (`strict` omitted) |
+| `tools[]` `custom` (freeform) | a function with one `input:string` parameter — the grammar does not survive |
+| `tools[]` `web_search`/`namespace`/`tool_search` | dropped and counted; one malformed entry never kills the turn |
+| `tool_choice` string / `{type:"function", name}` | copied / `{type:"function", function:{name}}` |
+| `parallel_tool_calls`, `max_output_tokens`, `temperature`, `top_p` | copied (`max_tokens` for the token cap) |
+| `text.format` json-schema | `response_format:{type:"json_schema", json_schema:{name, schema, strict?}}` |
+| `store`, `include`, `reasoning`, `prompt_cache_key`, `prompt_cache_options`, `client_metadata`, `service_tier`, `stream_options`, `access_programs`, `request_country`, anything else | not forwarded |
+
+The chat request always sets `stream:true` and
+`stream_options:{include_usage:true}`. The caller's query string rides onto
+the fixed `/v1/chat/completions` path (it can select MaaS-side options but
+cannot change the origin), and `accept: text/event-stream` is forced.
+
+Two limitations are recorded rather than worked around. First, codex's
+`developer` messages become separate `system` messages, in order and never
+merged; a model whose chat template honours only the first system message
+sees only that one, and the deferred live row decides whether a
+`mergeSystemMessages` follow-up is needed. Second, tool calling is the MaaS
+model's capability, not the proxy's: the translator forwards `tools` and
+reassembles whatever `tool_calls` arrive, so a model that emits none simply
+ends the turn as text — the live row is the only proof of a model's
+support.
+
+Response translation: `response.created` after the upstream headers, then
+`response.output_item.added` / `response.output_text.delta` for text and,
+per tool call, an item added on the first fragment that carries both its
+`id` and `name` followed by
+`response.function_call_arguments.delta` (or
+`response.custom_tool_call_input.delta`); the translator buffers a
+name-less fragment instead of emitting an item codex would silently
+discard. `finish()` emits one `response.output_item.done` per item (message
+first, then tool calls in chat index order, each with an `output_index` and
+a monotonic `sequence_number`) and exactly one terminal event:
+`response.completed`, `response.incomplete`
+(`max_output_tokens`/`content_filter`), or `response.failed` with a constant
+`error:{code, message}` — never upstream error text. A stream that closes
+with no content at all is a `response.failed`, unless the upstream sent an
+explicit terminator (`[DONE]` or a `finish_reason`) — then the empty
+assistant turn completes with one empty message item, because failing an
+explicitly finished turn would be wrong. A stream that closes **without** a
+finish reason and without `[DONE]` still terminates as
+`response.completed` when content was seen: the missing terminal event is
+exactly the #125 hang. A terminal is emitted at most once — a cap breach or
+an upstream `error` event sets it, and `finish()` then emits nothing.
+`usage` is mapped from the upstream's usage chunk when present
+(`input_tokens`/`output_tokens`/`total_tokens`, plus
+`input_tokens_details.cached_tokens` forwarded from the upstream when it
+carries one and 0 otherwise, and `output_tokens_details.reasoning_tokens = 0`;
+the shape codex requires).
+
+Stream caps and bounds live in the translator, not in the chart: 4 MiB of
+assistant text, 128 tool calls and 1 MiB of tool arguments per turn (all
+three are overridable only through a test-only construction option).
+Exceeding one emits `response.failed` and stops the read. The upstream body
+also has a **60 s idle bound** (`STREAM_IDLE_TIMEOUT_MS` in
+`maas-proxy/server.ts`): each chunk resets it, and on expiry the body is
+cancelled and the client gets the proxy's own `response.failed` frame. It
+sits well under the Route's 300 s `haproxy.router.openshift.io/timeout` so a
+stalled upstream ends with a Responses terminal event instead of an edge 504
+with none — the same reason the client-side idle timeout exists in codex.
+
+A non-2xx upstream answer is relayed **verbatim** (status, allowlisted
+headers, body streamed unchanged) so MaaS's own error envelope reaches
+codex; it is never translated or hijacked as SSE. A 2xx that is not
+`text/event-stream` is a proxy 502. Client aborts are absorbed: every frame
+write is guarded (never a write after destroy), the upstream body is
+cancelled and the in-flight slot is released.
+
+The `Authorization` boundary is unchanged: the same bearer pass-through,
+the same fixed upstream, the same constant local envelopes. The responses
+request is the only place the translated chat body is built; no credential
+or upstream text is logged on either path.
+
+cxbox reaches this path through the term shim: codex appends `/responses`
+to its `base_url`, and the shim prefers `JUKEBOX_ANTHROPIC_BASE_URL` (the
+Route's `/maas/v1` base) over `JUKEBOX_LLM_BASE_URL`. The cxbox provider
+profile therefore names the proxy host with `path: /maas/v1/**` when the
+proxy is enabled, exactly like ccbox's.
+
+Enabled objects (exactly three, named `<release>-maas-proxy`): a Deployment
+(same image, `automountServiceAccountToken: false`, the console's
+`containerSecurityContext` plus `readOnlyRootFilesystem: true`, `/health`
+probes, `resources {}`), a ClusterIP Service (the Route's backend only — a
+sandbox cannot resolve `*.svc` DNS) and an edge-TLS Route with
+`spec.path: /maas` and `spec.host` rendered from `maasProxy.host`. With
+`maasProxy.enabled=false` the rendered object set is byte-identical
+(1 Deployment, 1 StatefulSet, 2 Services, 1 Route).
+
+Exposure and trust boundary (by design): the Route is internet-reachable —
+that is the sandbox egress path — and its only authentication is the
+pass-through MaaS bearer. The `Bearer` scheme prefix is enforced locally
+(any other scheme answers a 401 with no upstream call) while the token
+itself is not validated locally: any `Bearer x` reaches MaaS (from the
+proxy pod's egress identity) and gets MaaS's own answer. Three local bounds
+keep the endpoint self-healing: `maasProxy.maxInflight` caps the memory a
+client can make the proxy buffer (the responses path holds the received
+body plus the translated chat object, so roughly 2× `bodyLimitBytes` per
+request), `maasProxy.requestTimeoutMs` caps how long one request may hold a
+slot — a stalled upload is closed and its slot freed, so it cannot park
+every slot forever — and the responses path's 60 s stream-idle bound closes
+a stalled upstream body; MaaS's own per-client quota bounds what gets
+through. TLS terminates at the cluster router (edge
+termination, the console Route's pattern), so the bearer is decrypted there
+and crosses the router→Service→pod network in plaintext and is re-encrypted
+by the proxy only on its hop to MaaS: the cluster network is the trust
+boundary, and reencrypt/passthrough is not available for a sandbox (a
+sandbox trusts public CAs only). The caller's query string is forwarded
+unchanged onto the fixed upstream path (`/v1/messages` or
+`/v1/chat/completions`) — it can select MaaS-side parameters but cannot
+change the origin (no SSRF).
+
+Values (`maasProxy.*`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Opt-in switch: false renders nothing new. |
+| `host` | `""` | REQUIRED when enabled. One source of truth: the Route's `spec.host` and the computed shared-env URL. Bare hostname; the cluster's wildcard certificate covers it only when it is under the cluster's apps domain — a custom host needs its own certificate coverage. |
+| `port` | `8080` | The proxy's listen port (Service/Route target). |
+| `timeoutSeconds` | `300` | The Route's `haproxy.router.openshift.io/timeout`, an upstream-**inactivity** bound: an actively streaming SSE turn continues past it, a stalled upstream is closed after that much silence. The responses path's own 60 s idle bound fires first, with a Responses terminal event. |
+| `bodyLimitBytes` | `16777216` | `MAAS_PROXY_MAX_BODY_BYTES` (accepted 1024–67108864). |
+| `upstreamTimeoutMs` | `120000` | `MAAS_PROXY_UPSTREAM_TIMEOUT_MS` — the response-header wait only (accepted 1000–600000); a streaming body is never cut. |
+| `requestTimeoutMs` | `120000` | `MAAS_PROXY_REQUEST_TIMEOUT_MS` (accepted 1000–600000): the whole-request receive deadline (Node's `requestTimeout`, with `headersTimeout` kept equal so the value is not silently clamped). A request whose headers and body have not fully arrived within it is closed, and the aborted upload releases its in-flight slot — a stalled upload cannot hold a slot forever. The deadline covers receiving the request only: a fully received message leaves Node's tracking list, so a long streaming response is never cut. |
+| `maxInflight` | `32` | `MAAS_PROXY_MAX_INFLIGHT` (accepted 1–256): the concurrent-request bound. Above it the proxy answers 429 `rate_limit_error` with `retry-after: 1` before reading the body, and no upstream call is made. `maxInflight × bodyLimitBytes` bounds the buffered request bytes (512 MiB at the defaults; the responses path holds the body plus the translated chat object, ≈2× that per slot) plus one upstream socket per slot — size `resources` accordingly. |
+| `resources` | `{}` | The container's resources; see the `maxInflight × bodyLimitBytes` sizing rule above (≈2× on the responses path). |
+
+The Deployment's fixed upstream is `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
+(`required` when enabled) and its paths are `/v1/messages` and
+`/v1/chat/completions` on that base; the shared-env ConfigMap gains
+`JUKEBOX_ANTHROPIC_BASE_URL=https://<maasProxy.host>/maas/v1`, which the
+backend derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1` stripped)
+and which the cxbox shim prefers over `JUKEBOX_LLM_BASE_URL` (codex appends
+`/responses`) — see
+[overview.md § Inference wiring](overview.md#inference-wiring-70). A
+hand-set `sharedEnv.data.JUKEBOX_ANTHROPIC_BASE_URL` fails the render — the
+chart computes it from `maasProxy.host`, so the two can never disagree.
+
+Requirements and consequences:
+
+- The ccbox **and cxbox** provider profiles must name the proxy host with
+  `path: /maas/v1/**` (the profile governs connect-time egress and value
+  substitution, ADR-012 #177). dev-install's `profiles` step substitutes it
+  when `MAAS_PROXY_ENABLED=true`; re-run `install.sh profiles` after
+  flipping the flag. A deployment whose admin network ceiling is not open
+  must admit the proxy host — the console's create-time and compose-time
+  checks are load-bearing.
+- `JUKEBOX_ANTHROPIC_BASE_URL` takes effect on **new or recreated**
+  sandboxes only (the same ADR-006 consequence as the other shared-env
+  keys: the env is an inline create-spec snapshot, with no re-seed step).
+- The console's relayed-credential path follows the deployment's MaaS
+  Anthropic base (#302): a ccbox **or cxbox** credential created through the
+  console composes `port 443` on the requested host with the base's path —
+  `/maas/v1/**` with the proxy on, `/v1/**` without — because the profile
+  governs connect-time egress and value substitution (ADR-012 #177). The
+  console snapshots the shared-env ConfigMap **once, at boot**: a Helm
+  upgrade rolls the Deployment, so the chart-computed value is always the
+  one in force. A hand-edited key changes sandbox env immediately (the
+  runtime reads the ConfigMap per create) but not this process
+  generation's credential path until the next console start — a
+  connect-time deny, never a wider grant. A ConfigMap that is absent or
+  unreadable at boot fails the console start (a miswired read must not
+  silently compose `/v1/**`); `ops/cli.js credential-profiles` applies the
+  same rule. The other three harnesses keep `/v1/**`, and a catalog profile
+  template's own endpoint path still wins. A ccbox credential created
+  before the proxy was enabled shows `needsReEntry` until it is re-entered,
+  or converged with
+  `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
+  provider `m8-ccbox-claude-maas`
+  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
+  remains the operator-created route; neither path is live-verified yet
+  (#295).
+- Read the route host back with
+  `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
+  — it always equals `maasProxy.host`.
+- dev-install: `MAAS_PROXY_ENABLED` (default `false`) and `MAAS_PROXY_HOST`
+  (empty = `agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}`). With the
+  proxy on, `cluster.sh step_console` also waits for
+  `deploy/agents-jukebox-maas-proxy` and dies unless the Route reports
+  `Admitted=True`. That check proves the router admitted the host, not that
+  the certificate the router presents covers it: a host outside the
+  wildcard's coverage can still be admitted, and the sandbox will then
+  reject its TLS. A custom host must therefore be covered by a certificate
+  the sandbox trusts (the `host` row above).
+- Live status: **not live-verified** — code + unit evidence only. A live row
+  inside a sandbox additionally needs the egress preflight in § Sandbox
+  egress below. The #125 row is explicitly **deferred** on that preflight
+  plus a console image carrying the translator, a proxy-enabled deployment
+  and a cxbox agent with a relayed credential.
+
+## Exposed app services (#113)
+
+A harness whose catalog row carries both `exposedPort` and `serviceName`
+gets that port exposed through the gateway (`ExposeService`, `STRIP`
+authorization) at create/recreate (inline `serviceExposures`, re-adopted on
+start) and served to the browser under the **console origin** at
+`/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
+agent authorization matrix (owner / shared / admin; a stranger gets the
+indistinguishable 404). The admin sets the pair in the harness catalog; the
+backend rejects a pair that is only half set, and a `serviceName` must be an
+RFC 1123 label (it becomes part of the service hostname).
+
+Gateway requirements and facts:
+
+- The console dials the **gateway Service** on its 8080 listener and selects
+  the endpoint by TLS SNI + `Host` (both the bare service hostname), so the
+  console needs its existing gateway CA and nothing new.
+- **Gateway-mediated service routing must be on.** The `openshell-0.1.10`
+  chart ships `gatewayConfig."openshell.gateway".enable_gateway_service_routing:
+  false` for Kubernetes, and with it off an exposed service has **no routed
+  address** at all (the console answers `503 app_unavailable` and never
+  dials; the gateway itself says "No public URL is configured for this
+  service"). `infra/dev-install` sets it to `true` in both gateway-values
+  branches; an install created before that setting must converge the gateway
+  release once (`install.sh oidc-enable`). The chart's other documented
+  path (`[openshell.supervisor.app_listener]`) needs its own ingress and
+  does not match this dial.
+- The default service domain (`*.openshell.localhost`) is covered by the
+  gateway's server certificate (verified live on `aj-dev` from
+  `openshell-server-tls`), and the console reaches it through the gateway
+  Service — no DNS or SAN change is needed.
+- **Service-name grammar (#322).** `serviceName` becomes the gateway routing
+  label (`<workspace>--<sandbox>--<name>`). The 0.1.10 gateway accepts only a
+  lowercase DNS label of **at most 19 characters** with sandbox service
+  routing on (`[invalid_config] service must be at most 19 characters for
+  sandbox service routing`); the console enforces the same 1–19 bound at
+  catalog PUT/POST, so a value it accepts cannot fail later at the agent's
+  first start. A catalog row that predates the bound (20–63 characters)
+  declares no exposure — the agent page simply offers no app — instead of a
+  start that fails with a constant `502`.
+- **Address resolution (#321).** With routing on, the service host is taken
+  from `applicationUrl` when the gateway has a public application address,
+  else from `url`, else from `gatewayUrl` — the proto's documented
+  preference order. On gateway 0.1.10 with `enable_gateway_service_routing`
+  and no public application address configured, `applicationUrl` is **empty
+  by design** and the routed host (e.g.
+  `default--<sandbox>--<service>.openshell.localhost`) arrives in
+  `url`/`gatewayUrl`; reading only `applicationUrl` made every exposure
+  unusable (`503 app_unavailable`). A candidate whose hostname is the
+  console's configured gateway address (the `domain: false` shape) is never
+  used — dialling it would loop back into the gateway. The console always
+  dials the gateway's own port; the resolved address's port is informational
+  only.
+- A deployment that **changes the gateway service domain** must add that
+  domain to the gateway server certificate's SANs (the chart's
+  `pkiInitJob.serverDnsNames`, and the same wildcard shape); otherwise every
+  proxied app answers 502 with a certificate-name error. The gateway's own
+  config is the source of truth for the domain; no console or chart value
+  changes.
+- The exposed endpoint is **ingress to the gateway**, not sandbox egress: it
+  needs no sandbox network-policy rule, so #295 does not gate it. The backing
+  process must be running inside the sandbox — endpoints persist across
+  stop/start, but the process does not, which is why a stopped agent answers
+  `409 agent_not_running` from the console (a stop that races the cached
+  status sweep can still relay the gateway's 412/502).
+- A failure decision (expose/list failed, endpoint unusable) is cached for up
+  to `APP_PROXY_ENDPOINT_CACHE_MS` (default 30 s) before the proxy retries,
+  and a failed warm-up is retried at the next start/recreate — an exposed
+  harness whose first expose failed shows "app unavailable" until then.
+
+The proxied app shares the console origin: its JavaScript can call `/api/*`
+as the viewing user. That is the **accepted known limitation** recorded in
+ADR-012 (2026-11-30 decision) and `overview.md`; the console never forwards
+the session cookie upstream and forces app cookies into the agent's prefix.
+Live rows (code-server, both themes, stop/recreate, revocation, `deleteService`
+and the two gateway probes) are owner-run; the feature is **not live-verified**
+yet.
 
 ## OLM operators
 
@@ -86,14 +504,21 @@ OLM/package-server is listed for completeness):
 These components are NOT OLM operators — they install via a kubectl
 manifest or a Helm chart and are documented separately from the list
 above. Versions observed 2026-10-10 (spike
-[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to 0.1.5
-on 2026-10-22 (#109):
+[S5](../project/spikes/S5-openshift-admission.md)); OpenShell upgraded to
+0.1.10 on 2026-11-28 (#265) and to 0.1.11 on 2026-12-01:
 
 | Component | Version (observed) | Install method |
 | --- | --- | --- |
 | Agent Sandbox controller | `registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.0.6` (CRD `sandboxes.agents.x-k8s.io/v1beta1`) | `oc apply --server-side -f sandbox.yaml` from the release — `install.sh controller` (#118) downloads and verifies [`sandbox.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml) (sha256 `b995db5839f2bdca3a24b8bbefdec405df662d6dd223eec8f5dc74098c974231`) before applying it. **Alternative, not validated here:** on OpenShift AI 3.5 the Red Hat build of Agent Sandbox is an OLM Subscription (`agent-sandbox-operator`, channel `preview-0.9`, same CRD group); the AgentOps workshop runs the gateway on it. Install one or the other, never both |
-| OpenShell gateway | `helm-chart-0.1.5` (OCI `ghcr.io/nvidia/openshell/helm-chart`; gateway/supervisor/sandbox-runtime images 0.1.5) | Helm chart, one release per namespace — § Install order step 3 |
-| `openshell` CLI | 0.1.5 | Linux musl tarball from the GitHub release |
+| OpenShell gateway | `openshell-0.1.11` (OCI `quay.io/ai-openshell/charts/openshell`, tgz sha256 `d1a1694e8e5b34a43588f69710a67f64ad3ab26ddacc3f5ef4aeb4a9c644d4a6`; live upgrade 2026-12-01: pod image `quay.io/ai-openshell/gateway:0.1.11`, rendered supervisor `quay.io/ai-openshell/supervisor:0.1.11`); Kubernetes ≥ 1.33 is upstream's minimum tested version; the chart's `agentSandbox.preflight` requires the Agent Sandbox CRD to be served (it is) | Helm chart, one release per namespace — § Install order step 3 |
+| `openshell` CLI | 0.1.11 (installed from the verified release tarball; `status` reports 0.1.11) | Linux x86_64 musl tarball from the GitHub release, verified against its `openshell-checksums-sha256.txt` |
+
+The **sandbox runtime image** is not part of the observed row: the chart
+does not render `sandbox_runtime_image` under default values, so the
+gateway's built-in default (`quay.io/ai-openshell/sandbox:<appVersion>`,
+i.e. `0.1.11`) applies. That tag is the chart's appVersion-derived
+default, not a recorded observation — see `lessons.md` § OpenShell
+0.1.11.
 
 Network prerequisite: OVN-Kubernetes is the CNI — it enforces the
 per-sandbox `NetworkPolicy`, a hard OpenShell requirement (verified by
@@ -122,8 +547,8 @@ breach node etiquette (see S9 §1).
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
-| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | Per-harness sizing is M10 (#90). |
-| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed. A running or kept volume keeps the size it was created with. |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
 must equal the gateway's sandbox namespace (both the RBAC Role and the
@@ -134,27 +559,38 @@ console's own ServiceAccount namespace — leave it unset.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both delete legs — the admission RPC and the `waitDeleted` poll — use this value, so the sandbox leg is up to `2 ×` it plus the volume step; the #176 credential teardown adds `2 × GATEWAY_RPC_TIMEOUT_MS` (15 s default) per credential row inside the same locked span — `~130 s` with one credential and `~700 s` at the default `consoleLimits.credentialMaxPerAgent` of 20, which the 130 s Route timeout deliberately does not cover (#236 still owns that overflow). |
-| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179) or a credential POST (#176, same per-agent lock) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default), while a contended recreate adds its create and two reads on top of the same delete legs (~180 s, NOT covered; raise `route.timeoutSeconds` on recreate-heavy installs) (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both delete legs — the admission RPC and the `waitDeleted` poll — use this value, so the sandbox leg is up to `2 ×` it plus the volume step; the #236 credential teardown is budget-bounded rather than unbounded: the DELETE derives one budget of `lockWaitMs + 2 × deleteTimeoutMs + 10 s − 5 s` (`agents/delete-budget.ts`, 125 s at these defaults) and starts a credential row only while the remaining budget funds both of its gateway calls (`2 × agentGateway.rpcTimeoutMs`) plus the volume step's own 10 s reserve — 40 s at the defaults. A step the budget cannot fund answers the fixed `502 credential_teardown_failed` with the row, the volume and the credential rows kept, so a retry converges; at the pathological bound (every gateway delete hitting its 15 s deadline) a 20-credential agent can need ~7 converging attempts. Raising `agentGateway.rpcTimeoutMs` widens that per-credential worst case and shrinks how many rows fit per attempt. |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179), a credential POST (#176), a credential DELETE (#235, the same per-agent lock) or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its three teardown RPCs — the provider detach from the agent's sandbox (#248), then the provider delete and the profile delete, each bounded by `GATEWAY_RPC_TIMEOUT_MS` — so its wait plus that span is at most `lockWaitMs + 3 × 15 s` = 30 s + 45 s = ≤ 75 s at the defaults, inside `route.timeoutSeconds` (130 s) (#235, #248). Raising `GATEWAY_RPC_TIMEOUT_MS` re-prices that worst case, so it must be re-checked against `route.timeoutSeconds`. Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default), while a contended recreate adds its create and two reads on top of the same delete legs (~180 s, NOT covered; raise `route.timeoutSeconds` on recreate-heavy installs) (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
 
 ### `agentGateway.*` (#181)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). DELETE's sandbox-removal admission is NOT bounded here: it uses `agentRuntime.deleteTimeoutMs` (#236, so a slow controller admission is not misclassified), and a deadline abort on it scopes as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224). A deadline abort on the other mutating RPCs classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
+| `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). DELETE's sandbox-removal admission is NOT bounded here: it uses `agentRuntime.deleteTimeoutMs` (#236, so a slow controller admission is not misclassified), and a deadline abort on it scopes as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224). A deadline abort on the other mutating RPCs classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The credential teardown prices one credential row at `2 ×` this value and the DELETE's budget admits only rows it can fund (#236). The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
 | `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). |
 
-### `agentLimits.*` (#139)
+### `agentLimits.*` (#139, #143)
+
+Both values are integers `0..10000` (`0` = no bound), as is the DB-only
+`maxRunningAgentsPerUser` in the same singleton. The chart's
+`infra/helm/agents-jukebox/values.schema.json` validates both keys at
+render (#253): a non-integer, negative or above-`10000` value fails
+`helm template`/`helm upgrade` naming the key and the range before anything
+is applied. The backend's env loader and dev-install still reject an
+out-of-range value at boot — the schema just fails the deploy earlier.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). Runtime adjustment by a portal admin is #141 — until then this is deploy-time only (re-run `install.sh console` / `helm upgrade`). |
+| `agentLimits.maxPerUser` | `AGENT_MAX_PER_USER` | `5` | `POST /api/agents` answers `409 agent_limit_reached` once a non-admin caller owns this many agents. `0` = no cap. Members of `console.auth.adminGroup` are exempt (the namespace storage quota below still bounds them). A `deleteData=false` volume is orphaned: its agent row — and this cap slot — is gone, so the kept volume is **not** counted here (the kept-volume bound below owns it), while its PVC still consumes `storageQuota.*` until it is purged. Since #94 this value is the **boot seed/fallback** of the DB `quotas` singleton, not the enforcement source: an administrator adjusts the live value at runtime in Administration → Quotas and the edit survives restarts (a restart with an unchanged env writes nothing). The Agents page shows `X of Y agents · R of N running` and disables Create at the cap with the reason (#189); the `409` remains the gate. |
+| `agentLimits.maxKeptVolumesPerUser` | `AGENT_MAX_KEPT_VOLUMES_PER_USER` | `5` | #143 — `DELETE /api/agents/:id?deleteData=false` answers `409 kept_volume_limit_reached` — BEFORE anything is destroyed — once the agent OWNER's kept-volume ledger holds this many volumes. `0` = no bound. Admins are exempt for their OWN agents only: an admin deleting another user's agent is refused against that user's bound. `deleteData=true` is never refused. A kept volume is **not** counted by `maxPerUser` (a separate bound, by design). Pre-existing orphans (kept before this release, or purged outside the console) are not counted. Seed/fallback of the same `quotas` singleton (`updated_by IS NULL`), runtime-adjustable in Administration → Quotas — never deploy-time only. Nil-safe chart key: a release predating it renders nothing and the backend uses its compiled default `5`. |
 
 ### `networkPolicy.*` (#86, 9.3)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The seed/fallback admin ceiling for agent egress, a JSON array. Since M10 10.2 (#91) the effective ceiling is the DB-backed global policy an administrator saves under Administration (`/api/admin/network-policy`); precedence is **saved DB row > this value > the compiled-in `["*"]`**, and with no saved row the deployment behaves exactly as before. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). The saved policy also carries a blocklist (deny precedence: a host in both lists is blocked). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matches through the supervisor DNS-mapping path on 0.1.5), so ceiling wildcards only widen what the admin admits. Read through a 15 s TTL cache (invalidated immediately on the writing replica), so an admin edit reaches the effective-policy report, the PUT-config live apply, create/recreate and the pending-review projection within ~15 s — never a redeploy, and never a push into a running sandbox (the change applies at the agent's next create, recreate or configuration save). Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. |
+| `networkPolicy.globalAllow` | `AGENT_NETWORK_GLOBAL_ALLOW` | `["*"]` | The seed/fallback admin ceiling for agent egress, a JSON array. Since M10 10.2 (#91) the effective ceiling is the DB-backed global policy an administrator saves under Administration (`/api/admin/network-policy`); precedence is **saved DB row > this value > the compiled-in `["*"]`**, and with no saved row the deployment behaves exactly as before. `["*"]` = open ceiling (no host blocked by the admin); a list of hosts = allowlist — entries may be hostnames or `*.domain` patterns (the ceiling matcher admits a wildcard's subdomains only; the apex must be listed explicitly). The saved policy also carries a blocklist (deny precedence: a host in both lists is blocked). A bare `*` must be ALONE; an empty list is refused at backend boot (it would silently deny every host). The composer never emits wildcard rules for the sandbox (S11 Q1 probes 4/5 — a wildcard never matched through the supervisor DNS-mapping path on 0.1.5; not re-verified on 0.1.10), so ceiling wildcards only widen what the admin admits. Read through a 15 s TTL cache (invalidated immediately on the writing replica), so an admin edit reaches the effective-policy report, the PUT-config live apply, create/recreate and the pending-review projection within ~15 s — never a redeploy; since #192 an admin save also pushes the new ceiling to every running agent before its PUT answers (see `networkPolicy.push.*` below), and non-running agents pick the change up at their next create, recreate or configuration save. Applied at create/recreate and live on the PUT config path (a failed live apply always bumps `configVersion` so `restartRequired` stays the honest pending signal; a `PUT` whose status projection degrades to `error` — the running state is unproven — bumps when the request's hosts changed, an unchanged-hosts write has nothing to apply and does not bump; an `env` change is never live and also keeps it pending until the next recreate). Nil-safe in the chart: a release predating the key renders nothing and the backend's compiled-in `["*"]` applies. The Administration page's first save over this deployment default asks for confirmation first, naming this value and `AGENT_NETWORK_GLOBAL_ALLOW` (#186): from that save on the DB row wins and this value stops applying. There is no in-product revert: the admin route is `GET`/`PUT` only (no `DELETE`, no UI control), and re-saving the deployment values does not help while the row exists — the read keeps answering `source: 'database'`. To revert, delete the singleton row (`DELETE FROM global_network_policy;`) over the PostgreSQL port-forward documented in § PostgreSQL; the admin read then reports `source: 'env'` again and every ceiling consumer converges within the 15 s cache TTL. |
+| `networkPolicy.push.maxAgents` | `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` | `100` | #192 — how many running agents one admin save of the global policy pushes the new ceiling to (candidates in agent-id order; the rest are reported `skipped` / `code: 'cap'` in the PUT's `push` report). Accepted range 1–1000 (integer, pattern `^[1-9][0-9]{0,3}$`); the backend fails loud at boot on anything else. Deploy-time only (no runtime admin surface). Raising it does not add a time term to `route.timeoutSeconds` (the budget bounds starts) — see the `budgetMs` row for the arithmetic. Nil-safe chart key: a release predating it renders nothing (backend default 100). |
+| `networkPolicy.push.budgetMs` | `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS` | `45000` | #192 — the wall-clock budget for STARTING new pushes during one admin save (measured from the status sweep; a started push runs to completion). Agents past it are reported `skipped` / `code: 'budget'` — never silently dropped — and no retry is scheduled. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend fails loud at boot on anything else. `route.timeoutSeconds` (130 s) must cover the sweep (`GATEWAY_RPC_TIMEOUT_MS`, 15 s per page) + this budget + the last attempt (≈ 47 s common case: 2 s lock wait + 15 s `statusOf` + 30 s `applyNetworkPolicy`; up to ≈ 107 s when both approval-drift re-apply rounds fire, 2 × 30 s more) + DB/serialization ≈ 1 s: ≈ 108 s at the default 45000, so the safe budget ceiling is ≈ 67 s with a single-page sweep (each additional sweep page adds 15 s), and the pathological-drift attempt can exceed 130 s even at the default. When the Route timeout fires the admin gets a 504 while the push keeps running server-side — the save already landed, so no data is lost. Neither knob is scaled automatically. Nil-safe chart key: a release predating it renders nothing (backend default 45000). |
 
 ### `presence.*` (#201)
 
@@ -190,15 +626,20 @@ replay semantics own the retry.
 | `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
 | `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
 | `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
-| `consoleLimits.ticketMaxEntries` | `TICKET_MAX_ENTRIES` | `10000` | The in-memory term-ticket map's bound: at capacity the store purges expired entries first, then evicts the oldest live ticket (one warn per eviction in the server log). A positive integer — the backend fails loud at boot on `0` or an unparsable value. Per-pod state: correct while the console runs one replica (#101). The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint 30/min) are compiled-in constants, NOT tunable here. |
+
+The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint
+30/min) and the `/term` ticket TTL (30 s, purge on every mint plus the login
+sweep, no entry cap — the `term_tickets` table is bounded only by those
+sweeps) are compiled-in, NOT tunable here; the tickets themselves are
+database rows.
 
 ### `storageQuota.*` (#139)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `storageQuota.enabled` | — (dev-install `STORAGE_QUOTA_ENABLED`) | `false` in the chart, `true` in dev-install | Renders a namespace `ResourceQuota` named `agents-jukebox-storage` capping PVC count and total requested storage. Off by default in the chart (a platform-admin opt-in — writing a `ResourceQuota` needs more than the namespace `admin` role; the console's own Role never requests `resourcequotas`, see `console-role.yaml`); dev-install turns it on by default. |
-| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC orphaned by `deleteData=false` (its row — and cap slot — is gone, but the PVC and its quota usage remain until a cluster admin reclaims it; see `agentLimits.*` above and ADR-010's amendment). Formula: `2 + maxPerUser × expected concurrent users + headroom`. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
-| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `maxPerUser × expected concurrent users × agentVolumes.size`. Required when `storageQuota.enabled` is true. Must include a Kubernetes quantity suffix (`Mi`/`Gi`/`Ti`) — a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail; the chart's `storage-quota.yaml` `fail`s the render if the suffix is missing (dev-install's own validator checks the same shape). |
+| `storageQuota.persistentVolumeClaims` | — (dev-install `STORAGE_QUOTA_PVCS`) | `30` | Counts **every** PVC in the namespace, not just agent volumes — the PostgreSQL data PVC and the gateway's own data PVC count too (2 "infra" PVCs with the chart's current topology; an install upgraded from a release that still rendered `repos-pvc` also counts the orphaned claim), plus any PVC kept by `deleteData=false` (its agent row — and the agent cap slot — is gone, and #143 gives it a ledger row and a purge surface, but the PVC and its quota usage remain until its owner or an admin purges it; see `agentLimits.*` above and ADR-010's 2026-11-24 amendment). Formula: `2 + (maxPerUser + maxKeptVolumesPerUser) × expected concurrent users + headroom` — a user may hold `maxPerUser` live PVCs **plus** up to `maxKeptVolumesPerUser` kept ones. Required when `storageQuota.enabled` is true — `helm template`/`install` fails loud if unset. |
+| `storageQuota.requestsStorage` | — (dev-install `STORAGE_QUOTA_STORAGE`) | `300Gi` | Same accounting, by requested storage: ~2Gi of infra PVCs (PostgreSQL 1Gi + gateway data 1Gi at their current sizes; an upgraded install also counts the orphaned `repos-pvc` 10Gi until it is deleted) plus `(maxPerUser + maxKeptVolumesPerUser) × expected concurrent users × the per-harness effective size` (the catalog row's `volume_size` when set, else `agentVolumes.size`; kept volumes included — a kept PVC holds its storage until purged). Required when `storageQuota.enabled` is true. Must be a positive whole number with a Kubernetes quantity suffix — the chart accepts `Ki`/`Mi`/`Gi`/`Ti`/`Pi`/`Ei` and `k`/`M`/`G`/`T`/`P`/`E`, and `storage-quota.yaml` `fail`s the render on a zero or fractional mantissa (`0Gi`, `0.5Gi`) as well as on a missing suffix; a bare number such as `300` is bytes, not gigabytes, and every subsequent agent-volume create would then fail. dev-install's own validator (`infra/dev-install/lib/common.sh`) accepts whole `Mi`/`Gi`/`Ti` only — deliberately narrower: the params file is not a Kubernetes manifest. |
 
 This object is chart-owned: `helm upgrade` re-renders it (shrinking or
 growing the quota), setting `storageQuota.enabled: false` and
@@ -237,6 +678,16 @@ and a retry succeeds.
   (`openshell-node-reader-$NS`, see
   [§ Fresh-cluster gotchas](#fresh-cluster-gotchas)); a project-admin
   alone fails that step with `Forbidden`.
+- **Kubernetes ≥ 1.30** (OpenShift 4.17 or newer): the chart ships a
+  cluster-scoped `ValidatingAdmissionPolicy` +
+  `ValidatingAdmissionPolicyBinding` (the console's PVC write boundary,
+  #256), which need the GA `admissionregistration.k8s.io/v1` API
+  (ValidatingAdmissionPolicy is stable since Kubernetes 1.30). They are
+  cluster-scoped, so the cluster-admin grant above covers creating,
+  updating and deleting them; a namespace `admin` alone does not. On an
+  older API server the render still succeeds and the install fails when
+  the objects are submitted (`no matches for kind`). Everything else in
+  the chart is namespace-scoped.
 - **CLI tools**, on whichever machine runs `install.sh`: `oc`, `helm`
   ≥ 3.14, `jq`, `yq` (v4), `curl`, `base64`, `sha256sum`.
   `install.sh check` lists anything missing. `shellcheck` is a CI-only
@@ -314,20 +765,198 @@ converges to the SAME OIDC-enabled values already live, so it prints
 having `oidc-enable` immediately re-apply OIDC and restart it a second
 time.
 
+0.1.11 keeps the chart name, ref and values shape of 0.1.10 (the tgz
+moves to `d1a1694e…`); it adds an `agentSandbox.preflight` template that
+fails the render when neither `agents.x-k8s.io/v1beta1` nor `v1alpha1` is
+served — the dev cluster serves `v1beta1`. For offline renders declare it
+(`helm template --api-versions agents.x-k8s.io/v1beta1`).
+
+0.1.10 **renamed the chart** to `openshell` and moved it to Quay
+(`oci://quay.io/ai-openshell/charts/openshell`); the **release name stays
+`openshell`**, so `helm list`, `openshell-config` and the converge check
+are unchanged. The images moved to `quay.io/ai-openshell/*` (names in the
+version table above), and the chart now defaults
+`gatewayConfig."openshell.gateway".enable_gateway_service_routing` to
+`false`. `infra/dev-install` sets it to `true`: since #113 the console
+resolves an exposed harness UI through a gateway service URL, and with
+routing off the endpoint has no `applicationUrl` (see § `#113` —
+`/apps/:agentId/*` above).
+Every values key this step sets still renders on 0.1.10, and the
+`--reset-values -f` rule is unchanged.
+
+Credentialed shared-provider hosts additionally need an inspected (L7)
+or explicitly uninspected rule at the gateway — see
+[§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
+
+### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
+
+**Status (2026-12-01): fixed upstream in `v0.1.11`, probed PASS on this
+cluster, and `aj-dev` now runs 0.1.11 — sandbox egress works here.** The probe (scratch namespace
+`openshell-fix`, node kernel `5.14.0-570.154.1.el9_6`, CLI 0.1.11 over
+mTLS + OIDC) got `CONNECTED` to an allowed `example.com:443`,
+`POLICY_LOCAL` on `policy.local`, a **real denial**
+(`NET:OPEN DENIED … transparent_tcp_policy_denied`) for a host outside the
+policy, the supervisor's own
+`NET:OPEN [INFO] ALLOWED … [policy:allow_cloudflare engine:opa]`, and zero
+`auxv` panics. Upstream PR #6076 dropped `rustix` from
+`openshell-binary-identity` and resolves clock ticks via
+`libc::sysconf(_SC_CLK_TCK)` with the `USER_HZ` fallback. Evidence:
+`logs/spike-283/fix-release/`. The dev cluster moved to 0.1.11 on
+2026-12-01 (chart pin + tgz sha256 + `@ai-openshell/sdk` in
+`infra/dev-install`, owner-run Helm); the preflight below stays the gate
+for any live row that claims network works.
+
+**OpenShell 0.1.10 cannot serve sandbox egress on a node kernel below
+6.4** — RHEL/RHCOS 9.x nodes are 5.14, so this is the dev cluster's
+current state. Every mediated `connect()`, **allowed or denied**, panics
+the workload's network broker and is answered `EIO`:
+
+```text
+thread 'openshell-network-broker' panicked at rustix-1.1.6/…/auxv.rs:269:
+called `Result::unwrap()` on an `Err` value: ()
+ERROR openshell_sandbox::network_broker: sandbox network notification handler panicked (…, syscall=42)
+```
+
+Because the connection never reaches the supervisor, there is no
+`NET:*` event, no denial and no draft chunk: `policy.local`, allowed
+egress and drafted policy chunks are all unreachable. Root cause:
+0.1.10's identity resolver converts `/proc/<pid>/stat` start time to
+epoch ms and calls `rustix::param::clock_ticks_per_second()`
+(`crates/openshell-binary-identity/src/lib.rs` `start_time_ms`, added by
+upstream c944adf5 / #5251, absent through 0.1.9) on the broker thread;
+rustix's `init_auxv` panics when `PR_GET_AUXV` (Linux ≥ 6.4) is missing
+and `/proc/self/auxv` cannot be opened, and the static stays unset so
+every connect panics again. 0.1.5 served egress on the same node
+([S11](../project/spikes/S11-network-policy.md)) — this is an
+isolation-backend regression, not a policy or values problem. #5231
+moves identity work off the broker thread but keeps the call, and
+`v0.1.11-pre.2` ships identical broker and identity code — a scratch
+probe of it on the same 5.14 kernel failed **identically** on 2026-11-29
+(issue #295: same `auxv.rs:269` panic, `EIO` on an allowed host and on
+`policy.local`), so it is not the fix. Filed upstream as
+[ai-openshell/openshell#6069](https://github.com/ai-openshell/openshell/issues/6069);
+track [#295](https://github.com/rh-aiservices-bu/agents-jukebox/issues/295)
+until a kernel ≥ 6.4 or an upstream fix, do not describe a 0.1.10
+sandbox as network-ready, and any milestone whose live rows need egress
+is gated on this.
+
+**Egress preflight — mandatory before any live row that claims network
+works** (a milestone's four legs can pass without exercising egress,
+which is how this surfaced only at #283). One allowed host, plus the
+local policy API:
+
+```bash
+cat > /tmp/policy-allow-tcp.yaml <<'YAML'
+version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /bin, /lib, /lib64, /etc, /proc, /dev/urandom, /var/log]
+  read_write: [/sandbox, /tmp, /dev/null]
+landlock:
+  compatibility: best_effort
+network_policies:
+  allow_cloudflare:
+    name: allow-cloudflare
+    endpoints:
+      - { host: example.com, port: 443, protocol: tcp }
+    binaries:
+      - { path: /bin/bash }
+YAML
+openshell sandbox create --name egress-probe --policy /tmp/policy-allow-tcp.yaml \
+  --no-auto-providers --no-tty --detach -- bash -c 'exec sleep infinity'
+openshell sandbox exec --name egress-probe -- bash -lc \
+  'exec 3<>/dev/tcp/example.com/443 && echo CONNECTED; \
+   exec 3<>/dev/tcp/policy.local/80 && echo POLICY_LOCAL'
+kubectl -n <release-ns> logs default--egress-probe --tail=40 | grep -i panicked
+openshell sandbox delete egress-probe
+```
+
+Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
+with the auxv panic means #295 is still live: stop, do not record the
+leg as passed.
+
+### Gateway admission limit (#145)
+
+The console authenticates to the gateway as ONE service principal
+(mTLS), so every user's create/start/stop spends the same **per-caller**
+mutation admission bucket — the bucket key is a hash of the
+authenticated identity, not the end user. Since OpenShell 0.1.9 the
+ceiling is the gateway config key
+`[openshell.gateway] mutation_admission_limit_per_caller`: upstream-
+documented default `1000`, range `1..=1_000_000`, and an out-of-range
+value is **clamped at gateway startup** rather than rejected (startup is
+not a guard — the dev-install shell test is; neither default has been
+read back from the live gateway, so treat them as upstream documentation
+until `helm get values` / the ConfigMap read below shows the actual
+values). It counts durable mutation admission **rows
+per caller across every replica sharing the gateway database**: replicas
+must use the same value, and it is not a per-process limit. This dev
+install runs one StatefulSet replica on the chart's per-pod SQLite, so
+it is one bucket; a multi-replica gateway needs a shared external
+database and the same value on every replica (#271, out of scope here).
+A resolved success frees its slot after
+`mutation_replay_window_seconds` (upstream-documented default `86400`;
+the dev-install does not set it) plus the sweep;
+unresolved admissions are never swept and need reconciliation
+(`docs/project/lessons.md`, ADR-009).
+
+`infra/dev-install` sets `10_000` in both gateway values branches (the
+base mTLS-only block and the OIDC-enabled one). Read it back from the
+release's values and from the rendered gateway config:
+
+```sh
+helm get values openshell -n "$NS" -o json \
+  | jq -e '."gatewayConfig"."openshell.gateway".mutation_admission_limit_per_caller == 10000'
+oc -n "$NS" get configmap openshell-config -o json \
+  | jq -er '.data["gateway.toml"]' \
+  | grep -n 'mutation_admission_limit_per_caller'
+```
+
+Expect exactly one `mutation_admission_limit_per_caller = 10000` line
+under the `[openshell.gateway]` header (the chart renders
+`gatewayConfig` keys as TOML tables; `openshell-config` is the
+release's `<fullname>-config` ConfigMap, the same read the operator
+runbook uses for `gateway.toml`). The console
+chart does not install the gateway: a non-dev deployment sets this key
+on its own OpenShell release and reads it back the same way. The value
+is a fixed dev-install constant, not a params/env knob.
+
 ### 4. Realm — `realm`
 
-`install.sh realm` reconciles the Keycloak realm, both clients, their
+`install.sh realm` reconciles the Keycloak realm, all three clients, their
 mappers, the two groups and the optional test user against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
 `partialImport`, which regenerates client UUIDs and secrets on every
-run (`docs/project/lessons.md`). See
+run (`docs/project/lessons.md`). The console client's groups mapper is
+reconciled with Full group path **on** (#196) and its group list stays
+bare leaf names (they are the root-group *creation* list): after this
+step a login's ID token carries `/agents-jukebox-admins`,
+`/agents-jukebox-users`. Because this step is the only writer of the
+mapper, it must run **before** the console step for #196 — see
+[§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
+See
 [`keycloak-configuration.md`](keycloak-configuration.md) for what the
 realm and clients actually contain; that document stays the UI
 reference, the recipe is just another way to reach the same end state.
 Redirect URIs, web origins and the post-logout URI attribute are
 unioned with whatever another install on the same realm already added,
-never pruned.
+never pruned. With `CONSOLE_CLIENT_CONFIDENTIAL=true` this step reads the secret
+Keycloak generated for the confidential `agents-jukebox-console-web`
+client (reconciled from the template on every run, flag or no flag) —
+`GET /clients/{id}/client-secret` — and writes the value into Secret
+`agents-jukebox-console-client` key `client-secret` — create, or patch
+only when it differs, restarting the console when the value changes.
+`agents-jukebox-console` is never flipped: the template's
+`publicClient: true` keeps it public — and heals a realm an earlier
+flag-on run left confidential — because the
+`openshell` CLI's device grant needs a public client. Keycloak owns the
+value: the step never pushes one into it (a `PUT` on the secret endpoint
+404s on RHBK, and a `secret` field in the client representation is
+ignored — `docs/project/lessons.md`). That is why `realm` must run
+**before** `console` when the flag is on, and why the two are run
+together (`realm console`) — between them a running console can pair the
+old client id with the new Secret until the rollout completes.
 
 ### 5. Gateway service credential — `oidc-secret`
 
@@ -357,7 +986,14 @@ the operator's host doesn't have). An existing secret is left alone and
 checked only by byte length and the absence of a trailing newline
 (`tail -c1 | wc -l` = 0) — never decoded and printed (`od -c`, used by
 older hand-run installs, prints the value and is no longer used
-anywhere in this repo).
+anywhere in this repo). This step **never rotates** an existing secret;
+a deliberate rotation (e.g. the #196 cutover) is the operator command in
+[§ Full-path group claims cutover](#full-path-group-claims-cutover-196-m16).
+
+The console OIDC client Secret is not this step's: with
+`CONSOLE_CLIENT_CONFIDENTIAL=true`, `realm` owns it and copies the
+**web client's** Keycloak-generated value into it (previous section),
+so running `console-secrets` adds nothing for the flag.
 
 ### 8. Console release — `console`
 
@@ -369,6 +1005,54 @@ hardcodes the `openshell` namespace, which is wrong whenever `$NS`
 isn't literally `openshell`), the namespace's uid for
 `podSecurityContext.fsGroup`, both storage classes, and the Keycloak
 issuer/client id/public URL. Waits for the Deployment to roll out.
+
+With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also renders
+`console.auth.clientId: agents-jukebox-console-web` and the conditional
+`console.auth.clientSecret.{secretName,secretKey}` block pointing at
+Secret `agents-jukebox-console-client` key `client-secret`, which must
+exist first — hence the `realm`-before-`console` order above. The chart
+default stays the public `agents-jukebox-console` (flag off renders it
+with no `clientSecret`). The chart already mounts the Secret at
+`/etc/agents-jukebox-auth/client-secret` and sets
+`AUTH_CLIENT_SECRET_PATH`.
+
+#### PVC write boundary — read back the type check
+
+The chart's console PVC write boundary (§ Console topology) is a
+cluster-scoped `ValidatingAdmissionPolicy` +
+`ValidatingAdmissionPolicyBinding` named
+`<release>-<namespace>-console-pvc-guard` (the chart's `fullname` is the
+release name, so the documented install renders
+`agents-jukebox-$NS-console-pvc-guard` and `…-binding`). The API server
+type-checks the policy's CEL when it stores the object; a type error does
+**not** fail the install — the policy is stored and enforced
+(`failurePolicy: Fail`), so a broken expression denies every console PVC
+write, agent and kept-volume deletes included. After every
+install/upgrade read the warnings back:
+
+```sh
+kubectl get validatingadmissionpolicy \
+  "agents-jukebox-$NS-console-pvc-guard" \
+  -o jsonpath='{.status.typeChecking.expressionWarnings}{"\n"}'
+```
+
+An empty result means the expression typed cleanly and the policy
+enforces the intended shape. Any warning means the policy may deny every
+console PVC write: immediately correct the expression and — to restore
+console PVC writes without waiting for a fixed chart — remove the guard's
+two objects, which the next install renders again:
+
+```sh
+kubectl delete validatingadmissionpolicybinding \
+  "agents-jukebox-$NS-console-pvc-guard-binding"
+kubectl delete validatingadmissionpolicy \
+  "agents-jukebox-$NS-console-pvc-guard"
+```
+
+Then re-install the fixed chart (`install.sh console`). Removing and
+recreating these objects is an admin cluster-scoped action (the
+cluster-admin grant in § Prerequisites); a namespace `admin` cannot do
+it.
 
 ### 9. Providers (user-only, never scripted)
 
@@ -436,6 +1120,8 @@ Values (all under `postgresql.*` unless noted; the last row is console keys):
 | `postgresql.existingSecret` / `existingSecretPasswordKey` | Pre-created Secret NAME + key holding the password |
 | `postgresql.persistence.{size,storageClass}` | PVC size/class (`volumeClaimTemplate data`) |
 | `postgresql.externalUrlSecret.{name,key}` | Pre-created Secret holding the full `postgresql://` URL (external case only) |
+| `postgresql.caSecret.{name,key}` | Pre-created Secret NAME + key holding a private CA for an external PostgreSQL; mounted read-only at `/etc/agents-jukebox-postgresql-ca` and exported as `NODE_EXTRA_CA_CERTS` (process-global: it also anchors the console's Keycloak token/JWKS HTTPS — the gateway connection pins its own CA — and rotation needs a console rollout restart; quote both values in a values file, Helm's loader is YAML 1.1). Empty = off (#107; dev-install `POSTGRESQL_CA_SECRET` / `POSTGRESQL_CA_SECRET_KEY`) |
+| `postgresql.networkPolicy.enabled` | `true` = render the `agents-jukebox-postgresql` Ingress NetworkPolicy: 5432/TCP admitted only from this release's console pod (same namespace, `podSelector` on `app.kubernetes.io/component: console` + `name`/`instance`), no egress rule, PostgreSQL pods only (#100). `false` = no policy (an operator needs `psql`/jobs from another pod). Not the agent-egress ceiling — that is the top-level `networkPolicy.*`. Dev-install key `POSTGRESQL_NETWORK_POLICY_ENABLED`; set it in the params file, because `--reset-values` erases a manual `--set` |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
 | `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
 
@@ -443,24 +1129,76 @@ External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
 `url`) holds the full URL — append `?sslmode=verify-full` to the URL
 itself for a database reachable over the network. The console passes
-the URL to `pg@8.23.1`, whose connection-string parser
-(`pg-connection-string@2.14.1`) verifies the server certificate and
-hostname against Node's bundled CA store by default (`require` and
-`verify-ca` behave the same today but print a deprecation warning —
-use `verify-full`). A database with a private/self-signed CA needs
-that CA inside the console pod via `sslrootcert=<mounted path>`, which
-the chart does not yet support (no CA ConfigMap/Secret mount,
-`NODE_EXTRA_CA_CERTS` not templated) — open an issue for that before
-pointing the console at such a database; do not use
-`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`. TLS to
-PostgreSQL beyond a publicly-trusted server certificate is out of
-scope for the default in-cluster install (verify on cluster /
-follow-up).
+the URL to node-postgres (`pg`), which verifies the server certificate
+and hostname against Node's bundled CA store by default; the
+connection-string parser (`pg-connection-string`) only maps `sslmode`
+onto the TLS options and leaves `rejectUnauthorized` at its default
+(`require` and `verify-ca` behave the same today but print a
+deprecation warning — use `verify-full`). Do not use
+`sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
+
+### Private CA for an external PostgreSQL (#107)
+
+When the database's server certificate is signed by a private CA, create
+that CA as a Secret before install (the chart references it by name and key
+only — the material is never read or templated):
+
+```sh
+oc -n "$NS" create secret generic agents-jukebox-postgresql-ca \
+  --from-file=ca.crt=/path/to/ca.crt
+```
+
+Set `postgresql.caSecret.name` to that Secret and `postgresql.caSecret.key`
+to the key holding the CA (default `ca.crt`); quote both in a values
+overlay — Helm's values loader is YAML 1.1 and reads an unquoted `no`/`on`/`y`
+as a boolean. The console mounts exactly that one key read-only at
+`/etc/agents-jukebox-postgresql-ca` and starts with
+`NODE_EXTRA_CA_CERTS=/etc/agents-jukebox-postgresql-ca/<key>`, so the URL
+above can keep `sslmode=verify-full`.
+
+**Trust widening.** `NODE_EXTRA_CA_CERTS` is process-global: while
+`postgresql.caSecret.name` is set, the env — and the widening — is always
+active, so the CA also anchors the console's HTTPS calls to Keycloak (token,
+JWKS). Only add a CA you trust for that; the OpenShell gateway connection is
+unaffected because it pins its own CA (`console.openshell.caCrtPath`,
+default `ca.crt`). Adding
+`sslrootcert=/etc/agents-jukebox-postgresql-ca/<key>` to the URL does not
+undo it: the connection-string parser then narrows only the database
+connection's own verification to that file, never the process store. A
+truly PostgreSQL-only posture means leaving `postgresql.caSecret` unset — no
+env, no widening — and mounting the CA out-of-band (e.g. patching the
+Deployment outside the chart) with `sslrootcert=` in the URL. The chart has
+no PostgreSQL-only switch; the widening is the accepted cost of the one
+managed mechanism.
+
+**Rotation.** Node reads `NODE_EXTRA_CA_CERTS` once at process start. The
+kubelet refreshes the mounted file within about a minute, so after replacing
+the CA in the Secret restart the console to load it:
+`oc -n "$NS" rollout restart deploy/agents-jukebox-console`. There is no
+checksum annotation or restart hook — the chart has no `lookup`, so it
+cannot hash a Secret it does not own.
+
+**Failure modes.** A CA that does not sign the server certificate surfaces
+in the console log as `database unreachable … UNABLE_TO_VERIFY_LEAF_SIGNATURE`
+or `SELF_SIGNED_CERT_IN_CHAIN`, with `/api/ready` returning 503 and the
+rollout stalled. A missing Secret or key is the `FailedMount` /
+`CreateContainerConfigError` class described below. `NODE_EXTRA_CA_CERTS`
+naming a file that does not exist is only a Node warning
+(`Warning: Ignoring extra certs from …`), but the chart's render guards
+refuse a `postgresql.caSecret.name` without a `key` and a non-default `key`
+without a `name` (the default `ca.crt` is the off state), and the volume
+projects exactly the configured key, so that can only happen when an
+operator overrides the container environment by hand.
+
+The in-cluster database stays TLS-less: setting `postgresql.caSecret` there
+only widens the console's trust store (harmless, usually pointless). TLS to
+PostgreSQL beyond a publicly-trusted server certificate is out of scope for
+the default in-cluster install.
 
 ```sh
 read -rsp 'PostgreSQL URL: ' DB_URL; echo
-printf '%s' "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
+tr -d '\n' <<< "$DB_URL" | oc -n "$NS" create secret generic agents-jukebox-db-url \
   --from-file=url=/dev/stdin
 unset DB_URL
 ```
@@ -481,10 +1219,58 @@ delete it manually to fully tear down a release. The migration step
 alone is safe under multiple pods: the migration runner serialises on
 a Postgres advisory lock, so the first console pod to reach
 `runMigrations` wins and the rest no-op — this does not lift the
-`replicaCount: 1` requirement from [§ Console topology](#console-topology)
-(#101), which is about the in-memory session/ticket state, not
-migrations. The first console pod may restart a few times until
-PostgreSQL's readiness probe passes — this is expected, not a failure.
+`replicaCount: 1` requirement from [§ Console topology](#console-topology),
+which is about `#179`'s in-process locks, the per-pod revocation
+registry and the per-pod socket caps — not migrations; `/term` tickets are
+shared now (`#101`, `016`). The first console pod may restart a few times
+until PostgreSQL's readiness probe passes — this is expected, not a
+failure.
+
+### Ingress NetworkPolicy (#100)
+
+With the in-cluster database the chart renders one `networking.k8s.io/v1`
+NetworkPolicy, `agents-jukebox-postgresql` (`postgresql.networkPolicy.enabled`,
+default `true`; absent when `postgresql.enabled=false` — an external
+database's network posture is the operator's). It admits `5432/TCP` only from
+pods carrying this release's `app.kubernetes.io/component: console` plus
+`app.kubernetes.io/name`/`instance` labels, in the release namespace; it adds
+**no** egress rule (`policyTypes: [Ingress]`), so PostgreSQL's own outbound
+traffic is untouched. It selects only the PostgreSQL pods, and
+NetworkPolicies are additive per pod, so OpenShell's sandbox policies (which
+select `openshell.ai/boundary-role`) are not narrowed by it. Write the gate as
+`true`/`false`: Helm's values loader is YAML 1.1 and reads an unquoted
+`no`/`off`/`n` as false (a quoted `"no"` fails the render with the guard's
+named message), and the dev-install params path cannot hit this —
+`POSTGRESQL_NETWORK_POLICY_ENABLED` accepts only `true|false`.
+
+- Sandboxes lose nothing: their arbitrary egress was already denied by the
+  OpenShell workload policy (S5), and this policy cannot see their pods.
+- A supervisor pod, a debug pod or an operator's `psql` pod in the same
+  namespace is now denied — the point of the change: the supervisor pair has
+  allow-all egress at the Kubernetes level (S11).
+- The console's path is unchanged: Service → pod, startup migrations,
+  `/api/ready`.
+
+Operator access: `oc -n "$NS" port-forward svc/agents-jukebox-postgresql
+5432:5432` is the documented route — Kubernetes NetworkPolicy does not
+evaluate node-originated traffic as pod ingress, and the kubelet injects
+port-forward traffic straight into the pod's network namespace; live row
+R7a confirms it on the deploy cluster (OVN-Kubernetes). If a CNI
+implementation blocks it, or for **pods/jobs** (a migration job, an admin
+container), set `postgresql.networkPolicy.enabled=false` — in the
+dev-install recipe, `POSTGRESQL_NETWORK_POLICY_ENABLED=false` in the params
+file — and re-run `install.sh console`; a manual `--set` is erased by
+`--reset-values` on the next install. Flip it back to `true` and re-install
+to restore the policy.
+
+If R7a comes back blocked on a cluster, the five operator-route surfaces
+flip to the blocked variant together — this paragraph, the `values.yaml`
+comment, `params.env.example`, `NOTES.txt` and the CHANGELOG
+`Changed`/`Upgrade notes` entries: port-forward is denied there, and the
+`false` + re-install above is the only route.
+
+Enforcement is the CNI's: on OpenShift that is OVN-Kubernetes, the same engine
+that enforces the OpenShell sandbox policies.
 
 ## Re-seeding profiles after an image bump
 
@@ -515,6 +1301,48 @@ mid-rollout silently changes what's live for in-flight sandboxes with
 no operator in the loop; re-seeding stays a decision someone makes, not
 a side effect of a deploy.
 
+## Re-converging relayed credential profiles (#191)
+
+A console upgrade that changes the compiled `HARNESS_BINARIES` table
+(`packages/shared/src/harness-binaries.ts`) drifts every existing relayed
+credential's `aj-<uuid>` platform profile: the profile was composed at
+credential creation and nothing re-pushes it on its own. The same is true
+after a failed refresh. An admin harness `profileTemplate` PUT refreshes its
+harness's credential profiles automatically in the same request; the bulk
+repair is the ops command:
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js credential-profiles
+```
+
+It re-composes each credential profile from the stored row (`env_var`,
+`hosts`, the `aj-<uuid>` identity), the harness catalog's current template
+and the compiled binaries, then converges the gateway — content compare,
+`updatePlatformProfile` with the live `resourceVersion`, import only when a
+profile is missing. It prints
+`credential-profiles: updated N, imported N, unchanged N, failed N` plus the
+profile ids (never a body, a template or a value), warns on stderr with the
+harness, profile id and a short code for each failed row and for a
+`config_version` bump it could not write, exits 1 when any profile failed
+(re-running converges the remainder), takes no stdin and no flags, and
+is **never wired into startup** (the operator-invoked doctrine above applies).
+It never touches `m8-*`, `github-https` or the six committed profiles — only
+the credentials' own `aj-*` ids are in scope.
+
+A `profileTemplate`'s scalar fields **and `binaries` replace** the generated
+values when present (`credentials/profiles.ts`): an "addition-only" template
+edit must list the generated paths too, or the harness loses them from its
+allowlist (verified live 2026-11-25).
+
+A successful refresh bumps the owning agents' `config_version`, so the
+restart banner prompts a recreate: per the sandbox-create snapshot (W0
+probe, 2026-11-24) a refreshed profile applies to a running sandbox only at
+its next create/recreate. A credential whose refresh failed stays on the
+agent's credential list with `needsReEntry: true` (see
+[`api.md`](api.md#get-apiagentsidcredentials)); the user repairs it with the
+section's Replace action (delete + create re-enters the value).
+
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
 harness catalog and the shared-env ConfigMap, at the moment the sandbox
@@ -527,13 +1355,44 @@ delete the row and restart to re-seed); the pod log warns once per
 divergent key at boot. A harness-catalog image pin bump therefore needs
 the admin PUT above (a rollout alone does not apply it — the insert-only
 seed never updates an existing row), and it only affects *new* or
-*recreated* sandboxes. A shared-env change (the two optional MaaS
-inference keys, `JUKEBOX_LLM_BASE_URL` and `JUKEBOX_LLM_MODEL` — #70;
-`overview.md` § Inference wiring; filled in by dev-install's
-`cluster.sh step_console` from `MAAS_HOST`/`MAAS_MODEL`) takes effect on
-the next console rollout with no re-seed step at all, and only affects
-*new* or *recreated* sandboxes — ADR-006's existing consequence,
-unchanged.
+*recreated* sandboxes. A shared-env change (the optional MaaS inference
+keys `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` — #70 — and
+`JUKEBOX_ANTHROPIC_BASE_URL` — #230; `overview.md` § Inference wiring;
+filled in by dev-install's `cluster.sh step_console` from
+`MAAS_HOST`/`MAAS_MODEL`, and by the chart when the MaaS proxy is enabled)
+takes effect on the next console rollout with no re-seed step at all, and
+only affects *new* or *recreated* sandboxes — ADR-006's existing
+consequence, unchanged.
+
+## Credentialed hosts and L4-only rules (#212)
+
+The console composes every composed sandbox host (baseline, typed, shared-provider, approved) as
+an L4-only endpoint in the `agent-allow` rules
+(`protocol: ''`, `apps/backend/src/gateway/client.ts:90-124`); a typed credential source's hosts
+are collected for provenance but never composed into a rule (#177). The gateway refuses
+credential-bearing traffic on a rule it cannot inspect unless the endpoint explicitly sets
+`allow_uninspected_credentials: true` — a security-sensitive escape hatch the gateway requires to be
+explicitly approved (`@ai-openshell/sdk@0.1.10` `sandbox_pb.d.ts`, field 25).
+
+Consequence: a shared provider whose declared host is also credentialed (a registered provider
+attaches credentials for it) fails on the **create leg** — a start of an absent sandbox, and every
+recreate — with `502 credential_rule_l4_only`. Attaching the provider still answers 200; the refusal
+arrives with the next start or recreate.
+
+Remedy: configure the gateway to inspect that host's rule (L7) or to allow uninspected credentials
+for it, per the gateway's own policy reference — the console cannot see or change that configuration
+and cannot pre-flight it. If neither is possible in this deployment, do not attach that shared
+provider. A gateway that rewords its refusal degrades the answer to the generic
+`502 agent_runtime_failed` (still sanitized).
+
+The `github-https` profile's own `allow_uninspected_credentials: true`
+(`infra/openshell/profiles/github-https.yaml:22`) governs the **provider profile's** endpoint, not the
+composed sandbox rule — it does not make an L4-only `agent-allow` entry admissible.
+
+The console matches the refusal on its own SDK error object, never on a gateway log line:
+`@ai-openshell/sdk@0.1.10` formats every error as `[code] <gateway message>` and its default
+`rpc` branch carries the gateway's raw message (`dist/errors.js:21,68`, the code `runtime.ts`
+classifies).
 
 ## Console login (Keycloak)
 
@@ -555,33 +1414,57 @@ Values (all under `console.auth.*` unless noted):
 |---|---|
 | `console.auth.issuer` | Keycloak realm issuer URL (`AUTH_ISSUER`) — no safe default; empty fails the console at startup |
 | `console.auth.publicUrl` | Console origin, no path (`AUTH_PUBLIC_URL`) — no safe default; empty fails the console at startup |
-| `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console` |
-| `console.auth.adminGroup` | Group granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `agents-jukebox-admins` |
+| `console.auth.clientId` | Console client id (`AUTH_CLIENT_ID`), default `agents-jukebox-console`; dev-install overrides it with `agents-jukebox-console-web` when `CONSOLE_CLIENT_CONFIDENTIAL=true` |
+| `console.auth.adminGroup` | Full Keycloak group path granting the console's `admin` role (`AUTH_ADMIN_GROUP`), default `/agents-jukebox-admins` — must start with `/`; the backend refuses to start otherwise (#196) |
 | `console.auth.sessionHours` | Session cookie lifetime in hours (`AUTH_SESSION_HOURS`), default `8`, range 1..24 |
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
 | `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
 | `console.auth.mountPath` | Where the console mounts the auth Secret(s), default `/etc/agents-jukebox-auth` |
-| `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level |
+| `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
 
 **Public vs confidential client.** Public is the default: no Secret,
 Keycloak *Client authentication* off, the backend sends `client_id` in
 the token request, and the backend always sends PKCE S256 — but the
 Keycloak client must also be set to *require* it (Client details →
 Advanced → Proof Key for Code Exchange Code Challenge Method = `S256`,
-see `keycloak-configuration.md` § Console client); do not rely on an
-unverified "enforced by default" assumption. Confidential: *Client
-authentication* on, copy its secret into Secret
-`agents-jukebox-console-client` key `client-secret`, set
-`console.auth.clientSecret.secretName`; the backend then authenticates
-with HTTP Basic (`client_secret_basic`) — not yet verified against RHBK
-(verify on cluster).
+see `keycloak-configuration.md` § Console clients); do not rely on an
+unverified "enforced by default" assumption. Confidential is the
+two-client model: the console authenticates as the dedicated
+`agents-jukebox-console-web` client (*Client authentication* on), whose
+secret Keycloak owns; copy it into Secret
+`agents-jukebox-console-client` key `client-secret` and set **both**
+`console.auth.clientId: agents-jukebox-console-web` and
+`console.auth.clientSecret.secretName`. The backend then authenticates
+with HTTP Basic (`client_secret_basic`), unit-covered for reserved
+characters (RFC 6749 §2.3.1); the live RHBK row for this path is the
+M19-a checkpoint (#255). `infra/dev-install` drives that row with
+`CONSOLE_CLIENT_CONFIDENTIAL=true` and `install.sh realm console`: the
+`realm` step reconciles the web client from the template and copies the
+secret Keycloak generated for it — `GET /clients/{id}/client-secret` —
+into the Secret, rotating once with `POST` if that read is empty, while
+`agents-jukebox-console` stays public for the CLI device grant.
+Keycloak is the source of the value; the recipe never pushes a secret
+into it (a `PUT` on the secret endpoint 404s on RHBK and the client
+representation's `secret` field is ignored — `docs/project/lessons.md`).
+The value is never printed and never stored outside the Secret.
 
 ```sh
-read -rsp 'agents-jukebox-console client secret: ' CONSOLE_SECRET; echo
-printf '%s' "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
+read -rsp 'agents-jukebox-console-web client secret: ' CONSOLE_SECRET; echo
+tr -d '\n' <<< "$CONSOLE_SECRET" | oc -n "$NS" create secret generic agents-jukebox-console-client \
   --from-file=client-secret=/dev/stdin
 unset CONSOLE_SECRET
 ```
+
+For a hand-run install, copy the value Keycloak shows on the **web**
+client's Credentials tab into that Secret (the snippet above) and set
+**both** `console.auth.clientId: agents-jukebox-console-web` and
+`console.auth.clientSecret.secretName` — the chart default id is the
+public client, so setting only the Secret would authenticate as the
+public client with a secret. The recipe instead copies it automatically
+on every `realm` run: a Credentials-tab *Regenerate* is picked up there
+— the Secret is patched and the console restarts, since the backend
+reads its secret file once at startup — and re-running `realm` also
+recreates a deleted Secret from Keycloak's current value.
 
 `console.auth.publicUrl` must equal the browser origin = the Route host
 (`https://`): it is the redirect URI base, the post-login/post-logout
@@ -596,7 +1479,10 @@ startup (`loadAuthConfig` requires both). The session is a stateless
 signed cookie (ADR-011 as amended by issue #74) — no server-side
 revocation, no refresh; expiry forces re-login. See
 [§ Console topology](#console-topology) for the single-replica
-constraint this depends on (`/term` tickets are in-memory per pod).
+constraint this depends on: the session stays a stateless signed cookie;
+the console still runs one replica for the three per-pod facts named
+there (#179's locks, the revocation registry, the socket caps) —
+`/term` tickets are shared now (#101).
 
 **Logout.** See
 [`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)
@@ -615,9 +1501,153 @@ password prompt.
 | Back on the login page with "The identity provider is unavailable" (`?auth_error=idp_unavailable`) | discovery failed from the pod: issuer unreachable from the cluster or discovery `issuer` ≠ `console.auth.issuer` |
 | "Sign-in failed" (`login_failed`) | token exchange or ID-token check failed: client type mismatch (confidential client without `clientSecret`, or the reverse), ID token not RS256; console log names the step |
 | "The sign-in request could not be verified" (`state_mismatch`) | browser origin ≠ `console.auth.publicUrl` (state cookie not returned) |
-| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token"`) or user not in `agents-jukebox-admins`; groups refresh at next login |
+| Logged in but no admin | groups mapper *Add to ID token* off (log line: `id token carries no groups claim — check the console client groups mapper "Add to ID token" and "Full group path"`), *Full group path* off (log line: `id token groups carry short names — enable "Full group path" on the console client groups mapper`), or user not in `/agents-jukebox-admins`; groups refresh at next login |
+| Pod log `ERR: AUTH_ADMIN_GROUP must be a full Keycloak group path …` | `console.auth.adminGroup` set to a bare name or a malformed path — use the group's full path (`/agents-jukebox-admins`) |
 | Logout ends on Keycloak "Invalid redirect uri" | `$PUBLIC_URL/` missing from Valid post-logout redirect URIs |
 | `403 origin_mismatch` on log out / terminal | page loaded from an origin other than `console.auth.publicUrl` |
+
+## Full-path group claims cutover (#196, M16)
+
+The console compares the session's `groups` entries against
+`AUTH_ADMIN_GROUP` and against stored group shares **as exact full
+Keycloak paths** (#196, ADR-011 amendment 2026-11-25). Three surfaces
+move in lock-step: the realm mapper (`full.path` on), the console image
+(`AUTH_ADMIN_GROUP=/agents-jukebox-admins` plus migration `015`, which
+rewrites stored group shares to `/name` and adds the full-path CHECK)
+and the chart default. This section is the only place the cutover
+order and the rotation command are documented; § 7 and the offboarding
+hard stop point here.
+
+### Order
+
+`install.sh realm` **first**, then rotate the session-signing Secret,
+then `install.sh console`:
+
+```sh
+AJ_NS=<ns> ./infra/dev-install/install.sh realm
+# rotate the session secret (command below)
+AJ_NS=<ns> ./infra/dev-install/install.sh console
+```
+
+`install.sh all` runs the same order (`realm` before
+`console-secrets`/`console`) but cannot perform the session-secret
+rotation: when using `all`, run the rotation command between the `realm`
+and `console` steps (i.e. run those steps separately) or accept the
+bounded ≤`AUTH_SESSION_HOURS` de-privileged stale-session window.
+`step_realm` is the only writer of the mapper; `step_console` never
+touches Keycloak (it rewrites `console-values.yaml` and runs
+`helm upgrade --install` — that values file carries no `adminGroup`
+key, so the new chart default applies).
+
+The pair is **not atomic**, so one mixed state exists between the two
+commands:
+
+- **realm flipped, old console** (the accepted window): claims arrive
+  as `/agents-jukebox-admins`, the old image compares
+  `agents-jukebox-admins` → no admin; stored bare group shares do not
+  match path claims → no group-share access. Agents, sandboxes,
+  terminals and sockets are untouched (terminal authorization is by
+  ticket, not by re-reading `groups`).
+- **new console, old realm**: the pod starts (the env is the new path)
+  but claims are bare → no admin, and `015` has rewritten shares to
+  paths the bare claims cannot match.
+
+Back-to-back on a dev namespace this is minutes; on a shared realm,
+prefer a maintenance window. Never leave the last row below in place.
+
+| Realm mapper | Console image | Chart `adminGroup` | State |
+|---|---|---|---|
+| `false` | old | `agents-jukebox-admins` | shipped |
+| `true` | new | `/agents-jukebox-admins` | target |
+| `true` | old | old value | no admin until the console rolls |
+| `false` | new | `/agents-jukebox-admins` | no admin — never leave it here |
+
+### Pre-check before the console step
+
+The mapper must really be `"true"` before the new image rolls. This
+uses the recipe's own admin-API helper, which reads the admin password
+from the `keycloak-initial-admin` Secret via `oc` (never argv):
+
+```bash
+cd /workspace && KUBECONFIG=/workspace/.kubeconfig bash -c '
+set -euo pipefail
+source infra/dev-install/lib/common.sh
+source infra/dev-install/lib/keycloak.sh
+load_params logs/dev-install/<ns>.env
+kc_token
+cid=$(kc_api GET "/clients?clientId=agents-jukebox-console" | jq -r ".[0].id")
+kc_api GET "/clients/$cid/protocol-mappers/models" |
+  jq -e ".[] | select(.name==\"agents-jukebox-groups\") | .config[\"full.path\"] == \"true\" and .config[\"full.group.path\"] == \"true\""
+'
+```
+
+### Session-secret rotation
+
+Existing sessions are stateless JWTs carrying the login-time `groups`,
+so a cookie minted before the flip still holds short names until its
+expiry (bounded by `AUTH_SESSION_HOURS`, default 8 h). The cutover
+rotates the session-signing Secret so no short-name token survives
+(Decision Q6). `step_console_secrets` never rotates an existing Secret
+(`_ensure_console_secret` keeps it), so this is a deliberate operator
+command naming the chart keys `console.auth.sessionSecret.secretName`
+/ `secretKey` (defaults `agents-jukebox-session` / `session-secret`):
+
+```sh
+# once, at the cutover: replaces the value (step 7 never rotates an existing Secret)
+openssl rand -base64 48 | tr -d '\n' |
+  oc -n "$NS" create secret generic agents-jukebox-session \
+    --from-file=session-secret=/dev/stdin --dry-run=client -o yaml |
+  oc -n "$NS" apply -f -
+```
+
+The console reads the secret once at process start, so the
+`install.sh console` rollout applies it; if the release content is
+unchanged, run `oc -n "$NS" rollout restart deploy/agents-jukebox-console`.
+A non-default `console.auth.sessionSecret.{secretName,secretKey}` must
+be substituted. Every session is invalidated — every user (including
+`console-user`) signs in again.
+
+### Re-login and post-deploy assertions
+
+Everyone signs in again after the rotation. Then assert:
+
+```sql
+SELECT count(*) FROM agent_shares WHERE principal_type = 'group' AND principal NOT LIKE '/%';
+```
+
+→ `0`. A share that genuinely meant a nested group is not recoverable
+from the old row (`name` → `/name` is the least-privilege reading) and
+must be re-shared. A member of a nested
+`…/agents-jukebox-admins` is not an admin, and a share to `/devs`
+matches only the exact claim `/devs`. The assertion cannot see
+everything, though: pre-existing *path-shaped but invalid* group
+principals (`//devs`, `/devs/`, …) survive `015` as dead shares — the
+`LIKE '/%'` CHECK passes them, no Keycloak claim is ever equal to them,
+and because they start with `/` the `NOT LIKE '/%'` count above still
+returns `0` with the rows in place — so re-share them too.
+
+### Revert
+
+A rollback is the realm flip **back** as a pair with the image/chart
+value: revert `infra/dev-install/keycloak/realm-agents-jukebox.json`
+(`"full.path": "false"`) and run `install.sh realm`, then roll the
+console back with the old `adminGroup` value. An image rollback alone
+leaves the realm flipped (old console + path claims = no admin).
+
+The `agent_shares` rows also stay `/devs`, which the old code cannot
+match. Migration `015` is forward-only and its CHECK makes the naive
+leaf-name `UPDATE` fail (`23514`), so the documented two-step is:
+
+```sql
+ALTER TABLE agent_shares DROP CONSTRAINT agent_shares_group_full_path_ck;
+UPDATE agent_shares SET principal = substring(principal from 2)
+ WHERE principal_type = 'group' AND principal LIKE '/%';
+```
+
+Run it only after checking the reverse leaf-name collisions (a group
+named `/a/b` would collide with one named `a/b` — impossible under the
+new API, possible under the old); otherwise re-share instead. There is
+no down-migration in `apps/backend/src/db/migrations/`.
 
 ## Gateway service credential
 
@@ -641,8 +1671,15 @@ its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
 `/api/auth/login` 302 to the realm, profiles
-6/6). The recipe was trialled end to end on a fresh namespace
-in 2026-10 (#118, PR #127; `docs/project/status.md`).
+6/6). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
+that `agents-jukebox-console-web` is confidential (`publicClient=false`),
+that Secret `agents-jukebox-console-client` has its `client-secret` key and
+holds the web client's **current** Keycloak secret — compared byte-for-byte
+through pipes and never printed, so a Secret left behind by an earlier
+install fails the step naming `install.sh realm console` (the step that owns
+the value) — and that `agents-jukebox-console` is still public for the
+`openshell` CLI device grant. The recipe was trialled end to end on a fresh
+namespace in 2026-10 (#118, PR #127; `docs/project/status.md`).
 
 Checks the README does not list, worth doing on a new cluster:
 
@@ -733,10 +1770,10 @@ gateway resource holds the agent's stored sandbox name) and
 **pre-agent legacy sandboxes** (worker/clone sandboxes from before the
 agent console, invisible to it). Everything here is read-only except
 one manual, separately approved single-name delete. Contracts are
-pinned to OpenShell 0.1.5: the CLI's
-<https://docs.nvidia.com/openshell/v0.1.5/how-it-works/sandboxes/overview.md>
+pinned to OpenShell 0.1.10: the CLI's
+<https://docs.nvidia.com/openshell/v0.1.10/how-it-works/sandboxes/overview.md>
 and the Kubernetes driver's storage model,
-<https://github.com/NVIDIA/OpenShell/blob/v0.1.5/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
+<https://github.com/ai-openshell/openshell/blob/v0.1.10/crates/openshell-driver-kubernetes/README.md#workspace-persistence>.
 
 ### Prerequisites
 
@@ -864,11 +1901,12 @@ candidates by name prefix or selector.
 
 ### Storage check
 
-The CLI cannot show a sandbox's volumes (0.1.5 `sandbox get -o json`
-has no volume list), and a stopped sandbox has no pod. Its `Sandbox`
-custom resource holds them: Start reuses that resource's saved pod
-volume list (and refuses a resource without one), and delete removes
-the resource together with the storage it owns (driver README above).
+The CLI cannot show a sandbox's volumes (0.1.5; not re-verified on
+0.1.10: `sandbox get -o json` has no volume list), and a stopped sandbox
+has no pod. Its `Sandbox` custom resource holds them: Start reuses that
+resource's saved pod volume list (and refuses a resource without one),
+and delete removes the resource together with the storage it owns (driver
+README above).
 
 First fix the gateway's own id and where its driver looks: the driver
 starts or deletes only a resource labelled with that id
@@ -888,7 +1926,7 @@ oc -n "$NS" get configmap openshell-config -o json \
 ```
 
 `openshell-config` is `<release full name>-config`; the release
-`openshell` has the full name `openshell` through the 0.1.5 chart's
+`openshell` has the full name `openshell` through the 0.1.10 chart's
 default `nameOverride` (a renamed release finds nothing: unknown). The
 filter prints only TOML table headers and lines starting with those
 three keys: a line filter over the chart's rendered TOML, not a TOML
@@ -1074,15 +2112,222 @@ is the control. The dev-install wrapper is `ops_orphans` in
 `infra/dev-install/lib/ops.sh`; it is deliberately not part of
 `install.sh` or `verify`.
 
+## Operator runbook: kept volumes (#143)
+
+A **kept volume** is an agent PVC that survived its agent: `DELETE
+/api/agents/:id?deleteData=false` relabels the claim
+`agents-jukebox.io/orphaned=true` and strips the attachable label instead
+of deleting it, and records a row in the `agent_kept_volumes` ledger
+(migration `014`) — `pvc_name` (globally unique, `agent-<uuid>`),
+`owner_sub`, `agent_id`, `agent_name`, `kept_at`. The ledger row is what
+the console lists and what the per-user bound counts; it has **no foreign
+keys**, by design: it outlives the agent row written in the same request
+and must not cascade with a departed user's account.
+
+**The bound.** `DELETE …?deleteData=false` is refused with `409
+kept_volume_limit_reached` when the agent owner already keeps
+`maxKeptVolumesPerUser` volumes (default 5, `0` = no bound). The check runs
+inside the delete's per-agent lock and BEFORE anything is destroyed, so a
+refusal leaves the agent, its sandbox, its credentials and its PVC exactly
+as they were. `deleteData=true` is never refused — it is the in-modal
+remedy, besides purging a kept volume. The bound is the `quotas`
+singleton's third column, so an administrator changes it at runtime in
+Administration → Quotas (no Helm run; the chart/env value is only the boot
+seed).
+
+**Owner purge.** Agents → *Kept volumes* lists the caller's own ledger
+rows; the row's *Purge* button confirms, deletes that one PVC by name and
+removes the row. **Admin purge.** Administration → *Kept volumes* lists
+every owner's rows (with the raw `ownerSub` — look it up in Keycloak) and
+purges the same way. Purging is always one PVC by name through the
+backend's `agent-<uuid>` guard; the console Role has **no PVC `list`** and
+no route ever enumerates the namespace.
+
+**What the console cannot see.** PVCs kept before this release, or purged
+by hand, have no ledger row: they are neither listed nor counted. To find
+them, ask the cluster read-only:
+
+```sh
+kubectl get pvc -n <namespace> -l agents-jukebox.io/orphaned=true
+```
+
+**Stale rows.** If an operator deletes a kept PVC out of band
+(`kubectl delete pvc`), its ledger row survives and keeps holding a slot.
+That is conservative by design: the owner or an admin purges the row from
+the console (the purge treats the already-gone PVC as success, 404-as-OK)
+and the slot is freed. Never delete the row directly: purging is the
+supported path and it converges.
+
+**Ledger-insert failure.** The order is K8s-first: orphan PATCH → ledger
+INSERT (`ON CONFLICT (pvc_name) DO NOTHING`) → agent-row delete. If the
+INSERT fails (DB unavailable), the route answers `500 internal` with the
+agent row intact and the PVC already orphan-labelled; a retried delete
+re-runs the idempotent PATCH, the INSERT now succeeds, and exactly one
+ledger row exists. Do not "fix" it by deleting the row.
+
+**Concurrency residual.** The preflight count and the INSERT are separate
+statements and the lock is per agent (and per console process, #179), so
+*k* concurrent keep-data deletes of one owner's different agents can
+overshoot the bound by *k − 1* (the pair case: by one). This is documented
+and accepted (ADR-010 amendment 2026-11-24): a serializing per-owner lock
+cannot be held across a gateway teardown. It never affects the agent cap.
+
+**Cleanup expectations.** Kept volumes consume the namespace
+`storageQuota.*` until purged — a namespace approaching its PVC or storage
+limit should be triaged by purging kept volumes (owner or admin) before an
+operator deletes anything by hand. An admin's `deleteData=false` delete is
+exempt only for the admin's OWN agents; another user's kept volumes always
+count against that user.
+
+## Operator runbook: offboarding a departed user (#195)
+
+Disabling a Keycloak account stops new logins but does **not** stop a
+console session that has already been issued, and it never touches the
+departed user's agents. This runbook is the complete procedure:
+inventory by `sub`, stop and delete each agent (which is also the
+credential teardown), tidy the share rows that matter, and verify.
+There is **no owner transfer**: a departed user's agents are deleted, not
+re-homed (user decision 2026-11-06); re-creating one under a colleague is
+a create + share, never a transfer (no transfer path exists in this
+phase, `004-agents.sql:18`).
+
+**What disabling the user does and does not stop.** New logins stop; an
+already-issued console session does not. The session is a stateless
+signed JWT (HS256, `iss=agents-jukebox`, `aud=agents-jukebox-session`),
+default lifetime 8 h (`AUTH_SESSION_HOURS`, range 1..24), with no refresh
+and no server-side revocation list — expiry forces re-login
+(`adrs/ADR-011-users-ownership-sharing-admin.md:82-86`;
+`apps/backend/src/auth/session.ts:6-7`;
+`apps/backend/src/auth/config.ts:96-99`; `deployment.md` § Console login,
+`console.auth.sessionHours`). The
+claims carry the user's `sub` and `groups`
+(`apps/backend/src/auth/session.ts:16-24`), and admin is computed per
+request from the `groups` claim (`isAdmin` `:30-32`; `callerFromRequest`
+`apps/backend/src/agents/access.ts:286-295`). So a departed **admin**
+keeps admin rights — including the Agents page's owner filter and every
+agent — until the session expires, and an ordinary departed user can
+still create agents in their own name. Remove the user from the admin
+group in Keycloak **and** disable the account, then either wait out the
+session window or use the hard stop below.
+
+**Hard stop (every session re-logs in).** Rotate the console's
+session-signing Secret (`console.auth.sessionSecret.{secretName,secretKey}`,
+the `AUTH_SESSION_SECRET_PATH` key — `apps/backend/src/auth/config.ts:90-94`;
+mount `infra/helm/agents-jukebox/templates/console-deployment.yaml:376-384`,
+volume mount `:317-319`).
+The canonical rotation command is in
+[§ Full-path group claims cutover](#session-secret-rotation) (one
+command in this file, not two). It is read once at process start
+(`apps/backend/src/index.ts:64`), so the
+rotation takes effect on the next console rollout/restart; **every**
+console session in the realm becomes invalid at that moment and everyone
+logs in again. Rotate only when the window cannot be waited out.
+
+### Step 1 — inventory the departed user's agents
+
+Console → **Agents** as an admin → enter the departed user's Keycloak
+`sub` in **Filter by owner sub** → **Filter**. The `sub` is in the
+Keycloak admin console under Users → the user → ID; the cards also print
+`Owner: <sub>` (`apps/frontend/src/components/AgentCard.tsx:89-91`). The
+filter is an exact match and applies to the `total`/truncation notice
+(`docs/architecture/api.md` § `GET /api/agents`), so the filtered count is
+the inventory. A truncated notice means more than `AGENTS_LIST_MAX` (500,
+`packages/shared/src/agents.ts:131`) are owned: delete the batch shown,
+then re-apply the filter — deleted agents drop out of the next filtered
+read.
+
+### Step 2 — stop, then delete each agent with its data
+
+Stop each agent first (Start/Stop on the card): the harness pod goes
+away and any open terminal session ends with it. Then **Delete** with
+**Also delete the agent's data** checked
+(`apps/frontend/src/components/DeleteAgentModal.tsx:57`) —
+`DELETE /api/agents/:id?deleteData=true`. One request, under the
+per-agent lock: removes the sandbox
+(`apps/backend/src/agents/routes.ts:1386`) → releases each relayed
+credential's provider and profile at the gateway (#176/#224, both
+`allowMissing` so a retry converges, `routes.ts:1397-1426`) → removes the
+PVC (`:1460`) → deletes the row, cascading `agent_credentials`
+(`006-agent-config.sql:31`) and `agent_shares` (`004-agents.sql:31`) →
+closes the agent's registered terminal sockets (#150, `routes.ts:1527`)
+→ `204` (`:1535`).
+
+`deleteData=false` is wrong here: it keeps the PVC as an
+`orphaned`-labelled volume (`routes.ts:1461-1466`, with a ledger row at
+`:1494-1510`) that occupies one of the departed owner's kept-volume slots
+and then needs an administrator to purge it (Administration → *Kept
+volumes*) — data left behind with no user to claim it. **Do not delete
+credentials by hand first** — the agent DELETE converges sandbox +
+provider + row in one request. A credential DELETE on an agent that still
+has a sandbox is no longer broken (#248 detaches the provider first), but
+it clears that one credential only and leaves the sandbox and the row in
+place — an extra step and an extra window, never a shortcut.
+
+### Step 3 — group shares
+
+Each of the departed user's agents' share rows cascade away with its
+delete (`004-agents.sql:31`), so colleagues who reached an agent through
+a user or group share lose it at that moment. The reverse direction —
+other users' agents shared **with** the departed `sub` — goes inert on
+its own; tidy it only if they were the sole recipient, via the agent's
+Sharing tab (an owner or admin may replace shares,
+`apps/backend/src/agents/routes.ts:1549`). A share granted to a
+Keycloak **group** is not the user's: no action while the group exists;
+if the whole group is leaving, remove it in Keycloak and each share row
+naming it becomes inert (their removal is per-agent cleanup).
+
+### Step 4 — shared volumes are not theirs
+
+A shared-mode agent's registered PVC is never deleted or relabelled by an
+agent delete (`routes.ts:1455`; ADR-010): other agents use it.
+Leave the registry alone; an admin removes an entry only when the volume
+itself is going away.
+
+### Step 5 — verify
+
+Re-run the orphan sweep dry run from the console pod (the command and
+output shape are in
+[§ Operator runbook: orphaned relay providers](#operator-runbook-orphaned-relay-providers-176);
+dry run prints candidates and exits 1 when any exist, 0 when clean):
+
+```sh
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js orphans
+```
+
+A non-empty result means a delete failed midway — fix the gateway,
+re-run the agent delete (both sides are `allowMissing` and converge), then
+the dry run again. Finally re-apply the filter after the session window
+(or after the rotation): it must answer an empty list. A new agent there
+means the departed user's session was still alive and created one.
+
+### Step 6 — the `users` row stays
+
+The `users` row is a login stub and `agents.owner_sub` references it
+(`004-agents.sql:10,18`); nothing in the console deletes users, and a
+manual delete before the agents would fail the FK. A re-hire reuses the
+same `sub` — do not touch it.
+
+**Not in this runbook:** owner transfer. A departed user's agents are
+deleted, not re-homed (user decision 2026-11-06); re-creating one under a
+colleague is a create + share, never a transfer — there is no transfer
+path and none is planned.
+
 ## Fresh-cluster gotchas
 
 **SCC uid range is per namespace.** The OpenShell chart's default uid
 1000 is rejected by `restricted-v2` (`unable to validate against any
 security context constraint`). Step 3 (`gateway`) sets the gateway's
 `podSecurityContext.fsGroup` and `securityContext.runAsUser` to `null`
-so `restricted-v2` assigns the namespace's first uid (0.1.5 OpenShift
-doc; verified in a fresh namespace 2026-10-22, #109). Pinning that uid
-explicitly also works — the dev `openshell` release still does. The
+so `restricted-v2` assigns the namespace's first uid (verified in a fresh
+namespace on 2026-10-22, #109; the 0.1.10 chart still defaults
+`podSecurityContext.fsGroup` / `securityContext.runAsUser` to 1000, and
+the [0.1.10 OpenShift install
+doc](https://github.com/ai-openshell/openshell/blob/v0.1.10/docs/kubernetes/openshift.mdx)
+still documents `fsGroup=null`/`runAsUser=null` to "let OpenShift's SCC
+admission assign UIDs").
+Pinning that uid explicitly also works — the dev `openshell` release
+still does. The
 console's `console.podSecurityContext.fsGroup` takes the first uid
 step 1 (`namespace`) reads; its values default `1000790000` is the dev
 `openshell` range only. Sandbox pods and PostgreSQL need no override.

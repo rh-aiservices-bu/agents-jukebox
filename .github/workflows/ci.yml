@@ -128,11 +128,12 @@ jobs:
   # (gh api pulls/files) and Quality/Test carry a job-level `if:` on its
   # output — a skipped job still reports a `skipped` conclusion, which the
   # merge-skip gate accepts as satisfied. Only the conservative
-  # no-coverage set (docs/**, **/*.md, .github/**, infra/helm/** — MINUS
+  # no-coverage set (docs/**, **/*.md, .github/** — MINUS
   # .github/workflows/ci.yml, which is the gate itself and must re-run) may
-  # skip; every abnormal path in the script fails closed to
-  # code_affected=true. On non-PR events this job is skipped and its empty
-  # output means "run" downstream.
+  # skip; the Helm chart is covered because its render tests run here in the
+  # dev-install lib/*.test.sh loop; every abnormal path in the script fails
+  # closed to code_affected=true. On non-PR events this job is skipped and
+  # its empty output means "run" downstream.
   classify:
     name: Classify changed paths
     if: github.event_name == 'pull_request'
@@ -179,8 +180,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - name: Write GitHub Packages auth
-        run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.GH_PACKAGES_TOKEN }}" > ~/.npmrc
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Lint
@@ -226,7 +225,7 @@ jobs:
     # password literal in the repo (ephemeral, job-scoped container).
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: agents_jukebox_test
@@ -247,8 +246,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - name: Write GitHub Packages auth
-        run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.GH_PACKAGES_TOKEN }}" > ~/.npmrc
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Install tmux (term-bootstrap runs a real tmux server, #154)

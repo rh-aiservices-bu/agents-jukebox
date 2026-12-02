@@ -16,6 +16,7 @@ import type {
   SharedVolumeSummary,
   SharedVolumeWithUsage,
 } from '@agents-jukebox/shared';
+import { SHARED_REGISTRY_LIST_MAX } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../connection.js';
 
@@ -117,16 +118,25 @@ function toSummary(row: SharedProviderRow): SharedProviderSummary {
 
 const SUMMARY_COLUMNS = 'sp.provider_name, sp.display_name, sp.harness, sp.hosts, sp.env_var';
 
-export async function listSharedProviders(db: Queryable): Promise<SharedProvider[]> {
+/** Every registry row, display-name order, capped at `limit` (#209 —
+ *  `SHARED_REGISTRY_LIST_MAX` by default: the hard row cap of every
+ *  registry listing, no pagination). */
+export async function listSharedProviders(
+  db: Queryable,
+  limit: number = SHARED_REGISTRY_LIST_MAX,
+): Promise<SharedProvider[]> {
   const result = await db.query<SharedProviderRow>(
-    'SELECT * FROM shared_providers ORDER BY display_name',
+    'SELECT * FROM shared_providers ORDER BY display_name LIMIT $1',
+    [limit],
   );
   return result.rows.map(toSharedProvider);
 }
 
 /** #176 — every registered shared provider's gateway name, for the orphan
  *  sweep's exclusion set: a relay-shaped name adopted into the registry is
- *  live operator state, never a candidate. Names only (invariant 3). */
+ *  live operator state, never a candidate. Names only (invariant 3).
+ *  Deliberately NOT bounded by `SHARED_REGISTRY_LIST_MAX` — a truncated
+ *  exclusion set would let the sweep delete a provider that still lives. */
 export async function listSharedProviderNames(db: Queryable): Promise<string[]> {
   const result = await db.query<{ provider_name: string }>(
     'SELECT provider_name FROM shared_providers ORDER BY provider_name',
@@ -209,11 +219,17 @@ export async function deleteSharedProviderGuarded(
   return { attachments: row?.attachments ?? 0, deleted: row?.deleted ?? false };
 }
 
-export async function listSharedVolumesWithUsage(db: Queryable): Promise<SharedVolumeWithUsage[]> {
+/** Every registry volume with its usage count, display-name order, capped
+ *  at `limit` (#209 — `SHARED_REGISTRY_LIST_MAX` by default). */
+export async function listSharedVolumesWithUsage(
+  db: Queryable,
+  limit: number = SHARED_REGISTRY_LIST_MAX,
+): Promise<SharedVolumeWithUsage[]> {
   const result = await db.query<SharedVolumeRow & { attached_agents: number }>(
     `SELECT sv.*, (SELECT count(*)::int FROM agents a WHERE a.shared_volume_name = sv.pvc_name)
        AS attached_agents
-     FROM shared_volumes sv ORDER BY sv.display_name`,
+     FROM shared_volumes sv ORDER BY sv.display_name LIMIT $1`,
+    [limit],
   );
   return result.rows.map((row) => ({
     ...toSharedVolume(row),
@@ -222,10 +238,16 @@ export async function listSharedVolumesWithUsage(db: Queryable): Promise<SharedV
 }
 
 /** The create modal's read: the summary projection only (no createdBy/
- *  createdAt — any session sees it). */
-export async function listSharedVolumesForUser(db: Queryable): Promise<SharedVolumeSummary[]> {
+ *  createdAt — any session sees it). Bounded at `limit` (#209 —
+ *  `SHARED_REGISTRY_LIST_MAX` by default): this is the one any-session
+ *  registry listing, so it must never return an unbounded set. */
+export async function listSharedVolumesForUser(
+  db: Queryable,
+  limit: number = SHARED_REGISTRY_LIST_MAX,
+): Promise<SharedVolumeSummary[]> {
   const result = await db.query<SharedVolumeRow>(
-    'SELECT pvc_name, display_name, description FROM shared_volumes ORDER BY display_name',
+    'SELECT pvc_name, display_name, description FROM shared_volumes ORDER BY display_name LIMIT $1',
+    [limit],
   );
   return result.rows.map((row) => ({
     pvcName: row.pvc_name,
@@ -348,27 +370,33 @@ export async function deleteSharedVolumeGuarded(
   }
 }
 
-/** One agent's attached shared providers, resolved detail (the chips). */
+/** One agent's attached shared providers, resolved detail (the chips),
+ *  capped at `limit` (#209 — `SHARED_REGISTRY_LIST_MAX` by default; the
+ *  replace-set bound `SHARED_PROVIDERS_MAX` already keeps a real set
+ *  below it). */
 export async function listAttachedSharedProviders(
   db: Queryable,
   agentId: string,
+  limit: number = SHARED_REGISTRY_LIST_MAX,
 ): Promise<SharedProviderSummary[]> {
   const result = await db.query<SharedProviderRow>(
     `SELECT ${SUMMARY_COLUMNS}
      FROM agent_shared_providers asp JOIN shared_providers sp
        ON sp.provider_name = asp.provider_name
-     WHERE asp.agent_id = $1 ORDER BY sp.provider_name`,
-    [agentId],
+     WHERE asp.agent_id = $1 ORDER BY sp.provider_name LIMIT $2`,
+    [agentId, limit],
   );
   return result.rows.map(toSummary);
 }
 
 /** Registered ∧ harness-compatible ∧ NOT already attached (resolved
- *  detail — an attach picker must not list attached rows). */
+ *  detail — an attach picker must not list attached rows), capped at
+ *  `limit` (#209 — `SHARED_REGISTRY_LIST_MAX` by default). */
 export async function listAvailableSharedProviders(
   db: Queryable,
   agentId: string,
   harness: Harness,
+  limit: number = SHARED_REGISTRY_LIST_MAX,
 ): Promise<SharedProviderSummary[]> {
   const result = await db.query<SharedProviderRow>(
     `SELECT ${SUMMARY_COLUMNS}
@@ -376,8 +404,8 @@ export async function listAvailableSharedProviders(
      WHERE (sp.harness IS NULL OR sp.harness = $2)
        AND NOT EXISTS (SELECT 1 FROM agent_shared_providers asp
                        WHERE asp.agent_id = $1 AND asp.provider_name = sp.provider_name)
-     ORDER BY sp.provider_name`,
-    [agentId, harness],
+     ORDER BY sp.provider_name LIMIT $3`,
+    [agentId, harness, limit],
   );
   return result.rows.map(toSummary);
 }

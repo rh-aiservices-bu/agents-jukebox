@@ -1,9 +1,11 @@
+import type { Harness } from '@agents-jukebox/shared';
 import {
   bindHarnessStore,
   bindNetworkPolicyStore,
   bindQuotasStore,
   bindSharedRegistryStore,
 } from './admin/index.js';
+import { deriveDeleteBudgetMs } from './agents/delete-budget.js';
 import {
   bindAgentStore,
   createAgentAccess,
@@ -16,15 +18,21 @@ import {
   loadAgentVolumeConfig,
 } from './agents/index.js';
 import { loadPresencePacks } from './agents/presence/index.js';
+import { createRecompose } from './agents/recompose.js';
 import { createApp } from './app.js';
+import { createAppExposure } from './apps/exposure.js';
 import {
   bindAuthStores,
   createOidcClient,
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
-import { DEFAULT_HARNESS_CATALOG, loadConfig, resolveStaticDir } from './config.js';
-import { bindCredentialStore, credentialProviderName } from './credentials/index.js';
+import { DEFAULT_HARNESS_CATALOG, loadConfig } from './config.js';
+import {
+  bindCredentialStore,
+  credentialProviderName,
+  refreshCredentialProfiles,
+} from './credentials/index.js';
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
   clearManifestTier,
@@ -42,6 +50,7 @@ import {
   verifyConnection,
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
+import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
 import {
   ceilingStateFromRow,
@@ -78,10 +87,13 @@ async function run(): Promise<void> {
   await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
     log: (line) => console.warn(line),
   });
-  // #94 — the quotas seed: applies the env-derived cap while the row has
-  // never been admin-edited (`updated_by IS NULL`), so an admin edit survives
-  // restarts and a later env change never clobbers it.
-  await seedQuotasFromEnv(db, agentLimits.maxAgentsPerUser);
+  // #94/#143 — the quotas seed: applies the env-derived limits while the row
+  // has never been admin-edited (`updated_by IS NULL`), so an admin edit
+  // survives restarts and a later env change never clobbers it.
+  await seedQuotasFromEnv(db, {
+    maxAgentsPerUser: agentLimits.maxAgentsPerUser,
+    maxKeptVolumesPerUser: agentLimits.maxKeptVolumesPerUser,
+  });
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
   // #90 — bound once, shared by the admin routes, the create-path guard and
@@ -100,8 +112,9 @@ async function run(): Promise<void> {
   // instance shared by the four consumption sites (routes, runtime, review
   // projection) and the admin write (which invalidates it). The log sink is
   // the process console here because the provider is built before
-  // `createApp` (the runtime's own drop reports use `console.warn` too); it
-  // fires once per failed refresh, carrying the error message only.
+  // `createApp`, so no `app.log` exists yet (the #148 runtime sink is
+  // repointed below, after the app is built); it fires once per failed
+  // refresh, carrying the error message only.
   const networkPolicyStore = bindNetworkPolicyStore(db);
   const networkCeiling = createNetworkCeilingProvider({
     load: async () =>
@@ -114,6 +127,26 @@ async function run(): Promise<void> {
   const agentVolumes = createAgentVolumes({
     config: agentVolumeConfig,
     workspace: config.workspace,
+  });
+  // #148 — the runtime is built before `createApp`, so it cannot take the
+  // Fastify logger directly. This sink starts as the process console and is
+  // repointed at `app.log.warn` once the app exists; the runtime receives a
+  // wrapper that dereferences it per call (passing the captured function
+  // would freeze it on the console). `createAgentRuntime` never warns during
+  // construction and a presence tick that lands before the repoint still
+  // prints to the console — nothing is lost, but from the repoint on the
+  // warnings reach pino and its #87 credential scrubber, which `console.warn`
+  // bypasses.
+  let runtimeWarn = (message: string): void => console.warn(message);
+  // #113 — the ONE exposure instance: built after the warn sink exists and
+  // BEFORE the runtime, so `createAgentRuntime`'s warm-up/forget and the
+  // proxy's `decide` share one cache (a second instance would split it).
+  // The sink dereferences `runtimeWarn` per call, exactly like the runtime's.
+  const appExposure = createAppExposure({
+    gateway,
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    warn: (message) => runtimeWarn(message),
+    cacheMs: config.appProxy?.endpointCacheMs ?? 30_000,
   });
   // #201 (review r1) — ONE runtime instance shared by the agents block
   // and the presence collector's statusMap (no duplicated label-selector
@@ -145,6 +178,11 @@ async function run(): Promise<void> {
     // #179 — the same loaded value the agents block passes to
     // registerAgentRoutes (one lock configuration per process).
     lockWaitMs: agentLockConfig.lockWaitMs,
+    // #148 — dereference the late-bound sink per call, never a captured
+    // function: the repoint after `createApp` must take effect.
+    warn: (message) => runtimeWarn(message),
+    // #113 — the same instance `createApp` hands to the proxy.
+    appExposure,
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -169,6 +207,33 @@ async function run(): Promise<void> {
     log: (message, fields) => console.warn(message, fields ?? {}),
   });
   presenceCollector.start();
+  // #192 — the admin-save live push's composition expression: G1's factory
+  // over the SAME deps the agents block passes (one composition
+  // expression; the push never composes on its own). Bound here so the
+  // admin block below can close over it.
+  const policyPushRecompose = createRecompose({
+    store: agentStore,
+    runtime: agentRuntime,
+    networkGlobalAllow: config.networkGlobalAllow,
+    networkCeiling,
+    sharedRegistry: sharedRegistryStore,
+    lockWaitMs: agentLockConfig.lockWaitMs,
+  });
+  // #302 — the relayed-credential endpoint path follows the deployment's
+  // MaaS Anthropic base. The chart computes `JUKEBOX_ANTHROPIC_BASE_URL`
+  // from `maasProxy.host`, so it changes only with a Helm upgrade — and
+  // that upgrade rolls this Deployment, so the boot snapshot is the value
+  // the chart computed at roll time. Sandboxes read the ConfigMap per
+  // create (`readSharedEnv` in the runtime), so a HAND edit changes sandbox
+  // env immediately while this generation's credential path (and its
+  // needsReEntry marker) stays stale until the next console start — a
+  // connect-time deny, never a wider grant (deployment.md § MaaS Anthropic
+  // proxy). `requireConfigMap` makes an absent ConfigMap a boot failure
+  // instead of silently composing `/v1/**`; any other failed read throws
+  // too (a miswired Role must not silently compose the wrong path).
+  const credentialSharedEnv = await readSharedEnv(config, undefined, { requireConfigMap: true });
+  const credentialEndpointPathFor = (harness: Harness): string =>
+    relayEndpointPath(harness, credentialSharedEnv);
   const app = await createApp({
     term: { gateway, config },
     agents: {
@@ -194,6 +259,8 @@ async function run(): Promise<void> {
         gateway,
         // #184 — the per-agent credential cap (0 = disabled).
         credentialMaxPerAgent: config.credentialMaxPerAgent,
+        // #302 — ccbox `/maas/v1/**` when the translating proxy is on.
+        endpointPathFor: credentialEndpointPathFor,
       },
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
@@ -219,10 +286,23 @@ async function run(): Promise<void> {
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.
       lockWaitMs: agentLockConfig.lockWaitMs,
+      // #236 — the DELETE's one budget, derived from the same lock and
+      // sandbox bounds the chart's Route formula documents; the per-call
+      // bound is the gateway facade's unchanged `GATEWAY_RPC_TIMEOUT_MS`.
+      deleteBudget: {
+        totalMs: deriveDeleteBudgetMs({
+          lockWaitMs: agentLockConfig.lockWaitMs,
+          deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+        }),
+        callBoundMs: config.rpcTimeoutMs,
+      },
       // #201 (review r1 HIGH 1) — the presence poll interval; WITHOUT
       // this line production serves `presence` absent from every
       // response while the collector writes rows.
       presencePollMs: config.presencePollMs,
+      // #113 — the SAME exposure instance the runtime warms and forgets: one
+      // cache across the lifecycle and the proxy.
+      appExposure,
     },
     // #90 — the admin harness catalog API. #91 — the DB-backed global
     // network policy routes (the same store/provider the agents block
@@ -232,11 +312,40 @@ async function run(): Promise<void> {
     // the same ceiling provider and the gateway history slice.
     admin: {
       harnessStore,
+      // #113 — a catalog edit invalidates the proxy's cached exposure
+      // predicate (the SAME one exposure instance the runtime and proxy use).
+      exposureCatalogChanged: (harness) => appExposure.invalidateCatalog(harness),
+      // #191 — the catalog-PUT regeneration hook: one list + per-credential
+      // update through the same composition the create path uses. No new store
+      // instance (gateway above, credentialStore, agentStore).
+      refreshHarnessProfiles: async (harness, profileTemplate, log) =>
+        refreshCredentialProfiles({
+          gateway,
+          rows: await credentialStore.listForHarness(harness),
+          templateFor: () => profileTemplate,
+          // #302 — the same path the create and needs-re-entry paths use.
+          endpointPathFor: credentialEndpointPathFor,
+          bumpConfigVersion: (agentId) => agentStore.bumpConfigVersion(agentId),
+          log,
+        }),
       networkPolicy: {
         store: networkPolicyStore,
         networkCeiling,
         envGlobalAllow: config.networkGlobalAllow,
         adminGroup: authConfig.adminGroup,
+        // #192 — the save-time live push: every agent row, the one status
+        // sweep, G1's lock-acquiring recompose+apply, and the two
+        // deploy-time bounds (the loader already rejected nonsense).
+        push: {
+          listAllAgents: (limit?: number) => agentStore.listAllAgents(limit),
+          bumpConfigVersion: (id) => agentStore.bumpConfigVersion(id),
+          statusMap: () => agentRuntime.statusMap(),
+          recomposeAndApply: (log, agentId, opts) =>
+            policyPushRecompose.andApply(log, 'admin network policy push', agentId, opts),
+          maxAgents: config.networkPolicyPushMaxAgents,
+          budgetMs: config.networkPolicyPushBudgetMs,
+          lockWaitMs: agentLockConfig.lockWaitMs,
+        },
       },
       policy: {
         store: agentStore,
@@ -273,7 +382,7 @@ async function run(): Promise<void> {
         adminGroup: authConfig.adminGroup,
       },
     },
-    staticDir: resolveStaticDir(process.env),
+    staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
     // deployment that lowers READY_DB_TIMEOUT_MS would still run the
@@ -284,17 +393,16 @@ async function run(): Promise<void> {
       config: authConfig,
       oidc: createOidcClient(authConfig),
       stores: bindAuthStores(db),
-      // #184 — the ticket map's bound (evict-oldest); the SIGTERM/listen
-      // region is untouched. The warn sink is the process console (the
-      // networkCeiling provider pattern above): the store is built before
-      // createApp, so the pino instance does not exist yet — pino receives
-      // its OPTIONS here, not an instance to borrow.
-      tickets: createTicketStore({
-        maxEntries: config.ticketMaxEntries,
-        log: { warn: (obj, msg) => console.warn(msg, obj) },
-      }),
+      // #101 — tickets live in the shared `term_tickets` table (migration 016),
+      // so a mint on any replica is consumed on any other and stays single-use;
+      // `issue` purges expired rows first (the table's bound) and the TTL is
+      // compiled in. `db` is the workload pool created above.
+      tickets: createTicketStore({ db }),
     },
   });
+  // #148 — the app exists now, so the runtime's warnings go through the pino
+  // logger and its #87 credential scrubber for the rest of the process.
+  runtimeWarn = (message) => app.log.warn(message);
   await app.listen({ port: config.port, host: '0.0.0.0' });
   // #180 — signal handlers registered only AFTER the listener is up: a
   // signal during boot falls through to the default terminate (a

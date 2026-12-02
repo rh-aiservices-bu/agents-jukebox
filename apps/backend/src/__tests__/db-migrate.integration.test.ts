@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -124,6 +125,104 @@ describeWithDatabase('runMigrations (integration)', () => {
       ]);
       expect(tryLock.rows[0].ok).toBe(true);
       await lockPool.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // #143 — the shipped 014 migration: applies to a fresh schema, re-runs as
+  // a no-op, and its ALTER default lands on an install that already had the
+  // quotas row (the pre-#143 table state) without touching admin values.
+  it('014-kept-volumes.sql applies, re-runs as a no-op, and defaults the new column on an existing row', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('014-kept-volumes.sql');
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      // The pre-#143 shape: no kept column, an admin-set cap.
+      await pool.query('ALTER TABLE quotas DROP COLUMN max_kept_volumes_per_user');
+      await pool.query("UPDATE quotas SET max_agents_per_user = 7, updated_by = 'admin-sub'");
+      const sql = readFileSync(join(MIGRATIONS_DIR, '014-kept-volumes.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      const row = await pool.query<{
+        max_agents_per_user: number;
+        max_kept_volumes_per_user: number;
+        updated_by: string;
+      }>('SELECT max_agents_per_user, max_kept_volumes_per_user, updated_by FROM quotas');
+      expect(row.rows[0]).toEqual({
+        max_agents_per_user: 7,
+        max_kept_volumes_per_user: 5,
+        updated_by: 'admin-sub',
+      });
+
+      // The ledger table/index are IF NOT EXISTS no-ops on the re-run.
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      const tables = await pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name = 'agent_kept_volumes'",
+      );
+      expect(tables.rows[0]?.n).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // #101 — the shipped 016 migration: applies to a fresh schema, re-runs as
+  // a no-op, and leaves an inert table/index (additive; no down-migration).
+  it('016-term-tickets.sql applies, re-runs as a no-op, and creates the table and expiry index (#101)', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('016-term-tickets.sql');
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      const sql = readFileSync(join(MIGRATIONS_DIR, '016-term-tickets.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      const objects = await pool.query<{ table: string | null; index: string | null }>(
+        `SELECT to_regclass('term_tickets')::text AS table,
+                to_regclass('term_tickets_expires_at_idx')::text AS index`,
+      );
+      expect(objects.rows[0]?.table).toBe('term_tickets');
+      expect(objects.rows[0]?.index).toBe('term_tickets_expires_at_idx');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // #194 — the shipped 017 migration: applies to a fresh schema, re-runs as
+  // a no-op, and leaves an existing row's updated_by NULL (additive column,
+  // no backfill).
+  it('017-harness-updated-by.sql applies, re-runs as a no-op, and leaves an existing row NULL (#194)', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(first.applied).toContain('017-harness-updated-by.sql');
+      const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(second.applied).toEqual([]);
+
+      await pool.query(
+        "INSERT INTO harnesses (key, image, cpu, memory) VALUES ('ccbox', 'quay.io/x/y:1', '1', '1Gi')",
+      );
+      const sql = readFileSync(join(MIGRATIONS_DIR, '017-harness-updated-by.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      const row = await pool.query<{ updated_by: string | null }>(
+        "SELECT updated_by FROM harnesses WHERE key = 'ccbox'",
+      );
+      expect(row.rows[0]?.updated_by).toBeNull();
+      const columns = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM information_schema.columns
+         WHERE table_name = 'harnesses' AND column_name = 'updated_by'`,
+      );
+      expect(columns.rows[0]?.n).toBe(1);
     } finally {
       await s.drop();
     }

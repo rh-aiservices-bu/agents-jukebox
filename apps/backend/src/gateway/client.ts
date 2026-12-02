@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import {
   type ConnectOptions,
   clientCredentials,
@@ -10,9 +9,10 @@ import {
   type SandboxPhaseName,
   SdkError,
   type UpdateConfigResult,
-} from '@nvidia/openshell-sdk';
+} from '@ai-openshell/sdk';
 import {
   DeletionOutcome,
+  type DetachSandboxProviderResponse,
   type GetDraftHistoryResponse,
   type GetDraftPolicyResponse,
   NetworkAccessPreset,
@@ -27,12 +27,14 @@ import {
   type Sandbox,
   SandboxPhase,
   SandboxRestartPolicy,
-} from '@nvidia/openshell-sdk/raw';
+  ServiceAuthorizationMode,
+  type ServiceEndpointResponse,
+} from '@ai-openshell/sdk/raw';
 
 // The numeric proto enum on the raw createSandbox path (drift §0.1): the
 // curated `createFromTemplate` spec only knows the string name union, but
 // the raw request field is `openshell_pb.d.ts:575` (the numeric enum).
-export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
+export type { SandboxRestartPolicy } from '@ai-openshell/sdk/raw';
 // `errorCode` is re-exported so route modules can discriminate SdkError
 // codes without importing the SDK (gateway/client.ts is the single
 // runtime-SDK import point — ADR-006, invariant 3); it returns the string
@@ -42,7 +44,7 @@ export type { SandboxRestartPolicy } from '@nvidia/openshell-sdk/raw';
 // builds raw enum VALUES (e.g. `ProviderProfileCategory.SOURCE_CONTROL`)
 // when mapping the CLI YAML shape to the init shape, so it needs the enum
 // objects at runtime, not only their types. Re-exporting the
-// already-imported values keeps the `@nvidia/openshell-sdk/raw` import
+// already-imported values keeps the `@ai-openshell/sdk/raw` import
 // itself confined to this file (ADR-006, invariant 3) — `ops/profiles.ts`
 // imports these from `../gateway/client.js`, never from the SDK package.
 export {
@@ -55,6 +57,7 @@ export {
 
 import type { NetworkPolicyRule } from '@agents-jukebox/shared';
 import type { BackendConfig } from '../config.js';
+import { readSecretFileAt } from '../db/connection.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
@@ -77,6 +80,38 @@ const PROFILE_LIST_MAX_PAGES = 100;
 // the gateway's `nextPageToken`. 100 pages × the gateway-default page
 // size (100) = 10 000 sandboxes, far beyond any realistic workspace.
 const SANDBOX_LIST_MAX_PAGES = 100;
+
+// #113 — the same defense for `listServices`'s per-page loop.
+const SERVICE_LIST_MAX_PAGES = 100;
+
+/**
+ * #113 — the numeric proto enum's STRIP value (`ServiceAuthorizationMode`
+ * in `gen/openshell_pb.d.ts:10028-10043`) — the ONLY value this feature
+ * uses. TRAP: the package-root `ServiceAuthorizationMode` is the STRING
+ * enum (`client.d.ts:79-82`); sending a string on the raw RPC field
+ * serializes to NaN and `undefined` silently stores STRIP. The unit test
+ * pins both spellings to 1.
+ */
+export const SERVICE_AUTHORIZATION_STRIP = ServiceAuthorizationMode.STRIP;
+
+/**
+ * #113 — one exposed sandbox service, projected structurally (no
+ * `$typeName`). `hostname` is the resolved service HOSTNAME only — never
+ * `host` (hostname:port): TLS SNI and the routing `Host` header are bare
+ * hostnames, and the TCP port always comes from `config.gateway`.
+ * `sandboxId` is the ownership key; `''` is never usable.
+ */
+export interface ServiceEndpointView {
+  sandbox: string;
+  sandboxId: string;
+  /** Service name within the sandbox ('' = the unnamed endpoint). */
+  name: string;
+  targetPort: number;
+  /** Resolved service hostname only — NEVER `host`, NEVER the gateway's own host (#321). */
+  hostname: string;
+  /** Resolved address port, informational; the TCP port is always config.gateway's. */
+  port: number | null;
+}
 
 /** Maps composed console rules (#86) to the proto `network_policies` map.
  *  One policy entry per distinct binaries set (least-privilege scoping —
@@ -162,7 +197,7 @@ function mapProfileLive(profile: ProviderProfile): ProfileLive {
 }
 
 /** #181 — raw `SandboxPhase` → the curated lowercase name (the SDK's
- *  hand-maintained PHASE_NAMES table, client.js:70-85, which the package
+ *  hand-maintained PHASE_NAMES table, client.js:68-81, which the package
  *  does not re-export; `phaseName`'s `?? 'unspecified'` fallback
  *  replicated). */
 const PHASE_NAME_BY_CODE: Record<SandboxPhase, SandboxPhaseName> = {
@@ -176,6 +211,8 @@ const PHASE_NAME_BY_CODE: Record<SandboxPhase, SandboxPhaseName> = {
   [SandboxPhase.STOPPED]: 'stopped',
   [SandboxPhase.STARTING]: 'starting',
   [SandboxPhase.COMPLETED]: 'completed',
+  [SandboxPhase.SUSPENDING]: 'suspending',
+  [SandboxPhase.SUSPENDED]: 'suspended',
 };
 const DELETION_OUTCOME_NAMES: Record<DeletionOutcome, string> = {
   [DeletionOutcome.UNSPECIFIED]: 'unspecified',
@@ -288,6 +325,62 @@ function mapSandboxSummary(sandbox: Sandbox): SandboxSummary {
     };
   }
   return summary;
+}
+
+/** #113/#321 — raw `ServiceEndpointResponse` (openshell_pb.d.ts:2744-2768)
+ *  projected to the structural `ServiceEndpointView`. `undefined` when the
+ *  proto's optional `endpoint` is absent (listServices skips such an entry;
+ *  exposeService turns it into an unusable view the caller re-lists past).
+ *
+ *  Address precedence: `applicationUrl` (authoritative when configured,
+ *  "Preserve its port") → `url` ("Preferred address: application_url when
+ *  configured, otherwise gateway_url") → `gatewayUrl`. On gateway 0.1.10
+ *  with `enable_gateway_service_routing` and no public application
+ *  address, `applicationUrl` is EMPTY by design and the routed address
+ *  arrives in `url`/`gatewayUrl` (#321) — reading only `applicationUrl`
+ *  made every exposure unusable.
+ *
+ *  A candidate whose hostname is the configured gateway's own is the
+ *  `domain: false` shape (the gateway address): dialling it would loop
+ *  back into the gateway and 502 forever, so it is skipped like an
+ *  unparsable one. `URL.host` is deliberately never used (hostname:port;
+ *  SNI/`Host` are bare hostnames). The mapping runs OUTSIDE every
+ *  fromConnect try (a mapping defect is a console bug, not a gateway
+ *  failure). */
+function mapServiceEndpointView(
+  resp: ServiceEndpointResponse,
+  gatewayHostname: string,
+): ServiceEndpointView | undefined {
+  const endpoint = resp.endpoint;
+  if (endpoint === undefined) {
+    return undefined;
+  }
+  let hostname = '';
+  let port: number | null = null;
+  for (const candidate of [resp.applicationUrl, resp.url, resp.gatewayUrl]) {
+    if (candidate.length === 0) {
+      continue;
+    }
+    try {
+      const url = new URL(candidate);
+      if (url.hostname.length === 0 || url.hostname === gatewayHostname) {
+        continue;
+      }
+      hostname = url.hostname;
+      port = url.port === '' ? null : Number(url.port);
+      break;
+    } catch {
+      // unusable candidate — try the next one
+    }
+  }
+  return {
+    sandbox: endpoint.sandbox,
+    sandboxId: endpoint.sandboxId,
+    name: endpoint.name,
+    targetPort: endpoint.targetPort,
+    hostname,
+    port,
+  };
 }
 
 /** #118 — raw `ProviderProfileDiagnostic` projected to the structural
@@ -526,44 +619,6 @@ export function isStaleDraftDecision(err: unknown): boolean {
 }
 
 /**
- * Deterministic stop requestId (#28): sha256 over `<workspace>\n<name>`,
- * formatted as UUIDv5 (version nibble 5) — the 16 leading digest
- * bytes with the version nibble set to 5 and the
- * variant bits forced to 10xx. The payload domain is distinct from the start
- * id's (`deterministicStartRequestId`), so a stop id and a start id for the
- * same workspace+name never collide in the 24 h replay window. A re-stop
- * inside the window replays the original result (openshell_pb.d.ts:1613-1619).
- */
-export function deterministicStopRequestId(workspace: string, name: string): string {
-  const bytes = Array.from(
-    createHash('sha256').update(`${workspace}\n${name}`).digest().subarray(0, 16),
-  );
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
-  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-/**
- * Deterministic start requestId (#64): sha256 over `<workspace>\nstart-<name>`,
- * formatted as UUIDv5 — the same pattern as `deterministicStopRequestId`
- * (client.d.ts:73). A separate payload domain from the stop id: the stop id's
- * payload is `<workspace>\n<name>`; a sentinel reuse would collide in the
- * 24 h replay window if the gateway ever routed a start and a stop of the
- * same workspace+name. Replay semantics identical: a re-start inside the
- * window replays the original result (openshell_pb.d.ts:1643-1647).
- */
-export function deterministicStartRequestId(workspace: string, name: string): string {
-  const bytes = Array.from(
-    createHash('sha256').update(`${workspace}\nstart-${name}`).digest().subarray(0, 16),
-  );
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // version 5
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // variant 10xx
-  const hex = bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-/**
  * #111 — deterministic chunk-decision requestId: sha256 over
  * `chunk\n<workspace>\n<sandbox>\n<chunkId>\n<decision>\n<reviewToken>`,
  * formatted as UUIDv5 — the same version/variant fixups as the stop/start
@@ -624,6 +679,14 @@ export interface AgentCreateRequest {
     tty: boolean;
     restartPolicy: SandboxRestartPolicy;
   };
+  // #113 — the inline exposures, TOP-LEVEL on `CreateSandboxRequest`
+  // (`service_exposures = 9`); `SandboxSpec` has no such field, so composing
+  // it inside `spec` is silently dropped by protobuf-es's normalisation.
+  // Published by the create itself, no second RPC. Structural on purpose
+  // (the generated `SandboxServiceExposure` carries `$typeName`);
+  // `authorizationMode` is the NUMERIC enum, always
+  // `SERVICE_AUTHORIZATION_STRIP`.
+  serviceExposures?: Array<{ service: string; targetPort: number; authorizationMode: number }>;
   workspaceScope: { selection: { case: 'workspace'; value: string } };
   requestId: string;
 }
@@ -915,6 +978,16 @@ export interface DraftDecisionResult {
   policyHash: string;
 }
 
+/** #248 — the workspace-scoped `DetachSandboxProvider` answer. `detached:
+ *  false` means the provider was NOT attached (openshell_pb.d.ts:1772-1776)
+ *  — a success for every caller. `receiptId` is the mutation receipt's id
+ *  (openshell_pb.d.ts:1975), null when the gateway sent no receipt; surfaced
+ *  for the W0 receipt follow-up and read by no caller today. */
+export interface DetachResult {
+  detached: boolean;
+  receiptId: string | null;
+}
+
 export interface GatewayClient {
   // --- #87 (credential relay): provider instances ---------------------------
   /**
@@ -939,6 +1012,21 @@ export interface GatewayClient {
    * create may mean no provider was ever admitted, and a retry converges.
    */
   deleteProvider(name: string): Promise<void>;
+  /**
+   * #248 — workspace-scoped `DetachSandboxProvider` (openshell_pb.d.ts:9327;
+   * curated `SandboxClient.detachProvider`, client.d.ts:1333). MUTATING: a
+   * deadline abort is marked outcome-uncertain (the `deleteProvider` pattern
+   * above). `detached: false` means "was not attached" — a success. No
+   * `requestId` (detach is idempotent by observable state: a second detach
+   * answers `detached: false`; at-most-once would open a replay window where
+   * none is needed — the `deleteAndWait` Decision-2 reasoning) and no
+   * `expectedResourceVersion` (proto 0 = server-current,
+   * openshell_pb.d.ts:1547-1552). `NOT_FOUND` propagates as
+   * `SdkError('not_found')` (the `getProvider` precedent); the teardown
+   * helper owns the tolerance. The response's `sandbox` object is never
+   * read and never logged.
+   */
+  detachSandboxProvider(sandboxName: string, providerName: string): Promise<DetachResult>;
   /**
    * PLATFORM-scoped `deleteProviderProfile` (no `workspaceScope` —
    * omitting it is what makes the delete platform-scoped,
@@ -1077,34 +1165,78 @@ export interface GatewayClient {
     options?: TermExecOptions,
   ): Promise<TermSessionControl>;
   /**
-   * #27 — one-shot exec stream (drain-to-exit) for the bridge's
-   * tmux-ensure bootstrap (`tmux -L <socket> ls`, the setsid recipe).
-   * No options parameter: the bootstrap recipe needs none (additive later
-   * if ever required). The facade injects `workspace` like getSandbox /
-   * execInteractive — passing the SDK a null options object would scope
-   * the preflight `get` to `default`, 404-ing non-default workspaces.
+   * #27 — one-shot exec stream (drain-to-exit) for the bridge's tmux-ensure
+   * bootstrap. `opts.signal` (#105) aborts an in-flight stream RPC and makes
+   * a later call with the same already-aborted signal fail immediately. The
+   * facade injects `workspace` like getSandbox / execInteractive — passing
+   * the SDK a null options object would scope the preflight `get` to
+   * `default`, 404-ing non-default workspaces. Presence calls it with no
+   * options.
    */
-  execStream(name: string, command: string[]): AsyncGenerator<TermStreamEvent, void, void>;
+  execStream(
+    name: string,
+    command: string[],
+    opts?: { signal?: AbortSignal },
+  ): AsyncGenerator<TermStreamEvent, void, void>;
   /**
-   * Raw `stopSandbox` (client.d.ts:443-447; its
-   * `StopSandboxRequest` carries the required at-most-once `requestId`,
-   * openshell_pb.d.ts:1600-1627). The facade injects `workspace` and the
-   * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
-   * window replays the original result). #80: an explicit `requestId`
-   * (the agent runtime's per-transition discriminator, D4) replaces the
-   * name-derived one when given.
+   * Raw `stopSandbox` (client.d.ts:443-447; `StopSandboxRequest.requestId`
+   * is required, openshell_pb.d.ts:1712-1730). The caller supplies the
+   * at-most-once `requestId` — ADR-009 §2's UUIDv5 recipe, `agentRequestId`
+   * in `agents/runtime.ts`; the facade injects `workspace` only. #80's
+   * bump-once retry still forks a poisoned id once with `randomUUID()`.
    */
-  stopSandbox(name: string, requestId?: string): Promise<void>;
+  stopSandbox(name: string, requestId: string): Promise<void>;
   /**
-   * #64 (sandbox resume) — raw `startSandbox` (client.d.ts:448/878; the
-   * `StartSandboxRequest` carries the required at-most-once `requestId`,
-   * openshell_pb.d.ts:1629-1651). The facade injects `workspace` and the
-   * deterministic UUIDv5 `requestId` (re-click within the 24 h replay
-   * window replays the original result; the #60 bump-once pattern covers
-   * a poisoned identity). #80: an explicit `requestId` replaces the
-   * name-derived one when given.
+   * #64 (sandbox resume) — raw `startSandbox` (client.d.ts:448/878;
+   * `StartSandboxRequest.requestId` is required, openshell_pb.d.ts:1741-1759).
+   * The caller supplies the at-most-once `requestId` — ADR-009 §2's UUIDv5
+   * recipe, `agentRequestId` in `agents/runtime.ts`; the facade injects
+   * `workspace` only. #80's bump-once retry still forks a poisoned id once
+   * with `randomUUID()`.
    */
-  startSandbox(name: string, requestId?: string): Promise<void>;
+  startSandbox(name: string, requestId: string): Promise<void>;
+  /**
+   * #113 — raw `exposeService` (client.d.ts:542-546,`ExposeServiceRequest`
+   * openshell_pb.d.ts:2492-2541): publishes one loopback HTTP service of a
+   * sandbox (`domain: true` requests gateway routing; on 0.1.10 with no
+   * public application address the routed host lands in `url`/`gatewayUrl`
+   * rather than `applicationUrl`, #321 — the numeric proto STRIP
+   * authorization, never the package-root string enum — a string
+   * serializes to NaN and the gateway silently stores STRIP).
+   * At-most-once admission via the caller-supplied `requestId`; this is
+   * NOT a lifecycle transition, so the caller passes a fresh
+   * `randomUUID()` per attempt (the `detachSandboxProvider` precedent) —
+   * and because expose is at-most-once (not the mutating-lifecycle
+   * class), a deadline is safe to retry with a new id after a re-list,
+   * so the body maps through plain `fromConnect` without the deadline
+   * marker.
+   */
+  exposeService(input: {
+    sandbox: string;
+    /** '' selects the unnamed endpoint. */
+    name: string;
+    targetPort: number;
+    requestId: string;
+  }): Promise<ServiceEndpointView>;
+  /**
+   * #113 — raw, workspace-scoped, name-filtered `listServices`
+   * (`client.d.ts:552-556`; `ListServicesRequest` openshell_pb.d.ts:2580-
+   * 2627): the bounded per-page loop is the `listSandboxes` pattern
+   * (`SERVICE_LIST_MAX_PAGES`). A response entry without `endpoint` is
+   * skipped (the proto marks it optional); `hostname`/`port` come from
+   * `applicationUrl` → `url` → `gatewayUrl` (#321) — never `URL.host` —
+   * and a view with no usable candidate (or one whose host is the
+   * gateway's own) stays `hostname: ''` rather than dialling the gateway.
+   */
+  listServices(sandbox: string): Promise<ServiceEndpointView[]>;
+}
+
+/** The lazy per-exchange gateway client-secret read (invariant 6: the env
+ * carries a PATH, not the material). The shared trimming reader matches the
+ * DB-password/session-key behavior, so a hand-made Secret with a trailing
+ * newline cannot become `invalid_client`. Exported for the unit test. */
+export function oidcClientSecretSupplier(secretPath: string): () => string {
+  return () => readSecretFileAt(secretPath, 'OIDC_CLIENT_SECRET_PATH');
 }
 
 /**
@@ -1148,11 +1280,22 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       issuer: config.oidcIssuer,
       clientId: oidcClientId,
       audience: config.oidcAudience,
-      clientSecret: () => readFileSync(oidcClientSecretPath, 'utf8'),
+      clientSecret: oidcClientSecretSupplier(oidcClientSecretPath),
     });
   }
   const client = await OpenShellClient.connect(options);
   const workspace = config.workspace;
+  // #321 — a resolved service address must never be the gateway's own
+  // host: that is the `domain: false` shape, and dialling it would loop
+  // back into the gateway. `loadConfig` validates `config.gateway` as an
+  // https URL; the guard keeps a hand-built config harmless.
+  const gatewayHostname = (() => {
+    try {
+      return new URL(config.gateway).hostname;
+    } catch {
+      return '';
+    }
+  })();
 
   // #181 — per-call deadlines (connect CallOptions.timeoutMs → the wire
   // `Grpc-Timeout` header, protocol-grpc/request-header.js:31-33; the
@@ -1487,6 +1630,28 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       }
     },
 
+    /** #248 — see the interface member's doc. Raw sandbox-family call
+     *  (`client.sandbox.raw`: `deleteSandbox` :1240, `updateConfig` :1512)
+     *  with the read deadline; the response mapping runs OUTSIDE the
+     *  fromConnect try (the `getDraftPolicy` rationale, :1561-1563): a
+     *  mapping defect is a console bug, not a gateway failure. */
+    async detachSandboxProvider(sandboxName, providerName) {
+      let resp: DetachSandboxProviderResponse;
+      try {
+        resp = await client.sandbox.raw.detachSandboxProvider(
+          {
+            sandbox: sandboxName,
+            provider: providerName,
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
+      } catch (err) {
+        throw markDeadlineUncertain(fromConnect(err));
+      }
+      return { detached: resp.detached, receiptId: resp.receipt?.receiptId ?? null };
+    },
+
     /**
      * #86 — live-applies the composed network policy. #181 rework: the raw
      * `updateConfig` replaces the curated `client.sandbox.setPolicy`
@@ -1792,10 +1957,11 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * `workspaceName` fall through to `default`, scoping the preflight
      * lookup (client.js:741-743) to the wrong workspace.
      */
-    async *execStream(name, command) {
+    async *execStream(name, command, opts) {
       try {
         for await (const event of client.sandbox.execStream(name, command, {
           workspace,
+          signal: opts?.signal,
         })) {
           yield event;
         }
@@ -1893,12 +2059,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     /**
      * Raw `stopSandbox` RPC (NOT SDK-normalized, so the whole body runs
      * inside `fromConnect`: real gateway failures surface as connect-es
-     * `ConnectError` with a NUMERIC code). The
-     * `requestId` is the deterministic UUIDv5 over `workspace\nname` —
-     * at-most-once admission (24 h replay window, openshell_pb.d.ts:
-     * 1613-1619): a re-stop inside the window replays the original
-     * result; past the window the gateway re-runs the stop (or the
-     * sandbox is gone and the route maps not_found to 404).
+     * `ConnectError` with a NUMERIC code). The caller's `requestId`
+     * carries at-most-once admission (24 h replay window,
+     * openshell_pb.d.ts:1712-1730): the agent runtime supplies a
+     * per-transition id (`agentRequestId`), so a re-stop inside the
+     * window replays the original result; past the window the gateway
+     * re-runs the stop (or the sandbox is gone and the route maps
+     * not_found to 404).
      *
      * #60: a poisoned stop identity (a previous stop under the same
      * workspace\nname whose conflict aged past the gateway's resolution
@@ -1907,12 +2074,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * verdict at RPC time (verified live 2026-10-21, the start twin
      * of this fix). The retry below forks ONLY the poisoned case:
      * one bumped non-deterministic requestId lets the gateway execute
-     * the stop, while the deterministic identity stays for the normal
-     * replay window (a re-stop inside the window still replays).
+     * the stop, while the caller's identity stays for the normal
+     * replay window (a re-stop with the same id inside the window still
+     * replays).
      *
-     * #80: an explicit `requestId` (the agent runtime's per-transition
-     * discriminator, D4) replaces the name-derived one when given; the
-     * bump trigger (`isReplayBumpTrigger`, D5 as amended) now also covers
+     * #80: the caller's `requestId` (the agent runtime's per-transition
+     * discriminator, D4) drives admission; the bump trigger
+     * (`isReplayBumpTrigger`, D5 as amended) covers
      * `already used with a different payload` and `REQUEST_OUTCOME_UNCERTAIN`
      * — stop is idempotent by observed phase, so retrying one that already
      * landed is a no-op, not a duplicate stop.
@@ -1924,10 +2092,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         requestId: rid,
       });
       try {
-        await client.sandbox.raw.stopSandbox(
-          buildReq(requestId ?? deterministicStopRequestId(workspace, name)),
-          { timeoutMs: rpcTimeoutMs },
-        );
+        await client.sandbox.raw.stopSandbox(buildReq(requestId), {
+          timeoutMs: rpcTimeoutMs,
+        });
       } catch (err) {
         // #181: a deadline abort on this mutating RPC is outcome-uncertain —
         // marked BEFORE the bump check so it propagates without a retry.
@@ -1956,20 +2123,20 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
     /**
      * #64 (sandbox resume) — raw `startSandbox` RPC (client.d.ts:448/878;
      * `StartSandboxRequest` = workspaceScope + name + the required
-     * at-most-once `requestId`, openshell_pb.d.ts:1629-1651). The facade
-     * injects `workspace` and the deterministic UUIDv5 `requestId` over
-     * `workspace\\nstart-<name>` — a separate payload domain from the stop
-     * id (a sentinel reuse would collide in the 24 h replay window), so a
-     * re-start inside the window replays the original result.
+     * at-most-once `requestId`, openshell_pb.d.ts:1741-1759). The caller's
+     * `requestId` carries at-most-once admission: the agent runtime
+     * supplies a per-transition id (`agentRequestId`), so a re-start with
+     * the same id inside the 24 h replay window replays the original
+     * result.
      *
      * #60: the bump-once pattern (the stop twin) — a poisoned
      * start identity is permanently consumed for the 24 h TTL; the retry
      * below forks ONLY the poisoned case with a fresh non-deterministic
      * requestId.
      *
-     * #80: an explicit `requestId` replaces the name-derived one when
-     * given; the bump trigger (`isReplayBumpTrigger`, D5 as amended) now
-     * also covers `already used with a different payload` and
+     * #80: the caller's `requestId` drives admission; the bump trigger
+     * (`isReplayBumpTrigger`, D5 as amended) covers
+     * `already used with a different payload` and
      * `REQUEST_OUTCOME_UNCERTAIN` — start is idempotent by observed phase.
      */
     async startSandbox(name, requestId) {
@@ -1979,10 +2146,9 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         requestId: rid,
       });
       try {
-        await client.sandbox.raw.startSandbox(
-          buildReq(requestId ?? deterministicStartRequestId(workspace, name)),
-          { timeoutMs: rpcTimeoutMs },
-        );
+        await client.sandbox.raw.startSandbox(buildReq(requestId), {
+          timeoutMs: rpcTimeoutMs,
+        });
       } catch (err) {
         // #181: a deadline abort on this mutating RPC is outcome-uncertain —
         // marked BEFORE the bump check so it propagates without a retry.
@@ -2001,6 +2167,92 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
         } else {
           throw mapped;
         }
+      }
+    },
+
+    /**
+     * #113 — raw `exposeService` (see the interface doc). The RPC is
+     * at-most-once by the caller's `requestId` and is NOT a lifecycle
+     * transition: a deadline is safe to retry under a fresh id after the
+     * caller re-lists, so the body maps through plain `fromConnect` (no
+     * `markDeadlineUncertain`). An absent `endpoint` projects to an
+     * unusable view (`sandboxId`/`hostname` empty) — the exposure layer
+     * re-lists and adopts rather than caching it.
+     */
+    async exposeService(input) {
+      let resp: ServiceEndpointResponse;
+      try {
+        resp = await client.sandbox.raw.exposeService(
+          {
+            workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            sandbox: input.sandbox,
+            name: input.name,
+            targetPort: input.targetPort,
+            domain: true,
+            authorizationMode: SERVICE_AUTHORIZATION_STRIP,
+            requestId: input.requestId,
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      return (
+        mapServiceEndpointView(resp, gatewayHostname) ?? {
+          sandbox: input.sandbox,
+          sandboxId: '',
+          name: input.name,
+          targetPort: input.targetPort,
+          hostname: '',
+          port: null,
+        }
+      );
+    },
+
+    /**
+     * #113 — raw, sandbox-filtered `listServices` with the bounded
+     * per-page loop (the `listSandboxes` pattern, `SERVICE_LIST_MAX_PAGES`
+     * + the repeated-token guard). Read — idempotent, no deadline marker;
+     * a per-page timeout keeps the read classification. Entries without
+     * `endpoint` are skipped; the projection carries hostname/port split.
+     */
+    async listServices(sandbox) {
+      try {
+        const out: ServiceEndpointView[] = [];
+        const consumedTokens = new Set<string>();
+        let pages = 0;
+        let pageToken = '';
+        do {
+          if (pages >= SERVICE_LIST_MAX_PAGES) {
+            throw new Error(`service list exceeded ${SERVICE_LIST_MAX_PAGES} pages`);
+          }
+          if (pageToken !== '') {
+            if (consumedTokens.has(pageToken)) {
+              throw new Error('service list received a repeated continuation token');
+            }
+            consumedTokens.add(pageToken);
+          }
+          pages += 1;
+          const resp = await client.sandbox.raw.listServices(
+            {
+              pageSize: 0,
+              pageToken,
+              sandbox,
+              workspaceScope: { selection: { case: 'workspace', value: workspace } as const },
+            },
+            { timeoutMs: rpcTimeoutMs },
+          );
+          for (const entry of resp.services) {
+            const view = mapServiceEndpointView(entry, gatewayHostname);
+            if (view !== undefined) {
+              out.push(view);
+            }
+          }
+          pageToken = resp.nextPageToken;
+        } while (pageToken !== '');
+        return out;
+      } catch (err) {
+        throw fromConnect(err);
       }
     },
   };

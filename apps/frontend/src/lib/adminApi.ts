@@ -27,7 +27,7 @@ import {
   type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
 } from '@agents-jukebox/shared';
-import { apiFetch, apiJson, jsonRequest } from './api';
+import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
 /** The enabled catalog — the create modal's harness list (any session). */
 export function listEnabledHarnesses(): Promise<HarnessCatalogEntry[]> {
@@ -54,17 +54,115 @@ export async function deleteHarness(key: Harness): Promise<void> {
   await apiFetch(adminHarnessPath(key), { method: 'DELETE' });
 }
 
+// #189 — the harness form's server-refusal routing. The modal's single
+// `errors.form` catch-all became one alert per failed save; a 400 carries a
+// code naming exactly one field (`apps/backend/src/admin/validation.ts`), so
+// the message belongs under that field. Mirrors `agentApi.ts`'s
+// `mapAgentFormError` (a code → field switch): a field slot keeps the
+// backend's fixed bound sentence, while the codes with no field of their own
+// (`harness_exists` — a raced re-create, `harness_in_use` — a delete guard)
+// and anything unclassified land on the form alert with our own copy.
+export interface HarnessFormErrors {
+  displayName?: string;
+  image?: string;
+  tag?: string;
+  digest?: string;
+  cpu?: string;
+  memory?: string;
+  volumeSize?: string;
+  defaultCommand?: string;
+  profileTemplate?: string;
+  // #113 — the exposed-service pair.
+  exposedPort?: string;
+  serviceName?: string;
+  form?: string;
+}
+
+/** Create mode is a re-create: the boot seed owns the first insert, so a
+ *  raced (or stale-list) POST is a 409 the admin resolves by editing the row
+ *  that now exists. */
+export const HARNESS_EXISTS_MESSAGE =
+  'A catalog row for this harness already exists. Close this dialog to see and edit it.';
+export const HARNESS_IN_USE_MESSAGE =
+  'Agents still reference this harness. Delete them or disable the harness, then try again.';
+/** The fallback for anything the mapper does not classify: the server detail
+ *  never becomes the form's headline. */
+export const HARNESS_SAVE_FAILED_MESSAGE =
+  'The harness could not be saved. Check the values and try again.';
+
+export function mapHarnessFormError(err: unknown): HarnessFormErrors {
+  if (!(err instanceof ApiError)) {
+    return { form: HARNESS_SAVE_FAILED_MESSAGE };
+  }
+  switch (err.code) {
+    case 'invalid_image':
+      return { image: err.message };
+    case 'invalid_tag':
+      return { tag: err.message };
+    case 'invalid_digest':
+      return { digest: err.message };
+    case 'invalid_cpu':
+      return { cpu: err.message };
+    case 'invalid_memory':
+      return { memory: err.message };
+    case 'invalid_volume_size':
+      return { volumeSize: err.message };
+    case 'invalid_default_command':
+      return { defaultCommand: err.message };
+    case 'invalid_profile_template':
+      return { profileTemplate: err.message };
+    case 'invalid_display_name':
+      return { displayName: err.message };
+    case 'invalid_exposed_port':
+      return { exposedPort: err.message };
+    case 'invalid_service_name':
+      return { serviceName: err.message };
+    case 'harness_exists':
+      return { form: HARNESS_EXISTS_MESSAGE };
+    case 'harness_in_use':
+      return { form: HARNESS_IN_USE_MESSAGE };
+    default:
+      return { form: HARNESS_SAVE_FAILED_MESSAGE };
+  }
+}
+
 /** #91 — the effective admin ceiling (the stored row, or the deployment
  *  default while no admin has saved one). */
 export function getGlobalNetworkPolicy(): Promise<GlobalNetworkPolicy> {
   return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath());
 }
 
-/** #91 — replace the ceiling (the whole document; last write wins). */
+// #192 — the save's live-push report. Route-local on purpose (no shared
+// contract, no agent-API field): the backend source is
+// `apps/backend/src/admin/policy-push.ts`; keep the field names identical.
+// `push` is optional — a pre-#192 backend yields none.
+export type PolicyPushOutcome = 'applied' | 'failed' | 'busy' | 'gone' | 'not_running' | 'skipped';
+
+export interface PolicyPushAgentOutcome {
+  id: string;
+  name: string;
+  outcome: PolicyPushOutcome;
+  code?: 'compose' | 'apply' | 'cap' | 'budget';
+}
+
+export interface PolicyPushReport {
+  status: 'complete' | 'partial' | 'unavailable';
+  candidates: number;
+  applied: number;
+  notApplied: number;
+  truncated: boolean;
+  agents: PolicyPushAgentOutcome[];
+}
+
+/** #91 — replace the ceiling (the whole document; last write wins).
+ *  #192 — the 200 carries the per-agent live-push report. */
 export function saveGlobalNetworkPolicy(
   req: UpdateGlobalNetworkPolicyRequest,
-): Promise<GlobalNetworkPolicy> {
-  return apiJson<GlobalNetworkPolicy>(adminNetworkPolicyPath(), jsonRequest('PUT', req));
+): Promise<GlobalNetworkPolicy & { push?: PolicyPushReport }> {
+  return apiJson<GlobalNetworkPolicy & { push?: PolicyPushReport }>(
+    adminNetworkPolicyPath(),
+    jsonRequest('PUT', req),
+  );
 }
 
 // #92 — the shared provider/volume registries (admin only; the backend

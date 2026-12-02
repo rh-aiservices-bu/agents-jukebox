@@ -28,8 +28,9 @@ else changed is the idempotency check — the second run should print
   `diff` — `install.sh check` verifies these are present and fails
   closed if any are missing. `shellcheck` is a CI-only requirement
   (quality gate), not something `install.sh` itself needs.
-- The `openshell` CLI, for the one step this script cannot do itself
-  (see Providers below).
+- The `openshell` CLI **0.1.11**, for the one step this script cannot do
+  itself (see Providers below; log in with the `openshell-client-tls`
+  trust anchor, no `--gateway-insecure`).
 
 ## 1. Params file
 
@@ -63,23 +64,38 @@ reachability) and exits 1 if there's anything to fix. Fully read-only.
 ```
 
 Runs, in order: `check`, `namespace`, `controller` (Agent Sandbox
-controller CRD/Deployment), `gateway` (OpenShell gateway chart, no
-OIDC yet), `realm` (Keycloak realm/clients/mappers/groups, reconciled
-through the admin API — never `partialImport`, which would regenerate
-the gateway client's secret), `oidc-secret` (relays the gateway
-client's secret into a Kubernetes Secret), `oidc-enable` (re-converges
-the gateway chart with OIDC turned on), `console-secrets` (generates
-the PostgreSQL and session secrets if absent), `console` (the
-agents-jukebox console chart).
+controller CRD/Deployment), `gateway` (OpenShell gateway chart
+`openshell-0.1.11` from `quay.io/ai-openshell`, no OIDC yet), `realm`
+(Keycloak realm/clients/mappers/groups, reconciled through the admin API
+— never `partialImport`, which would regenerate the gateway client's
+secret; every run also converges the confidential
+`agents-jukebox-console-web` client, and with
+`CONSOLE_CLIENT_CONFIDENTIAL=true` it copies that client's
+Keycloak-generated secret into the console client Secret while
+`agents-jukebox-console` stays public for the CLI device grant),
+`oidc-secret` (relays the gateway client's secret into a Kubernetes
+Secret), `oidc-enable` (re-converges the gateway chart with OIDC turned
+on), `console-secrets` (generates the PostgreSQL and session secrets if
+absent), `console` (the agents-jukebox console chart).
 
-The `console` step also renders a per-user agent cap and, by default,
-a namespace storage `ResourceQuota` named `agents-jukebox-storage`
-(#139): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
-exempt) and `STORAGE_QUOTA_ENABLED`/`STORAGE_QUOTA_PVCS`/
-`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs, 300Gi) in your
-params file — see `params.env.example` for the sizing formula, which
-must account for the PostgreSQL and gateway PVCs as well as
-agent volumes. Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
+After a gateway upgrade, run `profiles` before any provider work: the
+upgrade loses the gateway's provider catalog, and editing a reference
+profile YAML alone does not update it (`providers.md`).
+
+The `console` step also renders a per-user agent cap, a kept-volume bound
+and, by default, a namespace storage `ResourceQuota` named
+`agents-jukebox-storage`
+(#139/#143): `AGENT_MAX_PER_USER` (default 5, 0 = no cap; admins are
+exempt from their own agents), `AGENT_MAX_KEPT_VOLUMES_PER_USER`
+(default 5, 0 = no bound — the PVCs kept by `deleteData=false` deletes,
+purgeable under Agents → Kept volumes) and `STORAGE_QUOTA_ENABLED`/
+`STORAGE_QUOTA_PVCS`/`STORAGE_QUOTA_STORAGE` (default enabled, 30 PVCs,
+300Gi) in your params file — see `params.env.example` for the sizing
+formula, which must account for the PostgreSQL and gateway PVCs as well
+as agent volumes (kept volumes included). Both per-user bounds are the
+boot seed of the DB `quotas` singleton: an administrator can change them
+at runtime in Administration → Quotas, and the edit survives restarts.
+Set `STORAGE_QUOTA_ENABLED=false` to skip the quota
 entirely; re-running `install.sh console` after lowering it, disabling
 it, or rolling back the release removes or shrinks the quota object
 (it is chart-owned, so `helm uninstall` removes it too).
@@ -89,6 +105,74 @@ needs provider credentials to exist — and always prints a pointer to
 `providers.md` at the end, as a reminder of where to add providers if
 you haven't yet. This script never touches a provider credential
 itself (invariant 3, ADR-012).
+
+The same `console` step writes two more keys into
+`console-values.yaml`: `postgresql.networkPolicy.enabled` (default
+`true`, from `POSTGRESQL_NETWORK_POLICY_ENABLED` — the console-only
+ingress NetworkPolicy for the in-cluster PostgreSQL, M16/#100) and, when
+`POSTGRESQL_CA_SECRET` is set, the `postgresql.caSecret.{name,key}` pair
+(`POSTGRESQL_CA_SECRET_KEY`, default `ca.crt`, #107). Both are
+params-file keys rather than `--set` flags, so they survive the step's
+`--reset-values` converge; `params.env.example` documents them
+(`docs/architecture/deployment.md` § Ingress NetworkPolicy and
+§ Private CA for an external PostgreSQL have the details).
+
+### Confidential console client (opt-in)
+
+`CONSOLE_CLIENT_CONFIDENTIAL` (default `false`) selects which Keycloak
+client the console authenticates as, so the backend's
+`client_secret_basic` exchange (RFC 6749 §2.3.1) can be exercised for
+real instead of remaining unit-test-only.
+
+The realm always carries two console clients (`realm` reconciles both on
+every install, flag or no flag):
+
+- `agents-jukebox-console` — public, always. The console uses it when
+  the flag is off, and the `openshell` CLI's device grant uses it in
+  both states (it carries the device-grant attribute and the gateway
+  audience mapper).
+- `agents-jukebox-console-web` — confidential (`client-secret`,
+  standard flow only, no service account, no device grant). The console
+  authenticates as it when the flag is on.
+
+With the flag `true`:
+
+- `realm` leaves `agents-jukebox-console` public and reads the secret
+  Keycloak generated for `agents-jukebox-console-web`
+  (`GET /clients/{id}/client-secret`) into Secret
+  `agents-jukebox-console-client` key `client-secret` — create, or patch
+  only when the value differs. Keycloak owns the value; the recipe never
+  pushes one into it (a `PUT` on that endpoint 404s on RHBK and a
+  `secret` field in the client representation is ignored,
+  `docs/project/lessons.md`). If the read comes back empty the step
+  rotates once (`POST` on the same endpoint) and uses that value. The
+  value only ever moves by pipe, never argv, a file or a log line.
+- `console` renders `console.auth.clientId: agents-jukebox-console-web`
+  plus `console.auth.clientSecret.{secretName,secretKey}`, so the chart
+  mounts the Secret and the backend authenticates with HTTP Basic.
+- `verify` asserts, secret-free, that the web client is confidential,
+  that the Secret key exists, that it holds the web client's **current**
+  Keycloak secret (byte-for-byte — a Secret left behind by an earlier
+  install fails naming `install.sh realm console`, the step that owns
+  the value), and that `agents-jukebox-console` is still public.
+
+Order matters: `realm` must run before `console` because it owns the
+Secret — use `./install.sh realm console`, or `all`; between the two a
+running console can pair the old client id with the new Secret until the
+rollout completes. A Keycloak-side drift is no longer drift: the
+Credentials tab's *Regenerate* on `agents-jukebox-console-web` is picked
+up by the next `./install.sh realm`, which patches the Secret and
+restarts the console (the backend reads its secret file once at
+startup). To recreate a deleted Secret from Keycloak's current value,
+run `./install.sh realm` (optionally followed by `console`); deleting
+the Secret does not rotate anything — a rotation is the Keycloak-side
+*Regenerate*.
+
+The `openshell` CLI needs no client secret in either state: it always
+registers the public `agents-jukebox-console` client (see `providers.md`
+step 2). Setting the flag back to `false` and re-running `realm console`
+renders the public client id again and stops mounting the Secret; the
+Secret and Keycloak's stored web-client secret stay behind, unused.
 
 ## 4. Providers (user-only)
 
@@ -107,7 +191,14 @@ This script never creates, reads or relays a provider credential.
 gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
 `profiles` are reported 6/6 in sync (via the console's own ops CLI —
-`./install.sh` never talks to the gateway's SDK directly).
+`./install.sh` never talks to the gateway's SDK directly). With
+`CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free, that
+`agents-jukebox-console-web` is confidential (`publicClient=false`),
+that Secret `agents-jukebox-console-client` has its `client-secret` key
+**and holds the web client's current Keycloak secret** (compared
+byte-for-byte through pipes, never printed — a stale Secret from an
+earlier install fails naming `install.sh realm console`), and that
+`agents-jukebox-console` is still public for the CLI device grant.
 It exits 1 and lists everything outstanding if anything is off.
 
 On an install from before #80, the gateway still holds the six retired
@@ -178,6 +269,12 @@ Every step is safe to re-run, any number of times, in any combination
 `./install.sh all` itself is the normal way to pick back up after
 fixing something `check` or `verify` flagged.
 
+An existing namespace crossing the M16 full-path group-claims cutover has
+a stricter order than that list: `realm` (the mapper flip) **before**
+`console`, with the session-signing Secret rotated in between — the
+order, the rotation command and the mixed states to avoid are in
+`docs/architecture/deployment.md` § Full-path group claims cutover.
+
 ## Upgrading from a 0.3.x install
 
 The chart's `console` release is converged with `helm upgrade --install
@@ -188,6 +285,11 @@ been running a pre-dev-install 0.3.x deployment by hand with different
 values, review `logs/dev-install/console-values.yaml` after running
 `console` once and reconcile anything you were relying on that this
 recipe doesn't set.
+
+Such a namespace also crosses the full-path group-claims cutover: run
+`realm` before `console`, and either rotate the session secret between
+them or accept the bounded stale-session window `install.sh all` leaves —
+see `docs/architecture/deployment.md` § Full-path group claims cutover.
 
 ## What this never does
 

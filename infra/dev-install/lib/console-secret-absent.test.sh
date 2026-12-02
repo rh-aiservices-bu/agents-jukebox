@@ -36,7 +36,22 @@ oc() {
     "-n $NS")
       case "$3" in
         get) return 1 ;; # secret not found
-        create) cat >/dev/null; printf 'generic-manifest\n'; return 0 ;;
+        create)
+          # Client-side dry-run: emit the JSON manifest secret_apply
+          # validates before applying instead of touching the cluster.
+          local arg key="" value
+          for arg in "$@"; do
+            case "$arg" in
+              --from-file=*)
+                key="${arg#--from-file=}"
+                key="${key%%=*}"
+                ;;
+            esac
+          done
+          value=$(base64 < /dev/stdin | tr -d '\n')
+          printf '{"kind":"Secret","data":{"%s":"%s"}}\n' "$key" "$value"
+          return 0
+          ;;
         apply) cat >/dev/null; return 0 ;;
       esac
       ;;

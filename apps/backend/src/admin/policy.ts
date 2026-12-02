@@ -35,6 +35,7 @@ import type { FastifyInstance } from 'fastify';
 import type { LoadAgentForUser } from '../agents/access.js';
 import { callerFromRequest } from '../agents/access.js';
 import type { AgentStore } from '../agents/store.js';
+import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import {
   composeNetworkPolicies,
   type DraftHistoryEntryView,
@@ -314,10 +315,7 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
         rawYaml: serializeOverrideYaml(parsed.value),
         createdBy: caller.sub,
       });
-      req.log.info(
-        { agentId: lookup.agent.id, updatedBy: caller.sub },
-        'agent policy override saved',
-      );
+      auditWrite(req, AUDIT_EVENTS.policyOverrideUpdate, { agentId: lookup.agent.id });
       return reply.code(200).send({ saved: true });
     },
   );

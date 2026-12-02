@@ -21,7 +21,7 @@ afterEach(() => {
 describe('App', () => {
   it('shows a retry button when health always fails', async () => {
     stubApi({});
-    renderWithProviders(<App />);
+    renderWithProviders(<App />, { health: 'failed' });
     expect(await screen.findByText('Unable to connect to server')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry connection' })).toBeInTheDocument();
   });

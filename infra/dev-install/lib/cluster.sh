@@ -214,9 +214,10 @@ step_controller() {
 # --- gateway / oidc-enable ---------------------------------------------------
 
 _gateway_chart_tgz() {
-  local tgz
+  local tgz want
   _ensure_cache_dir
-  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+  want="${GATEWAY_CHART_NAME}-${GATEWAY_CHART_VERSION}.tgz"
+  tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "$want" -print -quit 2>/dev/null)
   if [ -z "$tgz" ]; then
     # R3: this whole function's stdout is what the caller captures
     # (`tgz="$(_gateway_chart_tgz)"`) — helm 4 prints "Pulled: …" /
@@ -226,7 +227,7 @@ _gateway_chart_tgz() {
     # "$release" "$tgz"` dies with "invalid chart URL format: Pulled:
     # …". Send it to stderr instead — still visible, never captured.
     helm pull "$GATEWAY_CHART_REF" --version "$GATEWAY_CHART_VERSION" -d "$CACHE_DIR" >&2
-    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "helm-chart-${GATEWAY_CHART_VERSION}.tgz" -print -quit 2>/dev/null)
+    tgz=$(find "$CACHE_DIR" -maxdepth 1 -name "$want" -print -quit 2>/dev/null)
   fi
   [ -n "$tgz" ] || die "helm pull did not produce the expected gateway chart tgz"
   if ! echo "${GATEWAY_CHART_TGZ_SHA256}  ${tgz}" | sha256sum -c - >/dev/null 2>&1; then
@@ -245,6 +246,13 @@ _gateway_chart_tgz() {
 # empty (Facts).
 _write_gateway_values() {
   local path="$1" with_oidc="$2" issuer
+  # #145: the console calls the gateway as ONE service principal, so every
+  # user's create/start/stop draws the same per-caller admission bucket.
+  # 10 000 is ~10x a realistic dev-cluster daily budget for one principal
+  # and 100x below the gateway's 1 000 000 ceiling. The nested map is the
+  # only shape the chart's gatewayConfig serializer accepts: a dotted
+  # scalar top-level key fails the render ("must be a map, got float64").
+  local admission_limit=10000
   if [ "$with_oidc" = "1" ]; then
     issuer="${KEYCLOAK_URL}/realms/${REALM}"
     write_values_file "$path" <<EOF
@@ -259,6 +267,14 @@ server:
       resourceAdmission:
         enabled: true
 gatewayConfig:
+  openshell.gateway:
+    mutation_admission_limit_per_caller: ${admission_limit}
+    # #320 — #113's /apps proxy resolves an exposed service through the
+    # gateway, so gateway-mediated service routing must be on. The 0.1.10
+    # chart disables it for Kubernetes by default, and an exposed service
+    # then has an empty applicationUrl (the console answers 503
+    # app_unavailable and never dials).
+    enable_gateway_service_routing: true
   openshell.gateway.oidc:
     issuer: "${issuer}"
     audience: agents-jukebox-gateway
@@ -278,6 +294,11 @@ server:
       allowDriverConfig: true
       resourceAdmission:
         enabled: true
+gatewayConfig:
+  openshell.gateway:
+    mutation_admission_limit_per_caller: ${admission_limit}
+    # #320 — see the OIDC branch above; both branches must carry it.
+    enable_gateway_service_routing: true
 EOF
   fi
 }
@@ -357,6 +378,45 @@ step_console_secrets() {
 
 # --- console -------------------------------------------------------------------
 
+# #255 — the console.auth.clientSecret block. Constant strings, no YAML
+# 1.1 boolean words, so no quoting is needed (unlike #107's CA writer).
+# Starts with a newline and ends without one: the call site appends this
+# to the end of its own heredoc line, so the flag-off render is
+# byte-identical to the pre-#255 file (no leftover blank line).
+_console_client_secret_values() {
+  console_client_confidential || return 0
+  printf '\n%s\n%s\n%s' \
+    '    clientSecret:' \
+    '      secretName: agents-jukebox-console-client' \
+    '      secretKey: client-secret'
+}
+
+# #285 — the console's OIDC client id. Flag on: the dedicated confidential
+# web client (#255's D8(b) fallback), so the shared public
+# agents-jukebox-console client keeps the CLI device grant. Flag off: the
+# public client, byte-identical to the pre-#285 render.
+_console_auth_client_id() {
+  if console_client_confidential; then
+    printf '%s' 'agents-jukebox-console-web'
+  else
+    printf '%s' 'agents-jukebox-console'
+  fi
+}
+
+# #230 — the opt-in MaaS Anthropic proxy block of the console values file.
+# Off: `enabled: false` only (the chart's default, so the object set is
+# unchanged). On: the host from MAAS_PROXY_HOST or the APPS_DOMAIN-derived
+# default — the chart's Route renders it as `spec.host` and computes the
+# shared-env JUKEBOX_ANTHROPIC_BASE_URL from the same value.
+_maas_proxy_values() {
+  local host=''
+  if maas_proxy_enabled; then host="$(maas_proxy_host_value)"; fi
+  printf '%s\n' \
+    'maasProxy:' \
+    "  enabled: ${MAAS_PROXY_ENABLED:-false}" \
+    "  host: \"${host}\""
+}
+
 step_console() {
   log "==> step: console"
   resolve_public_url
@@ -366,6 +426,15 @@ step_console() {
   chart_dir="$(repo_root)/infra/helm/agents-jukebox"
   issuer="${KEYCLOAK_URL}/realms/${REALM}"
   values="$(values_file_path console-values.yaml)"
+
+  # #255 — `realm` owns the Secret's creation; refuse to render a mount for
+  # a Secret that does not exist yet (out-of-order `install.sh console`).
+  # Only absence is checked here; staleness (a Secret left by an earlier
+  # install) is healed by `realm`, which owns the value.
+  if console_client_confidential &&
+    ! oc -n "$NS" get secret agents-jukebox-console-client >/dev/null 2>&1; then
+    die "console: CONSOLE_CLIENT_CONFIDENTIAL=true needs Secret agents-jukebox-console-client holding agents-jukebox-console-web's client secret; run 'install.sh realm console' (the 'realm' step owns the value)"
+  fi
 
   write_values_file "$values" <<EOF
 console:
@@ -383,12 +452,13 @@ console:
     fsGroup: ${NS_UID}
   auth:
     issuer: "${issuer}"
-    clientId: agents-jukebox-console
-    publicUrl: "${PUBLIC_URL}"
+    clientId: $(_console_auth_client_id)
+    publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)
 agentVolumes:
   storageClass: "${STORAGE_CLASS_RWX}"
 agentLimits:
   maxPerUser: ${AGENT_MAX_PER_USER}
+  maxKeptVolumesPerUser: ${AGENT_MAX_KEPT_VOLUMES_PER_USER}
 storageQuota:
   enabled: ${STORAGE_QUOTA_ENABLED}
   persistentVolumeClaims: ${STORAGE_QUOTA_PVCS}
@@ -396,6 +466,9 @@ storageQuota:
 postgresql:
   persistence:
     storageClass: "${STORAGE_CLASS_RWO}"
+  networkPolicy:
+    enabled: ${POSTGRESQL_NETWORK_POLICY_ENABLED}
+$(_maas_proxy_values)
 # #70 — the two MaaS inference shared-env keys (ADR-006 channel 1); the
 # backend derives each harness's native env from them inline, at agent
 # sandbox create time (#80, apps/backend/src/launch/inference-env.ts via
@@ -407,12 +480,30 @@ sharedEnv:
     JUKEBOX_LLM_MODEL: "${MAAS_MODEL}"
 EOF
 
+  # #107 — optional private CA for an external PostgreSQL. Set through the
+  # params file (not --set): helm_converge runs --reset-values, so a manual
+  # --set is erased on the next install. The writer does the YAML quoting
+  # and the key-without-name guard; it is a no-op when the name is empty.
+  write_postgresql_ca_values "$values"
+
   if [ -n "${CONSOLE_DIGEST:-}" ]; then
     yq -i ".console.image.digest = \"${CONSOLE_DIGEST}\"" "$values"
   fi
 
   helm_converge agents-jukebox "$chart_dir" "$values"
   oc -n "$NS" rollout status deploy/agents-jukebox-console --timeout=10m
+
+  # #230 — with the proxy on, this step is only done when the endpoint it
+  # just published works: its Deployment must roll out and its Route must be
+  # Admitted (a host the router cannot serve fails here, not at ccbox
+  # connect time).
+  if maas_proxy_enabled; then
+    local admitted
+    oc -n "$NS" rollout status deploy/agents-jukebox-maas-proxy --timeout=10m
+    admitted=$(oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.status.ingress[0].conditions[?(@.type=="Admitted")].status}' 2>/dev/null) || true
+    [ "$admitted" = "True" ] ||
+      die "console: route agents-jukebox-maas-proxy is not Admitted (got '${admitted:-<none>}') — check maasProxy.host against the cluster's apps domain and the router logs"
+  fi
 }
 
 # --- verify --------------------------------------------------------------------
@@ -487,6 +578,16 @@ step_verify() {
 
   if ! ops_status; then
     failures+=("ops status: not 6/6 profiles in sync")
+  fi
+
+  # #255/#285/#300 — the confidential console mode is only assertable with
+  # the flag on; secret-free (web client confidential, Secret key present and
+  # byte-equal to the web client's current Keycloak secret, public console
+  # client still public).
+  if console_client_confidential; then
+    if ! _verify_console_client_confidential; then
+      failures+=("console confidential mode (CONSOLE_CLIENT_CONFIDENTIAL=true) is not in the expected state: agents-jukebox-console-web must be publicClient=false with Secret agents-jukebox-console-client/client-secret present and byte-equal to the web client's current Keycloak secret, and agents-jukebox-console must stay public for the openshell CLI device grant — run 'install.sh realm console' (the 'realm' step owns the Secret value)")
+    fi
   fi
 
   if [ "${#failures[@]}" -gt 0 ]; then

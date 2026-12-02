@@ -1,28 +1,23 @@
 # syntax=docker/dockerfile:1
 # Single console image (ADR-013, issue #72): Fastify serves /api, the /term
 # websocket and the built SPA. Build context = repo root. Build:
-#   podman build --secret id=npm_token,env=NPM_TOKEN \
-#     -t quay.io/rh-aiservices-bu/agents-jukebox:<version> .
-# (docker buildx: same --secret flag). No secret, .kubeconfig or log lands in
-# any layer or in the image history.
-FROM docker.io/library/node:22-slim AS builder
-# pnpm pinned to the root `packageManager` field (no Corepack in the image).
-RUN npm install -g pnpm@9.15.9
+#   podman build -t quay.io/rh-aiservices-bu/agents-jukebox:<version> .
+# No secret, .kubeconfig or log lands in any layer or in the image
+# history.
+FROM docker.io/library/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
+# pnpm pinned to the root `packageManager` field, installed by npm (Corepack
+# is not used by this build). npm verifies the registry SRI of this exact
+# version; a global install has no lockfile, so --ignore-scripts is the only
+# additional integrity bound here.
+RUN npm install -g --ignore-scripts pnpm@9.15.9
 ENV TURBO_TELEMETRY_DISABLED=1
 WORKDIR /workspace
 # Full workspace copy — .dockerignore prunes node_modules/dist/tsbuildinfo at
-# every depth plus secret-bearing paths; --frozen-lockfile needs every
-# member's package.json + pnpm-workspace.yaml.
+# every depth plus secret-bearing paths and the non-build trees (docs, infra,
+# .github); --frozen-lockfile needs every member's package.json +
+# pnpm-workspace.yaml.
 COPY . .
-# GitHub Packages auth for @nvidia/openshell-sdk arrives as a secret MOUNT
-# (never an ARG: ARG values used by RUN are recorded in the image history).
-# The auth line is appended to the repo .npmrc (routing only), consumed by
-# install and deleted in this SAME layer.
-RUN --mount=type=secret,id=npm_token set -eu \
-    && token="$(cat /run/secrets/npm_token)" \
-    && printf '//npm.pkg.github.com/:_authToken=%s\n' "${token}" >> .npmrc \
-    && pnpm install --frozen-lockfile \
-    && sed -i '/_authToken=/d' .npmrc
+RUN pnpm install --frozen-lockfile
 # turbo builds shared → backend and the frontend (tsc + vite build).
 RUN pnpm build
 # Prune third-party deps into a self-contained tree (the clean pruner, so dev
@@ -40,7 +35,7 @@ RUN pnpm --filter @agents-jukebox/backend deploy --prod /deploy \
     && cp /workspace/packages/shared/package.json /deploy/node_modules/@agents-jukebox/shared/ \
     && cp -r /workspace/packages/shared/dist /deploy/node_modules/@agents-jukebox/shared/dist
 
-FROM docker.io/library/node:22-slim AS runtime
+FROM docker.io/library/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runtime
 WORKDIR /app
 ENV PORT=3000
 # Read-only app tree: uid 1000 (`node`), group 0 — any arbitrary uid that

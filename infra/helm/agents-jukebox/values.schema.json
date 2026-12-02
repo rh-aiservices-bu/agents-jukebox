@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "agentLimits": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "maxPerUser": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "Per-user agent cap (AGENT_MAX_PER_USER); 0 = no cap. The backend loader rejects a non-integer or an out-of-range value at boot."
+        },
+        "maxKeptVolumesPerUser": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "Per-user kept-volume bound (AGENT_MAX_KEPT_VOLUMES_PER_USER); 0 = no bound. The backend loader rejects a non-integer or an out-of-range value at boot."
+        }
+      }
+    },
+    "maasProxy": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "The opt-in MaaS Anthropic translating proxy (#230). `enabled=false` (the default) renders no proxy objects; the ranges below are the proxy's own fail-loud boot limits.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Render the proxy Deployment, Service and edge Route (the console image runs `apps/backend/dist/maas-proxy.js`)."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$",
+          "description": "The proxy Route's spec.host as a bare DNS hostname (no scheme, port or path), and the source of the computed JUKEBOX_ANTHROPIC_BASE_URL. Empty is allowed only while `enabled=false`: with the proxy on, the render fails naming this key."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "PORT: the proxy container port, its Service targetPort and the Route's target. The proxy refuses to boot outside 1-65535."
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "description": "The Route annotation `haproxy.router.openshift.io/timeout` in seconds (default 300): HAProxy's upstream-INACTIVITY bound, rendered as `<n>s`, not a stream's duration. Must be an integer: the template pipes it through `int`, so a non-integer would silently render `0s`."
+        },
+        "bodyLimitBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 67108864,
+          "description": "MAAS_PROXY_MAX_BODY_BYTES: the largest request body the proxy buffers. The proxy refuses to boot outside 1024-67108864."
+        },
+        "upstreamTimeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000,
+          "description": "MAAS_PROXY_UPSTREAM_TIMEOUT_MS: the upstream response-header wait only, so a streaming body is never cut. The proxy refuses to boot outside 1000-600000."
+        },
+        "requestTimeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000,
+          "description": "MAAS_PROXY_REQUEST_TIMEOUT_MS: the whole-request receive deadline; a stalled upload is closed and its in-flight slot freed. The proxy refuses to boot outside 1000-600000."
+        },
+        "maxInflight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "description": "MAAS_PROXY_MAX_INFLIGHT: concurrent requests; above it the proxy answers 429 `retry-after: 1` before reading the body. The proxy refuses to boot outside 1-256."
+        },
+        "resources": {
+          "type": "object",
+          "description": "The proxy container's resource requests/limits. Size it for `maxInflight x bodyLimitBytes` buffered bytes plus one upstream socket per slot."
+        }
+      }
+    }
+  }
+}

@@ -91,7 +91,7 @@ export function agentSandboxName(agentId: string): string {
 
 export interface AgentShare {
   principalType: PrincipalType;
-  principal: string; // a user `sub` or a Keycloak group name
+  principal: string; // a user `sub` or a full Keycloak group path (/devs)
   grantedBy: string; // sub of the owner or admin who granted it
   createdAt: string; // ISO
 }
@@ -104,6 +104,26 @@ export type AgentRole = 'owner' | 'admin' | 'shared';
 export const AGENT_DESCRIPTION_MAX_LENGTH = 500;
 export const AGENT_PRINCIPAL_MAX_LENGTH = 255;
 export const AGENT_SHARES_MAX = 100;
+
+/**
+ * A Keycloak full group path: `/name` or `/parent/child`. Shape only — the
+ * length bound stays AGENT_PRINCIPAL_MAX_LENGTH at the call sites (#196).
+ */
+export function isFullGroupPath(value: string): boolean {
+  if (value.length < 2 || !value.startsWith('/') || value.endsWith('/')) {
+    return false;
+  }
+  if (value.includes('//') || value !== value.trim()) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // #183 — the hard cap on GET /api/agents results (decision 2026-11-12):
 // a load bound, not a browsing surface — no offset, no second page.
@@ -122,6 +142,12 @@ export interface AgentSummary extends Agent {
   // live presence (pod not running / no session / nothing fresh);
   // object = live presence.
   presence?: AgentPresence | null;
+  // #113 — the console proxy path of the agent's exposed web UI
+  // (`/apps/<id>/`). Optional: absent = not computed. The DETAIL route
+  // sets it (`null` = this agent's harness declares no exposure); the
+  // list route and the lifecycle responses deliberately omit it — the rule
+  // lives server-side (`isExposureDeclared`), the SPA never derives it.
+  appPath?: string | null;
 }
 
 // #183 — the GET /api/agents envelope (decision 2026-11-12): `agents` is
@@ -136,6 +162,38 @@ export interface AgentListResponse {
 
 export interface AgentDetail extends AgentSummary {
   shares: AgentShare[];
+}
+
+/** #143 — one PVC kept by `DELETE /api/agents/:id?deleteData=false`. No
+ *  size: `agents` never carried one (`004-agents.sql:6-22`) and a size
+ *  re-derived at delete time would be a guess that drifts. */
+export interface KeptVolume {
+  pvcName: string; // `agent-<uuid>`; the only identifier purge accepts
+  agentId: string; // the deleted agent's id (historical)
+  agentName: string; // the name at deletion — a LABEL, not a key
+  ownerSub: string; // who owns the kept data
+  keptAt: string; // ISO
+}
+
+export interface KeptVolumeListResponse {
+  volumes: KeptVolume[];
+  /** true when more rows exist than fit in one list (`?limit=`, both lists). */
+  truncated: boolean;
+}
+
+/** `GET` — the caller's own kept volumes (any session). */
+export function keptVolumesPath(): string {
+  return '/api/kept-volumes';
+}
+
+/** `DELETE` — purge one kept PVC by name (owner or admin). */
+export function keptVolumePath(pvcName: string): string {
+  return `/api/kept-volumes/${encodeURIComponent(pvcName)}`;
+}
+
+/** `GET` — every owner's kept volumes (`requireAdmin`). */
+export function adminKeptVolumesPath(): string {
+  return '/api/admin/kept-volumes';
 }
 
 export interface CreateAgentRequest {
@@ -153,7 +211,7 @@ export interface UpdateAgentRequest {
 
 export interface ShareGrantRequest {
   principalType: PrincipalType;
-  principal: string; // a user `sub` or a Keycloak group name
+  principal: string; // a user `sub` or a full Keycloak group path (/devs)
 }
 
 export interface ReplaceSharesRequest {
@@ -176,6 +234,13 @@ export interface AgentCredential {
   envVar: string; // placeholder env var the harness sees
   hosts: string[]; // exact hostnames, lowercase
   createdAt: string; // ISO
+  /** #191 — present on the LIST response when the derivation ran: `true` = the
+   *  live platform profile no longer matches the current regeneration (drifted
+   *  or missing), so the credential cannot work and the user must replace it
+   *  (or an operator converges). `false` = in sync. Absent when the derivation
+   *  did not run (the create response, or the platform-profile / catalog read
+   *  failed and the rows came back unmarked). */
+  needsReEntry?: boolean;
 }
 
 export interface CreateCredentialRequest {

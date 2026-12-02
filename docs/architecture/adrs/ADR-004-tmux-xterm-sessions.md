@@ -90,9 +90,17 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 > references to the inference env (`JUKEBOX_LLM_*` or the harness's
 > derived variable), expanded by the sandbox shell at run time, and a
 > guard falls back to the bare CLI (`command <cli> "$@"`) when that env
-> is absent. No config value is ever interpolated into the script, so
-> the wrapper stays built from fixed literals only and the argv
-> injection argument above still holds. The post-exit login shell
+> is absent. The shim and its flag values stay **compile-time literals** —
+> no env value is pasted into the script by this module.
+> **Amended by #198 (2026-11-26):** the CLI call the wrapper runs is now the
+> harness row's *effective argv* — the catalog `defaultCommand` when it
+> passes the read-path re-assertion, else the compiled `HARNESS_CLI` word —
+> so an administrator-authored value does reach the `bash -lc` script. The
+> injection argument survives unchanged: each word must match `/^[a-z]+$/`,
+> at most 16 words, each at most 64 characters, re-asserted on read and
+> again by the script builder before the words are joined in; a bare
+> lowercase word can carry no shell syntax, and the argv is never passed as
+> a shell string. The post-exit login shell
 > inherits the function, and every window or pane opened later without
 > its own command gets it through tmux's `default-command` (#154
 > amendment).

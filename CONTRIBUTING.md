@@ -46,7 +46,13 @@
    (`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`). Release notes
    summarize the milestones included. `main` is only ever advanced by release
    PRs, and each release PR is followed immediately by its version tag.
-   The tag push builds and pushes the image (§ Versioning).
+   The tag push builds and pushes the image (§ Versioning). Then **back-merge
+   `main` into `dev`** with a PR (never a direct push): the release commit,
+   its `[X.Y.Z]` `CHANGELOG.md` section and any version-surface edit live on
+   `main` alone until it lands, and the next release PR collides at the top
+   of the changelog until it does. After the back-merge,
+   `git rev-list --count origin/dev..origin/main` is 0 and no entry appears
+   both under `[X.Y.Z]` and under `[Unreleased]`.
 7. **Issues during execution.** Defects detected while implementing and
    follow-ups discovered along the way become GitHub issues **immediately**
    — fully documented at creation (summary, why, constraints, validation),
@@ -59,6 +65,11 @@
    ship immediately, it lands in `dev` first, then rides the release PR (or
    an early release) into `main`. Cherry-picking directly into `main` is not
    allowed.
+9. **Parallel sessions.** When more than one session works on this checkout
+   at the same time, follow
+   [`docs/development/parallel-sessions.md`](docs/development/parallel-sessions.md):
+   one heavy gate at a time under the CPU lock, the test-database and
+   live-cluster locks, the session bus, and the owner-only merge claim.
 
 ## Quality gate
 
@@ -77,19 +88,20 @@ The gate is the contract for every change. Run it locally before pushing and it 
   - `pnpm dedupe --check`
 - Docs: `pnpm exec markdownlint-cli2 '**/*.md'` and keep all doc links resolving.
 - Scoped (iterate fast): `pnpm -C apps/frontend typecheck && pnpm -C apps/frontend test` (same for `apps/backend`); recursive: `pnpm -r typecheck && pnpm -r test`.
-- Helm: `helm lint infra/helm/agents-jukebox` and `helm template agents-jukebox infra/helm/agents-jukebox` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding; `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --dry-run=client`). `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
+- Helm: `helm lint infra/helm/agents-jukebox --set console.image.tag=test` and `helm template agents-jukebox infra/helm/agents-jukebox --set console.image.tag=test` (must render 1 Deployment + 1 StatefulSet (`<release>-postgresql`, volumeClaimTemplate `data`) + 2 Services (console, postgresql) + the `route.name` Route — edge TLS, no `spec.host` — + the shared-env ConfigMap + ServiceAccount/Role/RoleBinding + the `postgresql.networkPolicy.enabled` NetworkPolicy `<release>-postgresql` (default on; absent with `postgresql.enabled=false` or the value `false`; with `maasProxy.enabled=true`, additionally 1 Deployment + 1 Service + 1 Route named `<release>-maas-proxy` — the opt-in MaaS translating proxy, #230) + the cluster-scoped console PVC ValidatingAdmissionPolicy/ValidatingAdmissionPolicyBinding `<release>-<namespace>-console-pvc-guard` (#256); `templates/NOTES.txt` renders on `helm install`/`upgrade`, e.g. `helm install agents-jukebox infra/helm/agents-jukebox --set console.image.tag=test --dry-run=client`). The chart has no safe default image, so `console.image.tag` is `required` — every invocation names one; a bare `helm lint` reports the missing value instead of linting the real chart (an error on Helm 3, a load-time warning on Helm 4) and any render fails without it. `--set postgresql.enabled=false,postgresql.externalUrlSecret.name=x` renders no PostgreSQL objects (external database); setting both or neither fails the render.
 - Dev servers: `pnpm dev` (turbo, persistent) — frontend on 5173, backend on 3000, both bound `0.0.0.0` (reachable from the host at `host.containers.internal`). Output is teed to `logs/frontend.log` and `logs/backend.log` (gitignored) — tail them for live logs. The Vite dev server proxies `/api` and `/term/` (websocket; the trailing
   slash matters — Vite matches proxy keys by prefix, so a bare `/term` key
   would also capture any `/term…` SPA route) to `VITE_BACKEND_URL`
   (default `http://localhost:3000`).
-- **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` in the backend's shell (see **Until #103 lands** below) — the backend refuses to start without it. Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
+- **Local PostgreSQL**: `podman run -d --name aj-postgres -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=agents_jukebox -p 127.0.0.1:5432:5432 docker.io/library/postgres:16`; then `export DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox` in the shell that runs `pnpm dev` — the backend refuses to start without it. Integration tests: create a second database (`podman exec aj-postgres createdb -U postgres agents_jukebox_test`) and run `TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/agents_jukebox_test pnpm -C apps/backend test`.
 - **Local Keycloak login** (#74): the backend also refuses to start without
   `AUTH_*` env. Minimum for local dev against a real realm:
   `AUTH_ISSUER` (the realm's issuer URL — `http://` only accepted for a
   loopback host), `AUTH_PUBLIC_URL`, `AUTH_CLIENT_ID` (required, no
   default — e.g. `agents-jukebox-console`), `AUTH_ADMIN_GROUP` (required,
-  no default — e.g. `agents-jukebox-admins`; the Helm chart's
-  `values.yaml` defaults both for the cluster deploy, but the backend
+  no default; must be a full Keycloak group path beginning with `/` —
+  e.g. `/agents-jukebox-admins`; the Helm chart's
+  `values.yaml` defaults it for the cluster deploy, but the backend
   itself does not), and `AUTH_SESSION_SECRET_PATH` pointing at a
   local file holding a random secret at least 32 characters long, e.g.
   `(umask 077; mkdir -p ~/.config/agents-jukebox && openssl rand -base64 48 >
@@ -102,7 +114,7 @@ The gate is the contract for every change. Run it locally before pushing and it 
   **`AUTH_PUBLIC_URL` is the browser's origin, not the backend's own
   port** — under local dev that is `http://localhost:5173` (the Vite
   dev server the browser actually loads the SPA from; export it in the
-  backend's shell, see **Until #103 lands** below), never
+  shell that runs `pnpm dev`), never
   `http://localhost:3000` (the backend). It drives two things that both
   break if it names the wrong origin: the CSRF Origin check in
   `apps/backend/src/auth/plugin.ts` (the gate compares it against the
@@ -124,15 +136,35 @@ The gate is the contract for every change. Run it locally before pushing and it 
   `http://localhost:5173` — `http:` is accepted only on a loopback host.
   `AUTH_ISSUER` stays the realm's `https://` issuer.
 
-  **Until #103 lands**: `pnpm dev` (turbo strict env) does not pass
-  `DATABASE_URL` or `AUTH_*` to the backend; run `pnpm -C packages/shared
-  build`, then `pnpm -C apps/backend dev` and `pnpm -C apps/frontend dev`
-  in two shells, with the variables above exported in the backend's
-  shell.
+  **Turbo env passthrough**: `pnpm dev` passes the exported `DATABASE_*`,
+  `AUTH_*` and `OPENSHELL_*` variables plus `PORT`, `LOG_LEVEL` and
+  `VITE_*` through turbo's `passThroughEnv` (`turbo.json`); turbo strict
+  mode drops every other variable, so export them in the shell that runs
+  `pnpm dev`. A dry run verified the six patterns expand; the host-run
+  confirmation of #103 (a `pnpm dev` that boots the backend against
+  PostgreSQL with these variables exported) is still pending — an owner
+  row, so treat the recipe as untested end to end until it is recorded.
 
   See `docs/architecture/keycloak-configuration.md` for setting up the
   realm/client and `docs/architecture/deployment.md` § Console login for
   the production chart-value equivalents.
+
+- **Local OpenShell gateway**: the backend refuses to boot without
+  `OPENSHELL_GATEWAY` and the two PEM **file paths**
+  `OPENSHELL_CLIENT_CERT` / `OPENSHELL_CLIENT_KEY`; `OPENSHELL_CA_CERT`
+  (path) and `OPENSHELL_WORKSPACE` (default `default`) are optional.
+  Export them in the shell that runs `pnpm dev` like the rest. Real values
+  for a working terminal are the cert/key/CA the `openshell` CLI writes
+  under `~/.config/openshell/gateways/<name>/mtls/{ca.crt,tls.crt,tls.key}`
+  (recorded in `docs/project/lessons.md`), with
+  `OPENSHELL_GATEWAY=https://127.0.0.1:18080` behind
+  `kubectl -n <ns> port-forward svc/openshell 18080:8080`. For a
+  **DB/auth-only smoke** the paths only have to name readable, non-empty
+  files — nothing else is validated and the SDK connects lazily, so boot
+  succeeds and gateway RPCs fail at use. Against the OIDC-enabled dev
+  gateway, gateway calls additionally need the optional
+  `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET_PATH` triple (all
+  three or none).
 
 ## Versioning
 
@@ -159,15 +191,11 @@ never built on the host for a real push:
 
 Repo secrets: `QUAY_USERNAME`/`QUAY_PASSWORD` (a robot account with Write
 on the quay repo; created by hand in the repository settings, not by
-CI) and the
-existing `GH_PACKAGES_TOKEN` (shared with the `ci.yml` installs), passed
-to the build only as the BuildKit secret `npm_token` — never as a
-build-arg or env var.
+CI). The SDK is a public npm package (#265), so the build takes no
+registry token.
 
 Fallback (local/host build, e.g. when CI is unavailable): `podman build
---secret id=npm_token,env=NPM_TOKEN -t
-quay.io/rh-aiservices-bu/agents-jukebox:<version> .` (`NPM_TOKEN` = a
-GitHub Packages read token).
+-t quay.io/rh-aiservices-bu/agents-jukebox:<version> .`
 
 ## Commits and PRs
 

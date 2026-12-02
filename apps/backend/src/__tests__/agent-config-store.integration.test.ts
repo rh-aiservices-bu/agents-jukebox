@@ -184,15 +184,93 @@ describeWithDatabase('agent config store (integration)', () => {
       );
       const generation = agent.rows[0]?.generation as number;
 
-      const applied = await markAgentConfigApplied(pool, id, generation);
-      expect(applied?.appliedGeneration).toBe(generation);
-      expect(applied?.restartRequired).toBe(false);
+      const applied = await markAgentConfigApplied(pool, id, generation, 1);
+      if (applied === undefined || !applied.applied) {
+        throw new Error('expected the composed-version mark to apply');
+      }
+      expect(applied.config.appliedGeneration).toBe(generation);
+      expect(applied.config.restartRequired).toBe(false);
 
       const changed = await replaceAgentConfig(pool, id, {
         allowedHosts: [],
         env: { FOO: 'baz' },
       });
       expect(changed?.restartRequired).toBe(true);
+    });
+  });
+
+  it('a mark with the composed version stamps it; a mark after a bump writes nothing (compare-and-set)', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'config-cas');
+      await replaceAgentConfig(pool, id, { allowedHosts: [], env: { FOO: 'bar' } });
+      const agent = await pool.query<{ generation: number }>(
+        'SELECT generation FROM agents WHERE id = $1',
+        [id],
+      );
+      const generation = agent.rows[0]?.generation as number;
+
+      const applied = await markAgentConfigApplied(pool, id, generation, 1);
+      if (applied === undefined || !applied.applied) {
+        throw new Error('expected the composed-version mark to apply');
+      }
+      expect(applied.config.restartRequired).toBe(false);
+      expect(applied.config.appliedGeneration).toBe(generation);
+
+      await bumpAgentConfigVersion(pool, id);
+      const skipped = await markAgentConfigApplied(pool, id, generation, 1);
+      expect(skipped).toEqual({ applied: false });
+
+      // The whole marker is untouched: the stored version moved to 2, the
+      // applied columns still read the last composed version/generation.
+      const after = await getAgentConfig(pool, id);
+      expect(after.configVersion).toBe(2);
+      expect(after.restartRequired).toBe(true);
+      expect(after.appliedGeneration).toBe(generation);
+      const raw = await pool.query<{ applied_config_version: number }>(
+        'SELECT applied_config_version FROM agent_config WHERE agent_id = $1',
+        [id],
+      );
+      const rawRow = raw.rows[0];
+      if (rawRow === undefined) {
+        throw new Error('agent_config row vanished after the refused mark');
+      }
+      expect(rawRow.applied_config_version).toBe(1);
+    });
+  });
+
+  it('the insert leg is unchanged: no row + composed 0 lands at applied 0, restartRequired false', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'config-cas-insert');
+      const outcome = await markAgentConfigApplied(pool, id, 3, 0);
+      if (outcome === undefined || !outcome.applied) {
+        throw new Error('expected the insert leg to report applied at composed 0');
+      }
+      expect(outcome.config.configVersion).toBe(0);
+      expect(outcome.config.appliedGeneration).toBe(3);
+      // The v0 applied row the PUT route's row-existence gate depends on.
+      expect(outcome.config.updatedAt).not.toBeNull();
+    });
+  });
+
+  it('a composed version with no row still creates the v0 row and reports not applied', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'config-cas-insert-mismatch');
+      const outcome = await markAgentConfigApplied(pool, id, 2, 7);
+      expect(outcome).toEqual({ applied: false });
+
+      const after = await getAgentConfig(pool, id);
+      expect(after.configVersion).toBe(0);
+      expect(after.appliedGeneration).toBe(2);
+      expect(after.restartRequired).toBe(false);
+      const raw = await pool.query<{ applied_config_version: number }>(
+        'SELECT applied_config_version FROM agent_config WHERE agent_id = $1',
+        [id],
+      );
+      const rawRow = raw.rows[0];
+      if (rawRow === undefined) {
+        throw new Error('agent_config row missing after the insert leg');
+      }
+      expect(rawRow.applied_config_version).toBe(0);
     });
   });
 
@@ -204,8 +282,11 @@ describeWithDatabase('agent config store (integration)', () => {
         allowedHosts: ['example.com'],
         env: { FOO: 'bar' },
       });
-      const applied = await markAgentConfigApplied(pool, id, 1);
-      expect(applied?.restartRequired).toBe(false);
+      const applied = await markAgentConfigApplied(pool, id, 1, 1);
+      if (applied === undefined || !applied.applied) {
+        throw new Error('expected the composed-version mark to apply');
+      }
+      expect(applied.config.restartRequired).toBe(false);
       const before = await getAgentConfig(pool, id);
 
       const changed = await replaceAgentConfig(pool, id, {
@@ -275,7 +356,7 @@ describeWithDatabase('agent config store (integration)', () => {
         replaceAgentConfig(pool, unknown, { allowedHosts: [], env: {} }),
       ).resolves.toBeUndefined();
       await expect(bumpAgentConfigVersion(pool, unknown)).resolves.toBeUndefined();
-      await expect(markAgentConfigApplied(pool, unknown, 1)).resolves.toBeUndefined();
+      await expect(markAgentConfigApplied(pool, unknown, 1, 1)).resolves.toBeUndefined();
 
       const malformed = 'not-a-uuid';
       await expect(getAgentConfig(pool, malformed)).resolves.toMatchObject({
@@ -287,7 +368,7 @@ describeWithDatabase('agent config store (integration)', () => {
         replaceAgentConfig(pool, malformed, { allowedHosts: [], env: {} }),
       ).resolves.toBeUndefined();
       await expect(bumpAgentConfigVersion(pool, malformed)).resolves.toBeUndefined();
-      await expect(markAgentConfigApplied(pool, malformed, 1)).resolves.toBeUndefined();
+      await expect(markAgentConfigApplied(pool, malformed, 1, 1)).resolves.toBeUndefined();
     });
   });
 });

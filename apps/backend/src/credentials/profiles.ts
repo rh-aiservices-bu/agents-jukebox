@@ -21,7 +21,7 @@
 // (`profiles-consistency.test.ts`).
 
 import type { Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
-import { HARNESS_BINARIES } from '@agents-jukebox/shared';
+import { HARNESS_BINARIES, parseProfileTemplate } from '@agents-jukebox/shared';
 
 import type {
   ProfileBinaryInit,
@@ -35,6 +35,7 @@ import {
   NetworkTlsMode,
   ProviderProfileCategory,
 } from '../gateway/client.js';
+import { RELAY_ENDPOINT_PATH_DEFAULT } from '../launch/inference-env.js';
 import {
   PROFILE_ACCESS_MAP,
   PROFILE_CATEGORY_MAP,
@@ -48,6 +49,10 @@ export interface CredentialProfileInput {
   credentialName: string; // display only, validated charset
   envVar: string;
   hosts: readonly string[];
+  /** #302 — the API path the harness calls on those hosts. Callers pass
+   *  `relayEndpointPath(harness, sharedEnv)` so a ccbox credential on a
+   *  proxy-enabled deployment grants `/maas/v1/**`; absent = `/v1/**`. */
+  endpointPath?: string;
 }
 
 export const AUTH_STYLE_BY_HARNESS: Record<Harness, { authStyle: string; headerName: string }> = {
@@ -85,14 +90,17 @@ export function generateCredentialProfile(input: CredentialProfileInput): Profil
     queryParam: '',
     pathTemplate: '',
   };
-  // `port`/`path` are fixed (443, `/v1/**`) — the request has no port/path
-  // field; a non-inference API on another port/path fails closed
-  // (issue #87 Open question 1).
+  // `port` is fixed (443) and the path is `/v1/**` unless the caller
+  // derives it from the deployment's MaaS Anthropic base (#302: ccbox on a
+  // proxy-enabled deployment calls `/maas/v1/messages`) — the request has
+  // no port/path field; a non-inference API on another port/path fails
+  // closed (issue #87 Open question 1).
+  const endpointPath = input.endpointPath ?? RELAY_ENDPOINT_PATH_DEFAULT;
   const endpoints: ProfileEndpointInit[] = input.hosts.map((host) => ({
     host,
     port: 443,
     protocol: 'rest',
-    path: '/v1/**',
+    path: endpointPath,
     access: NetworkAccessPreset.READ_WRITE,
     enforcement: NetworkEnforcementMode.ENFORCE,
     tls: NetworkTlsMode.UNSPECIFIED,
@@ -188,7 +196,7 @@ export function applyProfileTemplate(
       endpointDonor?.tls,
       baseEndpoint?.tls ?? NetworkTlsMode.UNSPECIFIED,
     ),
-    path: endpointDonor?.path ?? baseEndpoint?.path ?? '/v1/**',
+    path: endpointDonor?.path ?? baseEndpoint?.path ?? RELAY_ENDPOINT_PATH_DEFAULT,
     allowUninspectedCredentials:
       endpointDonor?.allowUninspectedCredentials ??
       baseEndpoint?.allowUninspectedCredentials ??
@@ -208,5 +216,55 @@ export function applyProfileTemplate(
         : template.binaries.map((binary) => ({ path: binary.path })),
     inferenceCapable: template.inferenceCapable ?? base.inferenceCapable,
     discovery: template.discovery ?? base.discovery,
+  };
+}
+
+/** #191 — the ONE composition used by the create route, the refresh and the
+ *  needs-re-entry marker. Takes no `value` (invariant 3): every input comes
+ *  from the stored row, the catalog template and `HARNESS_BINARIES`.
+ *  `profileTemplate` is `unknown` on purpose — the stored value is
+ *  re-validated here (defence in depth; the admin write path already
+ *  enforced the allow-list). Pure: no logging, no I/O. */
+export interface RegenerationInput {
+  harness: Harness;
+  providerName: string; // also the platform profile id (`aj-<uuid>`)
+  credentialName: string; // display text only
+  envVar: string;
+  hosts: readonly string[];
+  profileTemplate: unknown; // the catalog row's stored value; null/undefined = none
+  /** #302 — `relayEndpointPath(harness, sharedEnv)` for the deployment;
+   *  absent = `/v1/**` (the pre-#302 composition). */
+  endpointPath?: string;
+}
+
+export interface RegeneratedProfile {
+  profile: ProfileInit;
+  templateIgnored: boolean; // a non-null template failed parseProfileTemplate
+  reason?: string; // parser message (field paths only) for the caller's log
+}
+
+export function regenerateCredentialProfile(input: RegenerationInput): RegeneratedProfile {
+  const profile = generateCredentialProfile({
+    harness: input.harness,
+    providerName: input.providerName,
+    credentialName: input.credentialName,
+    envVar: input.envVar,
+    hosts: input.hosts,
+    endpointPath: input.endpointPath,
+  });
+  if (input.profileTemplate == null) {
+    return { profile, templateIgnored: false };
+  }
+  const parsed = parseProfileTemplate(input.profileTemplate);
+  if (!parsed.ok) {
+    return { profile, templateIgnored: true, reason: parsed.message };
+  }
+  return {
+    profile: applyProfileTemplate(profile, parsed.value, {
+      providerName: input.providerName,
+      envVar: input.envVar,
+      hosts: input.hosts,
+    }),
+    templateIgnored: false,
   };
 }

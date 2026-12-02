@@ -1,3 +1,4 @@
+import { isFullGroupPath } from '@agents-jukebox/shared';
 import { positiveIntEnv } from '../config.js';
 import { readSecretFile } from '../db/connection.js';
 
@@ -5,7 +6,7 @@ export interface AuthConfig {
   issuer: string; // AUTH_ISSUER, no trailing slash
   clientId: string; // AUTH_CLIENT_ID
   clientSecret?: string; // from AUTH_CLIENT_SECRET_PATH — confidential client when set
-  adminGroup: string; // AUTH_ADMIN_GROUP
+  adminGroup: string; // AUTH_ADMIN_GROUP — full Keycloak group path (/...)
   sessionSecret: string; // from AUTH_SESSION_SECRET_PATH — never logged
   sessionHours: number; // AUTH_SESSION_HOURS, default 8, range 1..24
   publicUrl: string; // AUTH_PUBLIC_URL, origin only, no trailing slash
@@ -75,6 +76,11 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   const issuer = parseIssuer(requiredEnv(env, 'AUTH_ISSUER'));
   const clientId = requiredEnv(env, 'AUTH_CLIENT_ID');
   const adminGroup = requiredEnv(env, 'AUTH_ADMIN_GROUP');
+  if (!isFullGroupPath(adminGroup)) {
+    throw new Error(
+      'AUTH_ADMIN_GROUP must be a full Keycloak group path beginning with "/" (e.g. /agents-jukebox-admins)',
+    );
+  }
 
   let clientSecret: string | undefined;
   if (env.AUTH_CLIENT_SECRET_PATH?.trim()) {

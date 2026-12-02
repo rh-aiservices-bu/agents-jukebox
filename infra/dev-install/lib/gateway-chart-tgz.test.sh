@@ -36,9 +36,9 @@ sha256sum() { cat >/dev/null; return 0; } # bypass the unrelated pin check
 helm() {
   case "$1" in
     pull)
-      printf 'Pulled: ghcr.io/nvidia/openshell/helm-chart:%s\n' "$GATEWAY_CHART_VERSION"
+      printf 'Pulled: %s:%s\n' "${GATEWAY_CHART_REF#oci://}" "$GATEWAY_CHART_VERSION"
       printf 'Digest: sha256:deadbeef\n'
-      : >"$CACHE_DIR/helm-chart-${GATEWAY_CHART_VERSION}.tgz"
+      : >"$CACHE_DIR/${GATEWAY_CHART_NAME}-${GATEWAY_CHART_VERSION}.tgz"
       ;;
     *)
       echo "unexpected helm call: $*" >&2
@@ -48,7 +48,7 @@ helm() {
 }
 
 tgz=$(_gateway_chart_tgz)
-want="$CACHE_DIR/helm-chart-${GATEWAY_CHART_VERSION}.tgz"
+want="$CACHE_DIR/${GATEWAY_CHART_NAME}-${GATEWAY_CHART_VERSION}.tgz"
 if [ "$tgz" = "$want" ]; then
   echo "ok: _gateway_chart_tgz's capture is exactly the tgz path, not helm's own stdout"
 else

@@ -13,13 +13,16 @@
  * the resolver already owns read-time precedence; this gate saves the
  * exec RPC), ONE extra exec per agent per tick captures each pane's
  * title + bottom 25 lines and classifies them against the harness's
- * compiled rule pack (agents/presence/evaluate.ts). Only a real state
- * (idle|working|blocked) reaches the store's column-scoped
- * `upsertManifest`; `unknown` (no matching rule) and `null` (no
- * evidence) write nothing — `unknown` logs the
+ * compiled rule pack (agents/presence/evaluate.ts). A matched state
+ * reaches the store's column-scoped `upsertManifest` — idle|working|
+ * blocked from herdr's rules, plus the `heuristic_`-prefixed done/error
+ * of a pack that declares them (#229: ccbox has no tap, so its own
+ * end-of-turn screen is the only done/error source; the verdict is
+ * re-written every tick on purpose — that is what keeps `manifest_at`
+ * fresh while the line stays on screen). `unknown` (no matching rule)
+ * and `null` (no evidence) write nothing — `unknown` logs the
  * `default_known_agent_idle_fallback` annotation instead (M4: a missed
- * rule must not mask a working agent, and a screen can never prove
- * done/error).
+ * rule must not mask a working agent).
  *
  * Invariant 3: the tap is a full session recording — it lives strictly
  * under `/tmp` in the sandbox, one file per pane, dies with the sandbox
@@ -38,7 +41,7 @@
  */
 import { randomBytes } from 'node:crypto';
 
-import { AGENT_SANDBOX_NAME_PATTERN, HARNESS_CLI, type Harness } from '@agents-jukebox/shared';
+import { AGENT_SANDBOX_NAME_PATTERN, type Harness } from '@agents-jukebox/shared';
 import type { AgentStatusRow, PresenceReportInput } from '../../db/stores/agent-status-store.js';
 import type { GatewayClient, SandboxSummary } from '../../gateway/client.js';
 import {
@@ -49,6 +52,7 @@ import {
   type PresenceVerdict,
 } from './evaluate.js';
 import { extractFrames } from './parser.js';
+import { SHELL_COMMANDS } from './shell-commands.js';
 
 /** The collector's own log surface — warn-shape, structured fields only
  *  (the runtime's `console.warn` shape, index.ts). */
@@ -75,7 +79,7 @@ export interface PresenceCollectorDeps {
   getAgentHarness: (agentId: string) => Promise<Harness | undefined>;
   upsertManifest: (
     agentId: string,
-    m: { state: 'idle' | 'working' | 'blocked' },
+    m: { state: 'idle' | 'working' | 'blocked' | 'done' | 'error' },
   ) => Promise<AgentStatusRow | undefined>;
   /** The collector's log surface (index.ts console.warn shape) and the
    *  poll interval — 0 = polling off (start() is a no-op). */
@@ -183,13 +187,6 @@ const CAPTURE_NO_SERVER_EXIT = 9;
  *  titleless shell pane out-voting an unclassified harness pane) is
  *  killed at the EVIDENCE layer instead — see the pod-name title
  *  normalization in collectManifestEvidence. */
-const SHELL_COMMANDS: Readonly<Record<string, true>> = {
-  bash: true,
-  sh: true,
-  zsh: true,
-  dash: true,
-  fish: true,
-};
 
 /**
  *  Trust model (security review r1 LOW-3): the sandbox already authors
@@ -243,8 +240,8 @@ const MANIFEST_SNIPPET = [
 /** The parsed evidence exec output: one section per live pane. */
 interface PaneCapture {
   paneId: string;
-  /** `pane_current_command` — the harness-CLI annotation only (never
-   *  precedence). */
+  /** `pane_current_command` — the `shell_panes` diagnostic only (never
+   *  precedence, never a harness compare since #262). */
   command: string;
   paneTitle: string;
   bottomLines: string[];
@@ -388,8 +385,9 @@ class ExecTimeoutError extends Error {
  * term.ts:120-135 drainExecStream shape, local so presence stays
  * import-clean of the websocket bridge). Bounded two ways (review r1
  * HIGH 1): a hard EXEC_TIMEOUT_MS deadline raced against the loop —
- * `execStream` has no signal/timeout (gateway/client.ts:832), so the
- * cancellation is a `cancelled` flag the loop checks BEFORE each push
+ * `execStream` now takes an optional abort signal (#105), but presence has
+ * no abort source of its own, so the deadline cancellation stays a
+ * `cancelled` flag the loop checks BEFORE each push
  * (a bare `break` on a stalled async generator could hang forever and
  * still grow memory) — and a per-call byte cap checked on the running
  * total BEFORE the push (never after a Buffer.concat). The raced timer
@@ -716,10 +714,13 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
    *  word, which the resolver projects indefinitely (the gate is
    *  precedence-aware, r3 MED) — ONE exec captures every live pane's
    *  title + bottom 25 lines, the harness's pack classifies each pane,
-   *  the severity-max verdict writes ONLY a real state
-   *  (idle|working|blocked) through upsertManifest; unknown/null write
-   *  nothing (unknown logs the default_known_agent_idle_fallback
-   *  annotation). */
+   *  the severity-max verdict writes the matched state
+   *  (idle|working|blocked, or a declared heuristic done/error, #229)
+   *  through upsertManifest; unknown/null write nothing (unknown logs the
+   *  default_known_agent_idle_fallback annotation). The done/error
+   *  precedence gate below stays REPORTED-tier only: it reads
+   *  `reportedState`, so a manifest-written done never gates the next
+   *  sweep. */
   async function collectManifestEvidence(
     agentId: string,
     sandboxName: string,
@@ -808,11 +809,9 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
     }
     const verdicts: PresenceVerdict[] = [];
     const matchedRules: string[] = [];
-    let harnessPanes = 0;
     let shellPanes = 0;
     let bytes = 0;
     for (const capture of captures) {
-      if (capture.command === HARNESS_CLI[harness]) harnessPanes += 1;
       // Review r2 HIGH — the shell-command exclusion is REVERTED: in
       // this launch model EVERY agent pane carries `bash` as
       // pane_current_command (the multi-command wrapper, no job
@@ -842,7 +841,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       deps.log('presence: manifest all panes abstained; no write', {
         agentId,
         panes: captures.length,
-        harness_panes: harnessPanes,
         shell_panes: shellPanes,
         abstained: verdicts.filter((v) => v === null).length,
         bytes,
@@ -856,7 +854,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
         agentId,
         fallback: 'default_known_agent_idle_fallback',
         panes: captures.length,
-        harness_panes: harnessPanes,
         shell_panes: shellPanes,
         bytes,
       });
@@ -868,7 +865,6 @@ export function createPresenceCollector(deps: PresenceCollectorDeps): PresenceCo
       verdict,
       rules: matchedRules,
       panes: captures.length,
-      harness_panes: harnessPanes,
       shell_panes: shellPanes,
       bytes,
     });

@@ -115,6 +115,34 @@ write_secret_file() {
   chmod 0600 -- "$path"
 }
 
+# #107 — inject the optional private-CA Secret reference into a console
+# values file. Empty POSTGRESQL_CA_SECRET = off (nothing written). A key
+# with no name is the mirror of the chart's render guard — the CA would stay
+# silently off — and only a non-default key can be told apart from the chart
+# default (`ca.crt`), which IS the off state.
+#
+# Both scalars are pinned to double-quoted YAML: Helm's values loader is
+# YAML 1.1, so a legal Secret name/key such as `no`, `on` or `y` would
+# otherwise be re-read as a boolean (silently switching the CA off, or
+# rendering `%!s(bool=true)` in the env path). The params validators refuse
+# those words too; this writer stays safe on its own.
+write_postgresql_ca_values() {
+  local values="$1" key
+  if [ -z "${POSTGRESQL_CA_SECRET:-}" ]; then
+    if [ -n "${POSTGRESQL_CA_SECRET_KEY:-}" ] && [ "${POSTGRESQL_CA_SECRET_KEY}" != "ca.crt" ]; then
+      die "POSTGRESQL_CA_SECRET_KEY is set but POSTGRESQL_CA_SECRET is empty — set the Secret name, or clear the key (the CA is off while the name is empty)"
+    fi
+    return 0
+  fi
+  key="${POSTGRESQL_CA_SECRET_KEY:-ca.crt}"
+  yq -i "
+    .postgresql.caSecret.name = \"${POSTGRESQL_CA_SECRET}\" |
+    .postgresql.caSecret.key = \"${key}\" |
+    .postgresql.caSecret.name style=\"double\" |
+    .postgresql.caSecret.key style=\"double\"
+  " "$values"
+}
+
 # --- params file (never `source`d) -----------------------------------------
 
 # Allowlisted keys. Order here is the canonical order params.env.example
@@ -122,8 +150,11 @@ write_secret_file() {
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
-  MAAS_HOST MAAS_MODEL TEST_USER TEST_USERS_NONADMIN
-  AGENT_MAX_PER_USER STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
+  POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
+  CONSOLE_CLIENT_CONFIDENTIAL
+  MAAS_HOST MAAS_MODEL MAAS_PROXY_ENABLED MAAS_PROXY_HOST TEST_USER TEST_USERS_NONADMIN
+  AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
+  STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
 PARAM_REQUIRED=(
   NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
@@ -169,6 +200,37 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] ||
         die "invalid CONSOLE_DIGEST (expected sha256:<64 hex> or empty): $value"
       ;;
+    POSTGRESQL_CA_SECRET)
+      # #107 — the NAME of an existing Secret holding a private CA; empty =
+      # off. DNS-1123 subdomain, the same shape as a storage-class name, and
+      # never a YAML 1.1 boolean word: the params file is rewritten into a
+      # values file whose loader (YAML 1.1) would read `no`/`on`/`y` as a
+      # bool and silently switch the CA off.
+      if [ -n "$value" ]; then
+        [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
+          die "invalid POSTGRESQL_CA_SECRET (expected a Kubernetes Secret name or empty): $value"
+        case "${value,,}" in
+          y | n | yes | no | true | false | on | off)
+            die "invalid POSTGRESQL_CA_SECRET (reads as a YAML boolean to Helm's values loader, which would silently switch the CA off — rename the Secret): $value"
+            ;;
+        esac
+      fi
+      ;;
+    POSTGRESQL_CA_SECRET_KEY)
+      # #107 — a key inside that Secret: the Kubernetes Secret key charset
+      # `[-._a-zA-Z0-9]{1,253}`, minus `.`/`..` (the API server rejects them
+      # as projected item paths) and minus the YAML 1.1 boolean words.
+      if [ -n "$value" ]; then
+        if [[ ! "$value" =~ ^[-._a-zA-Z0-9]{1,253}$ ]] || [ "$value" = "." ] || [ "$value" = ".." ]; then
+          die "invalid POSTGRESQL_CA_SECRET_KEY (expected a Kubernetes Secret key, not '.' or '..', or empty): $value"
+        fi
+        case "${value,,}" in
+          y | n | yes | no | true | false | on | off)
+            die "invalid POSTGRESQL_CA_SECRET_KEY (reads as a YAML boolean to Helm's values loader, which would break the mount — rename the key): $value"
+            ;;
+        esac
+      fi
+      ;;
     TEST_USER)
       [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9._-]{1,64}$ ]] ||
         die "invalid TEST_USER: $value"
@@ -208,6 +270,12 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] ||
         die "invalid AGENT_MAX_PER_USER (expected 0-10000): $value"
       ;;
+    AGENT_MAX_KEPT_VOLUMES_PER_USER)
+      # #143 — same range as the backend's AGENT_MAX_KEPT_VOLUMES_PER_USER
+      # validator (agents/limits.ts): integer 0-10000, 0 = no bound.
+      [ -z "$value" ] || [[ "$value" =~ ^(0|[1-9][0-9]{0,3}|10000)$ ]] ||
+        die "invalid AGENT_MAX_KEPT_VOLUMES_PER_USER (expected 0-10000): $value"
+      ;;
     STORAGE_QUOTA_ENABLED)
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid STORAGE_QUOTA_ENABLED (expected true or false): $value"
@@ -219,6 +287,30 @@ _param_validate() {
     STORAGE_QUOTA_STORAGE)
       [ -z "$value" ] || [[ "$value" =~ ^[1-9][0-9]*(Mi|Gi|Ti)$ ]] ||
         die "invalid STORAGE_QUOTA_STORAGE (expected e.g. 300Gi): $value"
+      ;;
+    POSTGRESQL_NETWORK_POLICY_ENABLED)
+      # #100 — the PostgreSQL ingress NetworkPolicy switch (chart
+      # postgresql.networkPolicy.enabled); default true.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid POSTGRESQL_NETWORK_POLICY_ENABLED (expected true or false): $value"
+      ;;
+    CONSOLE_CLIENT_CONFIDENTIAL)
+      # #255 — opt-in confidential console OIDC client; default false.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
+      ;;
+    MAAS_PROXY_ENABLED)
+      # #230 — opt-in MaaS Anthropic translating proxy; default false.
+      [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
+        die "invalid MAAS_PROXY_ENABLED (expected true or false): $value"
+      ;;
+    MAAS_PROXY_HOST)
+      # #230 — the proxy Route host (bare hostname, no scheme/path); empty
+      # is legal and means "derive from APPS_DOMAIN" (lazily, see
+      # maas_proxy_host_value).
+      [ -z "$value" ] ||
+        [[ "$value" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] ||
+        die "invalid MAAS_PROXY_HOST (expected a bare hostname, no scheme/path): $value"
       ;;
     *)
       die "no validator registered for params key: $key"
@@ -262,12 +354,22 @@ load_params() {
   # #70 — the default model is the one the S-C spike verified made tool
   # calls under omp, opencode and qwen.
   : "${MAAS_MODEL:=publishers/prelude-maas/models/gemma4}"
-  # #139 — per-user agent cap and namespace storage quota; see
-  # params.env.example for the sizing formula.
+  # #139/#143 — per-user agent cap, kept-volume bound and namespace storage
+  # quota; see params.env.example for the sizing formula.
   : "${AGENT_MAX_PER_USER:=5}"
+  : "${AGENT_MAX_KEPT_VOLUMES_PER_USER:=5}"
   : "${STORAGE_QUOTA_ENABLED:=true}"
   : "${STORAGE_QUOTA_PVCS:=30}"
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"
+  # #100 — the chart's postgresql.networkPolicy.enabled, on by default.
+  : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
+  # #255 — opt-in confidential console client (params.env.example).
+  : "${CONSOLE_CLIENT_CONFIDENTIAL:=false}"
+  # #230 — opt-in MaaS Anthropic translating proxy (params.env.example).
+  # MAAS_PROXY_HOST is deliberately NOT defaulted here: its default is
+  # derived from APPS_DOMAIN and needs `oc`, which offline `check`/`list`
+  # must never require (maas_proxy_host_value resolves it lazily).
+  : "${MAAS_PROXY_ENABLED:=false}"
 
   # #147 — a non-admin test user sharing a username with the admin
   # TEST_USER would make _realm_ensure_test_user and
@@ -284,6 +386,30 @@ load_params() {
     done
   fi
   return 0
+}
+
+# #255 — the single reading of the opt-in flag; the default lives here so
+# no call site can diverge from it.
+console_client_confidential() {
+  [ "${CONSOLE_CLIENT_CONFIDENTIAL:-false}" = "true" ]
+}
+
+# #230 — the single reading of the MaaS proxy flag (same shape as #255's).
+maas_proxy_enabled() { [ "${MAAS_PROXY_ENABLED:-false}" = "true" ]; }
+
+# Prints the proxy Route host; resolves the APPS_DOMAIN-derived default
+# lazily (needs `oc` only when the proxy is actually enabled); prints
+# nothing when off. The chart's Route renders this as `spec.host`, and the
+# same value computes the shared-env JUKEBOX_ANTHROPIC_BASE_URL, so the two
+# can never diverge.
+maas_proxy_host_value() {
+  maas_proxy_enabled || return 0
+  if [ -n "${MAAS_PROXY_HOST:-}" ]; then
+    printf '%s' "$MAAS_PROXY_HOST"
+    return 0
+  fi
+  resolve_apps_domain
+  printf '%s' "agents-jukebox-maas-proxy-${NS}.${APPS_DOMAIN}"
 }
 
 # APPS_DOMAIN / PUBLIC_URL have cluster-dependent defaults (`oc get
@@ -308,12 +434,14 @@ resolve_public_url() {
 
 # --- pins (#118) ------------------------------------------------------------
 
+# shellcheck disable=SC2034 # used by lib/cluster.sh and lib/*.test.sh
+readonly GATEWAY_CHART_NAME="openshell"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_REF="oci://ghcr.io/nvidia/openshell/helm-chart"
+readonly GATEWAY_CHART_REF="oci://quay.io/ai-openshell/charts/openshell"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_VERSION="0.1.5"
+readonly GATEWAY_CHART_VERSION="0.1.11"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
-readonly GATEWAY_CHART_TGZ_SHA256="c163ea6a906934def4c18ea6ca47ef4f6d2d4e7f94ffea60a505144699d6592b"
+readonly GATEWAY_CHART_TGZ_SHA256="d1a1694e8e5b34a43588f69710a67f64ad3ab26ddacc3f5ef4aeb4a9c644d4a6"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
 readonly SANDBOX_URL="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.6/sandbox.yaml"
 # shellcheck disable=SC2034 # used by lib/cluster.sh, a sibling sourced file
@@ -367,17 +495,48 @@ rand_secret() {
 }
 
 # Creates/updates a single-key Secret from this function's own stdin.
-# `oc create ... --dry-run=client -o yaml | oc apply -f -` means the value
-# only ever exists as pipe bytes between two `oc` processes: never a shell
-# variable, never argv, never a file. For multi-key secrets, do not use this
-# helper — build the `oc create secret generic ... --from-file=k=<(...)`
-# command directly with one process substitution per key (ADR-014).
+# `oc create ... --dry-run=client -o json | jq -e <non-empty data> |
+# oc apply -f -` means the value only ever exists as pipe bytes between
+# the oc/jq processes: never a shell variable, never argv, never a file.
+# The jq stage refuses a manifest whose data key is empty, so a caller
+# whose stdin read failed (the GET behind a pipeline can die after a
+# validation read) aborts before the apply stage can write an empty
+# value — `oc apply` then receives no objects and fails. For multi-key
+# secrets, do not use this helper — build the `oc create secret generic
+# ... --from-file=k=<(...)` command directly with one process
+# substitution per key (ADR-014).
 secret_apply() {
   local name="$1" key="$2"
   oc -n "$NS" create secret generic "$name" \
     --from-file="${key}=/dev/stdin" \
-    --dry-run=client -o yaml |
+    --dry-run=client -o json |
+    jq -e --arg k "$key" '
+      if (.data[$k] // "") | strings | length > 0
+      then .
+      else error("refusing to apply an empty Secret value")
+      end
+    ' |
     oc -n "$NS" apply -f -
+}
+
+# #255 — restarts the console after the console client Secret's value
+# changed (the reverse sync from Keycloak, or the first flag-on `realm`
+# run), but only when its Deployment already mounts that Secret: the
+# backend reads its secret file once at startup. A fresh namespace has no
+# Deployment — the jsonpath lookup fails (NotFound) and `|| true` plus the
+# empty check make this a no-op. `containers[0]` is the chart's single
+# `console` container (templates/console-deployment.yaml).
+_restart_console_if_mounting_client_secret() {
+  local mounted
+  mounted=$(oc -n "$NS" get deploy agents-jukebox-console \
+    -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="AUTH_CLIENT_SECRET_PATH")].name}' 2>/dev/null) || true
+  [ -n "$mounted" ] || return 0
+  # Its only caller runs inside step_realm's errexit-suppressed `if`
+  # tree, so a failed restart must be fatal here or the install reports
+  # success while logins keep failing against the old mounted secret
+  # (review 255b M2).
+  oc -n "$NS" rollout restart deploy/agents-jukebox-console ||
+    die "failed to restart the console after syncing its client secret"
 }
 
 # --- helm converge ------------------------------------------------------------

@@ -1,10 +1,12 @@
 /**
  * Client-side mirrors of the backend's harness-catalog bounds (#90,
- * `apps/backend/src/admin/validation.ts`): the shared patterns and the
- * shared profile-template parser, so the edit modal reports a problem before
- * the round trip. The backend remains the authority.
+ * `apps/backend/src/admin/validation.ts`): the shared patterns, the shared
+ * profile-template parser and the shared `hasControlChar`
+ * (`packages/shared/src/harness-catalog.ts`), so the edit modal reports a
+ * problem before the round trip. The backend remains the authority.
  */
 import {
+  GLOBAL_NETWORK_HOSTS_MAX,
   HARNESS_CPU_PATTERN,
   HARNESS_DEFAULT_COMMAND_MAX,
   HARNESS_DEFAULT_COMMAND_PATTERN,
@@ -12,8 +14,11 @@ import {
   HARNESS_DISPLAY_NAME_MAX_LENGTH,
   HARNESS_IMAGE_PATTERN,
   HARNESS_PIN_METADATA_MAX_LENGTH,
+  HARNESS_SERVICE_NAME_MAX_LENGTH,
+  HARNESS_SERVICE_NAME_PATTERN,
   HARNESS_VOLUME_SIZE_PATTERN,
   type HarnessProfileTemplate,
+  hasControlChar,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
@@ -34,18 +39,6 @@ export const HARNESS_DIGEST_INVALID =
   'Use the 64 lowercase hex characters of the image digest, or leave empty.';
 export const HARNESS_DEFAULT_COMMAND_INVALID = `Use at most ${HARNESS_DEFAULT_COMMAND_MAX} bare lowercase CLI words.`;
 export const HARNESS_TEMPLATE_INVALID_JSON = 'Use a JSON object, or leave empty.';
-
-/** No control-char regex (Biome `noControlCharactersInRegex`): loop instead,
- *  the backend's `hasControlChar` rule. */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export function validateHarnessImage(image: string): string | undefined {
   if (image === '') {
@@ -133,6 +126,44 @@ export function validateHarnessVolumeSize(volumeSize: string): string | undefine
   return undefined;
 }
 
+// #113 — the exposed-service pair: a port is an integer 1-65535 (empty =
+// null) and the service name is an RFC 1123 label (it becomes part of the
+// service host). A name is required exactly when a port is set; a name
+// without a port is stored and unused (the backend's rule).
+export const HARNESS_EXPOSED_PORT_INVALID = 'Use an integer between 1 and 65535, or leave empty.';
+export const HARNESS_SERVICE_NAME_INVALID =
+  'Use lowercase letters, digits and interior hyphens, at most 63 characters.';
+export const HARNESS_SERVICE_NAME_REQUIRED = 'Enter a service name when an exposed port is set.';
+
+export function validateHarnessExposedPort(exposedPort: string): string | undefined {
+  const value = exposedPort.trim();
+  if (value === '') {
+    return undefined;
+  }
+  if (!/^[0-9]{1,5}$/.test(value)) {
+    return HARNESS_EXPOSED_PORT_INVALID;
+  }
+  const port = Number(value);
+  if (port < 1 || port > 65535) {
+    return HARNESS_EXPOSED_PORT_INVALID;
+  }
+  return undefined;
+}
+
+export function validateHarnessServiceName(
+  serviceName: string,
+  exposedPort: string,
+): string | undefined {
+  const value = serviceName.trim();
+  if (value === '') {
+    return exposedPort.trim() === '' ? undefined : HARNESS_SERVICE_NAME_REQUIRED;
+  }
+  if (value.length > HARNESS_SERVICE_NAME_MAX_LENGTH || !HARNESS_SERVICE_NAME_PATTERN.test(value)) {
+    return HARNESS_SERVICE_NAME_INVALID;
+  }
+  return undefined;
+}
+
 /** The comma-separated input the modal edits, split into the wire array. An
  *  entry failing the bare-CLI-word pattern keeps its raw text so the submit
  *  path can report it. */
@@ -184,8 +215,15 @@ export const CEILING_HOST_REQUIRED = 'Enter a hostname.';
 export const CEILING_HOST_INVALID = 'Use a hostname or a *.domain pattern.';
 export const CEILING_HOST_BARE_STAR = 'Use mode "open" instead of a bare * entry.';
 export const CEILING_HOST_DUPLICATE = 'This host is already in the list.';
+// #186 — the list bound the backend enforces on both lists
+// (`parseNetworkHostList`, `apps/backend/src/admin/validation.ts`): adding the
+// 513th host is refused here instead of surfacing as a raw 400.
+export const CEILING_HOSTS_MAX = `An allowlist holds at most ${GLOBAL_NETWORK_HOSTS_MAX} hosts.`;
 
 export function validateCeilingHost(value: string, list: readonly string[]): string | undefined {
+  if (list.length >= GLOBAL_NETWORK_HOSTS_MAX) {
+    return CEILING_HOSTS_MAX;
+  }
   if (value === '') {
     return CEILING_HOST_REQUIRED;
   }

@@ -1,12 +1,14 @@
 export {
   bumpAgentConfigVersion,
   getAgentConfig,
+  type MarkConfigAppliedResult,
   markAgentConfigApplied,
   replaceAgentConfig,
 } from './agent-config-store.js';
 export {
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
+  type AgentCredentialRefreshRow,
   type AgentCredentialRowInput,
   deleteAgentCredential,
   getAgentCredential,
@@ -14,6 +16,7 @@ export {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
@@ -39,6 +42,7 @@ export {
   type AgentWithShares,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
   countAllAgents,
   countVisibleAgents,
   createAgent,
@@ -48,6 +52,7 @@ export {
   getAgent,
   getAgentWithShares,
   listAgentShares,
+  listAgentsByOwner,
   listAllAgents,
   listOwnedAgents,
   listVisibleAgents,
@@ -59,9 +64,12 @@ export {
   updateAgent,
 } from './agent-store.js';
 export {
+  type ApprovedRuleRowDetail,
   type ApprovedRuleRowInput,
+  deleteApprovedNetworkRules,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
+  listApprovedRuleRows,
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {
@@ -85,6 +93,15 @@ export {
   type UpdateHarnessRowInput,
   updateHarness,
 } from './harness-store.js';
+export {
+  countKeptVolumes,
+  deleteKeptVolume,
+  getKeptVolume,
+  listAllKeptVolumes,
+  listKeptVolumes,
+  type RecordKeptVolumeInput,
+  recordKeptVolume,
+} from './kept-volume-store.js';
 export {
   consumeOAuthState,
   deleteExpiredOAuthStates,
@@ -123,4 +140,9 @@ export {
   SharedProviderMissingError,
   SharedRegistryConflictError,
 } from './shared-registry-store.js';
+export {
+  consumeTermTicket,
+  deleteExpiredTermTickets,
+  insertTermTicket,
+} from './term-ticket-store.js';
 export { getUser, type User, upsertUser } from './user-store.js';

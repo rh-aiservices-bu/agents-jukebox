@@ -4,6 +4,7 @@ import {
   agentVolumeName,
   composeAgentPvc,
   createAgentVolumes,
+  isAgentVolumeName,
   isQuotaExceeded,
   type KubeRequest,
   loadAgentVolumeConfig,
@@ -359,6 +360,29 @@ describe('createAgentVolumes.provision', () => {
     ).resolves.toBeUndefined();
   });
 
+  // #140 (B2): a 200 whose body is not parseable JSON (a truncated body, a
+  // proxy HTML page) is a platform hiccup, not a volume failure — tolerate it
+  // like a 429/5xx and keep polling.
+  it('tolerates a 200 with an unparseable body during the Bound wait, then resolves once Bound', async () => {
+    let getCount = 0;
+    const { request } = makeFakeRequest((req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      getCount += 1;
+      if (getCount === 1) return { status: 200, body: 'not json' };
+      return { status: 200, body: JSON.stringify({ status: { phase: 'Bound' } }) };
+    });
+    const volumes = createAgentVolumes({
+      config: config(),
+      workspace: 'default',
+      request,
+      sleep: async () => {},
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).resolves.toBeUndefined();
+  });
+
   it('tolerates a request-level error (socket timeout) during the Bound wait', async () => {
     let getCount = 0;
     const request: KubeRequest = async (req) => {
@@ -425,6 +449,36 @@ describe('createAgentVolumes.provision', () => {
     ).rejects.toMatchObject({
       code: 'bind_timeout',
       message: expect.stringContaining('HTTP 503'),
+    });
+  });
+
+  // #140 (B2): JSON `null` parses without throwing but is not a PVC object;
+  // it must join the transient class (previously `parsed.status?.phase`
+  // threw a TypeError that escaped `provision()` — not an
+  // `AgentVolumeError`, so the route cannot map it to `502
+  // volume_provision_failed`) and an all-null wait must end in the
+  // existing bind_timeout naming the transient.
+  it('a 200 body of JSON null never clears → bind_timeout naming the transient', async () => {
+    const request: KubeRequest = async (req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      return { status: 200, body: 'null' };
+    };
+    let t = 0;
+    const volumes = createAgentVolumes({
+      config: config({ bindTimeoutMs: 10 }),
+      workspace: 'default',
+      request,
+      sleep: async () => {
+        t += 20;
+      },
+      now: () => t,
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).rejects.toMatchObject({
+      code: 'bind_timeout',
+      message: expect.stringContaining('unparseable'),
     });
   });
 
@@ -509,6 +563,24 @@ describe('createAgentVolumes.remove', () => {
 
     await expect(volumes.remove(agentVolumeName(AGENT_ID))).resolves.toBeUndefined();
   });
+});
+
+// #143 — the boolean twin the kept-volume purge route calls before any
+// DB/Kubernetes work: accept exactly what agentVolumeName produces.
+describe('isAgentVolumeName', () => {
+  it.each([`agent-${AGENT_ID}`, agentVolumeName('ffffffff-ffff-4fff-8fff-ffffffffffff')])(
+    'accepts the canonical %s',
+    (name) => {
+      expect(isAgentVolumeName(name)).toBe(true);
+    },
+  );
+
+  it.each(['agent-', `AGENT-${AGENT_ID}`, 'agent-not-a-uuid', AGENT_ID, '', `agent-${AGENT_ID}x`])(
+    'rejects %j',
+    (name) => {
+      expect(isAgentVolumeName(name)).toBe(false);
+    },
+  );
 });
 
 describe('createAgentVolumes.orphan', () => {

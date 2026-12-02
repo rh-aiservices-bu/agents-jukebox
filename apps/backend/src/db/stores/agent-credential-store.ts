@@ -7,7 +7,7 @@
 // Query shape follows `agent-store.ts`: `Queryable` first arg, a `<Row>`
 // interface, `$n` parameters only, no ORM, no pool singleton.
 
-import { AGENT_ID_PATTERN, type AgentCredential } from '@agents-jukebox/shared';
+import { AGENT_ID_PATTERN, type AgentCredential, type Harness } from '@agents-jukebox/shared';
 
 import type { Pool } from 'pg';
 import type { Queryable } from '../connection.js';
@@ -172,6 +172,60 @@ export async function listAgentCredentials(
     [agentId],
   );
   return result.rows.map(toAgentCredential);
+}
+
+/** #191 — the DB projection (snake_case, private): the credential reference
+ *  columns plus the harness, which lives on the AGENT row
+ *  (`004-agents.sql:11`), never on the credential (`006-agent-config.sql:23-33`).
+ *  `provider_name` is selected because it IS the platform profile id; no value
+ *  exists to select (invariant 3). */
+interface AgentCredentialRefreshDbRow {
+  id: string;
+  agent_id: string;
+  name: string;
+  provider_name: string;
+  hosts: string[];
+  env_var: string;
+  harness: Harness;
+}
+
+/** #191 — the regeneration input row: one credential with its owning agent's
+ *  harness. `harness` unset = every harness (the ops converge command). */
+export interface AgentCredentialRefreshRow {
+  id: string;
+  agentId: string;
+  name: string;
+  providerName: string;
+  hosts: string[];
+  envVar: string;
+  harness: Harness;
+}
+
+function toAgentCredentialRefreshRow(row: AgentCredentialRefreshDbRow): AgentCredentialRefreshRow {
+  return {
+    id: row.id,
+    agentId: row.agent_id,
+    name: row.name,
+    providerName: row.provider_name,
+    hosts: row.hosts,
+    envVar: row.env_var,
+    harness: row.harness, // typed `Harness` by the query generic (agent-store.ts:41 names the same cast once)
+  };
+}
+
+export async function listAgentCredentialsWithHarness(
+  db: Queryable,
+  harness?: Harness,
+): Promise<AgentCredentialRefreshRow[]> {
+  const result = await db.query<AgentCredentialRefreshDbRow>(
+    `SELECT c.id, c.agent_id, c.name, c.provider_name, c.hosts, c.env_var, a.harness
+       FROM agent_credentials c
+       JOIN agents a ON a.id = c.agent_id
+      WHERE ($1::text IS NULL OR a.harness = $1)
+      ORDER BY a.harness, c.created_at, c.name`,
+    [harness ?? null],
+  );
+  return result.rows.map(toAgentCredentialRefreshRow);
 }
 
 export async function getAgentCredential(

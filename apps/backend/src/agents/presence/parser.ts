@@ -70,7 +70,11 @@ const STATE_WORDS: Record<string, true> = {
 };
 const KIND_WORDS: Record<string, true> = { permission: true, question: true, auth: true };
 
-/** C0 controls, DEL, C1 controls — never legal in a decoded title/msg. */
+/** C0 controls, DEL, C1 controls — never legal in a decoded title/msg.
+ *  Deliberately stricter than the shared C0+DEL `hasControlChar`
+ *  (`packages/shared/src/harness-catalog.ts`): a decoded OSC 7501 frame must
+ *  not carry C1 (`0x80–0x9F`) either, so this is a different predicate for a
+ *  different input, not a duplicate. */
 function hasControlChar(s: string): boolean {
   for (const ch of s) {
     const code = ch.codePointAt(0);

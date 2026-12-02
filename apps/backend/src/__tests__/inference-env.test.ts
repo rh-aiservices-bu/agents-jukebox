@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest';
 import {
   deriveInferenceEnv,
   harnessEnvironment,
+  INFERENCE_ANTHROPIC_BASE_URL_KEY,
   INFERENCE_BASE_URL_KEY,
   INFERENCE_MODEL_KEY,
+  relayEndpointPath,
 } from '../launch/inference-env.js';
 
 const B = 'https://maas.example.invalid/v1';
@@ -138,5 +140,150 @@ describe('deriveInferenceEnv', () => {
       expect((err as Error).message).not.toContain(secretLookingUrl);
       expect((err as Error).message).not.toContain('attacker.invalid');
     }
+  });
+
+  // --- #230 (M19-b): the optional JUKEBOX_ANTHROPIC_BASE_URL input key ----
+
+  const ANTHROPIC = 'https://proxy.example.invalid/maas/v1';
+
+  it('ccbox uses JUKEBOX_ANTHROPIC_BASE_URL for ANTHROPIC_BASE_URL with /v1 stripped', () => {
+    const env = deriveInferenceEnv('ccbox', {
+      ...SHARED_ENV,
+      [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC,
+    });
+    expect(env).toStrictEqual({
+      ...deriveInferenceEnv('ccbox', SHARED_ENV),
+      ANTHROPIC_BASE_URL: 'https://proxy.example.invalid/maas',
+    });
+  });
+
+  it('every other harness derives byte-identically with and without the key', () => {
+    for (const harness of ['ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
+      expect(
+        deriveInferenceEnv(harness, {
+          ...SHARED_ENV,
+          [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC,
+        }),
+      ).toStrictEqual(deriveInferenceEnv(harness, SHARED_ENV));
+    }
+  });
+
+  it('the anthropic key alone (no LLM pair) throws naming JUKEBOX_ANTHROPIC_BASE_URL', () => {
+    expect(() =>
+      deriveInferenceEnv('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC }),
+    ).toThrow(INFERENCE_ANTHROPIC_BASE_URL_KEY);
+  });
+
+  it.each([
+    ['http scheme', 'http://proxy.example.invalid/maas/v1'],
+    ['no /v1', 'https://proxy.example.invalid/maas'],
+    ['query string', 'https://proxy.example.invalid/maas/v1?x=1'],
+  ])('an invalid anthropic base URL (%s) throws naming the key, never the value', (_label, bad) => {
+    try {
+      deriveInferenceEnv('ccbox', {
+        ...SHARED_ENV,
+        [INFERENCE_ANTHROPIC_BASE_URL_KEY]: bad,
+      });
+      expect.unreachable('expected a throw');
+    } catch (err) {
+      expect((err as Error).message).toContain(INFERENCE_ANTHROPIC_BASE_URL_KEY);
+      expect((err as Error).message).not.toContain(bad);
+    }
+  });
+
+  it("'' for the anthropic key is the unset state", () => {
+    expect(
+      deriveInferenceEnv('ccbox', {
+        ...SHARED_ENV,
+        [INFERENCE_ANTHROPIC_BASE_URL_KEY]: '',
+      }),
+    ).toStrictEqual(deriveInferenceEnv('ccbox', SHARED_ENV));
+  });
+
+  it('harnessEnvironment keeps the shared key itself and applies the derived one', () => {
+    const sharedEnv = { ...SHARED_ENV, [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC };
+    const env = harnessEnvironment('ccbox', sharedEnv);
+    expect(env[INFERENCE_ANTHROPIC_BASE_URL_KEY]).toBe(ANTHROPIC);
+    expect(env.ANTHROPIC_BASE_URL).toBe('https://proxy.example.invalid/maas');
+  });
+});
+
+// #302 — the relayed-credential endpoint path follows the same key ccbox's
+// `ANTHROPIC_BASE_URL` comes from, so the provider profile grants exactly
+// the API the sandbox calls (the profile is connect-time enforcement,
+// ADR-012 #177).
+describe('relayEndpointPath', () => {
+  const ANTHROPIC = 'https://proxy.example.invalid/maas/v1';
+
+  it('ccbox on a proxy-enabled deployment grants the base path (/maas/v1/**)', () => {
+    expect(relayEndpointPath('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC })).toBe(
+      '/maas/v1/**',
+    );
+  });
+
+  it('ccbox without the key keeps /v1/** (a non-proxy deployment)', () => {
+    expect(relayEndpointPath('ccbox', SHARED_ENV)).toBe('/v1/**');
+    expect(relayEndpointPath('ccbox', {})).toBe('/v1/**');
+    expect(relayEndpointPath('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: '' })).toBe('/v1/**');
+  });
+
+  it('ccbox pointed straight at MaaS (base ends /v1) also yields /v1/**', () => {
+    expect(relayEndpointPath('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: B })).toBe('/v1/**');
+  });
+
+  it('a nested base path is mirrored, not flattened', () => {
+    expect(
+      relayEndpointPath('ccbox', {
+        [INFERENCE_ANTHROPIC_BASE_URL_KEY]: 'https://proxy.example.invalid/team/a/maas/v1',
+      }),
+    ).toBe('/team/a/maas/v1/**');
+  });
+
+  it('every other harness ignores the key and keeps /v1/**', () => {
+    for (const harness of ['ocbox', 'qcbox', 'ompbox'] as const) {
+      expect(relayEndpointPath(harness, { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC })).toBe(
+        '/v1/**',
+      );
+    }
+  });
+
+  // #125 — cxbox reaches the same proxy base (codex appends `/responses`),
+  // so its relayed-credential grant follows the key exactly as ccbox's does.
+  it('cxbox on a proxy-enabled deployment grants /maas/v1/**', () => {
+    expect(relayEndpointPath('cxbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC })).toBe(
+      '/maas/v1/**',
+    );
+  });
+
+  it('cxbox without the key keeps /v1/**', () => {
+    expect(relayEndpointPath('cxbox', SHARED_ENV)).toBe('/v1/**');
+    expect(relayEndpointPath('cxbox', {})).toBe('/v1/**');
+    expect(relayEndpointPath('cxbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: '' })).toBe('/v1/**');
+  });
+
+  // Review r1 (quality M1 / boundary L3): the host class is looser than the
+  // WHATWG parser, so a pattern-valid but unparseable host must not throw —
+  // a throw at the relay call site would land after the credential row is
+  // stored, outside the compensating block.
+  it.each([
+    ['invalid IPv4-shaped host', 'https://999.999.999.999/v1'],
+    ['truncated punycode host', 'https://xn--/v1'],
+    ['five-label IPv4', 'https://1.2.3.4.5/v1'],
+  ])('a pattern-valid but unparseable base (%s) falls back to /v1/**', (_label, bad) => {
+    expect(relayEndpointPath('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: bad })).toBe('/v1/**');
+  });
+
+  it('dot segments are collapsed exactly as the sandbox URL parser does', () => {
+    expect(
+      relayEndpointPath('ccbox', {
+        [INFERENCE_ANTHROPIC_BASE_URL_KEY]: 'https://proxy.example.invalid/a/../v1',
+      }),
+    ).toBe('/v1/**');
+  });
+
+  it('a malformed base falls back to /v1/** instead of throwing (total function)', () => {
+    expect(
+      relayEndpointPath('ccbox', { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: 'http://not-a-base' }),
+    ).toBe('/v1/**');
   });
 });

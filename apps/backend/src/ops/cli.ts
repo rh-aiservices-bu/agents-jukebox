@@ -1,27 +1,41 @@
+import type { Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
+import type { BackendConfig } from '../config.js';
 import { loadConfig } from '../config.js';
 import {
+  bumpAgentConfigVersion,
   createPool,
+  listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
+  listHarnesses,
   listSharedProviderNames,
   loadDatabaseConfig,
 } from '../db/index.js';
 import { createGatewayClient, type GatewayClient, type ProfileInit } from '../gateway/client.js';
+import { relayEndpointPath } from '../launch/inference-env.js';
+import { readSharedEnv } from '../shared-env.js';
+import { printIds, runCredentialProfilesCommand } from './credential-profiles.js';
 import { deleteOrphanCandidates, relayExclusionSet, selectOrphanedRelayNames } from './orphans.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
 
 /**
- * #118 (dev-install ops CLI) — `node dist/ops/cli.js <profiles|status|orphans>`.
+ * #118 (dev-install ops CLI) — `node dist/ops/cli.js
+ * <profiles|status|orphans|credential-profiles>`.
  *
  * Runs inside the console pod (`infra/dev-install/lib/ops.sh` execs this via
  * `oc exec -i deploy/agents-jukebox-console`), reusing the exact
  * `loadConfig()` + `createGatewayClient()` sequence `index.ts` builds the
  * server with — but it NEVER starts the HTTP server and never runs
- * migrations: this is a one-shot operator tool, not a server variant. The
- * `orphans` command is the one exception to "no database": it opens a
- * short-lived pool only to read `agent_credentials` and `shared_providers`
- * (the sweep's exclusion set) and ends it before the forced exit. SDK
- * runtime imports stay confined to `gateway/client.ts`
- * (ADR-006, invariant 3) — this file imports only the facade.
+ * migrations: this is a one-shot operator tool, not a server variant.
+ * `orphans` and `credential-profiles` are the exceptions to "no database":
+ * each opens a short-lived pool only for its own reads (and, for
+ * `credential-profiles`, the `config_version` bumps) and ends it before the
+ * forced exit. `credential-profiles` re-composes every relayed credential's
+ * `aj-*` platform profile from the stored row + catalog template + compiled
+ * `HARNESS_BINARIES` (the post-console-upgrade repair); it never calls
+ * `ensurePlatformProfiles` and never touches a committed profile
+ * (`m8-*`/`github-https`). SDK runtime imports stay confined to
+ * `gateway/client.ts` (ADR-006, invariant 3) — this file imports only the
+ * facade.
  *
  * Output is ids and counts ONLY (invariant 3's "never persisted/logged"
  * spirit extended to stdout): never a profile body, a config value, or an
@@ -60,12 +74,6 @@ async function readProfileBundle(): Promise<ProfileInit[]> {
     seen.add(id);
   }
   return profiles;
-}
-
-function printIds(label: string, ids: string[]): void {
-  for (const id of ids) {
-    console.log(`  ${label}: ${id}`);
-  }
 }
 
 async function runProfiles(gateway: GatewayClient): Promise<void> {
@@ -163,11 +171,56 @@ async function runOrphans(args: readonly string[], gateway: GatewayClient): Prom
   }
 }
 
+/**
+ * #191 — converge every relayed credential's platform profile to the current
+ * composition (stored row + catalog template + compiled HARNESS_BINARIES).
+ * The post-console-upgrade repair for a `HARNESS_BINARIES` change: an admin
+ * template edit is already handled by the catalog PUT. Opens a short-lived
+ * database pool (the `orphans` precedent) and ends it before the forced exit.
+ * Prints ids and counts to stdout and the refresh's ids-only warnings to
+ * stderr; exit 1 when any profile failed.
+ */
+async function runCredentialProfiles(gateway: GatewayClient, config: BackendConfig): Promise<void> {
+  // #302 — the relayed-credential endpoint path must be the SAME composition
+  // the console uses, or this repair would converge a proxy-enabled
+  // deployment's ccbox credentials back onto `/v1/**`. Any read failure is
+  // fatal here, an absent ConfigMap included (`requireConfigMap`): silently
+  // repairing with the wrong path is worse than not repairing.
+  const sharedEnv = await readSharedEnv(config, undefined, { requireConfigMap: true });
+  const pool = createPool(loadDatabaseConfig(process.env));
+  try {
+    const [rows, harnessRows] = await Promise.all([
+      listAgentCredentialsWithHarness(pool),
+      listHarnesses(pool),
+    ]);
+    const templates = new Map<Harness, HarnessProfileTemplate | null>();
+    for (const entry of harnessRows) {
+      templates.set(entry.key, entry.profileTemplate ?? null);
+    }
+    await runCredentialProfilesCommand({
+      gateway,
+      rows,
+      templates,
+      endpointPathFor: (harness) => relayEndpointPath(harness, sharedEnv),
+      bumpConfigVersion: (agentId) => bumpAgentConfigVersion(pool, agentId),
+      print: (line) => console.log(line),
+      warn: (line) => console.error(line),
+    });
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
 async function main(): Promise<void> {
   const command = process.argv[2];
-  if (command !== 'profiles' && command !== 'status' && command !== 'orphans') {
+  if (
+    command !== 'profiles' &&
+    command !== 'status' &&
+    command !== 'orphans' &&
+    command !== 'credential-profiles'
+  ) {
     throw new Error(
-      'usage: cli.js <profiles|status|orphans>  (profiles/status read the profile bundle on stdin; orphans takes [--delete])',
+      'usage: cli.js <profiles|status|orphans|credential-profiles>  (profiles/status read the profile bundle on stdin; orphans takes [--delete]; credential-profiles takes no input)',
     );
   }
 
@@ -176,6 +229,10 @@ async function main(): Promise<void> {
 
   if (command === 'orphans') {
     await runOrphans(process.argv.slice(3), gateway);
+    return;
+  }
+  if (command === 'credential-profiles') {
+    await runCredentialProfiles(gateway, config);
     return;
   }
   if (command === 'profiles') {

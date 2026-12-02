@@ -396,6 +396,147 @@ describe('agentStore', () => {
   });
 });
 
+// #195 — the admin owner filter is module state feeding the single list
+// source: rows from the previous filter must never become the state.
+describe('agentStore owner filter (#195)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('setOwnerFilter requests ?owner= and clearing requests the unfiltered URL', async () => {
+    const store = await loadStore();
+    const a = makeSummary({ id: '1' });
+    const { mock, calls } = makeFetch([
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+      { status: 200, body: { agents: [], total: 0, truncated: false } },
+    ]);
+    vi.stubGlobal('fetch', mock);
+    const Probe = makeProbe(store);
+    render(<Probe />);
+    await act(async () => {
+      await flush();
+    });
+    expect(calls[0]?.url).toBe('/api/agents');
+
+    await act(async () => {
+      store.setOwnerFilter('owner-sub');
+      await flush();
+    });
+    expect(calls[1]?.url).toBe('/api/agents?owner=owner-sub');
+
+    await act(async () => {
+      store.setOwnerFilter(null);
+      await flush();
+    });
+    expect(calls[2]?.url).toBe('/api/agents');
+  });
+
+  it('discards the pre-change response when it resolves after the change', async () => {
+    const store = await loadStore();
+    const oldRow = makeSummary({ id: '1' });
+    const filteredRow = makeSummary({ id: '2' });
+    const resolvers: Array<(res: Response) => void> = [];
+    const mock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    vi.stubGlobal('fetch', mock);
+    const Probe = makeProbe(store);
+    render(<Probe />);
+    await act(async () => {
+      store.setOwnerFilter('owner-sub');
+    });
+    expect(resolvers).toHaveLength(2);
+    // The old filter's response lands first — it must not become the state.
+    await act(async () => {
+      resolvers[0]?.(json(200, { agents: [oldRow], total: 1, truncated: false }));
+      await flush();
+    });
+    expect(screen.getByTestId('count').textContent).toBe('0');
+    await act(async () => {
+      resolvers[1]?.(json(200, { agents: [filteredRow], total: 1, truncated: false }));
+      await flush();
+    });
+    expect(screen.getByTestId('count').textContent).toBe('1');
+  });
+
+  it('setting the same filter twice issues only one filtered request', async () => {
+    const store = await loadStore();
+    const a = makeSummary({ id: '1' });
+    const { mock, calls } = makeFetch([
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+    ]);
+    vi.stubGlobal('fetch', mock);
+    const Probe = makeProbe(store);
+    render(<Probe />);
+    await act(async () => {
+      await flush();
+    });
+    await act(async () => {
+      store.setOwnerFilter('owner-sub');
+      await flush();
+    });
+    await act(async () => {
+      store.setOwnerFilter('owner-sub');
+      await flush();
+    });
+    expect(calls.map((call) => call.url)).toEqual(['/api/agents', '/api/agents?owner=owner-sub']);
+  });
+
+  it('setting a filter with no subscriber issues no request; the first load carries it', async () => {
+    const store = await loadStore();
+    const a = makeSummary({ id: '1' });
+    const { mock, calls } = makeFetch([
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+    ]);
+    vi.stubGlobal('fetch', mock);
+    store.setOwnerFilter('owner-sub');
+    expect(mock).not.toHaveBeenCalled();
+    const Probe = makeProbe(store);
+    render(<Probe />);
+    await act(async () => {
+      await flush();
+    });
+    expect(calls[0]?.url).toBe('/api/agents?owner=owner-sub');
+  });
+
+  it('teardown resets the filter so a fresh mount starts unfiltered', async () => {
+    const store = await loadStore();
+    const a = makeSummary({ id: '1' });
+    const { mock, calls } = makeFetch([
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+      { status: 200, body: { agents: [a], total: 1, truncated: false } },
+    ]);
+    vi.stubGlobal('fetch', mock);
+    const Probe = makeProbe(store);
+    const { unmount } = render(<Probe />);
+    await act(async () => {
+      await flush();
+    });
+    await act(async () => {
+      store.setOwnerFilter('owner-sub');
+      await flush();
+    });
+    unmount();
+    render(<Probe />);
+    await act(async () => {
+      await flush();
+    });
+    expect(calls[calls.length - 1]?.url).toBe('/api/agents');
+  });
+});
+
 describe('detectPresenceTransitions', () => {
   it('reports only the changed agent, in next order; drops present->absent', () => {
     const a = makeSummary({ id: '1', presence: makePresence() });

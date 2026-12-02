@@ -5,11 +5,17 @@
 // (invariant 3). Shape of `agents/store.ts`: module-level interface, a
 // `bind` factory delegating to the `db/stores/` SQL functions.
 
-import { AGENT_ID_PATTERN, type AgentCredential, NAME_PATTERN } from '@agents-jukebox/shared';
+import {
+  AGENT_ID_PATTERN,
+  type AgentCredential,
+  type Harness,
+  NAME_PATTERN,
+} from '@agents-jukebox/shared';
 
 import type { TransactionalDb } from '../db/connection.js';
 import {
   AgentCredentialNameTakenError,
+  type AgentCredentialRefreshRow,
   type AgentCredentialRowInput,
   deleteAgentCredential,
   getAgentCredential,
@@ -17,6 +23,7 @@ import {
   insertAgentCredentialWithinLimit,
   listAgentCredentialProviderNames,
   listAgentCredentials,
+  listAgentCredentialsWithHarness,
 } from '../db/index.js';
 
 // `agentId`/`name` validated against `AGENT_ID_PATTERN`/`NAME_PATTERN`
@@ -34,6 +41,9 @@ export interface CredentialStore {
   // (the route/integration tests assert row presence through it);
   // deletion is #185-adjacent cleanup.
   listProviderNames(agentId: string): Promise<string[]>; // ORDER BY created_at
+  // #191 — the credentials of one harness with the owning agent's harness
+  // (the JOIN): the catalog-PUT refresh input. No value column exists.
+  listForHarness(harness: Harness): Promise<AgentCredentialRefreshRow[]>;
 }
 
 // `TransactionalDb` (#184): the counted insert connects its own transaction
@@ -77,6 +87,7 @@ export function bindCredentialStore(db: TransactionalDb): CredentialStore {
       }
       return listAgentCredentialProviderNames(db, agentId);
     },
+    listForHarness: (harness) => listAgentCredentialsWithHarness(db, harness),
   };
 }
 

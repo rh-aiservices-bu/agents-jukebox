@@ -5,11 +5,13 @@
 // global gate's 401. Every refusal pins the unified
 // `{ error: { code, message } }` shape.
 
+import { Writable } from 'node:stream';
 import { agentSandboxName } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import type { SandboxSummary } from '../gateway/client.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -37,13 +39,14 @@ interface Ctx {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
 }
 
-async function setup(): Promise<Ctx> {
+async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const quotas = createMemoryQuotasStore();
   const store = createMemoryAgentStore();
   const runtime = createFakeAgentRuntime();
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   return { app, quotas, store, runtime };
 }
@@ -65,8 +68,10 @@ describe('GET /api/quotas', () => {
     expect(res.json()).toEqual({
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
       ownedAgents: 0,
       runningAgents: 0,
+      keptVolumes: 0,
     });
   });
 
@@ -114,6 +119,7 @@ describe('GET /api/quotas', () => {
       shared.id,
       [{ principalType: 'user', principal: TEST_USER.sub }],
       TEST_ADMIN.sub,
+      TEST_ADMIN.sub,
     );
 
     const phases: Array<[string, SandboxSummary['phase']]> = [
@@ -149,9 +155,40 @@ describe('GET /api/quotas', () => {
     expect(res.json()).toEqual({
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
       ownedAgents: 4,
       runningAgents: 2, // ready + starting; stopped and failed do not count
+      keptVolumes: 0,
     });
+  });
+
+  it('keptVolumes is the caller OWN ledger count (#143)', async () => {
+    await ctx.store.recordKeptVolume({
+      pvcName: 'agent-b0000001-0000-4000-8000-000000000001',
+      ownerSub: TEST_USER.sub,
+      agentId: 'b0000001-0000-4000-8000-000000000001',
+      agentName: 'kept-one',
+    });
+    await ctx.store.recordKeptVolume({
+      pvcName: 'agent-b0000002-0000-4000-8000-000000000002',
+      ownerSub: TEST_USER.sub,
+      agentId: 'b0000002-0000-4000-8000-000000000002',
+      agentName: 'kept-two',
+    });
+    await ctx.store.recordKeptVolume({
+      pvcName: 'agent-b0000003-0000-4000-8000-000000000003',
+      ownerSub: TEST_ADMIN.sub,
+      agentId: 'b0000003-0000-4000-8000-000000000003',
+      agentName: 'kept-admin',
+    });
+
+    const asUser = await withSession(ctx.app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
+    expect(asUser.statusCode).toBe(200);
+    expect(asUser.json()).toMatchObject({ keptVolumes: 2 });
+
+    const asAdmin = await withSession(ctx.app, TEST_ADMIN)({ method: 'GET', url: '/api/quotas' });
+    expect(asAdmin.statusCode).toBe(200);
+    expect(asAdmin.json()).toMatchObject({ keptVolumes: 1 });
   });
 
   it('an anonymous caller gets 401', async () => {
@@ -162,6 +199,74 @@ describe('GET /api/quotas', () => {
 });
 
 describe('PUT /api/admin/quotas', () => {
+  it('the admin PUT emits one quotas.update line with the submitted field names only', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/quotas',
+        payload: { maxAgentsPerUser: 7 },
+      });
+      expect(res.statusCode).toBe(200);
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = lines.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'quotas.update',
+        fields: ['maxAgentsPerUser'],
+      });
+      // Field NAMES only — never the submitted value.
+      expect(audit[0]).not.toHaveProperty('maxAgentsPerUser');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a refused PUT emits no audit line', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/quotas',
+        payload: { maxAgentsPerUser: -1 },
+      });
+      expect(res.statusCode).toBe(400);
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(lines.filter((line) => line.msg === 'audit')).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('an admin updates one field, the other is kept, and updatedBy is the session sub', async () => {
     const res = await withSession(
       ctx.app,
@@ -172,14 +277,45 @@ describe('PUT /api/admin/quotas', () => {
       payload: { maxAgentsPerUser: 8 },
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ maxAgentsPerUser: 8, maxRunningAgentsPerUser: 0 });
+    expect(res.json()).toEqual({
+      maxAgentsPerUser: 8,
+      maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
+    });
     expect(ctx.quotas.row).toMatchObject({
       maxAgentsPerUser: 8,
       maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 5,
       updatedBy: TEST_ADMIN.sub,
     });
     expect(ctx.quotas.updates).toEqual([
       { input: { maxAgentsPerUser: 8 }, updatedBy: TEST_ADMIN.sub },
+    ]);
+  });
+
+  it('accepts the kept-volume limit and replies with all three (#143)', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/quotas',
+      payload: { maxKeptVolumesPerUser: 3 },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      maxAgentsPerUser: 5,
+      maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 3,
+    });
+    // A field-only PUT keeps the other two (the partial-patch contract).
+    expect(ctx.quotas.row).toMatchObject({
+      maxAgentsPerUser: 5,
+      maxRunningAgentsPerUser: 0,
+      maxKeptVolumesPerUser: 3,
+    });
+    expect(ctx.quotas.updates).toEqual([
+      { input: { maxKeptVolumesPerUser: 3 }, updatedBy: TEST_ADMIN.sub },
     ]);
   });
 
@@ -226,6 +362,9 @@ describe('PUT /api/admin/quotas', () => {
     [{ maxAgentsPerUser: 10_001 }, 'invalid_max_agents_per_user'],
     [{ maxRunningAgentsPerUser: -3 }, 'invalid_max_running_agents_per_user'],
     [{ maxRunningAgentsPerUser: '5' }, 'invalid_max_running_agents_per_user'],
+    [{ maxKeptVolumesPerUser: -1 }, 'invalid_max_kept_volumes_per_user'],
+    [{ maxKeptVolumesPerUser: 1.5 }, 'invalid_max_kept_volumes_per_user'],
+    [{ maxKeptVolumesPerUser: 10_001 }, 'invalid_max_kept_volumes_per_user'],
     [{ maxAgentsPerUser: 5, unknown: true }, 'invalid_body'],
   ] as const)('%j -> 400 %s', async (payload, code) => {
     const res = await withSession(

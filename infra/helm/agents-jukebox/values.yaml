@@ -86,11 +86,14 @@ console:
   # (optional, confidential-client) IdP client secret are NEVER values:
   # both ride existing-Secret references only (invariant 6), mounted
   # read-only at mountPath as session-secret / client-secret.
+  # adminGroup (AUTH_ADMIN_GROUP) must be a full Keycloak group path with a
+  # leading "/" — matching is exact, and the backend refuses to start
+  # otherwise (#196).
   auth:
     issuer: "" # e.g. https://keycloak.example.com/realms/agents-jukebox
     clientId: agents-jukebox-console
     publicUrl: "" # e.g. https://agents-jukebox-<namespace>.apps.<cluster> — origin only, no path
-    adminGroup: agents-jukebox-admins
+    adminGroup: /agents-jukebox-admins
     sessionHours: 8
     sessionSecret:
       secretName: agents-jukebox-session # oc create secret generic agents-jukebox-session --from-literal=session-secret="$(openssl rand -base64 48)"
@@ -133,10 +136,61 @@ sharedEnv:
   namespace: ""
   data:
     TZ: "UTC"
+# MaaS Anthropic translating proxy (#230, M19-b) — OPT-IN, default OFF.
+# A second Deployment of the SAME image runs `apps/backend/dist/maas-proxy.js`
+# and serves exactly `POST /maas/v1/messages`: it hoists every inline
+# `role:"system"` entry of the Anthropic Messages body into the top-level
+# `system` field (the shape vLLM's Anthropic-compatible route accepts, #227)
+# and forwards the request byte-for-byte when nothing is hoisted. The bearer
+# the OpenShell supervisor substitutes reaches MaaS unchanged: the proxy
+# inspects the header only for the `Bearer ` scheme prefix (every other
+# scheme is answered with a local 401), then forwards it verbatim — never
+# decoded, logged, stored or cached — and it accepts no other path.
+# When enabled: `host` is REQUIRED and is the ONE source of truth — the Route
+# renders it as `spec.host` (edge TLS; the cluster's wildcard certificate
+# covers a host under the cluster's apps domain only, so a custom host needs
+# its own certificate coverage) and the shared-env ConfigMap gains
+# `JUKEBOX_ANTHROPIC_BASE_URL=https://<host>/maas/v1`, which the backend
+# derives into ccbox's `ANTHROPIC_BASE_URL` (trailing `/v1` stripped). The
+# ccbox provider profile must name the same host with `path: /maas/v1/**`
+# (dev-install's `profiles` step substitutes it when
+# MAAS_PROXY_ENABLED=true). `false` keeps the rendered object set
+# byte-identical (1 Deployment, 1 StatefulSet, 2 Services, 1 Route —
+# CONTRIBUTING § Quality gate).
+maasProxy:
+  enabled: false
+  host: ""
+  port: 8080
+  # Route annotation `haproxy.router.openshift.io/timeout`: HAProxy's server
+  # timeout bounds upstream INACTIVITY, not a stream's duration — an actively
+  # flowing SSE turn continues past it, a stalled upstream is closed after
+  # this much silence.
+  timeoutSeconds: 300
+  # MAAS_PROXY_MAX_BODY_BYTES (accepted 1024-67108864),
+  # MAAS_PROXY_UPSTREAM_TIMEOUT_MS (accepted 1000-600000 — the
+  # response-header wait only, so a streaming body is never cut),
+  # MAAS_PROXY_REQUEST_TIMEOUT_MS (accepted 1000-600000 — the whole-request
+  # receive deadline: a stalled upload is closed and its in-flight slot
+  # freed, so `maxInflight` stalled uploads cannot hold every slot forever)
+  # and MAAS_PROXY_MAX_INFLIGHT (accepted 1-256 — concurrent requests; above
+  # it the proxy answers 429 `retry-after: 1` before reading the body); the
+  # proxy refuses to boot outside those ranges.
+  #
+  # Sizing: `maxInflight × bodyLimitBytes` bounds the buffered request bytes
+  # (32 × 16 MiB = 512 MiB worst case at the defaults) plus one upstream
+  # socket per slot — set `resources` (requests/limits) accordingly before
+  # raising either.
+  bodyLimitBytes: 16777216
+  upstreamTimeoutMs: 120000
+  requestTimeoutMs: 120000
+  maxInflight: 32
+  resources: {}
 # Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
 # per agent, created by the backend. The class must bind Immediately —
 # the backend waits for Bound before answering POST /api/agents, and a
 # WaitForFirstConsumer class never binds without a pod.
+# `route.timeoutSeconds` must outlast this: the chart fails the render
+# when it does not (#140).
 agentVolumes:
   storageClass: ocs-external-storagecluster-cephfs
   size: 10Gi
@@ -149,10 +203,13 @@ agentVolumes:
 # AGENT_SANDBOX_DELETE_TIMEOUT_MS). Accepted range 1000-80000; the
 # backend fails loud on a value outside it or a non-integer. Raising
 # this past ~70000 also means raising route.timeoutSeconds above: the
-# DELETE's sandbox leg is this value plus a fast volume step, and the
-# #176 credential teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS (15s default)
-# per credential row inside the locked span — 30s with one credential,
-# 600s at the default credential cap of 20 (the still-open #236 overflow).
+# DELETE derives one budget of lockWaitMs + 2 x this + 10s - 5s
+# (apps/backend/src/agents/delete-budget.ts) and starts a credential
+# row's provider+profile delete only while the remaining budget funds
+# both (2 x GATEWAY_RPC_TIMEOUT_MS, 15s default) plus the volume step's
+# own 10s reserve — 40s at the defaults. A row the budget cannot fund
+# answers the fixed 502 credential_teardown_failed with the row, the
+# volume and the credential rows kept, so a retry converges (#236).
 # This value bounds BOTH delete legs: the delete admission RPC and the
 # waitDeleted poll (#236, 2026-11-23 live run — the admission previously
 # used the 15s read deadline and misclassified a slow delete as
@@ -188,12 +245,20 @@ agentGateway:
   rpcTimeoutMs: 15000
   rpcCreateTimeoutMs: 30000
 
-# Per-user agent cap (#139, ADR-010 amendment): POST /api/agents answers
-# 409 agent_limit_reached once a non-admin user owns this many agents.
-# 0 = no cap. Admins (console.auth.adminGroup) are exempt. Adjustable at
-# runtime by the portal admin later (#141).
+# Per-user agent caps (#139, #143, ADR-010 amendments): POST /api/agents
+# answers 409 agent_limit_reached once a non-admin user owns maxPerUser
+# agents. 0 = no cap. Admins (console.auth.adminGroup) are exempt. Since #94
+# the DB `quotas` singleton is the enforcement source and this value is its
+# boot seed/fallback (an admin edit survives restarts); adjust it at runtime
+# in Administration → Quotas. Per-user overrides remain #141.
 agentLimits:
   maxPerUser: 5
+  # #143 — the kept-volume bound: DELETE /api/agents/:id?deleteData=false
+  # answers 409 kept_volume_limit_reached once the agent OWNER's ledger
+  # holds this many kept volumes. 0 = no bound; admins are exempt for their
+  # OWN agents. Seed/fallback of the same `quotas` singleton (runtime-
+  # adjustable in Administration → Quotas).
+  maxKeptVolumesPerUser: 5
 
 # Agent presence polling (M12 #201): how often the backend polls each
 # running agent's OSC 7501 tap file (one-shot exec per pane per tick).
@@ -232,20 +297,20 @@ shutdown:
   graceMs: 30000
 
 # Abuse bounds (#184): per-agent credential cap (CREDENTIAL_MAX_PER_AGENT,
-# 0 = the cap is disabled), terminal websocket caps per agent and per
+# 0 = the cap is disabled) and terminal websocket caps per agent and per
 # non-admin user (TERM_MAX_SOCKETS_PER_AGENT / TERM_MAX_SOCKETS_PER_USER,
-# admins exempt from the per-user bound only, ADR-011) and the in-memory
-# ticket map's bound with evict-oldest (TICKET_MAX_ENTRIES). The backend
-# fails loud on a non-integer (0 is valid ONLY for
-# CREDENTIAL_MAX_PER_AGENT). Per-pod in-memory state — correct while the
-# console runs one replica (#101). The lifecycle/ticket rate limits
-# (start/stop/recreate 10/min, ticket mint 30/min, 60 s per-user buckets)
-# are compiled-in constants, NOT tunable here.
+# admins exempt from the per-user bound only, ADR-011). The backend fails
+# loud on a non-integer (0 is valid ONLY for CREDENTIAL_MAX_PER_AGENT).
+# `/term` tickets are DB-backed now (#101: `term_tickets`, 30 s TTL, purge
+# on every mint) and have no tunable bound. The two socket caps are still
+# per-pod state — one reason the console runs one replica, beside #179's
+# in-process locks and the live-revocation registry. The lifecycle/ticket
+# rate limits (start/stop/recreate 10/min, ticket mint 30/min, 60 s
+# per-user buckets) are compiled-in constants, NOT tunable here.
 consoleLimits:
   credentialMaxPerAgent: 20
   termMaxSocketsPerAgent: 3
   termMaxSocketsPerUser: 8
-  ticketMaxEntries: 10000
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
@@ -259,6 +324,17 @@ consoleLimits:
 # A bare "*" must be alone; an empty list is refused at backend boot.
 networkPolicy:
   globalAllow: ["*"]
+  # #192 — the admin-save live push bounds: an admin save of the global
+  # policy recomposes and applies the new ceiling to every RUNNING agent
+  # before the PUT answers. `maxAgents` caps how many pushes START (the
+  # rest are reported `skipped`); `budgetMs` caps the wall clock for
+  # STARTING new pushes (a started push runs to completion). Both are
+  # deploy-time only (no runtime admin surface); see the
+  # route.timeoutSeconds arithmetic below before raising either —
+  # `budgetMs` is the term that moves the wall clock.
+  push:
+    maxAgents: 100
+    budgetMs: 45000
 
 # Namespace ResourceQuota on PVC count and requested storage (#139).
 # Counts EVERY PVC in the release namespace — the gateway's and
@@ -266,10 +342,16 @@ networkPolicy:
 # pre-existing PVCs on its first render). Off by default: writing
 # resourcequotas needs more than the namespace `admin` role. The
 # console's Role never gets quota access. Size:
-#   persistentVolumeClaims = 2 infra + maxPerUser × users + headroom
-#   requestsStorage = 2Gi infra + maxPerUser × users × agentVolumes.size + headroom
+#   persistentVolumeClaims = 2 infra + (maxPerUser + maxKeptVolumesPerUser)
+#     × users + headroom
+#   requestsStorage = 2Gi infra + (maxPerUser + maxKeptVolumesPerUser)
+#     × users × agentVolumes.size + headroom
 # (infra = data-agents-jukebox-postgresql-0 1Gi, openshell-data-openshell-0
-#  1Gi). Defaults: 5 users × 5 agents × 10Gi + headroom.
+#  1Gi). Keep the kept term in both: a `deleteData=false` delete leaves a
+# PVC that still counts here. Under the defaults (5 live + 5 kept per user,
+# 5 users, 10Gi) an install needs 52 PVCs / 500Gi, so the shipped 30 /
+# 300Gi below sizes roughly three users — raise both together with
+# maxPerUser or maxKeptVolumesPerUser.
 # An install upgraded from a release that still rendered `repos-pvc`
 # (charts before #83) keeps that orphaned claim (10Gi), which still
 # counts until an operator deletes it.
@@ -277,12 +359,16 @@ networkPolicy:
 # number like `300` is bytes, not gigabytes; the template below fails
 # the render rather than silently accepting one.
 #
-# The per-user cap above bounds agent ROWS, not PVCs: deleting an agent
-# with deleteData=false frees the owner's cap slot but only orphans the
-# PVC (it keeps counting here until a cluster admin reclaims it) — see
-# ADR-010's #139 amendment and issue #143. Any multi-user install that
-# relies on the cap for storage safety should keep storageQuota.enabled
-# true; the cap alone does not bound total storage.
+# The per-user cap above bounds agent ROWS, not PVCs: a
+# `deleteData=false` delete frees the owner's cap slot, relabels the PVC
+# as kept and records it in the `agent_kept_volumes` ledger, where it
+# counts against `maxKeptVolumesPerUser` until its owner purges it in the
+# console (Administration → Kept volumes) or an administrator purges any
+# kept volume. Only then does the PVC stop counting here. Any multi-user
+# install that relies on the cap for storage safety should keep
+# storageQuota.enabled true; the cap alone does not bound total storage.
+# See ADR-010's 2026-11-24 #143 amendment and
+# docs/architecture/deployment.md § Operator runbook: kept volumes.
 storageQuota:
   enabled: false
   persistentVolumeClaims: 30
@@ -323,6 +409,41 @@ postgresql:
   externalUrlSecret:
     name: "" # existing Secret holding the full URL (used only when enabled=false)
     key: url
+  # Optional private CA (#107): an existing Secret NAME + key holding the CA
+  # the console's Node trust store loads via NODE_EXTRA_CA_CERTS, for an
+  # external PostgreSQL whose server certificate it signs (send
+  # `sslmode=verify-full` in the URL). Empty name = off; the in-cluster,
+  # TLS-less database needs nothing. NODE_EXTRA_CA_CERTS is process-global,
+  # so this CA also anchors the console's Keycloak HTTPS (token, JWKS) —
+  # only add a CA you trust for that; the gateway connection pins its own CA
+  # (console.openshell.caCrtPath). Quote both values in an overlay: Helm's
+  # values loader is YAML 1.1 and reads an unquoted `no`/`on`/`y` as a bool.
+  # Node reads it once at process start: after rotating the CA Secret,
+  # rollout-restart the console (docs/architecture/deployment.md § PostgreSQL).
+  caSecret:
+    name: "" # existing Secret NAME only; chart never templates it
+    key: ca.crt
+  # Ingress NetworkPolicy on the PostgreSQL pods (#100): 5432/TCP is
+  # admitted only from this release's console pod, so no other pod in the
+  # namespace (a sandbox supervisor, an operator's psql/job pod) can reach
+  # the database. On by default — defence in depth independent of the
+  # OpenShell sandbox policies; it adds no egress rule and selects only the
+  # PostgreSQL pods, so OpenShell's own policies are untouched. NOT the
+  # agent-egress ceiling — that is the top-level `networkPolicy.*`.
+  # Write `true`/`false` explicitly: Helm's values loader is YAML 1.1 and
+  # reads an unquoted `no`/`off`/`n` as false (a quoted "no" fails the
+  # render with the guard's named message).
+  # `oc port-forward` still reaches the database — Kubernetes NetworkPolicy
+  # does not evaluate node-originated traffic, and the kubelet injects the
+  # forward into the pod; live row R7a confirms it on the deploy cluster
+  # (OVN-Kubernetes), and a CNI that blocks it takes this same false +
+  # re-install. Set this false when another POD must reach it, then
+  # re-install — the dev-install recipe rewrites the values file, so a
+  # manual --set is erased on the next install. Rendered only when
+  # postgresql.enabled: an external database's network posture is the
+  # operator's.
+  networkPolicy:
+    enabled: true
 
 # OpenShift Route exposing the console: publicly-trusted edge
 # termination in front of the plain-HTTP console Service — the cluster
@@ -350,15 +471,19 @@ route:
   # POST /api/agents that the backend keeps processing and that still
   # succeeds server-side (the user's retry then sees 409 agent_name_taken
   # for an agent that already exists). Keep this at or above the formula
-  # above; it is not scaled automatically from agentVolumes.bindTimeoutMs.
+  # above: the chart fails the render when it cannot outlast
+  # agentVolumes.bindTimeoutMs (the bind leg only — the create/GET/rollback
+  # margin above is still not scaled automatically, so raise this with the
+  # formula).
   #
   # #80/#236: a DELETE's sandbox leg is the ADMISSION plus the WAIT, both
   # bounded by agentRuntime.deleteTimeoutMs (2 x 45s), plus the
-  # volume-removal step (<= 10s): ~100s uncontended. The #176 credential
-  # teardown adds 2 x GATEWAY_RPC_TIMEOUT_MS per credential row inside
-  # the lock (30s with one credential, 600s at the default cap of 20) —
-  # that overflow is still open in #236, and the value below deliberately
-  # covers only the uncontended sandbox+volume leg.
+  # volume-removal step (<= 10s): ~100s uncontended. The credential
+  # teardown is bounded by the same request budget (#236,
+  # apps/backend/src/agents/delete-budget.ts): a row starts only while
+  # the remaining budget funds both of its gateway calls plus the volume
+  # reserve, so no credential count can push the response past this
+  # timeout; the formula below is the whole DELETE worst case.
   #
   # #179: a CONTENDED lifecycle op adds its per-agent lock wait in front
   # of all of the above — a contended DELETE's worst case is roughly:
@@ -372,4 +497,25 @@ route:
   # after the same delete legs (~180s), so recreate-heavy installs or any
   # install raising lockWaitMs / deleteTimeoutMs must raise this to the
   # summed formula — it is not scaled automatically from those values.
+  #
+  # #192: an admin network-policy PUT pushes the new ceiling to every
+  # running agent before answering. networkPolicy.push.budgetMs bounds
+  # STARTING pushes only — a started push always runs to completion — so
+  # the worst case is:
+  #   status sweep            <= GATEWAY_RPC_TIMEOUT_MS/1000 (15s per page)
+  # + push start budget       <= networkPolicy.push.budgetMs/1000 (45s)
+  # + last attempt            <= 47s common case (2s lock wait + 15s
+  #                              statusOf + 30s applyNetworkPolicy), up to
+  #                              107s if both approval-drift re-apply
+  #                              rounds fire (2 x 30s more)
+  # + DB/serialization        ~= 1s
+  # ---------------------------------------------
+  #                          ~= 108s common case (< this value); the
+  #                          pathological-drift attempt exceeds 130s.
+  # The safe budget ceiling with a single-page sweep is ~67s
+  # (130 - 15 - 47 - 1); each additional sweep page adds 15s, lowering it.
+  # When the Route timeout fires, the admin sees a 504 while the push keeps
+  # running server-side — the save already landed, so no data is lost.
+  # Raising maxAgents does not add to this sum (the budget bounds starts),
+  # but neither knob is scaled automatically.
   timeoutSeconds: 130

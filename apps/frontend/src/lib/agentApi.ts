@@ -4,6 +4,8 @@
  * the route contracts this mirrors.
  */
 import {
+  type AgentApprovedRule,
+  type AgentApprovedRulesResponse,
   type AgentConfig,
   type AgentCredential,
   type AgentDetail,
@@ -11,7 +13,10 @@ import {
   type AgentPolicyReport,
   type AgentShare,
   type AgentSharedProvidersResponse,
+  adminKeptVolumesPath,
   adminQuotasPath,
+  agentApprovedRuleRevokePath,
+  agentApprovedRulesPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentPolicyOverridePath,
@@ -21,6 +26,9 @@ import {
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
+  type KeptVolumeListResponse,
+  keptVolumePath,
+  keptVolumesPath,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
   type PutPolicyOverrideResponse,
@@ -30,6 +38,7 @@ import {
   type RejectNetworkRequestBody,
   type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
+  type RevokeApprovedRuleResponse,
   type SharedVolumeSummary,
   type ShareGrantRequest,
   sharedVolumesPath,
@@ -40,8 +49,11 @@ import {
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
-export function listAgents(): Promise<AgentListResponse> {
-  return apiJson<AgentListResponse>('/api/agents');
+// #195 — `owner` is the admin-only exact-sub filter; non-admins' value is
+// ignored by the backend (the UI only renders the control for admins).
+export function listAgents(owner?: string): Promise<AgentListResponse> {
+  const query = owner === undefined ? '' : `?owner=${encodeURIComponent(owner)}`;
+  return apiJson<AgentListResponse>(`/api/agents${query}`);
 }
 
 // #94 — the caller's quotas: the singleton's two limits plus this caller's
@@ -76,6 +88,22 @@ export async function deleteAgent(id: string, deleteData: boolean): Promise<void
       method: 'DELETE',
     },
   );
+}
+
+// #143 — kept volumes: the caller's own list (any session), the admin list
+// across owners, and the by-name purge (owner or admin; the backend gate).
+// Both lists are bounded by the backend (`?limit=`, default AGENTS_LIST_MAX)
+// and carry `truncated: true` when more rows exist than fit (#251).
+export function getKeptVolumes(): Promise<KeptVolumeListResponse> {
+  return apiJson<KeptVolumeListResponse>(keptVolumesPath());
+}
+
+export function getAdminKeptVolumes(): Promise<KeptVolumeListResponse> {
+  return apiJson<KeptVolumeListResponse>(adminKeptVolumesPath());
+}
+
+export async function deleteKeptVolume(pvcName: string): Promise<void> {
+  await apiFetch(keptVolumePath(pvcName), { method: 'DELETE' });
 }
 
 // #80 — agent runtime lifecycle. All three answer 202 with the projected
@@ -161,6 +189,27 @@ export async function deleteAgentCredential(id: string, credId: string): Promise
   );
 }
 
+// #193 — the Configuration tab's approved-rule show/revoke surface. The GET
+// answer is unwrapped to its `rules` (the `replaceShares` precedent); the
+// revoke answers the new status the tab reports (`live` | `pending`) — the
+// backend's fixed 502 must not read as "nothing happened", so the tab's
+// error copy says the rule was removed and a restart applies it.
+export async function listAgentApprovedRules(id: string): Promise<AgentApprovedRule[]> {
+  const res = await apiJson<AgentApprovedRulesResponse>(agentApprovedRulesPath(id));
+  return res.rules;
+}
+
+// A bare DELETE init (no Content-Type — see `deleteAgentCredential`).
+export function revokeApprovedRule(
+  id: string,
+  host: string,
+  port: number,
+): Promise<RevokeApprovedRuleResponse> {
+  return apiJson<RevokeApprovedRuleResponse>(agentApprovedRuleRevokePath(id, host, port), {
+    method: 'DELETE',
+  });
+}
+
 // #81 — mints the per-agent terminal ticket through `apiJson`: a 401 here
 // also ends the SPA session via `auth:unauthorized`.
 export function getAgentTermTicket(id: string): Promise<TermTicketResponse> {
@@ -220,8 +269,11 @@ export const NAME_TAKEN_MESSAGE = 'An agent with this name already exists for th
 export const OWNER_REQUIRED_MESSAGE = 'Only the owner or an administrator can change this agent.';
 export const AGENT_GONE_MESSAGE = 'This agent no longer exists.';
 export const UNEXPECTED_ERROR_MESSAGE = 'Unexpected error. Try again.';
-// #80 — start/stop lifecycle error mapping (AgentLifecycleActions).
-export const AGENT_BUSY_MESSAGE = 'The agent is busy. Try again in a moment.';
+// #80 — start/stop lifecycle error mapping (AgentLifecycleActions). The copy
+// must not promise a retry window: an admitted-but-unresolved operation
+// (ADR-009) never expires, so the client waits for it, not "a moment" (#148).
+export const AGENT_BUSY_MESSAGE =
+  'The agent is busy. An earlier operation has not finished or its outcome is unresolved; retrying will not help until it resolves.';
 // #81 — per-agent terminal status banners (term/Terminal.tsx).
 export const AGENT_NOT_RUNNING_MESSAGE = 'The agent is not running.';
 // #87 — credential rotation conflict, surfaced on the modal's name field.
@@ -272,6 +324,13 @@ export function mapLifecycleError(err: unknown): string {
     if (err.status === 409 && err.code === 'running_limit_reached') {
       return err.message;
     }
+    // #212 — the gateway refused a create because a credentialed host sits in
+    // an L4-only rule; the backend's fixed copy names the remedy, so surface
+    // it verbatim (server copy only — invariant 3). Every other 502 keeps the
+    // generic text below.
+    if (err.status === 502 && err.code === 'credential_rule_l4_only') {
+      return err.message;
+    }
   }
   return UNEXPECTED_ERROR_MESSAGE;
 }
@@ -300,6 +359,44 @@ export function mapNetworkRequestError(err: unknown): string {
     }
   }
   return UNEXPECTED_ERROR_MESSAGE;
+}
+
+// #193 — the approved-rule section's error mapping. A 403
+// `agent_owner_required` means the session lost owner/admin rights
+// mid-flight (the backend re-decides on every call, invariant 8) and an
+// unkeyed 403 keeps that copy; the global CSRF gate's 403
+// `origin_mismatch` (a browser/origin failure, `auth/plugin.ts`) gets its
+// own copy so it never sends the user to an admin. A 409 `agent_busy` is
+// the lock bound; an `agent_runtime_failed` 502 means the row WAS REMOVED
+// and the live policy apply failed — the one place that state is explained
+// (the backend's fixed body stays generic, CWE-209). Other `ApiError`s
+// surface the server's fixed message (never a submitted value — invariant
+// 3).
+export const APPROVED_RULE_FORBIDDEN_MESSAGE =
+  'Only the owner or an administrator can revoke an approved rule.';
+export const APPROVED_RULE_BUSY_MESSAGE =
+  'Another operation for this agent has not finished or its outcome is unresolved; retrying will not help until it resolves.';
+export const APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE =
+  'The rule was removed, but the policy could not be applied to the running sandbox; restart the agent to apply it.';
+export const APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE =
+  'The request was blocked by the browser origin check. Reload the page and try again.';
+
+export function mapApprovedRuleError(err: unknown): string {
+  if (!(err instanceof ApiError)) {
+    return UNEXPECTED_ERROR_MESSAGE;
+  }
+  switch (err.code) {
+    case 'agent_owner_required':
+      return APPROVED_RULE_FORBIDDEN_MESSAGE;
+    case 'origin_mismatch':
+      return APPROVED_RULE_ORIGIN_MISMATCH_MESSAGE;
+    case 'agent_busy':
+      return APPROVED_RULE_BUSY_MESSAGE;
+    case 'agent_runtime_failed':
+      return APPROVED_RULE_REMOVED_NOT_APPLIED_MESSAGE;
+    default:
+      return err.status === 403 ? APPROVED_RULE_FORBIDDEN_MESSAGE : err.message;
+  }
 }
 
 // #93 — the admin policy panel's error mapping. A 400 `invalid_policy_override`

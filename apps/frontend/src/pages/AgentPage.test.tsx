@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { POLL_INTERVAL_MS } from '../lib/agentStore';
+import { DARK_THEME_CLASS, THEME_STORAGE_KEY, useAppTheme } from '../lib/theme';
 import { stubApi } from '../test/api';
 import {
   AGENT_ADMIN_VIEW,
@@ -29,7 +30,13 @@ vi.mock('../term/Terminal', () => {
     onTitleChange?: (title: string) => void;
   }) {
     terminalProps.push(props);
-    return <div data-testid="mock-terminal">terminal for {props.agentId}</div>;
+    // #260 — the applied theme the real terminal reads from context.
+    const theme = useAppTheme();
+    return (
+      <div data-testid="mock-terminal" data-theme={theme}>
+        terminal for {props.agentId}
+      </div>
+    );
   }
   return { Terminal };
 });
@@ -38,6 +45,8 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   terminalProps.length = 0;
+  localStorage.clear();
+  document.documentElement.classList.remove(DARK_THEME_CLASS);
 });
 
 describe('AgentPage', () => {
@@ -171,6 +180,27 @@ describe('AgentPage', () => {
       { agentId: AGENT_OWNED.id, label: 'demo', onTitleChange: expect.any(Function) },
     ]);
     expect(screen.queryByText('The agent is not running')).not.toBeInTheDocument();
+    // #260 — the provider above the routed page hands the terminal the
+    // applied theme (light by default here).
+    expect(screen.getByTestId('mock-terminal')).toHaveAttribute('data-theme', 'light');
+  });
+
+  it('a stored dark theme reaches a terminal rendered under App', async () => {
+    localStorage.setItem(THEME_STORAGE_KEY, 'dark');
+    const summary = { ...toSummary(AGENT_OWNED), status: 'running' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    const terminal = await screen.findByTestId('mock-terminal');
+    // React-level half of the dark deep-link requirement: the provider is
+    // above the routed page, and the class is applied before paint.
+    expect(terminal).toHaveAttribute('data-theme', 'dark');
+    expect(document.documentElement.classList.contains(DARK_THEME_CLASS)).toBe(true);
   });
 
   it('the Terminal tab EmptyState tracks the live status for starting/stopping/error', async () => {
@@ -660,5 +690,281 @@ describe('AgentPage presence (#203)', () => {
       localStorage.getItem('agents-jukebox-presence-viewed-user-1') ?? '{}',
     ) as Record<string, number>;
     expect(viewed[AGENT_OWNED.id]).toBeGreaterThan(0);
+  });
+});
+
+// #187 — the polling store is the authority on existence and name/role: an
+// agent deleted (or a share revoked) must not keep rendering a usable page.
+// One detail re-read per store transition, never one per 5 s poll.
+describe('AgentPage store truth (#187)', () => {
+  const detailGets = (calls: ReadonlyArray<readonly unknown[]>, id: string) =>
+    calls.filter(([url]) => String(url) === `/api/agents/${id}`).length;
+  // The store lands its first poll before the page's `ready` view can prove
+  // it: a list summary `running` mounts the (mocked) terminal, which is the
+  // store-derived signal these cases wait on.
+  const runningSummary = { ...toSummary(AGENT_OWNED), status: 'running' as const };
+
+  it('an id missing from the loaded store re-probes the detail once, not once per poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const mock = stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        // Beyond the #183 cap: the id is legitimately absent from the list,
+        // so the probe must not be gated on `truncated`.
+        'GET /api/agents': { status: 200, body: { agents: [], total: 1, truncated: true } },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    // One mount fetch plus exactly one probe.
+    await vi.waitFor(() => expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 2);
+    });
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+    // A 200 probe never blanks the page.
+    expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+  });
+
+  it('a 404 on the re-probe shows "Agent not found"', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const handlers = authenticatedApi(undefined, {
+      [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [runningSummary], total: 1, truncated: false },
+      },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByTestId('mock-terminal');
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(1); // in sync: nothing to probe
+
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [], total: 0, truncated: false },
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}`] = {
+      status: 404,
+      body: { error: { code: 'agent_not_found', message: 'gone' } },
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(await screen.findByText('Agent not found')).toBeInTheDocument();
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+    // No lifecycle action, no Configuration/Sharing tab on a dead agent.
+    expect(screen.queryByRole('button', { name: /^Start/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Stop/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Configuration' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
+  });
+
+  it("the store's name change refreshes the detail", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const handlers = authenticatedApi(undefined, {
+      [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [runningSummary], total: 1, truncated: false },
+      },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByTestId('mock-terminal');
+    expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(1); // in sync: no probe
+
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: {
+        agents: [{ ...runningSummary, name: 'renamed' }],
+        total: 1,
+        truncated: false,
+      },
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}`] = {
+      status: 200,
+      body: { ...AGENT_OWNED, name: 'renamed' },
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(await screen.findByRole('heading', { name: 'renamed', level: 2 })).toBeInTheDocument();
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+
+    // The refreshed detail now matches the store: later polls probe nothing.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+  });
+
+  it("the store's role change refreshes the detail", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const handlers = authenticatedApi(undefined, {
+      [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [runningSummary], total: 1, truncated: false },
+      },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByTestId('mock-terminal');
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: {
+        agents: [{ ...runningSummary, role: 'shared' as const }],
+        total: 1,
+        truncated: false,
+      },
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}`] = {
+      status: 200,
+      body: { ...AGENT_OWNED, role: 'shared' as const },
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(await screen.findByText('Shared with you')).toBeInTheDocument();
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
+  });
+
+  it('a transient store error keeps the loaded page and re-probes nothing', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const handlers = authenticatedApi(undefined, {
+      [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [runningSummary], total: 1, truncated: false },
+      },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByTestId('mock-terminal');
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(1);
+
+    handlers['GET /api/agents'] = {
+      status: 500,
+      body: { error: { code: 'internal', message: 'db down' } },
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 2);
+    });
+    // The errored store neither probes nor blanks the usable page.
+    expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(1);
+
+    // The list recovers without the id: the probe re-arms exactly once.
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [], total: 0, truncated: false },
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}`] = {
+      status: 404,
+      body: { error: { code: 'agent_not_found', message: 'gone' } },
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    expect(await screen.findByText('Agent not found')).toBeInTheDocument();
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+  });
+
+  it('a failed probe never blanks a loaded page', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const handlers = authenticatedApi(undefined, {
+      [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      'GET /api/agents': {
+        status: 200,
+        body: { agents: [runningSummary], total: 1, truncated: false },
+      },
+    });
+    const mock = stubApi(handlers);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByTestId('mock-terminal');
+
+    // The id drops out of the list and the probe's own read fails with a
+    // non-404: the page must stay exactly as it was (no error view, no
+    // toast, no retry loop).
+    handlers['GET /api/agents'] = {
+      status: 200,
+      body: { agents: [], total: 0, truncated: false },
+    };
+    handlers[`GET /api/agents/${AGENT_OWNED.id}`] = {
+      status: 502,
+      body: { error: { code: 'gateway_unavailable', message: 'boom' } },
+    };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    });
+    await vi.waitFor(() => expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2));
+    expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(screen.queryByText('Could not load the agent')).not.toBeInTheDocument();
+    // Exactly one attempt: the deps do not move until the next transition.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 2);
+    });
+    expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
+  });
+});
+
+describe('AgentPage — #113 Open app', () => {
+  const APP_PATH = `/apps/${AGENT_OWNED.id}/`;
+
+  async function renderDetail(over: Record<string, unknown>): Promise<void> {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: {
+          status: 200,
+          body: { ...AGENT_OWNED, ...over },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+  }
+
+  function openLink(): HTMLElement {
+    const anchor = screen.getByText('Open app').closest('a');
+    if (anchor === null) {
+      throw new Error('the Open app label is not inside an anchor');
+    }
+    return anchor;
+  }
+
+  it.each([
+    ['absent', {}],
+    ['null', { appPath: null }],
+  ] as const)('is hidden when appPath is %s', async (_label, over) => {
+    await renderDetail(over);
+    expect(screen.queryByText('Open app')).not.toBeInTheDocument();
+  });
+
+  it('a running agent renders the server path in a new noopener tab', async () => {
+    await renderDetail({ status: 'running', appPath: APP_PATH });
+    const link = openLink();
+    expect(link).toHaveAttribute('href', APP_PATH);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('a not-running agent is aria-disabled with the start-the-agent tooltip', async () => {
+    await renderDetail({ status: 'off', appPath: APP_PATH });
+    const link = openLink();
+    expect(link).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.mouseEnter(link);
+    const tooltip = await screen.findByRole('tooltip');
+    expect(tooltip).toHaveTextContent('Start the agent to open its app.');
   });
 });

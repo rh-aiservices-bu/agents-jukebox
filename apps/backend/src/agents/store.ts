@@ -3,6 +3,7 @@ import type {
   AgentConfig,
   AgentShare,
   ApprovedNetworkRule,
+  KeptVolume,
   UpdateAgentConfigRequest,
 } from '@agents-jukebox/shared';
 import type { TransactionalDb } from '../db/connection.js';
@@ -10,35 +11,48 @@ import {
   type AgentPatch,
   type AgentPrincipal,
   type AgentWithShares,
+  type ApprovedRuleRowDetail,
   type ApprovedRuleRowInput,
   bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
+  countAgentsByOwner,
   countAllAgents,
+  countKeptVolumes,
   countVisibleAgents,
   createAgent,
   createAgentWithinLimit,
   createAgentWithSharedVolume,
   deleteAgent,
+  deleteApprovedNetworkRules,
+  deleteKeptVolume,
   getAgentConfig,
   getAgentStatus,
   getAgentWithShares,
+  getKeptVolume,
   getPolicyOverride,
+  listAgentsByOwner,
   listAllAgents,
+  listAllKeptVolumes,
   listApprovedNetworkRules,
   listApprovedRuleAudit,
+  listApprovedRuleRows,
+  listKeptVolumes,
   listOwnedAgents,
   listVisibleAgents,
   markAgentConfigApplied,
   type PolicyOverrideRow,
   putPolicyOverride,
+  type RecordKeptVolumeInput,
   recordApprovedNetworkRule,
+  recordKeptVolume,
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
   stampAgentUpdatedAt,
   updateAgent,
 } from '../db/index.js';
+import type { MarkConfigAppliedResult } from '../db/stores/agent-config-store.js';
 import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 
 // The agent API's view of the store (#78): bound to a Queryable in
@@ -50,6 +64,10 @@ export interface AgentStore {
   // the SAME visibility predicate as the list methods above.
   countVisibleAgents(principal: AgentPrincipal): Promise<number>;
   countAllAgents(): Promise<number>;
+  // #195 — one owner's rows for the admin `?owner=<sub>` filter and its
+  // paired count: the SAME predicate as each other.
+  listAgentsByOwner(ownerSub: string, limit?: number): Promise<Agent[]>;
+  countAgentsByOwner(ownerSub: string): Promise<number>;
   // #94 — one owner's rows (the running-cap count and the GET /api/quotas
   // usage): ownership, not the caller's visibility set.
   listOwnedAgents(ownerSub: string): Promise<Agent[]>;
@@ -63,10 +81,24 @@ export interface AgentStore {
   // FOR SHARE read gives); a private-mode create is the plain INSERT.
   // Throws SharedVolumeRegistryMissingError when the row vanished.
   createAgentWithSharedVolume(input: CreateAgentInput): Promise<Agent>;
-  updateAgent(id: string, patch: AgentPatch): Promise<Agent | undefined>;
+  // #133 — owner-scoped writes: the expected owner (`lookup.agent.ownerSub`)
+  // is required, so a caller cannot forget it. A row whose owner_sub no
+  // longer matches answers the same 404 as a vanished row.
+  updateAgent(id: string, patch: AgentPatch, ownerSub: string): Promise<Agent | undefined>;
   // #80 D6: recreate's generation bump.
   bumpGeneration(id: string): Promise<Agent | undefined>;
-  deleteAgent(id: string): Promise<boolean>;
+  deleteAgent(id: string, ownerSub: string): Promise<boolean>;
+  // #143 — the kept-volume ledger. The preflight count and the post-orphan
+  // insert live inside the DELETE handler's lock; the list/purge routes read
+  // the same six methods. No FK ties a row to the agent it describes.
+  // `excludePvcName` is the DELETE preflight's own-agent exemption: the row a
+  // failed attempt wrote for this agent's PVC must not wedge its retry.
+  countKeptVolumes(ownerSub: string, excludePvcName?: string): Promise<number>;
+  recordKeptVolume(input: RecordKeptVolumeInput): Promise<void>;
+  listKeptVolumes(ownerSub: string, limit: number): Promise<KeptVolume[]>;
+  listAllKeptVolumes(limit: number): Promise<KeptVolume[]>;
+  getKeptVolume(pvcName: string): Promise<KeptVolume | undefined>;
+  deleteKeptVolume(pvcName: string): Promise<boolean>;
   // #224 — the lifecycle-attempt stamp (start/stop/recreate/delete, success and
   // failure); undefined = no such row (the caller never creates one).
   stampUpdatedAt(id: string): Promise<Agent | undefined>;
@@ -74,6 +106,7 @@ export interface AgentStore {
     agentId: string,
     grants: readonly ShareGrant[],
     grantedBy: string,
+    ownerSub: string,
   ): Promise<AgentShare[]>;
   // #85: one row per agent; a missing row reads as the empty config (version 0).
   getConfig(id: string): Promise<AgentConfig>;
@@ -85,13 +118,25 @@ export interface AgentStore {
   // The #87 credential routes and the PUT-config failure paths call this; always bumps.
   bumpConfigVersion(id: string): Promise<AgentConfig | undefined>;
   // #86/#88's composer calls this after a successful gateway create; #85 ships it unwired.
-  markConfigApplied(id: string, generation: number): Promise<AgentConfig | undefined>;
+  // #169: stamps only the version the caller composed — {applied:false} = the
+  // stored version moved, nothing written.
+  markConfigApplied(
+    id: string,
+    generation: number,
+    composedVersion: number,
+  ): Promise<MarkConfigAppliedResult | undefined>;
   // #111 — the approved pending-rule rows: read at the three composition
   // sites (create compose, effective-policy report, PUT live apply) and
   // written after the gateway confirms an approval. Approvals are NOT an
   // agent_config write — no bumpConfigVersion call is added.
   listApprovedNetworkRules(agentId: string): Promise<ApprovedNetworkRule[]>;
   recordApprovedNetworkRule(input: ApprovedRuleRowInput): Promise<void>;
+  // #193 — the chunk-scoped row read (the show route renders it) and the
+  // revoke's delete (every chunk row for one host:port). The composer keeps
+  // reading the merged view above; recomposition after the revoke is the
+  // unchanged `listApprovedNetworkRules` path.
+  listApprovedRuleRows(agentId: string): Promise<ApprovedRuleRowDetail[]>;
+  deleteApprovedNetworkRules(agentId: string, host: string, port: number): Promise<number>;
   // #93 — the approved-rule audit rows (the panel's WHO half): one entry
   // per approval, oldest first. Read-only; no gateway involvement.
   listApprovedRuleAudit(
@@ -114,26 +159,39 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     listAllAgents: (limit) => listAllAgents(db, limit),
     countVisibleAgents: (principal) => countVisibleAgents(db, principal),
     countAllAgents: () => countAllAgents(db),
+    listAgentsByOwner: (ownerSub, limit) => listAgentsByOwner(db, ownerSub, limit),
+    countAgentsByOwner: (ownerSub) => countAgentsByOwner(db, ownerSub),
     listOwnedAgents: (ownerSub) => listOwnedAgents(db, ownerSub),
     getAgentWithShares: (id) => getAgentWithShares(db, id),
     createAgent: (input) => createAgent(db, input),
     createAgentWithinLimit: (input, maxOwnedAgents) =>
       createAgentWithinLimit(db, input, maxOwnedAgents),
     createAgentWithSharedVolume: (input) => createAgentWithSharedVolume(db, input),
-    updateAgent: (id, patch) => updateAgent(db, id, patch),
+    updateAgent: (id, patch, ownerSub) => updateAgent(db, id, patch, ownerSub),
     bumpGeneration: (id) => bumpAgentGeneration(db, id),
-    deleteAgent: (id) => deleteAgent(db, id),
+    deleteAgent: (id, ownerSub) => deleteAgent(db, id, ownerSub),
+    countKeptVolumes: (ownerSub, excludePvcName) => countKeptVolumes(db, ownerSub, excludePvcName),
+    recordKeptVolume: (input) => recordKeptVolume(db, input),
+    listKeptVolumes: (ownerSub, limit) => listKeptVolumes(db, ownerSub, limit),
+    listAllKeptVolumes: (limit) => listAllKeptVolumes(db, limit),
+    getKeptVolume: (pvcName) => getKeptVolume(db, pvcName),
+    deleteKeptVolume: (pvcName) => deleteKeptVolume(db, pvcName),
     stampUpdatedAt: (id) => stampAgentUpdatedAt(db, id),
-    replaceShares: (agentId, grants, grantedBy) => replaceShares(db, agentId, grants, grantedBy),
+    replaceShares: (agentId, grants, grantedBy, ownerSub) =>
+      replaceShares(db, agentId, grants, grantedBy, ownerSub),
     getConfig: (id) => getAgentConfig(db, id),
     replaceConfig: (id, input) => replaceAgentConfig(db, id, input),
     // #201 — the presence tier read (the collector writes through the
     // db-store functions directly).
     getAgentStatus: (id) => getAgentStatus(db, id),
     bumpConfigVersion: (id) => bumpAgentConfigVersion(db, id),
-    markConfigApplied: (id, generation) => markAgentConfigApplied(db, id, generation),
+    markConfigApplied: (id, generation, composedVersion) =>
+      markAgentConfigApplied(db, id, generation, composedVersion),
     listApprovedNetworkRules: (agentId) => listApprovedNetworkRules(db, agentId),
     recordApprovedNetworkRule: (input) => recordApprovedNetworkRule(db, input),
+    listApprovedRuleRows: (agentId) => listApprovedRuleRows(db, agentId),
+    deleteApprovedNetworkRules: (agentId, host, port) =>
+      deleteApprovedNetworkRules(db, agentId, host, port),
     listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
     getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
     putPolicyOverride: (input) => putPolicyOverride(db, input),

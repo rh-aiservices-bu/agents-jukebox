@@ -40,6 +40,7 @@ import { refresh } from '../lib/agentStore';
 import { validateEnvName, validateEnvValue } from '../lib/agentValidation';
 import { ApiError } from '../lib/api';
 import { AgentAllowedHostsSection } from './AgentAllowedHostsSection';
+import { AgentApprovedRulesSection } from './AgentApprovedRulesSection';
 import { AgentCredentialsSection } from './AgentCredentialsSection';
 import { type AgentEnvRow, AgentEnvSection } from './AgentEnvSection';
 import { AgentSharedProvidersSection } from './AgentSharedProvidersSection';
@@ -299,6 +300,19 @@ export function AgentConfigTab({ agent, status, canManage, isAdmin }: AgentConfi
         effectiveHosts={policy?.network.hosts}
         policyError={policyError}
         canManage={canManage}
+      />
+      {/* #193 — the approved rules sit beside "Added by you": what the
+          gateway approved, who approved it and when, with the owner/admin
+          Revoke. A revoke recomposes + live-applies server-side, so both
+          refreshers run (`saved` for the restart banner, the policy for the
+          provenance labels). */}
+      <AgentApprovedRulesSection
+        agentId={agent.id}
+        canManage={canManage}
+        effectiveHosts={policy?.network.hosts}
+        policyError={policyError}
+        onChanged={() => void refreshSavedConfig()}
+        onPolicyChanged={() => setPolicyReloadKey((k) => k + 1)}
       />
       <AgentEnvSection
         envRows={draftEnvRows}

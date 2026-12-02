@@ -2,7 +2,13 @@
 // db/stores/agent-store.ts closely enough for route tests to run without a
 // database. Access resolution reuses the real `resolveAgentAccess`, so the
 // matching logic under test is the production one, not a reimplementation.
-import type { Agent, AgentShare, AgentStatus, NetworkPolicyRule } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentShare,
+  AgentStatus,
+  KeptVolume,
+  NetworkPolicyRule,
+} from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN, agentSandboxName, normalizeAgentHost } from '@agents-jukebox/shared';
 import type { AgentLimits } from '../../agents/limits.js';
 import {
@@ -30,21 +36,24 @@ import {
 } from '../../db/index.js';
 import type { SandboxSummary } from '../../gateway/client.js';
 
-// #139: a cap of 0 disables the per-user limit; most existing tests do
-// not exercise the cap and pass this explicitly.
-export const NO_AGENT_LIMIT: AgentLimits = { maxAgentsPerUser: 0 };
+// #139/#143: a cap of 0 disables the per-user limit; most existing tests do
+// not exercise the caps and pass this explicitly.
+export const NO_AGENT_LIMIT: AgentLimits = {
+  maxAgentsPerUser: 0,
+  maxKeptVolumesPerUser: 0,
+};
 
 export const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
 export const SHARED_USER: SessionClaims = { sub: 'shared-sub', username: 'shared', groups: [] };
 export const GROUP_MEMBER: SessionClaims = {
   sub: 'member-sub',
   username: 'member',
-  groups: ['team-a'],
+  groups: ['/team-a'],
 };
 export const STRANGER: SessionClaims = {
   sub: 'stranger-sub',
   username: 'stranger',
-  groups: ['team-b'],
+  groups: ['/team-b'],
 };
 
 interface StoredAgent {
@@ -60,6 +69,12 @@ function sortShares(shares: AgentShare[]): AgentShare[] {
   return [...shares].sort((a, b) => (shareSortKey(a) < shareSortKey(b) ? -1 : 1));
 }
 
+export interface MemoryAgentStore extends AgentStore {
+  /** #143 — the kept-volume ledger rows, keyed by `pvc_name` (the SQL
+   *  primary key). Seeded by tests to arrange a bound. */
+  readonly keptVolumes: Map<string, KeptVolume>;
+}
+
 export function createMemoryAgentStore(opts?: {
   knownOwners?: readonly string[];
   // #80: the next createAgent/createAgentWithinLimit call throws
@@ -70,7 +85,12 @@ export function createMemoryAgentStore(opts?: {
   // sharedVolumeName matches throws SharedVolumeRegistryMissingError —
   // the memory mirror of the FOR SHARE read's zero-row outcome.
   failCreateSharedVolume?: string;
-}): AgentStore {
+  // #143 — the next recordKeptVolume call rejects once (then resets): the
+  // ledger-insert-failure convergence case (500, agent intact, retry works).
+  failRecordKeptVolumeOnce?: boolean;
+  // #143 — every countKeptVolumes call rejects: the fail-closed preflight.
+  failCountKeptVolumes?: boolean;
+}): MemoryAgentStore {
   // #85: one config row per agent, mirroring the agent_config table.
   const configById = new Map<
     string,
@@ -211,8 +231,27 @@ export function createMemoryAgentStore(opts?: {
     }
     return result;
   };
+  // #195/#94 — the owner predicate shared by `listOwnedAgents` and the #195
+  // list/count pair: rows by owner_sub, insertion order (= created_at, id).
+  const ownedBy = (ownerSub: string): Agent[] => {
+    const result: Agent[] = [];
+    for (const id of insertionOrder) {
+      const stored = byId.get(id);
+      if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
+        result.push({ ...stored.agent });
+      }
+    }
+    return result;
+  };
+
+  // #143 — the kept-volume ledger, mirroring `agent_kept_volumes`: keyed by
+  // `pvc_name` (the primary key), no FK semantics (never cascaded by
+  // deleteAgent), owner-filtered reads and kept_at ordering.
+  const keptVolumes = new Map<string, KeptVolume>();
+  let failRecordKeptVolumeOnce = opts?.failRecordKeptVolumeOnce ?? false;
 
   return {
+    keptVolumes,
     async listVisibleAgents(principal, limit) {
       const result = visibleTo(principal);
       return limit === undefined ? result : result.slice(0, limit);
@@ -234,14 +273,16 @@ export function createMemoryAgentStore(opts?: {
 
     // #94 — mirrors `listOwnedAgents`'s SQL: rows by owner_sub, same order.
     async listOwnedAgents(ownerSub) {
-      const result: Agent[] = [];
-      for (const id of insertionOrder) {
-        const stored = byId.get(id);
-        if (stored !== undefined && stored.agent.ownerSub === ownerSub) {
-          result.push({ ...stored.agent });
-        }
-      }
-      return result;
+      return ownedBy(ownerSub);
+    },
+
+    async listAgentsByOwner(ownerSub, limit) {
+      const result = ownedBy(ownerSub);
+      return limit === undefined ? result : result.slice(0, limit);
+    },
+
+    async countAgentsByOwner(ownerSub) {
+      return ownedBy(ownerSub).length;
     },
 
     async getAgentWithShares(id) {
@@ -285,12 +326,12 @@ export function createMemoryAgentStore(opts?: {
       return createAgentImpl(input);
     },
 
-    async updateAgent(id, patch) {
+    async updateAgent(id, patch, ownerSub) {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
       }
       const stored = byId.get(id);
-      if (stored === undefined) {
+      if (stored === undefined || stored.agent.ownerSub !== ownerSub) {
         return undefined;
       }
       if (patch.name === undefined && patch.description === undefined) {
@@ -324,8 +365,12 @@ export function createMemoryAgentStore(opts?: {
       return { ...stored.agent };
     },
 
-    async deleteAgent(id) {
+    async deleteAgent(id, ownerSub) {
       if (!AGENT_ID_PATTERN.test(id)) {
+        return false;
+      }
+      const stored = byId.get(id);
+      if (stored === undefined || stored.agent.ownerSub !== ownerSub) {
         return false;
       }
       const existed = byId.delete(id);
@@ -333,11 +378,75 @@ export function createMemoryAgentStore(opts?: {
       configById.delete(id);
       // #201: the agent_status FK CASCADE mirror.
       agentStatusById.delete(id);
+      // #148 — mirrors the row-scoped unique sandbox_name: the row (and
+      // therefore its name) is gone, so a re-insert may reuse it. The one
+      // map a delete must NOT free is #143's kept-volume ledger below
+      // (that row deliberately outlives the agent).
+      bySandboxName.delete(stored.agent.sandboxName);
       if (existed) {
         const idx = insertionOrder.indexOf(id);
         if (idx !== -1) insertionOrder.splice(idx, 1);
       }
       return existed;
+    },
+
+    // #143 — the kept-volume ledger (mirrors kept-volume-store.ts).
+    // `record` inserts only if the pvc_name is absent (ON CONFLICT DO
+    // NOTHING) and stamps `nextTimestamp()`; reads return copies.
+    async countKeptVolumes(ownerSub, excludePvcName) {
+      if (opts?.failCountKeptVolumes === true) {
+        throw new Error('fake countKeptVolumes failure');
+      }
+      let n = 0;
+      for (const row of keptVolumes.values()) {
+        if (row.ownerSub === ownerSub && row.pvcName !== excludePvcName) n += 1;
+      }
+      return n;
+    },
+
+    async recordKeptVolume(input) {
+      if (failRecordKeptVolumeOnce) {
+        failRecordKeptVolumeOnce = false;
+        throw new Error('fake recordKeptVolume failure');
+      }
+      if (keptVolumes.has(input.pvcName)) {
+        return; // ON CONFLICT (pvc_name) DO NOTHING
+      }
+      keptVolumes.set(input.pvcName, {
+        pvcName: input.pvcName,
+        ownerSub: input.ownerSub,
+        agentId: input.agentId,
+        agentName: input.agentName,
+        keptAt: nextTimestamp(),
+      });
+    },
+
+    async listKeptVolumes(ownerSub, limit) {
+      return [...keptVolumes.values()]
+        .filter((row) => row.ownerSub === ownerSub)
+        .sort((a, b) =>
+          a.keptAt === b.keptAt ? (a.pvcName < b.pvcName ? -1 : 1) : a.keptAt < b.keptAt ? 1 : -1,
+        )
+        .slice(0, limit)
+        .map((row) => ({ ...row }));
+    },
+
+    async listAllKeptVolumes(limit) {
+      return [...keptVolumes.values()]
+        .sort((a, b) =>
+          a.keptAt === b.keptAt ? (a.pvcName < b.pvcName ? -1 : 1) : a.keptAt < b.keptAt ? 1 : -1,
+        )
+        .slice(0, limit)
+        .map((row) => ({ ...row }));
+    },
+
+    async getKeptVolume(pvcName) {
+      const row = keptVolumes.get(pvcName);
+      return row === undefined ? undefined : { ...row };
+    },
+
+    async deleteKeptVolume(pvcName) {
+      return keptVolumes.delete(pvcName);
     },
 
     // #224 — the lifecycle-attempt stamp (mirrors stampAgentUpdatedAt's SQL):
@@ -354,15 +463,12 @@ export function createMemoryAgentStore(opts?: {
       return { ...stored.agent };
     },
 
-    async replaceShares(agentId, grants, grantedBy) {
+    async replaceShares(agentId, grants, grantedBy, ownerSub) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         throw new Error('replaceShares: invalid agent id');
       }
       const stored = byId.get(agentId);
-      if (stored === undefined) {
-        if (grants.length === 0) {
-          return [];
-        }
+      if (stored === undefined || stored.agent.ownerSub !== ownerSub) {
         throw new AgentNotFoundError();
       }
       const wanted = new Map<
@@ -470,7 +576,9 @@ export function createMemoryAgentStore(opts?: {
       row.updatedAt = nextTimestamp();
       return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
     },
-    async markConfigApplied(id, generation) {
+    // #169 — mirrors the store's compare-and-set: stamps only the version
+    // the caller composed; a moved version writes nothing.
+    async markConfigApplied(id, generation, composedVersion) {
       if (!AGENT_ID_PATTERN.test(id)) {
         return undefined;
       }
@@ -487,11 +595,20 @@ export function createMemoryAgentStore(opts?: {
           updatedAt: nextTimestamp(),
         };
         configById.set(id, created);
-        return { ...created, restartRequired: false };
+        if (composedVersion === 0) {
+          return { applied: true, config: { ...created, restartRequired: false } };
+        }
+        return { applied: false };
       }
-      row.appliedConfigVersion = row.configVersion;
+      if (row.configVersion !== composedVersion) {
+        return { applied: false }; // nothing written — the WHERE mirror
+      }
+      row.appliedConfigVersion = composedVersion;
       row.appliedGeneration = generation;
-      return { ...row, restartRequired: row.configVersion > row.appliedConfigVersion };
+      return {
+        applied: true,
+        config: { ...row, restartRequired: row.configVersion > row.appliedConfigVersion },
+      };
     },
     // #111: mirrors the agent_approved_rules table — one row per (agent,
     // chunk, host, port), recorded after the gateway confirms an approval;
@@ -587,6 +704,41 @@ export function createMemoryAgentStore(opts?: {
         });
       }
       approvedRulesByAgent.set(input.agentId, rows);
+    },
+    // #193 — the chunk-scoped read, ordered like the SQL statement
+    // (host, port, approved_at); every row carries its own approver.
+    async listApprovedRuleRows(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return [];
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      return [...rows]
+        .sort((a, b) => {
+          if (a.host !== b.host) return a.host < b.host ? -1 : 1;
+          if (a.port !== b.port) return a.port - b.port;
+          if (a.approvedAt === b.approvedAt) return 0;
+          return a.approvedAt < b.approvedAt ? -1 : 1;
+        })
+        .map((row) => ({
+          chunkId: row.chunkId,
+          ruleName: row.ruleName,
+          host: row.host,
+          port: row.port,
+          binaries: [...row.binaries],
+          origin: row.origin,
+          approvedBy: row.approvedBy,
+          approvedAt: row.approvedAt,
+        }));
+    },
+    // #193 — every chunk row for one endpoint; returns the count removed.
+    async deleteApprovedNetworkRules(agentId, host, port) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return 0;
+      }
+      const rows = approvedRulesByAgent.get(agentId) ?? [];
+      const remaining = rows.filter((row) => !(row.host === host && row.port === port));
+      approvedRulesByAgent.set(agentId, remaining);
+      return rows.length - remaining.length;
     },
     // #93 — mirrors the agent_policy_overrides table: one row per agent.
     async getPolicyOverride(agentId) {
@@ -921,8 +1073,9 @@ export async function seedAgentFixture(
     agentA.id,
     [
       { principalType: 'user', principal: SHARED_USER.sub },
-      { principalType: 'group', principal: 'team-a' },
+      { principalType: 'group', principal: '/team-a' },
     ],
+    OWNER.sub,
     OWNER.sub,
   );
   const agentB = await store.createAgent({

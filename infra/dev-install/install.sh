@@ -29,8 +29,9 @@
 # Secret rules (ADR-014): no secret value is ever a script argument,
 # ever printed to stdout/stderr, ever written to a file this repo tracks,
 # and never lands in $TMPD or shell history. The Keycloak admin password,
-# the gateway client secret, and the generated console/PG secrets all flow
-# by pipe, /dev/stdin or process substitution only. The secrets this
+# the gateway client secret, the generated console/PG secrets and the
+# flag-gated console OIDC client secret all flow by pipe, /dev/stdin or
+# process substitution only. The secrets this
 # recipe persists to disk — the generated test-user passwords, one per
 # TEST_USER/TEST_USERS_NONADMIN username — go to 0600 files under
 # logs/credentials/dev-install/ (gitignored); only their paths are ever

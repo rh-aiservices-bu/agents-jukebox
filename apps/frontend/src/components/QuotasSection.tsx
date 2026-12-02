@@ -1,10 +1,11 @@
 /**
- * Quotas section (#94, 10.5) — the Administration page's second content
- * block, under #90's harness catalog: the two DB-backed per-user limits
- * (max agents, max running agents) with a Save that PUTs the changed values.
- * PatternFly 6 only (`pf-v6-` classes, `--pf-t--` tokens — ADR-013); the
- * backend's `requireAdmin` is the gate, this form is the surface. `0` means
- * "no limit" for both fields (the `AgentLimits` semantics).
+ * Quotas section (#94, 10.5; #143) — the Administration page's second content
+ * block, under #90's harness catalog: the three DB-backed per-user limits
+ * (max agents, max running agents, max kept volumes) with a Save that PUTs
+ * the changed values. PatternFly 6 only (`pf-v6-` classes, `--pf-t--`
+ * tokens — ADR-013); the backend's `requireAdmin` is the gate, this form is
+ * the surface. `0` means "no limit" for all three fields (the `AgentLimits`
+ * semantics).
  */
 import {
   isValidQuotaValue,
@@ -34,6 +35,10 @@ import { ApiError } from '../lib/api';
 
 const LIMIT_HELPER = '0 means no limit.';
 
+/** #189 — the admin never sees a raw validator string: the save's failure
+ *  copy is ours (the server detail names fields and bounds, not a remedy). */
+const QUOTA_SAVE_FAILED = 'The quotas could not be saved. Check the values and try again.';
+
 /** A non-negative integer as typed within the shared bound (review r1 low:
  *  the same `isValidQuotaValue` the backend enforces, so `10001` is refused
  *  in the form rather than only by the 400 toast); `''` is invalid. */
@@ -54,6 +59,7 @@ export function QuotasSection() {
   const [loadError, setLoadError] = useState<string | undefined>(undefined);
   const [maxAgents, setMaxAgents] = useState('');
   const [maxRunning, setMaxRunning] = useState('');
+  const [maxKept, setMaxKept] = useState('');
   const [saving, setSaving] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -67,6 +73,7 @@ export function QuotasSection() {
         setUsage(next);
         setMaxAgents(String(next.maxAgentsPerUser));
         setMaxRunning(String(next.maxRunningAgentsPerUser));
+        setMaxKept(String(next.maxKeptVolumesPerUser));
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -79,21 +86,28 @@ export function QuotasSection() {
 
   const maxAgentsValid = parseQuotaInput(maxAgents) !== undefined;
   const maxRunningValid = parseQuotaInput(maxRunning) !== undefined;
+  const maxKeptValid = parseQuotaInput(maxKept) !== undefined;
   const dirty =
     usage !== undefined &&
     (maxAgents !== String(usage.maxAgentsPerUser) ||
-      maxRunning !== String(usage.maxRunningAgentsPerUser));
+      maxRunning !== String(usage.maxRunningAgentsPerUser) ||
+      maxKept !== String(usage.maxKeptVolumesPerUser));
 
   async function save(): Promise<void> {
-    if (usage === undefined || !maxAgentsValid || !maxRunningValid || !dirty) {
+    if (usage === undefined || !maxAgentsValid || !maxRunningValid || !maxKeptValid || !dirty) {
       return;
     }
     // Only the changed fields: the backend's upsert keeps the stored value
     // for an absent one (the partial-patch contract).
-    const patch: { maxAgentsPerUser?: number; maxRunningAgentsPerUser?: number } = {};
+    const patch: {
+      maxAgentsPerUser?: number;
+      maxRunningAgentsPerUser?: number;
+      maxKeptVolumesPerUser?: number;
+    } = {};
     const nextAgents = parseQuotaInput(maxAgents);
     const nextRunning = parseQuotaInput(maxRunning);
-    if (nextAgents === undefined || nextRunning === undefined) {
+    const nextKept = parseQuotaInput(maxKept);
+    if (nextAgents === undefined || nextRunning === undefined || nextKept === undefined) {
       return;
     }
     if (nextAgents !== usage.maxAgentsPerUser) {
@@ -102,19 +116,24 @@ export function QuotasSection() {
     if (nextRunning !== usage.maxRunningAgentsPerUser) {
       patch.maxRunningAgentsPerUser = nextRunning;
     }
+    if (nextKept !== usage.maxKeptVolumesPerUser) {
+      patch.maxKeptVolumesPerUser = nextKept;
+    }
     setSaving(true);
     try {
       const saved: QuotasSettings = await updateQuotas(patch);
       setUsage((prev) => (prev === undefined ? prev : { ...prev, ...saved }));
       setMaxAgents(String(saved.maxAgentsPerUser));
       setMaxRunning(String(saved.maxRunningAgentsPerUser));
+      setMaxKept(String(saved.maxKeptVolumesPerUser));
       addNotification({ variant: 'success', title: 'Quotas saved' });
     } catch (err) {
-      addNotification({
-        variant: 'danger',
-        title: err instanceof ApiError ? err.message : 'The quotas could not be saved.',
-      });
-      setReloadKey((k) => k + 1);
+      // #189 (Decision 2026-11-26) — a failed save keeps the draft: bumping
+      // `reloadKey` here re-seeded the inputs from the server and threw away
+      // what the admin had typed. The toast carries the fixed sentence, not
+      // `err.message`; the code stays available to the console (never silent).
+      console.warn('quota save failed', err instanceof ApiError ? err.code : 'unexpected');
+      addNotification({ variant: 'danger', title: QUOTA_SAVE_FAILED });
     } finally {
       setSaving(false);
     }
@@ -123,7 +142,7 @@ export function QuotasSection() {
   if (loadError !== undefined) {
     return (
       <Card>
-        <CardTitle>Quotas</CardTitle>
+        <CardTitle component="h3">Quotas</CardTitle>
         <CardBody>
           <Alert variant="danger" isInline isLiveRegion title="Could not load the quotas">
             {loadError}
@@ -141,7 +160,7 @@ export function QuotasSection() {
   if (usage === undefined) {
     return (
       <Card>
-        <CardTitle>Quotas</CardTitle>
+        <CardTitle component="h3">Quotas</CardTitle>
         <CardBody>
           <Spinner aria-label="Loading quotas" />
         </CardBody>
@@ -151,7 +170,7 @@ export function QuotasSection() {
 
   return (
     <Card>
-      <CardTitle>Quotas</CardTitle>
+      <CardTitle component="h3">Quotas</CardTitle>
       <CardBody>
         <Form
           onSubmit={(e) => {
@@ -165,12 +184,16 @@ export function QuotasSection() {
               type="number"
               min={0}
               value={maxAgents}
+              aria-describedby="quota-max-agents-helper"
               validated={maxAgentsValid ? 'default' : 'error'}
               onChange={(_event, value) => setMaxAgents(value)}
             />
             <FormHelperText>
               <HelperText>
-                <HelperTextItem variant={maxAgentsValid ? 'default' : 'error'}>
+                <HelperTextItem
+                  id="quota-max-agents-helper"
+                  variant={maxAgentsValid ? 'default' : 'error'}
+                >
                   {maxAgentsValid
                     ? LIMIT_HELPER
                     : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 means no limit).`}
@@ -184,13 +207,40 @@ export function QuotasSection() {
               type="number"
               min={0}
               value={maxRunning}
+              aria-describedby="quota-max-running-helper"
               validated={maxRunningValid ? 'default' : 'error'}
               onChange={(_event, value) => setMaxRunning(value)}
             />
             <FormHelperText>
               <HelperText>
-                <HelperTextItem variant={maxRunningValid ? 'default' : 'error'}>
+                <HelperTextItem
+                  id="quota-max-running-helper"
+                  variant={maxRunningValid ? 'default' : 'error'}
+                >
                   {maxRunningValid
+                    ? LIMIT_HELPER
+                    : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 means no limit).`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Maximum kept volumes per user" fieldId="quota-max-kept-volumes">
+            <TextInput
+              id="quota-max-kept-volumes"
+              type="number"
+              min={0}
+              value={maxKept}
+              aria-describedby="quota-max-kept-volumes-helper"
+              validated={maxKeptValid ? 'default' : 'error'}
+              onChange={(_event, value) => setMaxKept(value)}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="quota-max-kept-volumes-helper"
+                  variant={maxKeptValid ? 'default' : 'error'}
+                >
+                  {maxKeptValid
                     ? LIMIT_HELPER
                     : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 means no limit).`}
                 </HelperTextItem>
@@ -201,7 +251,7 @@ export function QuotasSection() {
             <Button
               type="submit"
               variant="primary"
-              isDisabled={!dirty || !maxAgentsValid || !maxRunningValid}
+              isDisabled={!dirty || saving || !maxAgentsValid || !maxRunningValid || !maxKeptValid}
               isLoading={saving}
             >
               Save

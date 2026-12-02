@@ -15,7 +15,7 @@ task needs, don't guess.
 | [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | Phase 3 history: the M6–M11 plan, one item per GitHub issue, plus the M10.5 hardening milestone and M12 — Phase 3 closed 2026-11-21 (M11 released 0.4.0) |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
@@ -35,15 +35,23 @@ task needs, don't guess.
    health, readiness (`/api/ready`, #182) and auth, and every `/term`
    upgrade, requires the Keycloak session; backend to gateway uses the
    service credential.
-5. One image per harness, pinned as
-   `quay.io/guimou/<box>:<tag>@sha256:<digest>` (all five are built
-   from the `guimou/ccbox` GitHub repo for now), never bundled into one
-   image.
-6. Secrets never go through `--env` or volume mounts; the Kubernetes
-   driver does not support caller-selected ConfigMap/Secret mounts — do
-   not add them. Shared non-secret env and the derived inference env
-   are injected by the backend into every inline create spec (ADR-006
-   as amended).
+5. One catalog entry per harness key, always digest-pinned
+   (`<registry>/<repo>:<tag>@sha256:<digest>`, e.g.
+   `quay.io/guimou/ccbox:2.1.303-1@sha256:<digest>`); never bundle
+   harnesses into one image. Two keys may share an image; the registry
+   is an administrator's choice — the shipped defaults come from
+   `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
+   GitHub repo for now). A catalog image change is security-sensitive:
+   it is audited (#194) and never shipped unpinned.
+6. Secrets never go through `--env` or volume mounts in a sandbox create
+   spec; the Kubernetes driver does not support caller-selected
+   ConfigMap/Secret mounts for sandboxes — do not add them. This invariant
+   governs the credential channels of SANDBOX create specs: the console's
+   own DB Secret file mount and the PostgreSQL pod's password env are
+   intentional platform wiring (ADR-013), not violations and not
+   precedents for sandbox specs. Shared non-secret env and the derived
+   inference env are injected by the backend into every inline create spec
+   (ADR-006 as amended).
 7. Never push directly to `main` or `dev`; everything goes through PRs.
 8. Authorization is enforced in the backend for every agent operation
    (owner, shared-with, admin). The UI is never the only gate (ADR-011).
@@ -56,6 +64,23 @@ task needs, don't guess.
   (gate commands: `CONTRIBUTING.md` § Quality gate). Live check: a
   Keycloak login, a launch through the API, then `/term` over a
   WebSocket; one sandbox at a time, and no deletes in unattended runs.
+  Any live row that claims network works starts with the **egress
+  preflight** in `docs/architecture/deployment.md` § Sandbox egress
+  (#295): a `connect()` failure there invalidates the row — never record
+  it as passed. (OpenShell 0.1.10 could not serve egress on a node kernel
+  below 6.4; `0.1.11` fixed that and is what `aj-dev` runs since
+  2026-12-01 — a failure now means a real policy/path problem, not the
+  old kernel limit.)
+- Never pipe a test, build or dev command into `head` (or anything
+  else that exits before the command does): send the output to a file
+  under `logs/` and `grep`/`tail` that. The closed pipe leaves the run
+  alive in the background: `pnpm -C apps/frontend test 2>&1 | head -40`
+  passed 8 GB within 10 s of `head` exiting and got two agent
+  containers killed (2026-11-26).
+- A new unsafe `/api` route needs exactly one `auditWrite` event or a
+  documented exemption (`docs/architecture/overview.md` § Audit logging,
+  ADR-015) — `__tests__/audit-coverage.test.ts` fails otherwise. Never put
+  a body, header, token or free text in the line.
 - UI follows the sardeenz pattern (ADR-013): PatternFly 6 only,
   `pf-v6-` classes, `--pf-t--` tokens, no hardcoded colors; port
   sardeenz components rather than inventing new shells.
@@ -65,6 +90,14 @@ task needs, don't guess.
 - Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`) hold
   only that area's specifics; keep this file lean — derivable content
   moves to docs.
+- **Parallel sessions:** sessions sharing this checkout coordinate through
+  `/workspace/logs/session-bus/` — **absolute paths only**, since a
+  worktree's own `logs/` is a different directory. Read
+  [`docs/development/parallel-sessions.md`](docs/development/parallel-sessions.md)
+  before running a heavy gate while another session is active: CPU lock,
+  shared test database, live-cluster lock, message bus, merge claim. The
+  CPU-lock line is restated in every subagent brief. Never merge to `dev`
+  without the owner.
 
 <!-- markdownlint-disable MD025 -- turbo-managed block below, re-added automatically -->
 

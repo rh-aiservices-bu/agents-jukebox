@@ -1,8 +1,10 @@
-import { readFileSync } from 'node:fs';
-import type { IncomingMessage } from 'node:http';
-import { request } from 'node:https';
 import { AGENT_ID_PATTERN, HARNESS_VOLUME_SIZE_PATTERN } from '@agents-jukebox/shared';
 import { positiveIntEnv } from '../config.js';
+import {
+  createKubernetesRequest,
+  KUBERNETES_API_BASE_URL,
+  readServiceAccountNamespace,
+} from '../kube/request.js';
 
 /**
  * Per-agent PVC lifecycle (#79): a `agent-<id>` RWX PersistentVolumeClaim
@@ -10,21 +12,15 @@ import { positiveIntEnv } from '../config.js';
  * answers), deleted on `deleteData=true`, otherwise relabeled orphaned on
  * `deleteData=false`.
  *
- * Zero package dependencies: a `node:https` request, not
- * `@kubernetes/client-node` (the M2 lockfile lesson — no new deps). The
- * Kubernetes REST seam duplicates the shape of `shared-env.ts`'s SA
- * request/namespace plumbing (that module is retired in M8; duplication
- * accepted here rather than coupling the two).
+ * Zero package dependencies: requests and the SA namespace read go through
+ * `kube/request.ts` (`node:https`, not `@kubernetes/client-node` — the
+ * M2 lockfile lesson). This module owns the PVC paths and labels.
  */
 
 export const AGENT_LABEL_KEY = 'agents-jukebox.io/agent';
 export const ORPHANED_LABEL_KEY = 'agents-jukebox.io/orphaned';
 export const ATTACHABLE_LABEL_KEY = 'openshell.ai/sandbox-attachable';
 export const ATTACHABLE_WORKSPACE_LABEL_KEY = 'openshell.ai/sandbox-attachable-workspace';
-
-const SA_CA_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt';
-const SA_TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token';
-const SA_NAMESPACE_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
 
 export interface AgentVolumeConfig {
   // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (the
@@ -71,78 +67,30 @@ export type KubeRequest = (req: {
 }) => Promise<{ status: number; body: string }>;
 
 // The project's ES2022 lib has no es2024.promise typings for
-// Promise.withResolvers (see shared-env.ts) — a typed local equivalent.
-function withResolvers<T>(): {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason?: unknown) => void;
-} {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+// Promise.withResolvers — the client in `kube/request.ts` carries the
+// typed local equivalent for this module's request shape.
+type KubeRequestInit = Parameters<KubeRequest>[0];
 
-function defaultRequest(req: {
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
-  path: string;
-  body?: unknown;
-  contentType?: string;
-}): Promise<{ status: number; body: string }> {
-  const { promise, resolve, reject } = withResolvers<{ status: number; body: string }>();
-  const ca = readFileSync(SA_CA_PATH, 'utf8');
-  const token = readFileSync(SA_TOKEN_PATH, 'utf8');
-  const bodyStr = req.body !== undefined ? JSON.stringify(req.body) : undefined;
-  const httpReq = request(
-    `https://kubernetes.default.svc${req.path}`,
-    {
-      method: req.method,
-      ca,
-      rejectUnauthorized: true,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(bodyStr !== undefined ? { 'Content-Type': req.contentType ?? 'application/json' } : {}),
-        Accept: 'application/json',
-      },
-    },
-    (res: IncomingMessage) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk: Buffer) => chunks.push(chunk));
-      res.on('end', () =>
-        resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }),
-      );
-      res.on('error', reject);
-    },
-  );
-  httpReq.on('error', reject);
-  httpReq.setTimeout(10_000, () =>
-    httpReq.destroy(new Error(`agent volume ${req.method} ${req.path} timed out`)),
-  );
-  if (bodyStr !== undefined) {
-    httpReq.write(bodyStr);
-  }
-  httpReq.end();
-  return promise;
+const kube = createKubernetesRequest({
+  timeoutMessage: ({ method, pathname }) => `agent volume ${method} ${pathname} timed out`,
+});
+
+function defaultRequest(req: KubeRequestInit): Promise<{ status: number; body: string }> {
+  return kube({
+    method: req.method,
+    url: `${KUBERNETES_API_BASE_URL}${req.path}`,
+    body: req.body,
+    contentType: req.contentType,
+  });
 }
 
 function readSaNamespaceFileOrThrow(): string {
-  let content: string;
-  try {
-    content = readFileSync(SA_NAMESPACE_PATH, 'utf8').trim();
-  } catch (err) {
-    throw new Error(
-      `AGENT_VOLUME_NAMESPACE is not configured and the ServiceAccount namespace file is not readable: ${(err as Error).message}`,
-    );
-  }
-  if (content.length === 0) {
-    throw new Error(
+  return readServiceAccountNamespace({
+    unreadable: (cause) =>
+      `AGENT_VOLUME_NAMESPACE is not configured and the ServiceAccount namespace file is not readable: ${cause}`,
+    empty: () =>
       'AGENT_VOLUME_NAMESPACE is not configured and the ServiceAccount namespace file is empty',
-    );
-  }
-  return content;
+  });
 }
 
 export function agentVolumeName(agentId: string): string {
@@ -161,8 +109,14 @@ export function agentVolumeName(agentId: string): string {
 // produces and nothing else.
 const AGENT_VOLUME_NAME_PATTERN = new RegExp(`^agent-${AGENT_ID_PATTERN.source.slice(1)}`);
 
+/** #143 — the boolean twin of the guard, so a route param can be refused
+ *  without a thrown error (the kept-volume purge's first barrier). */
+export function isAgentVolumeName(name: string): boolean {
+  return AGENT_VOLUME_NAME_PATTERN.test(name);
+}
+
 function assertAgentVolumeName(volumeName: string): void {
-  if (!AGENT_VOLUME_NAME_PATTERN.test(volumeName)) {
+  if (!isAgentVolumeName(volumeName)) {
     throw new Error(
       `volumeName is not a canonical agent-<uuid> name: ${JSON.stringify(volumeName)}`,
     );
@@ -355,18 +309,20 @@ export function createAgentVolumes(deps: {
       const deadline = now() + deps.config.bindTimeoutMs;
       const path = pvcPath(ns, input.volumeName);
       // #79 round-2 quality L3: the status/message of the last transient
-      // GET (request-level error or 429/5xx) seen during the wait, so an
-      // all-transient timeout names its cause instead of just "did not
-      // reach Bound". Only ever a status code or an Error#message from
-      // our own request layer (never the response body), so it is safe
-      // to surface in an error message and log line (no CWE-209 concern).
+      // GET (request-level error, 429/5xx, or a 200 with an unparseable /
+      // non-object body) seen during the wait, so an all-transient timeout
+      // names its cause instead of just "did not reach Bound". Only ever a
+      // status code, an Error#message from our own request layer, or the
+      // fixed unparseable-body phrase (never the response body), so it is
+      // safe to surface in an error message and log line (no CWE-209 concern).
       let lastTransient: string | undefined;
       for (;;) {
-        // #79 round-1 quality M1: a transient non-200 (429/5xx) or a
-        // request-level error (socket timeout, ECONNREFUSED, …) during
-        // the Bound wait must not abort provisioning — only a definite
-        // Lost/4xx does. Both are tolerated until the deadline, same as
-        // a plain "still Pending" poll.
+        // #79 round-1 quality M1 / #140 (B2): a transient non-200 (429/5xx),
+        // a request-level error (socket timeout, ECONNREFUSED, …), or a 200
+        // whose body is not a PVC object (a truncated body, a proxy HTML
+        // page, the JSON literal `null`) during the Bound wait must not
+        // abort provisioning — only a definite Lost/4xx does. All three are
+        // tolerated until the deadline, same as a plain "still Pending" poll.
         let getRes: { status: number; body: string } | undefined;
         try {
           getRes = await sendRequest({ method: 'GET', path });
@@ -376,26 +332,41 @@ export function createAgentVolumes(deps: {
         }
         if (getRes !== undefined) {
           if (getRes.status === 200) {
-            let parsed: { status?: { phase?: string } };
+            // #140 (B2): a 200 whose body cannot be read as a PVC object —
+            // a truncated body, a proxy HTML page, the JSON literal `null` —
+            // is a platform hiccup like a 429/5xx, not a volume failure.
+            // Record only the phrase (never the body; CWE-209 note above)
+            // and keep polling to the deadline.
+            let phase: string | undefined;
+            let bodyUnusable = false;
             try {
-              parsed = JSON.parse(getRes.body) as { status?: { phase?: string } };
+              const parsed: unknown = JSON.parse(getRes.body);
+              if (parsed === null || typeof parsed !== 'object') {
+                bodyUnusable = true;
+              } else if (
+                'status' in parsed &&
+                parsed.status !== null &&
+                typeof parsed.status === 'object' &&
+                'phase' in parsed.status &&
+                typeof parsed.status.phase === 'string'
+              ) {
+                phase = parsed.status.phase;
+              }
             } catch {
-              throw new AgentVolumeError(
-                'bind_failed',
-                `agent volume bind check failed: GET ${path} returned an unparseable body`,
-              );
+              bodyUnusable = true;
             }
-            const phase = parsed.status?.phase;
-            if (phase === 'Bound') {
+            if (bodyUnusable) {
+              lastTransient = `GET ${path} returned an unparseable 200 body`;
+            } else if (phase === 'Bound') {
               return;
-            }
-            if (phase === 'Lost') {
+            } else if (phase === 'Lost') {
               throw new AgentVolumeError(
                 'bind_failed',
                 `agent volume bind failed: GET ${path} reported phase Lost`,
               );
             }
-            // Pending (or no phase yet): fall through to the deadline/sleep below.
+            // Pending, no phase yet, or unparseable: fall through to the
+            // deadline/sleep below.
           } else if (getRes.status === 429 || getRes.status >= 500) {
             // Transient API-server response — keep polling within the deadline.
             lastTransient = `GET ${path} returned HTTP ${getRes.status}`;

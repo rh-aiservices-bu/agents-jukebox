@@ -4,185 +4,97 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-11-23. **M13 — Agent reliability is merged on
-`milestone/m13-reliability` @ `e648248a` and live-verified on the deployed
-build `milestone-m13-reliability-e648248@sha256:95a15c35…` in namespace
-`aj-dev` (single deploy, 2026-11-23); the branch is **not merged to `dev`**
-yet (draft PR #237). 0.4.0 remains the released version: `main` @
-`5cd2d66b`
-(PR #222), annotated tag `v0.4.0`, release image
-`quay.io/rh-aiservices-bu/agents-jukebox:0.4.0` @
-`sha256:2d1cfbf82e1b7fe7c4c503f90497fa78b752088255dcb29abf90e03fdd357454`.
-Release content lives in `CHANGELOG.md` § `[0.4.0]`; the M13 entries are
-under `[Unreleased]`. Last known deployment: cluster `98hl9`, namespace
-`aj-dev`, 0.4.0 from a from-scratch `install.sh all` (2026-11-21) — the
-environment is ephemeral, re-verify it before a live session.
+Updated: 2026-12-02 (**0.6.0 — release cut in progress**). The release
+branch carries `CHANGELOG.md` `[0.6.0]` and the 0.6.0 version surfaces
+(backend/frontend/shared `package.json`, chart `version`/`appVersion`);
+the `dev → main` PR, the `v0.6.0` tag and the `0.6.0` image follow, then
+the `main → dev` back-merge. `main` is still `cac6ae0a` (0.5.0) until that
+PR merges.
 
-## Current phase / milestone
+## Repository
 
-Phase 3 is complete and closed (M6–M12, the M10.5 hardening milestone
-and **M11 — Release 0.4.0**). The current milestone is **M13 — Agent
-reliability** (GitHub milestone #15), cut from the 0.4.0 live-sweep
-findings on lifecycle, the delete path and presence:
+- `dev` = `db74e6e4` (the #249 merge) + the release-cut branch.
+- `main` = `cac6ae0a`, tag `v0.5.0` — 0.5.0 is the released version until
+  the 0.6.0 PR merges.
+- Open milestones: **M19-b — Harnesses** (#23; #334, #117 open) and
+  **M19-c — Hardening** (#24; #335, #112 open). Both hold only
+  post-0.6.0 items now; their delivered issues are verified and should be
+  closed after the release. **M20 — Release 0.6.0** (#18) closes with
+  this cut.
 
-- **Merged** on `milestone/m13-reliability`, each CI-green and accepted:
-  #225 (revoked-user terminal notice, frontend only), #216's glyph half
-  (ccbox presence matches Claude 2.1.303's real working-title glyphs;
-  pack version `2026.11.21.1`), #224 (DELETE-scoped
-  `409 lifecycle_outcome_unknown`, start's leftover-Pod
-  `409 agent_busy`, a best-effort attempt stamp on lifecycle operations
-  that enter the runtime or the lock), and
-  #176 (credential-provider/profile teardown on delete with a
-  fail-closed 502, the credential POST joins the agent lock,
-  `ops/cli.js orphans [--delete]`).
-- **Live-verified 2026-11-23** on the deployed M13 image (all six rows;
-  evidence `logs/verify-m13/live-20261123.md`): #153 Claude cwd/file,
-  #216 presence parity, #225 revocation notice (both themes), #176
-  credentialed delete + sweep, #224's both classifications, #122's five
-  timed deletes (no router 504; see the note below).
-- **Out of the milestone**: #227 (ccbox inference; filed upstream with
-  an ETA of weeks), with #230 (translating proxy) as the fallback.
-  #229 (ccbox `done`/`error` presence) waits on #227.
+## 0.6.0 — what ships
 
-## What works
+The Phase 4 release (M14–M19 + M20):
 
-Released 0.4.0, live-verified on 2026-11-19 and re-probed from scratch
-on 2026-11-21 (`aj-dev`):
+- **Identity & session security (M16):** full-path Keycloak group claims,
+  PostgreSQL-backed `/term` tickets, the external-PostgreSQL CA bundle,
+  the default-on database NetworkPolicy.
+- **Administration & audit (M17):** the structured audit trail
+  (ADR-015), harness catalog create/delete, `defaultCommand` to `/term`,
+  admin/quota UI fixes.
+- **Console UX (M18):** theme from PF tokens, presence flood fixes,
+  committed-then-502 audit lines, the L4-only credential refusal as an
+  actionable 502.
+- **OpenShell 0.1.11 + harnesses (M19-a/b):** the 0.1.5 → 0.1.11
+  migration (chart/CLI/SDK), the opt-in MaaS translating proxy
+  (`/maas/v1/messages`, `/maas/v1/responses`), exposed web-UI services
+  through the console proxy, ccbox/cxbox fixes (inline system role,
+  sandbox mode, presence `done`/`error`, relayed-credential path), and
+  the `#249` L4 `UNSPECIFIED` approve exception.
+- **Hardening (M19-c):** security headers/CSP + HSTS, the PVC
+  ValidatingAdmissionPolicy, shared-registry/kept-volume bounds, the
+  profile-listing cache, owner-scoped writes, the single-query access
+  read, and the M7 leftovers.
+- **M20:** the live gate rows, the `main → dev` back-merge, the OpenShell
+  0.1.11 pin and the MaaS proxy enablement on the dev cluster.
 
-- SSO through Keycloak with PKCE `S256`; `console-user` is admin; the
-  footer reports 0.4.0.
-- Agent create → start → **running**; the private volume is Bound;
-  `/term` is live with the harness TUI; the admin page renders in both
-  themes (catalog, shared providers/volumes, advisor switch, ceiling,
-  quotas).
-- **Inference**: ocbox answered a prompt end to end (4.4 s); from inside
-  a sandbox the provider-injected key gets `/v1/models` 200,
-  `/v1/messages` 200 (0.56 s) and `"stream":true` 200 (0.60 s, with
-  `event: message_stop`). #124's stream hang and #160's 403 do not
-  reproduce.
-- **#178**: a denied egress drafts an advisor chunk; the console
-  disables Approve for a chunk carrying enforcement, and the backend
-  answers 400 `network_request_unapproved_field` for an admin too.
-- **#150**: revoking a share closes a live terminal socket with `4403`,
-  and the client does not reconnect (deletion uses the same cut,
-  unit-pinned).
-- **#181**: a mutating RPC past its deadline aborts as 409
-  `agent_busy` with no retry (DELETE scopes its own outcome — see the
-  live rows below).
-- **#182**: PostgreSQL scaled to 0: `/api/ready` 503 in ~20 s, the
-  console goes 0/1 with **0 restarts**, and recovery is automatic.
+## Live state (`aj-dev`)
 
-The M13 code is CI-pinned (Quality plus the `postgres:16` Test job on
-every issue PR) and was live-verified on the deployed image on 2026-11-23;
-see the live rows below.
+- Console image `quay.io/rh-aiservices-bu/agents-jukebox:milestone-m19c-249-approve-04d54ee@sha256:e6f7e6f4…edde`
+  (helm rev 21, the 0.6.0 code + #249).
+- Gateway **OpenShell 0.1.11** (rev 6); gateway service routing on;
+  `maasProxy` enabled with `JUKEBOX_ANTHROPIC_BASE_URL=…/maas/v1`.
+- Egress works (#295 fixed by 0.1.11); the egress preflight still starts
+  every network row.
+- Verified on this image: #249's live rows (approve 200, rule in the
+  Configuration tab, approved host reachable while another stays denied,
+  revoke applies live, DB row created), #113's ten rows, #227/#302/#229
+  B/C, #125's cxbox tool call, #119's warning-free start, #266's CSP rows.
 
-## What does not work / is not verified
+## Known limitations and open work
 
-### M13 live rows — run 2026-11-23 on the deployed build
+- **Policy advisor (#112) is not shipped:** `policy.local` and draft
+  chunks work on 0.1.11 and #249's approve path is live, but the
+  in-sandbox guide files never install (upstream #3698, read-only
+  supervisor). Tracked in **#335**; #112 waits on it.
+- **#117 (ompbox tree-sitter grammars)** is image-side (pre-bake), not in
+  this release.
+- **#334:** a relayed credential whose env var collides with the
+  auto-attached platform provider is accepted and fails at start.
+- **#323:** `helm_converge` reports `unchanged` after a failed revision.
+- Deferred owner-run rows: **#107** (external PostgreSQL), **#100**'s
+  probe-pod refusal, **#196** R1–R7. The rest of the #268 gate passed.
+- Backlog: #275 (committed-then-500 audit), #274 (frontend test leak),
+  #271 (multi-replica tracker), #135 (usernames/display names).
+- The 152 DB-gated backend suites skip in-container; CI's `postgres:16`
+  job is their evidence.
 
-One image (`milestone-m13-reliability-e648248@sha256:95a15c35…`) was built
-and deployed to `aj-dev` (single deploy, subsuming D1/D2). Evidence:
-`logs/verify-m13/live-20261123.md`. All six rows passed their own
-criterion:
+## Owner actions for the cut
 
-- **#153 PASS** — Claude 2.1.303 reaches its own prompt through `/term`;
-  `readlink /proc/594/cwd` and a relative `!` probe file are both
-  `/sandbox/home`; no shim.
-- **#216 PASS** — the projected presence went `idle → working → idle`
-  under driven turns and the list badge rendered working/idle in both
-  themes; `osc_title_idle` matched claude's live `✳` title. The `✻/✶`
-  working title did not reappear live (the ~2 s turns all 400 under #227
-  and the bottom-line rule won); the unit fixture and the 2026-11-11 tap
-  evidence stand.
-- **#225 PASS** — a live 4403 close shows the access-removed notice
-  (both themes), no Reconnect; the list explains unshared/deleted agents.
-  The stale page header after the close is the accepted #187 residual.
-- **#176 PASS** — a credentialed delete answered 204 in 0.36 s, the
-  gateway's providers and profiles returned to baseline, the PVC is gone
-  and `ops/cli.js orphans` reports 0 candidates.
-- **#224 PASS** — the concurrent DELETE/start pair produced
-  409 `lifecycle_outcome_unknown` (15.2 s) and 409 `agent_busy` (16.6 s);
-  the immediate start after the uncertain delete answered 409
-  `agent_busy` (leftover workload Pod) and the next attempt 202 — no bare
-  502; `updatedAt` was stamped.
-- **#122 no router 504** — 5/5 cycles: the first DELETE answered the
-  honest 409 `lifecycle_outcome_unknown` at ~15.07 s (the mutating-RPC
-  admission deadline), and the retry answered 204 in ~0.1 s; row 404,
-  sandbox and PVC gone; zero HTML 504s and zero level-50 records. The
-  2026-10-22 observable does not reproduce.
+1. Merge the release-cut PR into `dev`, then the `dev → main` release PR.
+2. Tag `v0.6.0` on `main`; the tag push builds the `0.6.0` image — put
+   its digest in `status.md`/`lessons.md` and deploy it if desired.
+3. Back-merge `main` into `dev` by PR.
+4. Close M19-b/M19-c delivered issues and the milestones (or move
+   #334/#335/#112/#117 to the next milestone), and close #268/#270.
+5. Cleanup (owner-gated): merged worktrees/branches, leftover test
+   agents (`smoke-*`, `new-test`), the `issue-249` worktree and branches.
 
-### Not fixed / blocked
+## Agent environment notes
 
-- **#227 (ccbox inference)** — vLLM's Anthropic-compatible route rejects
-  Claude Code 2.1.303's inline `role:"system"` message entry with 400
-  `literal_error`; filed upstream with an ETA of weeks. ccbox reaches
-  its prompt but no turn completes. Reproduced from outside the sandbox
-  with the same key, so it is request validation, not the relay, the
-  policy or the credential.
-- **#229 (ccbox presence)** — the manifest tier writes only
-  `idle|working|blocked` for claude (no OSC 7501), so the done toast and
-  the `Done, unseen` marker stay unavailable for ccbox agents until the
-  heuristic lands after #227.
-- ompbox was not re-probed on the 2026-11-21 install (ocbox was).
-- **A running-agent delete took two calls on this cluster (#122 run,
-  2026-11-23; fixed for the uncontended leg by #236).** The live run's
-  first DELETE hit the 15 s generic RPC deadline and answered 409
-  `lifecycle_outcome_unknown` (honest per #224), then the retry 204.
-  #236 now bounds the sandbox-removal ADMISSION by
-  `agentRuntime.deleteTimeoutMs` (45 s) like the wait leg, and raises the
-  default Route timeout to 130 s for the admission + wait + volume + lock
-  legs. The credentialed-teardown overflow (up to ~600 s at the default
-  cap of 20) remains #236's open part and was not exercised live.
-
-### Unit/CI-pinned, not run live
-
-Covered in tests but not exercised live: #183's truncation notice and
-multi-hundred-agent load (would need 500 seeded agents); #205's glyph
-screenshot pass; the M12 blocked-dialog leg; the #90/#93 browser detail
-passes beyond the admin page render.
-
-## Next steps
-
-1. **Publish the live-record docs** (this `status.md`, `lessons.md`,
-   `phase-3.md`, `CHANGELOG.md`) on `milestone/m13-reliability` and update
-   draft PR #237 — a fresh push grant is required; grants do not carry
-   over.
-2. **Close #122 and #153** with the evidence pointer
-   (`logs/verify-m13/live-20261123.md`), then merge #237 into `dev`
-   (user's call), then delete the four issue worktrees/branches.
-3. **#236 decision**: the two-call running-agent delete (RPC admission
-   bound) and the credentialed-teardown arithmetic against the 90 s Route
-   timeout.
-4. **#227 follow-up**: re-run Gate 0 when MaaS announces a build; if
-   upstream declines, #230; then #229.
-5. **Planning**: the next milestone over the remaining backlog. No
-   release is cut for M13 (0.5.0 is later).
-
-## Known limitations / debt
-
-- Every agent delete on a pre-D2 console leaves its relay providers and
-  profiles behind; the remediation is `ops/cli.js orphans` (dry run
-  first — `deployment.md` § Operator runbook). The sweep cannot tell an
-  adopted relay provider from an orphan, so a provider registered in
-  `shared_providers` is excluded and needs manual handling.
-- After #224, an agent's `updatedAt` moves on lifecycle operations that
-  enter the runtime or the lock — a start/stop/delete attempt (success
-  or failure) and a failed recreate — and the stamp is best-effort,
-  while the pre-runtime refusals (running-cap 409, PVC 5xx) do not move
-  it. A rename and a successful recreate (its generation bump) also move
-  the column, so a staleness check must not read it as activity.
-- #179's per-agent lock is per-process (two pods in a RollingUpdate
-  window), and rate-limit buckets are per-pod in memory — correct for
-  the single-replica deployment the chart ships. The #176 credential
-  POST lock inherits the same residual.
-- #225 has one close code for two causes (unshared or deleted), so its
-  notice names both; #187's stale agent page stays an accepted residual.
-- #183's draft-count sweep has no deadline (a hung gateway costs
-  `ceil(stale/4) × RPC-timeout` per list request); the eviction prune is
-  skipped on fully-cached sweeps; ascending order keeps the oldest 500;
-  the total/list two-read race is advisory.
-- M12: NOTICE/licensing placement for the Apache-2.0 rule data;
-  manifest sweep latency (~0.5 s per pane RPC).
-- Shared agents share storage, credentials and session (ADR-011).
-- Branch `spike/omnigent-gap-analysis` is unmerged and stays until the
-  user decides.
+- Ephemeral container: reinstall the OpenShell CLI at the live tag, mTLS
+  bundle + gateway registration, fresh port-forward; the CLI's device
+  token expires after a few hours (re-run the device login).
+- Helm deploys are normally owner-run; this session ran `install.sh
+  console` under an explicit grant. `CONTRIBUTING.md` § Quality gate is
+  the verification contract.

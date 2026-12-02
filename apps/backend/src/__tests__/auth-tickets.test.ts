@@ -1,169 +1,146 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { createTicketStore } from '../auth/tickets.js';
+import { createTicketStore, hashTermTicket, TICKET_TTL_MS } from '../auth/tickets.js';
+import type { Queryable } from '../db/connection.js';
+import { deleteExpiredTermTickets } from '../db/stores/term-ticket-store.js';
 
-describe('createTicketStore', () => {
-  it('issue returns a 43-char base64url ticket', () => {
-    const store = createTicketStore();
-    const { ticket } = store.issue({
-      kind: 'agent',
-      agentId: 'a0000000-0000-4000-8000-000000000001',
-      principal: { sub: 'user-1', groups: [], admin: false },
-    });
+const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+const PRINCIPAL = { sub: 'user-1', groups: ['/team-a'], admin: false };
+const BINDING = { kind: 'agent' as const, agentId: AGENT_ID, principal: PRINCIPAL };
+
+interface Call {
+  text: string;
+  params: unknown[];
+}
+
+interface StubResult {
+  rows: unknown[];
+  rowCount?: number | null;
+}
+
+/** A `Queryable` that records every statement and answers through `handler`
+ * — the unit-level proof of the SQL shape; the DB suite is the production
+ * evidence. */
+function stubDb(handler: (call: Call) => StubResult): { db: Queryable; calls: Call[] } {
+  const calls: Call[] = [];
+  const query = vi.fn(async (text: string, params: unknown[] = []): Promise<StubResult> => {
+    const call = { text, params };
+    calls.push(call);
+    return handler(call);
+  });
+  return { db: { query } as unknown as Queryable, calls };
+}
+
+function isPurge(call: Call): boolean {
+  return call.text.includes('DELETE FROM term_tickets WHERE expires_at <= now()');
+}
+
+function isInsert(call: Call): boolean {
+  return call.text.includes('INSERT INTO term_tickets');
+}
+
+describe('createTicketStore (#101)', () => {
+  it('issue returns a 43-char base64url ticket and stores only its sha256 hash (#101)', async () => {
+    const expiresAtRow = new Date(1_700_000_030_000);
+    const { db, calls } = stubDb((call) =>
+      isInsert(call)
+        ? { rows: [{ expires_at: expiresAtRow }], rowCount: 1 }
+        : { rows: [], rowCount: 0 },
+    );
+    const store = createTicketStore({ db });
+
+    const { ticket, expiresAt } = await store.issue(BINDING);
+
     expect(ticket).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const insert = calls.find(isInsert);
+    if (insert === undefined) throw new Error('no INSERT issued');
+    expect(insert.params[0]).toBe(hashTermTicket(ticket));
+    expect(insert.params[0]).toMatch(/^[0-9a-f]{64}$/);
+    // The "a DB dump yields no usable ticket" assertion: the plaintext is
+    // never a bound parameter.
+    expect(insert.params).not.toContain(ticket);
+    expect(insert.params[1]).toBe(AGENT_ID);
+    expect(JSON.parse(String(insert.params[2]))).toEqual(PRINCIPAL);
+    expect(insert.params[3]).toBe(TICKET_TTL_MS / 1000);
+    // The reported expiry is the DB clock's row value, not a local clock.
+    expect(expiresAt).toBe(expiresAtRow.getTime());
   });
 
-  it('consume is single-use (agent binding)', () => {
-    const store = createTicketStore();
-    const { ticket } = store.issue({
-      kind: 'agent',
-      agentId: 'a0000000-0000-4000-8000-000000000001',
-      principal: { sub: 'user-1', groups: [], admin: false },
-    });
-    const first = store.consume(ticket);
-    expect(first).toEqual({
-      kind: 'agent',
-      agentId: 'a0000000-0000-4000-8000-000000000001',
-      principal: { sub: 'user-1', groups: [], admin: false },
-      expiresAt: expect.any(Number),
-    });
-    const second = store.consume(ticket);
-    expect(second).toBeUndefined();
+  it('hashTermTicket is sha256-hex of the utf8 ticket and differs per input', () => {
+    // Known vector (sha256 of 'abc').
+    expect(hashTermTicket('abc')).toBe(
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+    expect(hashTermTicket('abc')).not.toBe(hashTermTicket('abd'));
   });
 
-  it('expired ticket is rejected and removed', () => {
-    let now = 1_000_000;
-    const store = createTicketStore({ now: () => now, ttlMs: 1_000 });
-    const { ticket } = store.issue({
-      kind: 'agent',
-      agentId: 'a0000000-0000-4000-8000-000000000001',
-      principal: { sub: 'user-1', groups: [], admin: false },
-    });
-    now += 1_001;
-    expect(store.consume(ticket)).toBeUndefined();
-    // Removed on the first (expired) consume: a second consume is still undefined
-    // for the same reason (already deleted), never resurrected.
-    expect(store.consume(ticket)).toBeUndefined();
-  });
-
-  it('purges expired tickets on issue', () => {
-    let now = 0;
-    const store = createTicketStore({ now: () => now, ttlMs: 1_000 });
-    const stale = store.issue({
-      kind: 'agent',
-      agentId: 'a0000000-0000-4000-8000-00000000000a',
-      principal: { sub: 'user-1', groups: [], admin: false },
-    }).ticket;
-    now += 2_000;
-    // Issuing a new ticket purges expired ones; the stale ticket must no
-    // longer be consumable (it was already expired, but this proves purge
-    // ran rather than relying only on consume's own expiry check).
-    store.issue({
-      kind: 'agent',
-      agentId: 'a0000000-0000-4000-8000-00000000000b',
-      principal: { sub: 'user-1', groups: [], admin: false },
-    });
-    expect(store.consume(stale)).toBeUndefined();
-  });
-
-  it('an agent binding round-trips', () => {
-    const store = createTicketStore();
-    const principal = { sub: 'user-1', groups: ['g1'], admin: false };
-    const { ticket } = store.issue({ kind: 'agent', agentId: 'agent-0123456789a', principal });
-    expect(store.consume(ticket)).toEqual({
-      kind: 'agent',
-      agentId: 'agent-0123456789a',
-      principal,
-      expiresAt: expect.any(Number),
-    });
-  });
-
-  it('an expired agent ticket is rejected', () => {
-    let now = 1_000_000;
-    const store = createTicketStore({ now: () => now, ttlMs: 1_000 });
-    const { ticket } = store.issue({
-      kind: 'agent',
-      agentId: 'agent-0123456789a',
-      principal: { sub: 'user-1', groups: [], admin: false },
-    });
-    now += 1_001;
-    expect(store.consume(ticket)).toBeUndefined();
-  });
-
-  // #184 — the bounded map, evict-oldest (dated decision 2026-11-12:
-  // never refuse-new, no mint-route 503 path exists).
-  describe('maxEntries bound (#184)', () => {
-    const binding = {
-      kind: 'agent' as const,
-      agentId: 'a',
-      principal: { sub: 's', groups: [], admin: false },
+  it('consume is one atomic DELETE … RETURNING and maps the row (#101)', async () => {
+    const row = {
+      agent_id: AGENT_ID,
+      principal: PRINCIPAL,
+      expires_at: new Date(1_700_000_030_000),
     };
+    const { db, calls } = stubDb(() => ({ rows: [row], rowCount: 1 }));
+    const store = createTicketStore({ db });
+    const ticket = 'a'.repeat(43);
 
-    it('fills to maxEntries and stays at the bound after further mints', () => {
-      let now = 0;
-      const store = createTicketStore({ now: () => now, ttlMs: 30_000, maxEntries: 3 });
-      const t1 = store.issue(binding).ticket;
-      const t2 = store.issue(binding).ticket;
-      const t3 = store.issue(binding).ticket;
-      // Two further mints: the two oldest live tickets are evicted.
-      const t4 = store.issue(binding).ticket;
-      const t5 = store.issue(binding).ticket;
-      now += 1; // all still live (TTL 30s)
-      expect(store.consume(t1)).toBeUndefined();
-      expect(store.consume(t2)).toBeUndefined();
-      expect(store.consume(t3)).toBeDefined(); // still live: t4 evicts t1, t5 evicts t2
-      expect(store.consume(t4)).toBeDefined();
-      expect(store.consume(t5)).toBeDefined();
-    });
+    const consumed = await store.consume(ticket);
 
-    it('evicts the OLDEST ticket first and a mid-TTL fresh ticket still consumes', () => {
-      let now = 0;
-      const store = createTicketStore({ now: () => now, ttlMs: 30_000, maxEntries: 2 });
-      const oldest = store.issue(binding).ticket;
-      now += 1;
-      const middle = store.issue(binding).ticket;
-      now += 1;
-      const fresh = store.issue(binding).ticket; // evicts `oldest`
-      expect(store.consume(oldest)).toBeUndefined();
-      expect(store.consume(middle)).toBeDefined();
-      expect(store.consume(fresh)).toBeDefined();
-    });
-
-    it('purges expired entries BEFORE evicting (no eviction when expiry frees room)', () => {
-      let now = 0;
-      const warns: unknown[] = [];
-      const store = createTicketStore({
-        now: () => now,
-        ttlMs: 1_000,
-        maxEntries: 2,
-        log: { warn: (obj, msg) => warns.push({ obj, msg }) },
-      });
-      store.issue(binding);
-      store.issue(binding);
-      now += 2_000; // both expired
-      const third = store.issue(binding).ticket; // purge frees room; no eviction
-      expect(store.consume(third)).toBeDefined();
-      expect(warns).toEqual([]);
-    });
-
-    it('the injected log sink warns once per eviction', () => {
-      const warn = vi.fn();
-      const store = createTicketStore({ ttlMs: 30_000, maxEntries: 1, log: { warn } });
-      store.issue(binding);
-      store.issue(binding); // evicts the first
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]?.[0]).toEqual({ evicted: true });
+    expect(calls).toHaveLength(1);
+    const call = calls[0];
+    if (call === undefined) throw new Error('no statement issued');
+    expect(call.text).toContain('DELETE FROM term_tickets');
+    expect(call.text).toContain('ticket_hash = $1');
+    expect(call.text).toContain('expires_at > now()');
+    expect(call.text).toContain('RETURNING agent_id, principal, expires_at');
+    expect(call.params).toEqual([hashTermTicket(ticket)]);
+    expect(consumed).toEqual({
+      kind: 'agent',
+      agentId: AGENT_ID,
+      principal: PRINCIPAL,
+      expiresAt: row.expires_at.getTime(),
     });
   });
 
-  it('a reused agent ticket is rejected', () => {
-    const store = createTicketStore();
-    const { ticket } = store.issue({
-      kind: 'agent',
-      agentId: 'agent-0123456789a',
-      principal: { sub: 'user-1', groups: [], admin: false },
+  it('consume returns undefined when no row matched', async () => {
+    const { db } = stubDb(() => ({ rows: [], rowCount: 0 }));
+    const store = createTicketStore({ db });
+    await expect(store.consume('b'.repeat(43))).resolves.toBeUndefined();
+  });
+
+  it('issue purges expired rows before inserting (#101)', async () => {
+    const { db, calls } = stubDb((call) =>
+      isInsert(call)
+        ? { rows: [{ expires_at: new Date(1_700_000_030_000) }], rowCount: 1 }
+        : { rows: [], rowCount: 0 },
+    );
+    const store = createTicketStore({ db });
+
+    await store.issue(BINDING);
+
+    // Two statements, purge first: the statement-level proof of the table's
+    // bound (the 30 s TTL alone bounds nothing).
+    expect(calls).toHaveLength(2);
+    expect(isPurge(calls[0] as Call)).toBe(true);
+    expect(isInsert(calls[1] as Call)).toBe(true);
+  });
+
+  it('deleteExpiredTermTickets deletes expired rows and returns rowCount', async () => {
+    const { db, calls } = stubDb(() => ({ rows: [], rowCount: 3 }));
+    await expect(deleteExpiredTermTickets(db)).resolves.toBe(3);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.text).toBe('DELETE FROM term_tickets WHERE expires_at <= now()');
+  });
+
+  it('a failing purge aborts the issue (no insert, no ticket)', async () => {
+    const { db, calls } = stubDb((call) => {
+      if (isPurge(call)) throw new Error('purge failed');
+      return { rows: [{ expires_at: new Date(1_700_000_030_000) }], rowCount: 1 };
     });
-    expect(store.consume(ticket)).not.toBeUndefined();
-    expect(store.consume(ticket)).toBeUndefined();
+    const store = createTicketStore({ db });
+
+    await expect(store.issue(BINDING)).rejects.toThrow('purge failed');
+    expect(calls.filter(isInsert)).toEqual([]);
   });
 });

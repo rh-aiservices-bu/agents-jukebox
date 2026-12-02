@@ -5,23 +5,42 @@
 // route tests to run without a database; `createFakeCredentialGateway`
 // records every facade call and optionally fails the named operation, so
 // tests can assert on compensation ordering without a gateway.
-import type { AgentCredential } from '@agents-jukebox/shared';
+import type { AgentCredential, Harness } from '@agents-jukebox/shared';
 import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
 import type { CredentialStore } from '../../credentials/store.js';
-import type { AgentCredentialRowInput } from '../../db/index.js';
-import type { ProfileImportItem, ProfileImportResult, ProviderInit } from '../../gateway/client.js';
+import type { AgentCredentialRefreshRow, AgentCredentialRowInput } from '../../db/index.js';
+import type {
+  DetachResult,
+  ProfileDiagnostic,
+  ProfileImportItem,
+  ProfileImportResult,
+  ProfileInit,
+  ProfileLive,
+  ProfileUpdateResult,
+  ProviderInit,
+} from '../../gateway/client.js';
 
 interface StoredCredential {
   row: AgentCredential;
   providerName: string;
 }
 
-export function createMemoryCredentialStore(): CredentialStore {
+export interface MemoryCredentialStore extends CredentialStore {
+  /** Test seam: the harness the SQL JOIN reads from the agent row. */
+  setAgentHarness(agentId: string, harness: Harness): void;
+}
+
+export function createMemoryCredentialStore(): MemoryCredentialStore {
   // Keyed by agentId; per-agent insertion order mirrors ORDER BY created_at.
   const byAgent = new Map<string, StoredCredential[]>();
   const rowsOf = (agentId: string): StoredCredential[] => byAgent.get(agentId) ?? [];
+  // #191 — the agent-row harness the SQL JOIN reads; unset = absent.
+  const harnesses = new Map<string, Harness>();
 
   return {
+    setAgentHarness(agentId: string, harness: Harness): void {
+      harnesses.set(agentId, harness);
+    },
     async insert(input: AgentCredentialRowInput): Promise<AgentCredential> {
       if (!AGENT_ID_PATTERN.test(input.agentId)) {
         throw new Error('AgentCredentialNameTakenError: invalid agent id');
@@ -100,26 +119,63 @@ export function createMemoryCredentialStore(): CredentialStore {
       }
       return rowsOf(agentId).map((s) => s.providerName);
     },
+
+    async listForHarness(harness: Harness): Promise<AgentCredentialRefreshRow[]> {
+      const out: AgentCredentialRefreshRow[] = [];
+      for (const [agentId, rows] of byAgent) {
+        if (harnesses.get(agentId) !== harness) {
+          continue;
+        }
+        for (const stored of rows) {
+          out.push({
+            id: stored.row.id,
+            agentId,
+            name: stored.row.name,
+            providerName: stored.providerName,
+            hosts: [...stored.row.hosts],
+            envVar: stored.row.envVar,
+            harness,
+          });
+        }
+      }
+      return out;
+    },
   };
 }
 
 export interface FakeCredentialGateway {
   importPlatformProfiles(items: ProfileImportItem[]): Promise<ProfileImportResult>;
+  listPlatformProfiles(): Promise<ProfileLive[]>;
+  updatePlatformProfile(
+    id: string,
+    profile: ProfileInit,
+    resourceVersion: bigint,
+  ): Promise<ProfileUpdateResult>;
   createProvider(init: ProviderInit): Promise<void>;
   deleteProvider(name: string): Promise<void>;
   deleteProviderProfile(id: string): Promise<void>;
+  detachSandboxProvider(sandboxName: string, providerName: string): Promise<DetachResult>;
   calls: Array<
     | { op: 'importPlatformProfiles'; items: ProfileImportItem[] }
+    | { op: 'listPlatformProfiles' }
+    | { op: 'updatePlatformProfile'; id: string; profile: ProfileInit; resourceVersion: bigint }
     | { op: 'createProvider'; init: ProviderInit }
     | { op: 'deleteProvider'; name: string }
     | { op: 'deleteProviderProfile'; id: string }
+    | { op: 'detachSandboxProvider'; sandboxName: string; providerName: string }
   >;
-  /** Per-op projections: tests assert on `imports`/`creates`/`providerDeletes`/`profileDeletes`
+  /** Per-op projections: tests assert on
+   *  `imports`/`updates`/`creates`/`providerDeletes`/`profileDeletes`/`detachCalls`
    *  instead of narrowing the discriminated union inline. */
   imports: ProfileImportItem[][];
+  updates: Array<{ id: string; profile: ProfileInit; resourceVersion: bigint }>;
   creates: ProviderInit[];
   providerDeletes: string[];
   profileDeletes: string[];
+  detachCalls: Array<{ sandboxName: string; providerName: string }>;
+  /** #191 — the live platform-profile list `listPlatformProfiles` returns;
+   *  tests seed it with `gateway.liveProfiles.push(...)`. */
+  liveProfiles: ProfileLive[];
 }
 
 export interface FakeCredentialGatewayOptions {
@@ -130,6 +186,24 @@ export interface FakeCredentialGatewayOptions {
   failCreateProvider?: boolean;
   failDeleteProvider?: boolean;
   failDeleteProviderProfile?: boolean;
+  failDetachSandboxProvider?: boolean;
+  // #191 — the marker / refresh paths.
+  failListPlatformProfiles?: boolean;
+  /** #191 — a stale-RV / conflict style refusal: the RPC answers
+   *  `updated`/`imported` false instead of throwing (optionally with one
+   *  severity-"warning" diagnostic), the shape the refresh must classify as
+   *  a failed row rather than a success. */
+  platformProfileNotApplied?: { op: 'update' | 'import'; warningDiagnostic?: boolean };
+}
+
+function warningDiagnostic(profileId: string): ProfileDiagnostic {
+  return {
+    source: 'console',
+    profileId,
+    field: 'profile',
+    message: 'fake warning diagnostic',
+    severity: 'warning',
+  };
 }
 
 /** Fake `CredentialGateway` for route tests: records every facade call in
@@ -141,15 +215,21 @@ export function createFakeCredentialGateway(
 ): FakeCredentialGateway {
   const calls: FakeCredentialGateway['calls'] = [];
   const imports: ProfileImportItem[][] = [];
+  const updates: FakeCredentialGateway['updates'] = [];
+  const liveProfiles: ProfileLive[] = [];
   const creates: ProviderInit[] = [];
   const providerDeletes: string[] = [];
   const profileDeletes: string[] = [];
+  const detachCalls: FakeCredentialGateway['detachCalls'] = [];
   return {
     calls,
     imports,
+    updates,
     creates,
     providerDeletes,
     profileDeletes,
+    detachCalls,
+    liveProfiles,
     async importPlatformProfiles(items) {
       calls.push({ op: 'importPlatformProfiles', items });
       imports.push(items);
@@ -171,7 +251,37 @@ export function createFakeCredentialGateway(
           imported: false,
         };
       }
+      if (opts?.platformProfileNotApplied?.op === 'import') {
+        const profileId = items[0]?.profile.id ?? 'unknown';
+        return {
+          diagnostics: opts.platformProfileNotApplied.warningDiagnostic
+            ? [warningDiagnostic(profileId)]
+            : [],
+          profiles: [],
+          imported: false,
+        };
+      }
       return { diagnostics: [], profiles: [], imported: true };
+    },
+    async listPlatformProfiles() {
+      calls.push({ op: 'listPlatformProfiles' });
+      if (opts?.failListPlatformProfiles) {
+        throw new Error('fake platform profile list failure');
+      }
+      return liveProfiles;
+    },
+    async updatePlatformProfile(id, profile, resourceVersion) {
+      calls.push({ op: 'updatePlatformProfile', id, profile, resourceVersion });
+      updates.push({ id, profile, resourceVersion });
+      if (opts?.platformProfileNotApplied?.op === 'update') {
+        return {
+          diagnostics: opts.platformProfileNotApplied.warningDiagnostic
+            ? [warningDiagnostic(id)]
+            : [],
+          updated: false,
+        };
+      }
+      return { diagnostics: [], updated: true };
     },
     async createProvider(init) {
       calls.push({ op: 'createProvider', init });
@@ -193,6 +303,14 @@ export function createFakeCredentialGateway(
       if (opts?.failDeleteProviderProfile) {
         throw new Error('fake deleteProviderProfile failure');
       }
+    },
+    async detachSandboxProvider(sandboxName, providerName) {
+      calls.push({ op: 'detachSandboxProvider', sandboxName, providerName });
+      detachCalls.push({ sandboxName, providerName });
+      if (opts?.failDetachSandboxProvider) {
+        throw new Error('fake detachSandboxProvider failure');
+      }
+      return { detached: true, receiptId: null };
     },
   };
 }

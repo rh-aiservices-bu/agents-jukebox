@@ -6,9 +6,9 @@
 // sentinel submitted in string fields must never appear in any captured
 // log line or response body (invariant 3).
 import { Writable } from 'node:stream';
-import { SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { ProfileLive } from '../gateway/client.js';
@@ -33,6 +33,7 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
+import { createFakeHarnessProfileRefresh } from './helpers/harnesses.js';
 import {
   createMemorySharedRegistryStore,
   type MemorySharedRegistryStore,
@@ -144,6 +145,9 @@ interface Ctx {
   volumes: AgentVolumes & {
     calls: Array<{ op: 'provision' | 'remove' | 'orphan'; volumeName: string; agentId?: string }>;
   };
+  // #208 — the fake gateway's `listPlatformProfiles` call count (one entry
+  // per live call the routes make), so the cache assertions are decisive.
+  profileListCalls: { count: number };
 }
 
 async function setup(opts?: {
@@ -160,6 +164,10 @@ async function setup(opts?: {
   // fixture profile with type == the profile id (the MaaS convention where
   // instance == profile id), which exercises the join without hiding it.
   providerInstances?: ReadonlyArray<{ name: string; type: string }>;
+  // #208 — a mutable switch the test flips mid-run: while `fail` is true the
+  // fake profile listing rejects (a gateway failure), so the "a rejected read
+  // is not cached" case can toggle it back without rebuilding the app.
+  profileListFailure?: { fail: boolean };
 }): Promise<Ctx> {
   const store = createMemorySharedRegistryStore();
   const volumes = createFakeAgentVolumes({
@@ -175,8 +183,17 @@ async function setup(opts?: {
       ]
     ).map((instance) => [instance.name, instance.type]),
   );
+  // #208 — the call counter plus the optional failure switch (see `Ctx`).
+  const profileListCalls = { count: 0 };
+  const profileListFailure = opts?.profileListFailure;
   const gateway = {
-    listPlatformProfiles: async () => FAKE_PROFILES,
+    listPlatformProfiles: async () => {
+      profileListCalls.count += 1;
+      if (profileListFailure?.fail === true) {
+        throw new Error('gateway profile listing failed');
+      }
+      return FAKE_PROFILES;
+    },
     // #92 r2 — the /available instance list (the modal's data source).
     listProviders: async () => [...instanceTypes.entries()].map(([name, type]) => ({ name, type })),
     // The identity check + profile resolver: NOT_FOUND for a name no
@@ -194,6 +211,8 @@ async function setup(opts?: {
   const app = await createApp({
     auth: await testAuthDeps(),
     admin: {
+      refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+      exposureCatalogChanged: () => {},
       harnessStore: {
         listHarnesses: async () => [],
         listEnabledHarnesses: async () => [],
@@ -216,7 +235,7 @@ async function setup(opts?: {
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
-  return { app, store, volumes };
+  return { app, store, volumes, profileListCalls };
 }
 
 let ctx: Ctx;
@@ -416,6 +435,74 @@ describe('GET /api/admin/shared-providers/available', () => {
   });
 });
 
+describe('platform-profile listing cache (#208)', () => {
+  const available = (app: FastifyInstance) =>
+    withSession(
+      app,
+      TEST_ADMIN,
+    )({
+      method: 'GET',
+      url: '/api/admin/shared-providers/available',
+    });
+
+  it('two listings inside the 30 s window cost one gateway call; the TTL expiry re-reads', async () => {
+    const realNow = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(realNow);
+    try {
+      expect((await available(ctx.app)).statusCode).toBe(200);
+      expect(ctx.profileListCalls.count).toBe(1);
+      expect((await available(ctx.app)).statusCode).toBe(200);
+      // Inside the window: served from the cache, no new gateway call.
+      expect(ctx.profileListCalls.count).toBe(1);
+      clock.mockReturnValue(realNow + 30_001);
+      expect((await available(ctx.app)).statusCode).toBe(200);
+      // Past the TTL: a fresh read.
+      expect(ctx.profileListCalls.count).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('concurrent listings inside the window share one in-flight gateway call (single-flight)', async () => {
+    const [first, second] = await Promise.all([available(ctx.app), available(ctx.app)]);
+    expect(first.statusCode).toBe(200);
+    expect(second.statusCode).toBe(200);
+    expect(ctx.profileListCalls.count).toBe(1);
+  });
+
+  it('a successful registration drops the cached window (the next listing re-reads)', async () => {
+    expect((await available(ctx.app)).statusCode).toBe(200);
+    expect(ctx.profileListCalls.count).toBe(1);
+    const registered = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/shared-providers',
+      payload: VALID_PROVIDER_BODY,
+    });
+    expect(registered.statusCode).toBe(201);
+    // The write path resolves the profile LIVE, never from the cache.
+    expect(ctx.profileListCalls.count).toBe(2);
+    expect((await available(ctx.app)).statusCode).toBe(200);
+    expect(ctx.profileListCalls.count).toBe(3);
+  });
+
+  it('a rejected listing is never cached: the next load retries and succeeds', async () => {
+    const profileListFailure = { fail: true };
+    const local = await setup({ profileListFailure });
+    try {
+      expect((await available(local.app)).statusCode).toBe(500);
+      expect(local.profileListCalls.count).toBe(1);
+      profileListFailure.fail = false;
+      expect((await available(local.app)).statusCode).toBe(200);
+      expect(local.profileListCalls.count).toBe(2);
+    } finally {
+      await local.app.close();
+    }
+  });
+});
+
 describe('POST /api/admin/shared-providers', () => {
   it('happy: 201 with createdBy = the admin sub', async () => {
     const res = await withSession(
@@ -593,6 +680,8 @@ describe('POST /api/admin/shared-providers', () => {
     const app = await createApp({
       auth: await testAuthDeps(),
       admin: {
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],
@@ -717,6 +806,8 @@ describe('POST /api/admin/shared-providers', () => {
     const app = await createApp({
       auth: await testAuthDeps(),
       admin: {
+        refreshHarnessProfiles: createFakeHarnessProfileRefresh().refreshHarnessProfiles,
+        exposureCatalogChanged: () => {},
         harnessStore: {
           listHarnesses: async () => [],
           listEnabledHarnesses: async () => [],
@@ -1156,6 +1247,79 @@ describe('DELETE /api/admin/shared-volumes/:pvcName', () => {
 });
 
 describe('log discipline (invariant 3)', () => {
+  it('the four registry writes each emit one audit line naming the target', async () => {
+    const stream = captureStream();
+    const app = (
+      await setup({ logger: true, logStream: stream.stream, pvcs: { 'team-data': true } })
+    ).app;
+    try {
+      const admin = withSession(app, TEST_ADMIN);
+      expect(
+        (
+          await admin({
+            method: 'POST',
+            url: '/api/admin/shared-providers',
+            payload: VALID_PROVIDER_BODY,
+          })
+        ).statusCode,
+      ).toBe(201);
+      expect(
+        (
+          await admin({
+            method: 'DELETE',
+            url: '/api/admin/shared-providers/m8-ccbox-claude-maas',
+          })
+        ).statusCode,
+      ).toBe(204);
+      expect(
+        (
+          await admin({
+            method: 'POST',
+            url: '/api/admin/shared-volumes',
+            payload: { pvcName: 'team-data', displayName: 'Team data' },
+          })
+        ).statusCode,
+      ).toBe(201);
+      expect(
+        (await admin({ method: 'DELETE', url: '/api/admin/shared-volumes/team-data' })).statusCode,
+      ).toBe(204);
+
+      const records = stream
+        .text()
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = records.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(4);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'shared-provider.create',
+        provider: 'm8-ccbox-claude-maas',
+      });
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'shared-provider.delete',
+        provider: 'm8-ccbox-claude-maas',
+      });
+      expect(audit[2]).toMatchObject({
+        audit: true,
+        event: 'shared-volume.create',
+        pvc: 'team-data',
+      });
+      expect(audit[3]).toMatchObject({
+        audit: true,
+        event: 'shared-volume.delete',
+        pvc: 'team-data',
+      });
+      const auditText = JSON.stringify(audit);
+      expect(auditText).not.toContain('Claude shared');
+      expect(auditText).not.toContain('maas.example.com');
+      expect(auditText).not.toContain('Team data');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('registration logs carry names/counts only; the sentinel never appears', async () => {
     const stream = captureStream();
     const app = (
@@ -1186,8 +1350,10 @@ describe('log discipline (invariant 3)', () => {
       });
       const text = stream.text();
       expect(text).not.toContain(SENTINEL_VALUE);
-      expect(text).toContain('shared provider registered');
-      expect(text).toContain('shared volume registered');
+      // #194 — the success lines are the structured audit events now.
+      expect(text).toContain('"audit":true');
+      expect(text).toContain('"event":"shared-provider.create"');
+      expect(text).toContain('"event":"shared-volume.create"');
       expect(text).toContain('m8-ccbox-claude-maas');
       expect(text).not.toContain('Claude shared');
       expect(text).not.toContain('maas.example.com');

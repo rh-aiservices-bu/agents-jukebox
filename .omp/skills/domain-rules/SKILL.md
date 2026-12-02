@@ -21,15 +21,17 @@ Never Apptainer-in-container, never plain pods bypassing OpenShell, never
 a create path that bypasses the OpenShell SDK.
 
 **Check:** any sandbox-creation code path goes through the gateway facade
-(`apps/backend/src/gateway/`, the only runtime SDK import point). No local
-container runtimes, no direct pod creation.
+(`apps/backend/src/gateway/`, the only SDK runtime connection; importing
+the `SdkError` class to classify a facade error is allowed and opens no
+connection). No local container runtimes, no direct pod creation.
 
 ## 2. Agent volume + filesystem policy (ADR-010, invariant 2)
 
-Every agent sandbox mounts its agent PVC at `/sandbox` (plus the optional
-shared volume at `/sandbox/shared/<name>`) AND carries a per-sandbox
-filesystem policy granting exactly those paths under `hard_requirement`.
-No create path skips the policy.
+Every agent sandbox mounts its agent PVC at `/sandbox/home` (plus the
+optional shared volume at `/sandbox/shared/<name>`) AND carries a
+per-sandbox filesystem policy granting `/sandbox` (the parent of both
+mount points) under `hard_requirement`. A mount at `/sandbox` itself is
+rejected by the 0.1.10 driver. No create path skips the policy.
 
 **Check:** every create request the console composes includes the agent
 volume mount and the policy; `read_write` never contains `/`; policy
@@ -53,22 +55,28 @@ finding.
 
 ## 4. Nothing unauthenticated (ADR-011, invariant 4)
 
-Every `/api/*` route except `/api/health` and `/api/auth/*`, and every
-`/term` websocket upgrade, requires the Keycloak session (session JWT or
-single-use ticket). Backend-to-gateway uses the service credential.
+Every `/api/*` route except `/api/health`, `/api/ready` (#182) and
+`/api/auth/*`, and every `/term` websocket upgrade, requires the Keycloak
+session (session JWT or single-use ticket). Backend-to-gateway uses the
+service credential.
 
 **Check:** new routes register `authenticate` (or `requireAdmin`); the
 websocket rejects before upgrade; no anonymous path to the gateway in UI,
 backend or Helm values. An anonymous access path is a high finding.
 
-## 5. One image per harness (invariant 5)
+## 5. One catalog entry per harness (invariant 5)
 
-Harness images (`quay.io/guimou/<box>:<tag>`, pinned by digest in the
-catalog) are one per ccbox image. Never bundle harnesses into one image;
-never hardcode an image that belongs in catalog data.
+Each harness key has one catalog row carrying a full digest-pinned image
+(`<registry>/<repo>:<tag>@sha256:<digest>`); two keys may share an image;
+never bundle several harnesses into one image. The registry is an
+administrator's choice (a private mirror is legitimate) — the digest pin
+is the supply-chain guarantee — and the shipped defaults come from
+`quay.io/guimou/<box>`. A catalog image change is security-sensitive and
+audited (#194).
 
-**Check:** harness-to-image mapping is data (catalog rows or
-`DEFAULT_HARNESS_TEMPLATES` until M10), not baked-in logic.
+**Check:** harness-to-image mapping is catalog data, not baked-in logic;
+every image is a registry-qualified digest pin; no check or document
+treats the registry as the rule.
 
 ## 6. Backend-enforced authorization (ADR-011, invariant 8)
 

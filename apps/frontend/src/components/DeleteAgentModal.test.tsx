@@ -59,12 +59,42 @@ describe('DeleteAgentModal', () => {
     expect(onDeleted).not.toHaveBeenCalled();
   });
 
-  it('shows the 8.3 helper text', () => {
+  it('the keep-data copy names the orphan, the Kept volumes surface and the limit', () => {
     stubApi({});
     render(<DeleteAgentModal agent={agent} onClose={vi.fn()} onDeleted={vi.fn()} />);
-    expect(
-      screen.getByText('No data volume exists yet: private volumes arrive in 8.3.'),
-    ).toBeInTheDocument();
+    expect(screen.queryByText(/private volumes arrive in 8\.3/)).not.toBeInTheDocument();
+    expect(screen.getByText(/orphaned PVC/)).toBeInTheDocument();
+    expect(screen.getByText(/Kept volumes/)).toBeInTheDocument();
+    expect(screen.getByText(/kept-volume limit/)).toBeInTheDocument();
+  });
+
+  it('toggling the switch onto delete-data shows the destructive copy', () => {
+    stubApi({});
+    render(<DeleteAgentModal agent={agent} onClose={vi.fn()} onDeleted={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText("Also delete the agent's data"));
+    expect(screen.getByText(/volume and all of its data are deleted/)).toBeInTheDocument();
+    expect(screen.queryByText(/orphaned PVC/)).not.toBeInTheDocument();
+  });
+
+  it('409 kept_volume_limit_reached shows the server message and keeps the modal open', async () => {
+    stubApi({
+      [`DELETE /api/agents/${agent.id}?deleteData=false`]: {
+        status: 409,
+        body: {
+          error: {
+            code: 'kept_volume_limit_reached',
+            message:
+              'the agent owner already keeps the maximum of 1 volumes; purge a kept volume or delete this agent\u2019s data instead',
+          },
+        },
+      },
+    });
+    const onDeleted = vi.fn();
+    render(<DeleteAgentModal agent={agent} onClose={vi.fn()} onDeleted={onDeleted} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText(/maximum of 1 volumes/)).toBeInTheDocument();
+    expect(onDeleted).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
   });
 
   it('Cancel calls onClose and sends no request', () => {
@@ -74,5 +104,14 @@ describe('DeleteAgentModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onClose).toHaveBeenCalled();
     expect(mock).not.toHaveBeenCalled();
+  });
+
+  // #137 — the safe action takes initial focus, so Tab moves into the dialog
+  // instead of starting at PF's Close button.
+  it('initial focus lands on Cancel, not the Close button (#137)', async () => {
+    render(<DeleteAgentModal agent={agent} onClose={vi.fn()} onDeleted={vi.fn()} />);
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' })),
+    );
   });
 });

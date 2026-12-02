@@ -93,6 +93,26 @@ describe('AuthProvider', () => {
     );
   });
 
+  it('skips the auth_error strip for a pathname starting with // (security review L1)', async () => {
+    stubApi(anonymousApi());
+    const { getByTestId } = renderWithProviders(<AuthProbe />, {
+      route: '//evil.example/?auth_error=state_expired',
+    });
+    // The notice is still read from the query string…
+    await waitFor(() => expect(getByTestId('notice')).toHaveTextContent(/^state_expired$/));
+    await waitFor(() =>
+      expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+    );
+    // …and the strip is skipped. `history.replaceState` would throw a
+    // SecurityError for a `//` pathname, so the observable contract is the
+    // query string left intact after the passive effect settles (MemoryRouter
+    // never throws, so "still there" is the only assertion available).
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByTestId('location')).toHaveTextContent(
+      /^\/\/evil\.example\/\?auth_error=state_expired$/,
+    );
+  });
+
   it('maps an unknown auth_error value to login_failed', async () => {
     stubApi(anonymousApi());
     renderWithProviders(<AuthProbe />, { route: '/?auth_error=%3Cscript%3E' });
@@ -147,6 +167,29 @@ describe('AuthProvider', () => {
     expect(redirect).toHaveBeenCalledWith('https://kc.example/logout?x=1');
   });
 
+  it.each(['javascript:alert(1)', 'ftp://kc.example/logout', 'http://'])(
+    'logout does not redirect for a non-http(s) endSessionUrl (%s)',
+    async (endSessionUrl) => {
+      stubApi(
+        authenticatedApi(ME_USER, {
+          'POST /api/auth/logout': {
+            status: 200,
+            body: { status: 'success', endSessionUrl },
+          },
+        }),
+      );
+      const { redirect } = renderWithProviders(<AuthProbe />);
+      await waitFor(() =>
+        expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Logout' }));
+      await waitFor(() =>
+        expect(screen.getByTestId('status')).toHaveTextContent(/^unauthenticated$/),
+      );
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
   it('logout without endSessionUrl stays local', async () => {
     stubApi(
       authenticatedApi(ME_USER, {
@@ -198,8 +241,7 @@ describe('AuthProvider', () => {
 
   it('never calls /api/auth/* while the health check keeps failing', async () => {
     const mock = stubApi({});
-    renderWithProviders(<AuthProbe />);
-    await waitFor(() => expect(mock).toHaveBeenCalledWith('/api/health', expect.anything()));
+    renderWithProviders(<AuthProbe />, { health: 'failed' });
     // Give the connection loop (maxWaitMs=20 in renderWithProviders) time to give up.
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.getByTestId('status')).toHaveTextContent(/^loading$/);

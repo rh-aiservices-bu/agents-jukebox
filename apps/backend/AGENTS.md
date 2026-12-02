@@ -13,9 +13,14 @@
   `STATIC_DIR` (default `apps/frontend/dist`, resolved from the module) with an SPA fallback for GET/HEAD
   outside `/api`, `/term`, `/assets`; hashed `assets/*` are `immutable`, everything else `no-cache`; an
   absent dir disables it. Unknown routes return `{ error: { code: 'route_not_found', … } }`. Health is
-  `GET /api/health`.
-- `@nvidia/openshell-sdk` runtime imports live ONLY in `src/gateway/`
-  (single integration point; other modules import SDK types only).
+  `GET /api/health`. **Dev gotcha:** the same default resolves under tsx, so `pnpm dev` on :3000 serves
+  a stale built SPA whenever `apps/frontend/dist` exists — use :5173 for UI work, or point `STATIC_DIR`
+  at a missing path when exercising the API alone.
+- `src/gateway/` is the only **SDK runtime connection** (client
+  construction, RPCs; ADR-008 item 3). The `SdkError` class may be
+  imported wherever a facade error is classified
+  (`admin/shared-registry-routes.ts`: `not_found` → 400) — that import
+  opens no connection. Everything else imports SDK types only.
 - Tests use `fastify.inject` (in-memory, no sockets) — never start a
   server in a test (the one exception is `term.test.ts`, which
   legitimately needs a real HTTP+WS server to exercise the upgrade
@@ -32,7 +37,8 @@
 - Module layout (`docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
   stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
-  `admin/`, plus `ops/` (the dev-install operator CLI, below). The Phase 0–2 modules
+  `admin/`, `kube/` (the single Kubernetes REST seam, #185), plus `ops/`
+  (the dev-install operator CLI, below). The Phase 0–2 modules
   (repositories, git fetch flow, sandbox routes, legacy terminal) are retired as of
   #83; `launch/templates.ts` itself went in #80 (ADR-014 amended: there is no gateway workload
   template anymore — every agent sandbox is created inline,
@@ -48,10 +54,12 @@
 - Composed-policy inputs are validated before they are stored: any route
   or store that writes a host destined for `policy/network.ts` must pass
   it through `normalizeAgentHost` and refuse what the composer refuses
-  (IP literals, `*.` wildcards). The composer throws loudly on those, the
-  store has no delete path, and one bad row breaks the agent's
-  effective-policy report, its config PUT and every recreate (#111:
-  400 `network_request_unsupported_host`, plus a store-side filter).
+  (IP literals, `*.` wildcards). The composer throws loudly on those, and
+  one bad row breaks the agent's effective-policy report, its config PUT
+  and every recreate until someone revokes it (#111: 400
+  `network_request_unsupported_host`, plus a store-side filter). The
+  #193 revoke is incident response, not a substitute for validating
+  before storing: a bad row must never land.
 - A decision API that carries a gateway `review_token` keeps it inside
   `gateway/` and the route: never in a response, never in a log line
   (`logging.ts` redact paths are belt-and-braces), and never in a
@@ -175,28 +183,48 @@
      ticket, wrong Origin, `resetAndDestroy()` mid-handshake, a hanging
      authorization lookup (deadline, late result, reset racing the
      rejection).
-- Tickets are in memory per pod (`auth/tickets.ts`, 30 s, single use,
-  deleted before the expiry check); more than one replica needs #101.
+- Tickets are shared now: `auth/tickets.ts` over the `term_tickets` table
+  (#101, migration `016`) stores only `sha256(ticket)` and the upgrade
+  consumes a row with one atomic `DELETE … RETURNING` — 30 s TTL, single
+  use across replicas, expired rows purged on every issue, no entry cap.
+  The consume is bounded at 2 s (`TICKET_LOOKUP_TIMEOUT_MS`): a
+  rejection, a timeout or a socket close answers the same raw 401 and a
+  late rejection is absorbed. One replica is still required — for #179's
+  in-process locks, the revocation registry and the socket caps.
   `TermTicketBinding` has the single variant `kind: 'agent'` (#81, #83):
   the agent id plus a snapshot of the minting principal (`sub`, groups,
   admin flag) for the upgrade's re-authorization.
 
 ## Ops CLI, term bootstrap, harness wiring
 
-- `src/ops/` (`cli.ts profiles|status|orphans`) is a one-shot operator CLI
-  run inside the console pod by `infra/dev-install`. It never starts the
-  HTTP server or runs migrations, and it prints ids and counts only: never
-  a profile body, config value or env value; errors are message-only, exit
-  2 (ADR-014). `orphans [--delete]` (#176) is the exception that also opens
-  a short-lived database pool: it lists leaked relay providers/profiles
-  against `agent_credentials` and `shared_providers`, dry-run by default,
-  exit 1 on candidates — see `deployment.md` § Operator runbook. The
-  `templates` command went with the gateway workload template (#80).
-- `src/term/bootstrap.ts` builds the tmux bootstrap and the harness
-  wrapper script from fixed literals only: names travel as separate argv
-  elements, and the per-CLI shims (`HARNESS_CLI_SHIM`) read config
-  through double-quoted env expansions at run time, never by pasting a
-  value into the script (ADR-004 as amended).
+- `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles`) is a
+  one-shot operator CLI run inside the console pod by `infra/dev-install`.
+  It never starts the HTTP server or runs migrations, and it prints ids
+  and counts only: never a profile body, config value or env value; errors
+  are message-only, exit 2 (ADR-014). `orphans [--delete]` (#176) and
+  `credential-profiles` (#191) are the exceptions that also open a
+  short-lived database pool. `orphans` lists leaked relay
+  providers/profiles against `agent_credentials` and `shared_providers`,
+  dry-run by default, exit 1 on candidates — see `deployment.md` §
+  Operator runbook. `credential-profiles` re-composes every `aj-*`
+  credential platform profile from the stored rows, the catalog template
+  and the compiled `HARNESS_BINARIES` (the post-upgrade repair; content
+  compare, live-RV update, import only when missing), prints ids/counts,
+  exits 1 when any profile failed, takes no stdin/flags, and never
+  touches a committed `m8-*`/`github-https` profile — see `deployment.md`
+  § Re-converging relayed credential profiles. The `templates` command
+  went with the gateway workload template (#80).
+- `src/term/bootstrap.ts` builds the tmux bootstrap from fixed literals:
+  sandbox/session names travel as separate argv elements, and the per-CLI
+  shims (`HARNESS_CLI_SHIM`) read config through double-quoted env
+  expansions at run time, never by pasting a value into the script. The
+  wrapper's CLI call is the harness row's *effective argv* (#198): a
+  DB-authored `defaultCommand` reaches the `bash -lc` script only word by
+  word, after the read-path re-assertion (each word `/^[a-z]+$/`, ≤ 16
+  words, each ≤ 64 characters, `argv[0]` not a login-shell word, a bash
+  reserved word or a shadowing/blocking builtin), and the script builder
+  re-asserts the same bounds before joining — never passed as a shell
+  string (ADR-004 as amended).
 - Adding a harness, or wiring one to a new inference endpoint:
   1. its inference env: derived template env in
      `src/launch/inference-env.ts`, or a shim in `term/bootstrap.ts` when

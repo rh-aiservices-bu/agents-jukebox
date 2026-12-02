@@ -13,6 +13,8 @@ import {
   findSecretLikeEnvKeys,
   HARNESS_NAMES,
   type Harness,
+  hasControlChar,
+  isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -66,17 +68,6 @@ function isValidAgentName(v: unknown): v is string {
   return (
     typeof v === 'string' && v.length >= 1 && v.length <= NAME_MAX_LENGTH && NAME_PATTERN.test(v)
   );
-}
-
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead. */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 const INVALID_NAME_MESSAGE =
@@ -179,7 +170,7 @@ export function parseUpdateAgentBody(body: unknown): Validated<AgentPatch> {
 }
 
 const INVALID_SHARE_MESSAGE =
-  'each share needs principalType user or group and a non-empty principal of at most 255 characters without surrounding spaces';
+  'each share needs principalType user or group; user principals are a non-empty sub, group principals a full Keycloak path starting with "/" (e.g. /devs), at most 255 characters, without surrounding spaces or control characters';
 
 function isValidShareGrant(v: unknown): v is ShareGrant {
   if (!isPlainObject(v) || !hasOnlyKeys(v, ['principalType', 'principal'])) {
@@ -199,6 +190,11 @@ function isValidShareGrant(v: unknown): v is ShareGrant {
     return false;
   }
   if (principal !== principal.trim() || hasControlChar(principal)) {
+    return false;
+  }
+  // #196 — a group share is an exact full Keycloak path; a bare leaf name
+  // would be stored and silently never match the full-path claim.
+  if (v.principalType === 'group' && !isFullGroupPath(principal)) {
     return false;
   }
   return true;
@@ -252,6 +248,22 @@ export function parseListLimit(query: unknown): Validated<number> {
     return fail('invalid_limit', 'limit must be a positive integer');
   }
   return ok(Math.min(value, AGENTS_LIST_MAX));
+}
+
+// #195 — the list route's admin-only `owner` filter: an exact Keycloak `sub`.
+// Absent → undefined (the unfiltered admin list). Anything that cannot be a
+// stored sub — a non-string (repeated param), an empty string, or one longer
+// than AGENT_PRINCIPAL_MAX_LENGTH — is 400 `invalid_owner`. No trimming: the
+// wire contract is exact; the UI trims before it sends.
+export function parseOwnerFilter(query: unknown): Validated<string | undefined> {
+  if (!isPlainObject(query) || query.owner === undefined) {
+    return ok(undefined);
+  }
+  const raw = query.owner;
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > AGENT_PRINCIPAL_MAX_LENGTH) {
+    return fail('invalid_owner', 'owner must be a single Keycloak user sub');
+  }
+  return ok(raw);
 }
 
 // #85: `PUT /api/agents/:id/config`. First failure wins; all codes are 400

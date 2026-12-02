@@ -1,0 +1,43 @@
+{{- /* #100 — PostgreSQL ingress NetworkPolicy: 5432/TCP only from this
+       release's console pod. A separate file because the object is gated
+       independently of the StatefulSet: rendered only for the in-cluster
+       database (postgresql.enabled) and while the default-on
+       postgresql.networkPolicy.enabled is true. Ingress only — no egress
+       rule — and it selects only the PostgreSQL pods, so OpenShell's own
+       sandbox policies (additive, per pod) are untouched. */}}
+{{- if .Values.postgresql.enabled }}
+{{- $np := .Values.postgresql.networkPolicy | default dict }}
+{{- /* The YAML-1.1 coercion of an unquoted `no`/`off`/`n` to bool false
+       happens in Helm's values loader, before this template runs, so this
+       guard can only catch type-wrong values (quoted strings, numbers,
+       maps). Overlays must spell out true/false (values.yaml comment). */}}
+{{- $enabled := true }}
+{{- if not (kindIs "invalid" $np.enabled) }}
+{{- if not (kindIs "bool" $np.enabled) }}
+{{- fail "postgresql.networkPolicy.enabled must be a boolean (true|false)" }}
+{{- end }}
+{{- $enabled = $np.enabled }}
+{{- end }}
+{{- if $enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agents-jukebox.fullname" . }}-postgresql
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "postgresql") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "console") | nindent 14 }}
+      ports:
+        - port: 5432
+          protocol: TCP
+{{- end }}
+{{- end }}

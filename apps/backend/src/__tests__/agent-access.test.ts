@@ -91,21 +91,21 @@ describe('decideAgentAccess', () => {
 
       it('stranger with a non-matching group -> 404', () => {
         const agent = makeAgent();
-        const shares = [makeShare({ principalType: 'group', principal: 'team-a' })];
+        const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
         const result = decideAgentAccess(
           { agent, shares },
-          caller({ sub: 'stranger-sub', groups: ['team-b'] }),
+          caller({ sub: 'stranger-sub', groups: ['/team-b'] }),
           { requireOwner },
         );
         expect(result).toEqual({ ok: false, status: 404, body: AGENT_NOT_FOUND });
       });
 
-      it('group name in a different case -> 404 (case-sensitive match)', () => {
+      it('group path in a different case -> 404 (case-sensitive match)', () => {
         const agent = makeAgent();
-        const shares = [makeShare({ principalType: 'group', principal: 'team-a' })];
+        const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
         const result = decideAgentAccess(
           { agent, shares },
-          caller({ sub: 'stranger-sub', groups: ['Team-A'] }),
+          caller({ sub: 'stranger-sub', groups: ['/Team-A'] }),
           { requireOwner },
         );
         expect(result).toEqual({ ok: false, status: 404, body: AGENT_NOT_FOUND });
@@ -133,10 +133,10 @@ describe('decideAgentAccess', () => {
 
   it('group share -> ok shared when requireOwner is false', () => {
     const agent = makeAgent();
-    const shares = [makeShare({ principalType: 'group', principal: 'team-a' })];
+    const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
     const result = decideAgentAccess(
       { agent, shares },
-      caller({ sub: 'member-sub', groups: ['team-a'] }),
+      caller({ sub: 'member-sub', groups: ['/team-a'] }),
       { requireOwner: false },
     );
     expect(result).toEqual({ ok: true, agent, shares, role: 'shared' });
@@ -144,13 +144,37 @@ describe('decideAgentAccess', () => {
 
   it('group share -> 403 agent_owner_required when requireOwner is true', () => {
     const agent = makeAgent();
-    const shares = [makeShare({ principalType: 'group', principal: 'team-a' })];
+    const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
     const result = decideAgentAccess(
       { agent, shares },
-      caller({ sub: 'member-sub', groups: ['team-a'] }),
+      caller({ sub: 'member-sub', groups: ['/team-a'] }),
       { requireOwner: true },
     );
     expect(result).toEqual({ ok: false, status: 403, body: AGENT_OWNER_REQUIRED });
+  });
+
+  // #196 — exact full-path matching: a nested path the caller could mint
+  // under a group they manage, and a legacy leaf name, both match nothing.
+  it('a nested group path does not match a root share', () => {
+    const agent = makeAgent();
+    const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
+    const result = decideAgentAccess(
+      { agent, shares },
+      caller({ sub: 'member-sub', groups: ['/team-x/team-a'] }),
+      { requireOwner: false },
+    );
+    expect(result).toEqual({ ok: false, status: 404, body: AGENT_NOT_FOUND });
+  });
+
+  it('a short group name does not match a full-path share', () => {
+    const agent = makeAgent();
+    const shares = [makeShare({ principalType: 'group', principal: '/team-a' })];
+    const result = decideAgentAccess(
+      { agent, shares },
+      caller({ sub: 'member-sub', groups: ['team-a'] }),
+      { requireOwner: false },
+    );
+    expect(result).toEqual({ ok: false, status: 404, body: AGENT_NOT_FOUND });
   });
 
   it('the 404 body is content-equal across not-found cases', () => {
@@ -174,19 +198,37 @@ describe('callerFromRequest', () => {
 
   it('admin true only when groups contains the configured group', () => {
     const caller = callerFromRequest(
-      req(['agents-jukebox-admins']) as never,
-      'agents-jukebox-admins',
+      req(['/agents-jukebox-admins']) as never,
+      '/agents-jukebox-admins',
     );
     expect(caller.admin).toBe(true);
   });
 
   it('admin false when groups does not contain the configured group', () => {
-    const caller = callerFromRequest(req(['other']) as never, 'agents-jukebox-admins');
+    const caller = callerFromRequest(req(['/other']) as never, '/agents-jukebox-admins');
+    expect(caller.admin).toBe(false);
+  });
+
+  // #196 — both sides are full paths: a nested group the caller manages and
+  // a legacy short name can never match the configured root path.
+  it('a nested leaf is not admin', () => {
+    const caller = callerFromRequest(
+      req(['/team-a/agents-jukebox-admins']) as never,
+      '/agents-jukebox-admins',
+    );
+    expect(caller.admin).toBe(false);
+  });
+
+  it('a short name is not admin', () => {
+    const caller = callerFromRequest(
+      req(['agents-jukebox-admins']) as never,
+      '/agents-jukebox-admins',
+    );
     expect(caller.admin).toBe(false);
   });
 
   it('admin false when adminGroup is undefined', () => {
-    const caller = callerFromRequest(req(['agents-jukebox-admins']) as never, undefined);
+    const caller = callerFromRequest(req(['/agents-jukebox-admins']) as never, undefined);
     expect(caller.admin).toBe(false);
   });
 });

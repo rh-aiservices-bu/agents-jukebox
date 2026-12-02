@@ -46,49 +46,62 @@ Two groups:
 - `agents-jukebox-users` — console users (also the CLI device-grant
   user);
 - `agents-jukebox-admins` — members get the console `admin` role
-  (`console.auth.adminGroup` / `AUTH_ADMIN_GROUP` default).
+  (`console.auth.adminGroup` / `AUTH_ADMIN_GROUP` default
+  `/agents-jukebox-admins`).
 
 UI paths: Groups → Create group; Users → *user* → Groups → Join group.
-Group **names** (full path off) reach the `groups` claim; membership is
-read at login (changes apply at the next login, not live). A fresh
-realm has no users: Users → Add user → set a username, then
-Credentials → Set password (temporary off) before joining it to
-`agents-jukebox-users` and, for an admin test login,
-`agents-jukebox-admins`.
+The created root-group *names* are the leaves above; the `groups` claim
+carries their **full paths** — `/agents-jukebox-users`,
+`/agents-jukebox-admins` — because the console client's groups mapper
+has Full group path **on** (below). Admin detection and group shares
+compare those exact paths: a nested group such as
+`/teamX/agents-jukebox-admins` (creatable by a delegated manager of
+`/teamX`) matches nothing configured, which is what closes the
+nested-group spoofing hole (#196). Membership is read at login (changes
+apply at the next login, not live). A fresh realm has no users:
+Users → Add user → set a username, then Credentials → Set password
+(temporary off) before joining it to `agents-jukebox-users` and, for
+an admin test login, `agents-jukebox-admins`.
 
 ## Clients
 
-Two clients, one per consumer:
+Three clients, one per consumer plus the console's opt-in confidential
+twin:
 
 | Client | Kind | Flows | Notes |
 | --- | --- | --- | --- |
-| `agents-jukebox-console` | public (default) or confidential; PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
+| `agents-jukebox-console` | public always; PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | the console's client with the flag off/unset; audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
+| `agents-jukebox-console-web` | confidential (`client-secret`); PKCE S256 sent by the backend | authorization code only (run by the console backend) | the console's client with `CONSOLE_CLIENT_CONFIDENTIAL=true`; groups mapper adds `groups`; no service account, no direct grants, no device grant. Present in the realm on every install; unused with the flag off |
 | `agents-jukebox-gateway` | confidential, service account | `client_credentials` | resource-server client whose name is the gateway's `oidc.audience`; its OWN audience mapper is required (see below) |
 
-### Console client `agents-jukebox-console`
+### Console clients
 
-- **Client type**: public by default — *Client authentication* off, no
-  secret, the backend sends `client_id` in the token request. The
+The dev-install realm template declares both console clients on every
+install; `CONSOLE_CLIENT_CONFIDENTIAL` only selects which one the
+console authenticates as. Both carry the same `agents-jukebox-groups`
+mapper (full group paths on, ID-token claim on), because the console
+reads `groups` off the verified ID token and either client can be the
+token source.
+
+#### CLI client `agents-jukebox-console`
+
+- **Client type**: public, always — *Client authentication* off, no
+  secret; with the flag off the console uses this client too. The
   backend always sends `code_challenge`/`code_challenge_method=S256`
-  (`oidc.ts:124-125`); spike S1 §5 only observed Keycloak *accept*
-  those parameters, never a request without them. Explicitly require
-  it on the client: Client details → Advanced → **Proof Key for Code
-  Exchange Code Challenge Method** = `S256` (UI path only). This
-  mitigates authorization-code injection (RFC 7636 §1) against the
-  public client and is harmless for the confidential variant too.
-  Confidential is also supported: *Client authentication* on, the
-  secret goes into Secret `agents-jukebox-console-client` per
-  `deployment.md` § Console login; the backend then authenticates with
-  HTTP Basic (`client_secret_basic`) — not yet verified against RHBK.
-- **PKCE impact on the `openshell` CLI is unverified for both flows
-  sharing this `client_id`**: Keycloak's device endpoint enforces the
-  client's PKCE method too (`DeviceEndpoint` →
-  `AuthorizationEndpointChecker.checkPKCEParams`), so enforcing S256
+  (`oidc.ts:124-125`); spike S1 §5 only observed Keycloak *accept* those
+  parameters, never a request without them. Explicitly require it on
+  the client: Client details → Advanced → **Proof Key for Code Exchange
+  Code Challenge Method** = `S256` (UI path only). This mitigates
+  authorization-code interception (RFC 7636 §1) and injection
+  (RFC 9700 §4.5.3) against the public client.
+- **PKCE impact on the `openshell` CLI is unverified**: Keycloak's
+  device endpoint enforces the client's PKCE method too (`DeviceEndpoint`
+  → `AuthorizationEndpointChecker.checkPKCEParams`), so enforcing S256
   may also require a `code_challenge` on the headless device grant
   (`OPENSHELL_NO_BROWSER=1`), not only on the optional interactive
   browser flow; whether the installed CLI sends one on either path is
-  unverified. Verify on cluster (`status.md` § Verify on cluster)
-  before enforcing S256 in a namespace used for CLI login.
+  unverified. Verify on cluster (`status.md` § Verify on cluster) before
+  enforcing S256 in a namespace used for CLI login.
 - **Standard flow** on, **Direct access grants** off.
 - **ID token signature**: leave the realm default RS256 — the console
   accepts only RS256.
@@ -98,57 +111,112 @@ Two clients, one per consumer:
   `oauth2.device.authorization.grant.enabled = true`. It is an
   *attribute* (Client details → Advanced), not a top-level field, on
   RHBK v26 — headless `openshell` login uses the Device Authorization
-  Grant (RFC 8628) and fails without it (S1 §4).
-- **Audience mapper** (load-bearing): add a dedicated
+  Grant (RFC 8628) and fails without it (S1 §4). The client stays public
+  in both flag states, so the device token poll needs no client secret
+  and no `OPENSHELL_OIDC_CLIENT_SECRET` export.
+- **Audience mapper** (load-bearing for the CLI): add a dedicated
   audience-mapper (Client scopes → dedicated scope → Mappers) putting
   `agents-jukebox-gateway` into the access token's `aud`. The device
   flow has no audience request parameter, so without the mapper the
   first login mints `aud: "account"` and the gateway rejects
-  `invalid token: InvalidAudience` (S1 §4).
-- **Groups mapper**: add a group-membership mapper writing the
-  top-level claim `groups` with Full group path **off** and
+  `invalid token: InvalidAudience` (S1 §4). Nothing consumes the
+  console's access token, so this mapper is not copied to the web
+  client.
+- **Groups mapper** (both clients): add a group-membership mapper
+  writing the top-level claim `groups` with Full group path **ON** and
   **Add to ID token** ON (the console's OIDC relying party reads
-  `groups` off the verified ID token, never the access token), so
-  tokens carry `groups: ["agents-jukebox-users"]` — the group→role
-  path below consumes group names (S1 §6). The admin group is
-  `agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default) — membership
-  grants the console's `admin` role. **This mapper is
-  distinct from the gateway client's own mapper setup above and must
-  be checked independently**: creating the claim WITHOUT "Add to ID
-  token" (e.g. the access-token-only form some kcadm recipes default
-  to) leaves the console's ID token with no `groups` claim at all —
-  the backend then logs `id token carries no groups claim — check the
-  console client groups mapper "Add to ID token"` (claim name only,
-  never a value) and silently grants every user zero roles, including
-  members of `agents-jukebox-admins`. If the console ever shows "admin
-  detection not working" with no other error, check this setting
-  first.
-- **Redirect/post-logout URIs and web origins**, one row per console
-  origin:
+  `groups` off the verified ID token, never the access token), so tokens
+  carry `groups: ["/agents-jukebox-users"]` — the group→role path below
+  consumes those full paths (S1 §6, amended by #196). The admin group is
+  `/agents-jukebox-admins` (`AUTH_ADMIN_GROUP` default, a full path — the
+  backend refuses to start on a bare name) and membership is an exact
+  `groups.includes(...)`, never a suffix match. The dev-install realm
+  template (`infra/dev-install/keycloak/`) sets both `full.path` and the
+  companion `full.group.path` mapper keys to the string `"true"`,
+  because `_realm_reconcile_mapper` merges the template over the live
+  mapper and never prunes: a key omitted from the template would stay
+  absent on fresh realms but present on converged ones. The web client
+  carries a byte-identical mapper; the requirement applies to whichever
+  console client is in use. **Observed live 2026-11-28 (#282, gateway
+  0.1.10):** an upgraded dev realm still carried `full.path=false` on
+  the console client — every admin route answered `403 forbidden` with
+  nothing pointing at the mapper — until `install.sh realm` ran again
+  and converged it (fresh login → `roles:["admin"]`). A fresh realm gets
+  the template's `true`; an upgraded one is correct only after a
+  `realm` re-run. **Threat note:** with full paths on, a delegated
+  manager of `/teamX` can create `/teamX/agents-jukebox-admins`, but
+  that path matches neither the configured admin group nor any share to
+  `/agents-jukebox-admins` — the spoofing route that leaf names allowed
+  is closed. **This mapper is distinct from the gateway client's own
+  mapper setup above and must be checked independently**: creating the
+  claim WITHOUT "Add to ID token" (e.g. the access-token-only form some
+  kcadm recipes default to) leaves the console's ID token with no
+  `groups` claim at all — the backend then logs `id token carries no
+  groups claim — check the console client groups mapper "Add to ID
+  token" and "Full group path"` (claim name only, never a value) and
+  silently grants every user zero roles, including members of
+  `/agents-jukebox-admins`. A realm left with Full group path **off**
+  instead logs `id token groups carry short names — enable "Full group
+  path" on the console client groups mapper` (a count only) at every
+  login, and no user matches the admin group or a full-path group share
+  until the realm is reconciled and the user signs in again. If the
+  console ever shows "admin detection not working" with no other error,
+  check this setting first.
 
-  | Where the console runs | Valid redirect URIs | Valid post logout redirect URIs | Web origins |
-  |---|---|---|---|
-  | Release in namespace `<ns>` | `https://agents-jukebox-<ns>.<apps-domain>/api/auth/callback` | `https://agents-jukebox-<ns>.<apps-domain>/` | `https://agents-jukebox-<ns>.<apps-domain>` |
-  | Local dev (`CONTRIBUTING.md`) | `http://localhost:5173/api/auth/callback` | `http://localhost:5173/` | `http://localhost:5173` |
-  | `openshell` CLI browser flow (optional) | `http://127.0.0.1:*`, `http://localhost:*` | — | — |
+#### Console web client `agents-jukebox-console-web`
 
-  Host = `<route.name>-<namespace>.<apps-domain>` (`route.name` default
-  `agents-jukebox`; edge termination, `spec.host` omitted). One client
-  serves every namespace — add a row's entries per install (the
-  `realm` step's reconcile unions them in, never prunes an existing
-  install's rows — see `install.sh` § `realm`). Web origin is
-  defensive, not load-bearing for the current flow: the authorization
-  request is a top-level browser
-  redirect and the code exchange happens server-to-server from the
-  backend, so Keycloak's Web Origins CORS check (which only gates
-  direct browser XHR to Keycloak, e.g. a JS adapter's silent-SSO iframe
-  or a userinfo call) never runs against this design today. Set it
-  anyway so a future direct browser call to Keycloak from the console
-  origin isn't blocked by a missing entry. The CLI row needs no
-  redirect URI for the headless Device Authorization Grant
-  (`OPENSHELL_NO_BROWSER=1`, the working CLI path); the localhost
-  wildcard also covers local dev and is dev-realm only — not executed
-  on the dev realm, recorded so the gap is documented.
+- **Client type**: confidential — *Client authentication* on
+  (`client-secret`); the backend sends `client_secret_basic`, with both
+  halves form-encoded before base64 (RFC 6749 §2.3.1), unit-covered for
+  reserved characters (`apps/backend/src/__tests__/auth-oidc.test.ts:118-139`).
+  The console uses this client when `CONSOLE_CLIENT_CONFIDENTIAL=true`.
+- **Secret ownership**: Keycloak generates the secret; it is never chosen
+  by the recipe. `realm` **reads it back**
+  (`GET /clients/{id}/client-secret`) into Secret
+  `agents-jukebox-console-client` key `client-secret`, rotating once
+  with `POST` if that value is empty. It never writes a secret into
+  Keycloak: a `PUT` on that endpoint answers 404 on RHBK, and the
+  `secret` field of the client representation is ignored
+  (`docs/project/lessons.md`). The mount path and the hand-run snippet
+  are in `deployment.md` § Console login.
+- **Flows**: standard flow on; implicit flow, direct access grants and
+  service accounts off; **no device-grant attribute** (the CLI stays on
+  the public client).
+- **PKCE**: the backend sends `code_challenge`/`code_challenge_method=S256`
+  for both clients; a confidential client does not require the setting,
+  so no explicit challenge-method attribute is added.
+- **Groups mapper**: identical `agents-jukebox-groups` mapper (full paths
+  on, ID-token claim on); the requirement above applies because this
+  client supplies the flag-on console's ID token.
+- **No audience mapper**: nothing consumes the web client's access token.
+
+#### Redirect/post-logout URIs and web origins
+
+Both console clients carry these rows — the public one for the flag-off
+console and the CLI, the web one for the flag-on console:
+
+| Where the console runs | Valid redirect URIs | Valid post logout redirect URIs | Web origins |
+|---|---|---|---|
+| Release in namespace `<ns>` | `https://agents-jukebox-<ns>.<apps-domain>/api/auth/callback` | `https://agents-jukebox-<ns>.<apps-domain>/` | `https://agents-jukebox-<ns>.<apps-domain>` |
+| Local dev (`CONTRIBUTING.md`) | `http://localhost:5173/api/auth/callback` | `http://localhost:5173/` | `http://localhost:5173` |
+| `openshell` CLI browser flow (optional) | `http://127.0.0.1:*`, `http://localhost:*` | — | — |
+
+Host = `<route.name>-<namespace>.<apps-domain>` (`route.name` default
+`agents-jukebox`; edge termination, `spec.host` omitted). Each console
+client serves every namespace — add a row's entries per install (the
+`realm` step's reconcile unions them in, never prunes an existing
+install's rows — see `install.sh` § `realm`). Web origin is defensive,
+not load-bearing for the current flow: the authorization request is a
+top-level browser redirect and the code exchange happens server-to-server
+from the backend, so Keycloak's Web Origins CORS check (which only gates
+direct browser XHR to Keycloak, e.g. a JS adapter's silent-SSO iframe or
+a userinfo call) never runs against this design today. Set it anyway so
+a future direct browser call to Keycloak from the console origin isn't
+blocked by a missing entry. The CLI row applies to the public client
+only and needs no redirect URI for the headless Device Authorization
+Grant (`OPENSHELL_NO_BROWSER=1`, the working CLI path); the localhost
+wildcard also covers local dev and is dev-realm only — not executed on
+the dev realm, recorded so the gap is documented.
 
 ### Logout
 
@@ -158,9 +226,13 @@ User menu → Log out → the backend's `POST /api/auth/logout` clears
 (`${publicUrl}/`, exactly matching the client's registered entry; no
 `id_token_hint`, since the console keeps no ID token) → Keycloak ≥18
 (RHBK 26) shows its
-"Do you want to log out?" confirmation page, then redirects back. A
-post-logout URI missing from the client's Valid post logout redirect
-URIs makes Keycloak show "Invalid redirect uri" instead.
+"Do you want to log out?" confirmation page, then redirects back. Passing
+`id_token_hint` would require keeping the ID token server-side, which
+ADR-011's stateless session rules out
+(`docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md:75-90`);
+the confirmation click is the accepted cost. A post-logout URI missing
+from the client's Valid post logout redirect URIs makes Keycloak show
+"Invalid redirect uri" instead.
 
 ### Gateway client `agents-jukebox-gateway`
 
@@ -217,24 +289,27 @@ The spike S1 cluster's example (`https://sso.apps.cluster-bhdmn.dyn.redhatworksh
 ## Group-to-role mapping path
 
 The tokens carry a top-level `groups` claim via the
-`oidc-group-membership-mapper` (group **names**, not full paths) —
-chosen over Keycloak's canonical `realm_access.roles` path to match
-ADR-011's group-based model: the console consumes group names
-directly, no role translation in between (S1 §6). The gateway itself
-is in auth-only mode this phase (below) and consumes no role claim at
-all.
+`oidc-group-membership-mapper` with full group **paths** (`/devs`, not
+`devs`, #196) — chosen over Keycloak's canonical
+`realm_access.roles` path to match ADR-011's group-based model: the
+console consumes paths directly, no role translation in between
+(S1 §6). The gateway itself is in auth-only mode this phase (below)
+and consumes no role claim at all.
 
 - **Console**: `admin` = member of `AUTH_ADMIN_GROUP`
-  (`agents-jukebox-admins` default).
+  (`/agents-jukebox-admins` default), an exact full-path match.
 - **Gateway auth-only mode**: leave all three role keys empty
   (`roles_claim`, `admin_role`, `user_role` — ADR-011: gateway RBAC is
   not used for per-user isolation this phase) — see the enable command
   below.
 - **Team mode (later)**: gateway RBAC mode with
   `gatewayConfig.openshell.gateway.oidc.roles_claim=groups` and
-  `admin_role` / `user_role` set from group names (e.g.
-  `agents-jukebox-admins` / `agents-jukebox-users`); both must be set
-  together.
+  `admin_role` / `user_role` set from **full group paths**
+  (`/agents-jukebox-admins` / `/agents-jukebox-users`); both must be
+  set together, and the gateway's **own** client mapper must emit
+  full paths too (Full group path on) — the template mapper above
+  belongs to the console client, so a realms-first deploy that flips
+  only the console mapper leaves the gateway's names short.
 
 ## Enabling the gateway's OIDC mode
 
@@ -252,11 +327,14 @@ gateway binary applies its compiled defaults
 The enable must pass **explicit `--set-string` empties**:
 
 ```sh
+helm get values -n "$NS" openshell -o yaml > /tmp/openshell-values.yaml
+
 helm upgrade openshell \
-  oci://ghcr.io/nvidia/openshell/helm-chart \
-  --version 0.1.5 \
+  oci://quay.io/ai-openshell/charts/openshell \
+  --version 0.1.10 \
   --namespace "$NS" \
-  --reuse-values \
+  --reset-values \
+  -f /tmp/openshell-values.yaml \
   --set "gatewayConfig.openshell\.gateway\.oidc.issuer=$ISSUER" \
   --set 'gatewayConfig.openshell\.gateway\.oidc.audience=agents-jukebox-gateway' \
   --set-string 'gatewayConfig.openshell\.gateway\.oidc.roles_claim=' \
@@ -270,7 +348,10 @@ oc -n "$NS" logs statefulset/openshell | grep 'OIDC authentication enabled'
 is in **double** quotes so `$ISSUER` expands while the `\.` escapes
 survive. The chart's `checksum/gateway-config` annotation rolls the
 gateway pod when `gatewayConfig` changes. The dev `openshell` release
-was enabled this way on 2026-10-20 (#52).
+was enabled this way on 2026-10-20 (#52). Re-verified on chart 0.1.10
+(2026-11-28, #265): the escaped `--set` form renders the same
+`[openshell.gateway.oidc]` block as the values-file form (offline
+`helm template`, preflight disabled).
 
 - `--set server.tls.clientCaSecretName=""` from the OpenShell docs
   example is unnecessary here: the chart default already leaves the
@@ -278,7 +359,10 @@ was enabled this way on 2026-10-20 (#52).
   only when a client CA was configured at install.
 - **Preflight**: run `helm get values -n "$NS" openshell` on the
   live release first (confirm the live chart version before relying on
-  `--version 0.1.5` and `--reuse-values`).
+  `--version 0.1.10`), and write it to the file the recipe's `-f` consumes
+  (`/tmp/openshell-values.yaml`); `--reset-values -f` is used so a key the
+  upstream chart has added since the release gets its default instead of
+  being silently dropped.
 
 ## Operational gotchas
 
@@ -287,15 +371,15 @@ was enabled this way on 2026-10-20 (#52).
   the failed pod (`oc delete pod --force`) BEFORE `helm rollback` —
   the rollback does not take while the wedged pod holds the slot (S1
   §7).
-- **Checklist order**: realm, both clients, mappers, both groups,
+- **Checklist order**: realm, all three clients, mappers, both groups,
   device-grant attribute, verify an `openshell` CLI login against this
   realm (both flows if used, since PKCE enforcement is unverified for
-  either — § Console client) before setting the console client's PKCE
+  either — § Console clients) before setting the console client's PKCE
   Code Challenge Method = `S256`, then the console origin's
   redirect/post-logout URIs, the `agents-jukebox-oidc` Secret in the
   namespace — then the enable (the enable is the last step). Or run
   `infra/dev-install/install.sh realm` (#118), which reconciles the
-  realm, both clients, their mappers and both groups in one step
+  realm, all three clients, their mappers and both groups in one step
   instead of walking the UI — the PKCE Code Challenge Method setting
   above is not part of that reconcile and still needs the UI step.
 - The revert path (disable OIDC, export the previous values, delete

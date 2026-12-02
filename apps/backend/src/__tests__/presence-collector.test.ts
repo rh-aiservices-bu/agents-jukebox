@@ -5,6 +5,7 @@
 // logged); #202 adds the manifest-tier tests (freshness gate, capture
 // exec, aggregation, unknown-never-writes, scrubber).
 import { Writable } from 'node:stream';
+import type { Harness } from '@agents-jukebox/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PresenceCollectorDeps } from '../agents/presence/collector.js';
 import {
@@ -17,6 +18,7 @@ import { evaluatePresenceDetailed } from '../agents/presence/evaluate.js';
 import { compilePresencePack, loadPresencePacks } from '../agents/presence/packs.js';
 import type { AgentStatusRow } from '../db/stores/agent-status-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
+import { effectiveHarnessArgv } from '../term/bootstrap.js';
 import { ESC } from './helpers/presence.js';
 
 /** The REAL compiled packs — the runtime's own sets. The r2 HIGH
@@ -902,6 +904,40 @@ describe('presence collector — manifest tier (#202)', () => {
     expect(manifestCalls).toEqual([]);
   });
 
+  it('#229 — a heuristic done verdict reaches the manifest writer; a null reported word still sweeps', async () => {
+    const { collector, manifestCalls, logged } = makeManifestCollector({
+      packs: REAL_PACKS,
+      getAgentHarness: async () => 'ccbox',
+      // The ccbox reality after a completed turn: the tap carries no
+      // state (reportedState null), only the screen says done.
+      getAgentStatus: async () => ({ reportedState: null }) as unknown as AgentStatusRow,
+      manifestCapture: (nonce) =>
+        ({
+          exitCode: 0,
+          stdout: [
+            `===${nonce}P %0 claude`,
+            '✳ claude',
+            `===${nonce}T`,
+            '✻ Worked for 0s · done 5:57 PM',
+            '────────────────────────────────────❯',
+            '────────────────────────────────────  ⏵⏵ auto mode on (shift+tab to cycle)',
+            `===${nonce}E`,
+            '',
+          ].join('\n'),
+        }) as never,
+    });
+    collector.start();
+    await tickOnce();
+    collector.stop();
+    expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'done' }]);
+    const text = logged.join('\n');
+    expect(text).toContain('presence: manifest verdict');
+    expect(text).toContain('"verdict":"done"');
+    expect(text).toContain('heuristic_turn_done');
+    // Invariant 3: the log line carries the verdict, never screen text.
+    expect(text).not.toContain('Worked for 0s');
+  });
+
   it('a non-volatile reported done skips the sweep — no manifest exec, no write (r3 MED precedence gate)', async () => {
     // The gate is precedence-aware, not only freshness-aware: done/error
     // are projected indefinitely by the resolver (never aged), so no
@@ -1314,7 +1350,40 @@ describe('presence collector — manifest tier (#202)', () => {
     expect(manifestCalls).toEqual([{ agentId: AGENT_ID, state: 'working' }]);
     const text = logged.join('\n');
     expect(text).toContain('"shell_panes":1');
-    expect(text).toContain('"harness_panes":1');
+  });
+
+  it('no manifest sweep reads the catalog defaultCommand (#262 — the warn flood cannot occur)', async () => {
+    // The pre-#262 index.ts composition: resolve the row, then pass
+    // effectiveHarnessArgv's warn sink. PresenceCollectorDeps no longer
+    // has this dep; it is injected through a widened cast so any re-added
+    // per-sweep read (and its warn) fails this test.
+    const rowRead = vi.fn(async () => ['bash'] as const); // refused as argv[0]
+    const warn = vi.fn();
+    const logged: string[] = [];
+    const { gateway } = fakeGateway({
+      manifestCapture: (nonce) => ({ exitCode: 0, stdout: twoPaneStdout(nonce) }),
+    });
+    const { deps: storeDeps } = fakeStore();
+    const collector = createPresenceCollector({
+      gateway: gateway as unknown as PresenceCollectorDeps['gateway'],
+      statusMap: async () => statusMap(),
+      ...storeDeps,
+      packs: WORKING_PACKS,
+      getAgentHarness: async () => 'ompbox',
+      getHarnessCommand: async (harness: Harness) =>
+        effectiveHarnessArgv(harness, await rowRead(), { warn })[0],
+      upsertManifest: async () => undefined,
+      pollMs: 5000,
+      log: (msg: string, f?: Record<string, unknown>) =>
+        logged.push(`${msg} ${JSON.stringify(f ?? {})}`),
+    } as unknown as PresenceCollectorDeps);
+    collector.start();
+    await vi.advanceTimersByTimeAsync(15_000); // three sweeps at the 5 s poll
+    collector.stop();
+    expect(rowRead).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(logged.join('\n')).not.toContain('defaultCommand unusable');
+    expect(logged.join('\n')).toContain('"shell_panes":1'); // diagnostic kept
   });
 
   it('a 20 KB single-line capture is sliced before evaluation and stays fast (r1 MED-1 bound)', async () => {

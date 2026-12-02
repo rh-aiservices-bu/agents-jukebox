@@ -1,13 +1,19 @@
 /**
- * Harness edit modal (#90) — one catalog row. The parent mounts it
- * conditionally (`{editing && <HarnessEditModal …/>}`), so state resets on
- * every open. `key` is immutable (the row identity); the #113 pair
- * (`exposedPort`/`serviceName`) has columns but no UI yet.
+ * Harness edit modal (#90; create mode #199) — one catalog row, or a
+ * missing key re-created through the same form. The parent mounts it
+ * conditionally (`{target && <HarnessEditModal …/>}`), so state resets on
+ * every open. In edit mode `key` is immutable (the row identity); in create
+ * mode it is a Select over the keys with no row and every other field starts
+ * blank. The #113 pair (`exposedPort`/`serviceName`) declares a harness's
+ * web UI: the console proxies it at `/apps/<agentId>/` and the agent page
+ * offers "Open app".
  */
 import {
+  type CreateHarnessRequest,
   HARNESS_DISPLAY_NAME_MAX_LENGTH,
+  HARNESS_NAMES,
+  type Harness,
   type HarnessCatalogEntry,
-  type UpdateHarnessRequest,
 } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -18,65 +24,85 @@ import {
   FormHelperText,
   HelperText,
   HelperTextItem,
+  MenuToggle,
   Modal,
   ModalBody,
   ModalFooter,
   ModalHeader,
+  Select,
+  SelectList,
+  SelectOption,
   TextArea,
   TextInput,
 } from '@patternfly/react-core';
 import { useState } from 'react';
-import { updateHarness } from '../lib/adminApi';
+import {
+  createHarness,
+  type HarnessFormErrors,
+  mapHarnessFormError,
+  updateHarness,
+} from '../lib/adminApi';
 import {
   HARNESS_CPU_INVALID,
+  HARNESS_EXPOSED_PORT_INVALID,
   HARNESS_IMAGE_INVALID,
   HARNESS_MEMORY_INVALID,
+  HARNESS_SERVICE_NAME_INVALID,
   HARNESS_VOLUME_SIZE_INVALID,
   parseHarnessDefaultCommand,
   parseHarnessProfileTemplateText,
   validateHarnessCpu,
   validateHarnessDigest,
   validateHarnessDisplayName,
+  validateHarnessExposedPort,
   validateHarnessImage,
   validateHarnessMemory,
   validateHarnessPinMatch,
   validateHarnessPinMetadata,
+  validateHarnessServiceName,
   validateHarnessVolumeSize,
 } from '../lib/adminValidation';
-import { ApiError } from '../lib/api';
+
+export type HarnessEditModalTarget =
+  | { kind: 'edit'; entry: HarnessCatalogEntry }
+  | { kind: 'create'; keys: readonly Harness[] }; // the missing keys, never empty
 
 export interface HarnessEditModalProps {
-  entry: HarnessCatalogEntry;
+  target: HarnessEditModalTarget;
   onClose: () => void;
   /** The section closes the modal and reloads the list. */
   onSaved: (entry: HarnessCatalogEntry) => void;
 }
 
-interface HarnessFormErrors {
-  displayName?: string;
-  image?: string;
-  tag?: string;
-  digest?: string;
-  cpu?: string;
-  memory?: string;
-  volumeSize?: string;
-  defaultCommand?: string;
-  profileTemplate?: string;
-  form?: string;
-}
-
-export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalProps) {
-  const [displayName, setDisplayName] = useState(entry.displayName ?? '');
-  const [enabled, setEnabled] = useState(entry.enabled);
-  const [image, setImage] = useState(entry.image);
-  const [tag, setTag] = useState(entry.tag ?? '');
-  const [digest, setDigest] = useState(entry.digest ?? '');
-  const [defaultCommand, setDefaultCommand] = useState(entry.defaultCommand.join(', '));
-  const [cpu, setCpu] = useState(entry.cpu);
-  const [memory, setMemory] = useState(entry.memory);
-  const [volumeSize, setVolumeSize] = useState(entry.volumeSize ?? '');
+export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalProps) {
+  const entry = target.kind === 'edit' ? target.entry : undefined;
+  // The pin owns its metadata: an image edit clears the prefilled tag/digest
+  // pair (the backend derives it from the new pin; it refuses a stale one).
+  const initialImage = entry?.image ?? '';
+  const keyOptions: readonly Harness[] =
+    target.kind === 'create' ? HARNESS_NAMES.filter((key) => target.keys.includes(key)) : [];
+  const [selectedKey, setSelectedKey] = useState<Harness | undefined>(() =>
+    target.kind === 'edit' ? target.entry.key : keyOptions[0],
+  );
+  const [isKeyOpen, setIsKeyOpen] = useState(false);
+  const [displayName, setDisplayName] = useState(entry?.displayName ?? '');
+  const [enabled, setEnabled] = useState(entry?.enabled ?? true);
+  const [image, setImage] = useState(entry?.image ?? '');
+  const [tag, setTag] = useState(entry?.tag ?? '');
+  const [digest, setDigest] = useState(entry?.digest ?? '');
+  const [defaultCommand, setDefaultCommand] = useState(entry?.defaultCommand.join(', ') ?? '');
+  const [cpu, setCpu] = useState(entry?.cpu ?? '');
+  const [memory, setMemory] = useState(entry?.memory ?? '');
+  const [volumeSize, setVolumeSize] = useState(entry?.volumeSize ?? '');
+  // #113 — the exposed-service pair (empty strings = null on the wire).
+  const [exposedPort, setExposedPort] = useState(
+    entry?.exposedPort != null ? String(entry.exposedPort) : '',
+  );
+  const [serviceName, setServiceName] = useState(entry?.serviceName ?? '');
   const [profileTemplate, setProfileTemplate] = useState(
-    entry.profileTemplate === null ? '' : JSON.stringify(entry.profileTemplate, null, 2),
+    entry?.profileTemplate === null || entry?.profileTemplate === undefined
+      ? ''
+      : JSON.stringify(entry.profileTemplate, null, 2),
   );
   const [errors, setErrors] = useState<HarnessFormErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -97,6 +123,8 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
       cpu: validateHarnessCpu(cpu),
       memory: validateHarnessMemory(memory),
       volumeSize: validateHarnessVolumeSize(volumeSize),
+      exposedPort: validateHarnessExposedPort(exposedPort),
+      serviceName: validateHarnessServiceName(serviceName, exposedPort),
       defaultCommand: command.error,
       profileTemplate: template.ok ? undefined : template.error,
     };
@@ -107,7 +135,13 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
     if (!template.ok) {
       return;
     }
-    const body: UpdateHarnessRequest = {
+    // One binding per mode so the guard below narrows the create key
+    // (`create && selectedKey === undefined` does not narrow a state value).
+    const key = target.kind === 'create' ? selectedKey : target.entry.key;
+    if (key === undefined) {
+      return;
+    }
+    const fields = {
       displayName: displayName === '' ? null : displayName,
       image,
       // Empty tag/digest re-derive from the image pin server-side.
@@ -117,16 +151,26 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
       cpu,
       memory,
       volumeSize: volumeSize === '' ? null : volumeSize,
+      exposedPort: exposedPort.trim() === '' ? null : Number(exposedPort),
+      serviceName: serviceName.trim() === '' ? null : serviceName.trim(),
       enabled,
       profileTemplate: template.value,
     };
     setIsSubmitting(true);
     try {
-      onSaved(await updateHarness(entry.key, body));
+      if (target.kind === 'create') {
+        // Create mode is a re-create: the boot seed owns the first insert, so
+        // a raced (or stale-list) POST is a 409 the admin resolves by editing
+        // the row that now exists.
+        const body: CreateHarnessRequest = { key, ...fields };
+        onSaved(await createHarness(body));
+      } else {
+        onSaved(await updateHarness(target.entry.key, fields));
+      }
     } catch (err) {
-      setErrors({
-        form: err instanceof ApiError ? err.message : 'The harness could not be saved.',
-      });
+      // #189 — one mapper for both modes: a 400 lands under the field its
+      // code names, a 409 keeps the modal's form alert.
+      setErrors(mapHarnessFormError(err));
     } finally {
       setIsSubmitting(false);
     }
@@ -138,10 +182,21 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
       isOpen
       onClose={onClose}
       aria-labelledby="harness-edit-title"
-      elementToFocus="#harness-edit-display-name"
-      onEscapePress={onClose}
+      elementToFocus={
+        target.kind === 'create' ? '#harness-create-key' : '#harness-edit-display-name'
+      }
+      onEscapePress={() => {
+        if (isKeyOpen) {
+          setIsKeyOpen(false);
+        } else {
+          onClose();
+        }
+      }}
     >
-      <ModalHeader title={`Edit harness ${entry.key}`} labelId="harness-edit-title" />
+      <ModalHeader
+        title={target.kind === 'create' ? 'Add harness' : `Edit harness ${target.entry.key}`}
+        labelId="harness-edit-title"
+      />
       <ModalBody>
         {errors.form && <Alert variant="danger" isInline isLiveRegion title={errors.form} />}
         <Form
@@ -151,6 +206,52 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
             void submit();
           }}
         >
+          {target.kind === 'create' && (
+            <FormGroup label="Key" isRequired fieldId="harness-create-key">
+              <Select
+                isOpen={isKeyOpen}
+                selected={selectedKey}
+                onSelect={(_e, value) => {
+                  setSelectedKey(value as Harness);
+                  setIsKeyOpen(false);
+                  clearError('form');
+                }}
+                onOpenChange={setIsKeyOpen}
+                shouldFocusToggleOnSelect
+                // The modal's FocusTrap only traps its own subtree; keep the
+                // listbox inside it and guard Escape on the list.
+                popperProps={{ appendTo: 'inline' }}
+                toggle={(ref) => (
+                  <MenuToggle
+                    ref={ref}
+                    id="harness-create-key"
+                    isFullWidth
+                    isExpanded={isKeyOpen}
+                    aria-describedby="harness-create-key-helper"
+                    onClick={() => setIsKeyOpen((open) => !open)}
+                  >
+                    {selectedKey ?? 'Select a key'}
+                  </MenuToggle>
+                )}
+              >
+                <SelectList aria-label="Missing harness keys">
+                  {keyOptions.map((key) => (
+                    <SelectOption key={key} value={key}>
+                      {key}
+                    </SelectOption>
+                  ))}
+                </SelectList>
+              </Select>
+              <FormHelperText>
+                <HelperText>
+                  <HelperTextItem id="harness-create-key-helper">
+                    Only keys missing from the catalog are offered. Re-creating a row starts from
+                    the defaults you enter here; the boot seed owns the first insert.
+                  </HelperTextItem>
+                </HelperText>
+              </FormHelperText>
+            </FormGroup>
+          )}
           <FormGroup label="Display name" fieldId="harness-edit-display-name">
             <TextInput
               id="harness-edit-display-name"
@@ -195,7 +296,7 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
               validated={errors.image ? 'error' : 'default'}
               onChange={(_e, v) => {
                 setImage(v);
-                if (v !== entry.image) {
+                if (v !== initialImage) {
                   // The pin owns its metadata: an image edit clears the
                   // prefilled pair (the backend derives it from the new pin;
                   // it refuses a stale one).
@@ -272,7 +373,7 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
                   variant={errors.defaultCommand ? 'error' : undefined}
                 >
                   {errors.defaultCommand ??
-                    'Comma-separated bare CLI words; empty uses the shared CLI default.'}
+                    "Comma-separated bare lowercase CLI words; empty runs the harness CLI with its own default. Applies to the agent's next fresh terminal session (Stop/Start or a new sandbox); an open terminal keeps the command it is running."}
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>
@@ -341,7 +442,54 @@ export function HarnessEditModal({ entry, onClose, onSaved }: HarnessEditModalPr
                   variant={errors.volumeSize ? 'error' : undefined}
                 >
                   {errors.volumeSize ??
-                    `${HARNESS_VOLUME_SIZE_INVALID} Empty uses the platform default.`}
+                    `${HARNESS_VOLUME_SIZE_INVALID} Empty uses the platform default. Applies to newly created agents; existing volumes keep their size.`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Exposed port" fieldId="harness-edit-exposed-port">
+            <TextInput
+              id="harness-edit-exposed-port"
+              type="number"
+              value={exposedPort}
+              aria-describedby="harness-edit-exposed-port-helper"
+              validated={errors.exposedPort ? 'error' : 'default'}
+              onChange={(_e, v) => {
+                setExposedPort(v);
+                clearError('exposedPort');
+              }}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="harness-edit-exposed-port-helper"
+                  variant={errors.exposedPort ? 'error' : undefined}
+                >
+                  {errors.exposedPort ??
+                    `${HARNESS_EXPOSED_PORT_INVALID} The loopback port the harness serves its web UI on; the console proxies it at the agent page's "Open app". Empty = no app.`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Service name" fieldId="harness-edit-service-name">
+            <TextInput
+              id="harness-edit-service-name"
+              value={serviceName}
+              aria-describedby="harness-edit-service-name-helper"
+              validated={errors.serviceName ? 'error' : 'default'}
+              onChange={(_e, v) => {
+                setServiceName(v);
+                clearError('serviceName');
+              }}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="harness-edit-service-name-helper"
+                  variant={errors.serviceName ? 'error' : undefined}
+                >
+                  {errors.serviceName ??
+                    `${HARNESS_SERVICE_NAME_INVALID} Required when an exposed port is set. Applies to newly created agents and the next recreate.`}
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>

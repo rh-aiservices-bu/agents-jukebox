@@ -42,6 +42,31 @@ or manage Keycloak.
   in **auth-only mode** (roles empty — explicit `--set-string` empties;
   the chart omits empty-string values from the rendered TOML).
 
+**Amended 2026-11-28 (#255):** the console client is public by default
+(PKCE, no secret) and the dev-install recipe can make it confidential
+with `CONSOLE_CLIENT_CONFIDENTIAL=true` (default `false`): `realm` flips
+`agents-jukebox-console` to `publicClient: false` and syncs a generated
+64-character reserved-character secret from the
+`agents-jukebox-console-client` Secret, `console` renders
+`console.auth.clientSecret` (the chart mounts it and sets
+`AUTH_CLIENT_SECRET_PATH`), and `verify` asserts the confidential state
+secret-free. The public path remains the product default; the
+confidential mode exists to exercise the backend's `client_secret_basic`
+handling against a real RHBK. `serviceAccountsEnabled` stays `false`, so
+the client still cannot run client-credentials in either mode (the
+gateway client remains the service account).
+
+**Corrected 2026-11-29 (#255, live dev-install):** the sync direction is
+reversed. RHBK answers `PUT /clients/{id}/client-secret` with 404 and
+ignores a `secret` field in `PUT /clients/{id}`, so Keycloak owns the
+value: `realm` reads the secret Keycloak generated for the confidential
+client (`GET /clients/{id}/client-secret`, rotating once with `POST` if
+the read is empty) into the `agents-jukebox-console-client` Secret and
+never pushes one into Keycloak. The rest of the 2026-11-28 amendment
+stands; `lessons.md` records the verified endpoint behavior.
+
+**Amended 2026-11-29 (#285, live dev-install):** the opt-in confidential console mode no longer makes the shared console client confidential (that refused the CLI's device grant with 401 unauthorized_client on the live RHBK). It adds a dedicated confidential agents-jukebox-console-web client (standard flow, no service account, no device grant, groups mapper) that the console authenticates as; agents-jukebox-console stays public with its device-grant attribute and audience mapper for openshell gateway login. Keycloak still owns the web client's secret, which realm reads into agents-jukebox-console-client. The rest of the #255 amendments stands.
+
 ## Why
 
 - **The fallback trigger fired on OpenShift OAuth** (spike S1, verified

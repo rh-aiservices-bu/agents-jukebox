@@ -19,6 +19,7 @@ import {
   AgentCredentialNameTakenError,
   insertAgentCredential,
   insertAgentCredentialWithinLimit,
+  listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
   upsertUser,
 } from '../db/index.js';
@@ -393,5 +394,102 @@ describeWithDatabase('agent credential store (integration)', () => {
     } finally {
       await s.drop();
     }
+  });
+});
+
+// #191 — the regeneration JOIN: `listAgentCredentialsWithHarness` reads the
+// credential reference columns plus the harness, which lives on the AGENT
+// row. DB-gated; CI's `postgres:16` job is the evidence (the container has
+// no Postgres).
+describeWithDatabase('listAgentCredentialsWithHarness (integration, #191)', () => {
+  async function insertAgent(pool: Pool, harness: 'ccbox' | 'qcbox'): Promise<string> {
+    const agentId = randomUUID();
+    await pool.query(
+      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+       VALUES ($1, $2, '', 'owner-sub', $3, 'private', $4)`,
+      [agentId, `agent-${agentId}`, harness, `agent-${agentId}`],
+    );
+    return agentId;
+  }
+
+  it('returns only the requested harness rows with the camelCase shape and the agent harness', async () => {
+    await withCredentialsDb(async (pool) => {
+      const ccboxAgent = await insertAgent(pool, 'ccbox');
+      const qcboxAgent = await insertAgent(pool, 'qcbox');
+      const ccboxCred = newCredentialInput({ agentId: ccboxAgent });
+      const qcboxCred = newCredentialInput({ agentId: qcboxAgent });
+      await insertAgentCredential(pool, ccboxCred);
+      await insertAgentCredential(pool, qcboxCred);
+
+      const ccboxRows = await listAgentCredentialsWithHarness(pool, 'ccbox');
+      expect(ccboxRows).toEqual([
+        {
+          id: ccboxCred.id,
+          agentId: ccboxAgent,
+          name: ccboxCred.name,
+          providerName: ccboxCred.providerName,
+          hosts: ccboxCred.hosts,
+          envVar: ccboxCred.envVar,
+          harness: 'ccbox',
+        },
+      ]);
+      // No value key exists anywhere in the regeneration row.
+      expect(Object.keys(ccboxRows[0] ?? {}).sort()).toEqual([
+        'agentId',
+        'envVar',
+        'harness',
+        'hosts',
+        'id',
+        'name',
+        'providerName',
+      ]);
+      const qcboxRows = await listAgentCredentialsWithHarness(pool, 'qcbox');
+      expect(qcboxRows.map((row) => row.id)).toEqual([qcboxCred.id]);
+      expect(qcboxRows[0]?.harness).toBe('qcbox');
+    });
+  });
+
+  it('all-harness mode is ordered harness, created_at, name', async () => {
+    await withCredentialsDb(async (pool) => {
+      const qcboxAgent = await insertAgent(pool, 'qcbox');
+      const ccboxAgent = await insertAgent(pool, 'ccbox');
+      // Insert in reverse of the expected order and backdate created_at so
+      // both ordering keys are exercised deterministically.
+      const ccboxB = newCredentialInput({ agentId: ccboxAgent, name: 'b-later' });
+      const ccboxA = newCredentialInput({ agentId: ccboxAgent, name: 'a-earlier' });
+      const qcboxA = newCredentialInput({ agentId: qcboxAgent, name: 'z-first' });
+      await insertAgentCredential(pool, ccboxB);
+      await insertAgentCredential(pool, ccboxA);
+      await insertAgentCredential(pool, qcboxA);
+      await pool.query(
+        `UPDATE agent_credentials SET created_at = '2026-01-01T00:00:01Z' WHERE id = $1`,
+        [ccboxA.id],
+      );
+      await pool.query(
+        `UPDATE agent_credentials SET created_at = '2026-01-01T00:00:02Z' WHERE id = $1`,
+        [ccboxB.id],
+      );
+
+      const rows = await listAgentCredentialsWithHarness(pool);
+      expect(rows.map((row) => `${row.harness}/${row.name}`)).toEqual([
+        'ccbox/a-earlier',
+        'ccbox/b-later',
+        'qcbox/z-first',
+      ]);
+    });
+  });
+
+  it('a harness with no credentials returns [] and deleting an agent cascades the row out', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = await insertAgent(pool, 'ccbox');
+      const cred = newCredentialInput({ agentId });
+      await insertAgentCredential(pool, cred);
+
+      expect(await listAgentCredentialsWithHarness(pool, 'qcbox')).toEqual([]);
+      expect(await listAgentCredentialsWithHarness(pool, 'ccbox')).toHaveLength(1);
+
+      await pool.query('DELETE FROM agents WHERE id = $1', [agentId]);
+      expect(await listAgentCredentialsWithHarness(pool, 'ccbox')).toEqual([]);
+    });
   });
 });

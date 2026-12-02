@@ -1,15 +1,19 @@
-import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { type Agent, agentSandboxName } from '@agents-jukebox/shared';
-import { clientCredentials, SdkError } from '@nvidia/openshell-sdk';
+import { SdkError } from '@ai-openshell/sdk';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { composeAgentCreateRequest } from '../agents/runtime.js';
-import { type BackendConfig, DEFAULT_HARNESS_CATALOG, DEFAULT_PROVIDERS } from '../config.js';
-import { createGatewayClient } from '../gateway/client.js';
+import {
+  type BackendConfig,
+  DEFAULT_HARNESS_CATALOG,
+  DEFAULT_PROVIDERS,
+  DEFAULT_STATIC_DIR,
+} from '../config.js';
+import { createGatewayClient, oidcClientSecretSupplier } from '../gateway/client.js';
 
 const tempRoots: string[] = [];
 
@@ -34,9 +38,12 @@ function makeConfig(overrides: Partial<BackendConfig>): BackendConfig {
     clientKey: Buffer.alloc(0),
     workspace: 'default',
     sharedEnvConfigMap: 'agents-jukebox-shared-env',
+    staticDir: DEFAULT_STATIC_DIR,
     harnessCatalog: { ...DEFAULT_HARNESS_CATALOG },
     providers: { ...DEFAULT_PROVIDERS },
     networkGlobalAllow: ['*'],
+    networkPolicyPushMaxAgents: 100,
+    networkPolicyPushBudgetMs: 45_000,
     port: 3000,
     termMaxFrameBytes: 65536,
     termStdinWatermarkBytes: 4194304,
@@ -48,7 +55,6 @@ function makeConfig(overrides: Partial<BackendConfig>): BackendConfig {
     credentialMaxPerAgent: 20, // #184
     termMaxSocketsPerAgent: 3,
     termMaxSocketsPerUser: 8,
-    ticketMaxEntries: 10_000,
     ...overrides,
   };
 }
@@ -137,43 +143,30 @@ describe('createGatewayClient with oidc config (real transport)', () => {
   });
 });
 
-describe('oidc client secret supplier (lazy file read)', () => {
-  it('reads the mounted secret file content per exchange', async () => {
+describe('oidc client secret supplier (shared trimming reader)', () => {
+  it('trims a newline-terminated secret file, per exchange', async () => {
     const dir = await makeTempDir('oidc-client-');
     const secretPath = join(dir, 'client-secret');
-    await writeFile(secretPath, 'SECRET');
-    // The exact supplier expression client.ts builds (createGatewayClient),
-    // `readFileSync(config.oidcClientSecretPath, 'utf8')`, as a fresh
-    // readFileSync per exchange — never a boot-time read.
-    const supplier = () => readFileSync(secretPath, 'utf8');
+    await writeFile(secretPath, 'SECRET\n');
+    const supplier = oidcClientSecretSupplier(secretPath);
     expect(supplier()).toBe('SECRET');
-    await writeFile(secretPath, 'ROTATED');
-    expect(supplier()).toBe('ROTATED');
+    await writeFile(secretPath, 'ROTATED\n');
+    expect(supplier()).toBe('ROTATED'); // still a per-exchange read
   });
 
-  it('surfaces an unreadable secret path as an auth-code SdkError shape', async () => {
+  it('an unreadable path fails with the path only, and only at exchange time', async () => {
     const dir = await makeTempDir('oidc-client-');
     const missingPath = join(dir, 'absent-secret');
-    // (a) Node contract: reading a missing path throws synchronously, so a
-    // supplier wired to it throws on the exchange.
-    expect(() => readFileSync(missingPath, 'utf8')).toThrow();
-    // (b) The SDK provider construction is lazy with respect to the secret
-    // — a throwing supplier must not throw at construct time (client.ts
-    // wires exactly this shape).
-    expect(() =>
-      clientCredentials({
-        issuer: 'https://sso.example.test/realms/agents-jukebox',
-        clientId: 'agents-jukebox-gateway',
-        audience: 'agents-jukebox-gateway',
-        clientSecret: () => {
-          throw new Error('boom');
-        },
-      }),
-    ).not.toThrow();
-    // The supplier-throw -> SdkError('auth') wrap is SDK-verified
-    // (oidc.js:103-113) but unreachable network-free: #exchange() does
-    // discovery before #secret() (oidc.js:139-154). It is exercised by the
-    // wire test above (dead issuer -> auth-coded SdkError) and by the
-    // wave-2 cluster legs against a real endpoint.
+    const supplier = oidcClientSecretSupplier(missingPath);
+    expect(() => supplier()).toThrow('OIDC_CLIENT_SECRET_PATH');
+    expect(() => supplier()).toThrow(missingPath);
+    // Construction stays lazy: wiring the supplier does not read the file.
+    const config = makeConfig({
+      oidcIssuer: 'https://sso.example.test/realms/agents-jukebox',
+      oidcClientId: 'agents-jukebox-gateway',
+      oidcClientSecretPath: missingPath,
+      oidcAudience: 'agents-jukebox-gateway',
+    });
+    await expect(createGatewayClient(config)).resolves.toBeDefined();
   });
 });

@@ -21,9 +21,12 @@ import {
   HARNESS_NAMES,
   HARNESS_PIN_METADATA_MAX_LENGTH,
   HARNESS_SERVICE_NAME_MAX_LENGTH,
+  HARNESS_SERVICE_NAME_PATTERN,
   HARNESS_VOLUME_SIZE_PATTERN,
   type Harness,
   type HarnessProfileTemplate,
+  hasControlChar,
+  isExposureDeclared,
   isValidQuotaValue,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -37,7 +40,7 @@ import {
   type UpdateQuotasRequest,
 } from '@agents-jukebox/shared';
 
-import { agentError } from '../agents/access.js';
+import { type AgentErrorBody, agentError } from '../agents/access.js';
 import type { Validated } from '../agents/validation.js';
 import type { CreateHarnessRowInput } from '../db/index.js';
 
@@ -60,8 +63,12 @@ const CREATE_KEYS = [
 // `key` is immutable: it lives in the PUT path, never in the body.
 const UPDATE_KEYS = CREATE_KEYS.filter((key) => key !== 'key');
 
-// #94 — the quotas PUT body's keys (both optional, at least one required).
-const QUOTA_UPDATE_KEYS = ['maxAgentsPerUser', 'maxRunningAgentsPerUser'] as const;
+// #94/#143 — the quotas PUT body's keys (all optional, at least one required).
+const QUOTA_UPDATE_KEYS = [
+  'maxAgentsPerUser',
+  'maxRunningAgentsPerUser',
+  'maxKeptVolumesPerUser',
+] as const;
 // #92 r1 L5 — a legal PVC claim name is a DNS-1123 subdomain (the same
 // grammar `driver-config.ts` asserts at compose time): dot-separated labels
 // of [a-z0-9-]. `NAME_PATTERN` alone admits `_`, which would pass parsing
@@ -88,19 +95,6 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[]): 
   return Object.keys(obj).every((k) => allowed.includes(k));
 }
 
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead,
- *  the `agents/validation.ts:69-77` rule (PostgreSQL rejects NUL with 22021;
- *  control chars render badly wherever these values are shown). */
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isBoundedText(v: unknown, max: number): v is string {
   return typeof v === 'string' && v.length >= 1 && v.length <= max && !hasControlChar(v);
 }
@@ -120,6 +114,47 @@ function parseNullableText(
     return fail(code, `${name} must be 1-${max} characters without control characters, or null`);
   }
   return ok(value);
+}
+
+// #113 — the service name becomes part of the exposed service's host
+// (`<workspace>--<sandbox>--<name>`), so only an RFC 1123 label passes; the
+// message names the grammar, never the submitted value.
+const INVALID_SERVICE_NAME_MESSAGE = `serviceName must be 1-${HARNESS_SERVICE_NAME_MAX_LENGTH} lowercase letters, digits or interior hyphens (an RFC 1123 label)`;
+
+function parseServiceName(value: unknown): Validated<string | null> {
+  if (value === undefined || value === null) {
+    return ok(null);
+  }
+  if (
+    !isBoundedText(value, HARNESS_SERVICE_NAME_MAX_LENGTH) ||
+    !HARNESS_SERVICE_NAME_PATTERN.test(value)
+  ) {
+    return fail('invalid_service_name', INVALID_SERVICE_NAME_MESSAGE);
+  }
+  return ok(value);
+}
+
+/**
+ * #113 — the exposure pair, checked against the row that WILL be stored:
+ * the create parser passes its body values, the PUT route passes the merged
+ * (body over stored) pair. A port requires a name; a name without a port is
+ * allowed (stored, unused). Defensively re-runs `isExposureDeclared` so a
+ * value that slipped past `parseServiceName` still cannot land.
+ */
+export function exposurePairError(
+  exposedPort: number | null | undefined,
+  serviceName: string | null | undefined,
+): AgentErrorBody | undefined {
+  if (exposedPort === null || exposedPort === undefined) {
+    return undefined;
+  }
+  if (serviceName === null || serviceName === undefined) {
+    return agentError('invalid_service_name', 'serviceName is required when exposedPort is set');
+  }
+  if (!isExposureDeclared({ exposedPort, serviceName })) {
+    return agentError('invalid_service_name', INVALID_SERVICE_NAME_MESSAGE);
+  }
+  return undefined;
 }
 
 function parseImage(value: unknown): Validated<string> {
@@ -300,14 +335,13 @@ export function parseCreateHarnessBody(body: unknown): Validated<CreateHarnessRo
   if (!exposedPort.ok) {
     return exposedPort;
   }
-  const serviceName = parseNullableText(
-    body.serviceName,
-    HARNESS_SERVICE_NAME_MAX_LENGTH,
-    'invalid_service_name',
-    'serviceName',
-  );
+  const serviceName = parseServiceName(body.serviceName);
   if (!serviceName.ok) {
     return serviceName;
+  }
+  const pairError = exposurePairError(exposedPort.value, serviceName.value);
+  if (pairError !== undefined) {
+    return { ok: false, body: pairError };
   }
   const pin = pinMetadata(image.value, tag, digest);
   if (!pin.ok) {
@@ -451,12 +485,7 @@ export function parseUpdateHarnessBody(body: unknown): Validated<UpdateHarnessRe
     patch.exposedPort = parsed.value;
   }
   if (body.serviceName !== undefined) {
-    const parsed = parseNullableText(
-      body.serviceName,
-      HARNESS_SERVICE_NAME_MAX_LENGTH,
-      'invalid_service_name',
-      'serviceName',
-    );
+    const parsed = parseServiceName(body.serviceName);
     if (!parsed.ok) {
       return parsed;
     }
@@ -562,10 +591,10 @@ export function parseUpdateGlobalNetworkPolicyBody(
 }
 
 /**
- * `PUT /api/admin/quotas` body (#94, 10.5): at least one of the two limits,
- * each an integer in `0..QUOTAS_MAX_VALUE` (the `AGENT_MAX_PER_USER`
- * bound at `agents/limits.ts:11-12`; `0 = no cap`). Unknown keys are refused
- * (the harness-body rule) so a typo can never silently edit nothing.
+ * `PUT /api/admin/quotas` body (#94/#143): at least one of the three limits,
+ * each an integer in `0..QUOTAS_MAX_VALUE` (the `AGENT_MAX_PER_USER` bound at
+ * `agents/limits.ts`; `0 = no cap`). Unknown keys are refused (the
+ * harness-body rule) so a typo can never silently edit nothing.
  */
 export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequest> {
   if (!isPlainObject(body)) {
@@ -592,6 +621,15 @@ export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequ
       );
     }
     patch.maxRunningAgentsPerUser = body.maxRunningAgentsPerUser;
+  }
+  if (body.maxKeptVolumesPerUser !== undefined) {
+    if (!isValidQuotaValue(body.maxKeptVolumesPerUser)) {
+      return fail(
+        'invalid_max_kept_volumes_per_user',
+        `maxKeptVolumesPerUser must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = no cap)`,
+      );
+    }
+    patch.maxKeptVolumesPerUser = body.maxKeptVolumesPerUser;
   }
   if (Object.keys(patch).length === 0) {
     return fail('invalid_body', 'request body must set at least one field');

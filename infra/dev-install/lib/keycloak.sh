@@ -78,16 +78,20 @@ _realm_reconcile_client() {
   local tpl_client="$1" client_id
   client_id=$(jq -r '.clientId' <<<"$tpl_client")
 
-  # Restrict the redirect/webOrigin/post-logout union to the console
-  # client only (review finding S4) — agents-jukebox-gateway is a
-  # service client with no browser redirect of its own; unioning the
-  # console's PUBLIC_URL into it was never correct.
+  # Restrict the redirect/webOrigin/post-logout union to the two console
+  # clients (review finding S4, extended by #285) — agents-jukebox-gateway
+  # is a service client with no browser redirect of its own; unioning a
+  # console's PUBLIC_URL into it was never correct. Both the public client
+  # (flag-off console + CLI) and the confidential web client (flag-on
+  # console) need the callback and post-logout entries.
   local redirect_uri="" post_logout="" web_origin=""
-  if [ "$client_id" = "agents-jukebox-console" ]; then
-    redirect_uri="${PUBLIC_URL}/api/auth/callback"
-    post_logout="${PUBLIC_URL}/"
-    web_origin="${PUBLIC_URL}"
-  fi
+  case "$client_id" in
+    agents-jukebox-console | agents-jukebox-console-web)
+      redirect_uri="${PUBLIC_URL}/api/auth/callback"
+      post_logout="${PUBLIC_URL}/"
+      web_origin="${PUBLIC_URL}"
+      ;;
+  esac
 
   local existing
   existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty') ||
@@ -374,6 +378,24 @@ step_realm() {
     fi
   done < <(jq -c '.clients[]' "$tpl")
 
+  if console_client_confidential; then
+    # Reverse sync (#255, retargeted by #285): the template's confidential
+    # web client is the console's OIDC client, and Keycloak owns its
+    # secret. Copy that value into the Secret the console mounts — never
+    # the other way around (a PUT on the secret endpoint 404s on RHBK, and
+    # a `secret` field in the client representation is ignored;
+    # lessons.md). The public agents-jukebox-console client is left alone:
+    # its template `publicClient: true` also heals a realm an earlier
+    # flag-on run left confidential.
+    local web_id
+    web_id=$(kc_api GET '/clients?clientId=agents-jukebox-console-web' | jq -r '.[0].id // empty') ||
+      die "failed to look up client agents-jukebox-console-web after the reconcile"
+    [ -n "$web_id" ] || die "client agents-jukebox-console-web not found after the reconcile"
+    if _realm_sync_console_client_secret "$web_id"; then
+      changed=1
+    fi
+  fi
+
   local group
   while IFS= read -r group; do
     [ -z "$group" ] && continue
@@ -410,6 +432,158 @@ step_realm() {
   else
     log "unchanged"
   fi
+}
+
+# --- the console client secret (#255) ---------------------------------------
+
+# #255/#285 — makes Secret agents-jukebox-console-client/client-secret
+# byte-equal to the secret Keycloak holds for the console's web client
+# agents-jukebox-console-web (the confidential client the console
+# authenticates as when CONSOLE_CLIENT_CONFIDENTIAL=true). Keycloak OWNS
+# the value: this only ever reads it (GET /clients/{id}/client-secret) and
+# writes it into the Secret (create, or patch only when it differs). It
+# does not try to push a chosen value into Keycloak: a PUT on that endpoint
+# 404s on RHBK and a `secret` field in the client representation is
+# ignored (lessons.md), and that PUT was the live #255 failure. The value
+# only moves by pipe, never argv/a shell variable/a file (ADR-014).
+#
+# Returns 0 if it changed the Secret, 1 if the two were already byte-equal
+# (the re-run proof — logged as `unchanged` by step_realm). Called from
+# inside step_realm's own `if`, so errexit is suppressed for the whole call
+# tree here and every failing call needs its explicit `|| die`.
+_realm_sync_console_client_secret() {
+  local id="$1" name="agents-jukebox-console-client" key="client-secret"
+  # Fail with the real cause, not curl's bare 404: a public client has no
+  # secret endpoint, and that 404 was exactly how the first flagged run
+  # died. The template's web client is confidential, so this only fires on
+  # a Keycloak that did not apply publicClient (or a direct call). Only jq's
+  # verdict crosses the pipe: a confidential client's representation can
+  # carry `.secret`, so it must never land whole in a shell variable
+  # (review 255b M1).
+  if ! kc_api GET "/clients/${id}" | jq -e '.publicClient == false' >/dev/null; then
+    # Keep the two causes distinct: an unreadable client (or a missing
+    # flag) is not the same failure as a client that is genuinely still
+    # public. The second read is still pipe-only.
+    kc_api GET "/clients/${id}" | jq -e '.publicClient != null' >/dev/null ||
+      die "failed to read client agents-jukebox-console-web while syncing its secret"
+    die "client agents-jukebox-console-web is still public; it has no client secret — re-run the 'realm' step (it reconciles the web client from the realm template)"
+  fi
+
+  # Validation-first read (the step_oidc_secret pattern): an absent or
+  # empty `.value` is rotated exactly once with POST — the only way to get
+  # a fresh value, since Keycloak refuses one we choose. A transient read
+  # failure also lands here; if the rotate then fails too, the die below
+  # reports it instead of writing an empty Secret.
+  if ! kc_api GET "/clients/${id}/client-secret" |
+    jq -e '(.value // "") | strings | length > 0' >/dev/null; then
+    kc_api POST "/clients/${id}/client-secret" |
+      jq -e '(.value // "") | strings | length > 0' >/dev/null ||
+      die "could not read or rotate the client secret on client ${id}"
+  fi
+
+  # Equal only when the Keycloak read, its validation and cmp all
+  # succeeded: the read is the pipeline's first stage, so with pipefail
+  # a failed or empty read makes the whole `if` false and falls through
+  # to the apply path, which re-validates. A fresh namespace can no
+  # longer compare two empty sides and masquerade as `unchanged` after a
+  # transient read failure (review 255b M3). The value still only moves
+  # through pipes.
+  if kc_api GET "/clients/${id}/client-secret" |
+    jq -e -j '.value // empty | strings | select(length > 0)' |
+    cmp -s - <(oc -n "$NS" get secret "$name" -o jsonpath="{.data.${key}}" 2>/dev/null | base64 -d); then
+    return 1
+  fi
+
+  # Fail closed immediately before the write: a GET that fails or yields
+  # an empty/non-string `.value` after the validation read above must die
+  # before secret_apply can create or patch the Secret to nothing (review
+  # 255b M3). `jq -e` exits non-zero when it emits nothing, so a broken
+  # read can never hand secret_apply an empty stream that becomes an
+  # empty stored value.
+  kc_api GET "/clients/${id}/client-secret" |
+    jq -e '(.value // "") | strings | length > 0' >/dev/null ||
+    die "could not read a non-empty client secret from Keycloak; refusing to write Secret ${name}/${key}"
+
+  kc_api GET "/clients/${id}/client-secret" |
+    jq -e -j '.value // empty | strings | select(length > 0)' |
+    secret_apply "$name" "$key" ||
+    die "failed to write Secret ${name}/${key} from the Keycloak client secret"
+  _restart_console_if_mounting_client_secret
+  log "console client secret synced from Keycloak ($name/$key)"
+  return 0
+}
+
+# #255/#285/#300 — secret-free assertion for `install.sh verify`
+# (flag-gated by the caller). Prints no value: the four states are the web
+# client's publicClient flag, the Secret key's presence, the Secret's
+# byte-equality with the web client's CURRENT Keycloak secret (#300), and
+# the public console client's publicClient flag. A confidential client's
+# representation can carry `.secret`, so each client read is pipe-only and
+# only the projected field may cross the pipe (review 255b M1, 285 r1 M1).
+# `kc_token` dies when the admin token cannot be obtained — verify cannot
+# assert without it — but a client-read failure returns 1 so step_verify
+# reports it next to every other pending failure, and an empty projection
+# (a 200 answer of `[]`, i.e. the client does not exist) is treated as that
+# same lookup failure instead of a wrong flag (285 r1).
+_verify_console_client_confidential() {
+  kc_token
+  local web_public console_public
+  # `// empty` cannot project this flag: jq's alternative operator also
+  # drops `false`, which is exactly the value that proves the web client
+  # confidential. The type guard emits the boolean as `true`/`false` and
+  # nothing for a missing field or an empty list.
+  if ! web_public=$(kc_api GET '/clients?clientId=agents-jukebox-console-web' |
+    jq -r '.[0].publicClient | if type == "boolean" then tostring else empty end') ||
+    [ -z "$web_public" ]; then
+    log "verify: could not read client agents-jukebox-console-web from Keycloak"
+    return 1
+  fi
+  if [ "$web_public" != "false" ]; then
+    log "verify: console web client agents-jukebox-console-web is not confidential"
+    return 1
+  fi
+  oc -n "$NS" get secret agents-jukebox-console-client -o json |
+    jq -e '.data["client-secret"] | strings | length > 0' >/dev/null || {
+      log "verify: Secret agents-jukebox-console-client has no client-secret"
+      return 1
+    }
+  # #300 — the Secret must hold the web client's CURRENT Keycloak secret,
+  # not one an earlier install left behind (the #255 flag-on run stored
+  # the old public client's value, and the console then 401s
+  # invalid_client until `realm` rewrites the Secret).
+  # Read-only: only `.id`/`.value` cross the pipe and cmp compares two
+  # streams, so no secret byte is printed; verify never POSTs — the rotate
+  # is `realm`'s job. The client read gets its own lookup-failure line, and
+  # the secret read is validated first so an unreadable value is not
+  # misreported as staleness.
+  local web_id
+  if ! web_id=$(kc_api GET '/clients?clientId=agents-jukebox-console-web' |
+    jq -r '.[0].id | if type == "string" then . else empty end') ||
+    [ -z "$web_id" ]; then
+    log "verify: could not read client agents-jukebox-console-web from Keycloak"
+    return 1
+  fi
+  if ! kc_api GET "/clients/${web_id}/client-secret" |
+    jq -e '(.value // "") | strings | length > 0' >/dev/null; then
+    log "verify: could not read the client secret of agents-jukebox-console-web from Keycloak"
+    return 1
+  fi
+  if ! kc_api GET "/clients/${web_id}/client-secret" |
+    jq -e -j '.value // empty | strings | select(length > 0)' |
+    cmp -s - <(oc -n "$NS" get secret agents-jukebox-console-client -o jsonpath='{.data.client-secret}' 2>/dev/null | base64 -d); then
+    log "verify: Secret agents-jukebox-console-client/client-secret is stale — it is not the current agents-jukebox-console-web secret; run 'install.sh realm console' (the 'realm' step owns the value)"
+    return 1
+  fi
+  if ! console_public=$(kc_api GET '/clients?clientId=agents-jukebox-console' |
+    jq -r '.[0].publicClient | if type == "boolean" then tostring else empty end') ||
+    [ -z "$console_public" ]; then
+    log "verify: could not read client agents-jukebox-console from Keycloak"
+    return 1
+  fi
+  [ "$console_public" = "true" ] || {
+    log "verify: console client agents-jukebox-console is not public — the openshell CLI device grant needs it public"
+    return 1
+  }
 }
 
 # --- the `oidc-secret` step --------------------------------------------------

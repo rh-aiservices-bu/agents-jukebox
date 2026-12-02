@@ -33,8 +33,16 @@ export interface HarnessCatalogEntry {
   // create modal omits it (no secret in it, but the modal never needs it and
   // the any-session read stays the catalog's public surface).
   profileTemplate?: HarnessProfileTemplate | null;
-  exposedPort: number | null; // #113, unconsumed here
-  serviceName: string | null; // #113, unconsumed here
+  // #113 — the exposed-service pair: `exposedPort` is the loopback port the
+  // sandbox serves, `serviceName` the endpoint name within the sandbox (part
+  // of the service host). `isExposureDeclared` is the one predicate that
+  // decides whether a row serves a web UI.
+  exposedPort: number | null;
+  serviceName: string | null;
+  // Admin-only provenance (#194): like `profileTemplate`, the admin list
+  // carries it and the any-session read omits it; null = never edited in
+  // the console (a boot-seeded row, or one re-created by the seed).
+  updatedBy?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -64,11 +72,43 @@ export function parseImagePin(image: string): { tag: string; digest: string } | 
 }
 
 // Bounds the API enforces (the DB columns are unbounded text except the
-// CHECKed ones). The display-name/service-name bounds equal `NAME_MAX_LENGTH`
+// CHECKed ones). The display-name bound equals `NAME_MAX_LENGTH`
 // (./index.ts) — redeclared here so this module carries no runtime import
 // from the barrel it is re-exported by (no circular evaluation).
 export const HARNESS_DISPLAY_NAME_MAX_LENGTH = 63;
-export const HARNESS_SERVICE_NAME_MAX_LENGTH = 63;
+// #322 — the service name becomes the gateway routing label
+// (`<workspace>--<sandbox>--<name>`): the OpenShell 0.1.10 gateway rejects
+// a sandbox routing service name longer than 19 characters
+// (`[invalid_config] service must be at most 19 characters for sandbox
+// service routing`, verified live 2026-12-01). The console must not accept
+// a value the gateway will refuse at the agent's first start.
+export const HARNESS_SERVICE_NAME_MAX_LENGTH = 19;
+
+// #113/#322 — the service name becomes part of the exposed service's host
+// (`<workspace>--<sandbox>--<name>`, S12 § Exposure URL shape), so the
+// console accepts only a lowercase DNS label: lowercase alphanumerics with
+// interior hyphens, at most 19 characters. The gateway grammar is now
+// verified (0.1.10 probe, #322): lowercase DNS label, same character rule,
+// 19-character cap with sandbox service routing; the console rule is the
+// intersection and may only ever tighten.
+export const HARNESS_SERVICE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$/;
+
+/** #113 — one shared predicate behind every exposure decision: the agent
+ *  page's "Open app" path, the create composer's inline spec and the proxy's
+ *  catalog gate. A row with a null/absent pair or a service name outside the
+ *  host grammar declares no exposure (a legacy bad row degrades to "no
+ *  app", never to a broken request). */
+export function isExposureDeclared(
+  row: Pick<HarnessCatalogEntry, 'exposedPort' | 'serviceName'>,
+): boolean {
+  return (
+    row.exposedPort !== null &&
+    row.exposedPort !== undefined &&
+    row.serviceName !== null &&
+    row.serviceName !== undefined &&
+    HARNESS_SERVICE_NAME_PATTERN.test(row.serviceName)
+  );
+}
 /** A bare lowercase CLI word — the `HARNESS_CLI` value shape
  *  (`apps/backend/src/term/bootstrap.ts:90`, `HARNESS_CLI_PATTERN`). */
 export const HARNESS_DEFAULT_COMMAND_PATTERN = /^[a-z]+$/;
@@ -252,9 +292,11 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** No control-char regex (Biome's noControlCharactersInRegex): loop instead,
- *  the `agents/validation.ts:69-77` rule. */
-function hasControlChar(s: string): boolean {
+/** Control-char predicate shared by the backend validators and the SPA
+ *  mirrors: C0 + DEL, no regex (Biome's `noControlCharactersInRegex` bans
+ *  control-char regexes). The presence parser has its own deliberately
+ *  stricter C0+C1 variant (`apps/backend/src/agents/presence/parser.ts`). */
+export function hasControlChar(s: string): boolean {
   for (let i = 0; i < s.length; i += 1) {
     const code = s.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) {

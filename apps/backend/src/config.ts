@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { HARNESS_NAMES, type Harness, normalizeAgentHost } from '@agents-jukebox/shared';
@@ -22,7 +23,13 @@ export interface BackendConfig {
   harnessCatalog: Record<Harness, HarnessRuntimeConfig>; // D8 defaults (image/resources only, #80: templates removed)
   providers: Record<Harness, string>; // D6 defaults (DEFAULT_PROVIDERS); LAUNCH_PROVIDER_<HARNESS> env-overridable per harness; '' = attach none
   networkGlobalAllow: readonly string[]; // AGENT_NETWORK_GLOBAL_ALLOW — JSON array; ['*'] default = open ceiling
+  // #192 — the admin-save live push's bounds (deploy-time only): how many
+  // running agents one save pushes to, and the wall-clock budget for
+  // STARTING new pushes.
+  networkPolicyPushMaxAgents: number; // AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS, default 100, accepted 1-1000
+  networkPolicyPushBudgetMs: number; // AGENT_NETWORK_POLICY_PUSH_BUDGET_MS, default 45000, accepted 1000-80000
   port: number; // PORT, default 3000
+  staticDir: string; // STATIC_DIR, default DEFAULT_STATIC_DIR; a relative value resolves against cwd
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
@@ -36,14 +43,47 @@ export interface BackendConfig {
   // chart's readiness probe timeoutSeconds (5s).
   readyDbTimeoutMs: number; // READY_DB_TIMEOUT_MS, default 2000
   // #184 — abuse bounds. credentialMaxPerAgent 0 = the cap is disabled;
-  // termMaxSocketsPerAgent / termMaxSocketsPerUser and ticketMaxEntries
-  // are positive ints (a terminal/ticket bound of 0 would be nonsense —
-  // those loaders REJECT 0 via positiveIntEnv).
+  // termMaxSocketsPerAgent / termMaxSocketsPerUser are positive ints (a
+  // terminal bound of 0 would be nonsense — those loaders REJECT 0 via
+  // positiveIntEnv).
   credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
   termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
   termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
-  ticketMaxEntries: number; // TICKET_MAX_ENTRIES, default 10000
+  // #113 — the proxied-app surface's bounds. Optional with the compiled-in
+  // defaults below as the production values (the `statusMapCacheMs`
+  // precedent), so the many literal test `BackendConfig` objects stay
+  // unchanged. No chart value: a deployment that needs different bounds
+  // sets the env vars.
+  appProxy?: AppProxyConfig;
 }
+
+/** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
+export interface AppProxyConfig {
+  /** ws `maxPayload` on both legs (`APP_PROXY_WS_MAX_PAYLOAD_BYTES`). */
+  wsMaxPayloadBytes: number;
+  /** Upstream HTTP/websocket handshake deadline (`APP_PROXY_UPSTREAM_TIMEOUT_MS`). */
+  upstreamTimeoutMs: number;
+  /** The exposure decision cache's TTL (`APP_PROXY_ENDPOINT_CACHE_MS`). */
+  endpointCacheMs: number;
+  /** Per-agent concurrent HTTP proxied requests (`APP_PROXY_MAX_INFLIGHT_PER_AGENT`). */
+  maxInflightPerAgent: number;
+  /** Per-agent open proxied websockets (`APP_PROXY_MAX_SOCKETS_PER_AGENT`). */
+  maxSocketsPerAgent: number;
+  /** Per-user open proxied websockets, admins exempt (`APP_PROXY_MAX_SOCKETS_PER_USER`). */
+  maxSocketsPerUser: number;
+}
+
+/** The compiled-in production values of the block above (16 MiB / 10 s /
+ *  30 s / 64 / 8 / 24). One source: the loader defaults and every consumer
+ *  that runs with an absent block. */
+export const APP_PROXY_DEFAULTS: AppProxyConfig = {
+  wsMaxPayloadBytes: 16_777_216,
+  upstreamTimeoutMs: 10_000,
+  endpointCacheMs: 30_000,
+  maxInflightPerAgent: 64,
+  maxSocketsPerAgent: 8,
+  maxSocketsPerUser: 24,
+};
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
  * gateway workload template is gone — image/resources ride the inline
@@ -104,12 +144,14 @@ export const DEFAULT_PROVIDERS: Record<Harness, string> = {
 };
 
 /** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
- * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. */
+ * (in the image: /app/apps/frontend/dist). STATIC_DIR overrides; empty = default. A relative
+ * value resolves against the process cwd, so it can never reach @fastify/static's
+ * "root must be an absolute path" abort. */
 export const DEFAULT_STATIC_DIR = fileURLToPath(new URL('../../frontend/dist', import.meta.url));
 
 export function resolveStaticDir(env: Record<string, string | undefined>): string {
   const raw = env.STATIC_DIR?.trim();
-  return raw ? raw : DEFAULT_STATIC_DIR;
+  return raw ? resolve(raw) : DEFAULT_STATIC_DIR;
 }
 
 function requiredEnv(env: Record<string, string | undefined>, name: string): string {
@@ -250,6 +292,65 @@ export function loadNetworkGlobalAllow(env: Record<string, string | undefined>):
   return entries;
 }
 
+/** #192 — the admin-save live push's count bound,
+ *  `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS` (the `loadAgentLockConfig`
+ *  shape: unset/empty → default, pattern miss or out-of-range → throw
+ *  naming the env and the accepted window). Accepted 1-1000. */
+const PUSH_MAX_AGENTS_DEFAULT = 100;
+const PUSH_MAX_AGENTS_MIN = 1;
+const PUSH_MAX_AGENTS_MAX = 1000;
+// A plain decimal integer of 1-4 digits; the range check below narrows it
+// to the accepted window (the agent-lock pattern shape).
+const PUSH_MAX_AGENTS_PATTERN = /^[1-9][0-9]{0,3}$/;
+
+export function loadNetworkPolicyPushMaxAgents(env: Record<string, string | undefined>): number {
+  const raw = env.AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS;
+  if (raw === undefined || raw === '') {
+    return PUSH_MAX_AGENTS_DEFAULT;
+  }
+  const value = Number(raw);
+  if (
+    !PUSH_MAX_AGENTS_PATTERN.test(raw) ||
+    value < PUSH_MAX_AGENTS_MIN ||
+    value > PUSH_MAX_AGENTS_MAX
+  ) {
+    throw new Error(
+      `AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS value ${raw} is not an integer between ${PUSH_MAX_AGENTS_MIN} and ${PUSH_MAX_AGENTS_MAX}`,
+    );
+  }
+  return value;
+}
+
+/** #192 — the admin-save live push's wall-clock budget,
+ *  `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS`: the same fail-loud shape as the
+ *  count bound above. Accepted 1000-80000; the values comment carries the
+ *  route arithmetic that must stay inside `route.timeoutSeconds`. */
+const PUSH_BUDGET_MS_DEFAULT = 45_000;
+const PUSH_BUDGET_MS_MIN = 1000;
+const PUSH_BUDGET_MS_MAX = 80_000;
+// A plain decimal integer of 4-5 digits (1000-99999); the range check
+// below narrows it to the accepted 1000-80000 window (the
+// AGENT_LOCK_WAIT_TIMEOUT_MS pattern).
+const PUSH_BUDGET_MS_PATTERN = /^[1-9][0-9]{3,4}$/;
+
+export function loadNetworkPolicyPushBudgetMs(env: Record<string, string | undefined>): number {
+  const raw = env.AGENT_NETWORK_POLICY_PUSH_BUDGET_MS;
+  if (raw === undefined || raw === '') {
+    return PUSH_BUDGET_MS_DEFAULT;
+  }
+  const value = Number(raw);
+  if (
+    !PUSH_BUDGET_MS_PATTERN.test(raw) ||
+    value < PUSH_BUDGET_MS_MIN ||
+    value > PUSH_BUDGET_MS_MAX
+  ) {
+    throw new Error(
+      `AGENT_NETWORK_POLICY_PUSH_BUDGET_MS value ${raw} is not an integer between ${PUSH_BUDGET_MS_MIN} and ${PUSH_BUDGET_MS_MAX}`,
+    );
+  }
+  return value;
+}
+
 export function loadConfig(env: Record<string, string | undefined>): BackendConfig {
   const portRaw = env.PORT ?? '3000';
   const port = Number(portRaw);
@@ -267,13 +368,46 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const rpcCreateTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_CREATE_TIMEOUT_MS', 30_000);
 
   const readyDbTimeoutMs = positiveIntEnv(env, 'READY_DB_TIMEOUT_MS', 2000);
+  // #113 — the proxied-app bounds (positive ints, the TERM_* fail-loud
+  // shape; the defaults ARE the production values).
+  const appProxy: AppProxyConfig = {
+    wsMaxPayloadBytes: positiveIntEnv(
+      env,
+      'APP_PROXY_WS_MAX_PAYLOAD_BYTES',
+      APP_PROXY_DEFAULTS.wsMaxPayloadBytes,
+    ),
+    upstreamTimeoutMs: positiveIntEnv(
+      env,
+      'APP_PROXY_UPSTREAM_TIMEOUT_MS',
+      APP_PROXY_DEFAULTS.upstreamTimeoutMs,
+    ),
+    endpointCacheMs: positiveIntEnv(
+      env,
+      'APP_PROXY_ENDPOINT_CACHE_MS',
+      APP_PROXY_DEFAULTS.endpointCacheMs,
+    ),
+    maxInflightPerAgent: positiveIntEnv(
+      env,
+      'APP_PROXY_MAX_INFLIGHT_PER_AGENT',
+      APP_PROXY_DEFAULTS.maxInflightPerAgent,
+    ),
+    maxSocketsPerAgent: positiveIntEnv(
+      env,
+      'APP_PROXY_MAX_SOCKETS_PER_AGENT',
+      APP_PROXY_DEFAULTS.maxSocketsPerAgent,
+    ),
+    maxSocketsPerUser: positiveIntEnv(
+      env,
+      'APP_PROXY_MAX_SOCKETS_PER_USER',
+      APP_PROXY_DEFAULTS.maxSocketsPerUser,
+    ),
+  };
   // #184 — abuse-bound knobs: the credential cap allows 0 (= off, the
-  // loadCredentialMaxPerAgent pattern); the three terminal/ticket bounds
+  // loadCredentialMaxPerAgent pattern); the two terminal socket bounds
   // are positive ints (positiveIntEnv rejects 0).
   const credentialMaxPerAgent = loadCredentialMaxPerAgent(env);
   const termMaxSocketsPerAgent = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_AGENT', 3);
   const termMaxSocketsPerUser = positiveIntEnv(env, 'TERM_MAX_SOCKETS_PER_USER', 8);
-  const ticketMaxEntries = positiveIntEnv(env, 'TICKET_MAX_ENTRIES', 10_000);
   // #182 — the ready check must answer with its own 503 verdict, never run
   // into the kubelet's probe timeout: the chart pins timeoutSeconds: 5
   // (console-deployment.yaml), so anything ≥ 5000 silently degrades the
@@ -292,6 +426,23 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   }
   if (clientKey === undefined) {
     throw new Error('required environment variable OPENSHELL_CLIENT_KEY is missing or empty');
+  }
+  // #113 — the proxied-app dialer and the gRPC facade both assume an https
+  // gateway (the gateway has no plaintext listener, S12). Reject anything
+  // else AT BOOT with a fixed message instead of surfacing a per-request
+  // 502 later. The string keeps its original spelling (no trailing slash)
+  // so the SDK and the proxy see exactly what the operator wrote.
+  const gateway = requiredEnv(env, 'OPENSHELL_GATEWAY');
+  let gatewayUrl: URL;
+  try {
+    gatewayUrl = new URL(gateway);
+  } catch {
+    throw new Error(`OPENSHELL_GATEWAY value ${gateway} is not a valid URL`);
+  }
+  if (gatewayUrl.protocol !== 'https:') {
+    throw new Error(
+      `OPENSHELL_GATEWAY value ${gateway} must use https:// (the gateway has no plaintext listener)`,
+    );
   }
 
   const harnessCatalog = {} as Record<Harness, HarnessRuntimeConfig>;
@@ -327,7 +478,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   }
 
   return {
-    gateway: requiredEnv(env, 'OPENSHELL_GATEWAY'),
+    gateway,
     clientCert,
     clientKey,
     caCert: readPemFile(env, 'OPENSHELL_CA_CERT'),
@@ -341,7 +492,10 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     harnessCatalog,
     providers,
     networkGlobalAllow: loadNetworkGlobalAllow(env),
+    networkPolicyPushMaxAgents: loadNetworkPolicyPushMaxAgents(env),
+    networkPolicyPushBudgetMs: loadNetworkPolicyPushBudgetMs(env),
     port,
+    staticDir: resolveStaticDir(env),
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
@@ -352,6 +506,6 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     credentialMaxPerAgent,
     termMaxSocketsPerAgent,
     termMaxSocketsPerUser,
-    ticketMaxEntries,
+    appProxy,
   };
 }

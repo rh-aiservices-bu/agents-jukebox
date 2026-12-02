@@ -7,20 +7,25 @@
 // (invariant 3).
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent, HarnessProfileTemplate } from '@agents-jukebox/shared';
-import { SdkError } from '@nvidia/openshell-sdk';
+import type { Agent, Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
+import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
-import { generateCredentialProfile } from '../credentials/profiles.js';
+import {
+  credentialProviderName,
+  generateCredentialProfile,
+  regenerateCredentialProfile,
+} from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
 import {
   NetworkAccessPreset,
   NetworkEnforcementMode,
   NetworkTlsMode,
+  type ProfileLive,
   ProviderProfileCategory,
 } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
@@ -116,6 +121,8 @@ async function setup(opts?: {
   runtime?: ReturnType<typeof createFakeAgentRuntime>;
   // #176 — a short lock bound for the queued-POST 409 case.
   lockWaitMs?: number;
+  // #302 — the deployment's relayed-credential endpoint path per harness.
+  endpointPathFor?: (harness: Harness) => string;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -145,6 +152,7 @@ async function setup(opts?: {
         store: credStore,
         gateway,
         credentialMaxPerAgent: opts?.credentialMaxPerAgent ?? 20,
+        endpointPathFor: opts?.endpointPathFor,
       },
       harnessStore,
     },
@@ -401,6 +409,27 @@ describe('POST happy path', () => {
     expect(text).not.toContain(SENTINEL_VALUE);
   });
 
+  it('#302 — a proxy-enabled deployment composes the derived path on the imported profile', async () => {
+    const proxied = await setup({
+      endpointPathFor: (harness) => (harness === 'ccbox' ? '/maas/v1/**' : '/v1/**'),
+    });
+    try {
+      const res = await withSession(
+        proxied.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(proxied.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(201);
+      const imported = proxied.gateway.imports[0]?.[0]?.profile;
+      expect(imported?.endpoints.map((endpoint) => endpoint.path)).toEqual(['/maas/v1/**']);
+    } finally {
+      await proxied.app.close();
+    }
+  });
+
   it('the fake gateway recorded importPlatformProfiles then createProvider with the relayed value', async () => {
     const res = await withSession(
       ctx.app,
@@ -516,6 +545,9 @@ describe('POST profile error diagnostic', () => {
       expectErrorBody(res.json(), 'credential_provider_failed');
       const ops = failing.gateway.calls.map((c) => c.op);
       expect(ops).toEqual(['importPlatformProfiles', 'deleteProvider', 'deleteProviderProfile']);
+      // #248 — the compensation never detaches (the provider was never
+      // attached: attachment happens at sandbox create/recreate).
+      expect(failing.gateway.detachCalls).toEqual([]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
     } finally {
       await failing.app.close();
@@ -544,6 +576,8 @@ describe('POST provider throws (compensation)', () => {
         'deleteProvider',
         'deleteProviderProfile',
       ]);
+      // #248 — the compensation never detaches.
+      expect(failing.gateway.detachCalls).toEqual([]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(0);
       // The row delete is the compensation's last step: the gateway never
       // saw a create, but the delete calls still run (allowMissing) and the
@@ -680,8 +714,88 @@ describe('POST route log scrubber', () => {
   });
 });
 
+describe('audit lines (#194)', () => {
+  function auditLines(text: string): Array<Record<string, unknown>> {
+    return text
+      .split('\n')
+      .filter((l) => l.trim().length > 0)
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+      .filter((line) => line.msg === 'audit');
+  }
+
+  it('create and delete each emit one audit line (names, envVar, hostCount — never the value)', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA } = await setup({ logger: true, logStream: stream });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const row = created.json() as { id: string };
+      const deleted = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(deleted.statusCode).toBe(204);
+
+      const audit = auditLines(text());
+      expect(audit).toHaveLength(2);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'credential.create',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+        envVar: 'OPENAI_API_KEY',
+        hostCount: 1,
+      });
+      expect(audit[0]?.providerName).toEqual(expect.stringMatching(/^aj-/));
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'credential.delete',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+      });
+      expect(audit[1]?.providerName).toBe(audit[0]?.providerName);
+      expect(JSON.stringify(audit)).not.toContain(SENTINEL_VALUE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a compensating 502 emits no audit line', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA } = await setup({
+      logger: true,
+      logStream: stream,
+      gateway: { failCreateProvider: true },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expect(auditLines(text())).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('DELETE happy path', () => {
-  it('204; call order provider -> profile -> row; bump called', async () => {
+  it('204; call order detach -> provider -> profile -> row; bump called', async () => {
     const created = await withSession(
       ctx.app,
       OWNER,
@@ -703,7 +817,11 @@ describe('DELETE happy path', () => {
     });
     expect(res.statusCode).toBe(204);
     const ops = ctx.gateway.calls.map((c) => c.op);
-    expect(ops).toEqual(['deleteProvider', 'deleteProviderProfile']);
+    expect(ops).toEqual(['detachSandboxProvider', 'deleteProvider', 'deleteProviderProfile']);
+    // #248 — the detach names the agent row's generated sandboxName.
+    expect(ctx.gateway.detachCalls).toEqual([
+      { sandboxName: ctx.agentA.sandboxName, providerName },
+    ]);
     expect(ctx.gateway.providerDeletes).toEqual([providerName]);
     expect(ctx.gateway.profileDeletes).toEqual([providerName]);
     expect(await ctx.credStore.list(ctx.agentA.id)).toHaveLength(0);
@@ -781,7 +899,10 @@ describe('DELETE gateway failures', () => {
       });
       expect(res.statusCode).toBe(502);
       expectErrorBody(res.json(), 'credential_delete_failed');
-      expect(failing.gateway.calls.map((c) => c.op)).toEqual(['deleteProvider']);
+      expect(failing.gateway.calls.map((c) => c.op)).toEqual([
+        'detachSandboxProvider',
+        'deleteProvider',
+      ]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
     } finally {
       await failing.app.close();
@@ -811,12 +932,157 @@ describe('DELETE gateway failures', () => {
       expect(res.statusCode).toBe(502);
       expectErrorBody(res.json(), 'credential_delete_failed');
       expect(failing.gateway.calls.map((c) => c.op)).toEqual([
+        'detachSandboxProvider',
         'deleteProvider',
         'deleteProviderProfile',
       ]);
       expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
     } finally {
       await failing.app.close();
+    }
+  });
+
+  // #248 — the detach is step one; a failure there is the shipped 502 with
+  // exactly one error record naming the step and the row kept.
+  function parseRecords(text: string): Array<Record<string, unknown>> {
+    return text
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  it('detachSandboxProvider throws -> 502, no provider/profile op, row kept, one detach error log', async () => {
+    const captured = captureStream();
+    const failing = await setup({
+      gateway: { failDetachSandboxProvider: true },
+      logger: true,
+      logStream: captured.stream,
+    });
+    try {
+      const created = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failing.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const providerName = credentialProviderName(created.json().id);
+      failing.gateway.calls.length = 0;
+      const res = await withSession(
+        failing.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(failing.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_delete_failed');
+      // Fail-fast: the refused detach stops the teardown before any delete.
+      expect(failing.gateway.calls.map((c) => c.op)).toEqual(['detachSandboxProvider']);
+      expect(failing.gateway.providerDeletes).toEqual([]);
+      expect(failing.gateway.profileDeletes).toEqual([]);
+      expect(await failing.credStore.list(failing.agentA.id)).toHaveLength(1);
+      const errors = parseRecords(captured.text()).filter(
+        (record) =>
+          record.msg ===
+          'agent credential delete failed: the provider could not be detached from the sandbox',
+      );
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        agentId: failing.agentA.id,
+        providerName,
+        step: 'detach',
+        code: null,
+      });
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('a detach FAILED_PRECONDITION (attached to a lingering CR) -> 502 with step: detach, code: rpc', async () => {
+    const captured = captureStream();
+    const refused = await setup({ logger: true, logStream: captured.stream });
+    try {
+      const created = await withSession(
+        refused.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(refused.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const providerName = credentialProviderName(created.json().id);
+      // `fromConnect`'s default branch maps a real FAILED_PRECONDITION to
+      // `SdkError('rpc')`; never import @connectrpc/connect here.
+      refused.gateway.detachSandboxProvider = async () => {
+        throw new SdkError('rpc', `provider '${providerName}' is attached to sandbox(es)`);
+      };
+      refused.gateway.calls.length = 0;
+      const res = await withSession(
+        refused.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(refused.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_delete_failed');
+      // The swapped-in detach never reaches the fake's recorder, so the
+      // proof of the failure leg is the log record below plus the absence
+      // of both deletes.
+      expect(refused.gateway.providerDeletes).toEqual([]);
+      expect(refused.gateway.profileDeletes).toEqual([]);
+      expect(await refused.credStore.list(refused.agentA.id)).toHaveLength(1);
+      const errors = parseRecords(captured.text()).filter(
+        (record) =>
+          record.msg ===
+          'agent credential delete failed: the provider could not be detached from the sandbox',
+      );
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        agentId: refused.agentA.id,
+        providerName,
+        step: 'detach',
+        code: 'rpc',
+      });
+    } finally {
+      await refused.app.close();
+    }
+  });
+
+  it('a detach NOT_FOUND (sandbox already gone) is tolerated: 204 and the deletes run', async () => {
+    const gone = await setup();
+    try {
+      const created = await withSession(
+        gone.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(gone.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const providerName = credentialProviderName(created.json().id);
+      gone.gateway.detachSandboxProvider = async () => {
+        throw new SdkError('not_found', 'sandbox not found');
+      };
+      gone.gateway.calls.length = 0;
+      const res = await withSession(
+        gone.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(gone.agentA)}/${created.json().id}`,
+      });
+      expect(res.statusCode).toBe(204);
+      expect(gone.gateway.providerDeletes).toEqual([providerName]);
+      expect(gone.gateway.profileDeletes).toEqual([providerName]);
+      expect(await gone.credStore.list(gone.agentA.id)).toHaveLength(0);
+    } finally {
+      await gone.app.close();
     }
   });
 });
@@ -842,7 +1108,14 @@ describe('GET ordered rows', () => {
     const rows = res.json();
     expect(rows.map((r: { name: string }) => r.name)).toEqual(['key-0', 'key-1', 'key-2']);
     for (const row of rows) {
-      expect(Object.keys(row).sort()).toEqual(['createdAt', 'envVar', 'hosts', 'id', 'name']);
+      expect(Object.keys(row).sort()).toEqual([
+        'createdAt',
+        'envVar',
+        'hosts',
+        'id',
+        'name',
+        'needsReEntry',
+      ]);
     }
   });
 
@@ -850,6 +1123,206 @@ describe('GET ordered rows', () => {
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: credUrl(ctx.agentA) });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual([]);
+  });
+});
+
+// #191 — the derived needs-re-entry marker: a boolean computed by comparing
+// the LIVE platform profile against the current regeneration. Never stored,
+// never a 500, and never fabricated when the catalog row is unreadable.
+describe('GET needsReEntry marker (#191)', () => {
+  async function createCredential(name: string): Promise<{
+    id: string;
+    name: string;
+    envVar: string;
+    hosts: string[];
+  }> {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, name },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json();
+  }
+
+  function liveProfileFor(cred: {
+    id: string;
+    name: string;
+    envVar: string;
+    hosts: string[];
+  }): ProfileLive {
+    return {
+      ...regenerateCredentialProfile({
+        harness: 'ccbox',
+        providerName: credentialProviderName(cred.id),
+        credentialName: cred.name,
+        envVar: cred.envVar,
+        hosts: cred.hosts,
+        profileTemplate: null,
+      }).profile,
+      resourceVersion: 5n,
+    };
+  }
+
+  it('marks a drifted or missing profile true and an in-sync one false', async () => {
+    const inSync = await createCredential('key-in-sync');
+    const drifted = await createCredential('key-drifted');
+    const missing = await createCredential('key-missing');
+    ctx.gateway.liveProfiles.push(liveProfileFor(inSync), {
+      ...liveProfileFor(drifted),
+      displayName: 'stale',
+      resourceVersion: 6n,
+    });
+
+    const res = await withSession(
+      ctx.app,
+      SHARED_USER,
+    )({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    const byName = new Map(
+      (res.json() as Array<{ name: string; needsReEntry?: boolean }>).map((row) => [row.name, row]),
+    );
+    expect(byName.get(inSync.name)?.needsReEntry).toBe(false);
+    expect(byName.get(drifted.name)?.needsReEntry).toBe(true);
+    expect(byName.get(missing.name)?.needsReEntry).toBe(true);
+  });
+
+  // #302 — the list marker is the fourth composition site; a regression here
+  // would flag every proxy-deployment credential forever (refresh writes the
+  // derived path, so it could never clear the marker).
+  it('#302 — the marker composes the deployment path: /maas/v1/** in sync, /v1/** drifted', async () => {
+    const proxied = await setup({
+      endpointPathFor: (harness) => (harness === 'ccbox' ? '/maas/v1/**' : '/v1/**'),
+    });
+    try {
+      const created = await withSession(
+        proxied.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(proxied.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const cred = created.json() as {
+        id: string;
+        name: string;
+        envVar: string;
+        hosts: string[];
+      };
+      const compose = (endpointPath?: string): ProfileLive => ({
+        ...regenerateCredentialProfile({
+          harness: 'ccbox',
+          providerName: credentialProviderName(cred.id),
+          credentialName: cred.name,
+          envVar: cred.envVar,
+          hosts: cred.hosts,
+          profileTemplate: null,
+          endpointPath,
+        }).profile,
+        resourceVersion: 5n,
+      });
+
+      proxied.gateway.liveProfiles.push(compose('/maas/v1/**'));
+      let res = await withSession(
+        proxied.app,
+        SHARED_USER,
+      )({
+        method: 'GET',
+        url: credUrl(proxied.agentA),
+      });
+      expect((res.json() as Array<{ needsReEntry?: boolean }>)[0]?.needsReEntry).toBe(false);
+
+      // The pre-#302 composition is drift on this deployment.
+      proxied.gateway.liveProfiles.length = 0;
+      proxied.gateway.liveProfiles.push(compose());
+      res = await withSession(
+        proxied.app,
+        SHARED_USER,
+      )({
+        method: 'GET',
+        url: credUrl(proxied.agentA),
+      });
+      expect((res.json() as Array<{ needsReEntry?: boolean }>)[0]?.needsReEntry).toBe(true);
+    } finally {
+      await proxied.app.close();
+    }
+  });
+
+  it('zero credentials make no platform-profile call', async () => {
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: credUrl(ctx.agentA) });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual([]);
+    expect(ctx.gateway.calls.some((call) => call.op === 'listPlatformProfiles')).toBe(false);
+  });
+
+  it('a platform-profile read failure answers 200 unmarked with one warn (never a 500)', async () => {
+    const streams = captureStream();
+    const failed = await setup({
+      gateway: { failListPlatformProfiles: true },
+      logger: true,
+      logStream: streams.stream,
+    });
+    try {
+      const created = await withSession(
+        failed.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failed.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const res = await withSession(
+        failed.app,
+        SHARED_USER,
+      )({ method: 'GET', url: credUrl(failed.agentA) });
+      expect(res.statusCode).toBe(200);
+      const rows = res.json() as Array<{ name: string; needsReEntry?: boolean }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('needsReEntry');
+      expect(streams.text()).toContain('needsReEntry derivation skipped');
+    } finally {
+      await failed.app.close();
+    }
+  });
+
+  it('no harness catalog row omits the field instead of fabricating a marker', async () => {
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        credentials: {
+          store: ctx.credStore,
+          gateway: ctx.gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(ctx.agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const res = await withSession(app, SHARED_USER)({ method: 'GET', url: credUrl(ctx.agentA) });
+      expect(res.statusCode).toBe(200);
+      const rows = res.json() as Array<{ name: string }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('needsReEntry');
+    } finally {
+      await app.close();
+    }
   });
 });
 
@@ -1073,6 +1546,8 @@ describe('per-agent credential cap (#184)', () => {
         'deleteProvider',
         'deleteProviderProfile',
       ]);
+      // #248 — the compensation never detaches.
+      expect(capped.gateway.detachCalls).toEqual([]);
       expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(0);
     } finally {
       await capped.app.close();
@@ -1337,6 +1812,197 @@ describe('POST vs agent DELETE race (#176)', () => {
       const del = await deleteRes;
       expect(del.statusCode).toBe(204);
       expect(await raced.store.getAgentWithShares(raced.agentA.id)).toBeUndefined();
+    } finally {
+      await raced.app.close();
+    }
+  });
+});
+
+// #235 — the credential DELETE joins the per-agent lock, so it can never land
+// between a create's row insert and its provider create (the interleaving that
+// left a gateway provider holding the relayed secret with no
+// `agent_credentials` row while the create answered 201 for a row already
+// gone). Both orderings are exercised with a gate over the fake gateway —
+// every gate captures the base method and delegates, so the recorder arrays
+// keep recording. A delete queued past the lock bound answers the shipped
+// `409 agent_busy` with nothing written.
+describe('credential DELETE vs credential POST race (#235)', () => {
+  it('a DELETE fired while a POST holds the lock tears down the provider the POST created (create-then-delete)', async () => {
+    const raced = await setup();
+    try {
+      const createEntered = deferred();
+      const createGate = deferred();
+      const baseCreate = raced.gateway.createProvider.bind(raced.gateway);
+      raced.gateway.createProvider = async (init) => {
+        createEntered.resolve();
+        await createGate.promise;
+        await baseCreate(init);
+      };
+      const postRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      await createEntered.promise;
+      // Row-before-gateway (ADR-012 § Design 6): the create's row is visible
+      // while its provider create is gated — the window #235 closes.
+      const rows = await raced.credStore.list(raced.agentA.id);
+      expect(rows).toHaveLength(1);
+      const row = rows[0];
+      if (row === undefined) {
+        throw new Error('the gated create did not insert its row');
+      }
+      const delRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(raced.agentA)}/${row.id}`,
+      });
+      // One event-loop turn: post-fix the DELETE is queued behind the gated
+      // POST and suspended on the lock tail; pre-fix it would run to
+      // completion here (its two allowMissing deletes recording first).
+      await new Promise((resolve) => setImmediate(resolve));
+      createGate.resolve();
+      const [post, del] = await Promise.all([postRes, delRes]);
+      expect(post.statusCode).toBe(201);
+      expect(del.statusCode).toBe(204);
+      const providerName = credentialProviderName(post.json().id);
+      expect(raced.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'detachSandboxProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
+      // The DELETE released exactly the provider and profile the create had
+      // admitted: no orphan left for the sweep.
+      expect(raced.gateway.creates.map((c) => c.name)).toEqual([providerName]);
+      expect(raced.gateway.providerDeletes).toEqual([providerName]);
+      expect(raced.gateway.profileDeletes).toEqual([providerName]);
+      expect(await raced.credStore.list(raced.agentA.id)).toEqual([]);
+    } finally {
+      await raced.app.close();
+    }
+  });
+
+  it('a POST queued behind a DELETE in teardown runs only after the whole teardown (delete-then-create)', async () => {
+    const raced = await setup();
+    try {
+      const seed = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      expect(seed.statusCode).toBe(201);
+      const first = seed.json();
+      const deleteEntered = deferred();
+      const deleteGate = deferred();
+      const baseDeleteProvider = raced.gateway.deleteProvider.bind(raced.gateway);
+      raced.gateway.deleteProvider = async (name) => {
+        deleteEntered.resolve();
+        await deleteGate.promise;
+        await baseDeleteProvider(name);
+      };
+      const delRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(raced.agentA)}/${first.id}`,
+      });
+      // The DELETE holds the lock mid-teardown (row still present).
+      await deleteEntered.promise;
+      const postRes = withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: { ...VALID_BODY, name: 'second-key', envVar: 'SECOND_API_KEY' },
+      });
+      // Two event-loop turns: the first is `light-my-request`'s request-body
+      // delivery (it reads the injected payload in a setImmediate); the
+      // second lets the handler clear its pre-lock awaits (session check,
+      // authorization lookup) and register with `withAgentLock`. Post-fix the
+      // POST is then queued behind the DELETE's held lock; pre-fix its whole
+      // create has already run here, while the gate is held. One turn is not
+      // enough: the POST would not have reached the lock, so the pre-fix code
+      // would pass by accident (review r1, case 2).
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      deleteGate.resolve();
+      const [del, post] = await Promise.all([delRes, postRes]);
+      expect(del.statusCode).toBe(204);
+      expect(post.statusCode).toBe(201);
+      const firstProvider = credentialProviderName(first.id);
+      const secondProvider = credentialProviderName(post.json().id);
+      expect(raced.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+        'detachSandboxProvider',
+        'deleteProvider',
+        'deleteProviderProfile',
+        'importPlatformProfiles',
+        'createProvider',
+      ]);
+      expect(raced.gateway.providerDeletes).toEqual([firstProvider]);
+      expect(raced.gateway.profileDeletes).toEqual([firstProvider]);
+      expect(raced.gateway.creates.map((c) => c.name)).toEqual([firstProvider, secondProvider]);
+      const remaining = await raced.credStore.list(raced.agentA.id);
+      expect(remaining.map((r) => r.id)).toEqual([post.json().id]);
+    } finally {
+      await raced.app.close();
+    }
+  });
+
+  it('a DELETE waiting past the lock bound answers 409 agent_busy and writes nothing', async () => {
+    const raced = await setup({ lockWaitMs: 1000 });
+    try {
+      const seed = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(raced.agentA),
+        payload: VALID_BODY,
+      });
+      expect(seed.statusCode).toBe(201);
+      const entered = deferred();
+      const gate = deferred();
+      raced.runtime.remove = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const agentDeleteRes = withSession(
+        raced.app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${raced.agentA.id}?deleteData=true` });
+      // The agent DELETE holds the lock from inside runtime.remove onwards.
+      await entered.promise;
+      const callsBefore = raced.gateway.calls.length;
+      // The credential DELETE's 1s wait expires and its queued closure is
+      // cancelled — the 409 wrote nothing and the row is still listed.
+      const delRes = await withSession(
+        raced.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(raced.agentA)}/${seed.json().id}`,
+      });
+      expect(delRes.statusCode).toBe(409);
+      expectErrorBody(delRes.json(), 'agent_busy');
+      expect(raced.gateway.calls.length).toBe(callsBefore);
+      expect(await raced.credStore.list(raced.agentA.id)).toHaveLength(1);
+      gate.resolve();
+      const agentDel = await agentDeleteRes;
+      expect(agentDel.statusCode).toBe(204);
     } finally {
       await raced.app.close();
     }

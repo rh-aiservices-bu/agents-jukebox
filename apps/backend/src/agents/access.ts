@@ -6,7 +6,7 @@
 // Roles and the ADR-011 amendment
 // (docs/architecture/adrs/ADR-011-users-ownership-sharing-admin.md).
 import type { Agent, AgentRole, AgentShare } from '@agents-jukebox/shared';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 import { isAdmin } from '../auth/session.js';
 import { type AgentPrincipal, type AgentWithShares, resolveAgentAccess } from '../db/index.js';
 import type { AgentStore } from './store.js';
@@ -17,6 +17,41 @@ export interface AgentErrorBody {
 
 export function agentError(code: string, message: string): AgentErrorBody {
   return { error: { code, message } };
+}
+
+// #185 — the one 4xx body of the agent / network-request / approved-rule /
+// kept-volume / admin route families (credentials keeps its own
+// field-naming message). Extracted from five byte-identical copies.
+export const INVALID_BODY: AgentErrorBody = agentError(
+  'invalid_body',
+  'request body must be a JSON object within the size limit',
+);
+
+/** #185 — the one route error handler: 4xx → the family's `invalidBody`,
+ *  everything else → logged with the cause and answered as the fixed
+ *  `internal` body (never the message).
+ *
+ *  Deliberately NOT the agents' whole handler: the rate limiter's thrown
+ *  plain object (statusCode 429 + an `error` key, app.ts:196-210) must be
+ *  answered with `rate_limited`, so `agentRouteErrorHandler` recognizes it
+ *  first and delegates only the 4xx/500 tail here (#184).
+ *
+ *  Lives here, next to `agentError`, because every handler module already
+ *  imports its error vocabulary from this file — and because it is outside
+ *  `agents/routes.ts`, the modules `routes.ts` registers can import it
+ *  without the circular import their old twins warned about. */
+export function routeErrorHandlerFor(
+  label: string,
+  invalidBody: AgentErrorBody,
+): (err: FastifyError, req: FastifyRequest, reply: FastifyReply) => void {
+  return (err, req, reply) => {
+    if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+      reply.code(err.statusCode).send(invalidBody);
+      return;
+    }
+    req.log.error({ err }, `${label} route failed`);
+    reply.code(500).send(agentError('internal', 'internal error'));
+  };
 }
 
 // One constant body for "no such agent" and "not yours": a stranger can't
@@ -48,6 +83,30 @@ export const RUNNING_LIMIT_REACHED = (limit: number): AgentErrorBody =>
     'running_limit_reached',
     `the agent owner has the maximum of ${limit} agents running; stop one to start another`,
   );
+// #143 — the kept-volume bound: 409, owner-scoped, self-resolvable by
+// purging a kept volume or deleting this agent's data. Owner wording mirrors
+// RUNNING_LIMIT_REACHED: an admin deleting someone else's agent is refused
+// against the OWNER's bound.
+export const KEPT_VOLUME_LIMIT_REACHED = (limit: number): AgentErrorBody =>
+  agentError(
+    'kept_volume_limit_reached',
+    `the agent owner already keeps the maximum of ${limit} volumes; purge a kept volume or delete this agent's data instead`,
+  );
+
+// Purge: one body for "not yours", "unknown" and "malformed" — the
+// agent_not_found convention (:24).
+export const KEPT_VOLUME_NOT_FOUND: AgentErrorBody = agentError(
+  'kept_volume_not_found',
+  'kept volume not found',
+);
+
+// Deliberately NOT `volume_delete_failed`: that code's message says "the
+// agent was not deleted", which is false here (api.md keeps one meaning per
+// code).
+export const KEPT_VOLUME_DELETE_FAILED: AgentErrorBody = agentError(
+  'kept_volume_delete_failed',
+  'the kept volume could not be deleted; it is still listed',
+);
 // #90 — the create-path mirror of the admin's `enabled` curation (invariant
 // 8: the UI hides a disabled harness AND the backend refuses it). Existing
 // agents on a disabled harness still start; only new creates are refused.
@@ -62,7 +121,7 @@ export const STORAGE_QUOTA_EXCEEDED: AgentErrorBody = agentError(
 // #80 — agent runtime lifecycle error bodies (AgentRuntimeError.code).
 export const AGENT_BUSY: AgentErrorBody = agentError(
   'agent_busy',
-  'a lifecycle operation is in progress; try again shortly',
+  'an operation for this agent has not finished or its outcome is unresolved; retrying will not help until it resolves',
 );
 export const SANDBOX_NAME_CONFLICT: AgentErrorBody = agentError(
   'sandbox_name_conflict',
@@ -127,12 +186,13 @@ export const NETWORK_REQUEST_STALE: AgentErrorBody = agentError(
 // #111 round-1 fix (host poisoning): an endpoint host the #86 composer
 // refuses — an IP literal, a `*.wildcard`, an endpoint without a host
 // name, anything `normalizeAgentHost` rejects — cannot be approved by ANY
-// caller (admins included): the row would permanently break every
-// composition path for the agent (`agent_approved_rules` has no delete
-// path). 400 — the caller asked the console to store something it cannot
-// represent; not a policy verdict. The copy states the real constraint:
-// no ceiling value makes such a host representable, so it must not send
-// the user to an administrator.
+// caller (admins included): the row would break every composition path
+// for the agent until someone revoked it (the #193 hard delete is
+// incident response, not a substitute for refusing here — a bad row must
+// never land). 400 — the caller asked the console to store something it
+// cannot represent; not a policy verdict. The copy states the real
+// constraint: no ceiling value makes such a host representable, so it
+// must not send the user to an administrator.
 export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
   'network_request_unsupported_host',
   'this request cannot be approved: its host cannot be represented in a network policy (a network policy needs a hostname, not an IP address, a wildcard or an unnamed endpoint)',
@@ -141,13 +201,16 @@ export const NETWORK_REQUEST_UNSUPPORTED_HOST: AgentErrorBody = agentError(
 // composed policy is refused: the verdict is an ALLOWLIST of the
 // composer's emitted shape (client.ts composeNetworkPolicies doc) —
 // non-empty allowedIps (replaces the SSRF internal-IP check — S11 probe
-// 9), enforcement ≠ ENFORCE (unset is log-and-allow — S11 probe 10), tls
+// 9), enforcement ≠ ENFORCE, except `UNSPECIFIED` on a `protocol ''`
+// endpoint (the L4 plain host:port draft shape — #249; unset is
+// log-and-allow only where L7 is inspected — S11 probe 10), tls
 // ≠ UNSPECIFIED, an access preset, L7 rules, a non-empty protocol, and
 // ANY other populated proto field outside that shape (credential binding,
 // SigV4 signing, the uninspected-credential escape hatch, deny rules, L7
 // path/query controls, …). Approving one would record a row that
-// breaks every composition path (`agent_approved_rules` has no delete
-// path) and merge a live rule the console cannot model. Refused for
+// breaks every composition path until it is revoked (#193's hard delete
+// is the incident-response remedy, never the first line) and merge a live
+// rule the console cannot model. Refused for
 // EVERY caller, admins included, BEFORE the decision RPC — the same
 // every-caller shape as the unsupported-host refusal above. 400: the
 // caller asked the console to store something it cannot represent. Field
@@ -175,6 +238,14 @@ export const NETWORK_REQUEST_RULE_BUDGET_EXCEEDED: AgentErrorBody = agentError(
 export const NETWORK_REQUESTS_UNAVAILABLE: AgentErrorBody = agentError(
   'network_requests_unavailable',
   'pending network requests are unavailable',
+);
+// #193 — the approved-rule revoke's input bound: an endpoint is an exact
+// hostname plus a port 1–65535 (the only shape `recordApprovedNetworkRule`
+// stores and the composer can represent). The fixed copy names the
+// constraint and never echoes the submitted values (invariant 3).
+export const APPROVED_RULE_INVALID: AgentErrorBody = agentError(
+  'invalid_approved_rule',
+  'an approved network rule is identified by an exact hostname and a port between 1 and 65535',
 );
 
 // #92 — the shared registries (10.3). The create path keeps the pre-#92 code

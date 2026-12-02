@@ -9,8 +9,17 @@ credential env var names and profile binaries, #70) · **live-verified
 **amended 2026-11-11** (§ Amendment: credential hosts under the admin
 network ceiling, #177) · **amended 2026-11-12** (post-probe verdict: the
 provider profile governs connect-time egress; the console ceiling
-checks are load-bearing enforcement) · verification remains open for
-10.6/10.7 (#112, #113)
+checks are load-bearing enforcement) · **amended 2026-11-21** (§
+Amendment: agent delete releases its relayed credentials, #176) ·
+**amended 2026-11-23** (§ Amendment: credential DELETE lock join, #235;
+approved-rule revoke, #193; live admin ceiling push, #192) · **amended
+2026-11-27** (§ Amendment: the console never enables or pre-flights
+gateway credential admission, #212) · **amended 2026-11-30** (§ Amendment:
+the substitution host can be a console-owned proxy, #230) · **amended
+2026-12-01** (§ Amendment: the Responses translator, #125) ·
+**amended 2026-12-02** (§ Amendment: one correlated L4 approvability
+exception, #249) · verification
+remains open for 10.6/10.7 (#112, #113)
 
 ## Context
 
@@ -185,6 +194,30 @@ after a recreate is a new intent rather than a replay of the previous
 success inside the gateway's 24 h window (S11's chunk names are
 host:port-derived and stable across a recreate).
 
+The revoke (#193, landed 2026-11-23) closes the other half of the review
+loop: a mistaken or prompt-injected approval was permanent because
+`agent_approved_rules` had no delete path. The new `DELETE
+/api/agents/:id/approved-rules/:host/:port` route (owner or admin) deletes
+every stored chunk row for one exact endpoint and recomposes the agent's
+policy through the SAME composition expression as the config PUT
+(`apps/backend/src/agents/recompose.ts`), live-applying it when the sandbox
+runs. The gateway remains the decision authority (`approveDraftChunk`): no
+approve/reject RPC is called and the draft history is untouched. A
+credential-declared host stays **declared** (provenance only, § Amendment
+2026-11-11) and a shared-provider, baseline or agent host keeps its own
+rule — the revoke removes only the approved grant and never widens another
+source's. The row is deleted first (the durable revocation) and the live
+apply is the second half: an apply or compose failure answers the fixed 502
+`agent_runtime_failed` (cause logged) and bumps `configVersion` so
+`restartRequired` says a recreate is pending, and a retry that finds no row
+(`removed: false`) re-composes and re-applies — it converges. The hard
+delete removes the row's `approved_by`, so `listApprovedRuleAudit` loses
+that entry (the gateway history keeps when/what with `approvedBy: null`);
+the #194 `network.revoke` audit event is the durable WHO record (a
+structured `audit` line; the actor is the gate's binding, ADR-015). A
+revoked rule returns only through a NEW denial chunk + approval
+— the gateway has already decided the old chunk.
+
 Consequences: items 9.8, 10.6 and 10.7 in the Phase 3 plan; spikes S11
 (questions 4–5) and S12; the credential profile's authorized hosts
 remain distinct from all three allowlist sources. The composition
@@ -219,6 +252,13 @@ Decision:
   gateway-wide via the per-sandbox setting
   `agent_policy_proposals_enabled` (confirmed key), but the agent-facing
   HTTP surface does not ship on 0.1.5.
+  **Dated correction (2026-11-29, OpenShell 0.1.10, #283):** the surface
+  still does not appear on 0.1.10 in the dev cluster — with both
+  gateway-global settings on (revision 2) and after a gateway restart, a
+  sandbox created afterwards has no `/etc/openshell`, `policy.local`
+  refuses connections, and a denied egress drafts no chunk. Until #283
+  resolves, the advisor path above is not exercisable and #112 / #249
+  stay open.
 - **In-cluster exposure is DNS-limited.** The supervisor policy DNS does
   not forward `*.svc` names upstream, so in-cluster service-CA TLS
   endpoints are unreachable even with a matching rule
@@ -277,6 +317,19 @@ Decision:
   change is not pushed into a running sandbox, it applies at the agent's
   next create, recreate or configuration save. `NETWORK_POLICY_APPLY`
   stays `{ mode: 'live', runningHarnessPicksUp: 'immediately' }`.
+
+  **Amendment 2026-11-23 (#192).** The first sentence above is superseded
+  for the admin API: a `PUT /api/admin/network-policy` now pushes the
+  recomposed ceiling to every RUNNING agent before it answers — through the
+  one composition expression, under the per-agent lock, bounded by
+  `networkPolicy.push.maxAgents` / `.budgetMs` and reported per agent in
+  the 200 body. A failed push sets `restartRequired` (the honest pending
+  signal); `busy` / `gone` / `not_running` set nothing, and a bounded-out
+  agent is reported `skipped` — never silently dropped, and no retry is
+  scheduled. Non-running agents are unchanged: their next create, recreate
+  or configuration save composes the new ceiling exactly as before. S11
+  itself is unchanged — the live `UpdatePolicy` RPC applied per agent
+  inside that composition is what makes the push possible.
 
 Consequences: `networkPolicy.globalAllow` is documented as the
 seed/fallback (deployment.md); the effective ceiling is administered at
@@ -343,7 +396,8 @@ live-cluster probes (L1–L10) remain gated on a user-run console deploy.
   § Amendment on profiles).
 - The five native credential env names are accepted and the derived
   inference keys are rejected (§ Amendment 2026-10-23; regression test).
-- Rotation stays delete + create; the DELETE removes provider → profile →
+- Rotation stays delete + create; the DELETE detaches the provider from the
+  agent's sandbox when one exists (#248), then removes provider → profile →
   row, row last, so every DELETE is retryable.
 
 ## Amendment 2026-11-06 — shared provider registries (#92, 10.3)
@@ -426,9 +480,9 @@ Decision:
   read `allowed` as "the ceiling admits this host", never as "this
   credential's provider is attached".
   Credential rows are re-evaluated at the next recreate; a running sandbox
-  keeps its last-attached provider until then, and live regeneration is
-  #191 (deferred) — tightening the ceiling does not revoke an
-  already-attached provider.
+  keeps its last-attached provider until then — tightening the ceiling does
+  not revoke an already-attached provider, and #191's platform-profile
+  regeneration does not re-evaluate a credential row against the ceiling.
 Amendment (2026-11-12, post-probe): the live probe (cluster session
 2026-11-12, gateway 0.1.5, report
 `.omp/reports/m105/live-probe-177-egress.md`) answered the deferred
@@ -490,17 +544,19 @@ Decision:
   `409 agent_busy` and its queued closure is cancelled, never deferred:
   the bounded refusal is the accepted price of never leaking a secret.
   The lock stays in-process; #179's documented cross-pod rollout-window
-  residual applies (no advisory lock, no new table). The credential
-  DELETE deliberately does NOT take the lock — it only removes state and
-  is `allowMissing` + row-last, so its own retries converge — but its
-  interleaving with a concurrent credential POST is NOT closed: a DELETE
-  landing between the create's row insert and its provider create sees
-  the row, its two `allowMissing` deletes are no-ops, and it removes the
-  row; the create then admits the provider and profile and answers 201
-  for a row that is gone. The provider holds the relayed secret with no
-  `agent_credentials` row (#235) — the same orphan class this amendment
-  closes for the agent delete. The `orphans` sweep below is the only
-  remediation; nothing in the routes can reach it.
+  residual applies (no advisory lock, no new table). **The credential
+  DELETE joins the same per-agent lock** (amended 2026-11-23, #235): its
+  row read moved inside the lock, so it can no longer land between a
+  create's row insert and its provider create — the interleaving that
+  left a gateway provider holding the relayed secret with no
+  `agent_credentials` row while the create answered 201 for a row that
+  was already gone. What remains is the bounded wait (a delete queued
+  past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers `409 agent_busy` and writes
+  nothing), serialization behind lifecycle operations and a credential
+  POST, and #179's cross-pod rollout window, unchanged. See
+  § Amendment 2026-11-23 — credential DELETE joins the per-agent lock
+  (#235); the `orphans` sweep below remains the remediation for leaks a
+  pre-fix build left.
 - **`ops/cli.js orphans [--delete]` is the remediation for leaks the fix
   cannot reach.** Candidates are `aj-<uuid>`-shaped gateway providers and
   profiles with no `agent_credentials` row and no `shared_providers`
@@ -524,3 +580,298 @@ rule; the delete sequence grew one gateway step and one failure code
 (`credential_teardown_failed`), and the credential create grew one lock
 acquisition and reuses the shipped `409 agent_busy` vocabulary — no new
 error class.
+
+## Amendment 2026-11-23 — credential DELETE joins the per-agent lock (#235)
+
+Context: the 2026-11-21 amendment closed the create-vs-agent-delete
+ordering but left the credential DELETE lockless, and the residue was an
+orphan of exactly the class that amendment set out to end. Because the
+create inserts its row before it admits the provider (§ Design 6 step 5),
+a DELETE landing in that window read the half-built row, its two
+`allowMissing` gateway deletes were no-ops, it removed the row, and the
+create then imported the profile, created the provider and answered 201
+for a row that was gone. The provider held the user's secret with no
+`agent_credentials` row: invisible to the console, unreachable by any
+route — remediation only `ops/cli.js orphans --delete`.
+
+Decision:
+
+- **The DELETE takes the same per-agent lock as the create.** One
+  acquisition per HTTP operation at the route layer; authorization
+  (`loadAgentForUser(…, { requireOwner: true })`) stays before it, per
+  ADR-011. Inside the lock the order is: liveness re-check
+  (`agentExists` — a 404 `agent_not_found` for an agent whose own DELETE
+  already ran, never an auth re-run) → the credential row read → the
+  provider detach from the agent's sandbox (`{ sandboxName }`, #248 — the
+  credential DELETE is the only caller that opts in) → the provider delete
+  → the profile delete → the row delete → the config bump. The row read
+  moved inside the lock; a read outside it would leave the window open.
+- **The lock, not a POST-side re-check.** A re-check in the create
+  before `createProvider` would close one ordering only, and would still
+  admit the profile for a row that a delete had removed; the lock closes
+  create-then-delete and delete-then-create together, with no new
+  window, no new config key and no schema change. Both gateway deletes
+  stay `allowMissing` and the row is still deleted last, so a retry
+  after any partial failure converges; the `store.delete` false branch
+  stays as the cross-pod fallback (404).
+- **The teardown is one helper.** `teardownCredentialProvider`
+  (`apps/backend/src/credentials/teardown.ts`) owns detach (opt-in,
+  `{ sandboxName }`, #248) → provider → profile, fail-fast by default,
+  `continueOnFailure` for the create compensation. It never acquires the
+  lock (holder-callee, #179's non-reentrancy contract), never logs and never
+  throws.
+- **A queued delete is refused, not deferred.** A DELETE waiting past
+  `AGENT_LOCK_WAIT_TIMEOUT_MS` answers the shipped `409 agent_busy`
+  (vocabulary unchanged) and its queued closure is cancelled — it wrote
+  nothing, so a retry starts fresh.
+- **Accepted residuals.** A credential DELETE now waits behind lifecycle
+  operations and a credential POST: its holder span is the three teardown
+  RPCs (each bounded by `GATEWAY_RPC_TIMEOUT_MS`), and the wait bound plus
+  that span stays inside `route.timeoutSeconds` (30 s + 3 × 15 s ≤ 75 s,
+  130 s configured; `deployment.md` § `agentRuntime.lockWaitMs`). The lock
+  stays in-process, so #179's cross-pod rollout window applies unchanged.
+  The `orphans` sweep remains the remediation for leaks a pre-fix build
+  left; it is no longer the only path for new ones.
+- **Invariants 3/6 hold.** No new log line, response body, error message
+  or persisted material: the delete's error logs still carry
+  `{ agentId, providerName, step, code }` — names and the SDK's
+  `errorCode` (non-secret identifiers) — the 502 body is the fixed
+  `credential_delete_failed`, and the helper has no logger at all. The
+  route's auth surface is unchanged (invariant 4).
+
+## Amendment 2026-11-27 — the console never enables or pre-flights gateway credential admission (#212)
+
+Context: the console composes every composed sandbox host (baseline,
+typed, shared-provider, approved) as an L4-only endpoint in the
+`agent-allow` rules (`protocol: ''`), and a credential's hosts stay
+provenance — never a composed rule (§ Amendment 2026-11-11, #177). The
+gateway then refuses a create whose composed policy pairs an L4-only
+rule with a credential for that host, and the console cannot see the
+gateway's inspection configuration or stand in for it.
+
+Decision:
+
+- **The console admits the provider attach and never composes the
+  escape hatch.** Attaching a shared provider, or relaying a
+  credential, whose host is also credentialed answers 200; the refusal
+  arrives on the next create leg — a start of an absent sandbox, or a
+  recreate. No composed sandbox rule carries
+  `allow_uninspected_credentials`, and no credential is admitted or
+  refused on the basis of a host's inspection state. (The
+  `github-https` provider profile's own
+  `allow_uninspected_credentials` flag governs that profile's endpoint,
+  not the composed rule.)
+- **Never pre-flight admission.** The console does not probe the
+  gateway to learn whether a host is inspectable: the check would need
+  a real sandbox create, would widen the write surface before any
+  commit, and would still read a configuration the console does not
+  own.
+- **Admission is an operator act.** L7 inspection, or the
+  `allow_uninspected_credentials` escape hatch, is gateway
+  configuration the operator sets per the gateway's own policy
+  reference — documented in `deployment.md` § Credentialed hosts and
+  L4-only rules (#212) — never by the console and never in chart
+  values.
+- **The create legs alone classify the refusal.** `mapCreateError` —
+  not `mapError`, which also serves stop and delete — maps it to
+  `502 credential_rule_l4_only` with one fixed remedy sentence naming
+  both remedies. Both stable message clauses are required (`uses
+  L4-only` and `allow_uninspected_credentials`) on the console-side SDK
+  error (`rpc` code), never on a gateway log line: a reworded gateway
+  message degrades to the generic `502 agent_runtime_failed`, never a
+  guess.
+- **The gateway's own text never reaches the client.** It rides
+  `err.cause` into the request log only; the body is the fixed
+  sentence (invariant 3, CWE-209). The SPA surfaces the server copy
+  verbatim for that code — Start and restart share the one
+  `mapLifecycleError` branch — so exactly one wording exists.
+
+Rejected:
+
+- **Silently setting `allow_uninspected_credentials` on the composed
+  rule.** It is the security-sensitive escape hatch the gateway
+  requires to be explicitly approved; a user's create must not grant it
+  on that user's behalf, and the console cannot know which hosts need
+  it.
+- **Probing admission before the attach.** The probe is a create, it
+  reads configuration the console does not own, and it turns a metadata
+  write into a sandbox lifecycle operation.
+- **Echoing the gateway's message to the client.** It is gateway-owned
+  and unstable, and invariant 3 / CWE-209 keep it out of the body.
+
+Consequences: L4-only + credentialed is a documented deployment
+prerequisite — on such a deployment every create leg of that agent is
+refused until an operator changes the gateway policy or the provider is
+detached, and the console's 502 names the remedy. The actionable answer
+depends on the gateway keeping its two message clauses; a rewording
+degrades to the generic 502, still sanitized. The
+composer-approval/operator surface — showing composed credentialed
+rules and letting an operator approve them — remains a follow-up, not
+part of this amendment.
+
+## Amendment 2026-11-30 — the substitution host can be a console-owned proxy (#230)
+
+The ccbox MaaS credential may now be substituted at the chart's opt-in
+`maasProxy` Route instead of MaaS itself. The host is `maasProxy.host` — the
+chart renders it as the Route's `spec.host` and computes the shared-env
+`JUKEBOX_ANTHROPIC_BASE_URL` from the same value (dev-install's default is
+`<release>-maas-proxy-<namespace>.<apps-domain>`, but any host the router
+serves is valid). The Route serves `path: /maas`; the ccbox provider
+profile names the same host with `path: /maas/v1/**`. The proxy forwards
+`Authorization` verbatim to the fixed `sharedEnv.data.JUKEBOX_LLM_BASE_URL`
+upstream, having inspected it only for the `Bearer` scheme prefix (any
+other scheme gets a local 401 with no upstream call); it never decodes,
+logs, stores or caches the value, and it serves no path but
+`POST /maas/v1/messages`. The § Amendment 2026-11-11/#177 checks are
+unchanged and still load-bearing — a deployment whose admin ceiling is not
+open must admit the proxy host, or the create-time 400 / compose-time attach
+refusal stands — and the provider profile remains the enforcement point for
+connect-time egress and value substitution. The console's relayed-credential
+composer is untouched and still fixes `port 443, /v1/**`
+(`apps/backend/src/credentials/profiles.ts`), so a console-relayed ccbox
+credential cannot reach the proxy: the platform provider
+(`m8-ccbox-claude-maas`) is the supported path until #302 lands.
+
+## Amendment 2026-11-30 — exposed services are proxied by the console (#113, 10.7)
+
+S12 (`docs/project/spikes/S12-service-expose.md:416-425`) settled exposure
+as hypothesis A: the raw service URL is unauthenticated in both
+`ServiceAuthorizationMode`s, so the console session must be the only gate.
+Implementation:
+
+- The console's own OIDC service credential calls `ExposeService` (create
+  inline via the create request's **top-level** `serviceExposures` — the
+  proto field is `CreateSandboxRequest.service_exposures = 9`;
+  `SandboxSpec` has none, so a spec-nested value is silently dropped — and
+  re-adopted on start by `ListServices`); no credential value is stored,
+  logged, echoed or relayed. The numeric proto
+  `ServiceAuthorizationMode.STRIP` is set explicitly (the package-root enum
+  is the string variant and would serialize to NaN). The exposed address is
+  resolved `applicationUrl` → `url` → `gatewayUrl` (#321: on gateway 0.1.10
+  with gateway service routing and no public application address,
+  `applicationUrl` is empty by design and the routed host is in
+  `url`/`gatewayUrl`); a candidate whose hostname is the console's
+  configured gateway address — the `domain: false` shape — is never dialled.
+- The console reverse-proxies the service at `/apps/:agentId/*`, HTTP and
+  websockets, under the Keycloak session. Authorization is the same
+  `loadAgentForUser` matrix as every agent route (strangers get the
+  indistinguishable 404), per request, before any gateway read or dial;
+  status before endpoint resolution; an endpoint is proxied only when its
+  `sandboxId` equals the id of the agent-labelled sandbox found by the
+  cached sweep. The session cookie is never forwarded upstream and every app
+  `Set-Cookie` is forced into `/apps/<id>/` — except a `__Host-` cookie,
+  which browsers reject unless `Path=/` and no `Domain`, so it keeps
+  `Path=/` (visible to sibling app prefixes; an accepted residual). A
+  failed start warm-up is non-fatal and is **not** retried by the proxy
+  (`decide` is read-only: it adopts a listed endpoint but never
+  re-exposes), so the app answers 503 `app_unavailable` until the next
+  start/recreate.
+- **Same-origin known limitation (owner decision 2026-11-30, accepted for
+  0.6.0).** Agent-controlled app code served under `/apps/:agentId/` runs on
+  the console origin and can call `/api/*` with the viewing user's session
+  and read `localStorage`. This is inherent to hypothesis A. The
+  mitigations (httpOnly session cookie never forwarded, cookie paths forced
+  into the agent prefix, a new tab with `rel="noopener noreferrer"`, never
+  framed, explicit user action) reduce neither `/api` authority nor
+  DOM/localStorage access. A separate-host design (wildcard DNS + SAN) is
+  the documented alternative if this is ever revisited.
+- No `auditWrite` on the proxy path: it is a transport pass-through
+  (ADR-015 § Amendment 2026-11-30).
+
+## Amendment 2026-12-01 — the Responses translator (#125)
+
+The console-owned proxy of the 2026-11-30 amendment gains a second path,
+`POST /maas/v1/responses`, translating a Responses request into one
+`/v1/chat/completions` request and the chat SSE stream back into Responses
+SSE events. It changes nothing about the credential channel:
+
+- **Same bearer boundary, same one upstream.** The bearer the OpenShell
+  supervisor substitutes is inspected once for the `Bearer` scheme prefix
+  and forwarded verbatim; it is never decoded, logged, stored or cached. The
+  upstream is the fixed `sharedEnv.data.JUKEBOX_LLM_BASE_URL`, never a
+  caller-named origin, and local errors carry constant envelopes only — an
+  upstream error's text is never relayed (the translator's failures use a
+  fixed `error:{code, message}`).
+- **Stateless by construction.** The translator keeps no response store and
+  no `previous_response_id` support: the client replays the conversation in
+  `input` every turn, and a request that asks for state is a local 400. No
+  credential or prompt is persisted anywhere.
+- **cxbox's relayed-credential path follows the same key.** codex appends
+  `/responses` to its `base_url`, which the term shim takes from
+  `JUKEBOX_ANTHROPIC_BASE_URL` when the chart computes it; the cxbox
+  provider profile therefore names `/maas/v1/**` exactly when the proxy is
+  enabled and `/v1/**` otherwise. The profile remains the enforcement point
+  for connect-time egress and value substitution, and the 2026-11-11
+  admin-ceiling checks are unchanged.
+
+## Amendment 2026-12-02 — one correlated approvability exception: an L4 plain host:port draft may carry enforcement UNSPECIFIED (#249)
+
+Context: gateway denial drafts carry `enforcement: UNSPECIFIED` (the M14
+0.1.5 live sweep and the 2026-12-02 0.1.11 probe); #178 refused that field
+for every caller, so approve was unreachable and `agent_approved_rules`
+stayed empty. The 2026-11-27 source reading found the draft builder's L4
+arm emits `protocol ''` with unset enforcement, and `parse_l7_config`
+returns `None` without an L7 protocol, so the gateway does not consume the
+field for a plain host:port rule. The 0.1.10 checkpoint could not run
+(#283/S17: no chunk drafted); 0.1.11 fixed the broker and the denial
+pipeline, so the hard gate ran there.
+
+Evidence (2026-12-02, `aj-dev`, gateway 0.1.11 chart rev 6, CLI 0.1.11
+from the release tarball with sha256 verified over mTLS + OIDC device
+grant, console image `dev-7ae47da@sha256:8fd668de…7485`, node kernel
+5.14.0-570):
+
+- The console pending list for a real agent carried
+  `endpoints: [{host, port, enforcement: "UNSPECIFIED"}]` and
+  `unapprovableFields: ["enforcement"]` — i.e. `protocol ''`, empty
+  `allowedIps`, `tls`/`access` `UNSPECIFIED`, no rules, no extras.
+- In a disposable bare sandbox (`probe249`, no-network policy),
+  `api.github.com:443` and `www.google.com:443` were denied before the
+  approval. Approving the `api.github.com` chunk through
+  `openshell rule approve` — the same `ApproveDraftChunk` RPC the console
+  facade calls; the pre-change console route refuses the shape by design,
+  a recorded method substitution — returned
+  `OK Chunk approved. Policy version: 2, hash: 0d4e2b0ee621`.
+- After: `api.github.com:443` connected; `www.google.com:443` still got
+  `Permission denied` at connect time; a fresh denial
+  (`api.anthropic.com:443`) drafted a new pending chunk.
+- The console route itself was not exercised pre-change. Report
+  `.omp/reports/live-probe-249-l4-unspecified.md`; raw outputs
+  `logs/verify-249/`.
+
+Decision:
+
+- **One correlated per-endpoint exception.** An endpoint with
+  `protocol ''` may carry `enforcement 'UNSPECIFIED'` and the request is
+  approvable; both fields are read from the same endpoint's review.
+- **Everything else still refuses** 400
+  `network_request_unapproved_field` for every caller, admins included:
+  `AUDIT` anywhere, `UNSPECIFIED` with a non-empty `protocol`, non-empty
+  `allowedIps`, a non-empty `protocol`, `tls`/`access` off `UNSPECIFIED`,
+  L7 `rules`, any other populated proto field.
+- **No UI change.** `unapprovableFields` is the single approvability
+  source (invariant 8). The accepted endpoint carries
+  `enforcement: 'UNSPECIFIED'` on the wire for information; `protocol`
+  never rides it.
+- **No DB change.** Approve records host/port/binaries plus chunk/approver
+  metadata; the endpoint's `enforcement` never enters the DB.
+- **No post-approve re-apply.** The gateway holds `UNSPECIFIED` until the
+  next composition writes `ENFORCE` (`composeNetworkPolicies`,
+  `apps/backend/src/gateway/client.ts:124`) — the accepted window of the
+  owner Decision 2026-11-28. The console never sets `enforcement` and
+  never calls `EditDraftChunk`.
+
+Rejected:
+
+- **A chunk-level exception** (`supported.some(...)` or a post-loop
+  delete): one clean endpoint must not excuse another endpoint's field.
+- **Accepting `AUDIT` anywhere or `UNSPECIFIED` on any non-empty
+  `protocol`.**
+- **The `EditDraftChunk` rewrite** (facade + route + shared type + UI —
+  held as the fallback only if the probe had failed).
+- **Re-applying the composed policy immediately after approve.**
+
+Consequences: a real gateway draft is approvable, so #193's show/revoke
+gets its first real rows and #112 can build on this verdict; #112 must not
+add a second approvability check; a future gateway/source change to the
+draft builder or `parse_l7_config` needs a fresh live probe.

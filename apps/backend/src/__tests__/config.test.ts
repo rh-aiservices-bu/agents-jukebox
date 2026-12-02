@@ -1,11 +1,12 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  APP_PROXY_DEFAULTS,
   type BackendConfig,
   DEFAULT_HARNESS_CATALOG,
   DEFAULT_PROVIDERS,
@@ -242,20 +243,24 @@ describe('abuse bounds (#184)', () => {
       CREDENTIAL_MAX_PER_AGENT: '25',
       TERM_MAX_SOCKETS_PER_AGENT: '5',
       TERM_MAX_SOCKETS_PER_USER: '12',
-      TICKET_MAX_ENTRIES: '20000',
     });
     expect(config.credentialMaxPerAgent).toBe(25);
     expect(config.termMaxSocketsPerAgent).toBe(5);
     expect(config.termMaxSocketsPerUser).toBe(12);
-    expect(config.ticketMaxEntries).toBe(20_000);
   });
 
-  it('defaults apply when absent (20/3/8/10000)', async () => {
+  it('defaults apply when absent (20/3/8)', async () => {
     const absent = await loadWith({});
     expect(absent.credentialMaxPerAgent).toBe(20);
     expect(absent.termMaxSocketsPerAgent).toBe(3);
     expect(absent.termMaxSocketsPerUser).toBe(8);
-    expect(absent.ticketMaxEntries).toBe(10_000);
+  });
+
+  // #101 — the in-memory ticket map (and its bound) is gone: the tickets are
+  // DB-backed with no tunable cap, so the old env var must be inert.
+  it('TICKET_MAX_ENTRIES is gone: not parsed, not rejected, not returned (#101)', async () => {
+    const config = await loadWith({ TICKET_MAX_ENTRIES: 'abc' });
+    expect('ticketMaxEntries' in config).toBe(false);
   });
 
   it("'' defaults the 0-allowed loader and fails loud on the positiveIntEnv knobs", async () => {
@@ -271,9 +276,6 @@ describe('abuse bounds (#184)', () => {
     await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: '' })).rejects.toThrow(
       'TERM_MAX_SOCKETS_PER_USER value  is not a valid positive integer',
     );
-    await expect(loadWith({ TICKET_MAX_ENTRIES: '' })).rejects.toThrow(
-      'TICKET_MAX_ENTRIES value  is not a valid positive integer',
-    );
   });
 
   it('CREDENTIAL_MAX_PER_AGENT=0 parses to 0 (the disabled value)', async () => {
@@ -281,15 +283,12 @@ describe('abuse bounds (#184)', () => {
     expect(config.credentialMaxPerAgent).toBe(0);
   });
 
-  it('the positive-int knobs reject 0 (a terminal/ticket bound of 0 is nonsense)', async () => {
+  it('the positive-int knobs reject 0 (a terminal socket bound of 0 is nonsense)', async () => {
     await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: '0' })).rejects.toThrow(
       'TERM_MAX_SOCKETS_PER_AGENT value 0 is not a valid positive integer',
     );
     await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: '0' })).rejects.toThrow(
       'TERM_MAX_SOCKETS_PER_USER value 0 is not a valid positive integer',
-    );
-    await expect(loadWith({ TICKET_MAX_ENTRIES: '0' })).rejects.toThrow(
-      'TICKET_MAX_ENTRIES value 0 is not a valid positive integer',
     );
   });
 
@@ -300,16 +299,13 @@ describe('abuse bounds (#184)', () => {
         `CREDENTIAL_MAX_PER_AGENT value ${bad} is not an integer between 0 and 1000000`,
       );
     }
-    // The three positiveIntEnv knobs (the GATEWAY_RPC_* shape).
+    // The two positiveIntEnv knobs (the GATEWAY_RPC_* shape).
     for (const bad of ['-1', 'abc', '1.5']) {
       await expect(loadWith({ TERM_MAX_SOCKETS_PER_AGENT: bad })).rejects.toThrow(
         `TERM_MAX_SOCKETS_PER_AGENT value ${bad} is not a valid positive integer`,
       );
       await expect(loadWith({ TERM_MAX_SOCKETS_PER_USER: bad })).rejects.toThrow(
         `TERM_MAX_SOCKETS_PER_USER value ${bad} is not a valid positive integer`,
-      );
-      await expect(loadWith({ TICKET_MAX_ENTRIES: bad })).rejects.toThrow(
-        `TICKET_MAX_ENTRIES value ${bad} is not a valid positive integer`,
       );
     }
   });
@@ -349,6 +345,43 @@ describe('AGENT_NETWORK_GLOBAL_ALLOW (#86)', () => {
   );
 });
 
+describe('network policy push bounds (#192)', () => {
+  it('defaults to 100 agents / 45000 ms when absent or empty', async () => {
+    const absent = await loadWith({});
+    expect(absent.networkPolicyPushMaxAgents).toBe(100);
+    expect(absent.networkPolicyPushBudgetMs).toBe(45_000);
+    const empty = await loadWith({
+      AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS: '',
+      AGENT_NETWORK_POLICY_PUSH_BUDGET_MS: '',
+    });
+    expect(empty.networkPolicyPushMaxAgents).toBe(100);
+    expect(empty.networkPolicyPushBudgetMs).toBe(45_000);
+  });
+
+  it('parses values inside the accepted windows', async () => {
+    const config = await loadWith({
+      AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS: '1',
+      AGENT_NETWORK_POLICY_PUSH_BUDGET_MS: '80000',
+    });
+    expect(config.networkPolicyPushMaxAgents).toBe(1);
+    expect(config.networkPolicyPushBudgetMs).toBe(80_000);
+  });
+
+  it.each([
+    ['AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS', '0', 1, 1000],
+    ['AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS', '1001', 1, 1000],
+    ['AGENT_NETWORK_POLICY_PUSH_MAX_AGENTS', '10.5', 1, 1000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '0', 1000, 80_000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '999', 1000, 80_000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '80001', 1000, 80_000],
+    ['AGENT_NETWORK_POLICY_PUSH_BUDGET_MS', '45000ms', 1000, 80_000],
+  ])('%s=%s fails loud naming the env and the window', async (envName, value, min, max) => {
+    await expect(loadWith({ [envName]: value })).rejects.toThrow(
+      `${envName} value ${value} is not an integer between ${min} and ${max}`,
+    );
+  });
+});
+
 describe('resolveStaticDir', () => {
   it('defaults to DEFAULT_STATIC_DIR, which resolves to apps/frontend/dist', () => {
     expect(resolveStaticDir({})).toBe(DEFAULT_STATIC_DIR);
@@ -361,5 +394,59 @@ describe('resolveStaticDir', () => {
 
   it('an empty or whitespace-only STATIC_DIR falls back to the default', () => {
     expect(resolveStaticDir({ STATIC_DIR: '  ' })).toBe(DEFAULT_STATIC_DIR);
+  });
+
+  it('a relative STATIC_DIR resolves against cwd (no absolute-path abort)', () => {
+    expect(resolveStaticDir({ STATIC_DIR: 'apps/frontend/dist' })).toBe(
+      resolve('apps/frontend/dist'),
+    );
+  });
+
+  it('loadConfig exposes staticDir: the default and the resolved override', async () => {
+    expect((await loadWith({})).staticDir).toBe(DEFAULT_STATIC_DIR);
+    expect((await loadWith({ STATIC_DIR: 'srv/spa' })).staticDir).toBe(resolve('srv/spa'));
+  });
+});
+
+describe('#113 OPENSHELL_GATEWAY must be https', () => {
+  it('rejects a plaintext gateway at load with a fixed message', async () => {
+    await expect(loadWith({ OPENSHELL_GATEWAY: 'http://127.0.0.1:18080' })).rejects.toThrow(
+      'must use https://',
+    );
+    await expect(loadWith({ OPENSHELL_GATEWAY: 'not a url' })).rejects.toThrow(
+      'is not a valid URL',
+    );
+  });
+
+  it('keeps the operator spelling of an https gateway', async () => {
+    expect((await loadWith({})).gateway).toBe('https://127.0.0.1:18080');
+  });
+});
+
+describe('#113 APP_PROXY_* bounds', () => {
+  it('defaults to the compiled production values', async () => {
+    expect((await loadWith({})).appProxy).toEqual(APP_PROXY_DEFAULTS);
+  });
+
+  it('parses each knob and rejects nonsense', async () => {
+    const config = await loadWith({
+      APP_PROXY_WS_MAX_PAYLOAD_BYTES: '1024',
+      APP_PROXY_UPSTREAM_TIMEOUT_MS: '500',
+      APP_PROXY_ENDPOINT_CACHE_MS: '1000',
+      APP_PROXY_MAX_INFLIGHT_PER_AGENT: '2',
+      APP_PROXY_MAX_SOCKETS_PER_AGENT: '3',
+      APP_PROXY_MAX_SOCKETS_PER_USER: '4',
+    });
+    expect(config.appProxy).toEqual({
+      wsMaxPayloadBytes: 1024,
+      upstreamTimeoutMs: 500,
+      endpointCacheMs: 1000,
+      maxInflightPerAgent: 2,
+      maxSocketsPerAgent: 3,
+      maxSocketsPerUser: 4,
+    });
+    await expect(loadWith({ APP_PROXY_MAX_SOCKETS_PER_USER: '0' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
   });
 });

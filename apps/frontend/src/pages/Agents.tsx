@@ -21,7 +21,9 @@ import {
   GalleryItem,
   PageSection,
   Spinner,
+  TextInput,
   Title,
+  Tooltip,
 } from '@patternfly/react-core';
 import CubesIcon from '@patternfly/react-icons/dist/esm/icons/cubes-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
@@ -30,6 +32,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AgentCard } from '../components/AgentCard';
 import { CreateAgentModal } from '../components/CreateAgentModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
+import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { getQuotas } from '../lib/agentApi';
@@ -37,7 +40,26 @@ import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
-import { refresh, useAgents } from '../lib/agentStore';
+import {
+  setOwnerFilter as applyOwnerFilter,
+  refresh,
+  subscribeTransitions,
+  useAgents,
+} from '../lib/agentStore';
+
+// #195 review r1 — a `sub` is unbounded (up to 255 chars), so rendering it
+// verbatim can wreck the empty-state and truncation-notice layout; bound it for
+// display. Cards print the whole sub; headings and inline notice copy do not
+// absorb it. The full value stays available as `title`.
+const FILTER_SUB_DISPLAY_MAX = 40;
+const displaySub = (sub: string): string =>
+  sub.length > FILTER_SUB_DISPLAY_MAX ? `${sub.slice(0, FILTER_SUB_DISPLAY_MAX - 1)}…` : sub;
+
+// #189 — the quota read's own cadence: fast enough that a cap reached in
+// another tab shows up while this one is open, slow enough to stay a
+// rounding error next to the 5 s agent poll. The store's status transitions
+// add an immediate refetch on top (a lifecycle action).
+const QUOTA_REFRESH_MS = 30_000;
 
 export function Agents() {
   useAgentStatusNotifications();
@@ -47,11 +69,19 @@ export function Agents() {
   const { addNotification } = useNotifications();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<AgentSummary | null>(null);
-  // #94 — the header count for a non-admin: the owned rows come from the
-  // polling store (always fresh), the limit from `GET /api/quotas`, refetched
-  // when the owned count changes (create/delete). The backend is the gate
-  // (invariant 8); a failed load just hides the label — the create modal's
-  // 409 still surfaces the cap.
+  // #195 — local copy only: what is typed and what is applied. The store
+  // holds the actual query state (it is the single list source).
+  const [ownerInput, setOwnerInput] = useState('');
+  const [appliedFilter, setAppliedFilter] = useState<string | null>(null);
+  // #94 — the header counts for a non-admin: the owned rows come from the
+  // polling store (always fresh), the limits and the running count from
+  // `GET /api/quotas`. #189 keeps that read fresh three ways instead of only
+  // on an owned-count change: a 30 s timer (skipped while the tab is
+  // hidden), the owned-count change itself (create/delete), and the store's
+  // status transitions — a lifecycle Start/Stop changes `runningAgents`
+  // right after its `refresh()`. The backend is the gate (invariant 8); a
+  // failed load just hides the label — the create modal's 409 still
+  // surfaces the cap.
   const [quota, setQuota] = useState<QuotasUsage | undefined>(undefined);
   const ownedCount = agents.filter((a) => a.role === 'owner').length;
   // biome-ignore lint/correctness/useExhaustiveDependencies: ownedCount is the deliberate refetch trigger.
@@ -60,33 +90,85 @@ export function Agents() {
       return;
     }
     let cancelled = false;
-    getQuotas()
-      .then((next) => {
-        if (!cancelled) {
-          setQuota(next);
-        }
-      })
-      .catch((err: unknown) => {
-        // Display-only: hide the count, but never fail silently (the repo
-        // rule) — one warn per failed read, no toast noise.
-        if (!cancelled) {
-          console.warn('quotas read failed; hiding the agent count', err);
-        }
-      });
+    const load = (): void => {
+      getQuotas()
+        .then((next) => {
+          if (!cancelled) {
+            setQuota(next);
+          }
+        })
+        .catch((err: unknown) => {
+          // Display-only: hide the count, but never fail silently (the repo
+          // rule) — one warn per failed read, no toast noise.
+          if (!cancelled) {
+            console.warn('quotas read failed; hiding the agent count', err);
+          }
+        });
+    };
+    load();
+    const timer = window.setInterval(() => {
+      // A hidden tab needs no fresh counts; the next visible tick catches up.
+      if (!document.hidden) {
+        load();
+      }
+    }, QUOTA_REFRESH_MS);
+    const unsubscribe = subscribeTransitions(() => load());
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
+      unsubscribe();
     };
   }, [isAdmin, ownedCount]);
+  // #189 — the agent cap is visible before a 409: `0` is "no cap" (the
+  // `AgentLimits` semantics), so the guard only applies to a positive limit.
+  const atAgentCap =
+    !isAdmin &&
+    quota !== undefined &&
+    quota.maxAgentsPerUser > 0 &&
+    ownedCount >= quota.maxAgentsPerUser;
   // The deleted card's own "Delete <name>" button (the modal's opener) is
   // gone once `refresh()` drops it, so PF's FocusTrap has nothing of its
   // own to restore focus to and it falls back to `document.body`
-  // (verify-82-r2 L2). Send focus somewhere sensible instead.
+  // (verify-82-r2 L2). Send focus somewhere sensible instead: the header
+  // Create button, or — when that deleted the last agent — the empty state's
+  // Create button, the only one still mounted (#137).
   const createButtonRef = useRef<HTMLButtonElement>(null);
+  const emptyCreateButtonRef = useRef<HTMLButtonElement>(null);
+
+  // #195 — the admin owner filter: store the trimmed exact sub (or clear).
+  const applyFilter = () => {
+    const next = ownerInput.trim() === '' ? null : ownerInput.trim();
+    setAppliedFilter(next);
+    applyOwnerFilter(next);
+  };
+  const clearFilter = () => {
+    setOwnerInput('');
+    setAppliedFilter(null);
+    applyOwnerFilter(null);
+  };
+  // #195 — a filter must never leak into another page's poll (the agent page
+  // shares this store).
+  useEffect(() => () => applyOwnerFilter(null), []);
 
   const sorted = [...agents].sort(
     (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
   );
   const isEmpty = !loading && error === undefined && agents.length === 0;
+  // #189 — "owned of limit agents · running of limit running"; a `0` limit is
+  // "no cap", so its half shows the used count alone. The line renders only
+  // for a non-admin once the quotas have loaded (`undefined` until then).
+  const agentCount =
+    quota !== undefined && quota.maxAgentsPerUser > 0
+      ? `${ownedCount} of ${quota.maxAgentsPerUser} agents`
+      : `${ownedCount} agents`;
+  const quotaCounts =
+    quota === undefined
+      ? undefined
+      : `${agentCount} · ${
+          quota.maxRunningAgentsPerUser > 0
+            ? `${quota.runningAgents} of ${quota.maxRunningAgentsPerUser} running`
+            : `${quota.runningAgents} running`
+        }`;
 
   return (
     <>
@@ -101,25 +183,73 @@ export function Agents() {
           >
             <Title headingLevel="h2">Agents</Title>
             {/* #94 — owned/limit for a non-admin; admins are exempt and see no
-                count (ADR-011 "admins may do everything"). `max === 0` means no
-                cap, so only the count renders. */}
-            {!isAdmin && quota !== undefined && (
-              <Content component={ContentVariants.small}>
-                {quota.maxAgentsPerUser > 0
-                  ? `${ownedCount} of ${quota.maxAgentsPerUser} agents`
-                  : `${ownedCount} agents`}
-              </Content>
+                count (ADR-011 "admins may do everything"). #189 — the running
+                cap is visible too, not only its 409. A `0` limit means "no
+                cap" (the `AgentLimits` semantics), so that half renders the
+                used count alone. */}
+            {!isAdmin && quotaCounts !== undefined && (
+              <Content component={ContentVariants.small}>{quotaCounts}</Content>
+            )}
+            {/* #195 — admin-only exact-sub filter. Hiding is not the
+                enforcement: the backend ignores a non-admin's `owner`. */}
+            {isAdmin && (
+              <Flex
+                spaceItems={{ default: 'spaceItemsSm' }}
+                alignItems={{ default: 'alignItemsCenter' }}
+              >
+                <TextInput
+                  aria-label="Filter by owner sub"
+                  placeholder="Keycloak user sub"
+                  value={ownerInput}
+                  onChange={(_e, v) => setOwnerInput(v)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      applyFilter();
+                    }
+                  }}
+                />
+                <Button variant="secondary" onClick={applyFilter}>
+                  Filter
+                </Button>
+                {appliedFilter !== null && (
+                  <Button variant="link" onClick={clearFilter}>
+                    Clear
+                  </Button>
+                )}
+              </Flex>
             )}
           </Flex>
           {!isEmpty && (
-            <Button
-              ref={createButtonRef}
-              variant="primary"
-              icon={<PlusCircleIcon />}
-              onClick={() => setIsCreateOpen(true)}
-            >
-              Create agent
-            </Button>
+            <>
+              {/* #189 — the agent cap is visible before the create form's
+                  409. `isAriaDisabled` keeps the button focusable so the
+                  sibling-ref Tooltip is reachable by keyboard (the
+                  AgentLifecycleActions.tsx pattern — never a child-cloning
+                  Tooltip); PF suppresses the click itself. */}
+              <Button
+                ref={createButtonRef}
+                variant="primary"
+                icon={<PlusCircleIcon />}
+                isAriaDisabled={atAgentCap}
+                onClick={() => setIsCreateOpen(true)}
+              >
+                Create agent
+              </Button>
+              {/* #189 — the cap hint. The Tooltip is mounted from the first
+                  commit and only its trigger follows the cap: a Tooltip
+                  mounted later (the quota read arrives after this commit)
+                  cannot hook a `triggerRef` that already points at a mounted
+                  button, so hovering it stayed silent. `trigger="manual"`
+                  while the cap is not reached keeps hover/ focus inert. */}
+              {!isAdmin && (
+                <Tooltip
+                  triggerRef={createButtonRef}
+                  trigger={atAgentCap ? 'mouseenter focus' : 'manual'}
+                  content={`At your ${quota?.maxAgentsPerUser ?? 0}-agent limit. Delete an agent to create another.`}
+                />
+              )}
+            </>
           )}
         </Flex>
       </PageSection>
@@ -144,6 +274,22 @@ export function Agents() {
               </EmptyStateActions>
             </EmptyStateFooter>
           </EmptyState>
+        ) : isEmpty && appliedFilter !== null ? (
+          <EmptyState
+            titleText={
+              <>
+                No agents owned by <span title={appliedFilter}>{displaySub(appliedFilter)}</span>
+              </>
+            }
+            headingLevel="h3"
+            icon={CubesIcon}
+          >
+            <EmptyStateBody>
+              No agent is owned by <span title={appliedFilter}>{displaySub(appliedFilter)}</span>.
+              The filter is an exact match on the Keycloak user sub; use Clear to see every agent
+              again.
+            </EmptyStateBody>
+          </EmptyState>
         ) : isEmpty ? (
           <EmptyState titleText="No agents yet" headingLevel="h3" icon={CubesIcon}>
             <EmptyStateBody>
@@ -152,7 +298,11 @@ export function Agents() {
             </EmptyStateBody>
             <EmptyStateFooter>
               <EmptyStateActions>
-                <Button variant="primary" onClick={() => setIsCreateOpen(true)}>
+                <Button
+                  ref={emptyCreateButtonRef}
+                  variant="primary"
+                  onClick={() => setIsCreateOpen(true)}
+                >
                   Create agent
                 </Button>
               </EmptyStateActions>
@@ -172,8 +322,15 @@ export function Agents() {
             )}
             {truncated && (
               <Alert variant="info" isInline title="Agent list truncated">
-                Showing the first {AGENTS_LIST_MAX} agents; more agents are visible to you than fit
-                in this list. Beyond-cap agents remain fully available via their own pages.
+                {appliedFilter === null ? (
+                  `Showing the first ${AGENTS_LIST_MAX} agents; more agents are visible to you than fit in this list. Beyond-cap agents remain fully available via their own pages.`
+                ) : (
+                  <>
+                    Showing the first {AGENTS_LIST_MAX} agents owned by{' '}
+                    <span title={appliedFilter}>{displaySub(appliedFilter)}</span>; more agents are
+                    owned by this user than fit in this list.
+                  </>
+                )}
               </Alert>
             )}
             <Gallery hasGutter>
@@ -185,6 +342,9 @@ export function Agents() {
             </Gallery>
           </>
         )}
+        {/* #143 — kept volumes are visible in every list state: a user with no
+            agents left is exactly who needs them. */}
+        <KeptVolumesSection mode="owner" />
       </PageSection>
       {isCreateOpen && (
         <CreateAgentModal
@@ -208,11 +368,20 @@ export function Agents() {
                 : { variant: 'success', title: `${name} deleted` },
             );
             setPendingDelete(null);
-            void refresh();
-            // Deferred past this render: the modal (and its FocusTrap) is
-            // still mounted here and would steal focus straight back the
-            // moment it unmounts if this ran synchronously.
-            setTimeout(() => createButtonRef.current?.focus(), 0);
+            void refresh().then(() => {
+              // Two defers for one reason each: `refresh()` resolves only
+              // after `load()` set the store snapshot, but React commits the
+              // new list (and swaps the refs above) a task later; and the
+              // modal's FocusTrap restores focus to <body> as it unmounts, so
+              // a synchronous call would be stolen. With an admin owner
+              // filter and zero agents the *filtered* empty state renders and
+              // has no Create button — the optional chain is a no-op and
+              // focus stays on the body, accepted rather than adding a third
+              // control.
+              window.setTimeout(() => {
+                (createButtonRef.current ?? emptyCreateButtonRef.current)?.focus();
+              }, 0);
+            });
           }}
         />
       )}

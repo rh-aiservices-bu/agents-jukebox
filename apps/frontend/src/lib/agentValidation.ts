@@ -4,7 +4,9 @@
  * backend remains the authority; these checks only give the user feedback
  * before a round trip. Keep the bounds in sync with
  * `packages/shared/src/agents.ts`, `packages/shared/src/agent-config.ts`
- * and `packages/shared/src/index.ts`.
+ * and `packages/shared/src/index.ts`. The control-char predicate is the
+ * shared `hasControlChar` (`packages/shared/src/harness-catalog.ts`, the
+ * same module the backend validators import).
  */
 import {
   AGENT_DESCRIPTION_MAX_LENGTH,
@@ -14,6 +16,8 @@ import {
   AGENT_ENV_VALUE_MAX_LENGTH,
   AGENT_PRINCIPAL_MAX_LENGTH,
   AGENT_SHARES_MAX,
+  hasControlChar,
+  isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -30,28 +34,18 @@ export const DESCRIPTION_CONTROL = 'Use a single line without control characters
 export const HARNESS_REQUIRED = 'Select a harness.';
 export const PRINCIPAL_TOO_LONG = `Use at most ${AGENT_PRINCIPAL_MAX_LENGTH} characters.`;
 export const PRINCIPAL_CONTROL = 'Remove control characters.';
+export const GROUP_PATH_INVALID =
+  'Use the group\'s full Keycloak path, starting with "/" (e.g. /devs).';
 export const SHARES_FULL = `An agent can be shared with at most ${AGENT_SHARES_MAX} users and groups.`;
 
 export function principalRequired(type: PrincipalType): string {
-  return type === 'user' ? 'Enter a user sub.' : 'Enter a group name.';
+  return type === 'user' ? 'Enter a user sub.' : 'Enter a group path.';
 }
 
 export function principalDuplicate(type: PrincipalType): string {
   return type === 'user'
     ? 'This user is already in the list.'
     : 'This group is already in the list.';
-}
-
-// No control-char regex (Biome `noControlCharactersInRegex`): loop instead,
-// same as the backend's `hasControlChar` (`apps/backend/src/agents/validation.ts:53-62`).
-function hasControlChar(s: string): boolean {
-  for (let i = 0; i < s.length; i += 1) {
-    const code = s.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function validateAgentName(name: string): string | undefined {
@@ -92,6 +86,11 @@ export function validatePrincipal(
   }
   if (hasControlChar(principal)) {
     return PRINCIPAL_CONTROL;
+  }
+  // #196 — feedback only; the backend's `parseReplaceSharesBody` is
+  // authoritative (invariant 8).
+  if (type === 'group' && !isFullGroupPath(principal)) {
+    return GROUP_PATH_INVALID;
   }
   if (existing.some((e) => e.principalType === type && e.principal === principal)) {
     return principalDuplicate(type);

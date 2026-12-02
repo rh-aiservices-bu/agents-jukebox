@@ -5,10 +5,18 @@
  * the EFFECTIVE state (the stored row, or the deployment default until the
  * first save — `source`) and PUTs the whole document back.
  *
- * Apply hint copy is accurate per spike S11: a ceiling change applies at the
- * agent's next create, recreate or configuration save (the console composes
- * the rules), and the pending-review projection follows within the provider's
- * ~15 s TTL — there is no push into a running sandbox.
+ * Apply hint copy is accurate per #192 (ADR-012 amendment 2026-11-23): a save
+ * pushes the recomposed ceiling to every RUNNING agent before the PUT answers
+ * — the 200 body carries the backend's bounded per-agent report, rendered
+ * here. Agents that are not running pick the change up at their next create,
+ * recreate or configuration save (the console composes the rules), and the
+ * pending-review projection follows within the provider's ~15 s TTL.
+ *
+ * #186 — the form is a draft over the loaded row: the allowlist survives the
+ * open toggle (the PUT body carries `allowedHosts: []` in open mode either
+ * way), Save is offered only when the draft differs from the loaded policy,
+ * Reset restores the row, and the first save over the deployment default is
+ * confirmed because it freezes the Helm value out for good.
  */
 import type {
   GlobalNetworkMode,
@@ -34,6 +42,12 @@ import {
   HelperTextItem,
   Label,
   LabelGroup,
+  List,
+  ListItem,
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
   Spinner,
   Switch,
   TextInput,
@@ -41,12 +55,57 @@ import {
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useEffect, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { getGlobalNetworkPolicy, saveGlobalNetworkPolicy } from '../lib/adminApi';
+import {
+  getGlobalNetworkPolicy,
+  type PolicyPushAgentOutcome,
+  type PolicyPushReport,
+  saveGlobalNetworkPolicy,
+} from '../lib/adminApi';
 import { validateCeilingHost } from '../lib/adminValidation';
 import { ApiError } from '../lib/api';
 
 const APPLY_HINT =
-  'Applies at the next create, recreate or configuration save; the pending-review list follows within about 15 seconds. Running sandboxes keep their current policy until their next apply.';
+  'A save pushes the new ceiling to every running agent within a few seconds. Agents that are not running pick it up at their next create, recreate or configuration save; the pending-review list follows within about 15 seconds.';
+
+// #186 — the section's 400s say what the form did wrong, not what the
+// validator's message happened to be (ADR-013 copy rule; the #189 item 2
+// entry for this file). Codes the section does not own (a 403, a transport
+// failure) keep the server's own message.
+const SAVE_ERROR_COPY: Record<string, string> = {
+  invalid_allowed_hosts:
+    'The allowed-host list is not valid. An allowlist needs at least one host, and every entry must be a hostname or a *.domain pattern.',
+  invalid_blocked_hosts:
+    'The blocked-host list is not valid. Every entry must be a hostname or a *.domain pattern.',
+  invalid_mode: 'The ceiling mode is not valid. Choose either open or allowlist.',
+  invalid_body: 'The request was rejected as malformed. Reload the page and try again.',
+};
+
+/** The per-agent outcome copy of the save report (#192). Ids/names/codes
+ *  only — the backend never sends a gateway message. */
+function outcomeLabel(entry: PolicyPushAgentOutcome): string {
+  switch (entry.outcome) {
+    case 'failed':
+      return entry.code === 'compose'
+        ? 'compose failed (restart required)'
+        : 'apply failed (restart required)';
+    case 'busy':
+      return 'busy — another operation is in progress';
+    case 'gone':
+      return 'deleted';
+    case 'not_running':
+      return 'no longer running';
+    case 'skipped':
+      return entry.code === 'budget'
+        ? 'not attempted (time budget)'
+        : 'not attempted (limit reached)';
+    case 'applied':
+      return 'applied';
+  }
+}
+
+function agentCount(n: number): string {
+  return n === 1 ? '1 running agent' : `${n} running agents`;
+}
 
 function provenanceLine(policy: GlobalNetworkPolicy): string {
   if (policy.source === 'env' || policy.updatedBy === null || policy.updatedAt === null) {
@@ -69,6 +128,12 @@ export function GlobalNetworkPolicySection() {
   const [blockedError, setBlockedError] = useState<string | undefined>(undefined);
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | undefined>(undefined);
+  // #192 — the last save's live-push report (absent when the backend does
+  // not send one: a pre-#192 console behaves exactly as before).
+  const [pushReport, setPushReport] = useState<PolicyPushReport | undefined>(undefined);
+  // #186 — the first save over the deployment default replaces it for good, so
+  // it is confirmed before the PUT leaves the browser.
+  const [confirmReplaceDefault, setConfirmReplaceDefault] = useState(false);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger.
   useEffect(() => {
@@ -87,6 +152,9 @@ export function GlobalNetworkPolicySection() {
         setAllowedInput('');
         setBlockedInput('');
         setSaveError(undefined);
+        setConfirmReplaceDefault(false);
+        // A reload clears the previous save's report (stale push results).
+        setPushReport(undefined);
       } catch (err) {
         if (!cancelled) {
           setLoadError(
@@ -145,11 +213,30 @@ export function GlobalNetworkPolicySection() {
       setAllowedHosts(saved.allowedHosts);
       setBlockedHosts(saved.blockedHosts);
       setSaveError(undefined);
-      addNotification({ variant: 'success', title: 'Global network policy saved' });
+      setPushReport(saved.push);
+      if (saved.push?.status === 'complete') {
+        addNotification({
+          variant: 'success',
+          title: `Global network policy saved — pushed to ${agentCount(saved.push.applied)}`,
+        });
+      } else if (saved.push?.status === 'partial') {
+        addNotification({
+          variant: 'warning',
+          title: `Global network policy saved — ${agentCount(saved.push.notApplied)} did not receive the new policy`,
+        });
+      } else {
+        // No report (a pre-#192 backend) or an unavailable sweep: the save
+        // itself succeeded; the report Alert explains the push half.
+        addNotification({ variant: 'success', title: 'Global network policy saved' });
+      }
     } catch (err) {
-      setSaveError(
-        err instanceof ApiError ? err.message : 'The network policy could not be saved.',
-      );
+      // #186 — the draft is kept on a failed save: the error Alert explains
+      // the refusal, the chips stay editable for a corrected retry.
+      if (err instanceof ApiError) {
+        setSaveError(SAVE_ERROR_COPY[err.code] ?? err.message);
+      } else {
+        setSaveError('The network policy could not be saved.');
+      }
     } finally {
       setIsSaving(false);
     }
@@ -182,11 +269,45 @@ export function GlobalNetworkPolicySection() {
   }
 
   const isOpen = mode === 'open';
+  // #186 — the draft is compared as the request it would send: open mode
+  // carries `allowedHosts: []` whatever the retained draft holds, so a toggle
+  // round-trip with unchanged chips is not a change (Decision 2026-11-26).
+  // Order matters: a reordered list is still a policy edit.
+  const draftAllowed = isOpen ? [] : allowedHosts;
+  const baselineAllowed = policy.mode === 'open' ? [] : policy.allowedHosts;
+  const dirty =
+    mode !== policy.mode ||
+    draftAllowed.length !== baselineAllowed.length ||
+    draftAllowed.some((host, index) => host !== baselineAllowed[index]) ||
+    blockedHosts.length !== policy.blockedHosts.length ||
+    blockedHosts.some((host, index) => host !== policy.blockedHosts[index]);
+  const allowlistEmpty = !isOpen && allowedHosts.length === 0;
+
+  const reset = (): void => {
+    setMode(policy.mode);
+    setAllowedHosts(policy.allowedHosts);
+    setBlockedHosts(policy.blockedHosts);
+    setAllowedInput('');
+    setBlockedInput('');
+    setAllowedError(undefined);
+    setBlockedError(undefined);
+    setSaveError(undefined);
+  };
+
+  const requestSave = (): void => {
+    if (policy.source === 'env' && dirty) {
+      // The first save freezes the deployment default out (Decision
+      // 2026-11-26): confirm before the row exists.
+      setConfirmReplaceDefault(true);
+      return;
+    }
+    void save();
+  };
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Global network policy</CardTitle>
+        <CardTitle component="h3">Global network policy</CardTitle>
       </CardHeader>
       <CardBody>
         <Content component={ContentVariants.p}>
@@ -199,11 +320,11 @@ export function GlobalNetworkPolicySection() {
           label="Allow every host (open ceiling)"
           isChecked={isOpen}
           onChange={(_event, checked) => {
+            // #186 (Decision 2026-11-26) — the allowlist draft survives the
+            // toggle. Open mode renders no chips and the PUT body carries
+            // `allowedHosts: []` either way, so clearing the draft only threw
+            // away user work (this replaces the old "Spec §7" reset).
             setMode(checked ? 'open' : 'allowlist');
-            // Spec §7: switching to open clears the allowed draft (the PUT
-            // body carries `allowedHosts: []` either way); toggling back
-            // starts from an empty list instead of resurrecting chips.
-            setAllowedHosts([]);
             setAllowedError(undefined);
           }}
         />
@@ -330,26 +451,112 @@ export function GlobalNetworkPolicySection() {
 
         <Content component={ContentVariants.small}>{APPLY_HINT}</Content>
         <Content component={ContentVariants.small}>{provenanceLine(policy)}</Content>
+        {/* #192 — the save's live-push report. `complete` is only a toast
+            (the save + push landed); `partial`/`unavailable` explain the
+            agents that did NOT receive the new ceiling. */}
+        {pushReport?.status === 'partial' && (
+          <Alert
+            variant="warning"
+            isInline
+            isLiveRegion
+            title={`Saved, but ${agentCount(pushReport.notApplied)} did not receive the new policy`}
+          >
+            <List>
+              {pushReport.agents
+                .filter((entry) => entry.outcome !== 'applied')
+                .map((entry) => (
+                  <ListItem key={entry.id}>
+                    {entry.name} — {outcomeLabel(entry)}
+                  </ListItem>
+                ))}
+            </List>
+            <Content component={ContentVariants.small}>
+              These agents keep their current policy until their next create, recreate or
+              configuration save.
+            </Content>
+          </Alert>
+        )}
+        {pushReport?.status === 'unavailable' && (
+          <Alert
+            variant="warning"
+            isInline
+            isLiveRegion
+            title="Saved, but the running agents could not be listed"
+          >
+            No agent was pushed — agents pick the ceiling up at their next create, recreate or
+            configuration save.
+          </Alert>
+        )}
         {saveError !== undefined && (
           <Alert variant="danger" isInline isLiveRegion title={saveError} />
+        )}
+        {dirty && (
+          <Label color="blue" isCompact>
+            Unsaved changes
+          </Label>
         )}
         <ActionGroup>
           <Button
             variant="primary"
             isLoading={isSaving}
-            // An empty allowlist is not a policy (the backend also refuses
-            // it): the control is disabled rather than sending a request the
-            // server would 400. `save()` keeps the guard as belt-and-braces.
-            isDisabled={isSaving || (!isOpen && allowedHosts.length === 0)}
-            onClick={() => void save()}
+            // #186 — a save that changes nothing is not offered: over a
+            // deployment default it would freeze the Helm value into a
+            // database row (Decision 2026-11-26). An empty allowlist is not a
+            // policy either (the backend also refuses it), so the control is
+            // disabled rather than sending a request the server would 400;
+            // `save()` keeps the guard as belt-and-braces.
+            isDisabled={!dirty || isSaving || allowlistEmpty}
+            onClick={requestSave}
           >
             Save
           </Button>
+          {/* #186 — Reset restores the loaded row, the way Cancel would (the
+              decision names it Reset; nothing is written). */}
+          <Button variant="link" isDisabled={!dirty || isSaving} onClick={reset}>
+            Reset
+          </Button>
         </ActionGroup>
-        {!isOpen && allowedHosts.length === 0 && (
+        {allowlistEmpty && (
           <Content component={ContentVariants.small}>
             Add at least one allowed host before saving — an empty allowlist would deny every host.
           </Content>
+        )}
+        {confirmReplaceDefault && (
+          <Modal
+            variant="small"
+            isOpen
+            onClose={() => setConfirmReplaceDefault(false)}
+            aria-labelledby="global-network-policy-confirm-title"
+          >
+            <ModalHeader
+              title="Replace the deployment default?"
+              labelId="global-network-policy-confirm-title"
+              titleIconVariant="warning"
+            />
+            <ModalBody>
+              <Content component={ContentVariants.p}>
+                No administrator has saved this policy yet, so every agent&apos;s ceiling comes from
+                the deployment default (the Helm value <code>networkPolicy.globalAllow</code> /{' '}
+                <code>AGENT_NETWORK_GLOBAL_ALLOW</code>). Saving stores this policy in the database
+                instead, and from then on the stored policy wins: changes to the deployment value no
+                longer apply.
+              </Content>
+            </ModalBody>
+            <ModalFooter>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setConfirmReplaceDefault(false);
+                  void save();
+                }}
+              >
+                Save policy
+              </Button>
+              <Button variant="link" onClick={() => setConfirmReplaceDefault(false)}>
+                Cancel
+              </Button>
+            </ModalFooter>
+          </Modal>
         )}
       </CardBody>
     </Card>

@@ -31,6 +31,22 @@ interface AgentShareRow {
   created_at: Date;
 }
 
+/** `getAgentWithShares`' `shares` JSON aggregate (#134): the AgentShare fields
+ * under the snake_case column names the row mappers use. `created_at` is text
+ * because the query formats it in SQL (see the to_char note there). */
+interface AgentShareAggRow {
+  principal_type: PrincipalType;
+  principal: string;
+  granted_by: string;
+  created_at: string;
+}
+
+/** The agent row plus its aggregated shares (#134); `shares` is never null —
+ * the query's COALESCE turns "no share rows" into `[]`. */
+interface AgentWithSharesRow extends AgentRow {
+  shares: AgentShareAggRow[];
+}
+
 function toAgent(row: AgentRow): Agent {
   return {
     id: row.id,
@@ -49,17 +65,28 @@ function toAgent(row: AgentRow): Agent {
   };
 }
 
+function makeAgentShare(
+  principalType: PrincipalType,
+  principal: string,
+  grantedBy: string,
+  createdAt: string,
+): AgentShare {
+  return { principalType, principal, grantedBy, createdAt };
+}
+
 function toAgentShare(row: AgentShareRow): AgentShare {
-  return {
-    principalType: row.principal_type,
-    principal: row.principal,
-    grantedBy: row.granted_by,
-    createdAt: row.created_at.toISOString(),
-  };
+  return makeAgentShare(
+    row.principal_type,
+    row.principal,
+    row.granted_by,
+    row.created_at.toISOString(),
+  );
 }
 
 export interface AgentPrincipal {
   sub: string;
+  // Full Keycloak group paths from the session (`/team-a`) — never leaf
+  // names, never normalized here (#196).
   groups: readonly string[];
 }
 
@@ -314,17 +341,66 @@ export async function listAgentShares(db: Queryable, agentId: string): Promise<A
   return result.rows.map(toAgentShare);
 }
 
+// #134 — one statement for every well-formed id: the agent row plus its shares
+// as an aggregated JSON column. A found agent no longer takes a second
+// round-trip; an unknown id costs the same single statement and answers
+// undefined from zero rows. A malformed id returns undefined before SQL:
+// binding a non-UUID string to a `uuid` column would raise 22P02 instead of
+// answering "not found". #78's rule (stranger, unknown and malformed ids are
+// byte-identical on the wire) is unchanged; the removed round-trip is a
+// latency reduction, not a timing guarantee.
 export async function getAgentWithShares(
   db: Queryable,
   id: string,
 ): Promise<AgentWithShares | undefined> {
-  const agent = await getAgent(db, id);
-  if (agent === undefined) {
+  if (!AGENT_ID_PATTERN.test(id)) {
     return undefined;
   }
-  return { agent, shares: await listAgentShares(db, id) };
+  // `shares` reproduces listAgentShares byte-for-byte: the same ORDER BY, and
+  // `created_at` formatted to the exact string Date#toISOString emits (UTC,
+  // milliseconds truncated, 4-digit year), so both entry points hand the API
+  // identical bytes. COALESCE makes "no share rows" an empty array, not NULL.
+  const result = await db.query<AgentWithSharesRow>(
+    `SELECT a.*,
+            COALESCE(
+              (SELECT json_agg(
+                        json_build_object(
+                          'principal_type', s.principal_type,
+                          'principal', s.principal,
+                          'granted_by', s.granted_by,
+                          'created_at', to_char(
+                            s.created_at AT TIME ZONE 'UTC',
+                            'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                          )
+                        )
+                        ORDER BY s.principal_type, s.principal
+                      )
+               FROM agent_shares s
+               WHERE s.agent_id = a.id),
+              '[]'::json
+            ) AS shares
+     FROM agents a
+     WHERE a.id = $1`,
+    [id],
+  );
+  const row = result.rows[0];
+  if (row === undefined) {
+    return undefined;
+  }
+  return {
+    agent: toAgent(row),
+    shares: row.shares.map((share) =>
+      makeAgentShare(share.principal_type, share.principal, share.granted_by, share.created_at),
+    ),
+  };
 }
 
+// #196 — a group share is an EXACT full-path match against the session's
+// login-time `groups`: a share to `/team-a` matches only a claim entry
+// `/team-a`. A nested path (`/team-x/team-a`) and a legacy leaf name
+// (`team-a`) match nothing, so a delegated manager of `/team-x` cannot
+// mint their way into a `/team-a` share. The SQL predicates below compare
+// the same strings verbatim.
 export function resolveAgentAccess(
   agent: Agent,
   shares: readonly AgentShare[],
@@ -405,6 +481,33 @@ export async function countAllAgents(db: Queryable): Promise<number> {
   return result.rows[0]?.n ?? 0;
 }
 
+// #195 — one owner's agents for the admin list filter (`?owner=<sub>`) and
+// its paired count for the #183 envelope. The SAME predicate as each other;
+// the WHERE text is character-identical to `listOwnedAgents` below (the
+// quota read) — keep all three in lockstep.
+export async function listAgentsByOwner(
+  db: Queryable,
+  ownerSub: string,
+  limit?: number,
+): Promise<Agent[]> {
+  let text = 'SELECT * FROM agents WHERE owner_sub = $1 ORDER BY created_at, id';
+  const params: unknown[] = [ownerSub];
+  if (limit !== undefined) {
+    text += ' LIMIT $2';
+    params.push(limit);
+  }
+  const result = await db.query<AgentRow>(text, params);
+  return result.rows.map(toAgent);
+}
+
+export async function countAgentsByOwner(db: Queryable, ownerSub: string): Promise<number> {
+  const result = await db.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM agents WHERE owner_sub = $1',
+    [ownerSub],
+  );
+  return result.rows[0]?.n ?? 0;
+}
+
 // #94 — one owner's agents (the running-cap count and GET /api/quotas usage):
 // ownership is the row's owner_sub, never a caller's visibility set, so a
 // shared user's start consumes the OWNER's slots (ADR-010 #139 amendment rule).
@@ -420,23 +523,31 @@ export async function updateAgent(
   db: Queryable,
   id: string,
   patch: AgentPatch,
+  ownerSub: string,
 ): Promise<Agent | undefined> {
   if (!AGENT_ID_PATTERN.test(id)) {
     return undefined;
   }
   if (patch.name === undefined && patch.description === undefined) {
     // Nothing to change: skip the write so an empty patch does not bump
-    // updated_at or touch a row it was never asked to modify.
-    return getAgent(db, id);
+    // updated_at or touch a row it was never asked to modify. #133 — the
+    // read is owner-scoped too, so a row whose owner changed after the
+    // route's authorization read answers undefined (the existing 404).
+    const current = await db.query<AgentRow>(
+      'SELECT * FROM agents WHERE id = $1 AND owner_sub = $2',
+      [id, ownerSub],
+    );
+    const row = current.rows[0];
+    return row === undefined ? undefined : toAgent(row);
   }
   let result: { rows: AgentRow[] };
   try {
     result = await db.query<AgentRow>(
       `UPDATE agents
        SET name = COALESCE($2, name), description = COALESCE($3, description), updated_at = now()
-       WHERE id = $1
+       WHERE id = $1 AND owner_sub = $4
        RETURNING *`,
-      [id, patch.name ?? null, patch.description ?? null],
+      [id, patch.name ?? null, patch.description ?? null, ownerSub],
     );
   } catch (err) {
     if (isConstraintViolation(err, '23505', 'agents_owner_name_unique')) {
@@ -480,11 +591,14 @@ export async function stampAgentUpdatedAt(db: Queryable, id: string): Promise<Ag
   return row === undefined ? undefined : toAgent(row);
 }
 
-export async function deleteAgent(db: Queryable, id: string): Promise<boolean> {
+export async function deleteAgent(db: Queryable, id: string, ownerSub: string): Promise<boolean> {
   if (!AGENT_ID_PATTERN.test(id)) {
     return false;
   }
-  const result = await db.query('DELETE FROM agents WHERE id = $1', [id]);
+  const result = await db.query('DELETE FROM agents WHERE id = $1 AND owner_sub = $2', [
+    id,
+    ownerSub,
+  ]);
   return (result.rowCount ?? 0) > 0;
 }
 
@@ -493,35 +607,54 @@ export async function replaceShares(
   agentId: string,
   grants: readonly ShareGrant[],
   grantedBy: string,
+  ownerSub: string,
 ): Promise<AgentShare[]> {
   if (!AGENT_ID_PATTERN.test(agentId)) {
     throw new Error('replaceShares: invalid agent id');
   }
   const principalTypes = grants.map((g) => g.principalType);
   const principals = grants.map((g) => g.principal);
+  let result: { rows: { owned_count: number }[] };
   try {
-    await db.query(
-      `WITH wanted AS (
+    // #133 — `owned` gates BOTH data-modifying CTEs, so a row whose
+    // owner_sub changed after the route's authorization read deletes and
+    // inserts nothing (the trailing SELECT reports it; the store throws the
+    // existing AgentNotFoundError). Unreferenced data-modifying CTEs still
+    // execute to completion — the main SELECT only reports the count.
+    result = await db.query<{ owned_count: number }>(
+      `WITH owned AS (
+         SELECT id FROM agents WHERE id = $1 AND owner_sub = $5
+       ), wanted AS (
          SELECT DISTINCT u.principal_type, u.principal
          FROM unnest($2::text[], $3::text[]) AS u(principal_type, principal)
        ), removed AS (
          DELETE FROM agent_shares s
          WHERE s.agent_id = $1
+           AND EXISTS (SELECT 1 FROM owned)
            AND NOT EXISTS (
              SELECT 1 FROM wanted w
              WHERE w.principal_type = s.principal_type AND w.principal = s.principal
            )
+       ), added AS (
+         INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
+         SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
+         WHERE EXISTS (SELECT 1 FROM owned)
+         ON CONFLICT (agent_id, principal_type, principal) DO NOTHING
        )
-       INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
-       SELECT $1, w.principal_type, w.principal, $4 FROM wanted w
-       ON CONFLICT (agent_id, principal_type, principal) DO NOTHING`,
-      [agentId, principalTypes, principals, grantedBy],
+       SELECT (SELECT count(*)::int FROM owned) AS owned_count`,
+      [agentId, principalTypes, principals, grantedBy, ownerSub],
     );
   } catch (err) {
+    // Kept as defense in depth: a concurrent agents-row delete can commit
+    // after this statement's snapshot and surface as the share FK, which is
+    // the same "not found" answer (never a 500).
     if (isConstraintViolation(err, '23503', 'agent_shares_agent_fk')) {
       throw new AgentNotFoundError();
     }
     throw err;
+  }
+  if ((result.rows[0]?.owned_count ?? 0) === 0) {
+    throw new AgentNotFoundError();
   }
   return listAgentShares(db, agentId);
 }
