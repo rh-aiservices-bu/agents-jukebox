@@ -151,6 +151,11 @@ SECURITY.md wait until the repository goes public.
 the tag and the release image — with the #268 live gate passed, the #269
 back-merge done and the #270 checklist complete.
 
+**Released 2026-12-02: 0.6.0** (this cut). The post-release items stay
+tracked: the policy advisor's in-sandbox guide (#335, upstream #3698) and
+issue #112 behind it, the ompbox grammar pre-bake (#117), and the
+follow-ups #334/#323.
+
 ## Later (coarse, will change)
 
 - Scenario helpers: pick a harness, model and credentials from a task
