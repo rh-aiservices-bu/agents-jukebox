@@ -1343,6 +1343,38 @@ agent's credential list with `needsReEntry: true` (see
 [`api.md`](api.md#get-apiagentsidcredentials)); the user repairs it with the
 section's Replace action (delete + create re-enters the value).
 
+### Credential env-var collision guard (#334)
+
+A relayed credential whose `envVar` the agent harness's platform provider
+already supplies can never attach: the gateway refuses the sandbox create
+with `credential env key '<NAME>' is provided by both provider ...`. The
+create therefore rejects it before any row, secret registration or
+provider write — `400 credential_env_var_conflict`, naming the variable
+and the conflicting platform provider. The env-key authority is the
+committed table `HARNESS_PLATFORM_ENV`
+(`packages/shared/src/harness-credentials.ts`), derived from
+`infra/openshell/profiles/*.yaml` and pinned by
+`profiles-consistency.test.ts`; the live profile that matches the
+configured provider name (`LAUNCH_PROVIDER_<HARNESS>`) contributes its
+declared env vars additively. The create performs one paginated
+platform-profile list before the row insert; an unreadable list fails
+closed (`502 credential_env_check_unavailable`, retry, nothing written),
+and an empty `LAUNCH_PROVIDER_<HARNESS>` disables both the check and the
+read (no platform provider is attached).
+
+Residual: the console cannot read a live provider instance's credential
+env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
+platform provider created before a committed profile rename keeps
+injecting the old name (see
+`infra/dev-install/providers.md` § 4b). A collision that still reaches
+the sandbox create — that residual, or a pre-existing row — answers
+`502 credential_env_var_conflict` on start/recreate with a fixed
+delete-and-recreate remedy, never the opaque `agent_runtime_failed`; the
+gateway's own text stays in the request log. Re-create the platform
+provider (§ 4b) when it lags a profile rename, then delete and re-create
+the relayed credential with a different env-var name. Shared providers
+are out of this guard's scope (#342).
+
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
 harness catalog and the shared-env ConfigMap, at the moment the sandbox

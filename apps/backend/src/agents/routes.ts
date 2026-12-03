@@ -60,6 +60,7 @@ import {
   type AgentCaller,
   type AgentErrorBody,
   agentError,
+  CREDENTIAL_ENV_VAR_CONFLICT,
   callerFromRequest,
   HARNESS_DISABLED,
   INVALID_BODY,
@@ -229,6 +230,7 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT,
   agent_env_invalid: AGENT_ENV_INVALID,
   credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
+  credential_env_var_conflict: CREDENTIAL_ENV_VAR_CONFLICT,
 };
 
 // D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent

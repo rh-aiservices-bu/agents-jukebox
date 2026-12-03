@@ -259,6 +259,9 @@ async function run(): Promise<void> {
         gateway,
         // #184 — the per-agent credential cap (0 = disabled).
         credentialMaxPerAgent: config.credentialMaxPerAgent,
+        // #334 — the same LAUNCH_PROVIDER_<HARNESS> map the runtime attaches
+        // at sandbox create; the credential create guard reads it.
+        platformProviders: config.providers,
         // #302 — ccbox `/maas/v1/**` when the translating proxy is on.
         endpointPathFor: credentialEndpointPathFor,
       },

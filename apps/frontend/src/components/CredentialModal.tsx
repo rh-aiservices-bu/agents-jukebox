@@ -233,7 +233,7 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
               isRequired
               value={envVar}
               aria-describedby="credential-env-var-helper"
-              placeholder="ANTHROPIC_AUTH_TOKEN"
+              placeholder="MY_MAAS_KEY"
               validated={errors.envVar ? 'error' : 'default'}
               onChange={(_e, v) => {
                 setEnvVar(v);

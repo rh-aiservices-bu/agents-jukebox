@@ -135,6 +135,15 @@ export const AGENT_RUNTIME_TIMEOUT: AgentErrorBody = agentError(
   'agent_runtime_timeout',
   'the agent runtime operation timed out',
 );
+// #334 — the gateway refused a sandbox create because a relayed
+// credential's env key is also supplied by the agent harness's platform
+// provider. Fixed remedy copy (create-legs only); the gateway's own text
+// (which names the credential/profile ids) rides err.cause into the
+// request log only (invariant 3/CWE-209).
+export const CREDENTIAL_ENV_VAR_CONFLICT: AgentErrorBody = agentError(
+  'credential_env_var_conflict',
+  'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name',
+);
 // #80 round-1 fix: D10/blueprint §3 wiring calls for "… the agent was not
 // deleted" on DELETE's 502/504 specifically (the row and volume are kept,
 // so the caller can retry) — the shared bodies above are generic across

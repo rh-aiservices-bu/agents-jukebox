@@ -8,6 +8,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- fix(credentials): reject a relayed credential whose env var the agent
+  harness's platform provider already supplies (#334, M21).
+  `POST /api/agents/:id/credentials` answers a typed
+  `400 credential_env_var_conflict` naming the variable and the conflicting
+  platform provider before any row, secret registration or provider write;
+  the env-key authority is the committed `HARNESS_PLATFORM_ENV` table pinned
+  to `infra/openshell/profiles/*.yaml` by the consistency test, with the
+  matching live profile unioned in. A profile-read failure fails closed
+  (`502 credential_env_check_unavailable`), and an empty
+  `LAUNCH_PROVIDER_<HARNESS>` disables the check. A collision that still
+  reaches sandbox create (a pre-existing row, or a provider lagging a
+  committed profile rename) answers `502 credential_env_var_conflict` on
+  start/recreate with a fixed delete-and-recreate remedy instead of the
+  opaque `agent_runtime_failed`; the SPA's lifecycle and credential error
+  maps show the backend copy and the credential form no longer suggests
+  `ANTHROPIC_AUTH_TOKEN`. Shared providers are #342.
+
 ## [0.6.0] — 2026-12-02
 
 The Phase 4 release: identity/session security with PostgreSQL-backed `/term`

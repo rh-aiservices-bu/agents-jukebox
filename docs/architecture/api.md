@@ -815,6 +815,12 @@ the attach itself succeeds — the refusal is at this create leg; enable
 L7 inspection or set `allow_uninspected_credentials` for the host's
 rule, see
 [§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212));
+502 `credential_env_var_conflict` (a relayed credential's env var is also
+supplied by the agent harness's platform provider — a pre-existing row, or
+a provider that lags a committed profile rename; the fixed copy tells the
+user to delete and recreate the credential with a different variable name,
+and the gateway's own text stays in the request log — see
+[§ Credential env-var collision guard (#334)](deployment.md#credential-env-var-collision-guard-334));
 504 `agent_runtime_timeout`; 500
 `agent_env_invalid` (the shared/derived env failed composition — the
 message never embeds the gateway's own cause text, CWE-209); 500
@@ -882,6 +888,7 @@ shapes).
 
 The create leg classifies the same gateway refusal, so a recreate whose
 fresh sandbox is refused answers the same `502 credential_rule_l4_only`
+or `502 credential_env_var_conflict`
 (see start's Errors and
 [§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)).
 
@@ -1010,8 +1017,20 @@ Request JSON: `{ name, envVar, hosts[], value }`
 `HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, and every derived inference
 key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …) are rejected. The five
 native credential names (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
-`CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`) are ACCEPTED
-(ADR-012 amendment 2026-10-23). `hosts` are exact hostnames only (no
+`CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`) are accepted
+(ADR-012 amendment 2026-10-23) **unless the agent harness's platform
+provider already supplies that name** — such a credential could never
+attach. The create answers `400 credential_env_var_conflict` naming the
+variable and the conflicting platform provider (for ccbox the refused name
+is `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_API_KEY` remains the documented
+alternative). The env-key authority is the committed table
+`HARNESS_PLATFORM_ENV` (`packages/shared/src/harness-credentials.ts`),
+pinned to `infra/openshell/profiles/*.yaml` by
+`profiles-consistency.test.ts`; the live profile matching the configured
+provider name adds its declared env vars (additive defense only). An empty
+`LAUNCH_PROVIDER_<HARNESS>` means no platform provider is attached: no
+collision check and no profile read.
+`hosts` are exact hostnames only (no
 `*.domain`, no IP literals), normalized, de-duplicated, sorted, ≤ 100.
 `value` is relayed byte-exact: ≤ 4096 chars, no control characters,
 never trimmed.
@@ -1038,6 +1057,13 @@ and again at every recreate when providers attach (a pre-existing row the
 ceiling no longer admits attaches without its provider, with a warn
 (#177)).
 
+The create reads the platform profiles once, inside the per-agent lock,
+after the ceiling and hosts refusals and before `randomUUID`,
+`registerSecret` and the row insert; a refused request writes nothing and
+registers no secret. A profile-read failure fails closed
+(`502 credential_env_check_unavailable`, retry) — never a silently
+unvetted 201.
+
 The create holds the agent's lifecycle/config lock for its whole span —
 the same per-agent lock the lifecycle routes and the runtime use — and
 re-checks inside it that the row still exists (a liveness check, not an
@@ -1062,7 +1088,13 @@ value prefix, ADR-012); 400 `credential_host_refused` (hosts outside the
 administrator's network policy — the body names the refused hosts; a
 blocklisted host is refused even under an open `['*']` ceiling, #91 deny
 precedence; no row is inserted, no provider created, no value
-registered); 502 `credential_ceiling_unavailable` (the ceiling read
+registered); 502 `credential_env_check_unavailable` (the agent harness's
+platform profile could not be read before any row, secret registration or
+provider write — fail-closed, retry); 400 `credential_env_var_conflict`
+(the `envVar` is already supplied by the agent harness's platform
+provider — the body names the variable and the provider, never a value;
+checked after the ceiling/hosts refusals and before the name/limit insert
+checks); 502 `credential_ceiling_unavailable` (the ceiling read
 failed before any row or gateway call — fail-closed, never a silently
 unvetted 201); 409 `credential_name_taken` (the per-agent
 label unique); 409 `credential_limit_reached` (the per-agent count cap,
@@ -1071,10 +1103,12 @@ resolves it by deleting a credential); 409 `agent_busy` (a lifecycle or
 config operation holds the per-agent lock past
 `AGENT_LOCK_WAIT_TIMEOUT_MS`; the queued create is CANCELLED, never
 deferred, and writes nothing — #176). Order at create: the admin
-ceiling check FIRST (fail-closed, nothing written), then the counted
-insert (count checked inside the same transaction that inserts the
-row), and only then the gateway calls — ADR-012's row-before-gateway
-ordering holds; 502 `credential_provider_failed` (the profile import or
+ceiling check FIRST (fail-closed, nothing written), then the hosts
+refusal, then the platform-env collision check (one profile read;
+fail-closed), then the counted insert (count checked inside the same
+transaction that inserts the row), and only then the gateway calls —
+ADR-012's row-before-gateway ordering holds; 502
+`credential_provider_failed` (the profile import or
 provider create failed; the row and any gateway state are compensated);
 500.
 
