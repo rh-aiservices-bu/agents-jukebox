@@ -662,6 +662,52 @@ never `--gateway-insecure`):
   #178 bullet stays the historical fact, and a future gateway/source
   change needs a fresh probe.
 
+### Policy advisor on 0.1.11 — API and drafts work; the guide does not (#112, #283)
+
+M21 W0.5 probe, 2026-12-03, `aj-dev` (gateway 0.1.11, console 0.6.0,
+CLI 0.1.11, node kernel 5.14; raw output
+`.omp/reports/m21/probe-0111/`). Baseline global settings: revision 8,
+`agent_policy_proposals_enabled=true`, `proposal_approval_mode=manual`
+(the #283 `spike283c` sandbox and its two pending chunks no longer
+existed — the cluster had been restarted; use revision 8 as the base).
+
+- **The console service principal may write a gateway-global setting.**
+  A throwaway SDK script inside the console pod, using the pod's own
+  credential (mTLS + OIDC), read both keys through
+  `client.raw.getGatewayConfig({})` and wrote
+  `agent_policy_proposals_enabled` with `client.raw.updateConfig` —
+  **authorized, no 403**. `client.sandbox.raw` exposes the same pair but
+  the probe pinned **`client.raw`**. Drifting only
+  `agent_policy_proposals_enabled` (never `auto`, never
+  `proposal_approval_mode`) moved `settingsRevision` 8 → 9 → 10 and
+  restored `true`; the approval mode stayed `manual`.
+- **`SettingValue` write shape (nested oneof — the spec's snippet was
+  wrong).** `UpdateConfigRequest.settingValue` is a `SettingValue`
+  message whose `value` is the oneof, so the accepted call is
+  `settingValue: { value: { case: 'boolValue', value: true } }`;
+  `settingValue: { case, value }` is rejected
+  `[invalid_argument] setting_value.value is required`. Reads return the
+  same nesting (`{ value: { case: 'boolValue'|'stringValue', value } }`),
+  `boolValue: true` and `stringValue: "manual"` for the two keys, and
+  `settingsRevision` as a decimal string.
+- **A console-created sandbox reaches `policy.local`.** In an agent
+  created and started through the console API (ccbox,
+  `agent-855c62e83f734`), `GET http://policy.local/v1/policy/current`
+  → **200**. This is the fact #283's bare sandbox could not supply.
+- **A plain proposal lands as a pending chunk.** `POST
+  http://policy.local/v1/proposals` with `intent_summary` + one
+  `addRule` endpoint `example.com:443` → **202**,
+  `accepted_chunks: 1`, chunk `47c846e7…` listed `pending` with the
+  intent as `Rationale`, L4 (no HTTP method/path filter), confidence
+  75%, prover "no new findings"; `manual` holds it.
+- **Transport refusals hold.** The same body with `protocol:"tcp"` → 400
+  "agent-authored proposals cannot request protocol tcp"; with
+  `tls:"skip"` → 400 "…cannot request tls: skip"; the pending list is
+  unchanged.
+- **The guide files are still absent** in the same sandbox
+  (`/etc/openshell`, `/AGENTS.md`): the 0.1.10 finding is unchanged on
+  0.1.11 (upstream #3698; track under #335).
+
 ## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
 
 The stack moved from 0.1.5 to 0.1.10 in one step. This section is the fact
