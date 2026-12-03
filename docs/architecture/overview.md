@@ -8,7 +8,9 @@ open verification work in [`../project/spikes/`](../project/spikes/).
 This describes the system as shipped on `dev`
 ([`../project/status.md`](../project/status.md) tracks what is live);
 decisions carry their history in the ADRs — including the retired
-Phase 0–2 mechanisms the record keeps for reference.
+Phase 0–2 mechanisms the record keeps for reference. Where the system is
+going next is a separate, proposed document:
+[`target-architecture.md`](target-architecture.md).
 
 ## Problem
 
