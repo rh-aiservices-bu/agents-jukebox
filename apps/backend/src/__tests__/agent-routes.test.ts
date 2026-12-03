@@ -3469,6 +3469,7 @@ describe.each([
     ['agent_runtime_timeout', 504],
     ['agent_env_invalid', 500],
     ['credential_rule_l4_only', 502],
+    ['credential_env_var_conflict', 502],
   ] as const)(
     'runtime error %s -> %s, the gateway message never appears in the body',
     async (code, status) => {
@@ -3627,6 +3628,76 @@ describe('credentialed L4-only create refusal (#212)', () => {
       expect(res.statusCode).toBe(502);
       expect(res.json()).toEqual({
         error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY },
+      });
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #334 — a platform env-var collision on a create leg answers its own fixed
+// 502 body; the cause rides err.cause into the log only.
+describe('platform env collision create refusal (#334)', () => {
+  const CONFLICT_COPY =
+    'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name';
+  const SENTINEL = 'SENTINEL-gateway-detail-should-not-leak';
+
+  it('start -> 502 credential_env_var_conflict with the fixed copy, cause never in the body', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      failStart: 'credential_env_var_conflict',
+      failCause: new Error(SENTINEL),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({
+        error: { code: 'credential_env_var_conflict', message: CONFLICT_COPY },
+      });
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('recreate -> the same fixed body', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      failRecreate: 'credential_env_var_conflict',
+      failCause: new Error(SENTINEL),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({
+        error: { code: 'credential_env_var_conflict', message: CONFLICT_COPY },
       });
       expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
     } finally {

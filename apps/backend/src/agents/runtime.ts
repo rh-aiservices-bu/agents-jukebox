@@ -359,7 +359,8 @@ export type AgentRuntimeErrorCode =
   | 'agent_runtime_failed'
   | 'agent_runtime_timeout'
   | 'agent_env_invalid'
-  | 'credential_rule_l4_only'; // #212 — create legs only: start (absent) / recreate
+  | 'credential_rule_l4_only' // #212 — create legs only: start (absent) / recreate
+  | 'credential_env_var_conflict'; // #334 — create legs only: start (absent) / recreate
 
 const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
   agent_busy: 409,
@@ -369,6 +370,7 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
   agent_runtime_timeout: 504,
   agent_env_invalid: 500,
   credential_rule_l4_only: 502,
+  credential_env_var_conflict: 502,
 };
 
 // Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
@@ -384,6 +386,8 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
   agent_env_invalid: 'the agent environment could not be composed',
   credential_rule_l4_only:
     'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
+  credential_env_var_conflict:
+    'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name',
 };
 
 export class AgentRuntimeError extends Error {
@@ -417,6 +421,21 @@ function isCredentialRuleL4Only(err: unknown): boolean {
     err instanceof Error &&
     err.message.includes('uses L4-only') &&
     err.message.includes('allow_uninspected_credentials')
+  );
+}
+
+/** #334 — the gateway's duplicate-env refusal when a relayed credential's
+ *  env key is also supplied by the harness platform provider. The gateway
+ *  owns this text; the SDK formats `[rpc] <rawMessage>`, so the match is on
+ *  the console-side SdkError. Both clauses are required — a reworded
+ *  message degrades to the generic 502, never a guess. The text is never
+ *  echoed (invariant 3): it rides err.cause into the request log only. */
+function isPlatformEnvCollision(err: unknown): boolean {
+  return (
+    errorCode(err) === 'rpc' &&
+    err instanceof Error &&
+    err.message.includes('credential env key') &&
+    err.message.includes('is provided by both provider')
   );
 }
 
@@ -822,6 +841,11 @@ export function createAgentRuntime(deps: {
     const mapCreateError = (err: unknown): AgentRuntimeError => {
       if (isCredentialRuleL4Only(err)) {
         return new AgentRuntimeError('credential_rule_l4_only', err);
+      }
+      // #334 — a relayed credential colliding with the platform provider's
+      // env key: actionable and create-leg-only, like #212.
+      if (isPlatformEnvCollision(err)) {
+        return new AgentRuntimeError('credential_env_var_conflict', err);
       }
       if (isWorkloadPodUidMismatch(err)) {
         warn(

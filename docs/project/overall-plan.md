@@ -139,8 +139,9 @@ Phase 4 then runs as five milestones; the shape is the owner's decision of
 | **M19-c — Hardening** (#24) | Every hardening issue: #99, #133, #134, #208, #209, #251, #253, #256 and the security headers (#266). |
 | **M20 — Release 0.6.0** (#18) | The live verification gate for the M16, M17 and M18 rows (#268), `main` back-merged into `dev` with the CHANGELOG repaired after #264 lands (#269), then the release checklist (#270: version surfaces, `dev → main` PR, tag, release image). |
 
-The policy advisor (#112) and exposed web-UI services (#113) both ship in
-0.6.0. #271 tracks running the console with more than one replica:
+Exposed web-UI services (#113) ship in 0.6.0; the policy advisor (#112)
+did not make that cut and became the post-release M21 (below). #271
+tracks running the console with more than one replica:
 unmilestoned, not planned for 0.6.0, and `replicaCount: 1` holds until
 then. #227 stays upstream-filed with #230 as the fallback; #229 waits on
 it. Issues #188 and #160 were closed on 2026-11-27 (the first was the same
@@ -151,10 +152,18 @@ SECURITY.md wait until the repository goes public.
 the tag and the release image — with the #268 live gate passed, the #269
 back-merge done and the #270 checklist complete.
 
-**Released 2026-12-02: 0.6.0** (this cut). The post-release items stay
-tracked: the policy advisor's in-sandbox guide (#335, upstream #3698) and
-issue #112 behind it, the ompbox grammar pre-bake (#117), and the
-follow-ups #334/#323.
+**Released 2026-12-02: 0.6.0** (this cut). The post-release **M21 —
+Policy advisor delivery & credential guards (#25)** then delivered #112
+(advisor on, manual only), #334 (credential env-var collision guard) and
+issue #335 (the in-sandbox guide absence, upstream #3698, documented):
+implemented, verified and accepted on
+`milestone/m21-policy-advisor` (`9577a89e` built the image; `b1ec9a09`
+adds the docs sync) with the live rows posted;
+the milestone PR and merge are pending. The M21 live gate filed two open
+bugs, #393 (API-proposal approvals merge an inert rule) and #394 (the
+documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the
+ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274,
+and #271, #135 stay backlog.
 
 ## Phase 5 — Agent session platform (proposed 2026-12-03)
 

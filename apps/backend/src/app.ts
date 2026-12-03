@@ -34,7 +34,7 @@ import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
-import type { BackendConfig } from './config.js';
+import { type BackendConfig, DEFAULT_PROVIDERS } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialHosts } from './credentials/store.js';
@@ -121,6 +121,12 @@ export interface CreateAppOptions {
       // a forgotten wiring is a compile error, not an uncapped deployment;
       // 0 = the cap is disabled, the limits.ts 0-semantics).
       credentialMaxPerAgent: number;
+      // #334 — the configured platform provider per harness
+      // (`config.providers`, built from LAUNCH_PROVIDER_<HARNESS>).
+      // Optional with a DEFAULT_PROVIDERS default so DB-free test apps
+      // behave like a stock deployment; production passes config.providers.
+      // '' = no platform provider attached (no collision check, no read).
+      platformProviders?: Record<Harness, string>;
       // #302 — the deployment's relayed-credential endpoint path per
       // harness (`relayEndpointPath` over the shared env); absent =
       // `/v1/**`. Production passes it (index.ts reads the shared-env
@@ -510,6 +516,9 @@ export async function registerRoutes(
       networkCeiling: agents.networkCeiling,
       // #184 — the per-agent credential cap.
       credentialMaxPerAgent: credentials.credentialMaxPerAgent,
+      // #334 — the configured platform provider per harness; absent = a
+      // stock deployment's DEFAULT_PROVIDERS.
+      platformProviders: credentials.platformProviders ?? DEFAULT_PROVIDERS,
       // #302 — the relayed-credential endpoint path (ccbox `/maas/v1/**`
       // on a proxy-enabled deployment, `/v1/**` otherwise).
       endpointPathFor: credentials.endpointPathFor,

@@ -197,7 +197,7 @@
 
 ## Ops CLI, term bootstrap, harness wiring
 
-- `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles`) is a
+- `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles|settings [--check]`) is a
   one-shot operator CLI run inside the console pod by `infra/dev-install`.
   It never starts the HTTP server or runs migrations, and it prints ids
   and counts only: never a profile body, config value or env value; errors

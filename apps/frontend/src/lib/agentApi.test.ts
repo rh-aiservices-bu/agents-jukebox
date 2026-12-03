@@ -142,6 +142,11 @@ describe('mapLifecycleError', () => {
       L4_ONLY_COPY,
     );
   });
+  it('a 502 credential_env_var_conflict returns the backend copy', () => {
+    const copy =
+      'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name';
+    expect(mapLifecycleError(new ApiError(502, 'credential_env_var_conflict', copy))).toBe(copy);
+  });
   it('a 502 agent_runtime_failed still returns the generic message', () => {
     expect(mapLifecycleError(new ApiError(502, 'agent_runtime_failed', 'refused'))).toBe(
       UNEXPECTED_ERROR_MESSAGE,
@@ -250,6 +255,18 @@ describe('#89 error mapping', () => {
     expect(mapCredentialError(new ApiError(502, 'credential_provider_failed', 'provider'))).toEqual(
       { form: 'provider' },
     );
+    expect(
+      mapCredentialError(
+        new ApiError(
+          400,
+          'credential_env_var_conflict',
+          'ENV_KEY is already provided by the platform provider p',
+        ),
+      ),
+    ).toEqual({ envVar: 'ENV_KEY is already provided by the platform provider p' });
+    expect(
+      mapCredentialError(new ApiError(502, 'credential_env_check_unavailable', 'retry')),
+    ).toEqual({ form: 'retry' });
     expect(mapCredentialError(new ApiError(404, 'credential_not_found', 'gone'))).toEqual({
       form: 'This credential no longer exists.',
     });

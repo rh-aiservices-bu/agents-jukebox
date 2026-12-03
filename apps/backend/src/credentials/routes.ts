@@ -36,6 +36,7 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
+import { effectivePlatformEnv } from './platform-env.js';
 import { credentialProviderName, regenerateCredentialProfile } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
@@ -86,6 +87,12 @@ export interface CredentialRouteDeps {
   // `networkGlobalAllow` precedent): a forgotten wiring compiles nowhere.
   // 0 = the cap is disabled (the limits.ts 0-semantics).
   credentialMaxPerAgent: number;
+  // #334 — the configured platform provider per harness
+  // (`config.providers`, built from LAUNCH_PROVIDER_<HARNESS>). REQUIRED
+  // (the `networkGlobalAllow` precedent): a forgotten wiring is a compile
+  // error. '' = no platform provider attached, so the collision check and
+  // its profile read are skipped for that harness.
+  platformProviders: Record<Harness, string>;
   // #302 — the endpoint path a relayed credential's profile grants for one
   // harness, derived from the deployment's MaaS Anthropic base
   // (`relayEndpointPath`). Optional: absent = `/v1/**`, the pre-#302
@@ -129,6 +136,24 @@ const CREDENTIAL_LIMIT_REACHED: AgentErrorBody = agentError(
   'credential_limit_reached',
   'the agent already has the maximum number of credentials; delete one to add another',
 );
+// #334 — the platform-provider env check could not read the live profile
+// list. Fail closed: nothing is written; the user retries. Fixed copy;
+// never the gateway text (invariant 3).
+const CREDENTIAL_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
+  'credential_env_check_unavailable',
+  "the platform provider's environment variables could not be read; retry",
+);
+// #334 — only the env-var name and the platform provider name (both
+// non-secret) are echoed; the value never reaches this path (the guard
+// precedes registerSecret). Kept as a named function, not the
+// `CREDENTIAL_ENV_VAR_CONFLICT` constant, which agents/access.ts exports
+// with the different fixed 502 remedy sentence.
+function credentialEnvVarConflict(envVar: string, platformProviderName: string): AgentErrorBody {
+  return agentError(
+    'credential_env_var_conflict',
+    `${envVar} is already provided by the platform provider ${platformProviderName}; choose a different environment variable name`,
+  );
+}
 // #177 — the refused body is built inline per refusal (the message names
 // the refused hosts: hosts are non-secret — the list response already
 // returns them; never a value, invariant 3). The code is a documented
@@ -161,6 +186,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     networkGlobalAllow,
     networkCeiling,
     credentialMaxPerAgent,
+    platformProviders,
     endpointPathFor,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
@@ -283,6 +309,39 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
                   `hosts outside the administrator's network policy: ${refused.join(', ')}`,
                 ),
               );
+          }
+          // #334 — a relayed credential whose env var the agent harness's
+          // platform provider already supplies can never attach (the
+          // gateway refuses the sandbox create with a duplicate-env
+          // error). Reject before randomUUID()/registerSecret(): nothing is
+          // written and no secret is registered. The committed profile
+          // table is the authority; the live profile read is additive. An
+          // empty LAUNCH_PROVIDER_<HARNESS> means no platform provider is
+          // attached: skip the check and the read. Fail closed: an
+          // unreadable profile rejects the create (typed, retryable),
+          // never accepts.
+          const platformProviderName = platformProviders[lookup.agent.harness];
+          if (platformProviderName !== '') {
+            let liveProfiles: ProfileLive[];
+            try {
+              liveProfiles = await gateway.listPlatformProfiles();
+            } catch (err) {
+              req.log.error(
+                { agentId: req.params.id, err },
+                'agent credential: platform profile read failed',
+              );
+              return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
+            }
+            const platformEnv = effectivePlatformEnv({
+              harness: lookup.agent.harness,
+              providerName: platformProviderName,
+              liveProfiles,
+            });
+            if (platformEnv.has(fields.envVar)) {
+              return reply
+                .code(400)
+                .send(credentialEnvVarConflict(fields.envVar, platformProviderName));
+            }
           }
           // Row-before-gateway ordering is deliberate: a row without a provider
           // is recoverable by DELETE; a provider without a row would be an

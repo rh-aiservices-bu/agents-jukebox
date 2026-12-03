@@ -57,6 +57,10 @@ export * from './harness-binaries.js';
 // harness-catalog.ts for the template allow-list and why no credential
 // value can pass through it.
 export * from './harness-catalog.js';
+// Per-harness platform-provider credential env keys (#334, M21). See
+// harness-credentials.ts for the committed-profile provenance and the
+// consistency guard.
+export * from './harness-credentials.js';
 export * from './network-baselines.js';
 // Composed network-policy shapes (#86, 9.3): the console-side semantic
 // rule/host/policy types the composer and the effective-policy route emit.

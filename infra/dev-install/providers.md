@@ -192,6 +192,17 @@ rename alone does not fix a stale provider (ASSUMPTION; confirm live by
 checking the `env | grep -E 'KEY|TOKEN|SECRET|AUTH|CRED'` output in a
 launched sandbox, as the #70 live-acceptance plan does).
 
+The console cannot read a live provider instance's credential env names
+(`getProvider` returns metadata only), so its credential create guard
+(#334) reads the committed profile table instead. After a rename, a
+relayed credential using the **new** name is refused at create
+(`400 credential_env_var_conflict`) because the current profile declares
+it, while a credential using the stale provider's old name passes that
+guard and is refused at the next sandbox create with the typed
+`502 credential_env_var_conflict`. Re-create the provider as below before
+adding a relayed credential; then delete and re-create any colliding
+credential with a different env-var name.
+
 Recovery is delete and re-create, by the user only, one provider at a
 time. If the CLI's token has expired since §2, log in again with the
 device-code flow first: `OPENSHELL_NO_BROWSER=1 openshell gateway
