@@ -8,6 +8,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- docs: the target architecture, or north star
+  (`docs/architecture/target-architecture.md`), and the proposed Phase 5
+  plan, M21–M27 (`docs/project/plans/phase-5.md`) — the move from a
+  terminal console to an agent session platform: a session layer with a
+  chat interface, provisioning from Record Store offerings with delegated
+  identity, and a declarative lifecycle. Both documents are proposals:
+  nothing is mirrored to GitHub or approved for execution. Indexed from
+  `AGENTS.md`, `docs/README.md` and `docs/project/overall-plan.md`.
+
 ## [0.6.0] — 2026-12-02
 
 The Phase 4 release: identity/session security with PostgreSQL-backed `/term`
