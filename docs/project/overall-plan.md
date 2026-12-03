@@ -170,7 +170,7 @@ Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
 (the north star). Detailed plan: [`plans/phase-5.md`](plans/phase-5.md).
 The plan was revised with the owner on 2026-12-03 and is mirrored to
-GitHub as milestones M22 to M29 and their issues; pipelines are agreed
+GitHub as milestones M22 to M30 and their issues; pipelines are agreed
 milestone by milestone.
 
 Phase 5 moves the console's centre from the terminal to the agent
@@ -180,6 +180,7 @@ Record Store and work with it in a chat.
 | Milestone | Goal |
 |---|---|
 | **M29 — Coding orchestra workshop** | Runs first: a team of coding agents on Jukebox itself builds the rest of the phase. Stable namespace with its own gateway, tokens that expire within the hour, agent volumes on single-attach storage, the milestone skills in distributed mode. |
+| **M30 — Credential and audit guards** | Three defects from M18 and M21 on existing routes (audit line, credential variable collisions), fixed before the phase adds new routes and providers. |
 | **M22 — Session spikes and decisions** | Settle the session channel, ACP through a session host, and delegated identity; ADR-016. |
 | **M23 — Session layer** | A conversation with one harness through a session host, a channel and a session API; no user interface yet; the harness image pipeline and the first Jukebox-built image. |
 | **M24 — Chat interface** | Chat view, inline approvals, history; the four other harness images built here; stable step 0.7.0. |
