@@ -18,8 +18,9 @@ gateway credential admission, #212) · **amended 2026-11-30** (§ Amendment:
 the substitution host can be a console-owned proxy, #230) · **amended
 2026-12-01** (§ Amendment: the Responses translator, #125) ·
 **amended 2026-12-02** (§ Amendment: one correlated L4 approvability
-exception, #249) · verification
-remains open for 10.6/10.7 (#112, #113)
+exception, #249) · **amended 2026-12-03** (§ Amendment: gateway-global
+advisor settings, #112; the in-sandbox policy-advisor guide is never
+installed, #335) · 10.6/10.7 delivered (#112, #113)
 
 ## Context
 

@@ -7,15 +7,16 @@ History lives in git and `CHANGELOG.md`; durable facts in
 Updated: 2026-12-03 (**M21 is implemented, verified and deployed on
 `aj-dev`; the milestone PR is pending the owner**). `dev` = `010ee3f0` =
 `origin/dev`; `main` = `d010411d` with tag **`v0.6.0`**. The M21 work sits
-on `milestone/m21-policy-advisor` @ `9577a89e` (pushed, not merged; no PR
+on `milestone/m21-policy-advisor` @ `b1ec9a09` (pushed, not merged; no PR
 yet), and the version surfaces stay 0.6.0.
 
 ## Repository
 
 - `dev` = `010ee3f0` = `origin/dev` — unchanged by M21.
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- `milestone/m21-policy-advisor` = `9577a89e`, pushed so the image could
-  be built from it; **not merged, no PR yet**.
+- `milestone/m21-policy-advisor` = `b1ec9a09` (the image was built from
+  `9577a89e`; `b1ec9a09` adds the docs sync), pushed; **not merged, no PR
+  yet**.
 - Milestone **#25 (M21)** holds exactly three issues (#112, #334, #335);
   all three are implemented, reviewed, verified and accepted on the
   branch, with their live rows posted.

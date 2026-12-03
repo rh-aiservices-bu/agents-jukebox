@@ -157,7 +157,8 @@ Policy advisor delivery & credential guards (#25)** then delivered #112
 (advisor on, manual only), #334 (credential env-var collision guard) and
 issue #335 (the in-sandbox guide absence, upstream #3698, documented):
 implemented, verified and accepted on
-`milestone/m21-policy-advisor` @ `9577a89e` with the live rows posted;
+`milestone/m21-policy-advisor` (`9577a89e` built the image; `b1ec9a09`
+adds the docs sync) with the live rows posted;
 the milestone PR and merge are pending. The M21 live gate filed two open
 bugs, #393 (API-proposal approvals merge an inert rule) and #394 (the
 documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the

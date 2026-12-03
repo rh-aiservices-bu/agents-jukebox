@@ -446,14 +446,16 @@ Agent ids are caller-generated UUIDs, names unique per owner, strangers'
 visibility resolved by `listVisibleAgents` / `resolveAgentAccess`
 (owner / shared; the API overlays admin and answers strangers 404,
 ADR-011 amendment of 2026-10-23). `ops/` (#118) is
-not a server module: `node dist/ops/cli.js <profiles|status|orphans>`
-is a one-shot operator tool run inside the console pod by
-`infra/dev-install`, converging the platform provider profiles through
-the same `gateway/` facade (#176 adds `orphans [--delete]`, the only
-subcommand that also reads the database: it lists leaked relay
-providers/profiles against `agent_credentials` and `shared_providers`,
-dry-run by default — § deployment.md "Operator runbook: orphaned relay
-providers"); sandbox templates no longer exist (#80, ADR-014 amended);
+not a server module: `node dist/ops/cli.js
+<profiles|status|orphans|credential-profiles|settings [--check]>` is a
+one-shot operator tool run inside the console pod by `infra/dev-install`,
+converging the platform provider profiles (and, since #112, the two
+gateway-global advisor settings) through the same `gateway/` facade.
+`orphans [--delete]` (#176) lists leaked relay providers/profiles against
+`agent_credentials` and `shared_providers`, dry-run by default (§
+deployment.md "Operator runbook: orphaned relay providers");
+`credential-profiles` (#191) also reads the database, converging relayed
+credentials' `aj-*` platform profiles; sandbox templates no longer exist (#80, ADR-014 amended);
 `templates` is not a CLI subcommand.
 
 ## Audit logging
