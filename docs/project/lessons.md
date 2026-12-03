@@ -637,9 +637,6 @@ never `--gateway-insecure`):
   `helm template` needs `--api-versions agents.x-k8s.io/v1beta1`. The
   0.1.11 chart still defaults `enable_gateway_service_routing: false`,
   so the dev-install override stays.
-- The advisor surface (`/etc/openshell`, `policy.local` drafts) is a
-  **separate** gap (#283) — the probe showed `policy.local` reachable but
-  no advisor files.
 - **A denial draft on 0.1.11 is an L4 plain host:port endpoint with
   `enforcement: UNSPECIFIED`, and approving it does not widen egress**
   (#249 live probe, 2026-12-02, gateway 0.1.11 rev 6, CLI 0.1.11, console
@@ -662,7 +659,7 @@ never `--gateway-insecure`):
   #178 bullet stays the historical fact, and a future gateway/source
   change needs a fresh probe.
 
-### Policy advisor on 0.1.11 — API and drafts work; the guide does not (#112, #283)
+### Policy advisor on 0.1.11 — API and denial drafts work; the guide files do not (#283, #335)
 
 M21 W0.5 probe, 2026-12-03, `aj-dev` (gateway 0.1.11, console 0.6.0,
 CLI 0.1.11, node kernel 5.14; raw output
@@ -704,9 +701,30 @@ existed — the cluster had been restarted; use revision 8 as the base).
   "agent-authored proposals cannot request protocol tcp"; with
   `tls:"skip"` → 400 "…cannot request tls: skip"; the pending list is
   unchanged.
-- **The guide files are still absent** in the same sandbox
-  (`/etc/openshell`, `/AGENTS.md`): the 0.1.10 finding is unchanged on
-  0.1.11 (upstream #3698; track under #335).
+- **Denial drafts are real and held.** In #283's re-probe
+  (2026-12-02) two out-of-policy hosts produced two pending L4
+  plain host:port chunks with `enforcement: UNSPECIFIED`;
+  `proposal_approval_mode=manual` held them (the #249 exception;
+  ADR-012 § Amendment 2026-12-02).
+- **The guide files are absent in every mode.** With
+  `agent_policy_proposals_enabled=true` already set, `/etc/openshell`
+  and `/AGENTS.md` do not exist; a timed `false → true` toggle
+  (rev 7 → 8) logs `Failed to install sandbox agent skill on toggle-on`
+  and still leaves them absent. The M21 W0.5 console-created sandbox
+  shows the same absence.
+- **Cause is upstream and unchanged.** `install_static_skills()` runs
+  only on the toggle and writes the supervisor process's own `/etc`
+  (`crates/openshell-supervisor/src/config_runtime.rs:1606`); the Pod
+  is `readOnlyRootFilesystem=true` and distroless — upstream
+  ai-openshell/openshell#3698 is closed `not_planned`. Evidence:
+  `logs/spike-283/0111/` (`03-files`,
+  `18-files-after-second-toggle`, `19-supervisor-toggle`,
+  `SUMMARY.md`) and `docs/project/spikes/S17-policy-advisor-0.1.10.md`.
+- **Scope consequence.** #112 ships the enablement and the manual-only
+  guarantee without a guide-presence row (Decision 2026-12-03 (b));
+  #335 records the limitation (ADR-012 § Amendment 2026-12-03; the
+  `deployment.md` known-limit note). A console-delivered guide would
+  need its own issue with a feasibility checkpoint.
 
 ## OpenShell 0.1.10 (upgraded 2026-11-28, #265)
 

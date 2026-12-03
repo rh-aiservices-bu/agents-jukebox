@@ -793,6 +793,36 @@ The policy advisor's two settings are **not** chart values —
 gateway-global [`settings`](#9-gateway-settings--settings) step (§ 9)
 owns them once the console is up.
 
+### Policy advisor — in-sandbox guide files are not installed (#335, #283)
+
+**Status (2026-12-02, gateway 0.1.11):** the advisor's API half works;
+only the in-sandbox guide is missing, and no configuration closes it.
+
+- **Works:** `policy.local` resolves and `GET /v1/policy/current`
+  answers 200 inside a sandbox (a console-created agent sandbox too,
+  M21 W0.5 2026-12-03); a denied egress produces pending L4 plain
+  host:port draft chunks with `enforcement: UNSPECIFIED`, which
+  `proposal_approval_mode=manual` holds for review
+  ([ADR-012 § Amendment 2026-12-02](adrs/ADR-012-credential-relay-and-curated-exposure.md#amendment-2026-12-02--one-correlated-approvability-exception-an-l4-plain-hostport-draft-may-carry-enforcement-unspecified-249),
+  #249).
+- **Does not work:** `/etc/openshell/skills/policy_advisor.md`,
+  `/etc/openshell/skills/policy-advisor/SKILL.md` and `/AGENTS.md` are
+  absent both on create with `agent_policy_proposals_enabled=true` and
+  after a `false → true` toggle. Cause: `install_static_skills()` writes
+  the supervisor process's own read-only, distroless `/etc`
+  (`crates/openshell-supervisor/src/config_runtime.rs:1606`); upstream
+  [ai-openshell/openshell#3698](https://github.com/ai-openshell/openshell/issues/3698)
+  is closed `not_planned`.
+- **What to do instead:** point agents at
+  `http://policy.local/v1/policy/current` and the console's pending
+  network requests; do not expect a guide file. The install `settings`
+  step enables and pins the settings, and the Administration copy states
+  this limitation (#112, #335).
+
+[ADR-012 § Amendment 2026-12-03](adrs/ADR-012-credential-relay-and-curated-exposure.md#amendment-2026-12-03--the-in-sandbox-policy-advisor-guide-is-never-installed-335-283-s17)
+records the decision; [#335](https://github.com/rh-aiservices-bu/agents-jukebox/issues/335)
+tracks the limitation.
+
 ### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
 
 **Status (2026-12-01): fixed upstream in `v0.1.11`, probed PASS on this

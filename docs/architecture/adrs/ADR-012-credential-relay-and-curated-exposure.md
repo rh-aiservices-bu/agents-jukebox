@@ -924,3 +924,50 @@ be a STOP (not observed on 0.1.11) with the owner-run CLI plus the
 read-only `ops settings --check` as the documented fallback; the guide
 limitation stays #335's, and the advisor's end-to-end approve/reject
 path is exercised by #112's live rows on top of #249's exception.
+
+## Amendment 2026-12-03 — the in-sandbox policy-advisor guide is never installed (#335, #283, S17)
+
+Context: the advisor's two halves were undifferentiated through 0.1.10
+(the 2026-10-22 amendment and its 2026-11-02/2026-11-29 corrections).
+0.1.11 fixes the broker/denial half (#295) and its 2026-12-02 re-probe
+separated the halves for the first time.
+
+Evidence (`aj-dev`, gateway 0.1.11 chart rev 6, CLI 0.1.11, node kernel
+5.14.0-570, 2026-12-02; `logs/spike-283/0111/` and
+`docs/project/spikes/S17-policy-advisor-0.1.10.md`):
+
+- `GET http://policy.local/v1/policy/current` answers 200 in a sandbox
+  created after the settings were enabled (#283; and in a
+  console-created agent sandbox, M21 W0.5, 2026-12-03).
+- Two out-of-policy hosts produced two pending L4 plain host:port draft
+  chunks with `enforcement: UNSPECIFIED`, held by
+  `proposal_approval_mode=manual`; the #249 exception makes that shape
+  approvable through the console.
+- The guide files (`/etc/openshell/skills/policy_advisor.md`,
+  `/etc/openshell/skills/policy-advisor/SKILL.md`, `/AGENTS.md`) are
+  absent both when the flag is already on at create and after a timed
+  `false → true` toggle (rev 7 → 8) whose supervisor log shows
+  `Setting changed … old:false new:true`, `agent-driven policy proposals
+  toggled`, then `WARN … Failed to install sandbox agent skill on
+  toggle-on`.
+
+Decision:
+
+- The API/draft half is supported and approvable; the guide half is
+  absent in every mode and no configuration closes it.
+- `skills::install_static_skills()` runs only on the toggle and writes
+  the supervisor process's own `/etc`
+  (`crates/openshell-supervisor/src/config_runtime.rs:1606`); the
+  supervisor Pod is `readOnlyRootFilesystem: true` and distroless.
+  Upstream `ai-openshell/openshell#3698` is closed `not_planned`.
+- The console does not duplicate the upstream guide text and does not
+  add a filesystem-policy or mount exception in M21. #112 ships the
+  enablement machinery and the manual-only guarantee without a
+  guide-presence row; a console-delivered guide would need its own issue
+  and a feasibility checkpoint.
+
+Consequences: operators must not expect `/etc/openshell/**` or
+`/AGENTS.md` in any sandbox; #335 and the deployment known-limit note
+carry the operator-facing statement, and #112 owns the Administration
+copy and the `overview.md` text. Closing the gap requires upstream work
+or a future console-delivery issue.

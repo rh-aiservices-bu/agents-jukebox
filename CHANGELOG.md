@@ -23,6 +23,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   held for manual approval, and the in-sandbox guide is not installed on
   this gateway (#335, upstream #3698).
 
+### Changed
+
+- docs(advisor): record that OpenShell 0.1.11's in-sandbox policy-advisor
+  guide files are not installed in any mode (#335, M21; upstream
+  ai-openshell/openshell#3698). The advisor API and manual denial drafts
+  work (`policy.local` 200; pending L4 `UNSPECIFIED` chunks held by
+  `manual`), so #112 ships the enablement and the manual-only guarantee
+  without a guide-presence row; ADR-012 § Amendment 2026-12-03, the
+  deployment known-limit note and `lessons.md` carry the split.
+
 ### Fixed
 
 - fix(credentials): reject a relayed credential whose env var the agent
