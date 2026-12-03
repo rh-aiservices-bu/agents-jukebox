@@ -14,7 +14,7 @@ task needs, don't guess.
 | [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order; the user decisions that shape each phase (Phase 3 is closed; what follows is in status.md) |
 | [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | Phase 3 history: the M6–M11 plan, one item per GitHub issue, plus the M10.5 hardening milestone and M12 — Phase 3 closed 2026-11-21 (M11 released 0.4.0) |
 | [`docs/architecture/target-architecture.md`](docs/architecture/target-architecture.md) | Where the system is going — the north star (proposed 2026-12-03): session layer, chat, offerings, declarative lifecycle. Direction, not shipped behaviour: build nothing from it without a planned item |
-| [`docs/project/plans/phase-5.md`](docs/project/plans/phase-5.md) | Phase 5 plan, M21–M27 — **proposed**, not revised with the owner, not mirrored to GitHub; not approved for execution |
+| [`docs/project/plans/phase-5.md`](docs/project/plans/phase-5.md) | Phase 5 plan, M22–M29 — revised with the owner on 2026-12-03 (decisions recorded), mirrored to GitHub (milestones and issues); pipelines agreed per milestone |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
 | [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |

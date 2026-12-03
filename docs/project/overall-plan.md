@@ -169,8 +169,9 @@ and #271, #135 stay backlog.
 Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
 (the north star). Detailed plan: [`plans/phase-5.md`](plans/phase-5.md).
-Both are **proposed**: not yet revised with the owner, not mirrored to
-GitHub, nothing approved for execution.
+The plan was revised with the owner on 2026-12-03 and is mirrored to
+GitHub as milestones M22 to M29 and their issues; pipelines are agreed
+milestone by milestone.
 
 Phase 5 moves the console's centre from the terminal to the agent
 session, so that people who are not developers can get an agent through
@@ -178,22 +179,23 @@ Record Store and work with it in a chat.
 
 | Milestone | Goal |
 |---|---|
-| **M21 — Session spikes and decisions** | Settle the session channel, ACP through a session host, delegated identity and volume snapshots; ADR-016. |
-| **M22 — Session layer** | A conversation with one harness through a session host, a channel and a session API; no user interface yet. |
-| **M23 — Chat interface** | Chat view, inline approvals, history; release 0.7.0. |
-| **M24 — Offerings and delegated identity** | Provision from a pinned Record Store offering for a signed-in user through Artie, first task delivered; release 0.8.0. |
-| **M25 — Declarative lifecycle** | Desired state and a reconciler, idle stop, wake on message. |
-| **M26 — Everyone** | Hermes harness, files, the My agents home, volume snapshots, a first non-coding offering; release 0.9.0. |
-| **M27 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, short-lived connection tokens, a first messaging channel. |
+| **M29 — Coding orchestra workshop** | Runs first: a team of coding agents on Jukebox itself builds the rest of the phase. Stable namespace with its own gateway, tokens that expire within the hour, agent volumes on single-attach storage, the milestone skills in distributed mode. |
+| **M22 — Session spikes and decisions** | Settle the session channel, ACP through a session host, and delegated identity; ADR-016. |
+| **M23 — Session layer** | A conversation with one harness through a session host, a channel and a session API; no user interface yet; the harness image pipeline and the first Jukebox-built image. |
+| **M24 — Chat interface** | Chat view, inline approvals, history; the four other harness images built here; stable step 0.7.0. |
+| **M25 — Offerings and delegated identity** | Provision from an offering document for a signed-in user, by a reference client and from the console, first task delivered; stable step 0.8.0. |
+| **M26 — Declarative lifecycle** | Desired state and a reconciler, idle stop, wake on message. |
+| **M27 — Everyone** | Hermes harness, files, the My agents home, save points under git, a first non-coding offering; stable step 0.9.0. |
+| **M28 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, a first messaging channel (Telegram). |
 
 ## Later (coarse, will change)
 
 - Scenario helpers and agent templates: now Record Store and its
-  concierge, a separate project; the Jukebox side is Phase 5's M24.
-- Chat-mode UI per harness next to the terminal: Phase 5, M22 and M23.
+  concierge, a separate project; the Jukebox side is Phase 5's M25.
+- Chat-mode UI per harness next to the terminal: Phase 5, M23 and M24.
 - Per-user sessions inside a shared agent; namespace-per-user tenancy
   using the gateway's `roles_claim=groups` mode.
-- Agent metrics and cost: usage metering is Phase 5's M27; budgets stay
+- Agent metrics and cost: usage metering is Phase 5's M28; budgets stay
   later.
 - Omnigent gap analysis
   ([S10](spikes/S10-omnigent-gap-analysis.md)): pursue, don't adopt.
