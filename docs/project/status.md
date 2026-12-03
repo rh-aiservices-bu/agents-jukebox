@@ -13,8 +13,8 @@ from the milestone branch (`9577a89e`).
 
 - `dev` = `414a62f8` = `origin/dev` — PR #395 merged 2026-12-03.
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- `milestone/m21-policy-advisor` — merged; the remote branch still exists
-  (deletion now) and the deployed image was built from `9577a89e`.
+- `milestone/m21-policy-advisor` — merged into `dev` and the remote branch
+  deleted; the deployed image was built from `9577a89e`.
 - Milestone **#25 (M21)**: #112, #334 and #335 are **closed** by the
   merge; #393 and #394 stay open as M21 follow-ups.
 
@@ -78,17 +78,20 @@ turn: typed 400 naming the provider, `MY_MAAS_KEY` 201, the pre-existing
 old-image fixture a typed 502 with the remedy, delete+recreate then a
 real turn, and the modal's inline typed 400.
 
-Not proved — two open bugs are attached to M21:
+Two live-gate findings followed: one documented, one fixed in the M21
+follow-up branch.
 
 - **#393** — approving an **API-proposal** draft merges an inert rule
   (no binaries/`any_binary`; `ApproveDraftChunk` carries no payload).
   Only denial drafts approve today; documented in `deployment.md` and the
   Administration copy, filed upstream as
   [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212).
-- **#394** — `ANTHROPIC_API_KEY` is the documented ccbox alternative but
-  is accepted at create (201) and then breaks the turn: Claude Code
-  sends it as `x-api-key` over the platform provider's bearer token.
-  Deleting the credential restored the turn; that gate row did not pass.
+- **#394** — `ANTHROPIC_API_KEY` was the documented ccbox alternative but
+  was accepted at create (201) and then broke the turn: Claude Code sends
+  it as `x-api-key` over the platform provider's bearer token. **Fixed** on
+  `milestone/m21-followups`: the create guard now refuses it with a
+  harness-specific 400 (`HARNESS_CONSUMED_ENV`); the live row runs on the
+  next deployed image.
 
 **#343** (two relayed credentials with the same env var are accepted;
 only the start backstop catches them) is backlog, not an M21 regression.
@@ -115,15 +118,14 @@ only the start backstop catches them) is backlog, not an M21 regression.
 
 ## Owner actions
 
-1. Scope **#393** (API-proposal approvals are inert) and **#394**
-   (`ANTHROPIC_API_KEY` is the documented ccbox alternative but breaks the
-   turn via `x-api-key` precedence) — both stay M21 follow-ups by owner
-   decision; #394 makes the previously documented recommendation false
-   until fixed or the docs change (api.md now states the truth).
-2. Cleanup (owner-gated): the merged remote branch
-   `milestone/m21-policy-advisor`; the issue worktrees/branches and the
-   gate agents were already deleted by grant, and the leftover
-   `smoke-*`/`new-test` agents from earlier milestones remain.
+1. #393 stays open until upstream
+   [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212)
+   lands (the split is documented); #394 closes with the follow-up PR, and
+   its live row is due on the next deployed image. Milestone #25 can close
+   once #393 is either fixed or accepted as an upstream-tracked limitation.
+2. Cleanup (owner-gated): the leftover `smoke-*`/`new-test` agents from
+   earlier milestones remain; the M21 worktrees/branches and gate agents
+   were deleted by grant, and the merged remote branches are gone.
 
 ## Agent environment notes
 
