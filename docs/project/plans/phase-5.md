@@ -2,7 +2,7 @@
 
 Status: **revised with the owner on 2026-12-03 and mirrored to GitHub.**
 The owner settled the open decisions that day (see
-[Decisions](#decisions)). Milestones M22 to M29 and one issue per item
+[Decisions](#decisions)). Milestones M22 to M30 and one issue per item
 exist, and each issue carries a spec comment revised to match, plus a
 decision comment where a decision applies. No `pipeline/*` label is
 applied yet: `plan-milestone` agrees the pipeline with the owner when a
@@ -19,20 +19,26 @@ its name, not its place in the order (see
 
 | Milestone | Item and issue |
 |---|---|
-| M29 | 29.1 #399, 28.4 #389, 29.2 #400, 29.3 #401, 29.4 #402, 29.5 #403, 29.6 #404, 29.7 #405 |
+| M29 | 29.1 #399, 28.4 #389, 29.2 #400, 29.3 #401, 29.4 #402, 29.5 #403, 29.6 #404, 29.7 #405, 29.8 #323 |
+| M30 | 30.1 #275, 30.2 #343, 30.3 #342 |
 | M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350 |
 | M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358, 23.9 #397 |
-| M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363, 24.6 #398 |
+| M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363, 24.6 #398, 24.7 #117, 24.8 #274 |
 | M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367, 25.5 #368, 25.6 #369, 25.7 #370, 25.8 #371 |
 | M26 | 26.1 #372, 26.2 #373, 26.3 #374, 26.4 #375, 26.5 #376, 26.6 #377 |
-| M27 | 27.1 #378, 27.2 #379, 27.3 #380, 27.4 #381, 27.5 #382, 27.6 #383 |
+| M27 | 27.1 #378, 27.2 #379, 27.3 #380, 27.4 #381, 27.5 #382, 27.6 #383, 27.7 #135 |
 | M28 | 28.1a #384, 28.1b #385, 28.1c #386, 28.1d #387, 28.2 #271, 28.3 #388, 28.5 #390, 28.6 #391 |
 
 Item 28.1 is four issues, one per harness (28.1a Codex, 28.1b Claude
 Code, 28.1c Qwen Code, 28.1d Oh My Pi). Item 28.2 is the existing
 tracker #271, moved into M28 with its body unchanged. Item 28.4 keeps
 its number and moved to M29. Item 22.4 is obsolete and waits for the
-owner to close it.
+owner to close it. Items 24.7, 24.8, 27.7, 29.8 and 30.1 to 30.3 are
+issues that existed before the phase and were scheduled into it on
+2026-12-03; like 28.2, their titles and bodies are unchanged and a spec
+comment places them in the plan. With them, every open issue of the
+repository belongs to a milestone, except #393: it only tracks an
+upstream OpenShell fix (see [Tracked, not scheduled](#tracked-not-scheduled)).
 
 Read with:
 [`../../architecture/target-architecture.md`](../../architecture/target-architecture.md)
@@ -194,8 +200,8 @@ decision comment.
 
 Numbering continues after M21 (see Status). Each milestone is one
 shippable increment with a milestone branch and one PR into `dev`, sized
-to the profile's 3–8 issues (M23 has nine since the image pipeline was
-added; in M28 item 28.1 is one issue per harness). An item's bracketed tags name the hard triggers from
+to the profile's 3–8 issues (M23 and M29 have nine; in M28 item 28.1 is one
+issue per harness). An item's bracketed tags name the hard triggers from
 `docs/development/agent-profile.md` that `plan-milestone` should apply
 strictly. "Real gateway" means the dev cluster's OpenShell gateway,
 never a mock only, and every live row starts with the egress preflight
@@ -222,6 +228,22 @@ one small milestone ready for the owner to merge into `dev`.
 | 29.5 | **Distributed mode for the milestone skills.** `implement-milestone` across sandboxes with GitHub as the bus, an implementer loop with a fresh session per issue, rules for the changelog, reserved numbers and shared tables, the live-row lock as a cluster object, `.omp/RULES.md` amended. | A test milestone of two unrelated and two related issues runs end to end; the workstation mode still works. | Dry run. |
 | 29.6 | **Model profiles for free and paid implementers.** Profiles committed, the loop always starts with the seat's profile, the model configuration read-only for the agent. | A free seat resolves every role to a free model and stops on a model error instead of editing its configuration. | Dry run. |
 | 29.7 | **Orchestra bring-up and first autonomous milestone.** Five agents in the stable instance with exactly the access each role needs; one small milestone planned, implemented, reviewed and merged by the orchestra. | 24 hours with no agent losing access and no context carried from one issue to the next; the milestone's pull request into `dev` is ready. | Live. |
+| 29.8 | **dev-install: `helm_converge` and failed revisions (#323).** [infrastructure] The install scripts compare against the deployed revision, not the latest one, so a failed upgrade is never reported as `unchanged`. First in the milestone: 29.2 and the pilot's own deployments rely on it. | A failed latest revision triggers a converge; a healthy second run still prints `unchanged`. | Shell test suite. |
+
+### M30 — Credential and audit guards
+
+Independent of the session layer; to finish before M25. Three defects
+found during M18 and M21 on existing routes. Fixing them first gives the
+new Phase 5 routes and providers a correct pattern to copy.
+
+Gate: no credential or provider the console accepts can make an agent
+fail to start, and every committed write leaves its audit line.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 30.1 | **Audit line lost after a committed write (#275).** [audit, security] Two routes can commit and then fail before their audit line; close both in the way #263 did. | The step after the commit fails: same response, exactly one audit line. | Route tests. |
+| 30.2 | **Two relayed credentials sharing one variable (#343).** [credentials, security] The create guard refuses a variable already taken on the agent, through one function that later items extend (channel credential, token service). | The second credential is refused with a typed error naming the variable; nothing is written. | Route tests; real gateway. |
+| 30.3 | **Shared provider colliding with the platform provider (#342).** [credentials, security] Checked where the agent's harness is known, with a warning at registration. Needed before 25.4, which attaches shared providers to provisioned agents. | A colliding provider is refused with the typed error; a non-colliding one attaches and the agent starts. | Route tests; real gateway. |
 
 ### M22 — Session spikes and decisions
 
@@ -273,11 +295,13 @@ there after a reload.
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
 | 24.1 | **Chat view.** `apps/frontend/src/chat/`: a message list with streamed agent text, tool activity folded by default, a composer and a cancel control; an event-stream client that resumes; empty, connecting, waking and error states. PatternFly 6 only (ADR-013): evaluate the PatternFly ChatBot extension before writing custom components. | Both themes; keyboard and screen-reader paths; no message text in `localStorage`. | Vitest and browser verification in both themes. |
-| 24.2 | **Inline approvals.** One component for harness permission requests (23.6) and pending network rules (the data and routes behind `NetworkRequestsList.tsx`); the admin-ceiling states keep their meaning. | Approve, deny and timeout work in the chat; a rule blocked by policy cannot be approved by a non-admin. | Vitest; real gateway. |
+| 24.2 | **Inline approvals.** One component for harness permission requests (23.6) and pending network rules (the data and routes behind `NetworkRequestsList.tsx`); the admin-ceiling states keep their meaning. A proposal that comes from the policy advisor's API is shown as advisory (#393). | Approve, deny and timeout work in the chat; a rule blocked by policy cannot be approved by a non-admin. | Vitest; real gateway. |
 | 24.3 | **Agent page and presence.** `AgentPage.tsx` gains a Chat tab, the default when the harness declares `chat`; the Terminal tab is unchanged. `agents/presence/resolve.ts` gains a session tier that outranks the OSC and manifest tiers while a channel is connected; agent cards show it. | A status change is visible within a second of its event; terminal-only harnesses are unchanged. | Tests and browser. |
 | 24.4 | **Sessions list and history.** List, open and start sessions; history after a reload and from another browser; a shared user sees the same session (shared agents share the session — decision 3 in `overall-plan.md`). The retention job of D1. | A reload mid-turn resumes the stream with no gap and no duplicate. | Vitest; real gateway. |
 | 24.5 | **Live gate and stable step 0.7.0.** Gate rows on the dev cluster, then the stable step: an immutable tag, pinned console and harness images, the demonstration scenario played end to end (open an agent, talk, approve an action, reload, find the history), and a deployment left in place. | The stable step is deployed and the scenario passes on it. | Live. |
 | 24.6 | **Jukebox images for ccbox, qcbox, cxbox and ompbox at terminal parity.** [cross-service] Four images on the base of 23.9, terminal only, one harness at a time; the catalog pins them; no reference to `quay.io/guimou` remains. Independent of the session layer. | Each harness opens its terminal, answers through MaaS and reports presence as before on its new image. | Contract check in CI; one live row per harness. |
+| 24.7 | **ompbox tree-sitter grammars (#117).** In the ompbox image built here: Oh My Pi has its grammars without downloading at run time, and the natives directory stays non-writable by other users. | A syntax-aware tool works with no download attempt and no retry noise, also without a route to the grammar host. | Real gateway. |
+| 24.8 | **Frontend test leak (#274).** One test file leaks a real request after its cleanup; fix it before the chat tests are written. | The frontend suite prints no connection error; a deliberate leak still shows. | Vitest. |
 
 ### M25 — Offerings and delegated identity
 
@@ -332,6 +356,7 @@ from its offering file, gives it a file, and gets a report back.
 | 27.4 | **Save points without storage snapshots.** The agent's memory and self-written skills directory is a local git repository: each turn that changes it is a commit, the owner lists and reverts them; an optional remote. Export a directory of the home as an archive and import one, with the limits and path rules of 27.2. | A change the agent made to its memory is reverted; an agent's outputs are exported and imported into another agent; nothing needs a snapshot class or shared storage. | Unit and route tests; real gateway. |
 | 27.5 | **First non-coding offering: a data-analysis assistant.** An example offering in this repository on Hermes with the chat interface: a digest-pinned image, commit-pinned skills, no network opening, validated by a test. | A test user who is not a developer creates the agent from the offering file, drops a CSV file and receives a report with a chart, without a terminal. | Live. |
 | 27.6 | **Documentation, live gate and stable step 0.9.0.** | Gate rows recorded; the stable step is deployed and its scenario passes. | Docs gate; live. |
+| 27.7 | **Username lookup and display names (#135).** [auth, security] Share an agent by exact username; show names for principals the caller may already read, in the sharing form, the agent list, the chat's message author and the My agents home. Never a user directory. | Exact match only; an identifier the caller cannot read is not expanded; an ambiguous username never resolves silently. | Route matrix; both themes. |
 
 ### M28 — Scale out
 
@@ -345,6 +370,14 @@ the first features that build on the session layer.
 | 28.3 | **Usage metering.** Usage events rolled up by user, agent, harness and model, with the MaaS proxy as a second source where a harness reports nothing; an administration view. Budgets are a later decision. | Totals match a controlled run. | Tests; live. |
 | 28.5 | **First messaging channel: Telegram.** Spike S23 on identity and security, then a Telegram client of the session API limited to direct messages with the agent's owner, linked by a one-time code from the console. Two modes: notifications only (default, no conversation content) and full conversation (an administrator's choice). | Per the spike's verdict. | Live. |
 | 28.6 | **Documentation and stable step 0.10.0.** | The stable step is deployed and its scenario passes. | Docs gate; live. |
+
+### Tracked, not scheduled
+
+- **#393 — policy-advisor API proposals approve to an inert rule.** An
+  OpenShell 0.1.11 limit, filed upstream (ai-openshell/openshell#6212)
+  and documented in `deployment.md` § Policy advisor. There is no
+  console code to write. Re-test when the gateway is upgraded. Until
+  then item 24.2 shows such a proposal as advisory.
 
 ## Execution order and dependencies
 
@@ -371,8 +404,11 @@ are independent from the first day:
   them needs the session layer; 25.5 and 25.6 join it later.
 - **Images:** 23.9, then 24.6. Neither needs the session layer.
 
-M29 comes before all of them: 29.1 first, then 28.4; 29.2, 29.3, 29.4
-and 29.6 in parallel; 29.5 after 29.4; 29.7 last. Until the orchestra
+M29 comes before all of them: 29.1 and 29.8 first, then 28.4 and 29.2;
+29.3, 29.4 and 29.6 in parallel; 29.5 after 29.4; 29.7 last. M30 is a
+fourth independent track: 30.1 and 30.2 in parallel, then 30.3, all
+before 25.4. It suits the workstation agent that has just finished M21,
+since it continues the same work on credential guards. Until the orchestra
 runs, the work is done from the owner's workstation as before.
 
 - M25 and M26 both need only M24 for their session-dependent items, so
@@ -416,7 +452,7 @@ still holds).
 - **Image cadence.** Session host builds must reach the harness images
   before the console can rely on a new frame; the channel hello carries
   a protocol version so an older host is refused with a clear error.
-- **Team capacity.** Eight milestones is a long phase. M22 to M24 alone
+- **Team capacity.** Nine milestones is a long phase. M22 to M24 alone
   deliver a usable chat for developers; each later milestone stands on
   its own. The orchestra widens the work only where the dependency
   graph allows: five items can start at once, then two or three at a
