@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# lib/ops.sh — the `profiles` step and the `status` check used by
-# `verify` (#118), plus the one-off `orphans` sweep (#176) and the
-# `credential-profiles` converge (#191; neither is ever called by
+# lib/ops.sh — the `profiles` and `settings` steps and the `status` check
+# used by `verify` (#118, #112), plus the one-off `orphans` sweep (#176)
+# and the `credential-profiles` converge (#191; neither is ever called by
 # `install.sh` or `verify`). Each shells out to the backend's own ops CLI
 # inside the console pod (`node apps/backend/dist/ops/cli.js
-# <profiles|status|orphans|credential-profiles>`, built in parallel by
-# #115's workflow) — this script never talks to the gateway directly and
-# never prints a profile body, config value or env (the CLI's own
-# contract; we only relay its stdout). #80 (ADR-014 amended): the
-# `templates` step is gone — every agent sandbox is created inline
+# <orphans|credential-profiles|settings|profiles|status>`, built in
+# parallel by #115's workflow) — this script never talks to the gateway
+# directly and never prints a profile body, config value or env (the
+# CLI's own contract; we only relay its stdout). #80 (ADR-014 amended):
+# the `templates` step is gone — every agent sandbox is created inline
 # (`agents/runtime.ts`), so there is nothing left to seed.
 
 ops_exec() {
@@ -57,6 +57,19 @@ profile_bundle() {
         then (.endpoints |= map(if .host == $h then (.host = $ph | .path = "/maas/v1/**") else . end))
         else . end'
   done | jq -s .
+}
+
+# #112 — converge the gateway-global policy-advisor settings
+# (`agent_policy_proposals_enabled=true`, `proposal_approval_mode=manual`)
+# through the console pod's service credential. Ids/counts/revision only;
+# residual drift exits 1. P1 (2026-12-03) proved the service principal may
+# perform the global write, so this step CONVERGES. The read-only fallback
+# for a deployment whose principal is refused is `settings --check` (no
+# write, exit 1 on drift), documented in deployment.md § 9 — deliberately
+# not wired here (ship exactly one branch).
+step_settings() {
+  log "==> step: settings"
+  ops_exec settings
 }
 
 step_profiles() {

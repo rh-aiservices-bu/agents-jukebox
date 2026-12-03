@@ -8,6 +8,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- feat(dev-install): converge the gateway-global policy-advisor settings
+  (#112, M21). A new `settings` step (after `console`, before `profiles`)
+  runs an ids-only `ops settings` command inside the console pod: it reads
+  `agent_policy_proposals_enabled` and `proposal_approval_mode` through the
+  gateway facade, writes only missing/drifted values globally (`true` /
+  `manual`; no sandbox scope, no chart key, no UI/API toggle, no other
+  approval mode), reads back, and exits 1 on residual drift; `settings
+  --check` is the read-only mode. A second run prints `unchanged` with an
+  equal settings revision (the ADR-014 twice test). The Administration
+  advisor card now states the 0.1.11 truth: proposals are drafted and
+  held for manual approval, and the in-sandbox guide is not installed on
+  this gateway (#335, upstream #3698).
+
 ### Fixed
 
 - fix(credentials): reject a relayed credential whose env var the agent

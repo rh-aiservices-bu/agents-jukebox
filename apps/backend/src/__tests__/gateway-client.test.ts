@@ -778,6 +778,207 @@ describe('#86 updateNetworkPolicy (raw updateConfig rework, #181)', () => {
   });
 });
 
+// #112 — the gateway-global advisor settings: `client.raw.getGatewayConfig`
+// (platform family, P1) filtered to the requested keys and mapped
+// bool/string/unset/other OUTSIDE the fromConnect try, and
+// `client.raw.updateConfig` in the settings-only global shape (nested
+// `settingValue.value` oneof, `global: true`, UUID requestId, no workspace
+// scope/sandbox/policy).
+describe('#112 gateway settings (global GetGatewayConfig/UpdateConfig)', () => {
+  interface RawReadResponse {
+    settings: Record<string, unknown>;
+    settingsRevision: bigint;
+  }
+
+  const READ_SETTINGS: Record<string, unknown> = {
+    agent_policy_proposals_enabled: { value: { case: 'boolValue', value: true } },
+    proposal_approval_mode: { value: { case: 'stringValue', value: 'manual' } },
+    ocsf_schema_version: { value: {} },
+    some_int: { value: { case: 'intValue', value: 7n } },
+    ocsf_json_enabled: { value: { case: 'boolValue', value: false } },
+  };
+  const REQUESTED = ['agent_policy_proposals_enabled', 'proposal_approval_mode'] as const;
+
+  function readResponse(): RawReadResponse {
+    return { settings: { ...READ_SETTINGS }, settingsRevision: 9n };
+  }
+
+  it('reads only the requested keys and maps bool/string', async () => {
+    const getGatewayConfig = vi.fn().mockResolvedValue(readResponse());
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { getGatewayConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.getGatewaySettings(REQUESTED);
+
+    expect(result.settings).toEqual({
+      agent_policy_proposals_enabled: { kind: 'bool', value: true },
+      proposal_approval_mode: { kind: 'string', value: 'manual' },
+    });
+    expect(result.settings).not.toHaveProperty('ocsf_json_enabled');
+    expect(result.settings).not.toHaveProperty('ocsf_schema_version');
+    expect(result.settings).not.toHaveProperty('some_int');
+    expect(result.settingsRevision).toBe('9');
+  });
+
+  it('maps an empty oneof as unset, an integer as other and omits an absent key', async () => {
+    const getGatewayConfig = vi.fn().mockResolvedValue({
+      settings: {
+        agent_policy_proposals_enabled: { value: {} },
+        proposal_approval_mode: { value: { case: 'intValue', value: 7n } },
+      },
+      settingsRevision: 9n,
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { getGatewayConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const both = await gateway.getGatewaySettings(REQUESTED);
+    expect(both.settings).toEqual({
+      agent_policy_proposals_enabled: { kind: 'unset' },
+      proposal_approval_mode: { kind: 'other' },
+    });
+
+    getGatewayConfig.mockResolvedValue({
+      settings: { agent_policy_proposals_enabled: { value: { case: 'boolValue', value: true } } },
+      settingsRevision: 9n,
+    });
+    const oneAbsent = await gateway.getGatewaySettings(REQUESTED);
+    expect(oneAbsent.settings).toEqual({
+      agent_policy_proposals_enabled: { kind: 'bool', value: true },
+    });
+    expect(oneAbsent.settings).not.toHaveProperty('proposal_approval_mode');
+  });
+
+  it('pins the platform raw family (P1), not client.sandbox.raw', async () => {
+    const getGatewayConfig = vi.fn().mockResolvedValue(readResponse());
+    const sandboxGet = vi.fn().mockResolvedValue(readResponse());
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { getGatewayConfig },
+      sandbox: { raw: { getGatewayConfig: sandboxGet } },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.getGatewaySettings(['proposal_approval_mode']);
+
+    expect(getGatewayConfig).toHaveBeenCalledTimes(1);
+    expect(sandboxGet).not.toHaveBeenCalled();
+  });
+
+  it('forwards the per-call timeout', async () => {
+    const getGatewayConfig = vi.fn().mockResolvedValue(readResponse());
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { getGatewayConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    await gateway.getGatewaySettings(['proposal_approval_mode']);
+
+    expect(getGatewayConfig).toHaveBeenCalledWith({}, { timeoutMs: 15_000 });
+  });
+
+  it('an SdkError from getGatewayConfig propagates unchanged', async () => {
+    const refusal = new SdkError('rpc', 'gateway read denied');
+    const getGatewayConfig = vi.fn().mockRejectedValue(refusal);
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { getGatewayConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .getGatewaySettings(['proposal_approval_mode'])
+      .catch((err: unknown) => err);
+    expect(caught).toBe(refusal);
+    expect(errorCode(caught)).toBe('rpc');
+  });
+
+  it('a read deadline abort is NOT marked outcome-uncertain', async () => {
+    const getGatewayConfig = vi
+      .fn()
+      .mockRejectedValue(new SdkError('canceled', 'the operation timed out'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { getGatewayConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .getGatewaySettings(['proposal_approval_mode'])
+      .catch((err: unknown) => err);
+    expect(caught).toMatchObject({ code: 'canceled' });
+  });
+
+  it('bool write sends exactly the settings-only global shape', async () => {
+    const updateConfig = vi.fn().mockResolvedValue({ settingsRevision: 10n });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.setGatewaySetting('agent_policy_proposals_enabled', {
+      kind: 'bool',
+      value: true,
+    });
+
+    expect(updateConfig).toHaveBeenCalledTimes(1);
+    const [req, opts] = updateConfig.mock.calls[0] as [
+      Record<string, unknown>,
+      { timeoutMs: number },
+    ];
+    expect(req).toEqual({
+      settingKey: 'agent_policy_proposals_enabled',
+      settingValue: { value: { case: 'boolValue', value: true } },
+      global: true,
+      requestId: expect.any(String) as unknown,
+    });
+    expect(req.requestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(Object.keys(req).sort()).toEqual(['global', 'requestId', 'settingKey', 'settingValue']);
+    expect(req).not.toHaveProperty('workspaceScope');
+    expect(req).not.toHaveProperty('sandbox');
+    expect(req).not.toHaveProperty('policy');
+    expect(req).not.toHaveProperty('mergeOperations');
+    expect(opts).toEqual({ timeoutMs: 15_000 });
+    expect(result).toEqual({ settingsRevision: '10' });
+  });
+
+  it('string write uses stringValue with global scope', async () => {
+    const updateConfig = vi.fn().mockResolvedValue({ settingsRevision: 11n });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const result = await gateway.setGatewaySetting('proposal_approval_mode', {
+      kind: 'string',
+      value: 'manual',
+    });
+
+    const [req] = updateConfig.mock.calls[0] as [Record<string, unknown>];
+    expect(req.settingKey).toBe('proposal_approval_mode');
+    expect(req.settingValue).toEqual({ value: { case: 'stringValue', value: 'manual' } });
+    expect(req.global).toBe(true);
+    expect(result).toEqual({ settingsRevision: '11' });
+  });
+
+  it('a gateway rejection maps to SdkError with errorCode discernible (the 403 shape)', async () => {
+    // A 403 over the wire is Code.PermissionDenied, which `fromConnect`
+    // classifies as `auth` (SDK errors.js) — the code the ops CLI's catch
+    // would see for the documented STOP.
+    const updateConfig = vi.fn().mockRejectedValue(new SdkError('auth', 'permission denied'));
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { updateConfig },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const caught = await gateway
+      .setGatewaySetting('agent_policy_proposals_enabled', { kind: 'bool', value: true })
+      .catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(SdkError);
+    expect(errorCode(caught)).toBe('auth');
+  });
+});
+
 // #181 — per-call deadlines: getSandbox forwards timeoutMs; a mutating
 // abort is marked outcome-uncertain WITHOUT the bump-once retry; a read
 // abort keeps today's classification; the bumped retry carries the same

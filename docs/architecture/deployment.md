@@ -788,6 +788,11 @@ Credentialed shared-provider hosts additionally need an inspected (L7)
 or explicitly uninspected rule at the gateway — see
 [§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
 
+The policy advisor's two settings are **not** chart values —
+`gatewayConfig` has no key for them and this step seeds neither. The
+gateway-global [`settings`](#9-gateway-settings--settings) step (§ 9)
+owns them once the console is up.
+
 ### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
 
 **Status (2026-12-01): fixed upstream in `v0.1.11`, probed PASS on this
@@ -1054,7 +1059,80 @@ recreating these objects is an admin cluster-scoped action (the
 cluster-admin grant in § Prerequisites); a namespace `admin` cannot do
 it.
 
-### 9. Providers (user-only, never scripted)
+### 9. Gateway settings — `settings`
+
+Converges the two gateway-global policy-advisor settings through the
+console pod's own ops CLI — the same service-credential path as
+`profiles`/`verify`; the recipe never talks to the gateway's SDK
+directly (invariant 4):
+
+| Key | Desired value | Scope |
+|---|---|---|
+| `agent_policy_proposals_enabled` | `true` | gateway-global |
+| `proposal_approval_mode` | `manual` | gateway-global |
+
+The step reads both keys (`GetGatewayConfig`), writes only the
+missing/drifted ones as a settings-only `UpdateConfig` with
+`global: true` (no workspace scope, no sandbox, no policy), and reads
+back. The enablement relies on gateway-global scope: a sandbox's
+effective settings resolve both keys from the global scope
+(`openshell settings get <sandbox>` printed both as `(global)` in the
+0.1.11 re-probe of #283, 2026-12-02), and the console writes only that
+scope — nothing in the repo writes either key at sandbox scope (no
+create spec, chart key, route or ops path). That absence, not a probed
+precedence rule, is what the console relies on; a future sandbox-scope
+writer would need its own probe before any resolution order is claimed.
+No other setting is written. There is no chart `gatewayConfig` key and no
+agent-create field for either value — this step is the only enablement
+path. The step runs after `console` (the command execs inside that
+Deployment as its service principal) and before `profiles`/`verify`.
+
+Output is key names, counts and the settings revision — never a value:
+
+```text
+settings: updated 2 (2/2 in sync) revision 8->10
+  updated: agent_policy_proposals_enabled
+  updated: proposal_approval_mode
+```
+
+A second run with nothing to do prints
+`settings: unchanged (2/2 in sync) revision 10` and issues no write; the
+revision is equal before and after (the ADR-014 twice test). Residual
+drift after a write prints `settings: drifted (N/2 in sync) revision <R>`
+and exits 1. The read-only mode never writes and exits 1 on drift:
+
+```text
+settings: in sync (2/2) revision 10
+settings: drifted (1/2 in sync) revision 10
+  drifted: proposal_approval_mode
+```
+
+The step requires OpenShell 0.1.11. Nothing skips it automatically: on
+a 0.1.5 rollback the runbook excludes `settings` from the run, because
+the step's behaviour on 0.1.5 is not proven — S11 recorded both setting
+keys as real on 0.1.5 while the in-sandbox surface was absent, so the
+step must not be described as failing loudly; a failed RPC would abort
+the run through `set -e` (see the sandbox-egress known-limit note in § 3
+for the section format). The in-sandbox **guide files** are a separate,
+still-open limitation (#335); this step does not install them and the
+copy in Administration says so.
+
+The console service principal is authorized for the gateway-global write
+on 0.1.11 (probed 2026-12-03, issue #112 P1: `settingsRevision` 8 → 9 →
+10). If a deployment answers `403`, do not broaden the service
+credential: run the owner command and switch the step to the read-only
+check.
+
+```sh
+openshell settings set --global --key agent_policy_proposals_enabled --value true --yes
+openshell settings set --global --key proposal_approval_mode --value manual --yes
+openshell settings get --global
+
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js settings --check
+```
+
+### 10. Providers (user-only, never scripted)
 
 Provider credentials are never created, read or relayed by
 `install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
@@ -1065,7 +1143,7 @@ provider and the five MaaS providers. Neither of the remaining steps
 runs straight through them and prints this pointer only at the very
 end, as a reminder.
 
-### 10. Provider profiles — `profiles`
+### 11. Provider profiles — `profiles`
 
 Converges the six platform provider profiles
 (`infra/openshell/profiles/*.yaml`, MaaS host substituted from
@@ -1074,7 +1152,7 @@ Converges the six platform provider profiles
 console pod holds the service credential (invariant 4). See
 [§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump).
 
-### 11. Verify — `verify`
+### 12. Verify — `verify`
 
 Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
@@ -1698,7 +1776,7 @@ An OIDC-mode gateway rejects mTLS-only calls (see the keycloak doc
 ## Fresh-namespace walk-through
 
 Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
-`./infra/dev-install/install.sh all`, then the providers (step 9), then
+`./infra/dev-install/install.sh all`, then the providers (step 10), then
 its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,

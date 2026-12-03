@@ -252,15 +252,20 @@ When the harness tries a host it was not given, the gateway drafts a
 pending rule (binary, host, port, prover risk findings) and the console
 shows it beside the typed allowlist for the owner or an admin to approve
 or reject within the admin's ceiling; an approved chunk becomes
-a live rule without a restart (S11, 2026-11-02, gateway 0.1.5 — network
-changes apply live, established connections survive a removal; not
-re-probed on 0.1.10). **On 0.1.10 neither source produces a chunk**
-(2026-11-28, #283): the advisor's in-sandbox surface (skills file +
-`policy.local` routes) never appears even with the global settings
-enabled and the gateway restarted, and a denied egress attempt drafts
-nothing — the approve path has no live input, which blocks #112 and
-issue #249. The advisor's approval mode is manual and nothing is ever
-auto-approved. Harnesses
+a live rule without a restart (S11, 2026-11-02, gateway 0.1.5: network
+changes apply live and established connections survive a removal; the
+live-apply half re-probed on 0.1.11, #249 live rows). **On 0.1.11 the
+advisor works**: inside a console-created agent sandbox `policy.local`
+answers `GET /v1/policy/current` 200, a plain `POST /v1/proposals` lands
+as a pending L4 chunk carrying the agent's justification, and a denied
+egress drafts a pending L4 chunk —
+`manual` approval holds every one until a user decides (probe
+2026-12-03, #112). The install `settings` step enables the advisor
+gateway-wide and pins `proposal_approval_mode=manual`, so no sandbox can
+disable it or change the mode, and nothing is ever auto-approved. The
+in-sandbox guide files (`/etc/openshell/skills/…`, `/AGENTS.md`) are not
+installed on this gateway in any mode (upstream #3698) — tracked as #335.
+Harnesses
 that serve a web UI can be exposed through the gateway and opened from
 the console at `/apps/<agentId>/` behind the Keycloak session (spike S12
 settled on the console reverse-proxy; § Console authentication). The
@@ -826,13 +831,16 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 
 ## Deployment topology
 
-- OpenShell gateway via Helm (0.1.10): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
+- OpenShell gateway via Helm (0.1.11): `compute_driver = "kubernetes"`, `allow_driver_config = true`,
   resource admission on, OIDC
   mode with Keycloak as issuer (ADR-007); the console talks to it with a
   service credential (client credentials) over mTLS gRPC on 8080. The
-  policy-advisor settings default off and the in-sandbox advisor surface
-  is absent on 0.1.10 even when enabled (#283 — not part of the deployed
-  topology).
+  policy-advisor settings default off; the install `settings` step
+  enables `agent_policy_proposals_enabled` globally and pins
+  `proposal_approval_mode=manual` before profiles/verify, so every
+  proposal waits for a user decision and no sandbox can override the
+  scope. The in-sandbox guide files are absent on 0.1.11 (#335, upstream
+  #3698), though `policy.local` answers inside a console-created sandbox.
 - Agent Sandbox controller (upstream v1.0.6; the Red Hat build of Agent
   Sandbox on OpenShift AI is the recorded alternative, `deployment.md`)
   installed once per cluster; OVN-Kubernetes enforces `NetworkPolicy`
