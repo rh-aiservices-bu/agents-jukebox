@@ -1022,10 +1022,13 @@ native credential names (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
 provider already supplies that name** — such a credential could never
 attach. The create answers `400 credential_env_var_conflict` naming the
 variable and the conflicting platform provider (for ccbox the refused name
-is `ANTHROPIC_AUTH_TOKEN`). `ANTHROPIC_API_KEY` passes this check but is
-**not** a working ccbox alternative: Claude Code presents it as
-`x-api-key` over the platform provider's bearer token, so the turn fails
-(#394; use a non-native variable name the harness config references).
+is `ANTHROPIC_AUTH_TOKEN`). The ccbox harness also consumes
+`ANTHROPIC_API_KEY` itself — Claude Code presents it as `x-api-key`, which
+overrides the platform provider's bearer token — so that name is refused
+with the same code and a message naming the harness behaviour (#394; the
+`HARNESS_CONSUMED_ENV` row in the same module). Choose a name the harness
+does not consume, for example `MY_MAAS_KEY`, and reference it from the
+tool's own configuration.
 The env-key authority is the committed table
 `HARNESS_PLATFORM_ENV` (`packages/shared/src/harness-credentials.ts`),
 pinned to `infra/openshell/profiles/*.yaml` by
@@ -1093,11 +1096,12 @@ blocklisted host is refused even under an open `['*']` ceiling, #91 deny
 precedence; no row is inserted, no provider created, no value
 registered); 502 `credential_env_check_unavailable` (the agent harness's
 platform profile could not be read before any row, secret registration or
-provider write — fail-closed, retry); 400 `credential_env_var_conflict`
+provider — fail-closed, retry); 400 `credential_env_var_conflict`
 (the `envVar` is already supplied by the agent harness's platform
-provider — the body names the variable and the provider, never a value;
-checked after the ceiling/hosts refusals and before the name/limit insert
-checks); 502 `credential_ceiling_unavailable` (the ceiling read
+provider, or is consumed by the harness's own auth path — #394 — the body
+names the variable and, for a provider collision, the provider, never a
+value; checked after the ceiling/hosts refusals and before the name/limit
+insert checks); 502 `credential_ceiling_unavailable` (the ceiling read
 failed before any row or gateway call — fail-closed, never a silently
 unvetted 201); 409 `credential_name_taken` (the per-agent
 label unique); 409 `credential_limit_reached` (the per-agent count cap,

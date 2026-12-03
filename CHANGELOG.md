@@ -46,6 +46,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(credentials): refuse a relayed credential whose env var the ccbox
+  harness consumes for its own auth path (#394, M21).
+  `POST /api/agents/:id/credentials` answers the same typed
+  `400 credential_env_var_conflict` for `ANTHROPIC_API_KEY` on ccbox —
+  Claude Code presents it as `x-api-key`, overriding the platform
+  provider's bearer `ANTHROPIC_AUTH_TOKEN` and failing the turn — with a
+  message naming the harness behaviour, before any row, secret registration
+  or provider write. The new `HARNESS_CONSUMED_ENV` table is harness
+  behaviour, not a profile declaration, so it is not YAML-pinned; the check
+  keeps the #334 ordering, the fail-closed profile read and the
+  empty-`LAUNCH_PROVIDER_<HARNESS>` skip. A row created before this guard
+  is not auto-detected: its turn fails with the model provider's `403`, and
+  the remedy is delete + recreate with a non-consumed name. No new error
+  code, no frontend change; shared providers remain #342.
+- docs(advisor): record that approving an **API proposal** merges an inert
+  rule (no `binaries`/`any_binary`; upstream
+  ai-openshell/openshell#6212) while denial drafts take effect (#393, M21).
+  The `deployment.md` known-limit note and the Administration copy say so.
 - fix(credentials): reject a relayed credential whose env var the agent
   harness's platform provider already supplies (#334, M21).
   `POST /api/agents/:id/credentials` answers a typed

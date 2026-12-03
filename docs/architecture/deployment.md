@@ -804,7 +804,16 @@ only the in-sandbox guide is missing, and no configuration closes it.
   host:port draft chunks with `enforcement: UNSPECIFIED`, which
   `proposal_approval_mode=manual` holds for review
   ([ADR-012 § Amendment 2026-12-02](adrs/ADR-012-credential-relay-and-curated-exposure.md#amendment-2026-12-02--one-correlated-approvability-exception-an-l4-plain-hostport-draft-may-carry-enforcement-unspecified-249),
-  #249).
+  #249). Approving a **denial draft** in the console merges its rule and the
+  host becomes reachable after the supervisor poll; rejecting it leaves the
+  host denied.
+- **API proposals are advisory (upstream
+  [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212)).**
+  A proposal submitted through `POST http://policy.local/v1/proposals` lands
+  as a pending chunk, but it carries no requesting binary, so approving it
+  merges a rule with neither `binaries` nor `any_binary` and the host stays
+  denied. Denied egress (the denial-draft path above) is the effective way to
+  ask for a host until upstream fixes the chunk shape.
 - **Does not work:** `/etc/openshell/skills/policy_advisor.md`,
   `/etc/openshell/skills/policy-advisor/SKILL.md` and `/AGENTS.md` are
   absent both on create with `agent_policy_proposals_enabled=true` and
@@ -1469,6 +1478,21 @@ platform-profile list before the row insert; an unreadable list fails
 closed (`502 credential_env_check_unavailable`, retry, nothing written),
 and an empty `LAUNCH_PROVIDER_<HARNESS>` disables both the check and the
 read (no platform provider is attached).
+
+Harness-consumed names (#394): the same guard has a second source that is
+harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in
+the same module. For ccbox it is `ANTHROPIC_API_KEY`, which Claude Code
+presents as `x-api-key` and which overrides the platform provider's bearer
+`ANTHROPIC_AUTH_TOKEN`; the create refuses it with the same `400
+credential_env_var_conflict` and a message naming the harness behaviour,
+under the same ordering (after the profile read, before any row, secret
+registration or provider write) and the same fail-closed read. It is
+deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
+before this guard is not auto-detected at runtime: its turn fails with the
+model provider's `403 ... Credential is not authorized for this request
+endpoint`, and the remedy is delete + recreate with a name the harness does
+not consume — there is no typed runtime path for that row. Shared
+providers remain #342.
 
 Residual: the console cannot read a live provider instance's credential
 env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a

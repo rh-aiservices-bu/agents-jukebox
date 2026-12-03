@@ -540,7 +540,7 @@ describe('POST duplicate name', () => {
   });
 });
 
-describe('POST platform-env collision guard (#334)', () => {
+describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
   it('ccbox ANTHROPIC_AUTH_TOKEN -> 400 credential_env_var_conflict naming the variable and provider, nothing written', async () => {
     const logs = captureStream();
     const guarded = await setup({ logger: true, logStream: logs.stream });
@@ -558,6 +558,9 @@ describe('POST platform-env collision guard (#334)', () => {
       const message = res.json().error.message as string;
       expect(message).toContain('ANTHROPIC_AUTH_TOKEN');
       expect(message).toContain(DEFAULT_PROVIDERS.ccbox);
+      expect(message).toBe(
+        `ANTHROPIC_AUTH_TOKEN is already provided by the platform provider ${DEFAULT_PROVIDERS.ccbox}; choose a different environment variable name`,
+      );
       expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
       expect(logs.text()).not.toContain(SENTINEL_VALUE);
       expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
@@ -572,25 +575,34 @@ describe('POST platform-env collision guard (#334)', () => {
     }
   });
 
-  it('a non-colliding native name (ANTHROPIC_API_KEY on ccbox) -> 201 and list -> import -> create', async () => {
-    const res = await withSession(
-      ctx.app,
-      OWNER,
-    )({
-      method: 'POST',
-      url: credUrl(ctx.agentA),
-      payload: { ...VALID_BODY, envVar: 'ANTHROPIC_API_KEY' },
-    });
-    expect(res.statusCode).toBe(201);
-    expect(res.json().envVar).toBe('ANTHROPIC_API_KEY');
-    expect(ctx.gateway.creates[0]?.credentials).toEqual({
-      ANTHROPIC_API_KEY: SENTINEL_VALUE,
-    });
-    expect(ctx.gateway.calls.map((c) => c.op)).toEqual([
-      'listPlatformProfiles',
-      'importPlatformProfiles',
-      'createProvider',
-    ]);
+  it('ccbox ANTHROPIC_API_KEY -> 400 naming the harness behaviour, nothing written', async () => {
+    const logs = captureStream();
+    const guarded = await setup({ logger: true, logStream: logs.stream });
+    try {
+      const res = await withSession(
+        guarded.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(guarded.agentA),
+        payload: { ...VALID_BODY, envVar: 'ANTHROPIC_API_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        "ANTHROPIC_API_KEY is consumed by the ccbox harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name",
+      );
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+      expect(logs.text()).not.toContain(SENTINEL_VALUE);
+      expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
+      expect(guarded.gateway.imports).toEqual([]);
+      expect(guarded.gateway.creates).toEqual([]);
+      expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+      const config = await guarded.store.getConfig(guarded.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await guarded.app.close();
+    }
   });
 
   it('an empty platform provider skips the check and the profile read', async () => {
@@ -611,6 +623,33 @@ describe('POST platform-env collision guard (#334)', () => {
         'importPlatformProfiles',
         'createProvider',
       ]);
+    } finally {
+      await skipped.app.close();
+    }
+  });
+
+  it("an empty platform provider accepts the user's own ANTHROPIC_API_KEY (201, no profile read)", async () => {
+    const skipped = await setup({
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      const res = await withSession(
+        skipped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(skipped.agentA),
+        payload: { ...VALID_BODY, envVar: 'ANTHROPIC_API_KEY' },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json().envVar).toBe('ANTHROPIC_API_KEY');
+      expect(skipped.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+      ]);
+      expect(skipped.gateway.creates[0]?.credentials).toEqual({
+        ANTHROPIC_API_KEY: SENTINEL_VALUE,
+      });
     } finally {
       await skipped.app.close();
     }
@@ -684,6 +723,51 @@ describe('POST platform-env collision guard (#334)', () => {
     }
   });
 
+  it('a live profile that also declares the named var still answers the harness sentence', async () => {
+    const precedence = await setup();
+    try {
+      precedence.gateway.liveProfiles.push({
+        id: DEFAULT_PROVIDERS.ccbox,
+        displayName: 'live ccbox',
+        description: '',
+        category: ProviderProfileCategory.INFERENCE,
+        credentials: [
+          {
+            name: 'native',
+            description: '',
+            envVars: ['ANTHROPIC_API_KEY'],
+            required: true,
+            authStyle: 'bearer',
+            headerName: 'authorization',
+            queryParam: '',
+            pathTemplate: '',
+          },
+        ],
+        endpoints: [],
+        binaries: [],
+        inferenceCapable: true,
+        discovery: { credentials: [] },
+        resourceVersion: 1n,
+      });
+      const res = await withSession(
+        precedence.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(precedence.agentA),
+        payload: { ...VALID_BODY, envVar: 'ANTHROPIC_API_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        "ANTHROPIC_API_KEY is consumed by the ccbox harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name",
+      );
+      expect(await precedence.credStore.list(precedence.agentA.id)).toEqual([]);
+    } finally {
+      await precedence.app.close();
+    }
+  });
+
   it('a custom provider name still uses the harness table (no special case)', async () => {
     const custom = await setup({
       platformProviders: { ...DEFAULT_PROVIDERS, ccbox: 'custom-ccbox-provider' },
@@ -704,6 +788,25 @@ describe('POST platform-env collision guard (#334)', () => {
     } finally {
       await custom.app.close();
     }
+  });
+
+  it('an unlisted name on ccbox still creates (201, list -> import -> create)', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, envVar: 'MY_MAAS_KEY' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().envVar).toBe('MY_MAAS_KEY');
+    expect(ctx.gateway.calls.map((c) => c.op)).toEqual([
+      'listPlatformProfiles',
+      'importPlatformProfiles',
+      'createProvider',
+    ]);
+    expect(ctx.gateway.creates[0]?.credentials).toEqual({ MY_MAAS_KEY: SENTINEL_VALUE });
   });
 });
 

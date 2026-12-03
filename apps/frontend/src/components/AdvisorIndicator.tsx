@@ -41,8 +41,10 @@ export function AdvisorIndicator() {
         </Content>
         <Content component={ContentVariants.small}>
           Proposals appear in each agent&apos;s pending network requests with the agent&apos;s
-          justification and stay pending until a user approves or rejects them. The in-sandbox
-          advisor guide is not installed on this gateway (issue{' '}
+          justification and stay pending until a user approves or rejects them. Approving a denial
+          draft is what opens a host; a proposal sent through the in-sandbox API is recorded but
+          does not take effect yet (upstream ai-openshell/openshell#6212). The in-sandbox advisor
+          guide is not installed on this gateway (issue{' '}
           <Content
             component={ContentVariants.a}
             href="https://github.com/rh-aiservices-bu/agents-jukebox/issues/335"
