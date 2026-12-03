@@ -44,6 +44,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- docs(advisor): record that approving an **API proposal** merges an inert
+  rule (no `binaries`/`any_binary`; upstream
+  ai-openshell/openshell#6212) while denial drafts take effect (#393, M21).
+  The `deployment.md` known-limit note and the Administration copy say so.
 - fix(credentials): reject a relayed credential whose env var the agent
   harness's platform provider already supplies (#334, M21).
   `POST /api/agents/:id/credentials` answers a typed

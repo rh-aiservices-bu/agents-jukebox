@@ -16,6 +16,8 @@ describe('AdvisorIndicator', () => {
       screen.getByText(/the advisor gives an agent no way to approve its own request/),
     ).toBeInTheDocument();
     expect(screen.getByText(/not installed on this gateway/)).toBeInTheDocument();
+    expect(screen.getByText(/does not take effect yet/)).toBeInTheDocument();
+    expect(screen.getByText(/#6212/)).toBeInTheDocument();
   });
 
   it('links issue #335 with the issue URL', () => {

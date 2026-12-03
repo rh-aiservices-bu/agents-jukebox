@@ -82,7 +82,9 @@ Not proved — two open bugs are attached to M21:
 
 - **#393** — approving an **API-proposal** draft merges an inert rule
   (no binaries/`any_binary`; `ApproveDraftChunk` carries no payload).
-  Only denial drafts approve today.
+  Only denial drafts approve today; documented in `deployment.md` and the
+  Administration copy, filed upstream as
+  [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212).
 - **#394** — `ANTHROPIC_API_KEY` is the documented ccbox alternative but
   is accepted at create (201) and then breaks the turn: Claude Code
   sends it as `x-api-key` over the platform provider's bearer token.
