@@ -11,16 +11,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 ### Added
 
 - docs: the target architecture, or north star
-  (`docs/architecture/target-architecture.md`), and the proposed Phase 5
-  plan, M22–M28 (`docs/project/plans/phase-5.md`) — the move from a
-  terminal console to an agent session platform: a session layer with a
-  chat interface, provisioning from Record Store offerings with delegated
-  identity, and a declarative lifecycle. Both documents are proposals:
-  the plan is mirrored to GitHub as milestones M22 to M28 with one issue
-  per item (#345 to #391, and the existing #271), and nothing is approved
-  for execution. Indexed from
+  (`docs/architecture/target-architecture.md`), and the Phase 5 plan,
+  M22–M29 (`docs/project/plans/phase-5.md`) — the move from a terminal
+  console to an agent session platform: a session layer with a chat
+  interface, provisioning from an offering document with delegated
+  identity, a declarative lifecycle, harness images built in this
+  repository, and a team of coding agents running on Jukebox itself. The
+  plan was revised with the owner on 2026-12-03, records his decisions,
+  and is mirrored to GitHub as milestones M22 to M29 with one issue per
+  item (#345 to #391, #397 to #405, and the existing #271). Indexed from
   `AGENTS.md`, `docs/README.md` and `docs/project/overall-plan.md`.
-
 - feat(dev-install): converge the gateway-global policy-advisor settings
   (#112, M21). A new `settings` step (after `console`, before `profiles`)
   runs an ids-only `ops settings` command inside the console pod: it reads

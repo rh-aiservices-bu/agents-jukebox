@@ -1,31 +1,38 @@
 # Phase 5 plan — Agent session platform
 
-Status: **proposed 2026-12-03 — mirrored to GitHub the same day, not yet
-revised with the owner.** Milestones M22 to M28 and one issue per item
-exist; nothing here is approved for execution. Every issue carries a
-spec comment in the work-item format, with open questions, and none has
-a `pipeline/*` label: `plan-milestone` settles the open questions and
-the pipeline with the owner, milestone by milestone, before work starts.
-A change to scope is made here first, then in the issues.
+Status: **revised with the owner on 2026-12-03 and mirrored to GitHub.**
+The owner settled the open decisions that day (see
+[Decisions](#decisions)). Milestones M22 to M29 and one issue per item
+exist, and each issue carries a spec comment revised to match, plus a
+decision comment where a decision applies. No `pipeline/*` label is
+applied yet: `plan-milestone` agrees the pipeline with the owner when a
+milestone starts and settles the technical questions the specs still
+list. A change to scope is made here first, then in the issues.
 
 Numbering: M21 was already taken by *Policy advisor delivery &
 credential guards* when this plan was mirrored, so Phase 5 starts at
 M22. The first revision of this file numbered the same milestones M21 to
 M27 and their items 21.x to 27.x; add one to read an older reference.
+M29 was added on 2026-12-03 and **runs first**: a milestone's number is
+its name, not its place in the order (see
+[Execution order](#execution-order-and-dependencies)).
 
 | Milestone | Item and issue |
 |---|---|
-| M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348, 22.5 #349, 22.6 #350 |
-| M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358 |
-| M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363 |
+| M29 | 29.1 #399, 28.4 #389, 29.2 #400, 29.3 #401, 29.4 #402, 29.5 #403, 29.6 #404, 29.7 #405 |
+| M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350 |
+| M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358, 23.9 #397 |
+| M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363, 24.6 #398 |
 | M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367, 25.5 #368, 25.6 #369, 25.7 #370, 25.8 #371 |
 | M26 | 26.1 #372, 26.2 #373, 26.3 #374, 26.4 #375, 26.5 #376, 26.6 #377 |
 | M27 | 27.1 #378, 27.2 #379, 27.3 #380, 27.4 #381, 27.5 #382, 27.6 #383 |
-| M28 | 28.1a #384, 28.1b #385, 28.1c #386, 28.1d #387, 28.2 #271, 28.3 #388, 28.4 #389, 28.5 #390, 28.6 #391 |
+| M28 | 28.1a #384, 28.1b #385, 28.1c #386, 28.1d #387, 28.2 #271, 28.3 #388, 28.5 #390, 28.6 #391 |
 
 Item 28.1 is four issues, one per harness (28.1a Codex, 28.1b Claude
 Code, 28.1c Qwen Code, 28.1d Oh My Pi). Item 28.2 is the existing
-tracker #271, moved into M28 with its body unchanged.
+tracker #271, moved into M28 with its body unchanged. Item 28.4 keeps
+its number and moved to M29. Item 22.4 is obsolete and waits for the
+owner to close it.
 
 Read with:
 [`../../architecture/target-architecture.md`](../../architecture/target-architecture.md)
@@ -41,15 +48,20 @@ deletes the pod), and the Record Store contract proposal v0.1
 
 ## Goal
 
-A person in the organization describes a need to Artie, the Record Store
-concierge. Artie selects a pinned offering and asks Jukebox to provision
-it. The person completes any credential setup on a Jukebox page and
-lands in a chat with the agent, with the first task already delivered.
-They can close the browser and come back later to the full history. An
-idle agent is stopped without anyone asking, and the next message wakes
-it. Developers keep the terminal. Administrators keep the catalog, the
-policy ceiling, quotas and audit, and gain history retention and idle
-settings.
+A person in the organization gets an agent from an offering: a document
+that pins its image, its skills and its policy. They create it from the
+console, from a script, or later through Record Store and its concierge
+Artie, which are a layer on top and not a requirement. They complete any
+credential setup on a Jukebox page and land in a chat with the agent,
+with the first task already delivered. They can close the browser and
+come back later to the full history. An idle agent is stopped without
+anyone asking, and opening its chat wakes it. Developers keep the
+terminal, and every agent offers the views its harness supports.
+Administrators keep the catalog, the policy ceiling, quotas and audit,
+and gain history retention and idle settings.
+
+The phase is built by a team of coding agents running on Jukebox itself
+(M29), which is also its demonstration.
 
 ## What changes versus Phase 4
 
@@ -59,35 +71,131 @@ settings.
 | The backend execs into the sandbox; the harness lives in tmux | A session host in the sandbox owns the harness and connects out to the console |
 | Presence inferred from OSC frames and screen manifests | Exact status from session events; the presence collector stays for terminal sessions |
 | No conversation history in the console | Session events stored in PostgreSQL, replayed to any client |
-| `POST /api/agents` with name, description, harness and storage | Plus `POST /api/agents/from-offering`: pinned image, skills, policy baseline, recorded release |
-| Browser session cookie only | Plus delegated bearer tokens for Artie, on an allow-list of routes |
+| `POST /api/agents` with name, description, harness and storage | Plus `POST /api/agents/from-offering`, which takes an offering document: pinned image, skills, policy baseline, recorded release |
+| Browser session cookie only | Plus delegated bearer tokens for a client acting for a user (Artie later), on an allow-list of routes |
 | Imperative lifecycle under in-process locks; one replica | Desired state and a reconciler with database leases |
-| Manual Stop and Start | Idle stop and wake on message; volume snapshots |
-| Five coding harnesses | Plus Hermes as a general-purpose harness |
+| Manual Stop and Start | Idle stop and wake on message; save points kept under git |
+| Five coding harnesses | Plus Hermes (`hmbox`) as a general-purpose harness |
+| Harness images built in the owner's personal project | Harness images built in this repository, on CentOS Stream 10 |
+| Agent volumes need shared (RWX) storage | Agent volumes on ordinary single-attach storage |
+| Static relayed credentials | Plus tokens that expire within the hour, renewed outside the sandbox |
 
-## Decisions needed before execution
+## Decisions
 
-Each one changes scope. A proposal is given so that the plan is concrete;
-the owner's answer replaces it.
+Taken by the owner on 2026-12-03. Where a milestone row below differs,
+this section is right. Each affected issue carries the same text as a
+decision comment.
 
-| # | Decision | Proposal | Gates |
+| # | Decision | Answer | Gates |
 |---|---|---|---|
-| D1 | Who may read conversation history, and how long is it kept? | Owner and shared principals read content; administrators see metadata only; retention configurable per deployment | 23.1, 24.4 |
-| D2 | Session host language, packaging and home | A new workspace `apps/session-host`, TypeScript sharing the event types of `packages/shared`, built as one executable and baked into the ccbox images | 22.5, 23.2 |
-| D3 | Hermes harness key, and may a Hermes agent keep skills it writes for itself? | A sixth key (name to choose); yes, the offering is the starting state and snapshots make it reversible | 22.6, 27.1 |
-| D4 | Do `chat` as an interface and first-task delivery enter the Record Store contract? | Yes, in contract v0.2 | 22.6, 25.6 |
-| D5 | Does provision-from-offering replace Artie's five-call flow or sit beside it? | It replaces it for Artie; the granular routes stay for the console and developers | 22.6, 25.4, 25.7 |
-| D6 | Idle stop defaults | On for chat-capable agents, off for terminal-only agents until idleness can be proven for them | 26.3 |
-| D7 | Client stream transport | Server-sent events for server to client and plain POST for client to server, under the normal gate; no new raw upgrade for browsers | 22.5, 23.5 |
-| D8 | A ninth invariant: conversation content never appears in logs or audit lines | Accept | 23.8 |
-| D9 | Release points | 0.7.0 after M24, 0.8.0 after M25, 0.9.0 after M27 | 24.5, 25.8, 27.6 |
+| D1 | Who may read conversation history, and how long is it kept? | The owner and the principals the agent is shared with read content; administrators see metadata only, with no exceptional access. Retention is a per-deployment setting, default 90 days after the last activity; the owner can delete a session at any time | 23.1, 23.5, 24.4 |
+| D2 | Session host language, packaging and home | TypeScript workspace `apps/session-host` in this repository, sharing the event types of `packages/shared`, built as one executable and baked into the harness images | 22.5, 23.2, 23.7 |
+| D3 | Hermes harness key, and may a Hermes agent keep skills it writes for itself? | Key `hmbox`. Yes: the offering is the starting state, its pinned skills stay separate and unmodifiable, and the agent's own skills are versioned in git so a change can be reverted | 22.6, 27.1, 27.4 |
+| D4 | Do `chat` as an interface and first-task delivery enter the Record Store contract? | Yes, both. The interface is a list among `chat`, `terminal` and `web`, with one primary | 22.6, 25.6 |
+| D5 | Does provision-from-offering replace the five-call flow or sit beside it? | It replaces it for clients. The base operation takes the offering document itself; a reference to a document in an approved repository is a convenience on top | 22.6, 25.2, 25.4, 25.7 |
+| D6 | Idle stop defaults | On by default: 30 minutes for chat agents, 120 minutes for terminal agents (existing presence), administrator settings. A per-agent keep-running switch, an agent-side hold that always expires, a visible warning; web-only agents are never stopped automatically | 26.3 |
+| D7 | Client stream transport | Server-sent events plus POST, decided without a spike; heartbeat about every 15 seconds; a ticketed WebSocket is the noted fallback if problems appear | 22.5, 23.5 |
+| D8 | A ninth invariant: conversation content never appears in logs or audit lines | Accepted, without exception: message text, tool inputs and outputs, uploaded file names and contents, first-task text | 22.5, 23.8 |
+| D9 | Release points | Stable steps, not release ceremonies: 0.7.0 after M24, 0.8.0 after M25, 0.9.0 after M27, 0.10.0 after M28. A stable step is an immutable tag, pinned images, a demonstration scenario played end to end, and a deployment left in place | 24.5, 25.8, 27.6, 28.6 |
+
+### Further decisions taken the same day
+
+#### Harness images
+
+- Jukebox builds its own harness images; nothing depends on
+  `quay.io/guimou` or `guimou/ccbox`, which are the owner's personal
+  workstation images.
+- Published as `quay.io/rh-aiservices-bu/agents-jukebox-images/<harness key>`.
+- Minimal images written for Jukebox, with a written and tested image
+  contract; base CentOS Stream 10 passed as a build argument (a UBI 10
+  variant later; a Fedora flavour only on the owner's decision if a
+  package blocks).
+- Order: the pipeline and the ocbox image in M23 (23.9, 23.7); the four
+  others at terminal parity in a separate item (24.6) that can run in
+  parallel; `hmbox` in M27.
+
+#### Offerings, Record Store and Artie
+
+- Artie is still a design: nothing is coded on the Record Store side.
+  Jukebox stays fully usable without Record Store, given an offering
+  document.
+- M25 is demonstrated with a reference client and a
+  create-from-offering-file action in the console (25.7). The delegated
+  identity is proven with a test client.
+- The idempotency key identifies one creation request; the client's
+  code produces it, never a model. Several identical agents are several
+  requests.
+- The contract is a versioned document that evolves with the
+  implementation. Issues may be opened in
+  `rh-aiservices-bu/record-store` to keep it aligned.
+
+#### Interfaces
+
+- Every agent offers the views its harness supports — chat, terminal,
+  web application — unless its offering declares fewer. Hermes gets the
+  terminal too.
+- Chat and terminal are two processes of the same agent: shared files
+  and settings, not the same live conversation.
+
+#### Storage and memory
+
+- Premise: no shared (RWX) storage and no storage snapshots, on any
+  cluster. Agent volumes move to single-attach storage (29.3). Spike
+  S21 (22.4) is obsolete.
+- Save points are a git-versioned memory directory plus archive export
+  and import (27.4). A remote for the memory repository is optional.
+- A companion Git server (Gitea) for team memory is later work that
+  starts with a spike; it is not in this plan's items.
+- Agents share work through a common Git repository, not a common
+  volume, and never by putting two agents in one pod.
+
+#### Coding orchestra (M29)
+
+- One pilot (ccbox, Claude Opus) and four implementers (ompbox): three
+  on the free self-hosted models, one strong implementer on the paid
+  models for issues labelled `security` and for escalations.
+- The pilot is the orchestrator of `implement-milestone`; GitHub is the
+  bus; one issue is one fresh session.
+- The owner approves each milestone plan and merges each milestone into
+  `dev`. The pilot merges issue pull requests into the milestone branch.
+- Only the pilot deploys to the development namespace and holds the
+  live-row lock. The orchestra lives in a second namespace with its own
+  gateway and will move to another cluster later.
+- Two GitHub Apps (pilot, implementers) with tokens that expire within
+  the hour; spike S22 (29.1) runs before the orchestra starts.
+- The model service has no model-scoped keys and no spend caps: the
+  free and paid split is by configuration, a cost control and not a
+  security boundary.
+
+#### Product defaults
+
+- The console's own address is always reachable from a sandbox.
+- A principal the agent is shared with can write in the chat.
+- An unanswered approval is denied after 5 minutes (deploy-time
+  setting).
+- PatternFly's chatbot extension if it fits; Markdown rendering from
+  the first version.
+- Administrators keep today's dense agent view as an option.
+- The first task waits for the required setup; creation starts the
+  agent when setup is complete.
+- An offering's network openings apply when under the ceiling; the rest
+  become requests to approve.
+- Approved image registries are a platform setting.
+- Opening the chat of a stopped agent wakes it. Deleting an agent stays
+  immediate.
+- Files: 100 MB each, 20 per request, `uploads/` and `outputs/`.
+- Usage is shown to administrators first.
+- First non-coding offering: a data-analysis assistant on Hermes, kept
+  in this repository as an example offering.
+- First messaging channel: Telegram, notifications only by default,
+  full conversation as an administrator's choice.
 
 ## Milestones
 
 Numbering continues after M21 (see Status). Each milestone is one
 shippable increment with a milestone branch and one PR into `dev`, sized
-to the profile's 3–8 issues (M28 has nine, because item 28.1 is one issue
-per harness). An item's bracketed tags name the hard triggers from
+to the profile's 3–8 issues (M23 has nine since the image pipeline was
+added; in M28 item 28.1 is one issue per harness). An item's bracketed tags name the hard triggers from
 `docs/development/agent-profile.md` that `plan-milestone` should apply
 strictly. "Real gateway" means the dev cluster's OpenShell gateway,
 never a mock only, and every live row starts with the egress preflight
@@ -95,6 +203,25 @@ never a mock only, and every live row starts with the egress preflight
 ADR-015, new migrations from `018`. These numbers are the next free ones
 on 2026-12-03, not reservations: take the next free number when the work
 starts, since M21 or a fix may use one first.
+
+### M29 — Coding orchestra workshop
+
+Runs first, in parallel with M22. Goal: a team of coding agents works on
+the rest of the phase, on Jukebox itself, between two owner decisions.
+
+Gate: five agents run for 24 hours in the stable namespace and deliver
+one small milestone ready for the owner to merge into `dev`.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 29.1 | **Spike S22 — short-lived credentials for a running sandbox.** [credentials, security] How an agent that runs around the clock uses a credential that expires within the hour, without restart and without the secret entering the sandbox: the gateway's own refresh, an in-place provider update, delete and re-create, or a relay. | Verdict with evidence, the working profile and calls, or a plain "nothing worked". | Live spike. Gates 28.4 and the start of the orchestra. |
+| 28.4 | **Token service for GitHub App installation tokens.** [credentials, security] Built on what S22 allows: a service outside every sandbox holds the Apps' private keys, mints tokens and renews them. | An agent uses GitHub for more than two hours with no interruption; no key or token value in a sandbox, a log or the database. | Unit; real gateway. |
+| 29.2 | **Stable namespace with its own gateway.** [infrastructure] A second, independent instance on the same cluster, from a tag with pinned images, where the orchestra lives. | Breaking or upgrading the development instance does not affect an agent in the stable one; commands prepared for the owner. | Owner-run install; live rows on both. |
+| 29.3 | **Agent home volumes on single-attach storage.** [infrastructure, cross-service] Access mode becomes a setting with single-attach as default; create works on classes that bind on first consumer; stop, start and recreate never leave two pods on one volume. | Jukebox installs and runs with no shared (RWX) storage; existing agents unaffected. | Unit; real gateway on a single-attach class. |
+| 29.4 | **GitHub Apps, labels and branch rules.** [security] Two Apps with the smallest permissions, routing labels per implementer seat, rules that let the pilot merge into `milestone/*` only. | An implementer App opens a pull request, the pilot App approves and merges it; the same merge into `dev` is refused. | Dry run. |
+| 29.5 | **Distributed mode for the milestone skills.** `implement-milestone` across sandboxes with GitHub as the bus, an implementer loop with a fresh session per issue, rules for the changelog, reserved numbers and shared tables, the live-row lock as a cluster object, `.omp/RULES.md` amended. | A test milestone of two unrelated and two related issues runs end to end; the workstation mode still works. | Dry run. |
+| 29.6 | **Model profiles for free and paid implementers.** Profiles committed, the loop always starts with the seat's profile, the model configuration read-only for the agent. | A free seat resolves every role to a free model and stops on a model error instead of editing its configuration. | Dry run. |
+| 29.7 | **Orchestra bring-up and first autonomous milestone.** Five agents in the stable instance with exactly the access each role needs; one small milestone planned, implemented, reviewed and merged by the orchestra. | 24 hours with no agent losing access and no context carried from one issue to the next; the milestone's pull request into `dev` is ready. | Live. |
 
 ### M22 — Session spikes and decisions
 
@@ -108,8 +235,8 @@ a client disconnect, and each spike has a written verdict.
 |---|---|---|---|
 | 22.1 | **Spike S18 — session channel transport.** Record `docs/project/spikes/S18-session-channel.md`. From an ocbox sandbox on OpenShell 0.1.11: (a) hold an outbound WebSocket to the console Route for an hour through the supervisor proxy, with heartbeats, and record the Route's idle behaviour and the certificate trust question (the egress proxy trusts public roots only, and in-cluster `*.svc` names do not resolve — `lessons.md`, S11); (b) put a channel credential in an OpenShell provider with `auth_style: bearer`, an endpoint naming the console host and the channel path, and the prototype's own executable as the binary, then observe whether the handshake's `Authorization` header is substituted (a node script connects as the `node` executable — `lessons.md` § ccbox images); (c) the deny matrix: wrong binary, wrong path, wrong host; (d) the fallback: the same frames over the gRPC interactive exec stream without a TTY, including what happens to the in-sandbox process when the backend disconnects. Bulk data stays off the exec stream (#36). | A verdict of dial-out, exec or hybrid, with the exact profile YAML, policy rule and commands that worked. | Live spike. Gates 23.3, 23.4, 27.2. |
 | 22.2 | **Spike S19 — ACP through a prototype session host.** Record `S19-acp-session-host.md`. In an ocbox sandbox with the MaaS provider, drive `opencode acp` from a throwaway client: initialize, new session, a prompt whose turn includes a tool call, a permission request answered once with allow and once with deny, a cancel mid-turn. Capture the message shapes and map them to the event model of the target architecture. Kill and restart the harness in the same pod and load the session; then Stop and Start the agent (new pod, same `HOME`) and load it again. Record where OpenCode discovers skills. | An event-mapping table, a resume verdict for both cases, and the list of ACP client capabilities the session host must implement. | Live spike. Gates 23.2, 23.6, 25.5, 26.5. |
-| 22.3 | **Spike S20 — delegated identity.** Record `S20-delegated-identity.md`. On the dev realm (RHBK 26): a confidential client for Artie and a standard token exchange of a user's access token for the audience `agents-jukebox-api`. Record the resulting claims (`sub`, `groups` as full paths per #196, `azp`, `aud`, lifetime), the realm changes for `infra/dev-install/keycloak/realm-agents-jukebox.json`, and whether the build supports it without preview features. Record the fallback: an audience mapper on Artie's own login client. | A verdict and the realm diff; a transcript with every token redacted. | Live spike. Gates 25.1. |
-| 22.4 | **Spike S21 — volume snapshots.** Record `S21-volume-snapshots.md`. On `ocs-external-storagecluster-cephfs`: is there a `VolumeSnapshotClass`; snapshot a Bound RWX agent volume while its agent is stopped; restore into a new claim that passes the console PVC guard (#256) and carries the admission labels; timing, storage-quota accounting and the RBAC verbs the console ServiceAccount would need. | A verdict with the manifests that worked. | Live spike. Gates 27.4. |
+| 22.3 | **Spike S20 — delegated identity.** Record `S20-delegated-identity.md`. On the dev realm (RHBK 26): a test confidential client standing in for a future client such as Artie and a standard token exchange of a user's access token for the audience `agents-jukebox-api`. Record the resulting claims (`sub`, `groups` as full paths per #196, `azp`, `aud`, lifetime), the realm changes for `infra/dev-install/keycloak/realm-agents-jukebox.json`, and whether the build supports it without preview features. Record the fallback: an audience mapper on Artie's own login client. | A verdict and the realm diff; a transcript with every token redacted. | Live spike. Gates 25.1. |
+| 22.4 | **Spike S21 — volume snapshots.** *Obsolete (2026-12-03):* no snapshot class can be created on the clusters this runs on. Not to be started; see 27.4. | — | — |
 | 22.5 | **ADR-016 — session layer.** Written after S18 and S19: the session host, the channel transport and its credential, the internal event model, the client stream transport (D7), the session host's language and packaging (D2), and the relation to ADR-004, which it complements and does not supersede. | ADR merged with status `decided`; `overview.md` untouched until code lands. | Docs gate. |
 | 22.6 | **Record Store contract v0.2 proposal** *(cross-repository: `rh-aiservices-bu/record-store`)*. Propose `chat` as a `runtime.interface` value, an optional first task, provision-from-offering as the supported integration with its response and error shapes, the Hermes harness key, and the rule for self-written skills (D3, D4, D5). | The proposal is merged, or each point has a dated decision in that repository's open questions. | That repository's validator and tests pass. |
 
@@ -131,13 +258,14 @@ across a console restart.
 | 23.4 | **Sandbox composition and harness catalog.** [cross-service, schema, external input] `composeAgentCreateRequest` (`agents/runtime.ts`) attaches the channel provider, adds the console host for the session-host binary to the composed network policy as a platform rule (`policy/network.ts`), injects the non-secret channel URL, and starts the session host once the sandbox is running (one detached, idempotent exec; 26.2 moves this to the reconciler). Migration `022` adds `interfaces`, `session_command` and `session_resume` to `harnesses`; `packages/shared/src/harness-catalog.ts`, `db/stores/harness-store.ts`, the admin routes and `api.md` change together. ocbox is seeded with `chat`. | An ocbox agent created through the API has a connected channel shortly after it is running, with no terminal attach; a harness without `chat` behaves exactly as today. | Composer unit tests; real gateway. |
 | 23.5 | **Session API and client stream.** [auth] `apps/backend/src/sessions/routes.ts`: list and create sessions, read events after a sequence number, send a message, cancel a turn, and an event stream (D7) with resume and heartbeats. Authorization through `loadAgentForUser`; open streams are closed when a share is revoked (the `term/revocation.ts` registry). Audit events `session.create`, `session.message` and `session.cancel` carry ids and counts only (ADR-015), and `audit-coverage.test.ts` is updated. Per-user rate limits. | The authorization matrix (owner, shared user, shared group, admin, stranger, unauthenticated) on every route; a message posted while the channel is down is delivered once after the reconnect. | Route tests; real gateway: prompt and answer through `curl` with a session cookie; a console restart mid-turn loses no event. |
 | 23.6 | **Permission requests.** A decision route with allow once, allow for this session and deny; requests are held in PostgreSQL and denied at a configurable timeout when nobody decides; the decision is authorized like any agent operation and audited as `session.permission` with the option only. The adapter never offers a permanent allow. | Allow, deny and timeout observed against OpenCode; a shared user's decision is attributed to that user. | Route tests; real gateway. |
-| 23.7 | **ocbox image with the session host** *(cross-repository: `guimou/ccbox`)*. Bake the checksum-verified session-host executable into the ocbox image, keep the workstation launcher working, publish the tag and digest, bump the catalog seed. The session-host path joins the binaries the provider profiles are built from (`packages/shared/src/harness-binaries.ts`). | The digest is recorded in `lessons.md`; `opencode acp` and the session host run as an arbitrary uid. | Live on the dev cluster. |
+| 23.7 | **Jukebox ocbox image with the session host.** [cross-service] `images/ocbox/` built by the pipeline of 23.9: OpenCode at a pinned version, terminal parity first, then the checksum-verified session-host executable; the catalog pins `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox` by digest. | An ocbox agent on the new image opens its terminal as before and completes a chat round trip. | Contract check in CI; real gateway. |
 | 23.8 | **Documentation.** `overview.md` gains the session layer and its module rows; `api.md` the routes; `deployment.md` the new values; `lessons.md` the facts the live runs proved; the per-area `AGENTS.md` files their specifics. `AGENTS.md` gains invariant 9 if D8 is accepted. | Link sweep and markdownlint clean. | Docs gate. |
+| 23.9 | **Harness image pipeline, image contract and base image.** [infrastructure, CI] `images/` with a CentOS Stream 10 base (base passed as a build argument), a workflow beside the console image workflow that publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` and prints the digest reference, a written image contract derived from the code, and a check script. No dependency on the session layer. | The base image builds and passes the contract check; every contract entry names the code that relies on it. | Workflow run; docs gate. |
 
 ### M24 — Chat interface
 
 Goal: a user opens an OpenCode agent and talks to it in the browser,
-closes the tab, and finds the conversation again. Release 0.7.0.
+closes the tab, and finds the conversation again. Stable step 0.7.0.
 
 Gate: chat works end to end on the dev cluster, and the history is
 there after a reload.
@@ -148,26 +276,28 @@ there after a reload.
 | 24.2 | **Inline approvals.** One component for harness permission requests (23.6) and pending network rules (the data and routes behind `NetworkRequestsList.tsx`); the admin-ceiling states keep their meaning. | Approve, deny and timeout work in the chat; a rule blocked by policy cannot be approved by a non-admin. | Vitest; real gateway. |
 | 24.3 | **Agent page and presence.** `AgentPage.tsx` gains a Chat tab, the default when the harness declares `chat`; the Terminal tab is unchanged. `agents/presence/resolve.ts` gains a session tier that outranks the OSC and manifest tiers while a channel is connected; agent cards show it. | A status change is visible within a second of its event; terminal-only harnesses are unchanged. | Tests and browser. |
 | 24.4 | **Sessions list and history.** List, open and start sessions; history after a reload and from another browser; a shared user sees the same session (shared agents share the session — decision 3 in `overall-plan.md`). The retention job of D1. | A reload mid-turn resumes the stream with no gap and no duplicate. | Vitest; real gateway. |
-| 24.5 | **Live gate and release 0.7.0.** Gate rows on the dev cluster, `CHANGELOG.md`, version surfaces, the `dev` to `main` release PR, the tag and the back-merge (`CONTRIBUTING.md` § Workflow). | The release image runs on the dev cluster; the gate rows are recorded. | Live. |
+| 24.5 | **Live gate and stable step 0.7.0.** Gate rows on the dev cluster, then the stable step: an immutable tag, pinned console and harness images, the demonstration scenario played end to end (open an agent, talk, approve an action, reload, find the history), and a deployment left in place. | The stable step is deployed and the scenario passes on it. | Live. |
+| 24.6 | **Jukebox images for ccbox, qcbox, cxbox and ompbox at terminal parity.** [cross-service] Four images on the base of 23.9, terminal only, one harness at a time; the catalog pins them; no reference to `quay.io/guimou` remains. Independent of the session layer. | Each harness opens its terminal, answers through MaaS and reports presence as before on its new image. | Contract check in CI; one live row per harness. |
 
 ### M25 — Offerings and delegated identity
 
-Goal: Artie provisions an agent from a pinned Record Store offering for
-a signed-in user, and the first task arrives. Release 0.8.0.
+Goal: a signed-in user gets an agent from an offering document, and the
+first task arrives. Stable step 0.8.0.
 
-Gate: the Lisa journey of the Record Store flow document runs end to end
-on the dev cluster through the new operation.
+Gate: an agent is created from an example offering, by the reference
+client and from the console, and reaches its first task; the delegated
+path is proven with a test client.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
 | 25.1 | **Delegated bearer authentication.** [auth, security] `auth/plugin.ts` accepts `Authorization: Bearer` access tokens verified against the realm keys, with the Jukebox audience and an allowed client list (S20). The owner is the token subject; groups are full paths; a fixed allow-list of routes is open to bearer callers (provision, read own agents, setup status, start) and everything else stays cookie-only; the Origin rule keeps applying to cookie callers; the `users` row is upserted; every audit line carries the calling client. Realm as code under `infra/dev-install/keycloak/`, and `keycloak-configuration.md`. | A token for another audience, an unknown client, an expired token and a bearer call to a route off the list are each refused; no request field can set the owner. | Route tests; live with the S20 client. |
 | 25.2 | **Offering resolution and validation.** [external input, infrastructure] `apps/backend/src/offerings/`: the approved source repositories and the discovery location are platform configuration, never caller input; the definition is fetched at its pinned 40-character commit from the console side (a private source uses a mounted Secret, platform wiring like the database secret); it is validated against the Record Store JSON Schemas vendored at a pinned contract version and against the contract's cross-field rules; `mode: example` catalogs and unknown `apiVersion` values are rejected; results are cached by repository, commit and path. | Every negative case of the Record Store validator has a matching refusal; a branch or tag is not accepted as a pin. | Unit tests with the Record Store examples as fixtures. |
 | 25.3 | **Release provenance and offering-pinned runtime.** [schema, cross-service] Migration `023` adds the offering id, version, source, image pin and skill revisions to `agents`. `composeAgentCreateRequest` uses the recorded image and resources when present: the image must match `HARNESS_IMAGE_PATTERN` and an approved registry list, and the harness key must exist and be enabled in the catalog. The offering's `openshell.policy` is accepted only as a filesystem and landlock baseline that keeps every mandatory grant of `policy/filesystem.ts`; its network policies must be empty and stay composer-owned. Recreate reads the recorded release. | An offering that drops a platform grant, names an unapproved registry or carries a network rule is refused; a recreate after the catalog has advanced keeps the old release. | Unit tests; real gateway. |
-| 25.4 | **`POST /api/agents/from-offering`.** [schema, auth] Idempotency through a `provision_requests` table (key, owner, request hash, agent id); the steps of the target architecture in one critical section; organization connections resolved from their `bindingRef` to registered shared providers through an admin-managed mapping that extends the shared registry (#92); quotas through `createAgentWithinLimit`; the response carries the agent and a setup list (connection, kind, required, state); a setup-status route returns states and never values. An unsupported requirement is named in the error and never substituted. Audit `agent.provision`. | The same key returns the same agent; a different body under the same key answers 409; a failure after the row exists leaves a stopped agent whose setup can resume. | Route tests; real gateway. |
+| 25.4 | **`POST /api/agents/from-offering`.** [schema, auth] Takes the offering document itself, or a reference to one in an approved repository, with a name, inputs, an optional first task and an idempotency key (a `provision_requests` table: key, owner, request hash, agent id). The steps of the target architecture in one critical section; network openings applied when under the ceiling; the agent starts when its required setup is complete. `GET /api/agents/:id/setup` reports what is missing, never a value. | The same key returns the same agent; a different body with the same key answers 409; an unsupported offering is refused with the rule names. | Unit and route tests; real gateway. |
 | 25.5 | **Skill delivery.** The console fetches each pinned skill directory in full (the 25.2 fetcher, with size and file-count caps) and delivers it over the channel before the harness starts; the adapter installs it where S19 found the harness discovers skills; a missing or invalid skill fails the start with a named error; installed revisions are recorded. | The skills are present before the first prompt; the sandbox makes no connection to the skill repository. | Real gateway. |
 | 25.6 | **First task and setup page.** The first task is stored in the session outbox and delivered once, after the skills, as the first user message of a new session. A setup page for the agent lists its required connections and reuses the credential form (`CredentialModal.tsx`), then lands on the chat. | The task shows as a user message attributed to the owner; cancelling setup leaves a stopped agent. | Vitest, browser, real gateway. |
-| 25.7 | **Artie integration** *(cross-repository: Artie's tools and skill)*. Tools for provisioning, setup status, start and listing the user's agents over the bearer path; no credential value in any tool argument or result. | The Lisa journey, revised for contract v0.2, runs end to end. | Live on the dev cluster. |
-| 25.8 | **ADR-017, documentation and release 0.8.0.** ADR-017 records provisioning from offerings and delegated identity; it amends ADR-011 for the bearer path and ADR-010 for provenance. | ADR merged; release checklist complete. | Docs gate; live. |
+| 25.7 | **Reference client, create-from-offering-file action and integration guide.** A small command-line client that sends an offering document; an action in the console to create an agent from an offering file; a guide for whoever builds a client later (Artie, a Record Store page). All in this repository. | An agent is created both ways and reaches its first task; the reference client also works on the delegated path with a test client. | Tests; both themes; real gateway. |
+| 25.8 | **ADR-017, documentation and stable step 0.8.0.** ADR-017 records provisioning from offerings and delegated identity; it amends ADR-011 for the bearer path and ADR-010 for provenance. | ADR merged; the stable step is deployed and its scenario passes. | Docs gate; live. |
 
 ### M26 — Declarative lifecycle
 
@@ -181,27 +311,27 @@ and a message sent to it afterwards is delivered once and answered.
 |---|---|---|---|
 | 26.1 | **Desired state and reconciler.** [schema, cross-service] Migration `024` adds a desired state to `agents` and an `agent_runtime` row (observed state, applied generation, lease holder and expiry, attempts, last error). `apps/backend/src/reconciler/` claims agents with `FOR UPDATE SKIP LOCKED` leases and converges them through the existing gateway facade and its request-id recipes (ADR-009). Start, stop and recreate routes write the desired state and answer with the projected status; `agents/agent-lock.ts` keeps guarding configuration writes only. ADR-018 records the model. | Two reconciler instances never act on the same agent; a gateway outage converges after recovery with no user action; the lifecycle tests keep their meaning. | Unit tests, integration tests with two pools, real gateway. |
 | 26.2 | **Session host supervision.** The reconciler ensures the session host runs for chat-capable agents after every start, and a channel that never connects becomes a named error state. | A session host killed in a running sandbox is restored without restarting the agent. | Real gateway. |
-| 26.3 | **Idle stop.** Idleness comes from session status events and attached clients: no turn running, no terminal socket, no held approval, for longer than the configured period. The setting lives with the quotas (administration screen), with an optional per-offering default; zero disables it. Terminal-only agents are excluded (D6). Audit `agent.stop` with the reason. | An idle chat agent is stopped; an agent mid-turn or with a held approval is not. | Tests; real gateway. |
+| 26.3 | **Idle stop.** On by default: chat agents after 30 minutes with no turn running, no held approval and no queued message; terminal agents after 120 minutes of idle presence with no terminal attached. A per-agent keep-running switch, an agent-side hold that always expires, a visible warning before the stop. Web-only agents are not stopped. The settings live with the quota settings. | An idle agent stops and its volume remains; a long turn is never stopped; a hold expires by itself. | Fake clock; real gateway. |
 | 26.4 | **Wake on message.** A message to a stopped agent is stored in the outbox, sets the desired state to running and answers with a waking status; the running cap (#94) is checked first and answers a clear 409; the chat shows the waking state; delivery follows the channel connection and the session resume. | The message is delivered exactly once; a failed wake leaves it visible and retryable. | Route tests; real gateway. |
 | 26.5 | **Session resume after a stop.** Per S19 and each adapter's `session_resume`: the saved harness session is loaded after a wake; where that is not possible a new session starts and the boundary is marked in the history. | With OpenCode, a follow-up after a stop and wake refers to the earlier turn. | Real gateway. |
 | 26.6 | **Documentation and live gate.** `overview.md`, `api.md` (status projection), `deployment.md`, ADR-018. | Gate rows recorded. | Docs gate; live. |
 
 ### M27 — Everyone
 
-Goal: a non-developer gets a non-coding agent through Artie and works
-with it, files included, without ever seeing a terminal. Release 0.9.0.
+Goal: a non-developer gets a non-coding agent and works with it, files
+included, without ever seeing a terminal. Stable step 0.9.0.
 
-Gate: a test user who is not a developer creates a Hermes-based agent
-through Artie, gives it a file, and gets a result back in the chat.
+Gate: a test user who is not a developer creates the data-analysis agent
+from its offering file, gives it a file, and gets a report back.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
-| 27.1 | **Hermes harness** *(part cross-repository: image in `guimou/ccbox`)*. An image with Hermes and the session host, `hermes acp` as the session command, the messaging gateway and cron not started. The new key (D3) lands across `packages/shared` (`HARNESS_NAMES`, `HARNESS_BINARIES`, the network baseline), `HARNESS_CLI` in `term/bootstrap.ts`, `launch/inference-env.ts`, a provider profile under `infra/openshell/profiles/`, the catalog seed, and a Hermes adapter whose approvals offer no permanent allow. | A Hermes agent answers in chat on MaaS, runs a tool and resumes after a stop. | Real gateway. |
+| 27.1 | **Hermes harness (`hmbox`).** An image built in this repository with Hermes and the session host, `hermes acp` as the session command, the messaging gateway and cron not started; chat and terminal both offered. The harness key, catalog entry, provider profile and adapter; approvals offer allow once, allow for this session and deny, never a permanent allow; the agent's own skills are versioned in git, apart from the offering's pinned skills. | A Hermes agent answers in the chat through MaaS, opens its terminal, runs a tool and resumes after a stop. | Real gateway. |
 | 27.2 | **Files.** Upload and download through the session channel, never the exec stream (#36): routes with size and count caps, paths confined under the agent home with traversal refused, each upload announced to the agent as a file event; a Files panel in the chat. Audit `file.upload` with size and count only. | A large file round-trips intact; `../` and absolute paths are refused; a stranger gets 404. | Route tests; real gateway; browser. |
-| 27.3 | **My agents home.** The Agents page for non-technical users: offering name and role, exact status, last activity, Open leading to the chat. "New agent" links to Record Store when its address is configured and keeps the manual create modal for developers. | Both themes; a user with no agent sees the way to Artie. | Vitest and browser. |
-| 27.4 | **Volume snapshots.** Per S21: snapshot, list, delete and restore through the `kube/request.ts` seam; an `agent_snapshots` ledger (migration `025`); routes for snapshot, restore and clone, only while the agent is stopped, bounded per user with the quotas; chart RBAC and the PVC guard updated; controls on the agent page. | A restore brings back a deleted file; a clone is an independent agent; the bounds hold. | Tests; real cluster. |
-| 27.5 | **First non-coding offering** *(cross-repository: Record Store)*. A real research or data-analysis offering on Hermes with the chat interface: a built image, pinned skills and a `live` catalog entry. | It is created through Artie by a non-developer test user. | Live. |
-| 27.6 | **Documentation, live gate and release 0.9.0.** | Gate rows recorded; release checklist complete. | Docs gate; live. |
+| 27.3 | **My agents home.** The Agents page for non-technical users: offering name and role, exact status, last activity, Open leading to the agent's primary interface. "New agent" offers the manual create modal and the create-from-offering-file action, and links to Record Store when its address is configured. Administrators keep the dense view as an option. | Both themes; a user with no agent sees how to get one. | Vitest and browser. |
+| 27.4 | **Save points without storage snapshots.** The agent's memory and self-written skills directory is a local git repository: each turn that changes it is a commit, the owner lists and reverts them; an optional remote. Export a directory of the home as an archive and import one, with the limits and path rules of 27.2. | A change the agent made to its memory is reverted; an agent's outputs are exported and imported into another agent; nothing needs a snapshot class or shared storage. | Unit and route tests; real gateway. |
+| 27.5 | **First non-coding offering: a data-analysis assistant.** An example offering in this repository on Hermes with the chat interface: a digest-pinned image, commit-pinned skills, no network opening, validated by a test. | A test user who is not a developer creates the agent from the offering file, drops a CSV file and receives a report with a chart, without a terminal. | Live. |
+| 27.6 | **Documentation, live gate and stable step 0.9.0.** | Gate rows recorded; the stable step is deployed and its scenario passes. | Docs gate; live. |
 
 ### M28 — Scale out
 
@@ -210,45 +340,61 @@ the first features that build on the session layer.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
-| 28.1 | **Adapters for the remaining harnesses.** One issue per harness: Codex through `codex-acp`, Claude Code through `claude-agent-acp`, Qwen Code, Oh My Pi. Each covers the image bake in ccbox, the adapter, the permission mapping and the resume verdict. Qwen Code and Oh My Pi start by verifying their ACP mode. | One live chat row per harness. | Real gateway. |
+| 28.1 | **Adapters for the remaining harnesses.** One issue per harness: Codex through `codex-acp`, Claude Code through `claude-agent-acp`, Qwen Code, Oh My Pi. Each adds the session host to the image this repository already builds (24.6), the adapter, the catalog fields and the approval mapping. | Each harness completes a chat round trip with an approval; its terminal is unchanged. | Real gateway, one row per harness. |
 | 28.2 | **More than one console replica (#271).** Streams and channels on any replica with cross-replica fan-out, a shared revocation signal in place of the per-pod registry, socket caps counted across pods. | `replicaCount: 2` passes the chat and terminal gate rows. | Live. |
 | 28.3 | **Usage metering.** Usage events rolled up by user, agent, harness and model, with the MaaS proxy as a second source where a harness reports nothing; an administration view. Budgets are a later decision. | Totals match a controlled run. | Tests; live. |
-| 28.4 | **Short-lived connection tokens.** Spike S22 first: can a provider's value be rotated without delete and re-create (`lessons.md`: a provider keeps the env-var name it was created with)? Then a "Connect GitHub" flow issuing repository-narrowed tokens. | Per the spike's verdict. | Live spike, then real gateway. |
-| 28.5 | **First messaging channel.** Spike S23 on identity and credential semantics, then a Slack client of the session API limited to direct messages with the agent's owner. | Per the spike's verdict. | Live spike, then live. |
-| 28.6 | **Documentation and release.** | Release checklist complete. | Docs gate; live. |
+| 28.5 | **First messaging channel: Telegram.** Spike S23 on identity and security, then a Telegram client of the session API limited to direct messages with the agent's owner, linked by a one-time code from the console. Two modes: notifications only (default, no conversation content) and full conversation (an administrator's choice). | Per the spike's verdict. | Live. |
+| 28.6 | **Documentation and stable step 0.10.0.** | The stable step is deployed and its scenario passes. | Docs gate; live. |
 
 ## Execution order and dependencies
 
 ```text
+M29 (workshop) ─────────────────────────────► the orchestra builds the rest
 M22 ──► M23 ──► M24 ──► M25 ──► M27 ──► M28
  │       │       │       │       ▲
  │       │       │       │       │
  │       │       └──────► M26 ───┘
  │       │
- │       └─ 23.1 first; 23.2 and 23.3 in parallel; 23.4 needs 23.3 and
- │          23.7; 23.5 needs 23.1 and 23.3; 23.6 needs 23.5
- └─ 22.1 and 22.2 first (they gate everything); 22.3 and 22.4 in
+ │       └─ 23.1 and 23.9 first; 23.2 and 23.3 in parallel; 23.7 needs
+ │          23.2 and 23.9; 23.4 needs 23.3 and 23.7; 23.5 needs 23.1
+ │          and 23.3; 23.6 needs 23.5
+ └─ 22.1 and 22.2 first (they gate the session layer); 22.3 in
     parallel; 22.5 after 22.1 and 22.2; 22.6 any time
 ```
 
-- M25 and M26 both need only M24, so they can swap or overlap. If the
-  Record Store contract revision (22.6) is late, run M26 first.
-- M27 needs both: 27.1 and 27.2 need the session layer, 27.5 needs M25,
-  and wake after an idle stop (M26) is what makes a non-developer's
-  agent feel always available.
+Work is organised by track, not milestone after milestone. Three tracks
+are independent from the first day:
+
+- **Session layer:** M22, then M23, then M24. This is the critical
+  path; it is two or three issues wide while the layer is built.
+- **Offerings and identity:** 22.3 and 22.6, then 25.1 to 25.4. None of
+  them needs the session layer; 25.5 and 25.6 join it later.
+- **Images:** 23.9, then 24.6. Neither needs the session layer.
+
+M29 comes before all of them: 29.1 first, then 28.4; 29.2, 29.3, 29.4
+and 29.6 in parallel; 29.5 after 29.4; 29.7 last. Until the orchestra
+runs, the work is done from the owner's workstation as before.
+
+- M25 and M26 both need only M24 for their session-dependent items, so
+  they can swap or overlap.
+- M27 needs both: 27.1 and 27.2 need the session layer, 27.5 needs
+  25.7, and wake after an idle stop (M26) is what makes a
+  non-developer's agent feel always available.
 - 25.5 and 25.6 depend on S19's skill-discovery and session findings.
-- 27.4 depends only on S21 and can move earlier if a slot opens.
+- 29.3 must land before the orchestra moves to a cluster without shared
+  storage.
 
 ## Cross-repository work
 
 | Repository | Work | Needed by |
 |---|---|---|
-| `guimou/ccbox` | Session host and ACP adapter baked into ocbox, then the other images; the Hermes image | 23.7, 27.1, 28.1 |
-| `rh-aiservices-bu/record-store` | Contract v0.2; a real non-coding offering | 22.6, 27.5 |
-| Artie's tools and skill | Provisioning through the new operation and the bearer path | 25.7 |
+| `rh-aiservices-bu/record-store` | Contract v0.2: the interface list with `web`, the first task, the offering document as the input of the provisioning operation, the `hmbox` harness key | 22.6 |
+| `rh-aiservices-bu/record-store` | Later, not required by this plan: a catalog page or Artie as clients of the provisioning operation | — |
 
-The console pins image digests, so a ccbox change never surprises a
-deployed console (the Phase 3 rule still holds).
+Nothing in this plan depends on `guimou/ccbox` any more: harness images
+are built here (23.9, 23.7, 24.6, 27.1). The console pins image digests,
+so an image change never surprises a deployed console (the Phase 3 rule
+still holds).
 
 ## Risks and open questions
 
@@ -256,9 +402,9 @@ deployed console (the Phase 3 rule still holds).
   cannot hold an authenticated outbound connection to the console, 23.3
   and 23.4 fall back to frames over the exec stream, and files (27.2)
   need another path because bulk data must stay off exec (#36).
-- **Certificate trust.** The egress proxy trusts public roots only. On a
-  cluster whose Route certificate is not publicly trusted, dial-out
-  needs a different target; S18 records what works.
+- **Certificate trust.** The egress proxy trusts public roots only. The
+  target clusters sign their Routes with Let's Encrypt, so this holds; a
+  console behind an internal authority is a documented limitation.
 - **Session resume is per harness.** If a harness cannot load a session
   after a new pod starts, wake on message still works but the harness
   loses its context; the history stays visible to the user (26.5).
@@ -267,19 +413,39 @@ deployed console (the Phase 3 rule still holds).
   25.1 on the strongest pipeline.
 - **Conversation store growth.** Events are appended for every chunk;
   23.1 sets size bounds and D1 sets retention before real users arrive.
-- **Image cadence.** Session host releases must reach the ccbox images
+- **Image cadence.** Session host builds must reach the harness images
   before the console can rely on a new frame; the channel hello carries
   a protocol version so an older host is refused with a clear error.
-- **Team capacity.** Seven milestones is a long phase. M22 to M24 alone
+- **Team capacity.** Eight milestones is a long phase. M22 to M24 alone
   deliver a usable chat for developers; each later milestone stands on
-  its own.
+  its own. The orchestra widens the work only where the dependency
+  graph allows: five items can start at once, then two or three at a
+  time through the session layer, then seven or eight.
+- **The owner is the bottleneck of an autonomous team.** The orchestra
+  waits for him at two points per milestone only; everything else must
+  be decidable from the issues. A question that needs him stops one
+  issue, not the wave.
+- **Short-lived credentials are unproven.** If S22 finds no way to
+  renew a credential for a running sandbox, the orchestra starts with
+  temporary narrow tokens.
+- **A team that builds its own platform can cut itself off.** The
+  orchestra lives in a separate namespace with its own gateway and
+  never deploys there; the owner's workstation setup stays available.
+- **Model spending has no cap on the service side.** The free and paid
+  split is by configuration; the owner watches the budget and may have
+  to interrupt work.
 - **`status.md` is not updated by this plan.** It is written by the
   milestone wrap-up sync only.
 
 ## Not in this phase
 
-Scheduling and recurring agent work; multi-agent orchestration;
-namespace-per-user tenancy and per-user sessions inside a shared agent;
-budgets and spend limits beyond metering; memory snapshots and density
-work; a sandbox runtime other than OpenShell; Kata as a default; the
-policy advisor's auto-approval mode.
+Scheduling and recurring agent work; multi-agent orchestration as a
+product feature (the coding orchestra coordinates through GitHub, not
+through Jukebox); namespace-per-user tenancy and per-user sessions
+inside a shared agent; budgets and spend limits beyond metering, and a
+per-agent list of allowed models; storage snapshots, shared (RWX)
+volumes as a requirement, memory snapshots and density work; a companion
+Git server for team memory (a spike first); a user-facing "Connect
+GitHub" flow; Artie and a Record Store catalog page; a sandbox runtime
+other than OpenShell; Kata as a default; the policy advisor's
+auto-approval mode.

@@ -1,6 +1,7 @@
 # Target architecture — agents-jukebox (north star)
 
-Status: **proposed 2026-12-03**. This is where the system is going, not
+Status: **proposed 2026-12-03, amended the same day** (see
+[Amendments](#amendments-of-2026-12-03)). This is where the system is going, not
 what is shipped. [`overview.md`](overview.md) describes the system as
 shipped; [`../project/plans/phase-5.md`](../project/plans/phase-5.md) is
 the plan that builds towards this document. Nothing here weakens an
@@ -8,6 +9,32 @@ invariant in [`../../AGENTS.md`](../../AGENTS.md) or an ADR; where a
 mechanism is unverified it is listed under
 [Risks and open questions](#risks-and-open-questions) and gated by a
 spike in the plan.
+
+## Amendments of 2026-12-03
+
+The owner's decisions of 2026-12-03 amend this document. They are
+recorded in [`../project/plans/phase-5.md`](../project/plans/phase-5.md)
+§ Decisions, which is right where the two differ. In short:
+
+- **Jukebox stands alone.** Its provisioning operation takes an offering
+  document; Record Store and Artie are a layer on top, and Artie is not
+  built yet. Where this document says "Artie", read "a client acting for
+  a user".
+- **Jukebox builds its own harness images**, minimal, on CentOS Stream
+  10, with a written image contract.
+- **No shared storage and no storage snapshots.** Save points are a
+  git-versioned memory directory plus archive export; agent volumes use
+  single-attach storage.
+- **Every agent offers the views its harness supports**: chat, terminal,
+  and a web application where one exists.
+- **Idle stop** also covers terminal agents through the existing
+  presence, with a keep-running switch and an agent-side hold.
+- **The client stream** is server-sent events plus POST.
+- **A ninth invariant**: nothing from a conversation in logs or audit
+  lines.
+- **Tokens that expire within the hour**, renewed outside the sandbox,
+  come first, because the team of coding agents that builds this phase
+  on Jukebox itself needs them.
 
 ## Summary
 
@@ -27,7 +54,7 @@ This document proposes five additions and no removals:
   Artie.
 - **Delegated identity**, so Artie can act for a signed-in user.
 - A **declarative lifecycle**: desired state, idle stop, wake on message,
-  volume snapshots.
+  save points.
 
 The sandbox runtime, policy composition, credential relay, audit trail
 and quotas stay as they are. They are Jukebox's main strength, and every
@@ -84,7 +111,8 @@ mounted at `/sandbox/home`.
   reach (ADR-012).
 - Keycloak login, backend-enforced authorization (owner, shares, admin),
   quotas and the structured audit trail (ADR-011, ADR-015).
-- The digest-pinned harness catalog and the five ccbox images.
+- The digest-pinned harness catalog. Its five images move from the
+  owner's ccbox project to images built in this repository.
 - The tmux and xterm terminal bridge, which remains the developer
   interface (ADR-004).
 
@@ -154,7 +182,7 @@ provider substitution is unchanged and not drawn.
 | API and authorization | Every route; accepts the Keycloak session cookie or a delegated bearer token | Existing, extended |
 | Session service | Terminates session channels, stores events, serves chat clients, routes approvals and files | New |
 | Provisioner | Resolves and validates a pinned Record Store offering, creates the agent, records the release | New |
-| Reconciler | Converges each agent from desired to observed state: start, idle stop, wake, snapshots | New |
+| Reconciler | Converges each agent from desired to observed state: start, idle stop, wake | New |
 | PostgreSQL | Adds sessions, events, desired state and offering provenance | Existing, extended |
 | OpenShell gateway | Sandbox lifecycle, policy enforcement, credential providers | Existing |
 | Session host | Small process in the sandbox that runs the harness in structured mode, keeps it alive and buffers events | New, baked into harness images |
@@ -378,8 +406,8 @@ stateDiagram-v2
     Active --> Stopping: Stop
     Stopping --> Stopped: sandbox deleted, volume kept
     note right of Stopped
-        snapshot, restore and clone
-        happen while stopped
+        the volume is kept
+        while stopped
     end note
 ```
 
@@ -410,17 +438,19 @@ harness can resume a saved session from the volume, the conversation
 continues. Where it cannot, the user still sees the full history, but
 the harness starts a fresh session.
 
-### Volume snapshots
+### Save points without storage snapshots
 
-A snapshot of the agent volume, taken while the agent is stopped, gives
-three features:
+Storage snapshots are not available on the clusters this runs on, and
+not every installation will have them. Save points therefore rest on
+mechanisms that work on any volume:
 
-- Restore an agent to a save point.
-- Clone an agent, including what it has learned.
-- Take an automatic save point before an offering upgrade.
-
-The running-agent cap and the kept-volume bound continue to apply.
-Snapshots need a bound of their own.
+- The directory where an agent keeps what it learns is a local git
+  repository. Each turn that changes it is a commit; the owner lists
+  them and reverts to one. A remote is optional.
+- A directory of the agent's home can be exported as an archive and
+  imported into another agent.
+- Duplicating an agent is creating it again from the same offering
+  document.
 
 ## Harness catalog evolution
 
@@ -460,8 +490,9 @@ Two decisions are needed:
 
 - **Self-written skills.** Hermes can write new skills into its home.
   The proposal is to let it, and to treat the offering as the starting
-  state. Volume snapshots make this reversible. The Record Store
-  contract should say so explicitly.
+  state. The agent's own skills are versioned in git, apart from the
+  offering's pinned skills, which makes this reversible. The Record
+  Store contract should say so explicitly.
 - **"Allow always" approvals.** Hermes can store a permanent allowlist
   entry from an approval. Jukebox should expose only allow once, allow
   for this session and deny, until there is an admin view of stored
@@ -516,7 +547,7 @@ runtime Google donated to the CNCF.
 | Only short-lived tokens leave the platform; a GitHub App token can be narrowed to chosen repositories | [DAM security and credentials](https://github.com/dam-agents/dam/blob/main/docs/architecture/security-and-credentials.md) | A later "connect GitHub" flow in place of pasted tokens |
 | Usage and budgets by user, agent, harness and model | [DAM README](https://github.com/dam-agents/dam) | Usage metering from session events and the MaaS proxy |
 | Requests are parked while capacity or a resume is pending, not refused | [Substrate README](https://github.com/agent-substrate/substrate) | Wake on message: the message is held while the sandbox starts |
-| An actor can be reverted to its last durable snapshot | [Substrate architecture](https://github.com/agent-substrate/substrate/blob/main/docs/concepts/architecture.md) | Volume snapshots: restore and clone an agent |
+| An actor can be reverted to its last durable snapshot | [Substrate architecture](https://github.com/agent-substrate/substrate/blob/main/docs/concepts/architecture.md) | Not adopted as storage snapshots (none available): save points under git instead |
 | Each actor gets a short-lived workload identity that can federate with other identity systems | [Substrate README](https://github.com/agent-substrate/substrate) | A longer-term direction: agents that authenticate as themselves |
 
 ### Deliberately left out
@@ -540,7 +571,7 @@ a user can see. The milestones, items and gates are in
 flowchart LR
     P0["0 · Spike<br/>M22"] -- "a prompt round-trips and survives a disconnect" --> P1["1 · Sessions<br/>M23, M24"]
     P1 -- "chat works end to end, history after reload" --> P2["2 · Offerings<br/>M25"]
-    P2 -- "Artie provisions and the first task arrives" --> P3["3 · Everyone<br/>M26, M27"]
+    P2 -- "an agent is created from an offering and the first task arrives" --> P3["3 · Everyone<br/>M26, M27"]
     P3 -- "a non-developer works without a terminal" --> P4["4 · Scale out<br/>M28"]
 ```
 
@@ -548,8 +579,8 @@ flowchart LR
 |---|---|
 | 0 Spike | A session host prototype for OpenCode, the channel choice (dial-out or exec stream) and an approval round trip |
 | 1 Sessions | Session service, event store, session API and a minimal chat for one harness; the terminal is untouched |
-| 2 Offerings | The provision-from-offering operation, delegated identity, release provenance and first-task delivery; Artie works end to end |
-| 3 Everyone | The reconciler with idle stop and wake, the Hermes harness and a first non-coding offering, files, the My agents home, volume snapshots |
+| 2 Offerings | The provision-from-offering operation, delegated identity, release provenance and first-task delivery; a reference client and a console action work end to end |
+| 3 Everyone | The reconciler with idle stop and wake, the Hermes harness and a first non-coding offering, files, the My agents home, save points |
 | 4 Scale out | ACP adapters for the remaining harnesses, more than one console replica, usage metering, short-lived connection tokens, a first messaging channel |
 
 ## Risks and open questions
@@ -586,23 +617,16 @@ anything is built on top.
   for this session and deny?
 - How are an offering's pinned skill directories made discoverable for
   each harness, once delivered over the channel?
-- Does the cluster's storage class support CSI volume snapshots, and how
-  does restore interact with the kept-volume ledger?
 - Does the deployed Keycloak build support standard token exchange for a
-  confidential Artie client?
+  confidential client acting for a user?
 
-### To decide
+### Decided
 
-- Who may read conversation history: the owner and shares only, or
-  administrators too? What is the default retention?
-- Does first-task delivery enter the Record Store contract? Version 0.1
-  leaves it out of scope.
-- Does the provision-from-offering endpoint replace Artie's use of the
-  granular API, or sit beside it? The contract lists a consolidated
-  endpoint as a future possibility only.
-- What are the idle timeout defaults, and can an offering or an owner
-  change them?
-- May a Hermes agent keep the skills it writes for itself?
+The questions this section listed were settled by the owner on
+2026-12-03: who reads conversation history and for how long, first-task
+delivery in the contract, the provisioning operation replacing the
+granular calls for clients, and the idle defaults. See
+[`../project/plans/phase-5.md`](../project/plans/phase-5.md) § Decisions.
 
 ## Basis and sources
 
