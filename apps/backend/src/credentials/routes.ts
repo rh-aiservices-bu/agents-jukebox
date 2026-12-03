@@ -15,7 +15,12 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { AgentCredential, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
+import {
+  type AgentCredential,
+  HARNESS_CONSUMED_ENV,
+  type Harness,
+  type HarnessCatalogEntry,
+} from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import {
@@ -143,16 +148,25 @@ const CREDENTIAL_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
   'credential_env_check_unavailable',
   "the platform provider's environment variables could not be read; retry",
 );
-// #334 — only the env-var name and the platform provider name (both
-// non-secret) are echoed; the value never reaches this path (the guard
-// precedes registerSecret). Kept as a named function, not the
-// `CREDENTIAL_ENV_VAR_CONFLICT` constant, which agents/access.ts exports
-// with the different fixed 502 remedy sentence.
-function credentialEnvVarConflict(envVar: string, platformProviderName: string): AgentErrorBody {
-  return agentError(
-    'credential_env_var_conflict',
-    `${envVar} is already provided by the platform provider ${platformProviderName}; choose a different environment variable name`,
-  );
+// #334/#394 — only the env-var name and, for a provider collision, the
+// platform provider name (both non-secret) are echoed; the value never
+// reaches this path (the guard precedes registerSecret). ONE code
+// (`credential_env_var_conflict`), two source-specific sentences; a
+// harness-consumed name wins when a live profile also declares it, because
+// "pick a name the harness does not consume" is the actionable remedy.
+// Kept as a named function, not the `CREDENTIAL_ENV_VAR_CONFLICT`
+// constant, which agents/access.ts exports with the different fixed 502
+// remedy sentence.
+type EnvVarConflictSource =
+  | { readonly kind: 'harness'; readonly harness: Harness }
+  | { readonly kind: 'provider'; readonly providerName: string };
+
+function credentialEnvVarConflict(envVar: string, source: EnvVarConflictSource): AgentErrorBody {
+  const message =
+    source.kind === 'harness'
+      ? `${envVar} is consumed by the ${source.harness} harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name`
+      : `${envVar} is already provided by the platform provider ${source.providerName}; choose a different environment variable name`;
+  return agentError('credential_env_var_conflict', message);
 }
 // #177 — the refused body is built inline per refusal (the message names
 // the refused hosts: hosts are non-secret — the list response already
@@ -319,7 +333,10 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           // empty LAUNCH_PROVIDER_<HARNESS> means no platform provider is
           // attached: skip the check and the read. Fail closed: an
           // unreadable profile rejects the create (typed, retryable),
-          // never accepts.
+          // never accepts. The #394 harness-consumed row rides the same
+          // union and ordering: it needs no live data but stays behind the
+          // same fail-closed read, so an unreadable profile list is still a
+          // 502, never a 400.
           const platformProviderName = platformProviders[lookup.agent.harness];
           if (platformProviderName !== '') {
             let liveProfiles: ProfileLive[];
@@ -338,9 +355,12 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               liveProfiles,
             });
             if (platformEnv.has(fields.envVar)) {
-              return reply
-                .code(400)
-                .send(credentialEnvVarConflict(fields.envVar, platformProviderName));
+              const source: EnvVarConflictSource = HARNESS_CONSUMED_ENV[
+                lookup.agent.harness
+              ].includes(fields.envVar)
+                ? { kind: 'harness', harness: lookup.agent.harness }
+                : { kind: 'provider', providerName: platformProviderName };
+              return reply.code(400).send(credentialEnvVarConflict(fields.envVar, source));
             }
           }
           // Row-before-gateway ordering is deliberate: a row without a provider

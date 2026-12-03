@@ -1479,6 +1479,21 @@ closed (`502 credential_env_check_unavailable`, retry, nothing written),
 and an empty `LAUNCH_PROVIDER_<HARNESS>` disables both the check and the
 read (no platform provider is attached).
 
+Harness-consumed names (#394): the same guard has a second source that is
+harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in
+the same module. For ccbox it is `ANTHROPIC_API_KEY`, which Claude Code
+presents as `x-api-key` and which overrides the platform provider's bearer
+`ANTHROPIC_AUTH_TOKEN`; the create refuses it with the same `400
+credential_env_var_conflict` and a message naming the harness behaviour,
+under the same ordering (after the profile read, before any row, secret
+registration or provider write) and the same fail-closed read. It is
+deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
+before this guard is not auto-detected at runtime: its turn fails with the
+model provider's `403 ... Credential is not authorized for this request
+endpoint`, and the remedy is delete + recreate with a name the harness does
+not consume — there is no typed runtime path for that row. Shared
+providers remain #342.
+
 Residual: the console cannot read a live provider instance's credential
 env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
 platform provider created before a committed profile rename keeps
