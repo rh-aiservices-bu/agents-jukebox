@@ -538,10 +538,10 @@ a user can see. The milestones, items and gates are in
 
 ```mermaid
 flowchart LR
-    P0["0 · Spike<br/>M21"] -- "a prompt round-trips and survives a disconnect" --> P1["1 · Sessions<br/>M22, M23"]
-    P1 -- "chat works end to end, history after reload" --> P2["2 · Offerings<br/>M24"]
-    P2 -- "Artie provisions and the first task arrives" --> P3["3 · Everyone<br/>M25, M26"]
-    P3 -- "a non-developer works without a terminal" --> P4["4 · Scale out<br/>M27"]
+    P0["0 · Spike<br/>M22"] -- "a prompt round-trips and survives a disconnect" --> P1["1 · Sessions<br/>M23, M24"]
+    P1 -- "chat works end to end, history after reload" --> P2["2 · Offerings<br/>M25"]
+    P2 -- "Artie provisions and the first task arrives" --> P3["3 · Everyone<br/>M26, M27"]
+    P3 -- "a non-developer works without a terminal" --> P4["4 · Scale out<br/>M28"]
 ```
 
 | Step | Delivers |
