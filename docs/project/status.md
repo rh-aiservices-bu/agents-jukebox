@@ -4,22 +4,19 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-03 (**M21 is implemented, verified and deployed on
-`aj-dev`; the milestone PR is pending the owner**). `dev` = `010ee3f0` =
-`origin/dev`; `main` = `d010411d` with tag **`v0.6.0`**. The M21 work sits
-on `milestone/m21-policy-advisor` (pushed; **PR #395** into `dev`,
-awaiting the owner's merge), and the version surfaces stay 0.6.0.
+Updated: 2026-12-03 (**M21 is merged into `dev`**). `dev` = `414a62f8`
+= `origin/dev` (PR #395); `main` = `d010411d` with tag **`v0.6.0`**. The
+version surfaces stay 0.6.0; the deployed `aj-dev` image is the one built
+from the milestone branch (`9577a89e`).
 
 ## Repository
 
-- `dev` = `010ee3f0` = `origin/dev` — unchanged by M21.
+- `dev` = `414a62f8` = `origin/dev` — PR #395 merged 2026-12-03.
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- `milestone/m21-policy-advisor` — pushed as **PR #395** into `dev` (not
-  merged). The deployed image was built from `9577a89e`; later commits
-  add the docs sync, the drift fixes and a `dev` merge.
-- Milestone **#25 (M21)** holds exactly three issues (#112, #334, #335);
-  all three are implemented, reviewed, verified and accepted on the
-  branch, with their live rows posted.
+- `milestone/m21-policy-advisor` — merged; the remote branch still exists
+  (deletion now) and the deployed image was built from `9577a89e`.
+- Milestone **#25 (M21)**: #112, #334 and #335 are **closed** by the
+  merge; #393 and #394 stay open as M21 follow-ups.
 
 ## Current milestone — M21, policy advisor delivery & credential guards (#25)
 
@@ -116,14 +113,15 @@ only the start backstop catches them) is backlog, not an M21 regression.
 
 ## Owner actions
 
-1. Merge **PR #395** (branch → `dev`) when CI is green, then scope #393
-   and #394 — #394 makes the currently documented ccbox alternative a
-   false recommendation until fixed or the docs change (kept as M21
-   follow-ups by owner decision).
-2. Cleanup (owner-gated): the `issue-334` worktree and
-   `fix/m21-334-credential-env-collision`/milestone branches after the
-   merge, the stopped gate agents (`26e52316`, `d7297d85`, `092fb694`,
-   `855c62e8`), and the leftover `smoke-*`/`new-test` agents.
+1. Scope **#393** (API-proposal approvals are inert) and **#394**
+   (`ANTHROPIC_API_KEY` is the documented ccbox alternative but breaks the
+   turn via `x-api-key` precedence) — both stay M21 follow-ups by owner
+   decision; #394 makes the previously documented recommendation false
+   until fixed or the docs change (api.md now states the truth).
+2. Cleanup (owner-gated): the merged remote branch
+   `milestone/m21-policy-advisor`; the issue worktrees/branches and the
+   gate agents were already deleted by grant, and the leftover
+   `smoke-*`/`new-test` agents from earlier milestones remain.
 
 ## Agent environment notes
 
