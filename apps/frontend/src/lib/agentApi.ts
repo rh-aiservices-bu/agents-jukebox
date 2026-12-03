@@ -324,11 +324,13 @@ export function mapLifecycleError(err: unknown): string {
     if (err.status === 409 && err.code === 'running_limit_reached') {
       return err.message;
     }
-    // #212 — the gateway refused a create because a credentialed host sits in
-    // an L4-only rule; the backend's fixed copy names the remedy, so surface
-    // it verbatim (server copy only — invariant 3). Every other 502 keeps the
-    // generic text below.
-    if (err.status === 502 && err.code === 'credential_rule_l4_only') {
+    // #212/#334 — create-leg refusals whose fixed backend copy names the
+    // remedy; surface the server copy (never a submitted value —
+    // invariant 3). Every other 502 keeps the generic text below.
+    if (
+      err.status === 502 &&
+      (err.code === 'credential_rule_l4_only' || err.code === 'credential_env_var_conflict')
+    ) {
       return err.message;
     }
   }
@@ -500,6 +502,13 @@ export function mapCredentialError(err: unknown): CredentialErrors {
     // The backend's message carries the bounds only — safe to surface.
     case 'invalid_value':
       return { value: err.message };
+    // #334 — the body names the env var and the platform provider (both
+    // non-secret); point the form at the env-var field.
+    case 'credential_env_var_conflict':
+      return { envVar: err.message };
+    // #334 — the profile read failed before any write; fixed retry copy.
+    case 'credential_env_check_unavailable':
+      return { form: err.message };
     case 'credential_provider_failed':
     case 'credential_delete_failed':
       return { form: err.message };

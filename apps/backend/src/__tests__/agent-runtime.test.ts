@@ -1972,6 +1972,97 @@ describe('credentialed L4-only classification (#212)', () => {
   });
 });
 
+// #334 — the gateway's duplicate-env refusal on the create legs is
+// actionable: its own 502 code with fixed copy naming the remedy, never the
+// opaque agent_runtime_failed. Create-legs-only, like #212: stop keeps the
+// generic code, and a reworded message degrades to the generic 502.
+describe('platform env collision classification (#334)', () => {
+  const collisionText = () =>
+    "credential env key 'ANTHROPIC_AUTH_TOKEN' is provided by both provider 'm8-ccbox-claude-maas' and provider 'aj-0123'; use provider-specific env names";
+
+  it('createAgentSandbox throws the duplicate-env refusal -> credential_env_var_conflict 502, one create, no delete', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', collisionText());
+        }),
+        deleteAndWait,
+      },
+    });
+    const err = (await runtime.start(makeAgent()).catch((e: unknown) => e)) as AgentRuntimeError;
+    expect(err).toMatchObject({ code: 'credential_env_var_conflict', httpStatus: 502 });
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+    expect(deleteAndWait).not.toHaveBeenCalled();
+    // The fixed copy never embeds the gateway's text (invariant 3).
+    expect(err.message).not.toContain('ANTHROPIC');
+    expect(err.message).not.toContain('m8-ccbox-claude-maas');
+  });
+
+  it('a recreate whose post-bump create is refused -> the same code and status', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', collisionText());
+        }),
+        deleteAndWait,
+      },
+      bumpGeneration,
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
+      code: 'credential_env_var_conflict',
+      httpStatus: 502,
+    });
+    expect(deleteAndWait).toHaveBeenCalledTimes(1);
+    expect(bumpGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop with the same text stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', collisionText());
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+
+  it('the same words without the [rpc] code stay agent_runtime_failed', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new Error(collisionText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+
+  it('a message missing one clause stays agent_runtime_failed', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', "credential env key 'ANTHROPIC_AUTH_TOKEN' is duplicated");
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+});
+
 describe('statusMap', () => {
   it('issues a single listSandboxes call with the kind label selector', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
@@ -2261,6 +2352,7 @@ describe('AgentRuntimeError', () => {
     'agent_runtime_timeout',
     'agent_env_invalid',
     'credential_rule_l4_only',
+    'credential_env_var_conflict',
   ];
 
   it.each(codes)('%s never embeds the cause message in .message (CWE-209)', (code) => {

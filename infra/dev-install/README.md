@@ -100,8 +100,8 @@ entirely; re-running `install.sh console` after lowering it, disabling
 it, or rolling back the release removes or shrinks the quota object
 (it is chart-owned, so `helm uninstall` removes it too).
 
-It then continues straight through `profiles` and `verify` — neither
-needs provider credentials to exist — and always prints a pointer to
+It then continues straight through `settings`, `profiles` and `verify` —
+none needs provider credentials to exist — and always prints a pointer to
 `providers.md` at the end, as a reminder of where to add providers if
 you haven't yet. This script never touches a provider credential
 itself (invariant 3, ADR-012).
@@ -184,7 +184,7 @@ This script never creates, reads or relays a provider credential.
 ```bash
 ./infra/dev-install/install.sh all
 # or, equivalently once providers exist:
-./infra/dev-install/install.sh profiles verify
+./infra/dev-install/install.sh settings profiles verify
 ```
 
 `verify` checks pods are Ready, the console Route is Admitted, the

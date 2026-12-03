@@ -15,6 +15,7 @@ import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import { DEFAULT_PROVIDERS } from '../config.js';
 import {
   credentialProviderName,
   generateCredentialProfile,
@@ -123,6 +124,9 @@ async function setup(opts?: {
   lockWaitMs?: number;
   // #302 — the deployment's relayed-credential endpoint path per harness.
   endpointPathFor?: (harness: Harness) => string;
+  // #334 — the configured platform provider per harness; absent = the
+  // routes' DEFAULT_PROVIDERS default (a stock deployment).
+  platformProviders?: Record<Harness, string>;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -152,6 +156,7 @@ async function setup(opts?: {
         store: credStore,
         gateway,
         credentialMaxPerAgent: opts?.credentialMaxPerAgent ?? 20,
+        platformProviders: opts?.platformProviders,
         endpointPathFor: opts?.endpointPathFor,
       },
       harnessStore,
@@ -430,7 +435,7 @@ describe('POST happy path', () => {
     }
   });
 
-  it('the fake gateway recorded importPlatformProfiles then createProvider with the relayed value', async () => {
+  it('the fake gateway recorded list → import → create with the relayed value', async () => {
     const res = await withSession(
       ctx.app,
       OWNER,
@@ -440,7 +445,11 @@ describe('POST happy path', () => {
       payload: VALID_BODY,
     });
     expect(res.statusCode).toBe(201);
-    expect(ctx.gateway.calls).toHaveLength(2);
+    expect(ctx.gateway.calls.map((c) => c.op)).toEqual([
+      'listPlatformProfiles',
+      'importPlatformProfiles',
+      'createProvider',
+    ]);
     expect(ctx.gateway.imports).toHaveLength(1);
     expect(ctx.gateway.imports[0]).toHaveLength(1);
     expect(ctx.gateway.imports[0]?.[0]).toEqual({
@@ -483,7 +492,7 @@ describe('POST happy path', () => {
 });
 
 describe('POST duplicate name', () => {
-  it('409 credential_name_taken, no gateway call', async () => {
+  it('409 credential_name_taken, no provider write (the collision list is the only call)', async () => {
     const first = await withSession(
       ctx.app,
       OWNER,
@@ -500,11 +509,13 @@ describe('POST duplicate name', () => {
     )({
       method: 'POST',
       url: credUrl(ctx.agentA),
-      payload: { ...VALID_BODY, envVar: 'ANTHROPIC_AUTH_TOKEN' },
+      payload: { ...VALID_BODY, envVar: 'OPENAI_API_KEY' },
     });
     expect(second.statusCode).toBe(409);
     expectErrorBody(second.json(), 'credential_name_taken');
-    expect(ctx.gateway.calls).toHaveLength(gatewayCallsAfterFirst);
+    expect(ctx.gateway.calls.slice(gatewayCallsAfterFirst).map((c) => c.op)).toEqual([
+      'listPlatformProfiles',
+    ]);
   });
 
   it('the same name on ANOTHER agent is fine', async () => {
@@ -529,6 +540,173 @@ describe('POST duplicate name', () => {
   });
 });
 
+describe('POST platform-env collision guard (#334)', () => {
+  it('ccbox ANTHROPIC_AUTH_TOKEN -> 400 credential_env_var_conflict naming the variable and provider, nothing written', async () => {
+    const logs = captureStream();
+    const guarded = await setup({ logger: true, logStream: logs.stream });
+    try {
+      const res = await withSession(
+        guarded.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(guarded.agentA),
+        payload: { ...VALID_BODY, envVar: 'ANTHROPIC_AUTH_TOKEN' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      const message = res.json().error.message as string;
+      expect(message).toContain('ANTHROPIC_AUTH_TOKEN');
+      expect(message).toContain(DEFAULT_PROVIDERS.ccbox);
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+      expect(logs.text()).not.toContain(SENTINEL_VALUE);
+      expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
+      expect(guarded.gateway.imports).toEqual([]);
+      expect(guarded.gateway.creates).toEqual([]);
+      // The one optional read is the only gateway call a refusal makes.
+      expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+      const config = await guarded.store.getConfig(guarded.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await guarded.app.close();
+    }
+  });
+
+  it('a non-colliding native name (ANTHROPIC_API_KEY on ccbox) -> 201 and list -> import -> create', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, envVar: 'ANTHROPIC_API_KEY' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().envVar).toBe('ANTHROPIC_API_KEY');
+    expect(ctx.gateway.creates[0]?.credentials).toEqual({
+      ANTHROPIC_API_KEY: SENTINEL_VALUE,
+    });
+    expect(ctx.gateway.calls.map((c) => c.op)).toEqual([
+      'listPlatformProfiles',
+      'importPlatformProfiles',
+      'createProvider',
+    ]);
+  });
+
+  it('an empty platform provider skips the check and the profile read', async () => {
+    const skipped = await setup({
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      const res = await withSession(
+        skipped.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(skipped.agentA),
+        payload: { ...VALID_BODY, envVar: 'ANTHROPIC_AUTH_TOKEN' },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(skipped.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+      ]);
+    } finally {
+      await skipped.app.close();
+    }
+  });
+
+  it('a platform-profile read failure fails closed (502 credential_env_check_unavailable, nothing written)', async () => {
+    const failed = await setup({ gateway: { failListPlatformProfiles: true } });
+    try {
+      const res = await withSession(
+        failed.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failed.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_env_check_unavailable');
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+      expect(await failed.credStore.list(failed.agentA.id)).toEqual([]);
+      expect(failed.gateway.imports).toEqual([]);
+      expect(failed.gateway.creates).toEqual([]);
+      expect(failed.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+    } finally {
+      await failed.app.close();
+    }
+  });
+
+  it('the live profile union adds keys the committed table does not declare', async () => {
+    const unioned = await setup();
+    try {
+      unioned.gateway.liveProfiles.push({
+        id: DEFAULT_PROVIDERS.ccbox,
+        displayName: 'live ccbox',
+        description: '',
+        category: ProviderProfileCategory.INFERENCE,
+        credentials: [
+          {
+            name: 'custom',
+            description: '',
+            envVars: ['CUSTOM_PLATFORM_KEY'],
+            required: true,
+            authStyle: 'bearer',
+            headerName: 'authorization',
+            queryParam: '',
+            pathTemplate: '',
+          },
+        ],
+        endpoints: [],
+        binaries: [],
+        inferenceCapable: true,
+        discovery: { credentials: [] },
+        resourceVersion: 1n,
+      });
+      const res = await withSession(
+        unioned.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(unioned.agentA),
+        payload: { ...VALID_BODY, name: 'custom-key', envVar: 'CUSTOM_PLATFORM_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      const message = res.json().error.message as string;
+      expect(message).toContain('CUSTOM_PLATFORM_KEY');
+      expect(message).toContain(DEFAULT_PROVIDERS.ccbox);
+      expect(await unioned.credStore.list(unioned.agentA.id)).toEqual([]);
+    } finally {
+      await unioned.app.close();
+    }
+  });
+
+  it('a custom provider name still uses the harness table (no special case)', async () => {
+    const custom = await setup({
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: 'custom-ccbox-provider' },
+    });
+    try {
+      const res = await withSession(
+        custom.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(custom.agentA),
+        payload: { ...VALID_BODY, envVar: 'ANTHROPIC_AUTH_TOKEN' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toContain('custom-ccbox-provider');
+      expect(await custom.credStore.list(custom.agentA.id)).toEqual([]);
+    } finally {
+      await custom.app.close();
+    }
+  });
+});
+
 describe('POST profile error diagnostic', () => {
   it('502 credential_provider_failed + full compensation (provider -> profile -> row), no row left', async () => {
     const failing = await setup({ gateway: { importErrorDiagnostics: true } });
@@ -544,7 +722,12 @@ describe('POST profile error diagnostic', () => {
       expect(res.statusCode).toBe(502);
       expectErrorBody(res.json(), 'credential_provider_failed');
       const ops = failing.gateway.calls.map((c) => c.op);
-      expect(ops).toEqual(['importPlatformProfiles', 'deleteProvider', 'deleteProviderProfile']);
+      expect(ops).toEqual([
+        'listPlatformProfiles',
+        'importPlatformProfiles',
+        'deleteProvider',
+        'deleteProviderProfile',
+      ]);
       // #248 — the compensation never detaches (the provider was never
       // attached: attachment happens at sandbox create/recreate).
       expect(failing.gateway.detachCalls).toEqual([]);
@@ -571,6 +754,7 @@ describe('POST provider throws (compensation)', () => {
       expectErrorBody(res.json(), 'credential_provider_failed');
       const ops = failing.gateway.calls.map((c) => c.op);
       expect(ops).toEqual([
+        'listPlatformProfiles',
         'importPlatformProfiles',
         'createProvider',
         'deleteProvider',
@@ -1263,6 +1447,9 @@ describe('GET needsReEntry marker (#191)', () => {
     const streams = captureStream();
     const failed = await setup({
       gateway: { failListPlatformProfiles: true },
+      // #334 — the POST must not hit the failing read: an empty platform
+      // provider skips the guard (the GET still exercises the failure).
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
       logger: true,
       logStream: streams.stream,
     });
@@ -1487,9 +1674,9 @@ describe('per-agent credential cap (#184)', () => {
       });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'credential_limit_reached');
-      // The 2 seeded creates made import+create each; the refused POST
-      // added nothing (no import, no delete/compensation).
-      expect(capped.gateway.calls).toHaveLength(4);
+      // The 2 seeded creates made list+import+create each (6); the refused
+      // POST's one collision list is the 7th — no import, no provider write.
+      expect(capped.gateway.calls).toHaveLength(7);
       expect(capped.gateway.calls.filter((c) => c.op === 'deleteProvider')).toHaveLength(0);
       expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(2);
     } finally {
@@ -1541,6 +1728,7 @@ describe('per-agent credential cap (#184)', () => {
       expectErrorBody(res.json(), 'credential_provider_failed');
       const ops = capped.gateway.calls.map((c) => c.op);
       expect(ops).toEqual([
+        'listPlatformProfiles',
         'importPlatformProfiles',
         'createProvider',
         'deleteProvider',
@@ -1872,6 +2060,7 @@ describe('credential DELETE vs credential POST race (#235)', () => {
       expect(del.statusCode).toBe(204);
       const providerName = credentialProviderName(post.json().id);
       expect(raced.gateway.calls.map((c) => c.op)).toEqual([
+        'listPlatformProfiles',
         'importPlatformProfiles',
         'createProvider',
         'detachSandboxProvider',
@@ -1944,11 +2133,13 @@ describe('credential DELETE vs credential POST race (#235)', () => {
       const firstProvider = credentialProviderName(first.id);
       const secondProvider = credentialProviderName(post.json().id);
       expect(raced.gateway.calls.map((c) => c.op)).toEqual([
+        'listPlatformProfiles',
         'importPlatformProfiles',
         'createProvider',
         'detachSandboxProvider',
         'deleteProvider',
         'deleteProviderProfile',
+        'listPlatformProfiles',
         'importPlatformProfiles',
         'createProvider',
       ]);

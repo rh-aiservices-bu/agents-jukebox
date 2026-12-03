@@ -13,7 +13,12 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HARNESS_BINARIES, HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import {
+  HARNESS_BINARIES,
+  HARNESS_NAMES,
+  HARNESS_PLATFORM_ENV,
+  type Harness,
+} from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROVIDERS } from '../config.js';
 import { AUTH_STYLE_BY_HARNESS } from '../credentials/profiles.js';
@@ -54,16 +59,25 @@ function ocboxApiKeyEnvName(): string {
   return match[1] as string;
 }
 
-// The credential env var each harness's wiring reads natively (spike S-C /
-// inference-env.ts for ccbox, qcbox, ompbox; ocbox and cxbox are derived
-// from the code above so a rename on either side fails here).
-const EXPECTED_CREDENTIAL_ENV: Record<string, string> = {
-  'ccbox-claude.yaml': 'ANTHROPIC_AUTH_TOKEN',
-  'ocbox-opencode.yaml': ocboxApiKeyEnvName(),
-  'qcbox-qwen.yaml': 'OPENAI_API_KEY',
-  'cxbox-codex.yaml': codexEnvKeyFromShim(),
-  'ompbox-omp.yaml': 'AIAND_API_KEY',
+// The harness → committed YAML map, shared by the env-key derivation and the
+// #87 drift guards below.
+const PROFILE_BY_HARNESS: Record<Harness, string> = {
+  ccbox: 'ccbox-claude.yaml',
+  ocbox: 'ocbox-opencode.yaml',
+  qcbox: 'qcbox-qwen.yaml',
+  cxbox: 'cxbox-codex.yaml',
+  ompbox: 'ompbox-omp.yaml',
 };
+
+// #334 — the YAML side is compared to the shared table (the credential
+// create guard's authority); the code-side derivations below are compared
+// against the table too, so a rename on either side fails here.
+const EXPECTED_CREDENTIAL_ENV: Record<string, string> = Object.fromEntries(
+  HARNESS_NAMES.map((harness) => [
+    PROFILE_BY_HARNESS[harness],
+    HARNESS_PLATFORM_ENV[harness][0] ?? '',
+  ]),
+);
 
 const EXPECTED_PROFILE_ID: Record<string, string> = {
   'ccbox-claude.yaml': DEFAULT_PROVIDERS.ccbox,
@@ -106,6 +120,12 @@ function extractBinaries(yaml: string): string[] {
 }
 
 describe('provider profile / inference wiring consistency (#70)', () => {
+  it('HARNESS_PLATFORM_ENV has a non-empty row for every harness', () => {
+    for (const harness of HARNESS_NAMES) {
+      expect(HARNESS_PLATFORM_ENV[harness], `${harness} platform env keys`).not.toEqual([]);
+    }
+  });
+
   for (const [file, expectedEnv] of Object.entries(EXPECTED_CREDENTIAL_ENV)) {
     it(`${file} credential env_vars matches the harness's native credential var`, () => {
       expect(extractEnvVar(readProfile(file))).toBe(expectedEnv);
@@ -128,34 +148,17 @@ describe('provider profile / inference wiring consistency (#70)', () => {
   // profile-vs-derived-name comparison above), so a future reader sees the
   // literal shape each side produces.
   it("codex shim's -c model_providers.maas.env_key matches the derived name", () => {
-    expect(harnessCliShim('codex')).toContain(
-      `model_providers.maas.env_key=${EXPECTED_CREDENTIAL_ENV['cxbox-codex.yaml']}`,
-    );
+    expect(codexEnvKeyFromShim()).toBe(EXPECTED_CREDENTIAL_ENV['cxbox-codex.yaml']);
   });
 
   it("ocbox's derived OPENCODE_CONFIG_CONTENT apiKey matches the derived name", () => {
-    const env = deriveInferenceEnv('ocbox', {
-      JUKEBOX_LLM_BASE_URL: SAMPLE_BASE_URL,
-      JUKEBOX_LLM_MODEL: SAMPLE_MODEL,
-    });
-    const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT as string);
-    expect(config.provider.maas.options.apiKey).toBe(
-      `{env:${EXPECTED_CREDENTIAL_ENV['ocbox-opencode.yaml']}}`,
-    );
+    expect(ocboxApiKeyEnvName()).toBe(EXPECTED_CREDENTIAL_ENV['ocbox-opencode.yaml']);
   });
 });
 
 // #87 — the shared `HARNESS_BINARIES` table and the relay's
 // `AUTH_STYLE_BY_HARNESS` cannot drift from the committed profile YAMLs.
 describe('credential relay drift guards (#87)', () => {
-  const PROFILE_BY_HARNESS: Record<Harness, string> = {
-    ccbox: 'ccbox-claude.yaml',
-    ocbox: 'ocbox-opencode.yaml',
-    qcbox: 'qcbox-qwen.yaml',
-    cxbox: 'cxbox-codex.yaml',
-    ompbox: 'ompbox-omp.yaml',
-  };
-
   it('HARNESS_BINARIES deep-equals the binaries blocks of every committed harness profile', () => {
     for (const harness of HARNESS_NAMES) {
       const yaml = readProfile(PROFILE_BY_HARNESS[harness]);

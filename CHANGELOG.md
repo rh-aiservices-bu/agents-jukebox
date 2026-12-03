@@ -21,6 +21,48 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   for execution. Indexed from
   `AGENTS.md`, `docs/README.md` and `docs/project/overall-plan.md`.
 
+- feat(dev-install): converge the gateway-global policy-advisor settings
+  (#112, M21). A new `settings` step (after `console`, before `profiles`)
+  runs an ids-only `ops settings` command inside the console pod: it reads
+  `agent_policy_proposals_enabled` and `proposal_approval_mode` through the
+  gateway facade, writes only missing/drifted values globally (`true` /
+  `manual`; no sandbox scope, no chart key, no UI/API toggle, no other
+  approval mode), reads back, and exits 1 on residual drift; `settings
+  --check` is the read-only mode. A second run prints `unchanged` with an
+  equal settings revision (the ADR-014 twice test). The Administration
+  advisor card now states the 0.1.11 truth: proposals are drafted and
+  held for manual approval, and the in-sandbox guide is not installed on
+  this gateway (#335, upstream #3698).
+
+### Changed
+
+- docs(advisor): record that OpenShell 0.1.11's in-sandbox policy-advisor
+  guide files are not installed in any mode (#335, M21; upstream
+  ai-openshell/openshell#3698). The advisor API and manual denial drafts
+  work (`policy.local` 200; pending L4 `UNSPECIFIED` chunks held by
+  `manual`), so #112 ships the enablement and the manual-only guarantee
+  without a guide-presence row; ADR-012 § Amendment 2026-12-03, the
+  deployment known-limit note and `lessons.md` carry the split.
+
+### Fixed
+
+- fix(credentials): reject a relayed credential whose env var the agent
+  harness's platform provider already supplies (#334, M21).
+  `POST /api/agents/:id/credentials` answers a typed
+  `400 credential_env_var_conflict` naming the variable and the conflicting
+  platform provider before any row, secret registration or provider write;
+  the env-key authority is the committed `HARNESS_PLATFORM_ENV` table pinned
+  to `infra/openshell/profiles/*.yaml` by the consistency test, with the
+  matching live profile unioned in. A profile-read failure fails closed
+  (`502 credential_env_check_unavailable`), and an empty
+  `LAUNCH_PROVIDER_<HARNESS>` disables the check. A collision that still
+  reaches sandbox create (a pre-existing row, or a provider lagging a
+  committed profile rename) answers `502 credential_env_var_conflict` on
+  start/recreate with a fixed delete-and-recreate remedy instead of the
+  opaque `agent_runtime_failed`; the SPA's lifecycle and credential error
+  maps show the backend copy and the credential form no longer suggests
+  `ANTHROPIC_AUTH_TOKEN`. Shared providers are #342.
+
 ## [0.6.0] — 2026-12-02
 
 The Phase 4 release: identity/session security with PostgreSQL-backed `/term`

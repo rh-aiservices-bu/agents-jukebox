@@ -19,7 +19,8 @@
 #   STEP…  — run one or more named steps directly, in the order given.
 #
 # Steps, in order: check, namespace, controller, gateway, realm,
-# oidc-secret, oidc-enable, console-secrets, console, profiles, verify.
+# oidc-secret, oidc-enable, console-secrets, console, settings, profiles,
+# verify.
 #
 # Params file: allowlisted KEY=value pairs, never `source`d (lib/common.sh
 # parses it line by line). Default path: <repo>/logs/dev-install/${AJ_NS}.env
@@ -60,8 +61,8 @@ source "$SCRIPT_DIR/lib/keycloak.sh"
 # shellcheck source=infra/dev-install/lib/ops.sh disable=SC1091
 source "$SCRIPT_DIR/lib/ops.sh"
 
-ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
-VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console profiles verify)
+ALL_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console settings profiles verify)
+VALID_STEPS=(check namespace controller gateway realm oidc-secret oidc-enable console-secrets console settings profiles verify)
 
 usage() {
   cat <<EOF
@@ -102,7 +103,7 @@ EOF
 
 run_all() {
   local s
-  for s in check namespace controller gateway realm oidc-secret oidc-enable console-secrets console; do
+  for s in check namespace controller gateway realm oidc-secret oidc-enable console-secrets console settings; do
     run_step "$s"
   done
   # step_console's own `oc rollout status` already blocks until the
