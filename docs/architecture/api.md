@@ -1022,8 +1022,11 @@ native credential names (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
 provider already supplies that name** — such a credential could never
 attach. The create answers `400 credential_env_var_conflict` naming the
 variable and the conflicting platform provider (for ccbox the refused name
-is `ANTHROPIC_AUTH_TOKEN`; `ANTHROPIC_API_KEY` remains the documented
-alternative). The env-key authority is the committed table
+is `ANTHROPIC_AUTH_TOKEN`). `ANTHROPIC_API_KEY` passes this check but is
+**not** a working ccbox alternative: Claude Code presents it as
+`x-api-key` over the platform provider's bearer token, so the turn fails
+(#394; use a non-native variable name the harness config references).
+The env-key authority is the committed table
 `HARNESS_PLATFORM_ENV` (`packages/shared/src/harness-credentials.ts`),
 pinned to `infra/openshell/profiles/*.yaml` by
 `profiles-consistency.test.ts`; the live profile matching the configured
