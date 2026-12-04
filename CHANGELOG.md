@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(sessions): the session channel endpoint and per-agent credential
+  (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
+  dispatcher; the session host's bearer is verified as `sha256` against
+  `agent_channel_keys` (migration `021`) before the handshake, then hello
+  protocol 1, one live channel per agent (4414), foreign session/agent
+  (4413), 256 KiB frame and token-bucket caps (4411/4412), resume acks and
+  the at-least-once outbox flush. The `aj-channel-<agentId>` provider
+  authorizes only the console host and port with `/agent-channel/**` for
+  `SESSION_CHANNEL_BINARIES`, is minted on create, reused on start and
+  rotated on recreate; only the hash is stored. The agent DELETE releases
+  it and the orphan sweep recognises it. No session API or UI yet.
 - feat(sessions): the shared session contract and its schema (#351, M23) —
   `packages/shared/src/sessions.ts` defines the seven event kinds, the
   channel frames (`hello`/`event`/`ack`/`command`/`command_ack`), the five

@@ -1,6 +1,7 @@
 import { CREDENTIAL_PROVIDER_NAME_PATTERN } from '../credentials/profiles.js';
 import { teardownCredentialProvider } from '../credentials/teardown.js';
 import type { GatewayClient } from '../gateway/client.js';
+import { CHANNEL_PROVIDER_NAME_PATTERN } from '../sessions/channel-credential.js';
 
 /**
  * #176 — the one-off orphan sweep's helpers (`ops/cli.js orphans`). An
@@ -46,7 +47,10 @@ export function selectOrphanedRelayNames(
 ): string[] {
   const candidates = new Set<string>();
   for (const name of [...live.providerNames, ...live.profileIds]) {
-    if (CREDENTIAL_PROVIDER_NAME_PATTERN.test(name) && !rowNames.has(name)) {
+    if (
+      (CREDENTIAL_PROVIDER_NAME_PATTERN.test(name) || CHANNEL_PROVIDER_NAME_PATTERN.test(name)) &&
+      !rowNames.has(name)
+    ) {
       candidates.add(name);
     }
   }

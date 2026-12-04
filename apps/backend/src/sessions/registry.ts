@@ -5,6 +5,7 @@
 // immediately when the channel is live; `send` is the only writer and never
 // returns a frame body.
 
+import type { SessionFrame } from '@agents-jukebox/shared';
 import type { WebSocket } from 'ws';
 
 export interface ChannelRegistry {

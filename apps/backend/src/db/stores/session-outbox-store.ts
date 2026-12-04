@@ -96,11 +96,18 @@ export async function listUndeliveredOutbox(
   return result.rows.map(toOutbox);
 }
 
-/** The `command_ack` path: true only for the call that flips the row. */
-export async function markOutboxDelivered(db: Queryable, id: string): Promise<boolean> {
+/** The `command_ack` path: true only for the call that flips the row. When
+ *  `agentId` is given, the row must belong to that agent — the channel scopes
+ *  the ack so one sandbox cannot suppress another agent's command. */
+export async function markOutboxDelivered(
+  db: Queryable,
+  id: string,
+  agentId?: string,
+): Promise<boolean> {
   const result = await db.query(
-    'UPDATE session_outbox SET delivered_at = now() WHERE id = $1 AND delivered_at IS NULL',
-    [id],
+    `UPDATE session_outbox SET delivered_at = now()
+      WHERE id = $1 AND delivered_at IS NULL AND ($2::uuid IS NULL OR agent_id = $2)`,
+    [id, agentId ?? null],
   );
   return (result.rowCount ?? 0) > 0;
 }

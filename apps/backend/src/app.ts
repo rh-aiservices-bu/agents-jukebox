@@ -46,10 +46,11 @@ import {
   resolveCeiling,
 } from './policy/network-ceiling.js';
 import { registerSecurityHeaders } from './security-headers.js';
+import { registerSessionChannelRoutes, type SessionStores } from './sessions/index.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
-import type { UpgradeRoute } from './upgrade.js';
+import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig };
@@ -163,6 +164,10 @@ export interface CreateAppOptions {
     // (fail-closed for every test app).
     appExposure?: AppExposure;
   };
+  // #353 — the session channel's stores and frame-rate bound. Optional like
+  // the rest of the block: absent = no /agent-channel/ surface (DB-free
+  // apps), production always wires it (index.ts).
+  sessions?: SessionStores & { frameRate: number };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #182 — the /api/ready DB leg. Optional like every other block: absent =
@@ -351,7 +356,6 @@ export async function registerRoutes(
       ...options.term,
       app,
       tickets: options.auth?.tickets,
-      allowedOrigin: options.auth?.config.publicOrigin,
       // The /term/:agentId upgrade needs a store lookup and a status
       // projection; absent when no agent API is wired. #198 — the bootstrap's
       // catalog read (the same store the #90 create guard and the runtime
@@ -365,6 +369,18 @@ export async function registerRoutes(
         : undefined,
       revocation,
       upgradeRoutes,
+    });
+  }
+
+  // #353 — the channel needs the term/apps dispatcher's shared table and the
+  // agent store. Registered after the term surface (order is irrelevant: the
+  // dispatcher closes over the array and is installed once below).
+  if (options?.sessions !== undefined && options.agents !== undefined) {
+    registerSessionChannelRoutes({
+      ...options.sessions,
+      store: options.agents.store,
+      upgradeRoutes,
+      log: app.log,
     });
   }
 
@@ -601,6 +617,16 @@ export async function registerRoutes(
       allowedOrigin: auth.config.publicOrigin,
       publicOrigin: auth.config.publicOrigin,
       adminGroup: auth.config.adminGroup,
+    });
+  }
+
+  // #353 — ONE `upgrade` listener for every pushed surface. Term no longer
+  // installs it; a channel-only or apps-only app still dispatches, and an
+  // unknown prefix is destroyed by the dispatcher. No surface = no listener
+  // (the pre-#113 behaviour for a router-only test app).
+  if (upgradeRoutes.length > 0) {
+    installUpgradeDispatcher(app, upgradeRoutes, {
+      allowedOrigin: options?.auth?.config.publicOrigin,
     });
   }
 }
