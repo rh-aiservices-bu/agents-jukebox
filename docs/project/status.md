@@ -84,10 +84,11 @@ tool guard forbids force deletion).
 - The M32 catalog rows were updated through the admin API (audited):
   ccbox/qcbox/cxbox on run 4, ompbox on the run-5 grammar image; ocbox
   unchanged.
-- M32 test agents are stopped and left in place (no deletes):
-  `m32-ccbox-live`, `m32-cxbox-final`, `m32-qcbox-final`,
-  `m32-qcbox-final2`, `m32-ompbox-final`, `m32-ompbox-grammars`,
-  `m32-browser-live`; the two `m32-egress-probe*` sandboxes are stopped.
+- Nine M32 test agents are stopped and left in place (no deletes):
+  `m32-ccbox-live`, `m32-qcbox-live`, `m32-qcbox-old`, `m32-qcbox-final`,
+  `m32-qcbox-final2`, `m32-cxbox-final`, `m32-ompbox-final`,
+  `m32-ompbox-grammars`, `m32-browser-live`; the two `m32-egress-probe*`
+  sandboxes are stopped.
 - The temporary M32 gateway registration `m32` and its port-forward are
   session artifacts; the device token expires within hours.
 
