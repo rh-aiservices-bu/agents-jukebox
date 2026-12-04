@@ -157,6 +157,15 @@ describe('OpenCode adapter (#352, S19 mapping)', () => {
     expect(adapter.fromDecision({ sessionId: 's', options: [] }, 'deny')).toEqual({
       outcome: { outcome: 'cancelled' },
     });
+    expect(
+      adapter.fromDecision(
+        {
+          sessionId: 's',
+          options: [{ optionId: 'always', name: 'Always allow', kind: 'allow_always' }],
+        },
+        'allow_once',
+      ),
+    ).toEqual({ outcome: { outcome: 'cancelled' } });
   });
 
   it('ignores unknown update variants and maps user chunks to the user role', () => {

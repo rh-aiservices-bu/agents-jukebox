@@ -7,6 +7,7 @@
 import {
   isSessionFrame,
   SESSION_CLOSE_PROTOCOL,
+  SESSION_FRAME_MAX_BYTES,
   SESSION_PROTOCOL_VERSION,
   type SessionFrame,
   type SessionHelloFrame,
@@ -89,7 +90,10 @@ export class ChannelClient {
     if (this.stopped || this.fatal) {
       return;
     }
-    const socket = new WebSocket(this.options.url, { handshakeTimeout: 10_000 });
+    const socket = new WebSocket(this.options.url, {
+      handshakeTimeout: 10_000,
+      maxPayload: SESSION_FRAME_MAX_BYTES,
+    });
     this.socket = socket;
 
     socket.on('open', () => {

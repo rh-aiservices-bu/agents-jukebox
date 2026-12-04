@@ -128,12 +128,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
 
   fromDecision(request: AcpPermissionRequest, decision: PermissionOption): AcpPermissionReply {
     if (decision === 'deny') {
-      const reject = this.optionByKind(request, ['reject_once', 'reject_always']);
+      const reject = this.optionByKind(request, ['reject_once']);
       return reject === undefined
         ? { outcome: { outcome: 'cancelled' } }
         : { outcome: { outcome: 'selected', optionId: reject.optionId } };
     }
-    const allow = this.optionByKind(request, ['allow_once', 'allow_always']);
+    // Never select `allow_always`: it is a permanent harness-side grant the
+    // user did not approve and #356 cannot see. No one-shot option ⇒ cancel.
+    const allow = this.optionByKind(request, ['allow_once']);
     return allow === undefined
       ? { outcome: { outcome: 'cancelled' } }
       : { outcome: { outcome: 'selected', optionId: allow.optionId } };

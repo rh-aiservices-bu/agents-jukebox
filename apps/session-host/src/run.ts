@@ -45,6 +45,10 @@ export function run(options: RunOptions = {}): void {
       exit(0);
       return;
     }
+    // No stack, no path echo beyond the code (a journal/home error is not a
+    // reason to print internals into the sandbox log).
+    log({ level: 'error', code: 'host_start_failed', agentId: config.agentId });
+    exit(1);
     throw error;
   }
 }

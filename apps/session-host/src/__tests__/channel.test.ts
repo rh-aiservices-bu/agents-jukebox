@@ -50,4 +50,32 @@ describe('channel client (#352)', () => {
     expect(logs.lines.filter((line) => line.code === 'protocol_version_refused')).toHaveLength(1);
     client.stop();
   });
+
+  it('closes and reconnects on a frame that is not a SessionFrame', async () => {
+    let connections = 0;
+    const second = Promise.withResolvers<void>();
+    const port = await startServer((socket) => {
+      connections += 1;
+      if (connections === 1) {
+        socket.send('{"type":"mystery"}');
+      } else {
+        second.resolve();
+      }
+    });
+    const logs = captureLogs();
+    const client = new ChannelClient({
+      url: `ws://127.0.0.1:${port}/agent-channel/a1`,
+      agentId: 'a1',
+      log: logs.log,
+      handlers: {
+        onReady: () => undefined,
+        onFrame: () => undefined,
+        onFatal: () => undefined,
+      },
+    });
+    client.start();
+    await second.promise;
+    expect(logs.lines.some((line) => line.code === 'channel_invalid_frame')).toBe(true);
+    client.stop();
+  });
 });
