@@ -20,7 +20,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the pilot may do alone, three milestone re-cuts). `phase-5.md`,
   `overall-plan.md` and `AGENTS.md` follow: milestones M32 (*Harness
   images*: #397, #398, #117) and M33 (*Offerings on sessions*: #368 to
-  #371) are added, #274 moves to M31, and M25 keeps #364 to #367.
+  #371) are added, #274 moves to M31, and M25 keeps #364 to #367. The
+  owner's answers to the specs' open questions are recorded too, with a
+  new item 32.1 (#415), a browser variant of the coding images.
 - docs: the target architecture, or north star
   (`docs/architecture/target-architecture.md`), and the Phase 5 plan,
   M22–M31 (`docs/project/plans/phase-5.md`) — the move from a terminal

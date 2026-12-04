@@ -51,7 +51,28 @@ milestones as they were when reviewed.
 | R6 | F8 | **One strong seat, on the standard profile, and measure.** With R1 the reviewers are GPT, so a strong seat writing with Opus is still reviewed by another vendor; the proposal under F8 to move it to a non-Claude model is void. The pilot records the wait on the strong seat; a second one is added if the queue justifies it |
 | R7 | F9 | **Item 22.6 (#350) is done from the workstation, now**, outside the orchestra. The Apps stay installed on this repository only |
 
-Still open: the *Proposal* and *Owner* rows of the question table.
+The owner then answered the spec questions marked *Proposal* and
+*Owner* in the table further down. Each answer is a decision comment on
+its issue:
+
+- The ten proposals written in the specs are accepted as they stand
+  (#351, #366, #367, #370, #372, #381 twice, #397 twice, #400), and the
+  pilot is woken by a polling loop (#403).
+- #401: the volume binding mode is a chart setting; no ClusterRole.
+- #404: one model-service key per group of seats.
+- #398: minimal images that carry language servers; the browser is a
+  separate variant, a new item 32.1 (#415) in M32.
+- #368: 5 MB, 200 files and depth 8 per skill; 20 skills and 25 MB per
+  offering; deploy-time settings.
+- #375: a message waits up to 5 minutes for a wake.
+- #135: a group is shown as its full path.
+
+Still open: #364 (only if S20 ends on its fallback), the single-attach
+class of the dev cluster (#401), when the orchestra changes cluster
+(#405), whether the installed Oh My Pi runs one issue in batch (#403),
+and the exact list of language servers (#398 records a reading to
+confirm). The rows marked *Plan* are this review's reading of the plan,
+not decisions.
 
 ## Findings
 

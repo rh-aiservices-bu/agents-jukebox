@@ -28,7 +28,7 @@ with the re-cut; an item keeps its number when it changes milestone.
 | M29 | 29.1 #399, 28.4 #389, 29.2 #400, 29.3 #401, 29.4 #402, 29.5 #403, 29.6 #404, 29.7 #405, 29.8 #323 |
 | M30 | 30.1 #275, 30.2 #343, 30.3 #342 |
 | M31 | 31.1 #409, 31.2 #410, 31.3 #411, 31.4 #412, 24.8 #274 |
-| M32 | 23.9 #397, 24.6 #398, 24.7 #117 |
+| M32 | 23.9 #397, 24.6 #398, 24.7 #117, 32.1 #415 |
 | M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350, 22.7 #408 |
 | M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358 |
 | M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363 |
@@ -128,6 +128,11 @@ decision comment.
 - Order: the pipeline (23.9) and the four coding images at terminal
   parity (24.6) in M32, a track of its own; the ocbox image with the
   session host in M23 (23.7); `hmbox` in M27.
+- The coding images stay minimal but carry language servers, which Oh
+  My Pi needs to work well. A browser (Chromium and Playwright) is a
+  separate variant, ompbox first (32.1).
+- One image workflow with a harness input and a matrix; the base image
+  is published.
 
 #### Offerings, Record Store and Artie
 
@@ -189,6 +194,11 @@ decision comment.
   the hour; spike S22 (29.1) runs before the orchestra starts. The
   implementers' App may change workflow files; a pull request that
   touches `.github/` always gets the security reviewer.
+- The pilot is woken by a polling loop and starts from a clean context
+  each time; it does not run continuously.
+- One model-service key per group: one for the free seats, one for the
+  strong seat and the pilot, so that paid usage on the first shows a
+  seat that left its profile.
 - The model service has no model-scoped keys and no spend caps: the
   free and paid split is by configuration, a cost control and not a
   security boundary.
@@ -236,6 +246,18 @@ applied in this file and in the issues:
   in this repository as an example offering.
 - First messaging channel: Telegram, notifications only by default,
   full conversation as an administrator's choice.
+- Limits, all deploy-time settings: a session event is at most 256 KiB;
+  a skill is at most 5 MB, 200 files and 8 levels deep, an offering at
+  most 20 skills and 25 MB; a message waits up to 5 minutes for a wake.
+- An unsupported offering answers 422. Lifecycle routes answer 200 with
+  a transitional status.
+- An offering's baseline must contain every platform grant and add no
+  write path.
+- The volume binding mode is a chart setting: the console gets no
+  cluster-scoped right to read storage classes.
+- The stable instance shares the Keycloak realm, with separate clients.
+- A group is shown as its full path. Only Hermes gets a memory
+  directory at first; a save point can be named.
 
 ## Milestones
 
@@ -325,6 +347,7 @@ the one that remains until then.
 | 23.9 | **Harness image pipeline, image contract and base image.** [infrastructure, CI] `images/` with a CentOS Stream 10 base (base passed as a build argument), a workflow beside the console image workflow that publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` and prints the digest reference, a written image contract derived from the code, and a check script. No dependency on the session layer. | The base image builds and passes the contract check; every contract entry names the code that relies on it. | Workflow run; docs gate. |
 | 24.6 | **Jukebox images for ccbox, qcbox, cxbox and ompbox at terminal parity.** [cross-service] Four images on the base of 23.9, terminal only, one harness at a time; the catalog pins them; no reference to `quay.io/guimou` remains. Independent of the session layer. | Each harness opens its terminal, answers through MaaS and reports presence as before on its new image. | Contract check in CI; one live row per harness. |
 | 24.7 | **ompbox tree-sitter grammars (#117).** In the ompbox image built here: Oh My Pi has its grammars without downloading at run time, and the natives directory stays non-writable by other users. | A syntax-aware tool works with no download attempt and no retry noise, also without a route to the grammar host. | Real gateway. |
+| 32.1 | **Browser variant of the coding harness images (#415).** [infrastructure] The ompbox image plus Chromium and Playwright, published beside the plain one by the pipeline of 23.9; the layer is reusable by the other harnesses. Added on 2026-12-03: nine items have browser rows, and the plain images carry no browser. | Headless Chromium runs a Playwright script in a sandbox on the variant; the plain ompbox image is unchanged. | Contract check in CI; one live row. |
 
 ### M22 — Session spikes and decisions
 
