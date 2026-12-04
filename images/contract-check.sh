@@ -66,8 +66,9 @@ ROW_BINS=()
 # are the literals of packages/shared/src/index.ts (HARNESS_CLI,
 # HARNESS_STATE_DIRS) and packages/shared/src/harness-binaries.ts
 # (HARNESS_BINARIES); the drift test fails on any mismatch.
-# ocbox is in the contract but has no M32 image (#357); its provider
-# profile still pins the binaries list.
+# ocbox is in the contract and its image is built with #357 (terminal
+# parity at phase 1, the session host at phase 2); its provider profile
+# pins the binaries list.
 ccbox|claude|/sandbox/.claude|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/claude
 ocbox|opencode|/sandbox/.config/opencode,/sandbox/.local/share/opencode,/sandbox/.local/state/opencode,/sandbox/.cache/opencode|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/opencode,/usr/local/lib/node_modules/opencode-ai/**
 qcbox|qwen|/sandbox/.qwen|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/qwen,/usr/local/lib/node_modules/@qwen-code/**,/usr/bin/node-24,/usr/local/bin/node
