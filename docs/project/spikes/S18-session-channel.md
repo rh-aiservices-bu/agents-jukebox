@@ -1,7 +1,11 @@
 # S18 — Session channel transport
 
-Status: planned (2026-12-04, #345, M22) — Question, Assumption, Method and
-Success criteria written before any run; Findings, Cleanup and Verdict follow.
+Status: run (2026-12-04, #345, M22) — verdict **dial-out**: a sandbox holds
+an authenticated WebSocket to the edge-TLS Route through the supervisor proxy
+and a provider substitutes the bearer credential in the handshake;
+substitution is endpoint-scoped, not binary-scoped (the constraint for 23.4).
+Exec stays for control frames only. Question, Assumption, Method and Success
+criteria were committed before the run (cc7055ff).
 
 ## Question
 
