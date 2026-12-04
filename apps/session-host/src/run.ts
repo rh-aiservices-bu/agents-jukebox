@@ -1,0 +1,50 @@
+// Runnable entry (#352): parse the composed env, wire the host, exit codes.
+// `JUKEBOX_CHANNEL_TOKEN` is deliberately never read: the supervisor injects
+// the real credential in the WebSocket handshake (invariant 3/6).
+import { ConfigError, type HostConfig, readConfig } from './config.js';
+import { AlreadyRunningError, SessionHost } from './host.js';
+import { createLogger, type Logger } from './log.js';
+
+export interface RunOptions {
+  env?: NodeJS.ProcessEnv;
+  exit?: (code: number) => void;
+  log?: Logger;
+}
+
+function loadConfig(log: Logger, env: NodeJS.ProcessEnv, exit: (code: number) => void): HostConfig {
+  try {
+    return readConfig(env);
+  } catch (error) {
+    const code = error instanceof ConfigError ? error.code : 'invalid_config';
+    log({ level: 'error', code });
+    exit(1);
+    throw error;
+  }
+}
+
+export function run(options: RunOptions = {}): void {
+  const log = options.log ?? createLogger();
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const config = loadConfig(log, options.env ?? process.env, exit);
+  try {
+    const host = new SessionHost({
+      ...config,
+      log,
+      onFatal: () => exit(1),
+    });
+    host.start();
+    const shutdown = (): void => {
+      host.stop();
+      exit(0);
+    };
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+  } catch (error) {
+    if (error instanceof AlreadyRunningError) {
+      log({ level: 'info', code: 'already_running', agentId: config.agentId });
+      exit(0);
+      return;
+    }
+    throw error;
+  }
+}

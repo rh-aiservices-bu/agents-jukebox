@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(sessions): the session host in the sandbox (#352, M23) — a new
+  `apps/session-host` workspace that owns the harness over ACP (stdio
+  JSON-RPC), maps OpenCode notifications to the shared seven-kind event
+  model, journals unacked events and executed command ids in
+  `$HOME/.jukebox/session-host/`, and dials out to the console channel with
+  hello/ack/command_ack, a 20 s ping and 1 s→15 s reconnect backoff. It holds
+  no credential (the supervisor substitutes it in the handshake), splits
+  oversized agent text at the payload bound (D-A), suppresses `session/load`
+  replay, owns `allow_session` scope and the permission backstop, and logs
+  ids/types/sizes/codes only. CI publishes a digest-pinned OCI image with
+  `/jukebox-session-host` and its SHA-256 for the ocbox image to copy.
 - feat(sessions): the shared session contract and its schema (#351, M23) —
   `packages/shared/src/sessions.ts` defines the seven event kinds, the
   channel frames (`hello`/`event`/`ack`/`command`/`command_ack`), the five

@@ -1,0 +1,30 @@
+// Content-free logger (#352; invariant 9). The signature has no free-text
+// field, so prompt/answer text, tool output or a credential value cannot be
+// passed by accident. Ids, types, sizes and codes are the allowed metadata.
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export interface LogFields {
+  level: LogLevel;
+  code: string;
+  agentId?: string;
+  sessionId?: string;
+  eventType?: string;
+  hostEventId?: string;
+  seq?: number;
+  bytes?: number;
+  closeCode?: number;
+}
+
+export type Logger = (fields: LogFields) => void;
+
+export function createLogger(
+  sink: (line: string) => void = (line) => {
+    process.stdout.write(`${line}\n`);
+  },
+): Logger {
+  return (fields) => {
+    sink(JSON.stringify({ ts: new Date().toISOString(), ...fields }));
+  };
+}
+
+export const silentLogger: Logger = () => {};
