@@ -10,6 +10,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(images): the ompbox browser variant (#415, M32) — a
+  harness-agnostic layer built FROM the plain ompbox digest of the same
+  workflow run and published as the second tag
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<plain tag>-browser`.
+  It installs Chromium (EPEL 10), the DejaVu Sans font (BaseOS) and
+  Playwright 1.65.2 under `/usr/local/lib/jukebox-browser` — the sandbox
+  filesystem policy grants `/usr`, not `/opt` — and launches the packaged
+  Chromium with an explicit `executablePath` because Playwright does not
+  read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`. The workflow builds the
+  plain ompbox image in its own job so the variant can extend that run's
+  pushed digest, and the new `browser` contract stage proves Chromium,
+  Playwright, the env and a real headless screenshot before the push;
+  the plain image stays browser-free (`browser_absent`). No catalog
+  default changes: an administrator opts in by pinning the ompbox row.
 - feat(images): ompbox pre-bakes Oh My Pi's tree-sitter grammars
   (#117, M32). The build runs `images/ompbox/prebake-grammars.mjs`
   against the installed natives addon: it fetches the

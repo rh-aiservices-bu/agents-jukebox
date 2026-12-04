@@ -3,8 +3,8 @@
 The images the console runs its agents in are built here and published to
 `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` (#397, M32). The
 four coding harnesses build here as of #398; the ocbox image arrives
-with #357, the browser variant with #415. What an image must provide,
-and the console code that relies on it, is the
+with #357, and #415 publishes the ompbox browser variant. What an image
+must provide, and the console code that relies on it, is the
 [harness image contract](../docs/architecture/harness-image-contract.md);
 the executable form is [`contract-check.sh`](contract-check.sh).
 
@@ -27,6 +27,12 @@ images/
   ompbox/prebake-grammars.mjs
                        omp tree-sitter grammar pre-bake, deleted by its
                        build (#117)
+  browser/Containerfile
+                       harness-agnostic browser layer (#415), built FROM
+                       a harness image and published as <plain tag>-browser
+  browser/playwright-smoke.cjs
+                       headless Chromium launch and PNG screenshot check
+                       (#415), installed as <prefix>/smoke.cjs
 ```
 
 ## Harnesses built here
@@ -59,11 +65,18 @@ docker build -f images/<key>/Containerfile \
   --build-arg HARNESS_VERSION=$(cat images/<key>/version) \
   -t agents-jukebox-<key> .
 
+# browser variant: the plain image above is the base, by digest in CI
+docker build -f images/browser/Containerfile \
+  --build-arg BASE_IMAGE=agents-jukebox-ompbox \
+  -t agents-jukebox-ompbox-browser .
+
 # the contract must pass as the sandbox's non-root uid
 docker run --rm --user 1000790000:0 agents-jukebox-base \
   /usr/local/bin/contract-check.sh base
 docker run --rm --user 1000790000:0 -e JUKEBOX_HARNESS=<key> \
   agents-jukebox-<key> /usr/local/bin/contract-check.sh harness
+docker run --rm --user 1000790000:0 -e JUKEBOX_HARNESS=ompbox \
+  agents-jukebox-ompbox-browser /usr/local/bin/contract-check.sh browser
 ```
 
 `BASE_IMAGE` is an argument, so a UBI 10 / RHEL 10 variant builds from the
@@ -106,11 +119,15 @@ builds one platform, like the console image workflow — not a
 manifest-list digest.
 
 The workflow `.github/workflows/harness-images.yml` is one workflow with a
-`workflow_dispatch` input: `harness` (`auto`, `all`, `base` or one key;
-`auto` builds every harness directory that exists) and an optional
-`version` override (defaults to `images/<key>/version`). The base always
-builds; harness jobs build `FROM` the base tag@digest published in the
-same run.
+`workflow_dispatch` input: `harness` (`auto`, `all`, `base`, one key or
+`ompbox-browser`; `auto` builds every harness directory that exists) and
+an optional `version` override (defaults to `images/<key>/version`). The
+base always builds. The matrix builds ccbox, qcbox and cxbox; ompbox has
+its own job because its pushed digest is the browser variant's
+`BASE_IMAGE`, and any ompbox build (`auto`, `all`, `ompbox` or
+`ompbox-browser`) builds the pair: the plain image, then its
+`<plain tag>-browser` tag FROM the digest the same run published. Every
+harness job builds `FROM` the base tag@digest published in the same run.
 
 ## Packages in the base
 
@@ -197,13 +214,42 @@ and `HARNESS_BINARIES` in `packages/shared` and to the table in
 
 ## Browser variant (#415)
 
-A browser variant of a coding harness image installs Chromium and
-Playwright into `/opt/jukebox-browser`, tags `<version>-<run>-browser` in
-the same repository as its harness, and passes the `browser` stage of the
-contract check (a real headless launch and screenshot). Plain harness
-images must not carry Chromium or `/opt/jukebox-browser`; the `harness`
-stage's `browser_absent` check enforces that. The image and workflow job
-arrive with #415 — the stage and check functions already exist.
+The browser variant is the opt-in image the Phase 5 browser rows run on:
+a harness image plus Chromium and Playwright, published as a second tag
+of the same repository —
+`quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<plain tag>-browser`.
+`images/browser/Containerfile` builds it FROM the plain image's
+`tag@sha256:<digest>` passed as the required `BASE_IMAGE`, so the pair
+comes from one workflow run. The layer is harness-agnostic — the same
+file builds on any harness pin — but only ompbox has a workflow leg
+today.
+
+| Package | Repository | Why |
+|---|---|---|
+| chromium | EPEL 10 | the browser at `/usr/bin/chromium-browser`; nothing is downloaded at build or run time. It pulls the gtk4/X11/ffmpeg dependency set, so the variant is large and opt-in |
+| dejavu-sans-fonts | BaseOS | a real glyph set for headless pages |
+| playwright@1.65.2 | npm registry | the automation driver under `/usr/local/lib/jukebox-browser`; installed with `--ignore-scripts` and `--no-package-lock --no-save`, and `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` keeps its own browser download out |
+
+The prefix is `/usr/local/lib/jukebox-browser`, not `/opt`: the sandbox
+filesystem policy grants `/usr` read-only and does not grant `/opt`, so an
+`/opt` prefix is unreadable in a sandbox. The image sets
+`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and
+`CHROMIUM_PATH=/usr/bin/chromium-browser`; Playwright does not read
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, so `smoke.cjs` passes
+`executablePath` explicitly and launches with `--no-sandbox
+--disable-dev-shm-usage`. The `browser` contract stage runs it and checks
+the PNG it renders — entries 11–14 in the
+[contract](../docs/architecture/harness-image-contract.md).
+
+Plain harness images must not carry Chromium or
+`/usr/local/lib/jukebox-browser`; the `harness` stage's `browser_absent`
+check enforces that, and the workflow runs the `browser` stage on the
+loaded variant before pushing it. The variant is a pin of the `ompbox`
+key, not a sixth key: an administrator selects it with
+`PUT /api/admin/harnesses/ompbox` sending `image` only, so tag and digest
+are derived and the edit is audited (#194). Because the catalog row is
+per key, every ompbox agent in that deployment gets the variant; the
+compiled default stays the plain pin.
 
 ## Secrets
 

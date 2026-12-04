@@ -891,7 +891,11 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   `claude` and omp natives relocated under `/usr/local` (Landlock needs
   `/home` ungranted). The rule is one catalog entry per harness key,
   always a full digest pin; the registry is the administrator's choice,
-  so a private mirror is legitimate (invariant 5, #197).
+  so a private mirror is legitimate (invariant 5, #197). An optional
+  `<name>-browser` tag of the same repository adds Chromium and
+  Playwright for the Phase 5 browser rows; the defaults stay
+  browser-free, and an administrator selects a variant by pinning the
+  harness's catalog row.
 
 Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).

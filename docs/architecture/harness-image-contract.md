@@ -1,18 +1,20 @@
 # Harness image contract
 
-Status: current (2026-12-04, #397, #117). This is the contract every Jukebox
-harness image must satisfy, and the code that relies on each entry. The
-machine-checkable form is [`../../images/contract-check.sh`](../../images/contract-check.sh);
+Status: current (2026-12-04, #397, #117, #415). This is the contract every
+Jukebox harness image must satisfy, and the code that relies on each
+entry. The machine-checkable form is
+[`../../images/contract-check.sh`](../../images/contract-check.sh);
 the layout, packages and build commands are in
 [`../../images/README.md`](../../images/README.md).
 
 ## Who this binds
 
-Every image built from `images/<key>/Containerfile`, and any third-party
-image swapped into the catalog in its place: the console and the terminal
-bridge are written against these guarantees, not against a particular
-image. A catalog pin change is security-sensitive (#194), and the image
-must pass this contract before it is pinned.
+Every image built from `images/<key>/Containerfile` or
+`images/browser/Containerfile`, and any third-party image swapped into
+the catalog in its place: the console and the terminal bridge are
+written against these guarantees, not against a particular image. A
+catalog pin change is security-sensitive (#194), and the image must
+pass this contract before it is pinned.
 
 The contract was derived from the code, not from the owner-built
 workstation images the catalog pinned before #398: each row names the
@@ -30,6 +32,10 @@ docker run --rm --user 1000790000:0 <ref> /usr/local/bin/contract-check.sh base
 # harness stage (a harness image)
 docker run --rm --user 1000790000:0 -e JUKEBOX_HARNESS=qcbox \
   -e JUKEBOX_HARNESS_VERSION=0.25.3 <ref> /usr/local/bin/contract-check.sh harness
+
+# browser stage (a browser variant of a harness image, #415)
+docker run --rm --user 1000790000:0 -e JUKEBOX_HARNESS=ompbox \
+  <ref> /usr/local/bin/contract-check.sh browser
 ```
 
 Each entry prints one `PASS`/`FAIL` line; any `FAIL` exits 1, a usage
@@ -47,9 +53,9 @@ The published base (`agents-jukebox-images/base`) satisfies entries 1, 2,
 state directories and the manifest (entries 3 and 5); the ompbox image
 also pre-bakes its tree-sitter grammars (entry 10), and nothing else
 from the desktop-integration world (clipboard, audio, display, firewall
-scripts, Podman launcher, browser). The base never creates
-`/sandbox/home` — that is the agent-volume mount the driver creates — and
-never creates `/home/coder`.
+scripts, Podman launcher). The base never creates `/sandbox/home` — that
+is the agent-volume mount the driver creates — and never creates
+`/home/coder`.
 
 Stage map (one line per entry, in `images/contract-check.sh`):
 
@@ -57,13 +63,46 @@ Stage map (one line per entry, in `images/contract-check.sh`):
 |---|---|
 | `base` | 1, 2, 4, 6, 7, 8, 9 |
 | `harness` | base + 3, 5 + 10 (ompbox only) + the negative browser check |
-| `browser` | base + 3, 5 + 10 (ompbox only) + a real Chromium launch |
+| `browser` | base + 3, 5 + 10 (ompbox only) + 11, 12, 13, 14 |
 
-The browser variant is #415: the stage and its functions exist now, and
-the image and workflow job arrive with that item. A plain harness image
-must not ship Chromium or `/opt/jukebox-browser` (the `browser_absent`
-check); a browser image must launch headless Chromium through Playwright
-and render a screenshot (`browser_present`).
+## Browser variant (#415)
+
+A browser variant is a second tag of a harness repository —
+`agents-jukebox-images/ompbox:<plain tag>-browser` — built by
+`images/browser/Containerfile` from the plain image's pushed
+`tag@sha256:<digest>` passed as the required `ARG BASE_IMAGE`. The layer
+is harness-agnostic (the same file builds on any harness pin), but only
+ompbox has a workflow leg today: the `ompbox-browser` dispatch input, and
+`auto`/`all` build the pair. The plain image stays browser-free — the
+`harness` stage's `browser_absent` entry fails on a Chromium on `PATH` or
+a `/usr/local/lib/jukebox-browser` directory.
+
+| Package | Repository | Why |
+|---|---|---|
+| `chromium` | EPEL 10 (the base enables EPEL for ripgrep) | the browser, at `/usr/bin/chromium-browser`; packaged so nothing is downloaded at build or run time. It pulls the gtk4/X11/ffmpeg dependency set, which is why the variant is large and opt-in |
+| `dejavu-sans-fonts` | BaseOS | a real glyph set for headless pages |
+| `playwright@1.65.2` (driver only) | npm registry | the automation API under `/usr/local/lib/jukebox-browser`; `--ignore-scripts` and `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` keep its own browser download out |
+
+The prefix is `/usr/local/lib/jukebox-browser`, not `/opt`: the
+per-sandbox filesystem policy grants `/usr` read-only and does not grant
+`/opt` (the allowlist is deny-by-default), so a `/opt` prefix is
+unreadable in a sandbox without a console policy change. The image sets
+`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and
+`CHROMIUM_PATH=/usr/bin/chromium-browser`. Playwright does not read
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, so a script must pass
+`executablePath` explicitly: `playwright-smoke.cjs` launches the packaged
+Chromium with `--no-sandbox --disable-dev-shm-usage` (an arbitrary
+non-root uid, a small `/dev/shm`), renders a `data:` page and writes a
+PNG, so the check opens no network.
+
+The variant is a pin of the existing harness key, not a second key
+(invariant 5): an administrator selects it with
+`PUT /api/admin/harnesses/ompbox`, sending `image` only so the tag and
+digest are derived; the edit is audited (#194) and applies to the next
+create or recreate. The catalog row is per key, so every ompbox agent in
+that deployment gets the variant — the agent entity stores the harness
+key and has no per-agent image field. The compiled default stays the
+plain pin.
 
 ## The contract
 
@@ -79,6 +118,10 @@ and render a screenshot (`browser_present`).
 | 8 | No credential or token in the image | No registry credential, auth token or provider secret in any layer, history entry, image config or readable filesystem path. | `AGENTS.md:33-35` (invariant 3), pattern from `.github/workflows/console-image.yml:146-166` | `check_no_token` (an assignment-shaped marker — `_authToken` followed by `=` or `:` — split so the installed script cannot self-match; released Claude Code and Oh My Pi binaries legitimately contain the bare npm config key, and third-party `node_modules` source is excluded because pnpm's bundle names it too) plus the workflow's history/config literal check and the same assignment-shaped filesystem grep over `/usr/local /etc/codebox /sandbox /root`. |
 | 9 | Node 24.18.0 and the npm global prefix | Node 24.18.0 is installed from the checksum-verified official tarball under `/usr/local`; `/usr/bin/node-24` and `/usr/bin/node` both resolve to `/usr/local/bin/node` and `node --version` is exactly `v24.18.0`; npm's global prefix is `/usr/local` and its global root `/usr/local/lib/node_modules`; `pnpm` is 9.15.9; TypeScript and the four language servers resolve under `/usr/local/bin` and start. | `packages/shared/src/harness-binaries.ts:24-31`, `infra/openshell/profiles/qcbox-qwen.yaml:29,36-37` | `check_node_npm`: both symlink targets, `node --version` exactly `v24.18.0`, `npm prefix -g`, `npm root -g`, `pnpm --version`, each language-server `--version`. |
 | 10 | ompbox tree-sitter grammars (ompbox only) | The ompbox image pre-bakes the 39 tree-sitter grammars of the natives addon's grammar release into the derived `<PI_NATIVES_DIR>/grammars`, each file matching the addon's own `{file,size,sha256}` pin after decompression; `/etc/codebox/omp-grammars.txt` lists `language\|file\|size\|sha256\|release`. The natives tree is root-owned and `a+rX,go-w`, so the sandbox uid can neither write it nor make omp download a grammar at run time. | `images/ompbox/Containerfile`, the #117 acceptance (syntax-aware features without retry noise); the directory is derived from `PI_NATIVES_DIR` (issue #117 investigation, 2026-12-01) | `check_grammars`: the list is readable, root-owned and not group/other-writable with at least 39 lines; the grammar dir and the addon exist; `stat -c %u` is 0 and no `-perm /022` or `! -uid 0` entry is under the natives tree; neither dir is writable; a Node script reparses the list, rejects unsafe names and duplicates, re-hashes every file and asserts the addon's `wasmGrammarFor({lang})` reports `installed` with the same file/size/sha256/release (offline). |
+| 11 | Browser: Chromium and a font | A browser variant installs Chromium from EPEL 10 at `/usr/bin/chromium-browser` (its `--version` begins with the word `Chromium`) and `dejavu-sans-fonts` from BaseOS (`/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf`), so headless pages render with a real glyph set. | `docs/development/agent-profile.md:314` (browser verification rows run on this image), `docs/project/plans/phase-5.md:328,330,350` (the Phase 5 browser rows and item 32.1) | `check_browser_chromium`: `command -v chromium-browser` is `/usr/bin/chromium-browser`, `--version` begins with `Chromium`, the TTF is readable; the version line is printed as evidence. |
+| 12 | Browser: pinned Playwright under the image prefix | `playwright` and `playwright-core` 1.65.2 are installed under `/usr/local/lib/jukebox-browser/node_modules`, and `require.resolve('playwright', {paths:['/usr/local/lib/jukebox-browser']})` stays under that prefix, so an arbitrary uid loads the image's pinned driver and never installs one from the network. | `images/browser/playwright-smoke.cjs`; the browser rows above | `check_browser_playwright`: both `package.json` versions are exactly 1.65.2; `require.resolve` starts with the prefix; the versions are printed as evidence. |
+| 13 | Browser: executable-path env | The image config carries `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and `CHROMIUM_PATH=/usr/bin/chromium-browser`, and that path is executable. Playwright does not read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, so a script must pass `executablePath` explicitly. | `images/browser/Containerfile`, `images/browser/playwright-smoke.cjs` | `check_browser_env`: both values compared exactly, `/usr/bin/chromium-browser` executable; the values are printed as evidence. |
+| 14 | Browser: real headless launch and screenshot | Playwright drives the packaged Chromium headless as the sandbox uid with `--no-sandbox --disable-dev-shm-usage`, renders a `data:` page and writes a non-empty PNG. No network is opened. | `docs/development/agent-profile.md:314`; the #415 live row | `check_browser_smoke`: `node <prefix>/smoke.cjs <tmp>/shot.png` under `timeout 180`, exit 0, the exact `browser contract OK: <path> (<n> bytes)` line naming the file, the reported size equal to the file size, and the first 8 bytes `89504e470d0a1a0a`; the line is printed on PASS. |
 
 ## Changing the contract
 

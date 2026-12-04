@@ -15,7 +15,10 @@
 #   base     the shared base image — no harness installed
 #   harness  a harness image; requires JUKEBOX_HARNESS=<key>
 #            (and JUKEBOX_HARNESS_VERSION=<version> to pin the CLI version)
-#   browser  a browser variant; requires JUKEBOX_HARNESS=<key>
+#   browser  a browser variant (a harness image plus the browser layer at
+#            /usr/local/lib/jukebox-browser, #415); requires
+#            JUKEBOX_HARNESS=<key> and checks entries 11-14
+#            (Chromium, Playwright, the env, a real headless screenshot)
 #
 # Run it as the sandbox's non-root uid, never as root — the whole point is
 # that an arbitrary OpenShell sandbox uid can use everything checked here:
@@ -38,6 +41,16 @@ NODE_VERSION=24.18.0
 OMP_NATIVES=/usr/local/lib/omp/natives
 OMP_GRAMMARS=$OMP_NATIVES/grammars
 OMP_GRAMMAR_LIST=/etc/codebox/omp-grammars.txt
+# Browser variant (#415): the harness-agnostic browser prefix. /usr/local,
+# not /opt: the sandbox filesystem policy grants /usr read-only and does
+# not grant /opt (deny-by-default), so a /opt prefix is unreadable in a
+# sandbox (decision A, 2026-12-04).
+BROWSER_PREFIX=/usr/local/lib/jukebox-browser
+# The binary the image installs; kept distinct from the image's
+# CHROMIUM_PATH env var, which check_browser_env must see unshadowed.
+CHROMIUM_BIN=/usr/bin/chromium-browser
+FONT_TTF=/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf
+PLAYWRIGHT_VERSION=1.65.2
 
 fails=0
 ROW_CLI=''
@@ -87,23 +100,32 @@ die() {
   exit 2
 }
 
+# indent — four-space indented copy of stdin, used for check output.
+indent() {
+  local line
+  while IFS= read -r line; do
+    printf '        %s\n' "$line"
+  done
+}
+
 # run_check <label> <function> [args...] — one PASS/FAIL line per entry;
-# the function's stdout becomes the indented detail under FAIL.
+# the function's stdout becomes the indented detail under FAIL, and also
+# under PASS when non-empty (versions, the smoke line — CI evidence).
 run_check() {
   local label=$1
   shift
   local out
   if out=$("$@" 2>&1); then
     pass "$label"
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | indent
+    fi
     return 0
   fi
   fails=$((fails + 1))
   printf 'FAIL  %s\n' "$label"
   if [ -n "$out" ]; then
-    local line
-    while IFS= read -r line; do
-      printf '        %s\n' "$line"
-    done <<< "$out"
+    printf '%s\n' "$out" | indent
   fi
 }
 
@@ -685,51 +707,134 @@ check_browser_absent() {
       rc=1
     fi
   done
-  if [ -e /opt/jukebox-browser ]; then
-    printf '/opt/jukebox-browser exists in a non-browser image\n'
+  if [ -e "$BROWSER_PREFIX" ]; then
+    printf '%s exists in a non-browser image\n' "$BROWSER_PREFIX"
     rc=1
   fi
   return "$rc"
 }
 
-# Browser add-on (#415): Chromium plus Playwright must launch headless and
-# render a data: page to a non-empty PNG.
-check_browser_present() {
-  local rc=0 chromium node_path=/opt/jukebox-browser/node_modules shot="$TMP_HOME/shot.png"
-  chromium=$(command -v chromium-browser 2>/dev/null || command -v chromium 2>/dev/null || true)
-  if [ -z "$chromium" ] || [ ! -x "$chromium" ]; then
-    printf 'Chromium not found on PATH\n'
+# 11. Browser variant: Chromium from EPEL with the font headless pages
+#     need. The version line is printed as evidence.
+check_browser_chromium() {
+  local rc=0 found version
+  found=$(command -v chromium-browser 2>/dev/null || true)
+  if [ "$found" != "$CHROMIUM_BIN" ]; then
+    printf 'chromium-browser resolves to %q, expected %s\n' "$found" "$CHROMIUM_BIN"
     rc=1
   fi
-  if [ ! -d "$node_path/playwright" ]; then
-    printf '%s/playwright missing\n' "$node_path"
-    rc=1
-  fi
-  if [ "$rc" -ne 0 ]; then
+  if [ ! -x "$CHROMIUM_BIN" ]; then
+    printf '%s missing or not executable\n' "$CHROMIUM_BIN"
     return 1
   fi
-  rm -f "$shot"
-  if ! SHOT="$shot" NODE_PATH="$node_path" PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
-    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$chromium" timeout 180 node -e '
-const { chromium } = require("playwright");
-(async () => {
-  const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage();
-  await page.goto("data:text/html,<h1>jukebox</h1>");
-  await page.screenshot({ path: process.env.SHOT });
-  await browser.close();
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
-'; then
-    printf 'Playwright Chromium launch or screenshot failed\n'
+  version=$("$CHROMIUM_BIN" --version 2>&1 || true)
+  printf '%s\n' "$version"
+  case "$version" in
+    "Chromium "*) ;;
+    *)
+      printf 'chromium version does not start with "Chromium "\n'
+      rc=1
+      ;;
+  esac
+  if [ ! -r "$FONT_TTF" ]; then
+    printf '%s missing or unreadable\n' "$FONT_TTF"
     rc=1
   fi
+  return "$rc"
+}
+
+# 12. Browser variant: the pinned Playwright driver under the image
+#     prefix, and require.resolve finds that copy, never a user install.
+check_browser_playwright() {
+  local rc=0 node_path="$BROWSER_PREFIX/node_modules" pkg version resolved
+  for pkg in playwright playwright-core; do
+    if [ ! -r "$node_path/$pkg/package.json" ]; then
+      printf '%s missing\n' "$node_path/$pkg"
+      rc=1
+      continue
+    fi
+    version=$(node -p "require('$node_path/$pkg/package.json').version" 2>/dev/null || true)
+    printf '%s %s\n' "$pkg" "$version"
+    if [ "$version" != "$PLAYWRIGHT_VERSION" ]; then
+      printf '%s version is %q, expected %s\n' "$pkg" "$version" "$PLAYWRIGHT_VERSION"
+      rc=1
+    fi
+  done
+  resolved=$(node -e \
+    'console.log(require.resolve("playwright", { paths: [process.argv[1]] }))' \
+    "$BROWSER_PREFIX" 2>/dev/null || true)
+  case "$resolved" in
+    "$BROWSER_PREFIX"/*) ;;
+    *)
+      printf 'require.resolve("playwright") is %q, expected under %s\n' \
+        "$resolved" "$BROWSER_PREFIX"
+      rc=1
+      ;;
+  esac
+  return "$rc"
+}
+
+# 13. Browser variant: the image config names the packaged Chromium and
+#     skips the browser download. Playwright does not read
+#     PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, so a script must pass
+#     executablePath; CHROMIUM_PATH is the image's informational name.
+check_browser_env() {
+  local rc=0
+  printf 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=%s\n' "${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:-}"
+  printf 'CHROMIUM_PATH=%s\n' "${CHROMIUM_PATH:-}"
+  if [ "${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:-}" != "1" ]; then
+    printf 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD is %q, expected 1\n' \
+      "${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:-}"
+    rc=1
+  fi
+  if [ "${CHROMIUM_PATH:-}" != "$CHROMIUM_BIN" ]; then
+    printf 'CHROMIUM_PATH is %q, expected %s\n' "${CHROMIUM_PATH:-}" "$CHROMIUM_BIN"
+    rc=1
+  fi
+  if [ ! -x "$CHROMIUM_BIN" ]; then
+    printf '%s missing or not executable\n' "$CHROMIUM_BIN"
+    rc=1
+  fi
+  return "$rc"
+}
+
+# 14. Browser variant: a real headless launch as the sandbox uid renders a
+#     data: page to a PNG (no network). The smoke line and the file are
+#     both checked: the signature, the size it reports, and the path.
+check_browser_smoke() {
+  local rc=0 shot="$TMP_HOME/shot.png" out status line bytes size signature
+  rm -f "$shot"
+  out=$(CHROMIUM_PATH="$CHROMIUM_BIN" PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    timeout 180 node "$BROWSER_PREFIX/smoke.cjs" "$shot" 2>&1)
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    printf 'smoke script exited %s\n' "$status"
+    printf '%s\n' "$out"
+    return 1
+  fi
+  line=$(printf '%s\n' "$out" | grep -F "browser contract OK: $shot (" | tail -n 1)
+  if [ -z "$line" ] ||
+    ! [[ "$line" =~ ^browser\ contract\ OK:\ .*\ \(([0-9][0-9]*)\ bytes\)$ ]]; then
+    printf 'smoke output has no "browser contract OK: <path> (<n> bytes)" line for %s:\n' "$shot"
+    printf '%s\n' "$out"
+    return 1
+  fi
+  bytes=${BASH_REMATCH[1]}
   if [ ! -s "$shot" ]; then
     printf '%s missing or empty\n' "$shot"
+    return 1
+  fi
+  size=$(stat -c '%s' "$shot")
+  if [ "$size" != "$bytes" ]; then
+    printf 'smoke reported %s bytes, the file is %s bytes\n' "$bytes" "$size"
     rc=1
   fi
+  signature=$(od -An -tx1 -N8 "$shot" | tr -d ' \n')
+  if [ "$signature" != "89504e470d0a1a0a" ]; then
+    printf 'PNG signature is %s, expected 89504e470d0a1a0a\n' "$signature"
+    rc=1
+  fi
+  printf 'browser contract OK: %s (%s bytes)\n' "$shot" "$bytes"
   return "$rc"
 }
 
@@ -762,7 +867,10 @@ run_browser_stage() {
   if [ "$ROW_CLI" = omp ]; then
     run_check grammars check_grammars
   fi
-  run_check browser check_browser_present
+  run_check browser_chromium check_browser_chromium
+  run_check browser_playwright check_browser_playwright
+  run_check browser_env check_browser_env
+  run_check browser_smoke check_browser_smoke
 }
 
 TMP_HOME=$(mktemp -d)
