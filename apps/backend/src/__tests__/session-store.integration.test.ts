@@ -126,6 +126,16 @@ describeWithDatabase('session stores (integration, #351)', () => {
       );
       expect(events[0]?.payload).toEqual({ role: 'user', text: 'one', final: true });
 
+      // Resume cursor: afterSeq is exclusive; a missing afterSeq lists from 1;
+      // limit truncates. All three branches are the SSE replay path (#355).
+      expect((await listSessionEvents(pool, sessionId, 1)).map((event) => event.seq)).toEqual([
+        2, 3,
+      ]);
+      expect((await listSessionEvents(pool, sessionId, 3)).map((event) => event.seq)).toEqual([]);
+      expect(
+        (await listSessionEvents(pool, sessionId, undefined, 2)).map((event) => event.seq),
+      ).toEqual([1, 2]);
+
       const session = await getSessionForAgent(pool, agentId, sessionId);
       expect(session?.lastEventAt).not.toBeNull();
       expect(session?.lastSeq).toBe(3);
