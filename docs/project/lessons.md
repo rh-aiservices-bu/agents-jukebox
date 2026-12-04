@@ -632,6 +632,39 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
   (`DEFAULT_HARNESS_CATALOG.ompbox`).
 
+### ompbox browser variant (#415, 2026-12-04)
+
+- **Browser tooling belongs under `/usr/local`, not `/opt`.** The sandbox
+  filesystem policy is an allowlist: `/usr` is read-only-granted, `/opt`
+  is not granted at all (Landlock deny-by-default). A Playwright prefix
+  under `/opt/jukebox-browser` would pass the CI `docker run` contract
+  check but EACCES in a real sandbox; the variant uses
+  `/usr/local/lib/jukebox-browser`. This was a spec/code contradiction
+  resolved conservatively (no policy change).
+- **Playwright 1.65.2 does not read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`.**
+  The smoke script passes `executablePath` explicitly; the image exposes
+  `CHROMIUM_PATH=/usr/bin/chromium-browser`. EPEL 10's
+  `chromium-158.0.8127.88` owns `/usr/bin/chromium-browser`;
+  `dejavu-sans-fonts` is BaseOS, not AppStream.
+- The offline `data:` smoke passes as the sandbox uid (a 7222-byte PNG,
+  signature `89 50 4e 47 0d 0a 1a 0a`); the contract check PASSes
+  `browser_chromium`, `browser_playwright`, `browser_env` and
+  `browser_smoke`.
+- **The sandbox cannot resolve the console Route (or example.com).**
+  Loading `https://agents-jukebox-aj-dev.apps.cluster-98hl9.dyn.redhatworkshops.io/`
+  from the browser variant fails `net::ERR_NAME_NOT_RESOLVED`, and
+  `getent hosts example.com` returns nothing inside the sandbox. The
+  browser can render allowed pages, but a browser row that loads the
+  console URL needs a DNS/network-policy decision on `aj-dev`; this is a
+  platform finding, not an image defect. The offline row is the
+  milestone's acceptance evidence.
+- The variant is a tag of the plain ompbox repository
+  (`<version>-<run>-browser`), built BY the workflow from the digest the
+  plain ompbox job published in the same run. Run 47382327891 produced
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-6-browser@sha256:89121c32846bca6882eabb09c11b5609554ab2feda7aeae3852e80d63799d414`
+  (plain run-6 ompbox `18.12.2-6@sha256:e86939c0…`). The plain ompbox
+  remains the compiled catalog default; an admin PUT selects the variant.
+
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 
 Facts the team verified on the workshop clusters (OpenShift 4.22,
