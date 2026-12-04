@@ -9,23 +9,31 @@ applied yet: `plan-milestone` agrees the pipeline with the owner when a
 milestone starts and settles the technical questions the specs still
 list. A change to scope is made here first, then in the issues.
 
+Re-cut the same evening, after the orchestra readiness review
+([`phase-5-orchestra-readiness.md`](phase-5-orchestra-readiness.md)):
+milestones M32 and M33 were added, eight issues changed milestone and
+the pilot became an ompbox (see [Readiness review](#readiness-review)).
+
 Numbering: M21 was already taken by *Policy advisor delivery &
 credential guards* when this plan was mirrored, so Phase 5 starts at
 M22. The first revision of this file numbered the same milestones M21 to
 M27 and their items 21.x to 27.x; add one to read an older reference.
 M29 was added on 2026-12-03 and **runs first**: a milestone's number is
 its name, not its place in the order (see
-[Execution order](#execution-order-and-dependencies)).
+[Execution order](#execution-order-and-dependencies)). M32 and M33 came
+with the re-cut; an item keeps its number when it changes milestone.
 
 | Milestone | Item and issue |
 |---|---|
 | M29 | 29.1 #399, 28.4 #389, 29.2 #400, 29.3 #401, 29.4 #402, 29.5 #403, 29.6 #404, 29.7 #405, 29.8 #323 |
 | M30 | 30.1 #275, 30.2 #343, 30.3 #342 |
-| M31 | 31.1 #409, 31.2 #410, 31.3 #411, 31.4 #412 |
+| M31 | 31.1 #409, 31.2 #410, 31.3 #411, 31.4 #412, 24.8 #274 |
+| M32 | 23.9 #397, 24.6 #398, 24.7 #117, 32.1 #415 |
 | M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350, 22.7 #408 |
-| M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358, 23.9 #397 |
-| M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363, 24.6 #398, 24.7 #117, 24.8 #274 |
-| M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367, 25.5 #368, 25.6 #369, 25.7 #370, 25.8 #371 |
+| M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358 |
+| M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363 |
+| M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367 |
+| M33 | 25.5 #368, 25.6 #369, 25.7 #370, 25.8 #371 |
 | M26 | 26.1 #372, 26.2 #373, 26.3 #374, 26.4 #375, 26.5 #376, 26.6 #377 |
 | M27 | 27.1 #378, 27.2 #379, 27.3 #380, 27.4 #381, 27.5 #382, 27.6 #383, 27.7 #135 |
 | M28 | 28.1a #384, 28.1b #385, 28.1c #386, 28.1d #387, 28.2 #271, 28.3 #388, 28.5 #390, 28.6 #391 |
@@ -103,7 +111,7 @@ decision comment.
 | D6 | Idle stop defaults | On by default: 30 minutes for chat agents, 120 minutes for terminal agents (existing presence), administrator settings. A per-agent keep-running switch, an agent-side hold that always expires, a visible warning; web-only agents are never stopped automatically | 26.3 |
 | D7 | Client stream transport | Server-sent events plus POST, decided without a spike; heartbeat about every 15 seconds; a ticketed WebSocket is the noted fallback if problems appear | 22.5, 23.5 |
 | D8 | A ninth invariant: conversation content never appears in logs or audit lines | Accepted, without exception: message text, tool inputs and outputs, uploaded file names and contents, first-task text | 22.5, 23.8 |
-| D9 | Release points | Stable steps, not release ceremonies: 0.7.0 after M24, 0.8.0 after M25, 0.9.0 after M27, 0.10.0 after M28. A stable step is an immutable tag, pinned images, a demonstration scenario played end to end, and a deployment left in place | 24.5, 25.8, 27.6, 28.6 |
+| D9 | Release points | Stable steps, not release ceremonies: 0.7.0 after M24, 0.8.0 after M33, 0.9.0 after M27, 0.10.0 after M28. A stable step is an immutable tag, pinned images, a demonstration scenario played end to end, and a deployment left in place | 24.5, 25.8, 27.6, 28.6 |
 
 ### Further decisions taken the same day
 
@@ -117,16 +125,21 @@ decision comment.
   contract; base CentOS Stream 10 passed as a build argument (a UBI 10
   variant later; a Fedora flavour only on the owner's decision if a
   package blocks).
-- Order: the pipeline and the ocbox image in M23 (23.9, 23.7); the four
-  others at terminal parity in a separate item (24.6) that can run in
-  parallel; `hmbox` in M27.
+- Order: the pipeline (23.9) and the four coding images at terminal
+  parity (24.6) in M32, a track of its own; the ocbox image with the
+  session host in M23 (23.7); `hmbox` in M27.
+- The coding images stay minimal but carry language servers, which Oh
+  My Pi needs to work well. A browser (Chromium and Playwright) is a
+  separate variant, ompbox first (32.1).
+- One image workflow with a harness input and a matrix; the base image
+  is published.
 
 #### Offerings, Record Store and Artie
 
 - Artie is still a design: nothing is coded on the Record Store side.
   Jukebox stays fully usable without Record Store, given an offering
   document.
-- M25 is demonstrated with a reference client and a
+- M33 is demonstrated with a reference client and a
   create-from-offering-file action in the console (25.7). The delegated
   identity is proven with a test client.
 - The idempotency key identifies one creation request; the client's
@@ -158,21 +171,58 @@ decision comment.
 
 #### Coding orchestra (M29)
 
-- One pilot (ccbox, Claude Opus) and four implementers (ompbox): three
-  on the free self-hosted models, one strong implementer on the paid
-  models for issues labelled `security` and for escalations.
+- One pilot and four implementers, all ompbox: the pilot on Claude Opus
+  with the standard profile, three implementers on the free self-hosted
+  models, one strong implementer on the paid models (standard profile)
+  for issues labelled `security` and for escalations. A second strong
+  seat is added only if the measured queue justifies it.
 - The pilot is the orchestrator of `implement-milestone`; GitHub is the
   bus; one issue is one fresh session.
 - The owner approves each milestone plan and merges each milestone into
-  `dev`. The pilot merges issue pull requests into the milestone branch.
-- Only the pilot deploys to the development namespace and holds the
-  live-row lock. The orchestra lives in a second namespace with its own
+  `dev`. The pilot merges issue pull requests into the milestone branch
+  and writes nothing on it itself: fixes, the wrap-up (documentation
+  sync, changelog, `status.md`) and conflict resolutions are pull
+  requests written by an implementer, and the pilot's notes are comments
+  on the milestone's tracking issue.
+- Only the pilot touches the development cluster. Without the owner it
+  may dispatch the console image build on a milestone branch, deploy to
+  the development namespace, and delete the agents it created itself
+  under a reserved name prefix. It holds the live-row lock. The
+  orchestra lives in a second namespace with its own
   gateway and will move to another cluster later.
 - Two GitHub Apps (pilot, implementers) with tokens that expire within
-  the hour; spike S22 (29.1) runs before the orchestra starts.
+  the hour; spike S22 (29.1) runs before the orchestra starts. The
+  implementers' App may change workflow files; a pull request that
+  touches `.github/` always gets the security reviewer.
+- The pilot is woken by a polling loop and starts from a clean context
+  each time; it does not run continuously.
+- One model-service key per group: one for the free seats, one for the
+  strong seat and the pilot, so that paid usage on the first shows a
+  seat that left its profile.
 - The model service has no model-scoped keys and no spend caps: the
   free and paid split is by configuration, a cost control and not a
   security boundary.
+
+#### Readiness review
+
+Seven decisions taken on the evening of 2026-12-03, on the findings of
+[`phase-5-orchestra-readiness.md`](phase-5-orchestra-readiness.md), and
+applied in this file and in the issues:
+
+- The pilot is an ompbox on Claude Opus, not a ccbox: the milestone
+  skills and their role agents are used as written.
+- The pilot builds, deploys and cleans up on the development namespace
+  as described under *Coding orchestra*.
+- The pilot writes nothing on a milestone branch.
+- The implementers' App has the Workflows permission from the start.
+- Re-cut: M32 *Harness images* takes 23.9, 24.6 and 24.7; 24.8 moves to
+  M31; M25 keeps 25.1 to 25.4 and M33 *Offerings on sessions* takes
+  25.5 to 25.8, with stable step 0.8.0.
+- One strong seat on the standard profile; its queue is measured before
+  a second one is added.
+- Item 22.6 is done from the workstation, outside the orchestra: it
+  lands in `rh-aiservices-bu/record-store`, where the orchestra's Apps
+  are not installed.
 
 #### Product defaults
 
@@ -196,12 +246,24 @@ decision comment.
   in this repository as an example offering.
 - First messaging channel: Telegram, notifications only by default,
   full conversation as an administrator's choice.
+- Limits, all deploy-time settings: a session event is at most 256 KiB;
+  a skill is at most 5 MB, 200 files and 8 levels deep, an offering at
+  most 20 skills and 25 MB; a message waits up to 5 minutes for a wake.
+- An unsupported offering answers 422. Lifecycle routes answer 200 with
+  a transitional status.
+- An offering's baseline must contain every platform grant and add no
+  write path.
+- The volume binding mode is a chart setting: the console gets no
+  cluster-scoped right to read storage classes.
+- The stable instance shares the Keycloak realm, with separate clients.
+- A group is shown as its full path. Only Hermes gets a memory
+  directory at first; a save point can be named.
 
 ## Milestones
 
 Numbering continues after M21 (see Status). Each milestone is one
 shippable increment with a milestone branch and one PR into `dev`, sized
-to the profile's 3–8 issues (M23 and M29 have nine; in M28 item 28.1 is one
+to the profile's 3–8 issues (M29 has nine; in M28 item 28.1 is one
 issue per harness). An item's bracketed tags name the hard triggers from
 `docs/development/agent-profile.md` that `plan-milestone` should apply
 strictly. "Real gateway" means the dev cluster's OpenShell gateway,
@@ -256,8 +318,9 @@ owner's side: give Dependabot the token for the private OpenShell SDK
 package, without which every one of its pull requests fails the dedupe
 check.
 
-Gate: no Dependabot pull request older than this phase is open, and CI
-is green.
+Gate: no Dependabot pull request older than this phase is open, the
+frontend suite prints no connection error, and CI is green. Item 24.8
+joined this milestone with the re-cut: a fifth small, independent change.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
@@ -265,6 +328,26 @@ is green.
 | 31.2 | **Fastify plugins.** `@fastify/static` 11 and `@fastify/rate-limit` 11.3 (#287, #289). | The application is served as before, deep links included; rate limits unchanged. | Backend tests; browser. |
 | 31.3 | **happy-dom 21** for the frontend tests (#288). | The frontend suite passes with no new noise; the dedupe check passes. | Vitest. |
 | 31.4 | **`@vitejs/plugin-react` 6** (#291). | The frontend builds, hot-reloads and loads in both themes. | Build; browser. |
+| 24.8 | **Frontend test leak (#274).** One test file leaks a real request after its cleanup; fix it before the chat tests are written. | The frontend suite prints no connection error; a deliberate leak still shows. | Vitest. |
+
+### M32 — Harness images
+
+A track of its own, added with the re-cut: nothing here needs the
+session layer, so it can start at once and merge into `dev` early. It is
+also the fallback first load for the orchestra if M31 is already done.
+
+Gate: the base image and the images of the four coding harnesses pass
+the contract check, are pinned in the catalog by digest, and each opens
+its terminal on the real gateway. The ocbox image follows in M23 with
+the session host (23.7), so the ocbox reference to `quay.io/guimou` is
+the one that remains until then.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 23.9 | **Harness image pipeline, image contract and base image.** [infrastructure, CI] `images/` with a CentOS Stream 10 base (base passed as a build argument), a workflow beside the console image workflow that publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` and prints the digest reference, a written image contract derived from the code, and a check script. No dependency on the session layer. | The base image builds and passes the contract check; every contract entry names the code that relies on it. | Workflow run; docs gate. |
+| 24.6 | **Jukebox images for ccbox, qcbox, cxbox and ompbox at terminal parity.** [cross-service] Four images on the base of 23.9, terminal only, one harness at a time; the catalog pins them; no reference to `quay.io/guimou` remains. Independent of the session layer. | Each harness opens its terminal, answers through MaaS and reports presence as before on its new image. | Contract check in CI; one live row per harness. |
+| 24.7 | **ompbox tree-sitter grammars (#117).** In the ompbox image built here: Oh My Pi has its grammars without downloading at run time, and the natives directory stays non-writable by other users. | A syntax-aware tool works with no download attempt and no retry noise, also without a route to the grammar host. | Real gateway. |
+| 32.1 | **Browser variant of the coding harness images (#415).** [infrastructure] The ompbox image plus Chromium and Playwright, published beside the plain one by the pipeline of 23.9; the layer is reusable by the other harnesses. Added on 2026-12-03: nine items have browser rows, and the plain images carry no browser. | Headless Chromium runs a Playwright script in a sandbox on the variant; the plain ompbox image is unchanged. | Contract check in CI; one live row. |
 
 ### M22 — Session spikes and decisions
 
@@ -304,7 +387,6 @@ across a console restart.
 | 23.6 | **Permission requests.** A decision route with allow once, allow for this session and deny; requests are held in PostgreSQL and denied at a configurable timeout when nobody decides; the decision is authorized like any agent operation and audited as `session.permission` with the option only. The adapter never offers a permanent allow. | Allow, deny and timeout observed against OpenCode; a shared user's decision is attributed to that user. | Route tests; real gateway. |
 | 23.7 | **Jukebox ocbox image with the session host.** [cross-service] `images/ocbox/` built by the pipeline of 23.9: OpenCode at a pinned version, terminal parity first, then the checksum-verified session-host executable; the catalog pins `quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox` by digest. | An ocbox agent on the new image opens its terminal as before and completes a chat round trip. | Contract check in CI; real gateway. |
 | 23.8 | **Documentation.** `overview.md` gains the session layer and its module rows; `api.md` the routes; `deployment.md` the new values; `lessons.md` the facts the live runs proved; the per-area `AGENTS.md` files their specifics. `AGENTS.md` gains invariant 9 if D8 is accepted. | Link sweep and markdownlint clean. | Docs gate. |
-| 23.9 | **Harness image pipeline, image contract and base image.** [infrastructure, CI] `images/` with a CentOS Stream 10 base (base passed as a build argument), a workflow beside the console image workflow that publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` and prints the digest reference, a written image contract derived from the code, and a check script. No dependency on the session layer. | The base image builds and passes the contract check; every contract entry names the code that relies on it. | Workflow run; docs gate. |
 
 ### M24 — Chat interface
 
@@ -321,11 +403,28 @@ there after a reload.
 | 24.3 | **Agent page and presence.** `AgentPage.tsx` gains a Chat tab, the default when the harness declares `chat`; the Terminal tab is unchanged. `agents/presence/resolve.ts` gains a session tier that outranks the OSC and manifest tiers while a channel is connected; agent cards show it. | A status change is visible within a second of its event; terminal-only harnesses are unchanged. | Tests and browser. |
 | 24.4 | **Sessions list and history.** List, open and start sessions; history after a reload and from another browser; a shared user sees the same session (shared agents share the session — decision 3 in `overall-plan.md`). The retention job of D1. | A reload mid-turn resumes the stream with no gap and no duplicate. | Vitest; real gateway. |
 | 24.5 | **Live gate and stable step 0.7.0.** Gate rows on the dev cluster, then the stable step: an immutable tag, pinned console and harness images, the demonstration scenario played end to end (open an agent, talk, approve an action, reload, find the history), and a deployment left in place. | The stable step is deployed and the scenario passes on it. | Live. |
-| 24.6 | **Jukebox images for ccbox, qcbox, cxbox and ompbox at terminal parity.** [cross-service] Four images on the base of 23.9, terminal only, one harness at a time; the catalog pins them; no reference to `quay.io/guimou` remains. Independent of the session layer. | Each harness opens its terminal, answers through MaaS and reports presence as before on its new image. | Contract check in CI; one live row per harness. |
-| 24.7 | **ompbox tree-sitter grammars (#117).** In the ompbox image built here: Oh My Pi has its grammars without downloading at run time, and the natives directory stays non-writable by other users. | A syntax-aware tool works with no download attempt and no retry noise, also without a route to the grammar host. | Real gateway. |
-| 24.8 | **Frontend test leak (#274).** One test file leaks a real request after its cleanup; fix it before the chat tests are written. | The frontend suite prints no connection error; a deliberate leak still shows. | Vitest. |
 
 ### M25 — Offerings and delegated identity
+
+Goal: an agent is created from an offering document through the API,
+for a signed-in user or for a client acting for one. Nothing here needs
+the session layer, so this milestone runs as its own track (re-cut of
+2026-12-03; the second half is M33).
+
+Gate: an agent is created from an example offering through
+`POST /api/agents/from-offering` on the real gateway and starts; the
+delegated path is proven with a test client.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 25.1 | **Delegated bearer authentication.** [auth, security] `auth/plugin.ts` accepts `Authorization: Bearer` access tokens verified against the realm keys, with the Jukebox audience and an allowed client list (S20). The owner is the token subject; groups are full paths; a fixed allow-list of routes is open to bearer callers (provision, read own agents, setup status, start) and everything else stays cookie-only; the Origin rule keeps applying to cookie callers; the `users` row is upserted; every audit line carries the calling client. Realm as code under `infra/dev-install/keycloak/`, and `keycloak-configuration.md`. | A token for another audience, an unknown client, an expired token and a bearer call to a route off the list are each refused; no request field can set the owner. | Route tests; live with the S20 client. |
+| 25.2 | **Offering resolution and validation.** [external input, infrastructure] `apps/backend/src/offerings/`: the approved source repositories and the discovery location are platform configuration, never caller input; the definition is fetched at its pinned 40-character commit from the console side (a private source uses a mounted Secret, platform wiring like the database secret); it is validated against the Record Store JSON Schemas vendored at a pinned contract version and against the contract's cross-field rules; `mode: example` catalogs and unknown `apiVersion` values are rejected; results are cached by repository, commit and path. | Every negative case of the Record Store validator has a matching refusal; a branch or tag is not accepted as a pin. | Unit tests with the Record Store examples as fixtures. |
+| 25.3 | **Release provenance and offering-pinned runtime.** [schema, cross-service] Migration `023` adds the offering id, version, source, image pin and skill revisions to `agents`. `composeAgentCreateRequest` uses the recorded image and resources when present: the image must match `HARNESS_IMAGE_PATTERN` and an approved registry list, and the harness key must exist and be enabled in the catalog. The offering's `openshell.policy` is accepted only as a filesystem and landlock baseline that keeps every mandatory grant of `policy/filesystem.ts`; its network policies must be empty and stay composer-owned. Recreate reads the recorded release. | An offering that drops a platform grant, names an unapproved registry or carries a network rule is refused; a recreate after the catalog has advanced keeps the old release. | Unit tests; real gateway. |
+| 25.4 | **`POST /api/agents/from-offering`.** [schema, auth] Takes the offering document itself, or a reference to one in an approved repository, with a name, inputs, an optional first task and an idempotency key (a `provision_requests` table: key, owner, request hash, agent id). The steps of the target architecture in one critical section; network openings applied when under the ceiling; the agent starts when its required setup is complete. `GET /api/agents/:id/setup` reports what is missing, never a value. | The same key returns the same agent; a different body with the same key answers 409; an unsupported offering is refused with the rule names. | Unit and route tests; real gateway. |
+
+### M33 — Offerings on sessions
+
+The second half of the former M25, after M24 and M25.
 
 Goal: a signed-in user gets an agent from an offering document, and the
 first task arrives. Stable step 0.8.0.
@@ -336,10 +435,6 @@ path is proven with a test client.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
-| 25.1 | **Delegated bearer authentication.** [auth, security] `auth/plugin.ts` accepts `Authorization: Bearer` access tokens verified against the realm keys, with the Jukebox audience and an allowed client list (S20). The owner is the token subject; groups are full paths; a fixed allow-list of routes is open to bearer callers (provision, read own agents, setup status, start) and everything else stays cookie-only; the Origin rule keeps applying to cookie callers; the `users` row is upserted; every audit line carries the calling client. Realm as code under `infra/dev-install/keycloak/`, and `keycloak-configuration.md`. | A token for another audience, an unknown client, an expired token and a bearer call to a route off the list are each refused; no request field can set the owner. | Route tests; live with the S20 client. |
-| 25.2 | **Offering resolution and validation.** [external input, infrastructure] `apps/backend/src/offerings/`: the approved source repositories and the discovery location are platform configuration, never caller input; the definition is fetched at its pinned 40-character commit from the console side (a private source uses a mounted Secret, platform wiring like the database secret); it is validated against the Record Store JSON Schemas vendored at a pinned contract version and against the contract's cross-field rules; `mode: example` catalogs and unknown `apiVersion` values are rejected; results are cached by repository, commit and path. | Every negative case of the Record Store validator has a matching refusal; a branch or tag is not accepted as a pin. | Unit tests with the Record Store examples as fixtures. |
-| 25.3 | **Release provenance and offering-pinned runtime.** [schema, cross-service] Migration `023` adds the offering id, version, source, image pin and skill revisions to `agents`. `composeAgentCreateRequest` uses the recorded image and resources when present: the image must match `HARNESS_IMAGE_PATTERN` and an approved registry list, and the harness key must exist and be enabled in the catalog. The offering's `openshell.policy` is accepted only as a filesystem and landlock baseline that keeps every mandatory grant of `policy/filesystem.ts`; its network policies must be empty and stay composer-owned. Recreate reads the recorded release. | An offering that drops a platform grant, names an unapproved registry or carries a network rule is refused; a recreate after the catalog has advanced keeps the old release. | Unit tests; real gateway. |
-| 25.4 | **`POST /api/agents/from-offering`.** [schema, auth] Takes the offering document itself, or a reference to one in an approved repository, with a name, inputs, an optional first task and an idempotency key (a `provision_requests` table: key, owner, request hash, agent id). The steps of the target architecture in one critical section; network openings applied when under the ceiling; the agent starts when its required setup is complete. `GET /api/agents/:id/setup` reports what is missing, never a value. | The same key returns the same agent; a different body with the same key answers 409; an unsupported offering is refused with the rule names. | Unit and route tests; real gateway. |
 | 25.5 | **Skill delivery.** The console fetches each pinned skill directory in full (the 25.2 fetcher, with size and file-count caps) and delivers it over the channel before the harness starts; the adapter installs it where S19 found the harness discovers skills; a missing or invalid skill fails the start with a named error; installed revisions are recorded. | The skills are present before the first prompt; the sandbox makes no connection to the skill repository. | Real gateway. |
 | 25.6 | **First task and setup page.** The first task is stored in the session outbox and delivered once, after the skills, as the first user message of a new session. A setup page for the agent lists its required connections and reuses the credential form (`CredentialModal.tsx`), then lands on the chat. | The task shows as a user message attributed to the owner; cancelling setup leaves a stopped agent. | Vitest, browser, real gateway. |
 | 25.7 | **Reference client, create-from-offering-file action and integration guide.** A small command-line client that sends an offering document; an action in the console to create an agent from an offering file; a guide for whoever builds a client later (Artie, a Record Store page). All in this repository. | An agent is created both ways and reaches its first task; the reference client also works on the delegated path with a test client. | Tests; both themes; real gateway. |
@@ -405,16 +500,18 @@ the first features that build on the session layer.
 
 ```text
 M29 (workshop) ─────────────────────────────► the orchestra builds the rest
-M22 ──► M23 ──► M24 ──► M25 ──► M27 ──► M28
- │       │       │       │       ▲
- │       │       │       │       │
- │       │       └──────► M26 ───┘
+M22 ──► M23 ──► M24 ──► M33 ──► M27 ──► M28
+ │       │       │       ▲       ▲
+ │       │       └─ M26 ─┼───────┘
+ │       │               │
+ │       │              M25 (needs 22.3, 22.6 and 30.3; no session layer)
  │       │
- │       └─ 23.1 and 23.9 first; 23.2 and 23.3 in parallel; 23.7 needs
- │          23.2 and 23.9; 23.4 needs 23.3 and 23.7; 23.5 needs 23.1
- │          and 23.3; 23.6 needs 23.5
+ │       └─ 23.1 first; 23.2 and 23.3 in parallel; 23.7 needs 23.2 and
+ │          23.9 (M32); 23.4 needs 23.3 and 23.7; 23.5 needs 23.1 and
+ │          23.3; 23.6 needs 23.5
  └─ 22.7 first (Node 26); then 22.1 and 22.2 (they gate the session
     layer); 22.3 in parallel; 22.5 after 22.1 and 22.2; 22.6 any time
+M32 (images): 23.9, then 24.6, then 24.7; needs no other milestone
 ```
 
 Work is organised by track, not milestone after milestone. Three tracks
@@ -422,9 +519,11 @@ are independent from the first day:
 
 - **Session layer:** M22, then M23, then M24. This is the critical
   path; it is two or three issues wide while the layer is built.
-- **Offerings and identity:** 22.3 and 22.6, then 25.1 to 25.4. None of
-  them needs the session layer; 25.5 and 25.6 join it later.
-- **Images:** 23.9, then 24.6. Neither needs the session layer.
+- **Offerings and identity:** 22.3 and 22.6, then M25 (25.1 to 25.4).
+  None of them needs the session layer; M33 (25.5 to 25.8) joins it
+  after M24.
+- **Images:** M32 — 23.9, then 24.6 and 24.7. None needs the session
+  layer.
 
 M29 comes before all of them: 29.1 and 29.8 first, then 28.4 and 29.2;
 29.3, 29.4 and 29.6 in parallel; 29.5 after 29.4; 29.7 last. M30 is a
@@ -433,8 +532,10 @@ before 25.4. It suits the workstation agent that has just finished M21,
 since it continues the same work on credential guards. Until the orchestra
 runs, the work is done from the owner's workstation as before.
 
-- M25 and M26 both need only M24 for their session-dependent items, so
-  they can swap or overlap.
+- M33 and M26 both need only M24 from the session layer, so they can
+  swap or overlap; M33 also needs M25.
+- 22.6 is done from the workstation, outside the orchestra (see
+  [Readiness review](#readiness-review)).
 - M27 needs both: 27.1 and 27.2 need the session layer, 27.5 needs
   25.7, and wake after an idle stop (M26) is what makes a
   non-developer's agent feel always available.
@@ -474,7 +575,7 @@ still holds).
 - **Image cadence.** Session host builds must reach the harness images
   before the console can rely on a new frame; the channel hello carries
   a protocol version so an older host is refused with a clear error.
-- **Team capacity.** Ten milestones is a long phase. M22 to M24 alone
+- **Team capacity.** Twelve milestones is a long phase. M22 to M24 alone
   deliver a usable chat for developers; each later milestone stands on
   its own. The orchestra widens the work only where the dependency
   graph allows: five items can start at once, then two or three at a

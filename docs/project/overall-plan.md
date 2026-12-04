@@ -170,7 +170,7 @@ Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
 (the north star). Detailed plan: [`plans/phase-5.md`](plans/phase-5.md).
 The plan was revised with the owner on 2026-12-03 and is mirrored to
-GitHub as milestones M22 to M31 and their issues; pipelines are agreed
+GitHub as milestones M22 to M33 and their issues; pipelines are agreed
 milestone by milestone.
 
 Phase 5 moves the console's centre from the terminal to the agent
@@ -181,11 +181,13 @@ Record Store and work with it in a chat.
 |---|---|
 | **M29 — Coding orchestra workshop** | Runs first: a team of coding agents on Jukebox itself builds the rest of the phase. Stable namespace with its own gateway, tokens that expire within the hour, agent volumes on single-attach storage, the milestone skills in distributed mode. |
 | **M30 — Credential and audit guards** | Three defects from M18 and M21 on existing routes (audit line, credential variable collisions), fixed before the phase adds new routes and providers. |
-| **M31 — Dependency sweep** | The Dependabot updates open when the phase was planned; the first load for the coding orchestra. |
+| **M31 — Dependency sweep** | The Dependabot updates open when the phase was planned, and one frontend test fix; the first load for the coding orchestra. |
+| **M32 — Harness images** | The harness image pipeline and base image, then the four coding harness images built here; a track of its own. |
 | **M22 — Session spikes and decisions** | Settle the session channel, ACP through a session host, and delegated identity; ADR-016; the move to Node 26. |
-| **M23 — Session layer** | A conversation with one harness through a session host, a channel and a session API; no user interface yet; the harness image pipeline and the first Jukebox-built image. |
-| **M24 — Chat interface** | Chat view, inline approvals, history; the four other harness images built here; stable step 0.7.0. |
-| **M25 — Offerings and delegated identity** | Provision from an offering document for a signed-in user, by a reference client and from the console, first task delivered; stable step 0.8.0. |
+| **M23 — Session layer** | A conversation with one harness through a session host, a channel and a session API; no user interface yet; the ocbox image with the session host. |
+| **M24 — Chat interface** | Chat view, inline approvals, history; stable step 0.7.0. |
+| **M25 — Offerings and delegated identity** | Provision from an offering document through the API, for a signed-in user or a client acting for one; no session layer needed. |
+| **M33 — Offerings on sessions** | Skill delivery, first task, the setup page, a reference client and the console action; stable step 0.8.0. |
 | **M26 — Declarative lifecycle** | Desired state and a reconciler, idle stop, wake on message. |
 | **M27 — Everyone** | Hermes harness, files, the My agents home, save points under git, a first non-coding offering; stable step 0.9.0. |
 | **M28 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, a first messaging channel (Telegram). |
