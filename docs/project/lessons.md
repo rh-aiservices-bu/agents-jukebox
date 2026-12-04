@@ -1929,3 +1929,124 @@ Verified live against the dev Keycloak, scratch realm `agents-jukebox-s20`
   client's protocol mappers, groups and the test user; it has no
   `/client-scopes` step, so an audience mapper on an optional client
   scope needs a new reconcile step before it can ship.
+
+## ACP and OpenCode (S19, 2026-12-04)
+
+Live probe of `opencode acp` 1.19.3 in the pinned ocbox image
+(`agent-e12a5a4152ee4`, MaaS provider), driven by a throwaway Node
+client. Record: [`spikes/S19-acp-session-host.md`](spikes/S19-acp-session-host.md).
+Raw frames: `/workspace/logs/m22/s19-frames/` (gitignored).
+
+- **ACP is in the image.** `opencode acp` starts a JSON-RPC 2.0 server
+  on stdio, one message per line; `opencode --version` is `1.19.3`.
+  `opencode acp --help` also offers `--port/--hostname/--mdns`, which
+  start the ordinary OpenCode **HTTP API** on loopback — not an ACP
+  transport (ACP stays stdio; the protocol docs have only an RFD for
+  Streamable HTTP).
+- **Initialize.** OpenCode answers `protocolVersion: 1` and
+  `agentCapabilities: {loadSession:true, mcpCapabilities:{http,sse},
+  promptCapabilities:{embeddedContext,image},
+  sessionCapabilities:{close,fork,list,resume}}`, `agentInfo
+  {name:"OpenCode",version:"1.19.3"}`, one unused `authMethods` entry
+  (`opencode-login`). No auth step when the provider is configured in
+  the image.
+- **Session ids are `ses_` + 26 chars, opaque and stable;**
+  `session/new` takes `{cwd, mcpServers}` and returns
+  `{sessionId, configOptions}` where `configOptions` are the model and
+  mode selectors (`id`, `category`, `type`, `currentValue`,
+  `options[].value/name`). `cwd` is honoured by the tools.
+- **Turns.** `session/prompt {sessionId, prompt:[{type:"text",text}]}`
+  streams `session/update` notifications and ends with the response
+  `{stopReason, usage:{inputTokens,outputTokens,totalTokens}, _meta:{}}`.
+  Observed updates: `user_message_chunk`, `agent_message_chunk`
+  (chunks share one `messageId`; text is 1–26 chars each),
+  `tool_call`, `tool_call_update`, `available_commands_update`.
+  There is **no `usage_update`** notification; usage is only on the
+  prompt result, and a cancelled turn reports `0/0/0`.
+- **Tool calls.** `tool_call {toolCallId,title,kind,status,locations[
+  ].path,rawInput}` with `kind` `search` (glob), `execute` (bash),
+  `read`, `edit` (write); `tool_call_update {toolCallId,status:
+  pending|in_progress|completed|failed, title, content[],
+  rawOutput:{output,error,metadata}}`. `rawOutput.metadata` carries
+  `exit` for bash, `count`/`truncated` for glob, and
+  `interrupted:true` after a cancel; a denied permission yields
+  `rawOutput.error: "The user rejected permission…"`.
+- **Permissions.** `session/request_permission` carries the full
+  `toolCall` (with `content:[{type:"diff",path,oldText,newText}]` for
+  edits) and exactly three options: `{optionId:"once",name:"Allow
+  once",kind:"allow_once"}`, `{optionId:"always",name:"Always
+  allow",kind:"allow_always"}`, `{optionId:"reject",name:"Reject",
+  kind:"reject_once"}`. Reply is
+  `{outcome:{outcome:"selected",optionId}}` or
+  `{outcome:{outcome:"cancelled"}}`. There is no `reject_always` and
+  no session-worded option.
+- **`allow_always` is process-memory, per tool.** A second `write` in
+  the same process did not ask; a later `bash` did ask; after a new
+  process `session/load` the next `write` asked again, and the
+  `permission` table stayed empty. The session host must own
+  “allow for this session” if it must survive its own restart.
+- **No permission timeout.** Held unanswered for 30 s with the channel
+  open, the request stayed pending. Answering `cancelled` plus
+  `session/cancel` then produced `end_turn`, not `cancelled`.
+  The ask itself is config-driven: with no permission config the write
+  tool ran without asking.
+- **Cancel.** `session/cancel {sessionId}` is a notification; the
+  in-flight tool becomes `failed` with `metadata.interrupted:true` and
+  the prompt answers `stopReason:"cancelled"`, usage 0.
+- **`fs/write_text_file` is called even when the client advertised
+  `fs.writeTextFile:false`.** The `write` tool delegates to the
+  client (`params {sessionId,path,content}` → `{}`); the docs say an
+  agent MUST NOT do this without the capability — the wire wins. The
+  session host must implement it. `fs/read_text_file` was never
+  called by the `read` tool; `terminal/*` was never called even with
+  `terminal:true` (bash runs inside the sandbox).
+- **Resume works in the same pod and across Stop/Start.**
+  `session/load {sessionId,cwd,mcpServers}` replays completed history
+  as `session/update` (`user_message_chunk`, `agent_message_chunk`,
+  `tool_call`, `tool_call_update`) **before** the response; a follow-up
+  answered a fact from the earlier turn. After a `SIGKILL` mid-turn,
+  only the completed turns replay — the interrupted turn's user message
+  is gone. A console Stop/Start (HTTP 202; pod deleted, new pod with a
+  new UID, same `/sandbox/home` volume) replayed every completed turn
+  and answered `4242` again; the terminal also continued the same
+  session (`opencode run --session`, 4.62 s). The store is
+  `/sandbox/home/.local/share/opencode/opencode.db` (+ `-wal`,`-shm`,
+  tables `session`, `message`, `part`, `permission`, …) and
+  `opencode db path` prints it; it is the only conversation state
+  under `/sandbox/home`.
+- **stdin EOF kills the harness.** Closing the client's side of the
+  child's stdin during a turn makes `opencode acp` exit 0 at once; the
+  prompt never gets a response and the turn is lost. There is no
+  alternate ACP transport, so the session host must keep the pipe
+  open for its lifetime and never tie it to a browser connection; a
+  host restart loses the in-flight turn (completed history reloads).
+- **Skills are file-delivered.** `opencode debug skill` lists skills
+  with `location`. Proven: `.opencode/skills/<id>/SKILL.md` (project)
+  and `~/.config/opencode/skills/<id>/SKILL.md` (global); a trivial
+  skill's name and description reached the model (the agent listed it
+  and answered with its token). Other documented sources:
+  `~/.claude/skills`, `~/.agents/skills`, `.claude/skills`,
+  `.agents/skills`, and a `skills` config array (not exercised).
+- **Busy signal.** ACP exposes nothing. The HTTP API started by
+  `opencode acp --port <p>` answers `GET /session/status` with
+  `{"<ses>":{"type":"busy"}}` during a turn and `{}` after; a
+  background `nohup sleep 120 &` started by a tool is invisible to it
+  (and to `/experimental/session/<id>/background`, which answered
+  `false`) while the process keeps running under pid 1. “Turn ended”
+  is the only idle signal; stopping idle agents needs sandbox process
+  inspection or accepting the leftover.
+- **Chat → terminal continuation works.** The ACP session is the same
+  row the CLI sees: `opencode session list` shows it, `opencode
+  export <id>` reads it, and `opencode run --session <id> "…"`
+  continued the conversation (answered `4242` from an ACP turn in
+  4.9 s). The architecture's chat/terminal separation is a product
+  choice, not a harness limit.
+- **Single executable, Node 26.14.0.** Direct SEA of a `.ts` or `.mjs`
+  entry fails (`embedderRunCjs`: “Cannot use import statement outside a
+  module”); SEA runs the embedded entry as CommonJS. Working path:
+  `esbuild hello.ts --bundle --platform=node --format=cjs
+  --outfile=bundle.cjs`, then **`node --build-sea=sea-build.json`**
+  (Node 26 built-in; no postject and no manual copy). Artifact
+  152,862,304 bytes (145.78 MiB), +10,112 over the 152,852,192-byte
+  node binary; the manual postject path also worked (152,899,424 B).
+  `--build-sea` is experimental — pin Node 26 and fail if absent.

@@ -18,6 +18,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `record-store-artie` client, an `agents-jukebox-api` audience and an
   optional audience scope) is recorded as a diff, and the fallback (an
   audience mapper on the login client) as the degraded option (#347, M22).
+- docs(spikes): S19 records OpenCode's ACP wire — a dependency-free
+  client drove `opencode acp` 1.19.3 in the pinned ocbox image through
+  initialize, session/new, tool turns, permissions (allow once, always,
+  reject), mid-turn cancel, usage and same-pod `session/load`; a
+  trivial skill is discovered from `.opencode/skills`. The session host
+  must implement `fs/write_text_file` (withheld capability is ignored),
+  own permission scope and timeout (`always` is in-process and per
+  tool), keep the ACP pipe open (stdin EOF exits the harness and kills
+  the turn), and build with the Node 26 SEA tool (`--build-sea` plus an
+  esbuild CJS bundle, 152,862,304-byte executable). Resume works after a
+  same-pod restart and after Stop/Start on the surviving home volume
+  (new pod, same SQLite store); `lessons.md` and
+  `docs/project/spikes/S19-acp-session-host.md` carry the facts (#346,
+  M22).
 - docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
   the code for offerings and delegated identity; item 25.8 (#371), in
   M33, now adds skill delivery and first-task semantics to it. The M25
