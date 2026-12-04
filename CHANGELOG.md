@@ -58,6 +58,42 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the `tag@sha256:<digest>` pin in the job summary (#397, M32). No catalog
   pin changes: the five harnesses keep their current images until
   #398/#357.
+- docs: spike S20 finds standard token exchange works on the dev Keycloak
+  (RHBK 26.4.18, no preview feature): a confidential client exchanges a
+  user's access token for one whose only audience is `agents-jukebox-api`,
+  with the same `sub`, full-path `groups` and a 900 s lifetime, and the
+  console's `jose` verification accepts it. The realm change (a
+  `record-store-artie` client, an `agents-jukebox-api` audience and an
+  optional audience scope) is recorded as a diff, and the fallback (an
+  audience mapper on the login client) as the degraded option (#347, M22).
+- docs(spikes): S19 records OpenCode's ACP wire — a dependency-free
+  client drove `opencode acp` 1.19.3 in the pinned ocbox image through
+  initialize, session/new, tool turns, permissions (allow once, always,
+  reject), mid-turn cancel, usage and same-pod `session/load`; a
+  trivial skill is discovered from `.opencode/skills`. The session host
+  must implement `fs/write_text_file` (withheld capability is ignored),
+  own permission scope and timeout (`always` is in-process and per
+  tool), keep the ACP pipe open (stdin EOF exits the harness and kills
+  the turn), and build with the Node 26 SEA tool (`--build-sea` plus an
+  esbuild CJS bundle, 152,862,304-byte executable). Resume works after a
+  same-pod restart and after Stop/Start on the surviving home volume
+  (new pod, same SQLite store); `lessons.md` and
+  `docs/project/spikes/S19-acp-session-host.md` carry the facts (#346,
+  M22).
+- docs: ADR-016 decides the session layer — a TypeScript session host in
+  the sandbox (`apps/session-host`), dial-out over a WebSocket with a
+  per-agent OpenShell provider credential, the seven-kind event model, SSE
+  plus POST for the browser, Node 26 SEA packaging, image-entrypoint
+  start-up, checksum distribution and versioned hello. It complements
+  ADR-004, which is unchanged apart from an amendment note. Evidence: S18
+  and S19 (#349, M22).
+- docs: spike S18 records that a sandbox can hold an authenticated
+  WebSocket to the console's edge-TLS Route through the supervisor proxy, that
+  a provider substitutes the per-agent bearer credential in the upgrade
+  handshake (`protocol: websocket`, host+path scoped), and that substitution
+  is endpoint-scoped rather than binary-scoped — the channel host and path
+  must therefore be unreachable by every other rule. Verdict: dial-out; exec
+  stays for control frames only (latency 58 ms/frame). (#345, M22).
 - docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
   the code for offerings and delegated identity; item 25.8 (#371), in
   M33, now adds skill delivery and first-task semantics to it. The M25
@@ -128,6 +164,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `example.com:443` `Permission denied` with `policy.local` connected;
   with both paths `CONNECTED` + `POLICY_LOCAL`, no panic). `lessons.md`
   records the fact and the Node minor incompatibility.
+- chore(toolchain): move the console and its toolchain from Node 22 to
+  Node 26 in one change — both `Dockerfile` stages pin `node:26-slim` by
+  manifest-list digest, `.nvmrc` and the root `engines` range name 26.14.0,
+  `@types/node` moves to ^26.6.11 with the lockfile, and the README,
+  CONTRIBUTING and backend AGENTS notes follow. Dependabot ignores major
+  bumps of the base image and of the types; CI's Node 26 jobs are the
+  evidence for typecheck, lint and dedupe (#408, M22).
 - docs(status): `status.md` now reflects the Phase 5 re-cut — `dev` at
   `cb0e50f7`, the merges since #395 (#406 the only code), a section on
   where the plan stands (M22 to M33, M32 and M33 added, items 32.1 #415

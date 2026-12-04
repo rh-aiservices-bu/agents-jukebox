@@ -916,6 +916,9 @@ network_policies:
     endpoints:
       - { host: example.com, port: 443, protocol: tcp }
     binaries:
+      # The real path matters: on images whose /bin is a symlink to usr/bin
+      # the binary identity is /usr/bin/bash, and a /bin/bash-only rule
+      # denies the allowed host (spike S18, #345).
       - { path: /bin/bash }
       - { path: /usr/bin/bash }
 YAML

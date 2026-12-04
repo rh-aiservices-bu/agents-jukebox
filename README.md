@@ -29,7 +29,7 @@ websocket and the SPA.
 
 ## Run it locally
 
-Prerequisites: Node 22 (`.nvmrc`), pnpm 9.15.9 (the `packageManager` field
+Prerequisites: Node 26 (`.nvmrc`), pnpm 9.15.9 (the `packageManager` field
 in `package.json`), Podman or Docker for the PostgreSQL container, and a
 Keycloak realm with the console client configured.
 

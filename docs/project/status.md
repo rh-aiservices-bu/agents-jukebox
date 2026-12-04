@@ -8,18 +8,18 @@ Updated: 2026-12-04 (**Phase 5 has started; M22 is merged into `dev` and
 M32 is ready for its PR**). `dev` = `6cf3395f` = `origin/dev` (PR #420,
 M22); `main` = `d010411d` with tag **`v0.6.0`**. The version surfaces stay
 0.6.0; `aj-dev` runs the M21 console image. The M32 milestone branch
-`milestone/m32-harness-images` is based on `08efa84d` (the owner's
-`docs/status-dev-cb0e50f7` commit) and is not pushed for review yet.
+`milestone/m32-harness-images` (PR #422) is based on `08efa84d` (the
+owner's `docs/status-dev-cb0e50f7` commit) and merged with `dev`
+`6cf3395f` in this merge.
 
 ## Repository
 
 - `dev` = `6cf3395f` = `origin/dev` — M22's PR #420 merged 2026-12-04,
   dev CI green; five M22 issues closed (#408, #345, #346, #347, #349).
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- **M32 `milestone/m32-harness-images`** (local, awaiting the owner's
-  push/PR grant): #397, #398, #117 and #415 squashed onto `08efa84d`,
-  plus the wrap-up docs. Its base predates the M22 merge; the owner's PR
-  resolves the `dev` merge.
+- **M32 (PR #422, merged into `dev` by this merge):** #397, #398, #117
+  and #415 squashed onto `08efa84d`, plus the wrap-up docs. The M22
+  `dev` move was merged in; the status/CHANGELOG conflicts were resolved.
 
 ## M32 — Harness images (this milestone)
 
@@ -96,18 +96,19 @@ tool guard forbids force deletion).
 
 ## Owner actions
 
-1. **M32 PR:** push `milestone/m32-harness-images`, open the milestone PR
-   into `dev` (draft at `.omp/plans/m32-pr.md`), merge after the owner's
-   review. The branch predates the M22 merge (`6cf3395f`); resolve the
-   `dev` merge deliberately.
-2. **Cleanup:** the seven stopped M32 test agents and the two stopped
-   egress probes; the M32 worktrees/branches after the merge; the
-   temporary gateway registration/port-forward on the host.
-3. **Browser-row finding:** the console URL is not resolvable from a
-   sandbox (`ERR_NAME_NOT_RESOLVED`), so browser verification rows that
-   load the console need a network/DNS policy decision. Proposed as a new
-   issue; not filed without the owner's permission.
-4. **Live rows on the final digests:** the ccbox/ompbox rows ran on
+1. **M32 PR #422:** opened and merged into `dev` by the owner's order;
+   the branch merged `dev` `6cf3395f` and resolved the status/CHANGELOG
+   conflicts. Issue closing follows the PR's `Closes` lines.
+2. **Cleanup:** the M32 test agents and the two egress probes were deleted
+   on the owner's order; the M32 worktrees/branches and the temporary
+   gateway registration/port-forward on the host remain for the owner.
+3. **Browser-row finding (issue #423):** the console URL is not resolvable
+   from a sandbox (`ERR_NAME_NOT_RESOLVED`); browser rows that load the
+   console need a network/DNS policy decision.
+4. **cxbox proxy profile (issue #424):** `install.sh profiles` rewrites
+   only ccbox for the MaaS proxy; a fresh install with `maasProxy` needs
+   the cxbox rewrite.
+5. **Live rows on the final digests:** the ccbox/ompbox rows ran on
    the run-3 images and qcbox on run 3 after the profile fix; run 4
    differs only in the embedded contract-check script (no runtime path).
    Re-running on run 4 is optional; the shipped pins and the live
