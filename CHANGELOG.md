@@ -10,6 +10,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(sessions): the shared session contract and its schema (#351, M23) —
+  `packages/shared/src/sessions.ts` defines the seven event kinds, the
+  channel frames (`hello`/`event`/`ack`/`command`/`command_ack`), the five
+  commands, the 240 KiB payload / 256 KiB frame / 32 KiB message caps,
+  protocol 1, the channel constants and the console-host-only predicate.
+  Migrations `018`–`020` add `sessions` (with `last_event_at` and
+  `content_deleted_at` for retention), `session_events` (payload is the only
+  conversation content; unique `(session_id, host_event_id)`) and
+  `session_outbox` (delivered only on `command_ack`); the three stores make
+  the append gap-free under concurrency and idempotent on a replay.
 - feat(images): the ompbox browser variant (#415, M32) — a
   harness-agnostic layer built FROM the plain ompbox digest of the same
   workflow run and published as the second tag
