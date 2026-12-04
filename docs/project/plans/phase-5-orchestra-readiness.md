@@ -9,8 +9,9 @@ the loop?** — and lists what to change first.
 Read with [`phase-5.md`](phase-5.md) (the plan), issues #402 to #405
 (the orchestra's own items), and
 [`../../development/agent-profile.md`](../../development/agent-profile.md).
-This file is input for items 29.4 to 29.7; it decides nothing. Delete it
-once those items have absorbed it.
+This file is input for items 29.4 to 29.7. The findings and drafts are
+proposals; the owner's answers to seven of them are under
+[Decisions](#decisions). Delete it once those items have absorbed it.
 
 ## Verdict
 
@@ -31,6 +32,24 @@ once those items have absorbed it.
   and go to the single strong seat; M23 and M25 are almost linear. The
   wave tables below show where four implementers can really work at
   once.
+
+## Decisions
+
+Taken by the owner on 2026-12-03, after reading the findings. Where a
+finding or a draft below differs, this section is right. They are not
+yet written into the issues.
+
+| # | Finding | Decision |
+|---|---|---|
+| R1 | F1 | **The pilot is an ompbox on Claude Opus**, not a ccbox. The skills, the role agents and the GPT reviewers are used as written; no Claude Code adapter is built. This replaces the "pilot (ccbox, Claude Opus)" line of 2026-12-03 in `phase-5.md` and in #402 to #405 |
+| R2 | F3 | **The pilot may, on its own:** dispatch the console image build on a milestone branch (Actions: write on its App); deploy to the development namespace only; delete, in that namespace only, the agents it created under a reserved prefix (`gate-<issue>-…`). `.omp/hooks/pre/safety.js` gets an exception limited to the pilot seat. Everything else stays owner-gated |
+| R3 | F2 | **The pilot writes nothing on a milestone branch.** A wrap-up issue per milestone (documentation sync, changelog, `status.md`) is written by an implementer and reviewed by the pilot; a conflicting pull request goes back to its author; the pilot's notes are comments on the tracking issue |
+| R4 | F5 | **The implementers' App has the Workflows permission from the start.** In return, any pull request that touches `.github/` gets the security reviewer, whatever its pipeline |
+| R5 | F7 | **Three re-cuts:** a new milestone *Harness images* with 23.9, 24.6 and 24.7; 24.8 moves to M31; M25 becomes *offerings core* (25.1 to 25.4) and *offerings on sessions* (25.5 to 25.8) |
+| R6 | F8 | **One strong seat, on the standard profile, and measure.** With R1 the reviewers are GPT, so a strong seat writing with Opus is still reviewed by another vendor; the proposal under F8 to move it to a non-Claude model is void. The pilot records the wait on the strong seat; a second one is added if the queue justifies it |
+| R7 | F9 | **Item 22.6 (#350) is done from the workstation, now**, outside the orchestra. The Apps stay installed on this repository only |
+
+Still open: the *Proposal* and *Owner* rows of the question table.
 
 ## Findings
 

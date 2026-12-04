@@ -15,8 +15,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   review of the 69 planned issues against one-issue-per-fresh-session
   work: twelve findings for items 29.4 to 29.7 (#402 to #405), the waves
   per milestone, the open questions sorted by who can answer them, and
-  draft loop prompts for the pilot and the implementers. Input for those
-  items; it decides nothing.
+  draft loop prompts for the pilot and the implementers, and the seven
+  decisions the owner took on them the same day (an ompbox pilot, what
+  the pilot may do alone, three milestone re-cuts).
 - docs: the target architecture, or north star
   (`docs/architecture/target-architecture.md`), and the Phase 5 plan,
   M22–M31 (`docs/project/plans/phase-5.md`) — the move from a terminal
