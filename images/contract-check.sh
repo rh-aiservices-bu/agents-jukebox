@@ -31,6 +31,9 @@ STATE_MANIFEST=/etc/codebox/sandbox-state-dirs
 OMP_CONFIG=/etc/codebox/omp-config.yml
 QWEN_SETTINGS=/etc/qwen-code/settings.json
 PROFILE_D=/etc/profile.d/zz-codebox-openshell.sh
+# The base's Node pin (images/base/Containerfile ARG NODE_VERSION). Exact,
+# not v24.x: 24.22.3 segfaults qwen 0.25.3's TUI native module.
+NODE_VERSION=24.18.0
 
 fails=0
 ROW_CLI=''
@@ -50,7 +53,7 @@ ROW_BINS=()
 # profile still pins the binaries list.
 ccbox|claude|/sandbox/.claude|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/claude
 ocbox|opencode|/sandbox/.config/opencode,/sandbox/.local/share/opencode,/sandbox/.local/state/opencode,/sandbox/.cache/opencode|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/opencode,/usr/local/lib/node_modules/opencode-ai/**
-qcbox|qwen|/sandbox/.qwen|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/qwen,/usr/local/lib/node_modules/@qwen-code/**,/usr/bin/node-24
+qcbox|qwen|/sandbox/.qwen|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/qwen,/usr/local/lib/node_modules/@qwen-code/**,/usr/bin/node-24,/usr/local/bin/node
 cxbox|codex|/sandbox/.codex|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/codex,/usr/local/lib/node_modules/@openai/codex/**
 ompbox|omp|/sandbox/.omp|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/omp
 # END HARNESS TABLE
@@ -406,20 +409,25 @@ check_tools() {
   return "$rc"
 }
 
-# 8. No credential/token in the image filesystem. The marker is split so
-#    the installed copy of this script cannot match itself. node_modules is
-#    excluded: third-party package source legitimately names the npm config
-#    key (pnpm 9.15.9's own bundle does), while a baked credential is a
-#    config file (.npmrc) and does not live inside node_modules.
+# 8. No credential/token in the image filesystem. A baked credential is an
+#    assignment (an npm registry auth-token line, or a history command), so
+#    the filesystem marker is assignment-shaped: released Claude Code and
+#    Oh My Pi binaries legitimately contain the bare npm config-key string,
+#    and a bare-string match fails those images for no reason. The marker
+#    is split so the installed copy of this script cannot match itself.
+#    node_modules is excluded: third-party package source legitimately
+#    names the npm config key (pnpm 9.15.9's own bundle does), while a
+#    baked credential is a config file (.npmrc) and does not live inside
+#    node_modules.
 check_no_token() {
-  local rc=0 marker='_auth''Token' dir hit
+  local rc=0 marker='_auth''Token[[:space:]]*[=:]' dir hit
   for dir in /usr/local /etc/codebox /sandbox; do
     if [ ! -e "$dir" ]; then
       printf '%s missing (expected image path)\n' "$dir"
       rc=1
       continue
     fi
-    hit=$(grep -rls --exclude-dir=node_modules -- "$marker" "$dir" 2>/dev/null || true)
+    hit=$(grep -rEls --exclude-dir=node_modules -- "$marker" "$dir" 2>/dev/null || true)
     if [ -n "$hit" ]; then
       printf '%s found under %s:\n' "$marker" "$dir"
       printf '%s\n' "$hit"
@@ -429,27 +437,27 @@ check_no_token() {
   return "$rc"
 }
 
-# 9. Node 24 and the npm global prefix the HARNESS_BINARIES globs assume:
-#    /usr/bin/node -> node-24, npm root -g under /usr/local/lib, pnpm at
-#    the pinned version, TypeScript and the language servers on PATH.
+# 9. Node 24.18.0 and the npm global prefix the HARNESS_BINARIES globs
+#    assume: /usr/bin/node and /usr/bin/node-24 both resolve to
+#    /usr/local/bin/node, npm root -g under /usr/local/lib, pnpm at the
+#    pinned version, TypeScript and the language servers on PATH.
 check_node_npm() {
   local rc=0 target version name path
   target=$(readlink -f /usr/bin/node 2>/dev/null || true)
-  case "$target" in
-    */node-24) ;;
-    *)
-      printf '/usr/bin/node resolves to %q, expected node-24\n' "$target"
-      rc=1
-      ;;
-  esac
+  if [ "$target" != "/usr/local/bin/node" ]; then
+    printf '/usr/bin/node resolves to %q, expected /usr/local/bin/node\n' "$target"
+    rc=1
+  fi
+  target=$(readlink -f /usr/bin/node-24 2>/dev/null || true)
+  if [ "$target" != "/usr/local/bin/node" ]; then
+    printf '/usr/bin/node-24 resolves to %q, expected /usr/local/bin/node\n' "$target"
+    rc=1
+  fi
   version=$(node --version 2>/dev/null || true)
-  case "$version" in
-    v24.*) ;;
-    *)
-      printf 'node --version is %q, expected v24.x\n' "$version"
-      rc=1
-      ;;
-  esac
+  if [ "$version" != "v$NODE_VERSION" ]; then
+    printf 'node --version is %q, expected v%s\n' "$version" "$NODE_VERSION"
+    rc=1
+  fi
   if [ ! -x /usr/bin/npm ]; then
     printf '/usr/bin/npm missing or not executable\n'
     rc=1

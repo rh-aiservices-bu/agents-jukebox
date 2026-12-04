@@ -17,12 +17,13 @@ going next is a separate, proposed document:
 Anyone in an organization should be able to log in to a portal, pick or
 create an AI agent, and work with it in the browser, without knowing
 harness names, models or API keys. The agents run as NVIDIA OpenShell
-sandboxes on an OpenShift cluster: each one a harness image
-([ccbox](https://github.com/guimou/ccbox): Claude Code, OpenCode, Qwen
-Code, Codex CLI, Oh My Pi), its own persistent volume, a governed network
-allowlist, and credentials substituted by the OpenShell supervisor so the
-agent never sees them. agents-jukebox is the console and backend that
-make this a product; scenario helpers come later.
+sandboxes on an OpenShift cluster: each one a harness image (Claude Code,
+Qwen Code, Codex CLI and Oh My Pi built in this repository under
+`images/<key>`; OpenCode still from the ccbox family, #357), its own
+persistent volume, a governed network allowlist, and credentials
+substituted by the OpenShell supervisor so the agent never sees them.
+agents-jukebox is the console and backend that make this a product;
+scenario helpers come later.
 
 ## System description
 
@@ -878,32 +879,34 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   them (no repository, git-fetch, sandbox or legacy terminal endpoints, and no
   shared `repos-pvc` mount). They are neither migrated nor deleted
   (ADR-010); an operator removes them with the `openshell` CLI.
-- Harness images: the shipped defaults are
-  `quay.io/guimou/<box>:<tag>@sha256:<digest>` (seeded from `config.ts`
-  `DEFAULT_HARNESS_CATALOG`, #90), adapted to run as an arbitrary uid
-  (#68): per-harness state dirs pre-created 0777 under `/sandbox`
-  (manifest `/etc/codebox/sandbox-state-dirs`, matching
-  `HARNESS_STATE_DIRS`) and `claude` and omp natives relocated under
-  `/usr/local` (Landlock needs `/home` ungranted). The rule is one
-  catalog entry per harness key, always a full digest pin; the registry
-  is the administrator's choice, so a private mirror is legitimate
-  (invariant 5, #197).
+- Harness images: the shipped defaults for ccbox, qcbox, cxbox and ompbox
+  are
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>@sha256:<digest>`,
+  built in this repository (`images/<key>`, #398) on the shared base
+  (#397); ocbox keeps `quay.io/guimou/ocbox:1.19.3-1@sha256:<digest>`
+  until #357. All are seeded from `config.ts`
+  `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary uid (#68):
+  per-harness state dirs pre-created 0777 under `/sandbox` (manifest
+  `/etc/codebox/sandbox-state-dirs`, matching `HARNESS_STATE_DIRS`) and
+  `claude` and omp natives relocated under `/usr/local` (Landlock needs
+  `/home` ungranted). The rule is one catalog entry per harness key,
+  always a full digest pin; the registry is the administrator's choice,
+  so a private mirror is legitimate (invariant 5, #197).
 
 Install runbook (prerequisites, install order, fresh-namespace walk-through): [`deployment.md`](deployment.md).
 Keycloak realm and clients: [`keycloak-configuration.md`](keycloak-configuration.md).
 
 ## Relation to ccbox
 
-`guimou/ccbox` is owned by the same author and adapted for this project:
-the images stay usable from the workstation launchers and gain
-arbitrary-uid friendliness for OpenShell (#68: pre-created 0777 state
-dirs under `/sandbox`, binaries and natives relocated under
-`/usr/local`, a `profile.d` script restoring the env exec sessions
-drop). It is only a base/example image; a later project-owned catalog
-will replace it, so the recipe is kept portable. Its per-harness
-firewall domain lists are the egress baseline per harness. Egress control moves
-from namespace `EgressFirewall` scripts to the OpenShell per-sandbox
-network policy. The baseline itself is data in `packages/shared`
+The owner's ccbox images were the recipe the first Jukebox harness images
+were adapted from (#68: pre-created 0777 state dirs under `/sandbox`,
+binaries and natives relocated under `/usr/local`, a `profile.d` script
+restoring the env exec sessions drop). The four coding harness images are
+now built in this repository (`images/<key>`, #398) on their own base;
+ocbox still uses the owner's image until #357. The ccbox per-harness
+firewall domain lists remain the egress baseline per harness. Egress
+control moves from namespace `EgressFirewall` scripts to the OpenShell
+per-sandbox network policy. The baseline itself is data in `packages/shared`
 (`HARNESS_NETWORK_BASELINE`, `HARNESS_NETWORK_BASELINE_COMMON`,
 `harnessNetworkBaseline()`), refreshed from a local ccbox checkout via
 `packages/shared/scripts/refresh-network-baselines.mjs`; M9 (9.3) composes

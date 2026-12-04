@@ -49,9 +49,9 @@ export interface HarnessCatalogEntry {
 
 /** The invariant-5 pin: a registry-qualified reference pinned by digest —
  *  `<registry>[/<port>]/<repository>:<tag>@sha256:<64 hex>`, e.g.
- *  `quay.io/guimou/ccbox:2.1.303-1@sha256:<hex>`. A bare tag, a
- *  registry-less name or a digest-less reference is not a pin; the admin
- *  write path enforces this form. */
+ *  `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:<hex>`.
+ *  A bare tag, a registry-less name or a digest-less reference is not a
+ *  pin; the admin write path enforces this form. */
 export const HARNESS_IMAGE_PATTERN =
   /^[a-z0-9.-]+(?::[0-9]{1,5})?\/[a-z0-9._/-]+:[a-z0-9._-]+@sha256:[0-9a-f]{64}$/;
 

@@ -399,8 +399,9 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `claude` now installs to `/usr/local/bin` (workstation keeps a
   `~/.local/bin/claude` symlink) and omp natives extract to
   `/usr/local/lib/omp/natives` (`PI_NATIVES_DIR`), both readable by any
-  uid. The user owns `guimou/ccbox`; it stays a base/example image, not
-  the project's own catalog.
+  uid. The ccbox images were the recipe until #398; the four coding
+  harnesses are now built in this repository and ocbox still comes from
+  the owner's image until #357.
 - Per-harness firewall allowlists exist in ccbox
   (`firewall-domains-<harness>.txt`); they are the natural egress
   baseline per harness.
@@ -515,9 +516,11 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   two profiles' `env_vars` instead of aliasing in the template.
 - **A node-script CLI connects as the node executable, not its own
   wrapper path (#70, spike S-C).** qwen's `/usr/local/bin/qwen` is a
-  node script; the process that opens the egress socket is
-  `/usr/bin/node-24`, so the profile's `binaries` allowlist must list
-  the node executable itself, not just the script path.
+  node script; the process that opens the egress socket is the node
+  interpreter, so the profile's `binaries` allowlist must list the
+  interpreter itself, not just the script path. It was `/usr/bin/node-24`
+  with the Stream package; the #398 tarball makes the real path
+  `/usr/local/bin/node`, so both are listed (below).
 - **codex ignores `OPENAI_BASE_URL` entirely (#70, spike S-C).** It
   still dials `wss://api.openai.com` regardless of env; it must be
   pointed at MaaS via `-c model_provider=…` flags (or a seeded
@@ -537,6 +540,64 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - **qwen's `--allowed-tools` swallows a following positional argument
   (#70, spike S-C).** It is an array-valued flag; the prompt must be
   given before `--allowed-tools`, not after.
+
+### Jukebox-built harness images (#398, 2026-12-04)
+
+- The first Jukebox-built harness images were published by
+  `harness-images.yml` run 47362790774 on base `stream10-2`. The
+  contract check passed on all four as uid 1000790000 — entries 1–9
+  plus `browser_absent` — so the arbitrary-uid, `HOME`, tmux, profile.d,
+  tools, no-token, node/npm and state-dir guarantees are satisfied by the
+  built images themselves. That run's Node was Stream's 24.22.3, which
+  segfaulted qwen; the Node 24.18.0 pin below rebuilt base `stream10-3`
+  as run 47368112129, and the final rebuild (commit E included) is run
+  47372660738 on base `stream10-4`; both passed the same contract.
+- Exact catalog pins from the final rebuild (run 47372660738):
+  - ccbox `2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+  - qcbox `0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+  - cxbox `0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+  - ompbox `18.12.2-4@sha256:8528a01e8af2aee0336633f3924a41f72dc54f49e382168564547a06a102cfff`
+- The live rows ran on the run-3 images; run 4 differs only in the
+  embedded contract-check script (no runtime path), and the qcbox MaaS
+  row was re-proven after the profile gained `/usr/local/bin/node`.
+- The `node_npm` entry proved the base contract on the first images:
+  `/usr/bin/node` resolved into the Node 24 runtime, npm's global
+  prefix/root are `/usr/local` and `/usr/local/lib/node_modules`, and
+  pnpm is 9.15.9. The `harness` entry proves
+  `/usr/local/bin/{claude,qwen,codex,omp}` and a `--version` containing
+  the pinned version for each.
+- The `no_token` entry passed with the assignment-shaped filesystem
+  marker. The released Claude Code 2.1.303 and Oh My Pi 18.12.2 binaries
+  contain the bare npm config key (1 and 3 occurrences, measured) and
+  zero `_authToken` followed by `=` or `:`; the bare-string match would
+  have failed both images.
+- **The 0.1.11 exec shell is `/usr/bin/bash`, not `/bin/bash` (#398,
+  2026-12-04).** An egress-preflight policy whose `binaries` list named
+  only `/bin/bash` denied the allowed host: `example.com:443`
+  `Permission denied` while `policy.local` answered `POLICY_LOCAL`. With
+  both `- { path: /bin/bash }` and `- { path: /usr/bin/bash }` the probe
+  printed `CONNECTED` and `POLICY_LOCAL`, and the supervisor log had no
+  `panicked` line. Always list both paths in a preflight policy
+  (`deployment.md` § Sandbox egress).
+- **Node minor compatibility broke qwen 0.25.3 (#398, 2026-12-04).**
+  qwen 0.25.3's TUI segfaults (status 139) on Node v24.22.3 and runs on
+  Node v24.18.0; the owner's image reports `node -v` = v24.18.0 and the
+  same qwen version works there. Stream's floating `nodejs24` package
+  resolved to 24.22.3 in `stream10-2`, so the harness base pins Node
+  24.18.0 from the checksum-verified official tarball
+  (`images/base/Containerfile`, `ARG NODE_VERSION`, sha256
+  `55aa7153…`), and the contract asserts `node --version` is exactly
+  v24.18.0 with both `/usr/bin/node` and `/usr/bin/node-24` resolving to
+  `/usr/local/bin/node`.
+- **The Node tarball changes the egress process real path (#398,
+  2026-12-04).** The supervisor matches the process's real executable,
+  not the `/usr/bin/node-24` symlink: on the run-3 qcbox image the MaaS
+  call failed with `API Error: Connection error` (`cause: connect EACCES
+  198.18.0.4:443 - Local (0.0.0.0:0)`) until the qcbox profile listed
+  `/usr/local/bin/node`. The shared `HARNESS_BINARIES.qcbox` and
+  `qcbox-qwen.yaml` now name both `/usr/bin/node-24` and
+  `/usr/local/bin/node`; the drift test pins the equality and the egress
+  preflight passes.
 
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 

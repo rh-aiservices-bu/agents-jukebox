@@ -73,8 +73,8 @@ User decisions that shape this phase (2026-10-21/22):
    intersected with the admin's global allowlist, plus an admin-only
    advanced raw-policy panel.
 6. Store: PostgreSQL.
-7. Images: the user owns `guimou/ccbox`; images are adapted for this
-   project rather than worked around.
+7. Images: built in this repository (`images/<key>`, #398) and published
+   as digest pins; ocbox still uses the owner's image until #357.
 8. UI: follow `rh-aiservices-bu/sardeenz` (PatternFly 6, masthead, left
    nav, dark/light, user menu, notifications); one image serving the
    SPA from the backend.

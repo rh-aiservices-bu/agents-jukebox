@@ -18,7 +18,7 @@
 # nothing. Without the proxy the host/path stay `<MAAS_HOST>` `/v1/**`.
 id: m8-ccbox-claude-maas
 display_name: ccbox Claude Code via RHOAI MaaS
-description: Claude Code CLI inside quay.io/guimou/ccbox calling RHOAI MaaS's Anthropic Messages route (`/v1/messages`)
+description: Claude Code CLI inside the Jukebox ccbox image calling RHOAI MaaS's Anthropic Messages route (`/v1/messages`)
 category: inference
 inference_capable: true
 credentials:

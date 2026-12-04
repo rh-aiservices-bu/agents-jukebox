@@ -16,7 +16,7 @@ import { ApiError } from './api';
 const ENTRY = {
   key: 'ccbox',
   displayName: null,
-  image: `quay.io/guimou/ccbox:1@sha256:${'a'.repeat(64)}`,
+  image: `quay.io/example/ccbox:1@sha256:${'a'.repeat(64)}`,
   tag: '1',
   digest: 'a'.repeat(64),
   defaultCommand: [],

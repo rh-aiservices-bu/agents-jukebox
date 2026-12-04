@@ -5,6 +5,7 @@
 // anonymous caller gets the global gate's 401. Every refusal pins the
 // unified `{ error: { code, message } }` shape.
 import { Writable } from 'node:stream';
+import { parseImagePin } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { createApp } from '../app.js';
@@ -228,7 +229,7 @@ describe('POST /api/admin/harnesses', () => {
     )({
       method: 'POST',
       url: '/api/admin/harnesses',
-      payload: { ...VALID_CREATE, image: 'quay.io/guimou/ccbox:latest' },
+      payload: { ...VALID_CREATE, image: 'quay.io/example/ccbox:latest' },
     });
     expect(res.statusCode).toBe(400);
     expectErrorBody(res.json(), 'invalid_image');
@@ -254,7 +255,7 @@ describe('POST /api/admin/harnesses', () => {
       memory: CCBOX.memory,
       enabled: true,
     });
-    expect(body.tag).toBe('2.1.303-1');
+    expect(body.tag).toBe(parseImagePin(CCBOX.image)?.tag);
     expect(body.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 });
@@ -361,7 +362,7 @@ describe('PUT /api/admin/harnesses/:key', () => {
   });
 
   it('an image write re-derives tag/digest from the new pin', async () => {
-    const newImage = `quay.io/guimou/qcbox:9.9.9@sha256:${'b'.repeat(64)}`;
+    const newImage = `quay.io/example/qcbox:9.9.9@sha256:${'b'.repeat(64)}`;
     const res = await withSession(
       ctx.app,
       TEST_ADMIN,

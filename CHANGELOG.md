@@ -10,6 +10,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(images): the four coding harness images — ccbox (Claude Code
+  2.1.303), qcbox (Qwen Code 0.25.3), cxbox (Codex CLI 0.163.0) and
+  ompbox (Oh My Pi 18.12.2) — each one directory on the harness base
+  (#397), with a required `HARNESS_VERSION` and a build-time `--version`
+  guard. Integrity: Claude Code's versioned `manifest.json` SHA-256 and
+  size, the npm registry SRI for Qwen and Codex, and omp's
+  `SHA256SUMS.txt`; the ompbox build pre-extracts the natives addon into
+  `/usr/local/lib/omp/natives` and makes it read-only for the sandbox
+  uid. The image contract's filesystem credential marker is now
+  assignment-shaped (`_authToken` followed by `=` or `:`), because the
+  released Claude Code and Oh My Pi binaries legitimately contain the
+  bare npm config key. The catalog pins switch to the built digests in
+  the same item (#398, M32).
 - feat(images): a written harness image contract, a CentOS Stream 10 base
   image built from a digest-pinned `BASE_IMAGE`, the stage-aware
   `images/contract-check.sh` and the harness-images workflow that
@@ -67,6 +80,26 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- feat(harness-catalog): pin ccbox, qcbox, cxbox and ompbox to the images
+  built in this repository (#398, M32). The four catalog refs (the final
+  Node-pinned rebuild, run 47372660738):
+  - ccbox `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+  - qcbox `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+  - cxbox `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+  - ompbox `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-4@sha256:8528a01e8af2aee0336633f3924a41f72dc54f49e382168564547a06a102cfff`
+  ocbox keeps `quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95`
+  until #357. The invariant-5 test asserts the shared
+  `HARNESS_IMAGE_PATTERN` (registry-agnostic) instead of a
+  `quay.io/guimou` regex, the admin test derives the expected tag from
+  the pin, and the fixture-only registry strings and the four profile
+  descriptions are updated.
+- docs(preflight): the sandbox-egress preflight policy now lists both
+  `/bin/bash` and `/usr/bin/bash` (#398, M32). On the 0.1.11 image the
+  exec shell resolves to `/usr/bin/bash`; a policy naming only
+  `/bin/bash` denied the allowed host (verified 2026-12-04:
+  `example.com:443` `Permission denied` with `policy.local` connected;
+  with both paths `CONNECTED` + `POLICY_LOCAL`, no panic). `lessons.md`
+  records the fact and the Node minor incompatibility.
 - docs(status): `status.md` now reflects the Phase 5 re-cut — `dev` at
   `cb0e50f7`, the merges since #395 (#406 the only code), a section on
   where the plan stands (M22 to M33, M32 and M33 added, items 32.1 #415
@@ -82,6 +115,26 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(credentials): match the Node tarball path in the qcbox profile
+  (#398, M32). The official Node tarball runs qwen's egress as
+  `/usr/local/bin/node`, but the profile only named the
+  `/usr/bin/node-24` symlink, so the supervisor denied the MaaS call
+  (`connect EACCES 198.18.0.4:443`). `HARNESS_BINARIES.qcbox` and
+  `qcbox-qwen.yaml` now list both paths; the drift test pins the equality
+  and the egress preflight passes.
+- fix(images): pin Node 24.18.0 in the harness base (#398, M32). Stream's
+  floating `nodejs24` resolved to 24.22.3, which segfaults qwen 0.25.3's
+  TUI native module (`qwen --auth-type openai`, status 139); the owner's
+  image on Node 24.18.0 runs the same qwen version. The base now installs
+  the checksum-verified official `node-v24.18.0-linux-x64.tar.xz` under
+  `/usr/local` and keeps `/usr/bin/node-24`, `/usr/bin/node`,
+  `/usr/bin/npm` and `/usr/bin/npx` symlinks; the contract asserts both
+  node symlinks resolve to `/usr/local/bin/node` and `node --version` is
+  exactly v24.18.0. The final rebuild (run 47372660738, commit E included)
+  republished all four; the catalog refs above are its digests. The live
+  rows ran on the run-3 images, whose only difference from run 4 is the
+  embedded contract-check script (no runtime path); the qcbox MaaS row was
+  re-proven after the live profile update.
 - fix(credentials): refuse a relayed credential whose env var the ccbox
   harness consumes for its own auth path (#394, M21).
   `POST /api/agents/:id/credentials` answers the same typed

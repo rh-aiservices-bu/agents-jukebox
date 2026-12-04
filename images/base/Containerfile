@@ -24,9 +24,10 @@ LABEL org.opencontainers.image.title="agents-jukebox harness base" \
       org.opencontainers.image.description="CentOS Stream 10 base for agents-jukebox harness images: tmux, Node 24, git and the common development tools" \
       org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
 
-# NPM_CONFIG_PREFIX: Stream's npm defaults to /usr, but HARNESS_BINARIES
-# and the provider profiles assume /usr/local/lib/node_modules. LANG: the
-# UTF-8 locale the terminal checks for.
+# NPM_CONFIG_PREFIX: the official Node tarball lives under /usr/local, but
+# keep the prefix explicit because HARNESS_BINARIES and the provider
+# profiles assume /usr/local/lib/node_modules. LANG: the UTF-8 locale the
+# terminal checks for.
 ENV LANG=C.UTF-8 \
     NPM_CONFIG_PREFIX=/usr/local
 
@@ -55,8 +56,6 @@ RUN dnf -y --setopt=install_weak_deps=False install \
       gcc \
       gcc-c++ \
       git \
-      nodejs24 \
-      nodejs24-npm \
       python3-pip \
     && curl -fsSL -o /tmp/epel-release.rpm \
       https://dl.fedoraproject.org/pub/epel/10/Everything/x86_64/Packages/e/epel-release-10-9.el10_3.noarch.rpm \
@@ -68,14 +67,31 @@ RUN dnf -y --setopt=install_weak_deps=False install \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-# nodejs24 ships only /usr/bin/node-24 and nodejs24-npm only
-# /usr/bin/npm-24; the console contract names `node`, `npm` and
-# /usr/bin/node-24 (HARNESS_BINARIES), so add the stable symlinks. Both
-# HARNESS_BINARIES curl paths must exist too — Stream ships curl only
-# under /usr/bin.
-RUN ln -sfn "$(command -v node-24)" /usr/bin/node \
-    && ln -sfn "$(command -v npm-24)" /usr/bin/npm \
-    && ln -sfn /usr/bin/curl /usr/local/bin/curl \
+# Node 24.18.0, not Stream's floating `nodejs24`: the package floated to
+# 24.22.3 in the first Jukebox build and that minor segfaults qwen
+# 0.25.3's TUI native module (`qwen --auth-type openai`, status 139),
+# while 24.18.0 is the version the owner's images and the harnesses are
+# verified against. The official tarball is sha256-verified; the symlink
+# layout keeps `/usr/bin/node-24` (HARNESS_BINARIES, provider profiles),
+# `/usr/bin/node` and `/usr/bin/npm` stable for an arbitrary uid.
+ARG NODE_VERSION=24.18.0
+RUN set -e; \
+    curl -fsSL -o /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    echo "55aa7153f9d88f28d765fcdad5ae6945b5c0f98a36881703817e4c450fa76742  /tmp/node.tar.xz" \
+      | sha256sum -c -; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; \
+    ln -sfn /usr/local/bin/node /usr/bin/node-24; \
+    ln -sfn /usr/bin/node-24 /usr/bin/node; \
+    ln -sfn /usr/local/bin/npm /usr/bin/npm; \
+    ln -sfn /usr/local/bin/npx /usr/bin/npx; \
+    test "$(node -v)" = "v${NODE_VERSION}"; \
+    rm -f /tmp/node.tar.xz
+
+# The Node layer above puts node/npm/npx under /usr/local and creates the
+# /usr/bin symlinks. Both HARNESS_BINARIES curl paths must exist too —
+# Stream ships curl only under /usr/bin.
+RUN ln -sfn /usr/bin/curl /usr/local/bin/curl \
     && npm install -g \
       pnpm@9.15.9 \
       typescript@7.0.2 \

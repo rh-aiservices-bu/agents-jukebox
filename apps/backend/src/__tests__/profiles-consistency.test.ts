@@ -140,8 +140,10 @@ describe('provider profile / inference wiring consistency (#70)', () => {
     expect(extractBinaries(readProfile('ccbox-claude.yaml'))).toContain('/usr/local/bin/claude');
   });
 
-  it('qcbox-qwen.yaml lists /usr/bin/node-24', () => {
-    expect(extractBinaries(readProfile('qcbox-qwen.yaml'))).toContain('/usr/bin/node-24');
+  it('qcbox-qwen.yaml lists both node paths', () => {
+    const binaries = extractBinaries(readProfile('qcbox-qwen.yaml'));
+    expect(binaries).toContain('/usr/bin/node-24');
+    expect(binaries).toContain('/usr/local/bin/node');
   });
 
   // Direct assertions against the code's own derivation (not just the

@@ -1,7 +1,7 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
 id: m8-qcbox-qwen-maas
 display_name: qcbox Qwen Code via RHOAI MaaS
-description: Qwen Code CLI inside quay.io/guimou/qcbox calling the RHOAI MaaS OpenAI-compatible gateway
+description: Qwen Code CLI inside the Jukebox qcbox image calling the RHOAI MaaS OpenAI-compatible gateway
 category: inference
 inference_capable: true
 credentials:
@@ -29,6 +29,9 @@ binaries:
 - /usr/local/lib/node_modules/@qwen-code/**
 # qwen is a node script, so the process that actually opens the egress
 # connection is the node interpreter, not /usr/local/bin/qwen (spike S-C).
-# This is the resolved executable; it is scoped to this profile's MaaS
-# host and /v1/** path only.
+# The official tarball's real path is /usr/local/bin/node; /usr/bin/node-24
+# is the stable symlink. List both so the supervisor matches the process
+# whether it reports the real path or the symlink; this is scoped to this
+# profile's MaaS host and /v1/** path only.
 - /usr/bin/node-24
+- /usr/local/bin/node

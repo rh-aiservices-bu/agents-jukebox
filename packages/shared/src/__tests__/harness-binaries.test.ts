@@ -27,7 +27,8 @@ describe('HARNESS_BINARIES', () => {
     }
   });
 
-  it('qcbox contains /usr/bin/node-24 (qwen is a node script — the interpreter opens the socket, S-C)', () => {
+  it('qcbox lists both node paths (qwen is a node script — the interpreter opens the socket, S-C)', () => {
     expect(HARNESS_BINARIES.qcbox).toContain('/usr/bin/node-24');
+    expect(HARNESS_BINARIES.qcbox).toContain('/usr/local/bin/node');
   });
 });

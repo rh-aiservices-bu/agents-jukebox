@@ -281,10 +281,14 @@ jobs:
           # The image has no /app or /home (the console's paths); check the
           # paths a Jukebox image actually ships. Missing path = failure,
           # not a false clean. Runs as root so /root is readable.
-          # node_modules is excluded: third-party package source legitimately
-          # names the npm config key (pnpm 9.15.9's bundle does); a baked
-          # credential file (.npmrc) does not live inside node_modules.
-          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rqs --exclude-dir=node_modules _authToken /usr/local /etc/codebox /sandbox /root'
+          # The filesystem marker is assignment-shaped (`_authToken` then
+          # `=` or `:`): released Claude Code and Oh My Pi binaries
+          # legitimately contain the bare npm config-key string, while a
+          # baked credential is an .npmrc assignment. node_modules is
+          # excluded: third-party package source legitimately names the
+          # key (pnpm 9.15.9's bundle does). The inner double quotes stop
+          # the shell from globbing the bracket expression.
+          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rEqs --exclude-dir=node_modules "_authToken[[:space:]]*[=:]" /usr/local /etc/codebox /sandbox /root'
 
       # Publish only after both checks passed: this is the first point the
       # tag becomes public.
@@ -465,10 +469,14 @@ jobs:
 
           # Missing path = failure, not a false clean (the console's /app
           # and /home do not exist in a Jukebox harness image).
-          # node_modules is excluded: third-party package source legitimately
-          # names the npm config key (pnpm 9.15.9's bundle does); a baked
-          # credential file (.npmrc) does not live inside node_modules.
-          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rqs --exclude-dir=node_modules _authToken /usr/local /etc/codebox /sandbox /root'
+          # The filesystem marker is assignment-shaped (`_authToken` then
+          # `=` or `:`): released Claude Code and Oh My Pi binaries
+          # legitimately contain the bare npm config-key string, while a
+          # baked credential is an .npmrc assignment. node_modules is
+          # excluded: third-party package source legitimately names the
+          # key (pnpm 9.15.9's bundle does). The inner double quotes stop
+          # the shell from globbing the bracket expression.
+          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rEqs --exclude-dir=node_modules "_authToken[[:space:]]*[=:]" /usr/local /etc/codebox /sandbox /root'
 
       # Publish only after both checks passed: this is the first point the
       # tag becomes public.

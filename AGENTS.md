@@ -39,13 +39,13 @@ task needs, don't guess.
    upgrade, requires the Keycloak session; backend to gateway uses the
    service credential.
 5. One catalog entry per harness key, always digest-pinned
-   (`<registry>/<repo>:<tag>@sha256:<digest>`, e.g.
-   `quay.io/guimou/ccbox:2.1.303-1@sha256:<digest>`); never bundle
-   harnesses into one image. Two keys may share an image; the registry
-   is an administrator's choice — the shipped defaults come from
-   `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
-   GitHub repo for now). A catalog image change is security-sensitive:
-   it is audited (#194) and never shipped unpinned.
+   (`<registry>/<repo>:<tag>@sha256:<digest>`); never bundle harnesses
+   into one image. Two keys may share an image; the registry is an
+   administrator's choice. The shipped defaults for ccbox, qcbox, cxbox
+   and ompbox are built in this repository (`images/<key>`, published to
+   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox still
+   uses `quay.io/guimou/ocbox` until #357. A catalog image change is
+   security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected
    ConfigMap/Secret mounts for sandboxes — do not add them. This invariant

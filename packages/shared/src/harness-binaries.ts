@@ -2,8 +2,10 @@
 // profiles (#87 plan groundwork 2, ADR-012 § Amendment 2026-10-23). The list
 // is the real egress executable — the process that opens the connection —
 // not the CLI's entry point: qwen is a node script, so qcbox lists
-// `/usr/bin/node-24` (spike S-C), and a glob on `/usr/local/bin/qwen` never
-// matches.
+// `/usr/bin/node-24` and the Node tarball's real path `/usr/local/bin/node`
+// (the supervisor matches the resolved executable; #398 verified the live
+// EACCES when only the symlink path was listed), and a glob on
+// `/usr/local/bin/qwen` never matches.
 //
 // Values are exactly the `binaries:` blocks of
 // `infra/openshell/profiles/*.yaml` (the credential-shaped inference
@@ -27,6 +29,7 @@ export const HARNESS_BINARIES: Record<Harness, readonly string[]> = {
     '/usr/local/bin/qwen',
     '/usr/local/lib/node_modules/@qwen-code/**',
     '/usr/bin/node-24',
+    '/usr/local/bin/node',
   ],
   cxbox: [
     '/usr/bin/curl',

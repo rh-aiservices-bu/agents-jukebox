@@ -65,7 +65,7 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
 
 function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
   const entry: HarnessRuntimeConfig = {
-    image: `quay.io/guimou/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
+    image: `quay.io/example/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
     cpu: '2',
     memory: '4Gi',
   };
@@ -1765,7 +1765,7 @@ describe('create edges', () => {
   it('a catalog row supplies the create spec image/resources (the compiled fixture is the fallback)', async () => {
     const row: HarnessCatalogEntry = {
       ...makeCatalogRow('ccbox'),
-      image: `quay.io/guimou/ccbox:9.9.9@sha256:${'c'.repeat(64)}`,
+      image: `quay.io/example/ccbox:9.9.9@sha256:${'c'.repeat(64)}`,
       cpu: '500m',
       memory: '2Gi',
     };
@@ -1784,13 +1784,13 @@ describe('create edges', () => {
     const { runtime, gateway } = makeRuntimeDeps({
       getHarness: vi.fn(async (harness: Harness) => ({
         ...makeCatalogRow(harness),
-        image: `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+        image: `quay.io/example/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
         enabled: false,
       })),
     });
     await runtime.start(makeAgent());
     expect(gatewayCall(gateway).spec?.template?.image).toBe(
-      `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+      `quay.io/example/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
     );
   });
 

@@ -109,7 +109,7 @@ describe('HarnessCatalogSection', () => {
     expect(await screen.findByText('ccbox')).toBeInTheDocument();
   });
 
-  const CREATED_PIN = `quay.io/guimou/ompbox:1@sha256:${'b'.repeat(64)}`;
+  const CREATED_PIN = `quay.io/example/ompbox:1@sha256:${'b'.repeat(64)}`;
 
   it('the Add harness action offers only the keys missing from the catalog', async () => {
     stubApi({
