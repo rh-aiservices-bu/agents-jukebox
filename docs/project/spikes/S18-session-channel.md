@@ -58,9 +58,10 @@ gateway commands, no cluster deletes.
    recipe's `sandbox delete` is replaced by `sandbox stop` + a cleanup entry.
 1. **Echo endpoint.** Namespace `m22-s18`; a Node 26 slim pod running a raw
    RFC6455 echo server (ConfigMap script) that logs one JSON line per upgrade
-   with `sha256(Authorization)` and never the header value; Service; edge-TLS
-   Route with a 70 m haproxy timeout. Record the Route host and the
-   certificate issuer.
+   with `sha256(Authorization)` and never the header value; Service; two
+   edge-TLS Routes served by the same pod — one with a 70 m haproxy timeout
+   for the long hold, one with no timeout annotation for the idle test.
+   Record both Route hosts and the certificate issuer.
 2. **Agent.** Create one ocbox agent through the console API as a test user
    (origin header `AUTH_PUBLIC_URL`), start it, and allow the Route host
    through `PUT /api/agents/:id/config` `allowedHosts`.
