@@ -18,7 +18,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
   `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
   from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
-  platform rule for the console host, scoped to `/agent-channel/**` and the session-host binary. Every
+  platform rule for the console host, restricted to the session-host binary
+  (the channel provider's own `/agent-channel/**` path scope belongs to
+  #353). Every
   other source naming that host is refused at write time
   (`console_host_reserved` on agent config hosts, shared-provider attach and
   approval) and dropped at compose time; a chat agent's start runs an
