@@ -33,6 +33,10 @@ export interface BackendConfig {
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
+  // #353 — the session channel's per-channel token bucket (frames/s; burst
+  // 2x). Optional with the compiled default (the `appProxy` precedent) so
+  // the many literal test `BackendConfig` objects stay unchanged.
+  sessionChannelFrameRate?: number; // SESSION_CHANNEL_FRAME_RATE, default 100
   // #201 — the presence poll interval; `0` = presence polling off.
   presencePollMs: number; // PRESENCE_POLL_MS, default 5000
   // #181 — per-call deadlines for every console→gateway RPC (reads/lists
@@ -56,6 +60,9 @@ export interface BackendConfig {
   // sets the env vars.
   appProxy?: AppProxyConfig;
 }
+
+/** #353 — the compiled production default of `SESSION_CHANNEL_FRAME_RATE`. */
+export const SESSION_CHANNEL_FRAME_RATE_DEFAULT = 100;
 
 /** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
 export interface AppProxyConfig {
@@ -363,6 +370,11 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
+  const sessionChannelFrameRate = positiveIntEnv(
+    env,
+    'SESSION_CHANNEL_FRAME_RATE',
+    SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+  );
   const presencePollMs = loadPresencePollMs(env);
   // #181 — per-call RPC deadlines (the same positive-integer fail-loud
   // `positiveIntEnv` pattern the TERM_* bounds use).
@@ -501,6 +513,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
+    sessionChannelFrameRate,
     presencePollMs,
     rpcTimeoutMs,
     rpcCreateTimeoutMs,

@@ -58,6 +58,7 @@ import {
   type PolicyOverride,
   parsePolicyOverrideYaml,
 } from '../policy/override.js';
+import { type ChannelKeyStore, ensureChannelCredential } from '../sessions/index.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
@@ -474,6 +475,12 @@ export type AgentRuntimeGateway = Pick<
   | 'stopSandbox'
   | 'deleteAndWait'
   | 'updateNetworkPolicy'
+  | 'listPlatformProfiles'
+  | 'importPlatformProfiles'
+  | 'updatePlatformProfile'
+  | 'createProvider'
+  | 'deleteProvider'
+  | 'deleteProviderProfile'
 >;
 
 export interface AgentRuntime {
@@ -558,6 +565,10 @@ export function createAgentRuntime(deps: {
   // network-request-counts.ts's ttlMs. Optional with the compiled-in
   // 3000 default; production never passes it (index.ts unchanged).
   statusMapCacheMs?: number;
+  // #353 — the session channel credential: one provider per agent,
+  // minted/rotated in createSandbox before composition. Optional so
+  // DB-free tests and every existing call site stay unchanged.
+  channel?: { keyStore: ChannelKeyStore; publicOrigin: string };
   // #148 — optional injected warn sink; every site below passes one
   // preformatted message. The runtime is built before `createApp`
   // (index.ts), so it cannot take the Fastify logger directly: index.ts
@@ -584,6 +595,7 @@ export function createAgentRuntime(deps: {
     deleteTimeoutMs,
     lockWaitMs,
     statusMapCacheMs,
+    channel,
     // Dereference `console.warn` per call, never capture it: a test that
     // installs its spy after the runtime is built must still see the
     // warnings (the ten console-spy cases depend on both orders).
@@ -774,10 +786,33 @@ export function createAgentRuntime(deps: {
         .filter(({ refused }) => refused.length === 0)
         .map(({ row }) => row.providerName);
     }
+    // #353 — every M23 agent gets the channel provider. The ensure is
+    // idempotent by generation (0 gateway calls on a start) and fail-closed:
+    // a failed provisioning aborts the create with the typed 502, never a
+    // sandbox without its provider.
+    let channelProvider: string | undefined;
+    if (channel !== undefined) {
+      try {
+        channelProvider = await ensureChannelCredential(
+          {
+            gateway,
+            keyStore: channel.keyStore,
+            publicOrigin: channel.publicOrigin,
+            log: {
+              warn: (obj, msg) => warn(`${msg} (${obj.code})`),
+            },
+          },
+          agent,
+        );
+      } catch (err) {
+        throw new AgentRuntimeError('agent_runtime_failed', err);
+      }
+    }
     const providers = [
       ...new Set([
         ...(staticProvider ? [staticProvider] : []),
         ...credentialProviders,
+        ...(channelProvider === undefined ? [] : [channelProvider]),
         ...sharedProviderNames,
       ]),
     ];
