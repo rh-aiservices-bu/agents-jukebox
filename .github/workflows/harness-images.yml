@@ -31,27 +31,15 @@ name: Harness images
 # Write on every agents-jukebox-images/<key> repository. No other secret is
 # used and none is ever baked into an image.
 #
-# Triggers: workflow_dispatch only in the shipped form. The temporary push
-# trigger below exists because GitHub only dispatches a workflow that
-# already exists on the default branch: while the milestone branch is
-# unmerged, this file cannot be dispatched there. The commit that removes
-# the whole `push:` block is "ci(images): drop the temporary branch push
-# trigger (#397)"; it belongs in the PR, and the security reviewer reads
-# it together with the commit that added the trigger. #415's branch build
-# rides this trigger too.
+# Triggers: workflow_dispatch only. GitHub dispatches a workflow only when
+# it exists on the default branch, so the first dispatch runs on `dev`
+# after this workflow's first merge; every later run can target a branch.
+# (During M32 a temporary `push:` trigger built the images from the
+# milestone/issue branches; it was removed before the milestone PR — the
+# security reviewer read the commit that added it and the one that
+# removed it.)
 
 on:
-  # TEMPORARY (M32 W1): remove this whole block in the last commit before
-  # the milestone PR — the shipped workflow keeps workflow_dispatch only.
-  push:
-    branches:
-      - 'milestone/m32-*'
-      - 'feat/m32-*'
-      - 'fix/m32-*'
-      - 'chore/m32-*'
-    paths:
-      - 'images/**'
-      - '.github/workflows/harness-images.yml'
   workflow_dispatch:
     inputs:
       harness:
