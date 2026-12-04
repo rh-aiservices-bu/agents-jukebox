@@ -53,10 +53,12 @@ Stream 10, with a written, executable contract:
   resolve the cluster apps domain) — a network-policy finding for
   browser rows, not an image defect; the offline row is the acceptance
   evidence.
-- **Live rows (one sandbox at a time, egress preflight PASS):** ccbox and
-  cxbox answered through MaaS (`M32-CCBOX-OK`, `M32-CXBOX-OK`); qcbox
-  answered after the provider profile gained the Node tarball's real
-  path (`/usr/local/bin/node`); ompbox answered after selecting the MaaS
+- **Live rows (one sandbox at a time, egress preflight PASS):** ccbox
+  answered (`M32-CCBOX-OK`); cxbox answered (`M32-CXBOX-OK2`) after the
+  live `m8-cxbox-codex-maas` profile gained the MaaS proxy host (the
+  dev-install rewrite covers only ccbox today — follow-up); qcbox
+  answered after the profile gained the Node tarball's real path
+  (`/usr/local/bin/node`); ompbox answered after selecting the MaaS
   model. Presence: qcbox idle→working→idle, cxbox idle→working, ccbox
   idle (its working transient was not captured); ompbox reports no state
   (its TUI emits nothing the collector projects, as before).
@@ -105,7 +107,7 @@ tool guard forbids force deletion).
    sandbox (`ERR_NAME_NOT_RESOLVED`), so browser verification rows that
    load the console need a network/DNS policy decision. Proposed as a new
    issue; not filed without the owner's permission.
-4. **Live rows on the final digests:** the ccbox/cxbox/ompbox rows ran on
+4. **Live rows on the final digests:** the ccbox/ompbox rows ran on
    the run-3 images and qcbox on run 3 after the profile fix; run 4
    differs only in the embedded contract-check script (no runtime path).
    Re-running on run 4 is optional; the shipped pins and the live
@@ -116,7 +118,10 @@ tool guard forbids force deletion).
 - **qcbox MaaS** needs the live profile update
   (`m8-qcbox-qwen-maas` binaries include `/usr/local/bin/node`); the
   committed YAML and the shared table carry it, so a fresh dev-install
-  imports it. The live profile was updated for the row.
+  imports it. **cxbox MaaS** needs the proxy host in
+  `m8-cxbox-codex-maas`; `install.sh profiles` rewrites only ccbox today,
+  so a fresh install with `maasProxy` still needs the cxbox rewrite
+  (follow-up; the live profile was updated for the row).
 - **Browser rows** that need the console URL are blocked by the sandbox
   DNS finding above; offline `data:` pages work.
 - **#393** (policy-advisor API proposals approve to an inert rule) and

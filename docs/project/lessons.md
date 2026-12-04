@@ -632,6 +632,21 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
   (`DEFAULT_HARNESS_CATALOG.ompbox`).
 
+### cxbox and the MaaS proxy profile (#398, 2026-12-04)
+
+- Codex reaches MaaS through the translating proxy (`JUKEBOX_ANTHROPIC_BASE_URL`
+  is the proxy Route, `wire_api=responses`), but the live
+  `m8-cxbox-codex-maas` profile's endpoints listed only the MaaS host. The
+  first cxbox live row failed with `Connection failed: error sending request`
+  and retried; adding the proxy host
+  (`agents-jukebox-maas-proxy-aj-dev.apps.cluster-98hl9.dyn.redhatworkshops.io`,
+  port 443, path `/maas/v1/**`, enforce) to the profile made a new cxbox agent
+  answer `M32-CXBOX-OK2` in 2 s. `install.sh profiles` rewrites only the ccbox
+  profile for the proxy (#230); the cxbox profile needs the same treatment on
+  a fresh install (follow-up, not an image defect).
+- The cxbox TUI's prompt paste needs a second Enter (review-and-send), like
+  Claude's; the answer appears as `• M32-CXBOX-OK2 Worked for 2s`.
+
 ### ompbox browser variant (#415, 2026-12-04)
 
 - **Browser tooling belongs under `/usr/local`, not `/opt`.** The sandbox
