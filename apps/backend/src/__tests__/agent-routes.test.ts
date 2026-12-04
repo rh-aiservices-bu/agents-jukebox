@@ -5621,6 +5621,24 @@ describe('PUT /api/agents/:id/config', () => {
     expect(res.statusCode).toBe(403);
     expect(res.json().error.code).toBe('origin_mismatch');
   });
+
+  it('#354 refuses the console channel host and persists nothing', async () => {
+    for (const host of ['console.test', 'CONSOLE.test']) {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${ctx.agentA.id}/config`,
+        payload: { allowedHosts: [host], env: {} },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'console_host_reserved');
+    }
+    const config = await ctx.store.getConfig(ctx.agentA.id);
+    expect(config.configVersion).toBe(0);
+    expect(config.allowedHosts).toEqual([]);
+  });
 });
 
 describe('PUT /api/agents/:id/config validation', () => {
@@ -6035,13 +6053,54 @@ describe('GET /api/agents/:id/effective-policy', () => {
       // (the OQ1 decision): the response carries no dropped count.
       expect(JSON.stringify(body)).not.toContain('dropped');
       const warns = lines.filter(
-        (l) => l.includes('approved rule dropped') && l.includes('8.8.8.8'),
+        (l) => l.includes('network rule dropped') && l.includes('8.8.8.8'),
       );
       expect(warns).toHaveLength(1);
       expect(warns[0]).toContain(agentA.id);
     } finally {
       await app.close();
     }
+  });
+});
+
+// #354 — the platform console-channel rule in the report: only a
+// chat-declared harness gets the console host; the terminal row does not.
+describe('GET /api/agents/:id/effective-policy session channel (#354)', () => {
+  it('a chat-declared harness reports console.test as source [platform] with the session-host binary only', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/effective-policy` });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.network.hosts.find((h: { host: string }) => h.host === 'console.test')).toEqual({
+      host: 'console.test',
+      sources: ['platform'],
+      allowed: true,
+      blockedByAdmin: false,
+    });
+    expect(body.network.rules.filter((r: { host: string }) => r.host === 'console.test')).toEqual([
+      { host: 'console.test', port: 443, binaries: ['/usr/local/bin/jukebox-session-host'] },
+    ]);
+  });
+
+  it('the default terminal row reports no console host and no console rule', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/effective-policy` });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(
+      body.network.hosts.find((h: { host: string }) => h.host === 'console.test'),
+    ).toBeUndefined();
+    expect(
+      body.network.rules.find((r: { host: string }) => r.host === 'console.test'),
+    ).toBeUndefined();
   });
 });
 
@@ -7750,6 +7809,39 @@ describe('#92 per-agent shared providers', () => {
       });
       expect(detach.statusCode).toBe(200);
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#354 refuses a shared provider whose host is the console channel host, attaching nothing', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'console-squatter',
+        displayName: 'Console squatter',
+        harness: null,
+        hosts: ['console.test'],
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['console-squatter'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'console_host_reserved');
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      // The config was not bumped either (the refusal precedes the write).
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(false);
     } finally {
       await app.close();
     }

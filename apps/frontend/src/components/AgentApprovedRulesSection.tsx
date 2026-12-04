@@ -103,6 +103,8 @@ const SOURCE_LABELS: Record<EffectiveNetworkHost['sources'][number], string> = {
   credential: 'a relayed credential',
   approved: 'approved',
   advisor: 'policy advisor',
+  // #354 — the console's own session-channel endpoint (not removable).
+  platform: 'platform (console channel)',
 };
 
 const ORIGIN_LABELS: Record<AgentApprovedRule['origin'], string> = {

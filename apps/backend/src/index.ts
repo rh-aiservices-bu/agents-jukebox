@@ -31,6 +31,7 @@ import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
   SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+  SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import {
   bindCredentialStore,
@@ -194,7 +195,13 @@ async function run(): Promise<void> {
     appExposure,
     // #353 — the channel credential: same bound key store the endpoint
     // verifies against; the public origin is the provider's endpoint host.
-    channel: { keyStore: sessionStores.keyStore, publicOrigin: authConfig.publicOrigin },
+    // #354 — the permission timeout rides `JUKEBOX_PERMISSION_TIMEOUT_S`
+    // (the same deploy setting #356's sweeper consumes).
+    channel: {
+      keyStore: sessionStores.keyStore,
+      publicOrigin: authConfig.publicOrigin,
+      permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+    },
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -229,6 +236,9 @@ async function run(): Promise<void> {
     networkGlobalAllow: config.networkGlobalAllow,
     networkCeiling,
     sharedRegistry: sharedRegistryStore,
+    // #354 — the platform rule / console-host drop match the create compose.
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    sessionChannel: { publicOrigin: authConfig.publicOrigin },
     lockWaitMs: agentLockConfig.lockWaitMs,
   });
   // #302 — the relayed-credential endpoint path follows the deployment's

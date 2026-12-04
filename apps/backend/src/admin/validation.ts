@@ -18,29 +18,39 @@ import {
   HARNESS_DIGEST_PATTERN,
   HARNESS_DISPLAY_NAME_MAX_LENGTH,
   HARNESS_IMAGE_PATTERN,
+  HARNESS_INTERFACES,
   HARNESS_NAMES,
   HARNESS_PIN_METADATA_MAX_LENGTH,
   HARNESS_SERVICE_NAME_MAX_LENGTH,
   HARNESS_SERVICE_NAME_PATTERN,
   HARNESS_VOLUME_SIZE_PATTERN,
   type Harness,
+  type HarnessInterface,
   type HarnessProfileTemplate,
   hasControlChar,
+  isConsoleChannelHost,
   isExposureDeclared,
+  isHarnessInterface,
   isValidQuotaValue,
+  isValidSessionCommand,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
   parseImagePin,
   parseProfileTemplate,
   QUOTAS_MAX_VALUE,
+  SESSION_COMMAND_MAX_TOKENS,
   SHARED_REGISTRY_TEXT_MAX_LENGTH,
   type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
   type UpdateQuotasRequest,
 } from '@agents-jukebox/shared';
 
-import { type AgentErrorBody, agentError } from '../agents/access.js';
+import {
+  type AgentErrorBody,
+  agentError,
+  CONSOLE_HOST_RESERVED_MESSAGE,
+} from '../agents/access.js';
 import type { Validated } from '../agents/validation.js';
 import type { CreateHarnessRowInput } from '../db/index.js';
 
@@ -58,6 +68,9 @@ const CREATE_KEYS = [
   'profileTemplate',
   'exposedPort',
   'serviceName',
+  'interfaces',
+  'sessionCommand',
+  'sessionResume',
 ] as const;
 
 // `key` is immutable: it lives in the PUT path, never in the body.
@@ -78,6 +91,14 @@ const PVC_NAME_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a
 const INVALID_IMAGE_MESSAGE =
   'image must be a pinned reference of the form name:tag@sha256:<digest>';
 const INVALID_DEFAULT_COMMAND_MESSAGE = `defaultCommand must be an array of at most ${HARNESS_DEFAULT_COMMAND_MAX} bare lowercase CLI words`;
+// #354 — the session-layer declaration (migration 022).
+const INVALID_INTERFACES_MESSAGE =
+  'interfaces must be an array of chat, terminal and web, each at most once';
+const INVALID_SESSION_COMMAND_MESSAGE =
+  `sessionCommand must be an array of 1-${SESSION_COMMAND_MAX_TOKENS} argv tokens ` +
+  '(a word or a flag such as --model / --flag=value), 64 bytes per token and 256 bytes total';
+const SESSION_COMMAND_REQUIRED_MESSAGE = 'a chat interface needs a non-empty sessionCommand';
+const INVALID_SESSION_RESUME_MESSAGE = 'sessionResume must be true or false';
 
 function ok<T>(value: T): Validated<T> {
   return { ok: true, value };
@@ -179,6 +200,73 @@ function parseDefaultCommand(value: unknown): Validated<string[]> {
     entries.push(entry);
   }
   return ok(entries);
+}
+
+/** #354 — `interfaces`: absent = `['terminal']` (the SQL default); an array
+ *  of the three shared values, deduped preserving first occurrence. */
+function parseInterfaces(value: unknown): Validated<HarnessInterface[]> {
+  if (value === undefined) {
+    return ok(['terminal']);
+  }
+  if (!Array.isArray(value) || value.length < 1 || value.length > HARNESS_INTERFACES.length) {
+    return fail('invalid_interfaces', INVALID_INTERFACES_MESSAGE);
+  }
+  const entries: HarnessInterface[] = [];
+  for (const entry of value) {
+    if (!isHarnessInterface(entry)) {
+      return fail('invalid_interfaces', INVALID_INTERFACES_MESSAGE);
+    }
+    if (!entries.includes(entry)) {
+      entries.push(entry);
+    }
+  }
+  return ok(entries);
+}
+
+/** #354 — `sessionCommand`: absent/`[]` = `[]`; a non-empty array must pass
+ *  `isValidSessionCommand` (the one shared bounds check). */
+function parseSessionCommand(value: unknown): Validated<string[]> {
+  if (value === undefined) {
+    return ok([]);
+  }
+  if (!Array.isArray(value)) {
+    return fail('invalid_session_command', INVALID_SESSION_COMMAND_MESSAGE);
+  }
+  if (value.length === 0) {
+    return ok([]);
+  }
+  if (!isValidSessionCommand(value)) {
+    return fail('invalid_session_command', INVALID_SESSION_COMMAND_MESSAGE);
+  }
+  return ok(value);
+}
+
+/** #354 — `sessionResume`: absent = false (the SQL default). */
+function parseSessionResume(value: unknown): Validated<boolean> {
+  if (value === undefined) {
+    return ok(false);
+  }
+  if (typeof value !== 'boolean') {
+    return fail('invalid_session_resume', INVALID_SESSION_RESUME_MESSAGE);
+  }
+  return ok(value);
+}
+
+/** #354 — the cross-field rule on the row that WILL be stored: a `chat`
+ *  interface needs a non-empty valid `sessionCommand`. The create parser
+ *  applies it body-only; the PUT route passes the merged (body over stored)
+ *  pair and answers 400 `invalid_session_command`. */
+export function chatCommandError(
+  interfaces: readonly HarnessInterface[],
+  command: readonly string[],
+): AgentErrorBody | undefined {
+  if (!interfaces.includes('chat')) {
+    return undefined;
+  }
+  if (!isValidSessionCommand(command)) {
+    return agentError('invalid_session_command', SESSION_COMMAND_REQUIRED_MESSAGE);
+  }
+  return undefined;
 }
 
 function parseCpu(value: unknown): Validated<string> {
@@ -319,6 +407,23 @@ export function parseCreateHarnessBody(body: unknown): Validated<CreateHarnessRo
   if (!defaultCommand.ok) {
     return defaultCommand;
   }
+  // #354 — the session-layer declaration; a chat row needs a valid command.
+  const interfaces = parseInterfaces(body.interfaces);
+  if (!interfaces.ok) {
+    return interfaces;
+  }
+  const sessionCommand = parseSessionCommand(body.sessionCommand);
+  if (!sessionCommand.ok) {
+    return sessionCommand;
+  }
+  const sessionResume = parseSessionResume(body.sessionResume);
+  if (!sessionResume.ok) {
+    return sessionResume;
+  }
+  const sessionError = chatCommandError(interfaces.value, sessionCommand.value);
+  if (sessionError !== undefined) {
+    return { ok: false, body: sessionError };
+  }
   const volumeSize = parseVolumeSize(body.volumeSize);
   if (!volumeSize.ok) {
     return volumeSize;
@@ -362,6 +467,9 @@ export function parseCreateHarnessBody(body: unknown): Validated<CreateHarnessRo
     profileTemplate: profileTemplate.value,
     exposedPort: exposedPort.value,
     serviceName: serviceName.value,
+    interfaces: interfaces.value,
+    sessionCommand: sessionCommand.value,
+    sessionResume: sessionResume.value,
   });
 }
 
@@ -441,6 +549,29 @@ export function parseUpdateHarnessBody(body: unknown): Validated<UpdateHarnessRe
       return parsed;
     }
     patch.defaultCommand = parsed.value;
+  }
+  // #354 — parsed individually; the cross-field chat/command rule runs in
+  // the route against the merged row (the stored command is unknown here).
+  if (body.interfaces !== undefined) {
+    const parsed = parseInterfaces(body.interfaces);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    patch.interfaces = parsed.value;
+  }
+  if (body.sessionCommand !== undefined) {
+    const parsed = parseSessionCommand(body.sessionCommand);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    patch.sessionCommand = parsed.value;
+  }
+  if (body.sessionResume !== undefined) {
+    const parsed = parseSessionResume(body.sessionResume);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    patch.sessionResume = parsed.value;
   }
   if (body.cpu !== undefined) {
     const parsed = parseCpu(body.cpu);
@@ -660,7 +791,10 @@ export interface ParsedSharedVolumeBody {
   description: string;
 }
 
-export function parseCreateSharedProviderBody(body: unknown): Validated<ParsedSharedProviderBody> {
+export function parseCreateSharedProviderBody(
+  body: unknown,
+  publicOrigin?: string,
+): Validated<ParsedSharedProviderBody> {
   if (!isPlainObject(body)) {
     return fail('invalid_body', 'request body must be a JSON object');
   }
@@ -714,6 +848,11 @@ export function parseCreateSharedProviderBody(body: unknown): Validated<ParsedSh
         'invalid_shared_provider',
         'hosts entries must be exact hostnames; *.domain wildcards are not supported',
       );
+    }
+    // #354 — endpoint exclusivity (S18): the console's own host is the
+    // session channel's endpoint and cannot enter any non-platform source.
+    if (publicOrigin !== undefined && isConsoleChannelHost(host, publicOrigin)) {
+      return fail('console_host_reserved', CONSOLE_HOST_RESERVED_MESSAGE);
     }
     if (!hosts.includes(host)) {
       hosts.push(host);

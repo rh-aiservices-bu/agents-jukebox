@@ -489,6 +489,43 @@ describe('POST …/approve', () => {
     expect(rows).toEqual([]);
   });
 
+  it('#354 refuses the console channel host for owner and admin, recording nothing; reject still succeeds', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({ chunkId: 'console', endpoints: [{ host: 'console.test', port: 443 }] }),
+        ],
+      },
+    });
+    for (const principal of [OWNER, ADMIN]) {
+      const res = await withSession(
+        ctx.app,
+        principal,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'console', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'console_host_reserved');
+    }
+    expect(ctx.gateway.calls.some((call) => call.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+
+    // The refusal is approve-only: the same chunk can still be rejected.
+    const rejected = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'console', 'reject'),
+      payload: {},
+    });
+    expect(rejected.statusCode).toBe(200);
+    expect(ctx.gateway.calls.some((call) => call.op === 'rejectDraftChunk')).toBe(true);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+  });
+
   it('admin + blocked host -> 200 and the row is recorded', async () => {
     ctx = await setup({
       narrowCeiling: true,

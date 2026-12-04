@@ -560,7 +560,11 @@ control characters and must not start with `openshell:`; a schema-level
 guard rejects credential-shaped names and values. A `*.domain` host is
 rejected (`400 invalid_host` — wildcard hosts are not supported; list
 exact hostnames; S11 Q1 probes 4/5): the sandbox policy composer cannot
-represent a wildcard. When the hosts change and the live apply does not
+represent a wildcard. The console's own hostname is reserved (#354, S18
+endpoint exclusivity): a host that normalizes to the public origin's host
+is refused with `400 console_host_reserved`, because the session channel
+rides that host and the sandbox may reach it for the session-host binary
+only. When the hosts change and the live apply does not
 happen (the sandbox is not running), the route bumps `configVersion` so
 `restartRequired` reports the pending change (#86 round 2): a stopped
 sandbox is resumed by `start()` without recomposing, and an absent
@@ -1264,7 +1268,10 @@ shim; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
 value is that harness's new-agent volume size, #94/#190),
-`enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
+`enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113),
+`interfaces` (the declared interfaces: `terminal`, `chat`, `web`; default
+`['terminal']`), `sessionCommand` (the session host's argv; empty = the row
+declares no chat), `sessionResume` (the harness session can be resumed) and
 `createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
 `updatedBy` are NOT on this read (the create modal never needs them); the
 admin list below carries both.
@@ -1304,8 +1311,16 @@ and the presence collector never reads the value — no per-sweep warning
 path exists),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
-1..65535, or null) and `serviceName` (≤ 19 characters, or null — the
-gateway's sandbox-routing label cap, #322).
+1..65535, or null), `serviceName` (≤ 19 characters, or null — the
+gateway's sandbox-routing label cap, #322), `interfaces` (default
+`['terminal']`; any of `chat`/`terminal`/`web`, each at most once),
+`sessionCommand` (default `[]`; at most 8 argv tokens, 64 bytes each and
+256 bytes total, each a bare word or a flag `--x` / `--flag=value` — shell
+metacharacters are refused) and `sessionResume` (default false; boolean).
+Declaring `chat` requires a non-empty valid `sessionCommand`; the reverse
+constraint applies on PUT against the row that will exist, so a partial
+update cannot create or leave an inconsistent pair (`400
+invalid_session_command`).
 `profileTemplate` is a JSON object validated against the templateable
 `ProfileInit` subset — `displayName`, `description`, `category` (the
 `ops/profiles.ts` spellings), `credentials`, `endpoints`, `binaries`,
@@ -1325,7 +1340,8 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 / `invalid_tag` / `invalid_digest` / `invalid_default_command` /
 `invalid_cpu` / `invalid_memory` / `invalid_volume_size` / `invalid_enabled`
 / `invalid_profile_template` / `invalid_exposed_port` /
-`invalid_service_name`; 409 `harness_exists`; 500.
+`invalid_service_name` / `invalid_interfaces` / `invalid_session_command` /
+`invalid_session_resume`; 409 `harness_exists`; 500.
 
 ### `PUT /api/admin/harnesses/:key` (#90)
 

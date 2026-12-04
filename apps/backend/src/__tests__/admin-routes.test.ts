@@ -1332,3 +1332,145 @@ describe('#113 exposed-service pair validation', () => {
     expect(ported.json()).toMatchObject({ exposedPort: 8080, serviceName: 'ok-name' });
   });
 });
+
+// #354 — the session declaration over the admin route: deduped interfaces,
+// the bounded argv, the chat<->command cross-field rule (body-over-stored on
+// PUT), and the values-free audit fields.
+describe('#354 harness session declaration', () => {
+  const SESSION_FIELDS = {
+    interfaces: ['terminal', 'chat', 'chat'],
+    sessionCommand: ['opencode', 'acp', '--model', 'x'],
+    sessionResume: true,
+  };
+
+  it('POST accepts and dedupes the interfaces, the argv and sessionResume', async () => {
+    await ctx.store.deleteHarness('qcbox');
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/harnesses',
+      payload: { ...VALID_CREATE, key: 'qcbox', ...SESSION_FIELDS },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp', '--model', 'x'],
+      sessionResume: true,
+    });
+  });
+
+  it('POST chat + an absent/empty command -> 400 invalid_session_command', async () => {
+    for (const payload of [
+      { ...VALID_CREATE, interfaces: ['terminal', 'chat'] },
+      { ...VALID_CREATE, interfaces: ['terminal', 'chat'], sessionCommand: [] },
+    ]) {
+      await ctx.store.deleteHarness('qcbox');
+      const res = await withSession(
+        ctx.app,
+        TEST_ADMIN,
+      )({ method: 'POST', url: '/api/admin/harnesses', payload: { ...payload, key: 'qcbox' } });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_session_command');
+    }
+  });
+
+  it('POST rejects the bounds, the token grammar, bad interfaces and a non-boolean resume', async () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [
+        { sessionCommand: ['opencode', 'acp', 'a', 'b', 'c', 'd', 'e', 'f', 'g'] },
+        'invalid_session_command',
+      ],
+      [{ sessionCommand: ['a;b'] }, 'invalid_session_command'],
+      [{ sessionCommand: ['a'.repeat(65)] }, 'invalid_session_command'],
+      [
+        { sessionCommand: ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), 'e'] },
+        'invalid_session_command',
+      ],
+      [{ interfaces: ['chat', 'foo'] }, 'invalid_interfaces'],
+      [{ sessionResume: 'yes' }, 'invalid_session_resume'],
+    ];
+    for (const [extra, code] of cases) {
+      const res = await withSession(
+        ctx.app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/qcbox',
+        payload: extra,
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), code);
+    }
+  });
+
+  it('PUT chat over a stored empty command -> 400; clearing the command under stored chat -> 400; a terminal row may clear', async () => {
+    // qcbox is terminal with an empty command: declaring chat alone fails.
+    const chatOnly = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ method: 'PUT', url: '/api/admin/harnesses/qcbox', payload: { interfaces: ['chat'] } });
+    expect(chatOnly.statusCode).toBe(400);
+    expectErrorBody(chatOnly.json(), 'invalid_session_command');
+
+    // Stored chat + command, then a command-clearing PUT fails.
+    const declared = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/qcbox',
+      payload: { interfaces: ['terminal', 'chat'], sessionCommand: ['opencode', 'acp'] },
+    });
+    expect(declared.statusCode).toBe(200);
+    const cleared = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ method: 'PUT', url: '/api/admin/harnesses/qcbox', payload: { sessionCommand: [] } });
+    expect(cleared.statusCode).toBe(400);
+    expectErrorBody(cleared.json(), 'invalid_session_command');
+
+    // An explicit terminal-only interfaces + empty command in ONE body is
+    // consistent and accepted.
+    const off = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'PUT',
+      url: '/api/admin/harnesses/qcbox',
+      payload: { interfaces: ['terminal'], sessionCommand: [] },
+    });
+    expect(off.statusCode).toBe(200);
+    expect(off.json()).toMatchObject({ interfaces: ['terminal'], sessionCommand: [] });
+  });
+
+  it('the audit line names the three fields and carries no values', async () => {
+    const { stream, lines } = captureStream();
+    const app = (await setup({ logStream: stream })).app;
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/harnesses/qcbox',
+        payload: SESSION_FIELDS,
+      });
+      expect(res.statusCode).toBe(200);
+      const audit = lines().filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'harness.update',
+        harness: 'qcbox',
+        fields: ['interfaces', 'sessionCommand', 'sessionResume'],
+      });
+      const text = JSON.stringify(audit[0]);
+      expect(text).not.toContain('opencode');
+      expect(text).not.toContain('--model');
+    } finally {
+      await app.close();
+    }
+  });
+});
