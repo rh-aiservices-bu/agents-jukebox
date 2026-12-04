@@ -87,7 +87,12 @@ export interface SessionPermissionEvent extends SessionEventBase {
 
 export interface SessionStatusEvent extends SessionEventBase {
   type: 'status';
-  payload: { state: 'working' | 'idle' | 'blocked' | 'error'; detail?: string };
+  payload: {
+    state: 'working' | 'idle' | 'blocked' | 'error';
+    detail?: string;
+    /** The outbox/command id a failure answers (#352); absent for host state. */
+    commandId?: string;
+  };
 }
 
 export interface SessionFileEvent extends SessionEventBase {
@@ -245,7 +250,8 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
           payload.state === 'idle' ||
           payload.state === 'blocked' ||
           payload.state === 'error') &&
-        isOptionalString(payload.detail)
+        isOptionalString(payload.detail) &&
+        isOptionalString(payload.commandId)
       );
     case 'file':
       return (

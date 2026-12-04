@@ -93,7 +93,6 @@ export class ChannelClient {
     this.socket = socket;
 
     socket.on('open', () => {
-      this.attempts = 0;
       this.lastPong = Date.now();
       const hello: SessionHelloFrame = {
         type: 'hello',
@@ -119,6 +118,10 @@ export class ChannelClient {
         socket.close();
         return;
       }
+      // A valid console frame confirms the hello exchange; only then does the
+      // backoff reset (an edge that accepts and immediately closes must not
+      // keep the host at the 1 s base).
+      this.attempts = 0;
       this.options.handlers.onFrame(value);
     });
 
@@ -175,7 +178,7 @@ export class ChannelClient {
     this.attempts += 1;
     const jitter = 0.8 + this.random() * 0.4;
     const delay = Math.round(base * jitter);
-    this.options.log({ level: 'warn', code: 'channel_reconnecting', bytes: delay });
+    this.options.log({ level: 'warn', code: 'channel_reconnecting', delayMs: delay });
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       this.connect();

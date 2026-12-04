@@ -12,6 +12,7 @@ export interface LogFields {
   hostEventId?: string;
   seq?: number;
   bytes?: number;
+  delayMs?: number;
   closeCode?: number;
 }
 

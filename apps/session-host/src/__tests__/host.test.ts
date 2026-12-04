@@ -81,7 +81,7 @@ describe('session host (#352)', () => {
       expect(payload<{ text: string }>(eventAt(events, 3))).toMatchObject({
         role: 'agent',
         text: 'Hello!',
-        final: true,
+        final: false,
       });
       expect(payload<{ totalTokens: number }>(eventAt(events, 6))).toMatchObject({
         inputTokens: 3,
@@ -113,6 +113,14 @@ describe('session host (#352)', () => {
       );
       const request = payload<{ requestId: string; options: string[] }>(requested);
       expect(request.options).toEqual(['allow_once', 'allow_session', 'deny']);
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'status' && payload<{ state: string }>(event).state === 'blocked',
+          ),
+      ).toBe(true);
       harness.console.sendCommand(nextCommandId(), {
         kind: 'permission_decision',
         sessionId: SESSION,
@@ -284,6 +292,23 @@ describe('session host (#352)', () => {
               event.type === 'message' && payload<{ text: string }>(event).text === 'after-load',
           ),
       ).toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('answers a command it cannot run with a status error carrying the command id', async () => {
+    const harness = await startHost('full');
+    try {
+      const id = 'cancel-unloaded';
+      harness.console.sendCommand(id, { kind: 'cancel', sessionId: 'missing-session' });
+      const event = await harness.console.waitForEvent(
+        (candidate) =>
+          candidate.type === 'status' &&
+          payload<{ detail?: string }>(candidate).detail === 'session_not_loaded',
+      );
+      expect(payload<{ commandId?: string }>(event).commandId).toBe(id);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
     } finally {
       await harness.stop();
     }

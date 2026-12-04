@@ -89,7 +89,7 @@ describe('OpenCode adapter (#352, S19 mapping)', () => {
     expect(events[0]?.payload).toEqual({
       role: 'agent',
       text: 'Hello!',
-      final: true,
+      final: false,
       messageId: 'm1',
     });
     expect(events[1]?.payload).toMatchObject({

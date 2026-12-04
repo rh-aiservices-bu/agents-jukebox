@@ -57,7 +57,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       case 'session_update':
         return this.sessionUpdate(message.sessionId, message.update);
       case 'prompt_result': {
-        const events = this.flush(message.sessionId);
+        const events = this.flush(message.sessionId, true);
         const usage = message.result.usage;
         if (usage !== undefined) {
           events.push(
@@ -80,7 +80,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         return events;
       }
       case 'permission_request': {
-        const events = this.flush(message.sessionId);
+        const events = this.flush(message.sessionId, false);
         events.push(
           this.event(message.sessionId, 'permission', {
             requestId: message.requestId,
@@ -94,7 +94,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         return events;
       }
       case 'permission_decided': {
-        const events = this.flush(message.sessionId);
+        const events = this.flush(message.sessionId, false);
         events.push(
           this.event(message.sessionId, 'permission', {
             requestId: message.requestId,
@@ -157,7 +157,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
         return this.messageChunk(sessionId, 'agent', update, kind);
       case 'tool_call':
       case 'tool_call_update': {
-        const events = this.flush(sessionId);
+        const events = this.flush(sessionId, false);
         events.push(this.toolEvent(sessionId, update));
         return events;
       }
@@ -181,7 +181,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       return [];
     }
     if (this.message !== null && this.message.key !== key) {
-      const events = this.flush(sessionId);
+      const events = this.flush(sessionId, true);
       this.message = { key, role, messageId, text };
       return events;
     }
@@ -193,13 +193,15 @@ export class OpenCodeAdapter implements HarnessAdapter {
     return [];
   }
 
-  private flush(sessionId: string): SessionEventDraft[] {
+  private flush(sessionId: string, final: boolean): SessionEventDraft[] {
     const buffer = this.message;
     this.message = null;
     if (buffer === null || buffer.text.length === 0) {
       return [];
     }
-    return splitMessage(sessionId, buffer, (type, payload) => this.event(sessionId, type, payload));
+    return splitMessage(sessionId, buffer, final, (type, payload) =>
+      this.event(sessionId, type, payload),
+    );
   }
 
   private toolEvent(sessionId: string, update: Record<string, unknown>): SessionEventDraft {
@@ -248,6 +250,7 @@ function extractText(content: unknown): string {
 function splitMessage(
   sessionId: string,
   buffer: MessageBuffer,
+  finalLast: boolean,
   make: (type: 'message', payload: Record<string, unknown>) => SessionEventDraft,
 ): SessionEventDraft[] {
   const { role, messageId, text } = buffer;
@@ -281,5 +284,7 @@ function splitMessage(
     used += size;
   }
   parts.push(current);
-  return parts.map((part, index) => make('message', payloadFor(part, index === parts.length - 1)));
+  return parts.map((part, index) =>
+    make('message', payloadFor(part, finalLast && index === parts.length - 1)),
+  );
 }

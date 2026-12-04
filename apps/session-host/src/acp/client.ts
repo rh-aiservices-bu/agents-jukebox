@@ -60,6 +60,7 @@ export class AcpClient {
   private nextRequestId = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private stopped = false;
+  private exitNotified = false;
 
   constructor(options: AcpClientOptions) {
     this.options = options;
@@ -97,7 +98,7 @@ export class AcpClient {
       }
       this.pending.clear();
       if (!this.stopped) {
-        this.options.handlers.onExit({ code, signal });
+        this.notifyExit({ code, signal });
       }
     });
   }
@@ -243,5 +244,14 @@ export class AcpClient {
     this.child?.kill('SIGTERM');
     this.child = undefined;
     this.options.handlers.onProtocolError(code);
+    this.notifyExit({ code: null, signal: 'SIGTERM' });
+  }
+
+  private notifyExit(info: { code: number | null; signal: NodeJS.Signals | null }): void {
+    if (this.exitNotified) {
+      return;
+    }
+    this.exitNotified = true;
+    this.options.handlers.onExit(info);
   }
 }

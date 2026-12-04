@@ -58,8 +58,6 @@ interface SessionState {
   sessionId: string;
   harnessSessionId: string | null;
   chain: Promise<void>;
-  /** Tool kinds auto-allowed for this harness session (host-owned scope, R4). */
-  allowSessionKinds: Set<string>;
 }
 
 interface PendingPermission {
@@ -96,8 +94,12 @@ export class SessionHost {
   private readonly consoleByHarness = new Map<string, string>();
   private readonly suppressed = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  /** Host-owned `allow_session`: keyed by harness session + tool kind (S19). */
+  private readonly allowSessionKinds = new Map<string, Set<string>>();
   private acp: AcpClient | undefined;
   private acpStarting: Promise<AcpClient> | undefined;
+  private lastProtocolError: string | undefined;
+  private resendTimer: NodeJS.Timeout | undefined;
   private journalPaused = false;
   private journalFullNotified = false;
   private started = false;
@@ -140,6 +142,10 @@ export class SessionHost {
 
   stop(): void {
     this.channel.stop();
+    if (this.resendTimer !== undefined) {
+      clearTimeout(this.resendTimer);
+      this.resendTimer = undefined;
+    }
     this.acp?.stop();
     this.acp = undefined;
     for (const pending of this.pendingPermissions.values()) {
@@ -158,13 +164,28 @@ export class SessionHost {
 
   private channelHandlers(): ChannelHandlers {
     return {
-      onReady: () => this.resendPending(),
+      onReady: () => this.scheduleResend(),
       onFrame: (frame) => this.onFrame(frame),
       onFatal: (code) => {
         this.stop();
         this.options.onFatal?.(code);
       },
     };
+  }
+
+  /** Let the console's one-ack-per-session trim arrive first, then resend
+   *  whatever is still above each cursor (spec § Channel client). */
+  private scheduleResend(): void {
+    if (this.resendTimer !== undefined) {
+      clearTimeout(this.resendTimer);
+    }
+    // Snapshot now: an event created during the ack window is sent live, not
+    // replayed as if it predated the hello.
+    const atHello = new Set(this.journal.pendingEvents().map((record) => record.hostEventId));
+    this.resendTimer = setTimeout(() => {
+      this.resendTimer = undefined;
+      this.resendPending(atHello);
+    }, 50);
   }
 
   private onFrame(frame: SessionFrame): void {
@@ -181,8 +202,11 @@ export class SessionHost {
     }
   }
 
-  private resendPending(): void {
+  private resendPending(only?: ReadonlySet<string>): void {
     for (const record of this.journal.pendingEvents()) {
+      if (only !== undefined && !only.has(record.hostEventId)) {
+        continue;
+      }
       this.channel.send({ type: 'event', event: record.event });
     }
   }
@@ -202,14 +226,14 @@ export class SessionHost {
       return;
     }
     this.journal.appendCommand(frame.id);
-    void this.runCommand(frame.command)
+    void this.runCommand(frame.command, frame.id)
       .catch((error: unknown) => {
         this.log({
           level: 'error',
           code: 'command_failed',
           sessionId: frame.command.sessionId,
         });
-        this.emitStatus(frame.command.sessionId, 'error', 'command_failed');
+        this.emitStatus(frame.command.sessionId, 'error', 'command_failed', frame.id);
         if (error instanceof Error && error.message === 'acp_not_running') {
           this.acp = undefined;
         }
@@ -221,23 +245,33 @@ export class SessionHost {
     this.channel.send({ type: 'command_ack', id });
   }
 
-  private async runCommand(command: SessionCommand): Promise<void> {
+  private async runCommand(command: SessionCommand, commandId: string): Promise<void> {
     switch (command.kind) {
       case 'session_new':
-        await this.runSessionNew(command.sessionId);
+        await this.runSessionNew(command.sessionId, commandId);
         return;
       case 'session_load':
         await this.runSessionLoad(command.sessionId, command.harnessSessionId);
         return;
       case 'prompt':
-        await this.enqueuePrompt(command.sessionId, command);
+        await this.enqueuePrompt(command.sessionId, command, commandId);
         return;
       case 'cancel':
-        this.runCancel(command.sessionId);
+        this.runCancel(command.sessionId, commandId);
         return;
       case 'permission_decision':
-        this.runPermissionDecision(command.sessionId, command.requestId, command.decision);
+        this.runPermissionDecision(
+          command.sessionId,
+          command.requestId,
+          command.decision,
+          commandId,
+        );
         return;
+      default: {
+        // A future shared command kind must be answered, never ignored.
+        const unknown = command as unknown as { sessionId: string };
+        this.emitStatus(unknown.sessionId, 'error', 'unknown_command', commandId);
+      }
     }
   }
 
@@ -248,7 +282,6 @@ export class SessionHost {
         sessionId,
         harnessSessionId: null,
         chain: Promise.resolve(),
-        allowSessionKinds: new Set(),
       };
       this.sessions.set(sessionId, state);
     }
@@ -256,11 +289,15 @@ export class SessionHost {
   }
 
   private bindHarness(state: SessionState, harnessSessionId: string): void {
+    if (state.harnessSessionId !== null && state.harnessSessionId !== harnessSessionId) {
+      this.allowSessionKinds.delete(state.harnessSessionId);
+      this.consoleByHarness.delete(state.harnessSessionId);
+    }
     state.harnessSessionId = harnessSessionId;
     this.consoleByHarness.set(harnessSessionId, state.sessionId);
   }
 
-  private async runSessionNew(sessionId: string): Promise<void> {
+  private async runSessionNew(sessionId: string, commandId: string): Promise<void> {
     const state = this.sessionState(sessionId);
     if (state.harnessSessionId !== null) {
       this.emit(
@@ -271,11 +308,11 @@ export class SessionHost {
       );
       return;
     }
-    const acp = await this.ensureAcp();
+    const acp = await this.ensureAcp(sessionId);
     const result = await acp.request('session/new', { cwd: this.options.home, mcpServers: [] });
     const harnessSessionId = stringField(result, 'sessionId');
     if (harnessSessionId === undefined) {
-      this.emitStatus(sessionId, 'error', 'session_new_failed');
+      this.emitStatus(sessionId, 'error', 'session_new_failed', commandId);
       return;
     }
     this.bindHarness(state, harnessSessionId);
@@ -284,7 +321,7 @@ export class SessionHost {
 
   private async runSessionLoad(sessionId: string, harnessSessionId: string): Promise<void> {
     const state = this.sessionState(sessionId);
-    const acp = await this.ensureAcp();
+    const acp = await this.ensureAcp(sessionId);
     this.bindHarness(state, harnessSessionId);
     this.suppressed.add(harnessSessionId);
     try {
@@ -294,7 +331,9 @@ export class SessionHost {
         mcpServers: [],
       });
     } catch (error) {
-      this.emitStatus(sessionId, 'error', 'session_load_failed');
+      // The command catch turns this into one command_failed event carrying
+      // the command id; do not emit a second error here.
+      this.log({ level: 'warn', code: 'session_load_failed', sessionId });
       throw error;
     } finally {
       this.suppressed.delete(harnessSessionId);
@@ -305,10 +344,11 @@ export class SessionHost {
   private enqueuePrompt(
     sessionId: string,
     command: SessionCommand & { kind: 'prompt' },
+    commandId: string,
   ): Promise<void> {
     const state = this.sessionState(sessionId);
     state.chain = state.chain
-      .then(() => this.promptTurn(state, command.text, command.harnessSessionId))
+      .then(() => this.promptTurn(state, command.text, command.harnessSessionId, commandId))
       .catch(() => {
         // promptTurn reports its own error; the chain must stay usable.
       });
@@ -319,13 +359,14 @@ export class SessionHost {
     state: SessionState,
     text: string,
     harnessSessionId: string | undefined,
+    commandId: string,
   ): Promise<void> {
-    const acp = await this.ensureAcp();
+    const acp = await this.ensureAcp(state.sessionId);
     if (state.harnessSessionId === null && harnessSessionId !== undefined) {
       await this.runSessionLoad(state.sessionId, harnessSessionId);
     }
     if (state.harnessSessionId === null) {
-      this.emitStatus(state.sessionId, 'error', 'session_not_loaded');
+      this.emitStatus(state.sessionId, 'error', 'session_not_loaded', commandId);
       return;
     }
     this.emit(this.event(state.sessionId, 'status', { state: 'working' }));
@@ -337,7 +378,7 @@ export class SessionHost {
         prompt: [{ type: 'text', text }],
       });
     } catch {
-      this.emitStatus(state.sessionId, 'error', 'prompt_failed');
+      this.emitStatus(state.sessionId, 'error', 'prompt_failed', commandId);
       return;
     }
     this.emitMany(
@@ -349,10 +390,10 @@ export class SessionHost {
     );
   }
 
-  private runCancel(sessionId: string): void {
+  private runCancel(sessionId: string, commandId: string): void {
     const state = this.sessions.get(sessionId);
     if (state?.harnessSessionId === null || state?.harnessSessionId === undefined) {
-      this.emitStatus(sessionId, 'error', 'session_not_loaded');
+      this.emitStatus(sessionId, 'error', 'session_not_loaded', commandId);
       return;
     }
     this.acp?.notify('session/cancel', { sessionId: state.harnessSessionId });
@@ -367,13 +408,15 @@ export class SessionHost {
     sessionId: string,
     requestId: string,
     decision: PermissionOption,
+    commandId: string,
   ): void {
     const pending = this.pendingPermissions.get(requestId);
     if (pending === undefined || pending.sessionId !== sessionId) {
-      this.emitStatus(sessionId, 'error', 'unknown_permission_request');
+      this.emitStatus(sessionId, 'error', 'unknown_permission_request', commandId);
       return;
     }
     this.resolvePermission(pending, this.adapter.fromDecision(pending.request, decision), decision);
+    this.emitStatus(sessionId, 'working', 'permission_decided');
   }
 
   private resolvePermission(
@@ -384,7 +427,12 @@ export class SessionHost {
     clearTimeout(pending.timer);
     this.pendingPermissions.delete(pending.requestId);
     if (decision === 'allow_session' && pending.toolKind !== null) {
-      this.sessions.get(pending.sessionId)?.allowSessionKinds.add(pending.toolKind);
+      let kinds = this.allowSessionKinds.get(pending.harnessSessionId);
+      if (kinds === undefined) {
+        kinds = new Set();
+        this.allowSessionKinds.set(pending.harnessSessionId, kinds);
+      }
+      kinds.add(pending.toolKind);
     }
     pending.resolve(reply);
     if (decision !== undefined) {
@@ -399,7 +447,7 @@ export class SessionHost {
     }
   }
 
-  private async ensureAcp(): Promise<AcpClient> {
+  private async ensureAcp(sessionId?: string): Promise<AcpClient> {
     if (this.acp?.running === true) {
       return this.acp;
     }
@@ -407,6 +455,7 @@ export class SessionHost {
       return this.acpStarting;
     }
     this.acpStarting = (async () => {
+      this.lastProtocolError = undefined;
       const client = new AcpClient({
         command: this.options.sessionCommand,
         cwd: this.options.home,
@@ -415,7 +464,7 @@ export class SessionHost {
           onNotification: (method, params) => this.onNotification(method, params),
           onRequest: (method, params, id) => this.onRequest(method, params, id),
           onExit: (info) => this.onAcpExit(info.code),
-          onProtocolError: (code) => this.emitStatus('', 'error', code),
+          onProtocolError: (code) => this.onProtocolError(code),
         },
       });
       this.acp = client;
@@ -426,7 +475,11 @@ export class SessionHost {
           clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
         });
       } catch (error) {
-        this.emitStatus('', 'error', 'acp_initialize_failed');
+        if (sessionId === undefined) {
+          this.log({ level: 'error', code: 'acp_initialize_failed' });
+        } else {
+          this.emitStatus(sessionId, 'error', 'acp_initialize_failed');
+        }
         client.stop();
         this.acp = undefined;
         throw error;
@@ -436,6 +489,14 @@ export class SessionHost {
       this.acpStarting = undefined;
     });
     return this.acpStarting;
+  }
+
+  private onProtocolError(code: string): void {
+    this.lastProtocolError = code;
+    this.log({ level: 'error', code });
+    for (const sessionId of new Set(this.consoleByHarness.values())) {
+      this.emitStatus(sessionId, 'error', code);
+    }
   }
 
   private onNotification(method: string, params: unknown): void {
@@ -558,8 +619,8 @@ export class SessionHost {
     };
     const toolKind = request.toolCall?.kind ?? null;
     const requestId = randomUUID();
-    const state = this.sessions.get(sessionId);
-    if (toolKind !== null && state?.allowSessionKinds.has(toolKind) === true) {
+    const allowed = this.allowSessionKinds.get(harnessSessionId);
+    if (toolKind !== null && allowed?.has(toolKind) === true) {
       this.emitMany(
         this.adapter.toEvents({
           type: 'permission_decided',
@@ -571,6 +632,7 @@ export class SessionHost {
       return Promise.resolve(this.adapter.fromDecision(request, 'allow_session'));
     }
 
+    this.emitStatus(sessionId, 'blocked', 'permission_requested');
     this.emitMany(
       this.adapter.toEvents({
         type: 'permission_request',
@@ -581,8 +643,8 @@ export class SessionHost {
     );
     const { promise, resolve } = Promise.withResolvers<AcpPermissionReply>();
     const timer = setTimeout(() => {
-      // Backstop: answer deny/cancelled and emit no new event — the console's
-      // sweeper owns the durable `expired` event (#356).
+      // Backstop: answer deny/cancelled and emit no `expired` event — the
+      // console's sweeper owns the durable event (#356).
       this.resolvePermission(
         {
           requestId,
@@ -596,6 +658,7 @@ export class SessionHost {
         this.adapter.fromDecision(request, 'deny'),
         undefined,
       );
+      this.emitStatus(sessionId, 'working', 'permission_timeout');
     }, this.backstopMs);
     this.pendingPermissions.set(requestId, {
       requestId,
@@ -611,8 +674,13 @@ export class SessionHost {
 
   private onAcpExit(code: number | null): void {
     this.log({ level: 'warn', code: 'acp_exited', closeCode: code ?? undefined });
+    const protocolError = this.lastProtocolError;
+    this.lastProtocolError = undefined;
     for (const state of this.sessions.values()) {
       if (state.harnessSessionId !== null) {
+        if (protocolError === undefined) {
+          this.emitStatus(state.sessionId, 'error', 'acp_exited');
+        }
         this.emit(
           this.event(state.sessionId, 'lifecycle', {
             state: 'ended',
@@ -620,6 +688,7 @@ export class SessionHost {
             reason: 'harness_exited',
           }),
         );
+        this.allowSessionKinds.delete(state.harnessSessionId);
         this.consoleByHarness.delete(state.harnessSessionId);
         state.harnessSessionId = null;
       }
@@ -634,12 +703,19 @@ export class SessionHost {
     sessionId: string,
     state: 'working' | 'idle' | 'blocked' | 'error',
     detail: string,
+    commandId?: string,
   ): void {
     if (sessionId.length === 0) {
       this.log({ level: 'warn', code: detail });
       return;
     }
-    this.emit(this.event(sessionId, 'status', { state, detail }));
+    this.emit(
+      this.event(sessionId, 'status', {
+        state,
+        detail,
+        ...(commandId === undefined ? {} : { commandId }),
+      }),
+    );
   }
 
   private emitMany(drafts: SessionEventDraft[]): void {
