@@ -2050,3 +2050,50 @@ Raw frames: `/workspace/logs/m22/s19-frames/` (gitignored).
   152,862,304 bytes (145.78 MiB), +10,112 over the 152,852,192-byte
   node binary; the manual postject path also worked (152,899,424 B).
   `--build-sea` is experimental — pin Node 26 and fail if absent.
+
+## Session channel (S18, 2026-12-04)
+
+Verified on `aj-dev` (gateway 0.1.11, one console-created ocbox agent,
+`quay.io/guimou/ocbox:1.19.3-1`, node `/usr/bin/node` → `/usr/bin/node-24`
+v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
+
+- **The published egress-preflight policy is wrong on this image.** It names
+  `/bin/bash`, but `/bin` is a symlink to `usr/bin` and the binary identity
+  is the real path `/usr/bin/bash`; the rule does not match and the allowed
+  host answers `Permission denied` while `policy.local` still works. Add
+  `--binary /usr/bin/bash` and the same exec returns `CONNECTED`. No panic
+  line, so this is policy matching, not #295.
+- **A WebSocket upgrade to an edge-TLS Route works from inside a sandbox**
+  through the supervisor proxy: TLSv1.3, certificate issuer Google Trust
+  Services (public root, so the egress proxy trusts it), `101 Switching
+  Protocols`, frames echo both ways. The console's own Route carries
+  `haproxy.router.openshift.io/timeout: 130s`. A WebSocket is not an idle
+  HTTP response: a 60-minute hold with a 20 s ping was still open at
+  62 min 41 s when the sandbox was stopped (no cut before that), and a
+  35-minute hold with no traffic at all ended on its own client timer (no
+  Route or proxy cut).
+- **Provider substitution covers the WebSocket handshake.** A profile with
+  `auth_style: bearer`, `header_name: authorization`,
+  `protocol: websocket`, an endpoint host:443 path `/agent-channel/**` and the
+  client's real binary substitutes the bearer placeholder in the upgrade's
+  `Authorization` header (digest equality). `protocol: websocket` is a valid
+  endpoint value beside `rest`, `graphql`, `sql`, `json-rpc` and `mcp`.
+- **Substitution is endpoint-scoped, not binary-scoped (security finding).**
+  A binary outside the profile's `binaries` list (`curl`), allowed to the same
+  host by another rule, still received the real secret in the same header.
+  The `binaries` list governs *network authorization* only. The channel host
+  and path must therefore be unreachable through every other rule, or the
+  credential must be bound to a host no user rule can name.
+- **A provider attach on a running sandbox applies live**
+  (`installed: credentials=true, policy=true, future process environment=true`)
+  and **cuts established connections** about 10 s later; the session host must
+  reconnect after any provider or policy change. The CLI's
+  `provider create --credential` key is the environment-variable name from the
+  profile, not the profile's credential name.
+- **Exec-stream cost and survival.** Non-TTY `execInteractive` round-trips
+  small NDJSON frames at median ~58 ms (100 frames, p95 59 ms) — control
+  frames only, never bulk. A `setsid nohup` process survives its exec session
+  and a later exec re-attaches over a Unix socket at ~0.2 ms per frame; one
+  detached WebSocket client died with its socket seconds after the exec ended
+  (a repeat survived), while tmux-hosted clients survive — supervision, not
+  `setsid` alone, is what makes the session host's home stable.

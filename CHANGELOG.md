@@ -39,6 +39,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   start-up, checksum distribution and versioned hello. It complements
   ADR-004, which is unchanged apart from an amendment note. Evidence: S18
   and S19 (#349, M22).
+- docs: spike S18 records that a sandbox can hold an authenticated
+  WebSocket to the console's edge-TLS Route through the supervisor proxy, that
+  a provider substitutes the per-agent bearer credential in the upgrade
+  handshake (`protocol: websocket`, host+path scoped), and that substitution
+  is endpoint-scoped rather than binary-scoped — the channel host and path
+  must therefore be unreachable by every other rule. Verdict: dial-out; exec
+  stays for control frames only (latency 58 ms/frame). (#345, M22).
 - docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
   the code for offerings and delegated identity; item 25.8 (#371), in
   M33, now adds skill delivery and first-task semantics to it. The M25
