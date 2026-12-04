@@ -5,14 +5,14 @@ History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
 Updated: 2026-12-04 (**Phase 5 is planned and re-cut; M21 is merged into
-`dev`**). `dev` = `dc73f7c4` = `origin/dev` (PR #418); `main` =
+`dev`**). `dev` = `cb0e50f7` = `origin/dev` (PR #419); `main` =
 `d010411d` with tag **`v0.6.0`**. The version surfaces stay 0.6.0; the
 deployed `aj-dev` image is the one built from the milestone branch
 (`9577a89e`).
 
 ## Repository
 
-- `dev` = `dc73f7c4` = `origin/dev` — PR #418 merged 2026-12-04.
+- `dev` = `cb0e50f7` = `origin/dev` — PR #419 merged 2026-12-04.
 - `main` = `d010411d`, annotated tag `v0.6.0`.
 - Merged into `dev` since `414a62f8` (PR #395); all documentation except
   #406: #396 (M21 status), #392 (Phase 5 renumbered to M22–M28 and linked
@@ -20,15 +20,16 @@ deployed `aj-dev` image is the one built from the milestone branch
   #406 (code, below), #407 (the earlier open issues scheduled into the
   plan), #413 (Node 26 and the dependency sweep added), #414 (the
   readiness review, its decisions applied and the specs' open questions
-  answered), #416 (spike desk research) and #418 (ADR-017 as 25.9).
+  answered), #416 (spike desk research), #418 (ADR-017 as 25.9) and #419
+  (`status.md` itself).
 - #406 (`milestone/m21-followups`) is the only code: the credential guard
   refuses a relayed `ANTHROPIC_API_KEY` on ccbox with a typed 400 (#394),
   and the Administration copy marks API-proposal approvals as advisory
   (#393).
 - `milestone/m21-policy-advisor` — merged into `dev` and the remote branch
   deleted; the deployed image was built from `9577a89e`.
-- Milestone **#25 (M21)**: #112, #334, #335 and #394 are **closed**; no
-  open issue remains.
+- Milestone **#25 (M21)**: #112, #334, #335 and #394 are **closed**; the
+  milestone was closed on 2026-12-04.
 
 ## Phase 5 — where the plan stands
 
@@ -151,8 +152,8 @@ only the start backstop catches them) is backlog, not an M21 regression.
 
 M21:
 
-1. Milestone #25 has no open issue left (#112, #334, #335 and #394 are
-   closed): close it. #393 stays open, unmilestoned, until upstream
+1. Milestone #25 is closed (2026-12-04) with #112, #334, #335 and #394.
+   #393 stays open, unmilestoned, until upstream
    [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212)
    lands (the split is documented); #394's live row is due on the next
    deployed image.
