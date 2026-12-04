@@ -60,6 +60,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- docs(status): `status.md` now reflects the Phase 5 re-cut — `dev` at
+  `dc73f7c4`, the merges since #395 (#406 the only code), a section on
+  where the plan stands (M22 to M33, M32 and M33 added, items 32.1 #415
+  and 25.9 #417 still without a spec comment, what can start with no
+  spike), and the open owner points.
 - docs(advisor): record that OpenShell 0.1.11's in-sandbox policy-advisor
   guide files are not installed in any mode (#335, M21; upstream
   ai-openshell/openshell#3698). The advisor API and manual denial drafts
