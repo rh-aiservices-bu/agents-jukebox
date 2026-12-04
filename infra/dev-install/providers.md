@@ -147,15 +147,16 @@ The chart's opt-in `maasProxy` workload translates Claude Code's inline
 `role:"system"` message entries into the top-level `system` field that
 vLLM's Anthropic-compatible route accepts (`deployment.md` § MaaS
 Anthropic proxy). With `MAAS_PROXY_ENABLED=true` in the params file,
-`install.sh profiles` points `m8-ccbox-claude-maas` at the proxy Route
-host with `path: /maas/v1/**` — only that profile; the other four keep
-MaaS and `/v1/**`. The provider's credential env-var name and value do
-not change: the same bearer rides the proxy's `Authorization` header,
+`install.sh profiles` points `m8-ccbox-claude-maas` and
+`m8-cxbox-codex-maas` at the proxy Route host with `path: /maas/v1/**` —
+both profiles; the other three keep MaaS and `/v1/**`. The provider's
+credential env-var name and value do not change: the same bearer rides
+the proxy's `Authorization` header,
 which the proxy forwards verbatim.
 
 - Flip the flag, then re-run `./install.sh profiles` (and `console`, which
-  renders the proxy objects). Until both ran, `verify` reports the ccbox
-  profile as drift, and a sandbox talks to the old host.
+  renders the proxy objects). Until both ran, `verify` reports the
+  ccbox/cxbox profiles as drift, and a sandbox talks to the old host.
 - Read the host the chart rendered:
   `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
   (it always equals the params file's `MAAS_PROXY_HOST`, or the derived
