@@ -186,6 +186,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(dev-install): with `MAAS_PROXY_ENABLED=true`, `install.sh profiles`
+  now also points the cxbox Codex profile (`m8-cxbox-codex-maas`) at the
+  proxy host with `/maas/v1/**`, matching the console's existing cxbox
+  credential path and the codex shim's preference for
+  `JUKEBOX_ANTHROPIC_BASE_URL` (#424). The other three inference profiles
+  keep MaaS `/v1/**`; with the proxy off both profiles stay on MaaS. No
+  image, catalog pin or chart-value change.
 - fix(credentials): match the Node tarball path in the qcbox profile
   (#398, M32). The official Node tarball runs qwen's egress as
   `/usr/local/bin/node`, but the profile only named the

@@ -1,4 +1,12 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
+#
+# #424 — `install.sh profiles` substitutes `maas.invalid` and, when
+# MAAS_PROXY_ENABLED=true, rewrites THIS profile's endpoint (and ccbox's)
+# to the proxy Route host with `path: /maas/v1/**` (the other three
+# inference profiles keep `<MAAS_HOST>` and `/v1/**`). Codex appends
+# `/responses` to its base URL, and the term shim prefers
+# `JUKEBOX_ANTHROPIC_BASE_URL` (the proxy's `/maas/v1`) for it (#125).
+# Without the proxy the host/path stay `<MAAS_HOST>` `/v1/**`.
 id: m8-cxbox-codex-maas
 display_name: cxbox Codex via RHOAI MaaS
 description: Codex CLI inside the Jukebox cxbox image calling the RHOAI MaaS OpenAI-compatible gateway

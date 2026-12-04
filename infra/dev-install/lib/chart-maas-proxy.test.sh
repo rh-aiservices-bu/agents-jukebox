@@ -487,7 +487,8 @@ else
 fi
 
 # 10. the profile bundle: off is the pre-#230 substitution; on moves the
-#     ccbox endpoint to the proxy host + /maas/v1/** and nothing else.
+#     ccbox and cxbox endpoints to the proxy host + /maas/v1/** and
+#     nothing else.
 OFF_BUNDLE=$(
   set -euo pipefail
   MAAS_HOST=maas.example.com MAAS_PROXY_ENABLED=false MAAS_PROXY_HOST='' profile_bundle
@@ -509,6 +510,20 @@ if [ "$got" = "proxy.example.com|/maas/v1/**" ]; then
   echo "ok: proxy on rewrites m8-ccbox-claude-maas to the proxy host + /maas/v1/**"
 else
   echo "FAIL: on ccbox endpoint = '$got'" >&2
+  fail=1
+fi
+got=$(printf '%s' "$OFF_BUNDLE" | jq -r '.[] | select(.id == "m8-cxbox-codex-maas") | .endpoints[0] | "\(.host)|\(.path)"')
+if [ "$got" = "maas.example.com|/v1/**" ]; then
+  echo "ok: proxy off keeps m8-cxbox-codex-maas at <MAAS_HOST> /v1/**"
+else
+  echo "FAIL: off cxbox endpoint = '$got'" >&2
+  fail=1
+fi
+got=$(printf '%s' "$ON_BUNDLE" | jq -r '.[] | select(.id == "m8-cxbox-codex-maas") | .endpoints[0] | "\(.host)|\(.path)"')
+if [ "$got" = "proxy.example.com|/maas/v1/**" ]; then
+  echo "ok: proxy on rewrites m8-cxbox-codex-maas to the proxy host + /maas/v1/**"
+else
+  echo "FAIL: on cxbox endpoint = '$got'" >&2
   fail=1
 fi
 got=$(printf '%s' "$ON_BUNDLE" | jq -r '.[] | select(.id == "m8-qcbox-qwen-maas") | .endpoints[0] | "\(.host)|\(.path)"')

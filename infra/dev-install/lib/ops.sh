@@ -38,10 +38,11 @@ ops_orphans() {
 # `status` diffs the same desired bundle `profiles` would converge to —
 # otherwise a converged install still fails `status` for want of its input.
 #
-# #230 — when MAAS_PROXY_ENABLED=true the substitution ALSO rewrites the
-# ccbox profile's endpoint to the proxy Route host with `path: /maas/v1/**`
-# (that profile only; the other four MaaS profiles keep `<MAAS_HOST>` and
-# `/v1/**`).
+# #230/#424 — when MAAS_PROXY_ENABLED=true the substitution ALSO rewrites
+# the ccbox and cxbox profiles' endpoints to the proxy Route host with
+# `path: /maas/v1/**` (those two; the other three inference profiles keep
+# `<MAAS_HOST>` and `/v1/**`). The cxbox shim prefers the proxy base for
+# codex's Responses path (#125).
 # Off: the bundle is byte-identical to the pre-#230 render.
 profile_bundle() {
   local repo f proxy_host='' proxy='false'
@@ -53,7 +54,7 @@ profile_bundle() {
   for f in "$repo"/infra/openshell/profiles/*.yaml; do
     yq -o=json "$f" | jq --arg h "$MAAS_HOST" --arg ph "$proxy_host" --argjson proxy "$proxy" '
       walk(if type == "string" then gsub("maas\\.invalid"; $h) else . end)
-      | if $proxy and .id == "m8-ccbox-claude-maas"
+      | if $proxy and (.id == "m8-ccbox-claude-maas" or .id == "m8-cxbox-codex-maas")
         then (.endpoints |= map(if .host == $h then (.host = $ph | .path = "/maas/v1/**") else . end))
         else . end'
   done | jq -s .
