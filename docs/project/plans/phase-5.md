@@ -2,7 +2,7 @@
 
 Status: **revised with the owner on 2026-12-03 and mirrored to GitHub.**
 The owner settled the open decisions that day (see
-[Decisions](#decisions)). Milestones M22 to M30 and one issue per item
+[Decisions](#decisions)). Milestones M22 to M31 and one issue per item
 exist, and each issue carries a spec comment revised to match, plus a
 decision comment where a decision applies. No `pipeline/*` label is
 applied yet: `plan-milestone` agrees the pipeline with the owner when a
@@ -21,7 +21,8 @@ its name, not its place in the order (see
 |---|---|
 | M29 | 29.1 #399, 28.4 #389, 29.2 #400, 29.3 #401, 29.4 #402, 29.5 #403, 29.6 #404, 29.7 #405, 29.8 #323 |
 | M30 | 30.1 #275, 30.2 #343, 30.3 #342 |
-| M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350 |
+| M31 | 31.1 #409, 31.2 #410, 31.3 #411, 31.4 #412 |
+| M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350, 22.7 #408 |
 | M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358, 23.9 #397 |
 | M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363, 24.6 #398, 24.7 #117, 24.8 #274 |
 | M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367, 25.5 #368, 25.6 #369, 25.7 #370, 25.8 #371 |
@@ -245,6 +246,26 @@ fail to start, and every committed write leaves its audit line.
 | 30.2 | **Two relayed credentials sharing one variable (#343).** [credentials, security] The create guard refuses a variable already taken on the agent, through one function that later items extend (channel credential, token service). | The second credential is refused with a typed error naming the variable; nothing is written. | Route tests; real gateway. |
 | 30.3 | **Shared provider colliding with the platform provider (#342).** [credentials, security] Checked where the agent's harness is known, with a warning at registration. Needed before 25.4, which attaches shared providers to provisioned agents. | A colliding provider is refused with the typed error; a non-colliding one attaches and the agent starts. | Route tests; real gateway. |
 
+### M31 — Dependency sweep
+
+Housekeeping: the Dependabot updates that were open when the phase was
+planned. Small, independent changes with no security label. It is the
+first load planned for the coding orchestra (29.7), and can also be done
+from the workstation before the orchestra exists. Prerequisite on the
+owner's side: give Dependabot the token for the private OpenShell SDK
+package, without which every one of its pull requests fails the dedupe
+check.
+
+Gate: no Dependabot pull request older than this phase is open, and CI
+is green.
+
+| # | Item | Acceptance | Verification |
+|---|---|---|---|
+| 31.1 | **CI actions.** [CI] `pnpm/action-setup` 6, `actions/setup-node` 7.1, `docker/login-action` 4.8 (#278, #279, #280). | CI green; the console image workflow still logs in and pushes; the pinned pnpm version is unchanged. | CI. |
+| 31.2 | **Fastify plugins.** `@fastify/static` 11 and `@fastify/rate-limit` 11.3 (#287, #289). | The application is served as before, deep links included; rate limits unchanged. | Backend tests; browser. |
+| 31.3 | **happy-dom 21** for the frontend tests (#288). | The frontend suite passes with no new noise; the dedupe check passes. | Vitest. |
+| 31.4 | **`@vitejs/plugin-react` 6** (#291). | The frontend builds, hot-reloads and loads in both themes. | Build; browser. |
+
 ### M22 — Session spikes and decisions
 
 Goal: settle every unverified mechanism the session layer rests on
@@ -261,6 +282,7 @@ a client disconnect, and each spike has a written verdict.
 | 22.4 | **Spike S21 — volume snapshots.** *Obsolete (2026-12-03):* no snapshot class can be created on the clusters this runs on. Not to be started; see 27.4. | — | — |
 | 22.5 | **ADR-016 — session layer.** Written after S18 and S19: the session host, the channel transport and its credential, the internal event model, the client stream transport (D7), the session host's language and packaging (D2), and the relation to ADR-004, which it complements and does not supersede. | ADR merged with status `decided`; `overview.md` untouched until code lands. | Docs gate. |
 | 22.6 | **Record Store contract v0.2 proposal** *(cross-repository: `rh-aiservices-bu/record-store`)*. Propose `chat` as a `runtime.interface` value, an optional first task, provision-from-offering as the supported integration with its response and error shapes, the Hermes harness key, and the rule for self-written skills (D3, D4, D5). | The proposal is merged, or each point has a dated decision in that repository's open questions. | That repository's validator and tests pass. |
+| 22.7 | **Move the console and its toolchain to Node 26.** [infrastructure, CI] One change for the image, `.nvmrc`, the `engines` range and the Node types; Dependabot told not to propose Node majors. Decided on 2026-12-03: Node 26 is the active long-term-support line, and the session host embeds the Node it is built with. First in the milestone: S19 (22.2) chooses the executable tool on this version. | CI green on Node 26; a built console image passes the gate rows on the dev cluster; #277 and #290 closed. | CI; real gateway. |
 
 ### M23 — Session layer
 
@@ -391,8 +413,8 @@ M22 ──► M23 ──► M24 ──► M25 ──► M27 ──► M28
  │       └─ 23.1 and 23.9 first; 23.2 and 23.3 in parallel; 23.7 needs
  │          23.2 and 23.9; 23.4 needs 23.3 and 23.7; 23.5 needs 23.1
  │          and 23.3; 23.6 needs 23.5
- └─ 22.1 and 22.2 first (they gate the session layer); 22.3 in
-    parallel; 22.5 after 22.1 and 22.2; 22.6 any time
+ └─ 22.7 first (Node 26); then 22.1 and 22.2 (they gate the session
+    layer); 22.3 in parallel; 22.5 after 22.1 and 22.2; 22.6 any time
 ```
 
 Work is organised by track, not milestone after milestone. Three tracks
@@ -452,7 +474,7 @@ still holds).
 - **Image cadence.** Session host builds must reach the harness images
   before the console can rely on a new frame; the channel hello carries
   a protocol version so an older host is refused with a clear error.
-- **Team capacity.** Nine milestones is a long phase. M22 to M24 alone
+- **Team capacity.** Ten milestones is a long phase. M22 to M24 alone
   deliver a usable chat for developers; each later milestone stands on
   its own. The orchestra widens the work only where the dependency
   graph allows: five items can start at once, then two or three at a
