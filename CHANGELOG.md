@@ -32,6 +32,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (new pod, same SQLite store); `lessons.md` and
   `docs/project/spikes/S19-acp-session-host.md` carry the facts (#346,
   M22).
+- docs: ADR-016 decides the session layer — a TypeScript session host in
+  the sandbox (`apps/session-host`), dial-out over a WebSocket with a
+  per-agent OpenShell provider credential, the seven-kind event model, SSE
+  plus POST for the browser, Node 26 SEA packaging, image-entrypoint
+  start-up, checksum distribution and versioned hello. It complements
+  ADR-004, which is unchanged apart from an amendment note. Evidence: S18
+  and S19 (#349, M22).
 - docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
   the code for offerings and delegated identity; item 25.8 (#371), in
   M33, now adds skill delivery and first-task semantics to it. The M25

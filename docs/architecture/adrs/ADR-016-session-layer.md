@@ -1,4 +1,176 @@
-# ADR-016 — Session layer
+# ADR-016 — Session layer: a session host in the sandbox, dial-out over a WebSocket, SSE to the browser
 
-Status: proposed (2026-12-04, #349) — number reserved; the decision record is
-written after S18 and S19.
+Status: decided (2026-12-04, M22) · implements #349 · builds on ADR-004
+(terminal bridge), ADR-011 (authorization) and ADR-012 (credential relay) ·
+evidence: spike S18 (#345) and spike S19 (#346)
+
+## Context
+
+Phase 5 makes chat the default interface, and the harness must keep working
+when nobody is attached: a turn started in the browser has to finish after the
+tab closes, and a stopped agent has to resume its history. The terminal model
+(ADR-004) cannot carry that: the backend holds one exec stream per attached
+client, so the conversation's owner is the socket, not the agent.
+
+The [target architecture](../../architecture/target-architecture.md) asks for a
+process in the sandbox that owns the harness in structured mode and talks to
+the console, with the console and the browser speaking an internal event model
+rather than a harness protocol. Two
+spikes were run before writing this record: S18 (session channel transport,
+`docs/project/spikes/S18-session-channel.md`) and S19 (ACP through a prototype
+host, `docs/project/spikes/S19-acp-session-host.md`). Every decision below
+cites one of them, a `docs/project/lessons.md` line, or a dated owner decision
+in `docs/project/plans/phase-5.md` § Decisions.
+
+## Options
+
+1. **Backend holds one harness stream per conversation (the terminal model
+   extended).** Rejected: the exec stream round-trips small frames at ~58 ms
+   median and is scoped to one exec session (S18 (d)); the conversation would
+   die with the console pod, a replica change or the last socket, and the
+   backend would carry model/tool traffic it must never parse or store.
+2. **Dial-out WebSocket from a session host in the sandbox (chosen).**
+   S18 (a)/(b) passed: the supervisor forwards a `wss://` upgrade to an
+   edge-TLS Route, and a provider substitutes the bearer credential in the
+   handshake. The host can reconnect and replay.
+3. **Frames over the exec stream only.** Kept as the fallback for control
+   frames and bootstrap, not for the channel: ~58 ms per frame and the
+   exec-session lifetime make it unusable for streaming (S18 (d)).
+4. **A ticketed WebSocket for the browser instead of SSE.** Kept as the
+   noted fallback (owner decision D7, 2026-12-03); SSE is simpler. The dev
+   Route's 130 s timeout is measured on the Route (S18); the SSE stream itself
+   was not spiked, so the 15 s heartbeat is the design margin.
+
+## Decision
+
+1. **Session host.** A process inside the sandbox owns the harness in
+   structured mode (ACP for OpenCode, S19), translates its messages into the
+   internal event model, journals unacknowledged events under the agent home
+   and reconnects. It is not the backend: the backend must not hold a stream
+   per conversation (Option 1) and never speaks a harness protocol. It stores
+   the host's events in the session tables (invariant 9 permits that) and never
+   logs or forwards their content.
+2. **Transport: dial-out.** The session host dials the console's Route over
+   `wss://` and keeps one channel per agent. The edge-TLS certificate is
+   public (S18 (a): Google Trust Services), which the egress proxy trusts; an
+   internal certificate authority is a documented limitation. S18 (a)
+   measured both shapes: a 60-minute hold with a 20 s ping stayed open (still
+   open at 62 min 41 s, when the sandbox was stopped for the S19 row), and a
+   35-minute hold with no traffic at all stayed open until its own client
+   timer. The exec stream is used only for small control frames and to
+   start/inspect the host (S18 (d)), never for bulk data (#36).
+3. **Channel credential.** One per-agent secret, relayed once into an
+   OpenShell provider: `auth_style: bearer`, `header_name: authorization`,
+   endpoint = console Route host, port 443, path = the channel path,
+   `protocol: websocket`, `binaries` = the session-host executable. The
+   sandbox environment holds only the `openshell:resolve:env:` placeholder;
+   the console stores a SHA-256 of the secret (migration `021`), rotates it on
+   recreate and releases it on delete with the other relay providers.
+   **Two constraints from S18 (c) and the attach probe:** substitution is
+   scoped to the endpoint (host + path), **not** to `binaries` — another
+   binary allowed to the same host by any other rule receives the secret — so
+   the channel host and path must be unreachable through **every** rule
+   source: user `allowedHosts`, approved and advisor draft chunks,
+   shared-provider hosts, and the default `['*']` ceiling (which grants
+   nothing specific and protects nothing). 23.4 adds the channel as a
+   platform rule for the session-host binary only **and** refuses any of
+   those inputs when it names the channel host. And a provider attach or
+   policy change cuts established connections about 10 s later, so the host
+   must reconnect.
+4. **Event model.** Seven kinds — message, tool activity, permission, status,
+   file, usage, lifecycle — as in the target architecture. The API and the UI
+   never speak ACP; S19's mapping table is the adapter's contract. Status is
+   synthesised by the host (OpenCode emits no status event); usage arrives on
+   the prompt response; permissions are the harness's `once`/`always`/`reject`
+   options, with the host owning session scope and the timeout.
+5. **Client stream.** Server-sent events from server to browser and ordinary
+   POST from browser to server, under the normal authentication gate (owner
+   decision D7, 2026-12-03). A comment heartbeat about every 15 s, resume by
+   event sequence number, one thin delivery layer. The dev console Route
+   carries `haproxy.router.openshift.io/timeout: 130s` (S18) — measured on
+   the Route, while the SSE stream itself was not spiked (D7 decided it
+   without one); 15 s is the design margin, not a measured limit. A ticketed
+   WebSocket on the `/term` pattern is the fallback if SSE problems appear; it
+   is not built now.
+6. **Language and packaging.** TypeScript workspace `apps/session-host`,
+   sharing the event types of `packages/shared` (D2, 2026-12-03), built as one
+   executable. S19's recipe is TypeScript bundled to CommonJS by esbuild, then
+   embedded with **Node 26's `--build-sea`**: a 152,862,304-byte binary (145.78 MiB, ~10 KiB over the Node
+   binary); direct TypeScript or ESM SEA entries fail because the embedded
+   entry runs as CommonJS.
+7. **Start-up.** The host is started by the harness image's own entrypoint
+   where the image is ours (23.7), so its lifetime is the sandbox's, not an
+   exec session's. M23's 23.4 starts it with one detached, idempotent exec
+   (the plan's wording); images that do not start it themselves use that path.
+   S18 (d) showed that a bare `setsid nohup` from a one-shot exec is not a
+   stable home (one client died with its socket); a tmux-style supervisor is.
+   When 23.7 lands the ocbox image, the entrypoint owns the start and the exec
+   path stays only for older images. The host is idempotent: a second start detects
+   the running host and exits.
+8. **Distribution.** CI builds the executable on Node 26 and publishes it with
+   its SHA-256 with each stable step; the harness-image pipeline (23.9, 23.7)
+   bakes it in and verifies the checksum at build time. A release asset or an
+   OCI artifact both satisfy this; the ADR does not choose the registry.
+9. **Versioning.** The channel hello carries a protocol version; a session
+   host older than the console's minimum is refused with a named error and
+   the agent's chat shows an upgrade state. The console never guesses.
+   Evidence: S19's `initialize` exchange carried `protocolVersion: 1` and no
+   other version was seen on the wire; the minimum-per-release rule is this
+   record's, needed because S19 also showed no negotiation beyond the field.
+10. **Relation to ADR-004 and presence.** The terminal bridge stays exactly as
+    it is; this ADR complements it and does not supersede it. For chat-capable
+    agents, presence comes from session events and outranks the OSC and
+    manifest tiers; the OSC presence collector stays for terminal-only
+    sessions. Evidence: ADR-004 (the terminal bridge and its OSC presence),
+    the target architecture § presence, and S19's finding that the harness
+    emits no status event — the host synthesises status, so it is the only
+    source a chat agent's presence can use.
+
+## Invariants
+
+- **Invariant 3 (no credentials at rest in the console):** the channel secret
+  exists only in the OpenShell provider and as a SHA-256 in the database; the
+  sandbox holds a placeholder; no token, message or tool output is logged.
+- **Invariant 4 (nothing unauthenticated):** the channel is a new `/term`-class
+  upgrade on the console's own raw `upgrade` listener (`upgrade.ts`), not at
+  the gateway; the per-agent channel credential is verified there before a
+  frame is read, and the gateway mediates only sandbox lifecycle. The SSE
+  route requires the console session and carries the normal authorization
+  matrix.
+- **Invariant 6 (no secrets in sandbox specs):** the channel credential is
+  relayed through a provider, never placed in the create spec or an env value.
+- **Invariant 9 (accepted 2026-12-03):** no conversation content — message
+  text, tool inputs/outputs, file names/content, first-task text — appears in
+  a log line, an audit line or the database outside the session event tables.
+  Ids, event types, sizes, sequence numbers and the audit actor are allowed.
+
+## Consequences
+
+- M23 implements one channel per agent, one session host per sandbox, and the
+  SSE stream; the backend becomes an event store and a relay, not a harness
+  client.
+- Chat history is replayable from PostgreSQL; a reconnect resumes from the
+  last acknowledged sequence; a host restart loses an in-flight turn but
+  reloads completed history (`session/load`, S19).
+- The channel's security depends on the endpoint being exclusive: 23.3/23.4
+  must add the console host as a platform rule for the host binary only, and
+  the composer must reject any user rule that names it.
+- Provider and policy changes interrupt the channel; the reconnect/journal
+  path is load-bearing, not an optimisation.
+- The session host adds ~146 MiB to every harness image that carries it
+  (S19); M23's image work accounts for it.
+
+## Residual risks
+
+- **The channel secret has no expiry of its own.** It is rotated on recreate
+  and released on delete; 23.3 should add a rotation/TTL policy rather than
+  rely on the agent's lifetime.
+- **Reconnect replay is at-least-once.** The journal plus the resume cursor
+  can resend an event; 23.2/23.5 must make delivery idempotent by event id.
+- **Path scoping is a host-side boundary, not a sandbox one.** The session
+  host runs as the sandbox's own uid, so another process in the sandbox can
+  read its files or signal it; the protection is that the *credential* is
+  substituted only on the channel endpoint, not that the host is isolated.
+- **Protocol downgrade.** The hello version check refuses an old host by
+  name; there is no negotiated downgrade, and the console must keep a minimum
+  version per release.

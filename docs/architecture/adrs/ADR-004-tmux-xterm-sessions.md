@@ -4,6 +4,13 @@ Status: decided (2026-10-09) · S3 verified go with conditions (2026-10-10)
 · amended by #69 (2026-10-22), #70 (2026-10-23), #81 (2026-10-23), #83
 (2026-10-26) · and #154 (2026-10-26)
 
+> **Amended by ADR-016 (2026-12-04) — the session layer.** The terminal
+> bridge described here stays as it is. Chat-capable agents get a session
+> host in the sandbox that owns the harness in structured mode and connects
+> out to the console (ADR-016); the tmux session remains the developer view
+> and the terminal-only path, and presence from OSC frames remains the
+> terminal tier.
+>
 > **Amended by #81 (2026-10-23) — agent sessions.** For the per-agent
 > terminal (`/term/:agentId`), `agentBootstrapRecipe` starts the
 > harness named by the agent row, cwd'd into the agent's `HOME`
