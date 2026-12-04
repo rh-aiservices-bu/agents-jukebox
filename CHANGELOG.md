@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: spike S20 finds standard token exchange works on the dev Keycloak
+  (RHBK 26.4.18, no preview feature): a confidential client exchanges a
+  user's access token for one whose only audience is `agents-jukebox-api`,
+  with the same `sub`, full-path `groups` and a 900 s lifetime, and the
+  console's `jose` verification accepts it. The realm change (a
+  `record-store-artie` client, an `agents-jukebox-api` audience and an
+  optional audience scope) is recorded as a diff, and the fallback (an
+  audience mapper on the login client) as the degraded option (#347, M22).
 - docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
   the code for offerings and delegated identity; item 25.8 (#371), in
   M33, now adds skill delivery and first-task semantics to it. The M25

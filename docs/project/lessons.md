@@ -1870,3 +1870,62 @@ egress preflight (#295).
 - The SSE parser reads only the `data:` JSON, never the `event:` name, and
   `stream:true` is the only HTTP construction site (`client.rs:1385`):
   codex never sends `previous_response_id` for HTTP.
+
+## Delegated identity (S20, 2026-12-04)
+
+Verified live against the dev Keycloak, scratch realm `agents-jukebox-s20`
+(`docs/project/spikes/S20-delegated-identity.md`):
+
+- **RHBK 26.4.18 has standard token exchange on by default.** Server
+  `26.4.18.redhat-00001` (CSV `rhbk-operator.v26.4.18-opr.2`) reports
+  `TOKEN_EXCHANGE_STANDARD_V2` as a `DEFAULT` feature, enabled; the
+  preview `TOKEN_EXCHANGE` (V1) is off; the `oauth2-token-exchange`
+  provider is `standard` (order 10). No preview feature flag is needed.
+- **The requester switch is per client and off by default.** Without
+  `standard.token.exchange.enabled=true` on the client, the grant fails
+  first with `400 invalid_request` "Standard token exchange is not
+  enabled for the requested client".
+- **Public clients can never request an exchange.** With the switch on, a
+  public client gets `400 invalid_client` "Public client is not allowed
+  to exchange token".
+- **The subject token must belong to the requester.** A client may
+  exchange a token it obtained itself (holder/`azp` exception) even when
+  its own id is not in the subject token's `aud`; any other client's
+  token is refused with `403 access_denied` "Client is not within the
+  token audience" unless the requester is in that token's `aud`.
+- **`audience=` only filters; it never adds.** The audience must be
+  produced by the requester client's scopes (e.g. an audience mapper on
+  an optional client scope). With the mapper on an optional scope, the
+  exchange must also pass `scope=<scope-name>`; omitting it gives
+  `400 invalid_request`, "Requested audience not available: agents-jukebox-api".
+  An unknown audience gives `400 invalid_client` "Audience not found".
+- **The exchanged token's shape.** `azp` = requester, `sub` and `sid`
+  unchanged from the subject token, `aud` a JSON **string** when there is
+  a single audience, `groups` from the requester's groups mapper (full
+  paths when configured), `exp - iat` = the realm `accessTokenLifespan`
+  (900 s), `refresh_expires_in: 0` and no refresh token by default, and
+  the requested optional scope in `scope` (`openid` dropped). An expired
+  subject token is `400 invalid_request` "Invalid token".
+- **`jose` accepts it with the console's primitives.**
+  `createRemoteJWKSet` + `jwtVerify` (issuer, `audience=
+  agents-jukebox-api`, RS256) pass against the realm JWKS, which carries
+  an `RS256`/`sig` and an `RSA-OAEP`/`enc` key; a wrong audience fails
+  with `JWTClaimValidationFailed`.
+- **A login client audience mapper is the fallback, with a loss.** Put on
+  Artie's default scopes, the user's login token already carries
+  `aud: ["agents-jukebox-api", "account"]`, verifies directly, and needs
+  no exchange — but then every Artie login token is a Jukebox credential,
+  it keeps the full login lifetime and its other audiences, and `azp` is
+  the only claim that distinguishes it.
+- **The template's `groups` shorthand is not importable.** A
+  `POST /admin/realms` body built from
+  `infra/dev-install/keycloak/realm-agents-jukebox.json` with
+  `groups: ["agents-jukebox-admins", "agents-jukebox-users"]` fails 400
+  "unable to read contents from stream"; `groups: [{"name": ...}]`
+  imports and creates the groups. The bare strings are an install-script
+  shorthand.
+- **The install recipe cannot reconcile client scopes.**
+  `infra/dev-install/lib/keycloak.sh` handles the realm, clients, each
+  client's protocol mappers, groups and the test user; it has no
+  `/client-scopes` step, so an audience mapper on an optional client
+  scope needs a new reconcile step before it can ship.
