@@ -17,7 +17,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   per milestone, the open questions sorted by who can answer them, and
   draft loop prompts for the pilot and the implementers, and the seven
   decisions the owner took on them the same day (an ompbox pilot, what
-  the pilot may do alone, three milestone re-cuts).
+  the pilot may do alone, three milestone re-cuts). `phase-5.md`,
+  `overall-plan.md` and `AGENTS.md` follow: milestones M32 (*Harness
+  images*: #397, #398, #117) and M33 (*Offerings on sessions*: #368 to
+  #371) are added, #274 moves to M31, and M25 keeps #364 to #367.
 - docs: the target architecture, or north star
   (`docs/architecture/target-architecture.md`), and the Phase 5 plan,
   M22–M31 (`docs/project/plans/phase-5.md`) — the move from a terminal

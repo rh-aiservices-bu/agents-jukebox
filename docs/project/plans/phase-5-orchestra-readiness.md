@@ -36,8 +36,10 @@ proposals; the owner's answers to seven of them are under
 ## Decisions
 
 Taken by the owner on 2026-12-03, after reading the findings. Where a
-finding or a draft below differs, this section is right. They are not
-yet written into the issues.
+finding or a draft below differs, this section is right. They were
+written into [`phase-5.md`](phase-5.md) and the issues the same evening
+(milestones M32 and M33); the wave tables below still show the
+milestones as they were when reviewed.
 
 | # | Finding | Decision |
 |---|---|---|
