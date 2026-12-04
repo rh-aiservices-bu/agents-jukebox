@@ -1870,3 +1870,230 @@ egress preflight (#295).
 - The SSE parser reads only the `data:` JSON, never the `event:` name, and
   `stream:true` is the only HTTP construction site (`client.rs:1385`):
   codex never sends `previous_response_id` for HTTP.
+
+## Delegated identity (S20, 2026-12-04)
+
+Verified live against the dev Keycloak, scratch realm `agents-jukebox-s20`
+(`docs/project/spikes/S20-delegated-identity.md`):
+
+- **RHBK 26.4.18 has standard token exchange on by default.** Server
+  `26.4.18.redhat-00001` (CSV `rhbk-operator.v26.4.18-opr.2`) reports
+  `TOKEN_EXCHANGE_STANDARD_V2` as a `DEFAULT` feature, enabled; the
+  preview `TOKEN_EXCHANGE` (V1) is off; the `oauth2-token-exchange`
+  provider is `standard` (order 10). No preview feature flag is needed.
+- **The requester switch is per client and off by default.** Without
+  `standard.token.exchange.enabled=true` on the client, the grant fails
+  first with `400 invalid_request` "Standard token exchange is not
+  enabled for the requested client".
+- **Public clients can never request an exchange.** With the switch on, a
+  public client gets `400 invalid_client` "Public client is not allowed
+  to exchange token".
+- **The subject token must belong to the requester.** A client may
+  exchange a token it obtained itself (holder/`azp` exception) even when
+  its own id is not in the subject token's `aud`; any other client's
+  token is refused with `403 access_denied` "Client is not within the
+  token audience" unless the requester is in that token's `aud`.
+- **`audience=` only filters; it never adds.** The audience must be
+  produced by the requester client's scopes (e.g. an audience mapper on
+  an optional client scope). With the mapper on an optional scope, the
+  exchange must also pass `scope=<scope-name>`; omitting it gives
+  `400 invalid_request`, "Requested audience not available: agents-jukebox-api".
+  An unknown audience gives `400 invalid_client` "Audience not found".
+- **The exchanged token's shape.** `azp` = requester, `sub` and `sid`
+  unchanged from the subject token, `aud` a JSON **string** when there is
+  a single audience, `groups` from the requester's groups mapper (full
+  paths when configured), `exp - iat` = the realm `accessTokenLifespan`
+  (900 s), `refresh_expires_in: 0` and no refresh token by default, and
+  the requested optional scope in `scope` (`openid` dropped). An expired
+  subject token is `400 invalid_request` "Invalid token".
+- **`jose` accepts it with the console's primitives.**
+  `createRemoteJWKSet` + `jwtVerify` (issuer, `audience=
+  agents-jukebox-api`, RS256) pass against the realm JWKS, which carries
+  an `RS256`/`sig` and an `RSA-OAEP`/`enc` key; a wrong audience fails
+  with `JWTClaimValidationFailed`.
+- **A login client audience mapper is the fallback, with a loss.** Put on
+  Artie's default scopes, the user's login token already carries
+  `aud: ["agents-jukebox-api", "account"]`, verifies directly, and needs
+  no exchange — but then every Artie login token is a Jukebox credential,
+  it keeps the full login lifetime and its other audiences, and `azp` is
+  the only claim that distinguishes it.
+- **The template's `groups` shorthand is not importable.** A
+  `POST /admin/realms` body built from
+  `infra/dev-install/keycloak/realm-agents-jukebox.json` with
+  `groups: ["agents-jukebox-admins", "agents-jukebox-users"]` fails 400
+  "unable to read contents from stream"; `groups: [{"name": ...}]`
+  imports and creates the groups. The bare strings are an install-script
+  shorthand.
+- **The install recipe cannot reconcile client scopes.**
+  `infra/dev-install/lib/keycloak.sh` handles the realm, clients, each
+  client's protocol mappers, groups and the test user; it has no
+  `/client-scopes` step, so an audience mapper on an optional client
+  scope needs a new reconcile step before it can ship.
+
+## ACP and OpenCode (S19, 2026-12-04)
+
+Live probe of `opencode acp` 1.19.3 in the pinned ocbox image
+(`agent-e12a5a4152ee4`, MaaS provider), driven by a throwaway Node
+client. Record: [`spikes/S19-acp-session-host.md`](spikes/S19-acp-session-host.md).
+Raw frames: `/workspace/logs/m22/s19-frames/` (gitignored).
+
+- **ACP is in the image.** `opencode acp` starts a JSON-RPC 2.0 server
+  on stdio, one message per line; `opencode --version` is `1.19.3`.
+  `opencode acp --help` also offers `--port/--hostname/--mdns`, which
+  start the ordinary OpenCode **HTTP API** on loopback — not an ACP
+  transport (ACP stays stdio; the protocol docs have only an RFD for
+  Streamable HTTP).
+- **Initialize.** OpenCode answers `protocolVersion: 1` and
+  `agentCapabilities: {loadSession:true, mcpCapabilities:{http,sse},
+  promptCapabilities:{embeddedContext,image},
+  sessionCapabilities:{close,fork,list,resume}}`, `agentInfo
+  {name:"OpenCode",version:"1.19.3"}`, one unused `authMethods` entry
+  (`opencode-login`). No auth step when the provider is configured in
+  the image.
+- **Session ids are `ses_` + 26 chars, opaque and stable;**
+  `session/new` takes `{cwd, mcpServers}` and returns
+  `{sessionId, configOptions}` where `configOptions` are the model and
+  mode selectors (`id`, `category`, `type`, `currentValue`,
+  `options[].value/name`). `cwd` is honoured by the tools.
+- **Turns.** `session/prompt {sessionId, prompt:[{type:"text",text}]}`
+  streams `session/update` notifications and ends with the response
+  `{stopReason, usage:{inputTokens,outputTokens,totalTokens}, _meta:{}}`.
+  Observed updates: `user_message_chunk`, `agent_message_chunk`
+  (chunks share one `messageId`; text is 1–26 chars each),
+  `tool_call`, `tool_call_update`, `available_commands_update`.
+  There is **no `usage_update`** notification; usage is only on the
+  prompt result, and a cancelled turn reports `0/0/0`.
+- **Tool calls.** `tool_call {toolCallId,title,kind,status,locations[
+  ].path,rawInput}` with `kind` `search` (glob), `execute` (bash),
+  `read`, `edit` (write); `tool_call_update {toolCallId,status:
+  pending|in_progress|completed|failed, title, content[],
+  rawOutput:{output,error,metadata}}`. `rawOutput.metadata` carries
+  `exit` for bash, `count`/`truncated` for glob, and
+  `interrupted:true` after a cancel; a denied permission yields
+  `rawOutput.error: "The user rejected permission…"`.
+- **Permissions.** `session/request_permission` carries the full
+  `toolCall` (with `content:[{type:"diff",path,oldText,newText}]` for
+  edits) and exactly three options: `{optionId:"once",name:"Allow
+  once",kind:"allow_once"}`, `{optionId:"always",name:"Always
+  allow",kind:"allow_always"}`, `{optionId:"reject",name:"Reject",
+  kind:"reject_once"}`. Reply is
+  `{outcome:{outcome:"selected",optionId}}` or
+  `{outcome:{outcome:"cancelled"}}`. There is no `reject_always` and
+  no session-worded option.
+- **`allow_always` is process-memory, per tool.** A second `write` in
+  the same process did not ask; a later `bash` did ask; after a new
+  process `session/load` the next `write` asked again, and the
+  `permission` table stayed empty. The session host must own
+  “allow for this session” if it must survive its own restart.
+- **No permission timeout.** Held unanswered for 30 s with the channel
+  open, the request stayed pending. Answering `cancelled` plus
+  `session/cancel` then produced `end_turn`, not `cancelled`.
+  The ask itself is config-driven: with no permission config the write
+  tool ran without asking.
+- **Cancel.** `session/cancel {sessionId}` is a notification; the
+  in-flight tool becomes `failed` with `metadata.interrupted:true` and
+  the prompt answers `stopReason:"cancelled"`, usage 0.
+- **`fs/write_text_file` is called even when the client advertised
+  `fs.writeTextFile:false`.** The `write` tool delegates to the
+  client (`params {sessionId,path,content}` → `{}`); the docs say an
+  agent MUST NOT do this without the capability — the wire wins. The
+  session host must implement it. `fs/read_text_file` was never
+  called by the `read` tool; `terminal/*` was never called even with
+  `terminal:true` (bash runs inside the sandbox).
+- **Resume works in the same pod and across Stop/Start.**
+  `session/load {sessionId,cwd,mcpServers}` replays completed history
+  as `session/update` (`user_message_chunk`, `agent_message_chunk`,
+  `tool_call`, `tool_call_update`) **before** the response; a follow-up
+  answered a fact from the earlier turn. After a `SIGKILL` mid-turn,
+  only the completed turns replay — the interrupted turn's user message
+  is gone. A console Stop/Start (HTTP 202; pod deleted, new pod with a
+  new UID, same `/sandbox/home` volume) replayed every completed turn
+  and answered `4242` again; the terminal also continued the same
+  session (`opencode run --session`, 4.62 s). The store is
+  `/sandbox/home/.local/share/opencode/opencode.db` (+ `-wal`,`-shm`,
+  tables `session`, `message`, `part`, `permission`, …) and
+  `opencode db path` prints it; it is the only conversation state
+  under `/sandbox/home`.
+- **stdin EOF kills the harness.** Closing the client's side of the
+  child's stdin during a turn makes `opencode acp` exit 0 at once; the
+  prompt never gets a response and the turn is lost. There is no
+  alternate ACP transport, so the session host must keep the pipe
+  open for its lifetime and never tie it to a browser connection; a
+  host restart loses the in-flight turn (completed history reloads).
+- **Skills are file-delivered.** `opencode debug skill` lists skills
+  with `location`. Proven: `.opencode/skills/<id>/SKILL.md` (project)
+  and `~/.config/opencode/skills/<id>/SKILL.md` (global); a trivial
+  skill's name and description reached the model (the agent listed it
+  and answered with its token). Other documented sources:
+  `~/.claude/skills`, `~/.agents/skills`, `.claude/skills`,
+  `.agents/skills`, and a `skills` config array (not exercised).
+- **Busy signal.** ACP exposes nothing. The HTTP API started by
+  `opencode acp --port <p>` answers `GET /session/status` with
+  `{"<ses>":{"type":"busy"}}` during a turn and `{}` after; a
+  background `nohup sleep 120 &` started by a tool is invisible to it
+  (and to `/experimental/session/<id>/background`, which answered
+  `false`) while the process keeps running under pid 1. “Turn ended”
+  is the only idle signal; stopping idle agents needs sandbox process
+  inspection or accepting the leftover.
+- **Chat → terminal continuation works.** The ACP session is the same
+  row the CLI sees: `opencode session list` shows it, `opencode
+  export <id>` reads it, and `opencode run --session <id> "…"`
+  continued the conversation (answered `4242` from an ACP turn in
+  4.9 s). The architecture's chat/terminal separation is a product
+  choice, not a harness limit.
+- **Single executable, Node 26.14.0.** Direct SEA of a `.ts` or `.mjs`
+  entry fails (`embedderRunCjs`: “Cannot use import statement outside a
+  module”); SEA runs the embedded entry as CommonJS. Working path:
+  `esbuild hello.ts --bundle --platform=node --format=cjs
+  --outfile=bundle.cjs`, then **`node --build-sea=sea-build.json`**
+  (Node 26 built-in; no postject and no manual copy). Artifact
+  152,862,304 bytes (145.78 MiB), +10,112 over the 152,852,192-byte
+  node binary; the manual postject path also worked (152,899,424 B).
+  `--build-sea` is experimental — pin Node 26 and fail if absent.
+
+## Session channel (S18, 2026-12-04)
+
+Verified on `aj-dev` (gateway 0.1.11, one console-created ocbox agent,
+`quay.io/guimou/ocbox:1.19.3-1`, node `/usr/bin/node` → `/usr/bin/node-24`
+v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
+
+- **The published egress-preflight policy is wrong on this image.** It names
+  `/bin/bash`, but `/bin` is a symlink to `usr/bin` and the binary identity
+  is the real path `/usr/bin/bash`; the rule does not match and the allowed
+  host answers `Permission denied` while `policy.local` still works. Add
+  `--binary /usr/bin/bash` and the same exec returns `CONNECTED`. No panic
+  line, so this is policy matching, not #295.
+- **A WebSocket upgrade to an edge-TLS Route works from inside a sandbox**
+  through the supervisor proxy: TLSv1.3, certificate issuer Google Trust
+  Services (public root, so the egress proxy trusts it), `101 Switching
+  Protocols`, frames echo both ways. The console's own Route carries
+  `haproxy.router.openshift.io/timeout: 130s`. A WebSocket is not an idle
+  HTTP response: a 60-minute hold with a 20 s ping was still open at
+  62 min 41 s when the sandbox was stopped (no cut before that), and a
+  35-minute hold with no traffic at all ended on its own client timer (no
+  Route or proxy cut).
+- **Provider substitution covers the WebSocket handshake.** A profile with
+  `auth_style: bearer`, `header_name: authorization`,
+  `protocol: websocket`, an endpoint host:443 path `/agent-channel/**` and the
+  client's real binary substitutes the bearer placeholder in the upgrade's
+  `Authorization` header (digest equality). `protocol: websocket` is a valid
+  endpoint value beside `rest`, `graphql`, `sql`, `json-rpc` and `mcp`.
+- **Substitution is endpoint-scoped, not binary-scoped (security finding).**
+  A binary outside the profile's `binaries` list (`curl`), allowed to the same
+  host by another rule, still received the real secret in the same header.
+  The `binaries` list governs *network authorization* only. The channel host
+  and path must therefore be unreachable through every other rule, or the
+  credential must be bound to a host no user rule can name.
+- **A provider attach on a running sandbox applies live**
+  (`installed: credentials=true, policy=true, future process environment=true`)
+  and **cuts established connections** about 10 s later; the session host must
+  reconnect after any provider or policy change. The CLI's
+  `provider create --credential` key is the environment-variable name from the
+  profile, not the profile's credential name.
+- **Exec-stream cost and survival.** Non-TTY `execInteractive` round-trips
+  small NDJSON frames at median ~58 ms (100 frames, p95 59 ms) — control
+  frames only, never bulk. A `setsid nohup` process survives its exec session
+  and a later exec re-attaches over a Unix socket at ~0.2 ms per frame; one
+  detached WebSocket client died with its socket seconds after the exec ended
+  (a repeat survived), while tmux-hosted clients survive — supervision, not
+  `setsid` alone, is what makes the session host's home stable.

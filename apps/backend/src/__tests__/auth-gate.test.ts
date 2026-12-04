@@ -170,7 +170,7 @@ describe('auth gate', () => {
           );
         });
         const chunks: Buffer[] = [];
-        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('data', (chunk: Buffer) => chunks.push(chunk));
         socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
         socket.on('error', reject);
       });

@@ -2,7 +2,7 @@
 
 ## Context
 
-- Node 22 + TypeScript (ESM, `module: NodeNext`) + Fastify 5.
+- Node 26 + TypeScript (ESM, `module: NodeNext`) + Fastify 5.
 - `src/app.ts` exports `createApp()` (the injection point for all routes);
   `src/index.ts` is the only file that calls `.listen()`.
 - **Gotcha:** NodeNext ESM requires the `.js` extension on relative

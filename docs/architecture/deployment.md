@@ -904,7 +904,11 @@ network_policies:
     endpoints:
       - { host: example.com, port: 443, protocol: tcp }
     binaries:
+      # The real path matters: on images whose /bin is a symlink to usr/bin
+      # the binary identity is /usr/bin/bash, and a /bin/bash-only rule
+      # denies the allowed host (spike S18, #345).
       - { path: /bin/bash }
+      - { path: /usr/bin/bash }
 YAML
 openshell sandbox create --name egress-probe --policy /tmp/policy-allow-tcp.yaml \
   --no-auto-providers --no-tty --detach -- bash -c 'exec sleep infinity'
