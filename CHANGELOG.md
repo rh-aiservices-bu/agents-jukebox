@@ -10,6 +10,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
+  the code for offerings and delegated identity; item 25.8 (#371), in
+  M33, now adds skill delivery and first-task semantics to it. The M25
+  gate is confirmed by the owner (`docs/project/plans/phase-5.md`).
 - docs: desk research ahead of the Phase 5 live spikes
   (`docs/project/spikes/phase-5-desk-research.md`) — what the
   documentation establishes for S22, S18, S19 and S20, and what only the
