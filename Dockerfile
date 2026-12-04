@@ -4,7 +4,7 @@
 #   podman build -t quay.io/rh-aiservices-bu/agents-jukebox:<version> .
 # No secret, .kubeconfig or log lands in any layer or in the image
 # history.
-FROM docker.io/library/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
+FROM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS builder
 # pnpm pinned to the root `packageManager` field, installed by npm (Corepack
 # is not used by this build). npm verifies the registry SRI of this exact
 # version; a global install has no lockfile, so --ignore-scripts is the only
@@ -35,7 +35,7 @@ RUN pnpm --filter @agents-jukebox/backend deploy --prod /deploy \
     && cp /workspace/packages/shared/package.json /deploy/node_modules/@agents-jukebox/shared/ \
     && cp -r /workspace/packages/shared/dist /deploy/node_modules/@agents-jukebox/shared/dist
 
-FROM docker.io/library/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runtime
+FROM docker.io/library/node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS runtime
 WORKDIR /app
 ENV PORT=3000
 # Read-only app tree: uid 1000 (`node`), group 0 — any arbitrary uid that

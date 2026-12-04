@@ -60,6 +60,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- chore(toolchain): move the console and its toolchain from Node 22 to
+  Node 26 in one change — both `Dockerfile` stages pin `node:26-slim` by
+  manifest-list digest, `.nvmrc` and the root `engines` range name 26.14.0,
+  `@types/node` moves to ^26.6.11 with the lockfile, and the README,
+  CONTRIBUTING and backend AGENTS notes follow. Dependabot ignores major
+  bumps of the base image and of the types; CI's Node 26 jobs are the
+  evidence for typecheck, lint and dedupe (#408, M22).
 - docs(status): `status.md` now reflects the Phase 5 re-cut — `dev` at
   `dc73f7c4`, the merges since #395 (#406 the only code), a section on
   where the plan stands (M22 to M33, M32 and M33 added, items 32.1 #415

@@ -204,7 +204,7 @@ function isMediaType(value: string | string[] | null | undefined, expected: stri
 
 export interface MaasProxyAppOptions {
   config: MaasProxyConfig;
-  fetchImpl?: FetchLike; // default: Node 22's global fetch
+  fetchImpl?: FetchLike; // default: the runtime's global fetch
   logger?: FastifyServerOptions['logger']; // default false (tests silent)
   /** Responses-path upstream-inactivity bound; test-only (default
    *  `STREAM_IDLE_TIMEOUT_MS`). Not env config. */

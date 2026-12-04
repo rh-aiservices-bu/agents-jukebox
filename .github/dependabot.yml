@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # The Node version is one deliberate decision for the whole toolchain
+      # (#408, M22): image, .nvmrc, engines and types move together.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
@@ -12,3 +17,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # Same decision. Dependabot names the base image "library/node" (PR #277).
+      - dependency-name: "library/node"
+        update-types: ["version-update:semver-major"]
