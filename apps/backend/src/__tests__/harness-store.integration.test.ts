@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { type Harness, parseImagePin } from '@agents-jukebox/shared';
+import { type Harness, isChatCatalogDeclared, parseImagePin } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
@@ -25,7 +25,7 @@ import {
   updateHarness,
   upsertUser,
 } from '../db/index.js';
-import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { listMigrations, MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 /** A migrated-but-unseeded schema (the migration's own state). */
@@ -63,12 +63,21 @@ describeWithDatabase('harness catalog store (integration)', () => {
       const pool = s.createPool();
       const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(first.applied).toContain('008-harness-catalog.sql');
+      expect(first.applied).toContain('022-harness-interfaces.sql');
 
       const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(second.applied).toEqual([]);
 
       const sql = readFileSync(join(MIGRATIONS_DIR, '008-harness-catalog.sql'), 'utf8');
       await expect(pool.query(sql)).resolves.toBeDefined();
+
+      // #354 — 022 is additive + IF NOT EXISTS: a hand re-run is a no-op.
+      const interfacesSql = readFileSync(
+        join(MIGRATIONS_DIR, '022-harness-interfaces.sql'),
+        'utf8',
+      );
+      await expect(pool.query(interfacesSql)).resolves.toBeDefined();
+      await expect(pool.query(interfacesSql)).resolves.toBeDefined();
     } finally {
       await s.drop();
     }
@@ -98,6 +107,82 @@ describeWithDatabase('harness catalog store (integration)', () => {
         expect(row.enabled).toBe(true);
       }
       expect(await listEnabledHarnesses(pool)).toHaveLength(5);
+    });
+  });
+
+  // #354 — the existing-row upgrade path: a deployment that predates 022
+  // gets terminal-only defaults backfilled, and a hand re-run stays a no-op.
+  it('migration 022 upgrades a pre-022 row to terminal-only defaults', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      for (const migration of listMigrations(MIGRATIONS_DIR).filter((m) => m.version < 22)) {
+        await pool.query(readFileSync(migration.path, 'utf8'));
+      }
+      await pool.query(
+        `INSERT INTO harnesses (key, image, cpu, memory) VALUES ('ccbox', $1, '2', '4Gi')`,
+        [DEFAULT_HARNESS_CATALOG.ccbox.image],
+      );
+
+      const sql = readFileSync(join(MIGRATIONS_DIR, '022-harness-interfaces.sql'), 'utf8');
+      await pool.query(sql);
+      await pool.query(sql);
+
+      const row = await getHarness(pool, 'ccbox');
+      if (row === undefined) throw new Error('ccbox row missing after migration 022');
+      expect(row).toMatchObject({
+        interfaces: ['terminal'],
+        sessionCommand: [],
+        sessionResume: false,
+      });
+      expect(isChatCatalogDeclared(row)).toBe(false);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // #354 — the admin PUT's store half round-trips the chat declaration and a
+  // boot re-seed (ON CONFLICT DO NOTHING) never rewrites it.
+  it('an admin chat declaration round-trips and survives a re-seed', async () => {
+    await withSchema(async (pool) => {
+      await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
+      const seeded = new Map((await listHarnesses(pool)).map((row) => [row.key, row]));
+      expect(seeded.get('ocbox')).toMatchObject({
+        interfaces: ['terminal', 'chat'],
+        sessionCommand: ['opencode', 'acp'],
+        sessionResume: true,
+      });
+      for (const key of ['ccbox', 'cxbox', 'ompbox', 'qcbox'] as const) {
+        expect(seeded.get(key)).toMatchObject({
+          interfaces: ['terminal'],
+          sessionCommand: [],
+          sessionResume: false,
+        });
+      }
+
+      await updateHarness(pool, 'ccbox', {
+        interfaces: ['terminal', 'chat'],
+        sessionCommand: ['opencode', 'acp'],
+        sessionResume: true,
+      });
+      const edited = await getHarness(pool, 'ccbox');
+      if (edited === undefined) throw new Error('ccbox row missing after the admin edit');
+      expect(edited).toMatchObject({
+        interfaces: ['terminal', 'chat'],
+        sessionCommand: ['opencode', 'acp'],
+        sessionResume: true,
+      });
+      expect(isChatCatalogDeclared(edited)).toBe(true);
+
+      await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
+      const reseeded = await getHarness(pool, 'ccbox');
+      if (reseeded === undefined) throw new Error('ccbox row missing after the re-seed');
+      expect(reseeded).toMatchObject({
+        interfaces: ['terminal', 'chat'],
+        sessionCommand: ['opencode', 'acp'],
+        sessionResume: true,
+      });
+      expect(isChatCatalogDeclared(reseeded)).toBe(true);
     });
   });
 

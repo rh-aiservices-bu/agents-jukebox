@@ -286,13 +286,13 @@ describe('composeAgentEnvironment', () => {
   });
 
   // #354 — byte identity when the session input is absent: for every
-  // harness, no `JUKEBOX_*` key appears.
+  // harness, the composed environment is exactly today's shape and carries
+  // no `JUKEBOX_*` key. Pinned as a literal (not compared against the same
+  // post-change call with an explicit `undefined`, which is the same path).
   it.each(HARNESS_NAMES)('off: %s adds no JUKEBOX_* key without a session input', (harness) => {
     const env = composeAgentEnvironment(harness, { FOO: 'bar' }, { EXTRA: 'e' });
     expect(Object.keys(env).filter((key) => key.startsWith('JUKEBOX_'))).toEqual([]);
-    expect(env).toEqual(
-      composeAgentEnvironment(harness, { FOO: 'bar' }, { EXTRA: 'e' }, undefined),
-    );
+    expect(env).toEqual({ FOO: 'bar', EXTRA: 'e', HOME: '/sandbox/home' });
   });
 
   // #354 — on: exactly the four non-secret session keys, the command as a

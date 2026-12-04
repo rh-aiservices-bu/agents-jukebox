@@ -31,7 +31,8 @@ import {
   STRANGER,
   seedAgentFixture,
 } from './helpers/agents.js';
-import { TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import { TEST_ADMIN, TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
@@ -213,12 +214,23 @@ async function setup(opts?: {
   narrowCeiling?: boolean;
   logger?: boolean;
   logStream?: Writable;
+  // #354 — a chat-declared ccbox row, so the compose budget counts the
+  // platform rule (the seeded rows are terminal-only).
+  chatHarness?: boolean;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
   const volumes = createFakeAgentVolumes();
   const runtime = createFakeAgentRuntime();
   const gateway = createFakeDraftPolicyGateway(opts?.gateway);
+  const harnessStore = createMemoryHarnessStore();
+  if (opts?.chatHarness === true) {
+    await harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+      sessionResume: true,
+    });
+  }
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: {
@@ -229,6 +241,7 @@ async function setup(opts?: {
       // A narrow ceiling admits the apex only when asked; the default is open.
       networkGlobalAllow: opts?.narrowCeiling ? ['example.com'] : ['*'],
       drafts: gateway,
+      harnessStore: opts?.chatHarness === true ? harnessStore : undefined,
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
@@ -1360,6 +1373,63 @@ describe('POST …/approve', () => {
       // unsupported-host assertions).
       expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
       expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+    },
+  );
+
+  // #354 — the platform rule counts once in the approval budget: a
+  // chat-declared row composes baseline (ccbox = 14 rules) + typed hosts +
+  // the candidate + one platform rule. 496 typed + 1 candidate + 14 + 1 =
+  // 512 (admitted); one more typed host is 513 (refused).
+  it.each([
+    [496, 200],
+    [497, 409],
+  ] as const)(
+    'a chat-declared row at the platform-rule budget boundary (%s typed hosts) -> %s',
+    async (typedHosts, expectedStatus) => {
+      ctx = await setup({
+        chatHarness: true,
+        gateway: {
+          chunks: [
+            draftChunk({
+              chunkId: 'boundary',
+              endpoints: [{ host: 'candidate.example.com', port: 443 }],
+            }),
+          ],
+        },
+      });
+      const allowedHosts = Array.from(
+        { length: typedHosts },
+        (_, index) => `t${index}.example.com`,
+      );
+      await ctx.store.replaceConfig(ctx.agentA.id, { allowedHosts, env: {} });
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'boundary', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(expectedStatus);
+      if (expectedStatus === 409) {
+        // The platform rule is the one that crossed the line: without it
+        // the same approval composes 512 rules and fits.
+        expectErrorBody(res.json(), 'network_request_rule_budget_exceeded');
+        expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+        expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+      } else {
+        const stored = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+        expect(stored).toHaveLength(1);
+        expect(
+          composeEffectiveNetworkPolicy({
+            harness: 'ccbox',
+            agentHosts: allowedHosts,
+            approvedRules: stored,
+            globalAllow: ['*'],
+            sessionChannel: { publicOrigin: TEST_PUBLIC_URL, chatDeclared: true },
+          }).network.rules.length,
+        ).toBe(512);
+      }
     },
   );
 

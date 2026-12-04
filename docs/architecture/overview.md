@@ -500,7 +500,7 @@ a vanished row emits nothing.
 | Event | Route | Target fields |
 |---|---|---|
 | `harness.create` | `POST /api/admin/harnesses` | `harness` |
-| `harness.update` | `PUT /api/admin/harnesses/:key` | `harness`, `fields` (submitted field names) |
+| `harness.update` | `PUT /api/admin/harnesses/:key` | `harness`, `fields` (submitted field names; includes `interfaces`, `sessionCommand` and `sessionResume` when submitted) |
 | `harness.delete` | `DELETE /api/admin/harnesses/:key` | `harness` |
 | `quotas.update` | `PUT /api/admin/quotas` | `fields` (submitted field names) |
 | `global-policy.update` | `PUT /api/admin/network-policy` | `mode`, `allowedHosts`, `blockedHosts`, `pushStatus`, `pushCandidates`, `pushApplied`, `pushNotApplied` (counts/outcomes) |

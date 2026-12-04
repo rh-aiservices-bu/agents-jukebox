@@ -14,10 +14,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
   `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
   and `sessionResume` (migration `022`; ocbox seeded as `chat`). A
-  chat-declared harness composes the `aj-channel-<agentId>` provider, the
-  four `JUKEBOX_CHANNEL_*` env values (`SESSION_PERMISSION_TIMEOUT_S` is now
-  read from the environment) and exactly one platform rule for the console
-  host, scoped to `/agent-channel/**` and the session-host binary. Every
+  chat-declared harness composes the `aj-channel-<agentId>` provider, four
+  non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
+  `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
+  from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
+  platform rule for the console host, scoped to `/agent-channel/**` and the session-host binary. Every
   other source naming that host is refused at write time
   (`console_host_reserved` on agent config hosts, shared-provider attach and
   approval) and dropped at compose time; a chat agent's start runs an

@@ -216,9 +216,15 @@ composed allowlist — baseline ∪ agent ∪ shared-provider ∪ approved
 filtered by the admin ceiling, 443/baseline-agent/shared-provider ports,
 chunk ports for approved); and
 `network.hosts[]` carrying `sources` (every contributor, order baseline →
-agent → shared-provider → credential → approved/advisor), `allowed` and `blockedByAdmin` — a host outside the
+agent → shared-provider → credential → approved/advisor → platform),
+`allowed` and `blockedByAdmin` — a host outside the
 ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
-rule. A `credential`-source host (the relayed credentials' declared
+rule. `platform` (#354) is the console-channel rule a chat-declared
+harness gets: the console host on the `AUTH_PUBLIC_URL` port (443 when
+absent), restricted to `/usr/local/bin/jukebox-session-host`; it is
+emitted after the ceiling/blocklist (never ceiling-filtered, never
+removable) and rendered with `sources: ['platform']` ("platform (console
+channel)"). A `credential`-source host (the relayed credentials' declared
 hosts, #177) is provenance + `allowed`/`blockedByAdmin` only — never a
 composed rule. LIVE-PROBE VERDICT (2026-11-12, 0.1.5): the relayed
 provider profile governs connect-time egress — the ceiling does NOT gate
@@ -1491,9 +1497,13 @@ fs/landlock block plus the composer's `network_policies` map, one
 proto-camelCase dialect (OQ2; the same shape the create request carries);
 `hosts[]` — the composer's per-host provenance (`sources` include
 `advisor` for an approved advisor-proposed chunk, #112 c,
-`shared-provider` for an attached shared provider's hosts, #92, and
+`shared-provider` for an attached shared provider's hosts, #92,
 `credential` for a relayed credential's declared hosts (#177,
-provenance only, never a composed rule));
+provenance only, never a composed rule) and `platform` for a
+chat-declared harness's console-channel rule: the console host on the
+`AUTH_PUBLIC_URL` port (443 when absent), restricted to
+`/usr/local/bin/jukebox-session-host`, emitted after the ceiling/blocklist
+and never removable);
 `ceiling` — the
 provenance block from #91 (mode, both lists, `updatedBy`/`updatedAt` null
 while the deployment default is in effect, `source`), which is where the
