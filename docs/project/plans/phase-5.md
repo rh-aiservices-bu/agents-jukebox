@@ -32,7 +32,7 @@ with the re-cut; an item keeps its number when it changes milestone.
 | M22 | 22.1 #345, 22.2 #346, 22.3 #347, 22.4 #348 (obsolete), 22.5 #349, 22.6 #350, 22.7 #408 |
 | M23 | 23.1 #351, 23.2 #352, 23.3 #353, 23.4 #354, 23.5 #355, 23.6 #356, 23.7 #357, 23.8 #358 |
 | M24 | 24.1 #359, 24.2 #360, 24.3 #361, 24.4 #362, 24.5 #363 |
-| M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367 |
+| M25 | 25.1 #364, 25.2 #365, 25.3 #366, 25.4 #367, 25.9 #417 |
 | M33 | 25.5 #368, 25.6 #369, 25.7 #370, 25.8 #371 |
 | M26 | 26.1 #372, 26.2 #373, 26.3 #374, 26.4 #375, 26.5 #376, 26.6 #377 |
 | M27 | 27.1 #378, 27.2 #379, 27.3 #380, 27.4 #381, 27.5 #382, 27.6 #383, 27.7 #135 |
@@ -413,7 +413,10 @@ the session layer, so this milestone runs as its own track (re-cut of
 
 Gate: an agent is created from an example offering through
 `POST /api/agents/from-offering` on the real gateway and starts; the
-delegated path is proven with a test client.
+delegated path is proven with a test client. The gate stops at "the
+agent starts": the first task needs the session layer and belongs to
+M33. There is no stable step here; item 25.9 writes ADR-017 and runs
+the gate.
 
 | # | Item | Acceptance | Verification |
 |---|---|---|---|
@@ -421,6 +424,7 @@ delegated path is proven with a test client.
 | 25.2 | **Offering resolution and validation.** [external input, infrastructure] `apps/backend/src/offerings/`: the approved source repositories and the discovery location are platform configuration, never caller input; the definition is fetched at its pinned 40-character commit from the console side (a private source uses a mounted Secret, platform wiring like the database secret); it is validated against the Record Store JSON Schemas vendored at a pinned contract version and against the contract's cross-field rules; `mode: example` catalogs and unknown `apiVersion` values are rejected; results are cached by repository, commit and path. | Every negative case of the Record Store validator has a matching refusal; a branch or tag is not accepted as a pin. | Unit tests with the Record Store examples as fixtures. |
 | 25.3 | **Release provenance and offering-pinned runtime.** [schema, cross-service] Migration `023` adds the offering id, version, source, image pin and skill revisions to `agents`. `composeAgentCreateRequest` uses the recorded image and resources when present: the image must match `HARNESS_IMAGE_PATTERN` and an approved registry list, and the harness key must exist and be enabled in the catalog. The offering's `openshell.policy` is accepted only as a filesystem and landlock baseline that keeps every mandatory grant of `policy/filesystem.ts`; its network policies must be empty and stay composer-owned. Recreate reads the recorded release. | An offering that drops a platform grant, names an unapproved registry or carries a network rule is refused; a recreate after the catalog has advanced keeps the old release. | Unit tests; real gateway. |
 | 25.4 | **`POST /api/agents/from-offering`.** [schema, auth] Takes the offering document itself, or a reference to one in an approved repository, with a name, inputs, an optional first task and an idempotency key (a `provision_requests` table: key, owner, request hash, agent id). The steps of the target architecture in one critical section; network openings applied when under the ceiling; the agent starts when its required setup is complete. `GET /api/agents/:id/setup` reports what is missing, never a value. | The same key returns the same agent; a different body with the same key answers 409; an unsupported offering is refused with the rule names. | Unit and route tests; real gateway. |
+| 25.9 | **ADR-017 and the M25 gate (#417).** ADR-017 records provisioning from offerings and delegated identity, with the code it explains: the bearer path, offering sources and validation, provenance, the baseline and idempotency rules. It amends ADR-011 for the bearer path and ADR-010 for provenance. Split out of 25.8 on 2026-12-04. | ADR merged; the M25 gate rows are run on the real gateway with their evidence quoted. No release. | Docs gate; live. |
 
 ### M33 — Offerings on sessions
 
@@ -438,7 +442,7 @@ path is proven with a test client.
 | 25.5 | **Skill delivery.** The console fetches each pinned skill directory in full (the 25.2 fetcher, with size and file-count caps) and delivers it over the channel before the harness starts; the adapter installs it where S19 found the harness discovers skills; a missing or invalid skill fails the start with a named error; installed revisions are recorded. | The skills are present before the first prompt; the sandbox makes no connection to the skill repository. | Real gateway. |
 | 25.6 | **First task and setup page.** The first task is stored in the session outbox and delivered once, after the skills, as the first user message of a new session. A setup page for the agent lists its required connections and reuses the credential form (`CredentialModal.tsx`), then lands on the chat. | The task shows as a user message attributed to the owner; cancelling setup leaves a stopped agent. | Vitest, browser, real gateway. |
 | 25.7 | **Reference client, create-from-offering-file action and integration guide.** A small command-line client that sends an offering document; an action in the console to create an agent from an offering file; a guide for whoever builds a client later (Artie, a Record Store page). All in this repository. | An agent is created both ways and reaches its first task; the reference client also works on the delegated path with a test client. | Tests; both themes; real gateway. |
-| 25.8 | **ADR-017, documentation and stable step 0.8.0.** ADR-017 records provisioning from offerings and delegated identity; it amends ADR-011 for the bearer path and ADR-010 for provenance. | ADR merged; the stable step is deployed and its scenario passes. | Docs gate; live. |
+| 25.8 | **ADR-017 additions, documentation and stable step 0.8.0.** ADR-017, written in M25 (25.9), gains the two decisions built here: skill delivery through the session channel and first-task semantics. | ADR merged; the stable step is deployed and its scenario passes. | Docs gate; live. |
 
 ### M26 — Declarative lifecycle
 
