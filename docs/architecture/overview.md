@@ -67,6 +67,18 @@ restart required, cleared by a restart/recreate plus
 version applied in `createSandbox`, in one place; on `already_exists`
 the marker is left untouched (restart required stays true).
 
+A harness whose catalog row declares `chat` (with its `sessionCommand`
+argv and `sessionResume` flag) additionally gets the `aj-channel-<agentId>`
+provider, the four non-secret `JUKEBOX_CHANNEL_*` values and one platform
+network rule for the console's own host — `/agent-channel/**` on the
+session-host binary only. Every other source naming that host is refused at
+write time (`400 console_host_reserved`) and dropped at compose time, so
+endpoint-scoped credential substitution can never be reached from user
+policy. Once the sandbox is observed running, the console starts the
+session host in its own tmux server (`jukebox-session-host`) with an
+idempotent `has-session || new-session`; a failure is warned and never
+fails the start.
+
 Inside the sandbox the harness runs in a tmux session: the term
 bootstrap starts the harness CLI in the session on first attach, cwd'd
 into the agent's `HOME` (`/sandbox/home`), through a fixed wrapper
@@ -488,7 +500,7 @@ a vanished row emits nothing.
 | Event | Route | Target fields |
 |---|---|---|
 | `harness.create` | `POST /api/admin/harnesses` | `harness` |
-| `harness.update` | `PUT /api/admin/harnesses/:key` | `harness`, `fields` (submitted field names) |
+| `harness.update` | `PUT /api/admin/harnesses/:key` | `harness`, `fields` (submitted field names; includes `interfaces`, `sessionCommand` and `sessionResume` when submitted) |
 | `harness.delete` | `DELETE /api/admin/harnesses/:key` | `harness` |
 | `quotas.update` | `PUT /api/admin/quotas` | `fields` (submitted field names) |
 | `global-policy.update` | `PUT /api/admin/network-policy` | `mode`, `allowedHosts`, `blockedHosts`, `pushStatus`, `pushCandidates`, `pushApplied`, `pushNotApplied` (counts/outcomes) |

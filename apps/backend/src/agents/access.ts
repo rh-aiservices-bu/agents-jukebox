@@ -57,6 +57,16 @@ export function routeErrorHandlerFor(
 // One constant body for "no such agent" and "not yours": a stranger can't
 // tell the two apart (ADR-011 amendment, #78).
 export const AGENT_NOT_FOUND: AgentErrorBody = agentError('agent_not_found', 'agent not found');
+// #354 — the console's own host is the session channel's endpoint: provider
+// substitution is endpoint-scoped (S18), so ANY non-platform rule admitting
+// it would hand the channel bearer to every binary. Every write boundary
+// refuses it with this one code and message.
+export const CONSOLE_HOST_RESERVED_MESSAGE =
+  "the console's own host is reserved for the session channel; it cannot be added to an agent, an approved rule or a shared provider";
+export const CONSOLE_HOST_RESERVED: AgentErrorBody = agentError(
+  'console_host_reserved',
+  CONSOLE_HOST_RESERVED_MESSAGE,
+);
 export const AGENT_OWNER_REQUIRED: AgentErrorBody = agentError(
   'agent_owner_required',
   'only the agent owner or an administrator can do this',
