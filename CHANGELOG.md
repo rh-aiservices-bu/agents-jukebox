@@ -10,6 +10,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs: desk research ahead of the Phase 5 live spikes
+  (`docs/project/spikes/phase-5-desk-research.md`) — what the
+  documentation establishes for S22, S18, S19 and S20, and what only the
+  live runs can tell. Nothing was run; these are not spike findings. The
+  headline: OpenShell documents a `github-app-installation` credential
+  refresh strategy, which may reduce item 28.4 (#389) to configuration.
 - docs: a readiness review of the Phase 5 issues for the coding orchestra
   (`docs/project/plans/phase-5-orchestra-readiness.md`, M29) — a desk
   review of the 69 planned issues against one-issue-per-fresh-session
