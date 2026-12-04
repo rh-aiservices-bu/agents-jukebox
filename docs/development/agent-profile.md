@@ -316,7 +316,11 @@ Creating this profile does not activate paid models in the current session.
   container, headless `/usr/bin/chromium-browser` over CDP works against
   the cluster or a scratchpad mock API (8.6). Run the browser verifier
   in round 1: it found a keyboard-trap HIGH that reviewers and tests
-  missed (8.6).
+  missed (8.6). A browser row runs on the ompbox browser variant,
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<plain tag>-browser@sha256:<digest>`
+  (Chromium plus Playwright 1.65.2 under `/usr/local/lib/jukebox-browser`),
+  selected by pinning the ompbox catalog row; the plain images carry no
+  browser and there is no per-agent image field.
 - **Database:** migrations exercised against a disposable Postgres
   (`TEST_DATABASE_URL`, CI); a migration that cannot run twice is a
   failure.

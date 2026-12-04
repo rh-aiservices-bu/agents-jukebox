@@ -32,6 +32,18 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
+Harness images: the five catalog rows start from `DEFAULT_HARNESS_CATALOG`
+(`apps/backend/src/config.ts`). The four coding harnesses are built and
+published by `.github/workflows/harness-images.yml` from `images/<key>/`
+to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
+contract check passes; the console consumes them through the full
+`tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
+seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
+through `PUT /api/admin/harnesses/:key`. ocbox still comes from the
+owner's image until #357. See
+[`harness-image-contract.md`](harness-image-contract.md) and
+[`../../images/README.md`](../../images/README.md).
+
 Cluster-scoped, installed by the charts but not held in `$NS`:
 
 - the gateway chart's `ClusterRole`/`ClusterRoleBinding`
@@ -918,6 +930,12 @@ openshell sandbox exec --name egress-probe -- bash -lc \
 kubectl -n <release-ns> logs default--egress-probe --tail=40 | grep -i panicked
 openshell sandbox delete egress-probe
 ```
+
+Both bash paths are listed because on the 0.1.11 sandbox image the exec
+shell resolves to `/usr/bin/bash`; a policy naming only `/bin/bash`
+denies the allowed host (verified 2026-12-04: `example.com:443`
+`Permission denied` with `policy.local` connected; with both paths
+`CONNECTED` + `POLICY_LOCAL`, no panic).
 
 Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
 with the auxv panic means #295 is still live: stop, do not record the

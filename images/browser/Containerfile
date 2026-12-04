@@ -1,0 +1,72 @@
+# images/browser/Containerfile — browser variant of a harness image (#415, M32).
+#
+# One harness-agnostic layer, built FROM a published Jukebox harness image
+# passed as BASE_IMAGE — it installs no base and no harness itself. What it
+# must provide is docs/architecture/harness-image-contract.md (stage
+# `browser`), checked by images/contract-check.sh. The build context is the
+# REPOSITORY ROOT, and BASE_IMAGE is required — a full tag@sha256 digest,
+# never a floating tag:
+#   docker build -f images/browser/Containerfile \
+#     --build-arg BASE_IMAGE=<harness tag@sha256:digest> .
+#
+# The prefix is /usr/local/lib/jukebox-browser, not /opt: the per-sandbox
+# filesystem policy grants /usr read-only and does not grant /opt (the
+# allowlist is deny-by-default), so nothing under /opt is readable in a
+# sandbox without a console policy change (#415 decision A). Chromium stays
+# at /usr/bin/chromium-browser, granted through /usr.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="agents-jukebox browser variant" \
+      org.opencontainers.image.description="Browser layer for a Jukebox harness image: Chromium and the pinned Playwright runtime" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# Playwright's own browser download is never used: the npm package is the
+# driver only, and the image runs the packaged Chromium. CHROMIUM_PATH is
+# where this image names that binary; Playwright does not read
+# PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, so a script must pass
+# `executablePath` explicitly (see playwright-smoke.cjs).
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    CHROMIUM_PATH=/usr/bin/chromium-browser
+
+# chromium is EPEL 10 (the base already enables EPEL for ripgrep);
+# dejavu-sans-fonts is BaseOS and gives headless pages a real glyph set.
+# Weak dependencies are off: they would pull a large unused desktop set.
+RUN dnf -y --setopt=install_weak_deps=False install chromium dejavu-sans-fonts \
+    && dnf clean all && rm -rf /var/cache/dnf
+
+# The pinned Playwright driver under a local prefix. --no-save,
+# --no-package-lock and --ignore-scripts keep the prefix to node_modules
+# (no package.json/lock, no browser download). The cache is build-only.
+ARG PLAYWRIGHT_VERSION=1.65.2
+RUN set -e; \
+    npm install --prefix /usr/local/lib/jukebox-browser --no-package-lock \
+      --no-save --ignore-scripts "playwright@${PLAYWRIGHT_VERSION}"; \
+    rm -rf /root/.npm /root/.cache
+
+# The executable browser contract: the workflow's pre-push check and the
+# live probe run this file. It lives beside node_modules, so
+# `require('playwright')` resolves the prefix without NODE_PATH.
+COPY images/browser/playwright-smoke.cjs /usr/local/lib/jukebox-browser/smoke.cjs
+
+# The sandbox uid is arbitrary: every file must be readable and every
+# directory traversable (a+rX). The guards fail the build, not the first
+# sandbox run: Chromium answers --version, Playwright is exactly the pinned
+# version, and the font is where Chromium looks for it.
+RUN set -e; \
+    chmod -R a+rX /usr/local/lib/jukebox-browser; \
+    cv=$(chromium-browser --version); \
+    printf '%s\n' "$cv"; \
+    case "$cv" in \
+      "Chromium "*) ;; \
+      *) echo "chromium version mismatch" >&2; exit 1 ;; \
+    esac; \
+    pv=$(node -p "require('/usr/local/lib/jukebox-browser/node_modules/playwright/package.json').version"); \
+    printf 'playwright %s\n' "$pv"; \
+    test "$pv" = "$PLAYWRIGHT_VERSION"; \
+    test -r /usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf; \
+    node --version; \
+    rm -rf /root/.npm /root/.cache
+
+# No USER, WORKDIR or CMD: OpenShell runs the container as an arbitrary
+# non-root uid and the console starts the harness CLI in /sandbox/home.

@@ -4,181 +4,133 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-04 (**Phase 5 is planned and re-cut; M21 is merged into
-`dev`**). `dev` = `dc73f7c4` = `origin/dev` (PR #418); `main` =
-`d010411d` with tag **`v0.6.0`**. The version surfaces stay 0.6.0; the
-deployed `aj-dev` image is the one built from the milestone branch
-(`9577a89e`).
+Updated: 2026-12-04 (**Phase 5 has started; M22 is merged into `dev` and
+M32 is ready for its PR**). `dev` = `6cf3395f` = `origin/dev` (PR #420,
+M22); `main` = `d010411d` with tag **`v0.6.0`**. The version surfaces stay
+0.6.0; `aj-dev` runs the M21 console image. The M32 milestone branch
+`milestone/m32-harness-images` (PR #422) is based on `08efa84d` (the
+owner's `docs/status-dev-cb0e50f7` commit) and merged with `dev`
+`6cf3395f` in this merge.
 
 ## Repository
 
-- `dev` = `dc73f7c4` = `origin/dev` — PR #418 merged 2026-12-04.
+- `dev` = `6cf3395f` = `origin/dev` — M22's PR #420 merged 2026-12-04,
+  dev CI green; five M22 issues closed (#408, #345, #346, #347, #349).
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- Merged into `dev` since `414a62f8` (PR #395); all documentation except
-  #406: #396 (M21 status), #392 (Phase 5 renumbered to M22–M28 and linked
-  to its issues, the owner's decisions recorded, the M29 workshop added),
-  #406 (code, below), #407 (the earlier open issues scheduled into the
-  plan), #413 (Node 26 and the dependency sweep added), #414 (the
-  readiness review, its decisions applied and the specs' open questions
-  answered), #416 (spike desk research) and #418 (ADR-017 as 25.9).
-- #406 (`milestone/m21-followups`) is the only code: the credential guard
-  refuses a relayed `ANTHROPIC_API_KEY` on ccbox with a typed 400 (#394),
-  and the Administration copy marks API-proposal approvals as advisory
-  (#393).
-- `milestone/m21-policy-advisor` — merged into `dev` and the remote branch
-  deleted; the deployed image was built from `9577a89e`.
-- Milestone **#25 (M21)**: #112, #334, #335 and #394 are **closed**; no
-  open issue remains.
+- **M32 (PR #422, merged into `dev` by this merge):** #397, #398, #117
+  and #415 squashed onto `08efa84d`, plus the wrap-up docs. The M22
+  `dev` move was merged in; the status/CHANGELOG conflicts were resolved.
 
-## Phase 5 — where the plan stands
+## M32 — Harness images (this milestone)
 
-The plan is [`plans/phase-5.md`](plans/phase-5.md): milestones **M22 to
-M33**, one issue per item, mirrored to GitHub; **no Phase 5 code has been
-written yet**. Re-cut on 2026-12-03: **M32 *Harness images*** (23.9, 24.6,
-24.7), **M33 *Offerings on sessions*** (25.5–25.8, stable step 0.8.0),
-24.8 into M31, and two new items with no spec comment yet — 32.1 #415
-(browser variant of the coding images) and 25.9 #417 (ADR-017 and the M25
-gate). The orchestra (M29) is decided: an ompbox pilot on Claude Opus, one
-fresh session per issue, GitHub as the bus, the owner approving and
-merging each milestone (`phase-5.md` § Readiness review). Behind it: the
-desk review [`plans/phase-5-orchestra-readiness.md`](plans/phase-5-orchestra-readiness.md)
-and documentation research for S18 to S22
-[`spikes/phase-5-desk-research.md`](spikes/phase-5-desk-research.md) —
-nothing was run; each spike gates its dependants. Ready with no spike
-result: **M31**, **M30**, **M32**, 22.7 (#408), 22.6 (#350), 29.3, 29.4,
-29.6, 29.8.
+Jukebox now builds and publishes its own harness images on CentOS
+Stream 10, with a written, executable contract:
 
-## Last delivered milestone — M21, policy advisor delivery & credential guards (#25)
+- **Pipeline:** `.github/workflows/harness-images.yml` builds and
+  publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`; the
+  base is a build argument, the digest is printed and pinned, and the
+  contract check runs before the push. The temporary branch `push:`
+  trigger used during M32 is removed from the shipped workflow
+  (`workflow_dispatch` only; the first dispatch runs on `dev` after the
+  merge).
+- **Base + four images:** `base` (CentOS Stream 10, Node 24.18.0 from the
+  checksum-verified official tarball, pnpm, Python, the four language
+  servers, tmux, git, ripgrep), and `ccbox` (Claude Code 2.1.303),
+  `qcbox` (Qwen Code 0.25.3), `cxbox` (Codex 0.163.0), `ompbox`
+  (Oh My Pi 18.12.2). The compiled catalog defaults pin the run-4
+  digests (`2.1.303-4`, `0.25.3-4`, `0.163.0-4`); ompbox pins the
+  grammar-carrying run-5 digest (`18.12.2-5`). ocbox still uses
+  `quay.io/guimou/ocbox` until #357.
+- **ompbox grammars (#117):** the 39 tree-sitter grammars are pre-baked
+  from the addon-pinned `stencil-hq/wasm-grammars` v1 release into
+  `<PI_NATIVES_DIR>/grammars` (84,091,954 bytes, root-owned read-only);
+  the in-image contract hashes them and the addon checks agreement. No
+  runtime download, no retry noise.
+- **Browser variant (#415):** `ompbox:18.12.2-6-browser` adds Chromium
+  158 + Playwright 1.65.2 under `/usr/local/lib/jukebox-browser`; the
+  offline `data:` smoke passes in a sandbox (PNG 7222 bytes). The
+  console-URL row fails with `ERR_NAME_NOT_RESOLVED` (sandbox DNS cannot
+  resolve the cluster apps domain) — a network-policy finding for
+  browser rows, not an image defect; the offline row is the acceptance
+  evidence.
+- **Live rows (one sandbox at a time, egress preflight PASS):** ccbox
+  answered (`M32-CCBOX-OK`); cxbox answered (`M32-CXBOX-OK2`) after the
+  live `m8-cxbox-codex-maas` profile gained the MaaS proxy host (the
+  dev-install rewrite covers only ccbox today — follow-up); qcbox
+  answered after the profile gained the Node tarball's real path
+  (`/usr/local/bin/node`); ompbox answered after selecting the MaaS
+  model. Presence: qcbox idle→working→idle, cxbox idle→working, ccbox
+  idle (its working transient was not captured); ompbox reports no state
+  (its TUI emits nothing the collector projects, as before).
+- **Contract:** [`architecture/harness-image-contract.md`](../architecture/harness-image-contract.md)
+  (entries 1–14, each with the relying code and its check), the check
+  script `images/contract-check.sh`, the package layout in
+  `images/README.md`, and the drift test that pins the harness table to
+  `packages/shared`.
 
-- **#112 — advisor enablement** (Full, security, boundary): the install
-  `settings` step enables `agent_policy_proposals_enabled` gateway-wide
-  and pins `proposal_approval_mode=manual`, the service principal is
-  authorized for that write (probed PASS), and the Administration copy
-  states what works (API, `policy.local`, pending drafts).
-- **#334 — credential env-var collision guard** (Full, security,
-  boundary): a relayed credential whose `envVar` the harness's platform
-  provider already supplies is refused at create with a typed 400 naming
-  the variable and provider; a pre-existing row answers a typed 502 with
-  a delete-and-recreate remedy instead of the opaque runtime failure.
-- **#335 — guide-file limitation** (Direct): ADR-012 amended,
-  `deployment.md` § Policy advisor documents that the in-sandbox guide
-  files are never installed, `lessons.md` records the fact, and #112 is
-  rescoped around the API half.
+## M22 — Session spikes (merged, closed)
 
-The branch built `quay.io/rh-aiservices-bu/agents-jukebox:milestone-m21-policy-advisor-9577a89@sha256:3c64b6a7e9f844f53c73e41834ca77c3f51c1aa18378917c5c79a4aa9d08d9cd`
-(run 47186053373) and the owner deployed it. The milestone PR (branch →
-`dev`), merge and release decision are the owner's.
+PR #420 merged `milestone/m22-session-spikes` into `dev` as `6cf3395f`
+(dev CI green, five issues closed). M22's spike resources were deleted
+by the owner's order: namespace `m22-s18`, both sandboxes, the two
+providers/profiles and the scratch Keycloak realm; the live realm was
+untouched. Its issue branches remain for the owner (squash-merged; the
+tool guard forbids force deletion).
 
 ## Live state (`aj-dev`)
 
-- Console pod `agents-jukebox-console-55b8884687-xs947` runs the M21
-  image above (pod imageID matched the digest).
-- Gateway **OpenShell 0.1.11**; the policy advisor is enabled
-  gateway-wide with `proposal_approval_mode=manual` — settings revision
-  **12** (drift `false → true` took 11 → 12; the second run was
-  `unchanged` at 12).
-- `maasProxy` enabled; `/api/health` and `/api/ready` answer 200.
-
-## What M21 ships
-
-- **The policy advisor is on.** A sandbox can read its policy at
-  `http://policy.local/v1/policy/current` and ask for network access
-  through the API; owners and admins review the pending requests beside
-  the typed allowlist, and nothing is ever auto-approved. The in-sandbox
-  guide file is not installed, and the console says so (#335).
-- **Credential collisions are caught early.** A relayed credential that
-  the harness's platform provider already injects is refused at create
-  with a 400 that names the variable and provider, instead of failing
-  later at sandbox start.
-- **Docs and ADRs match the deployed gateway:** the settings step, the
-  collision guard, the guide absence and the credential-relay rules are
-  recorded in `deployment.md`, `api.md`, `overview.md`, ADR-012 and
-  `lessons.md`; `CHANGELOG.md` has the `[Unreleased]` entries.
-
-## What the W3 live gate proved — and did not
-
-Proved on the deployed image: the `settings` step converges and is
-idempotent (rev 11 → 12, then `unchanged`); `policy.local` answers 200 in
-a console-created sandbox; a plain proposal lands 202 pending; a **denial
-draft** can be approved (host reachable after polling) and rejected
-(chunk gone, host still denied); `tcp`/`tls:skip` proposals answer 400;
-the gateway stays `manual` with no auto path; the Admin copy renders in
-both themes. Every #334 row passed except the documented-alternative
-turn: typed 400 naming the provider, `MY_MAAS_KEY` 201, the pre-existing
-old-image fixture a typed 502 with the remedy, delete+recreate then a
-real turn, and the modal's inline typed 400.
-
-Two live-gate findings followed: one documented, one fixed in the M21
-follow-up branch.
-
-- **#393** — approving an **API-proposal** draft merges an inert rule
-  (no binaries/`any_binary`; `ApproveDraftChunk` carries no payload).
-  Only denial drafts approve today; documented in `deployment.md` and the
-  Administration copy, filed upstream as
-  [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212).
-- **#394** — `ANTHROPIC_API_KEY` was the documented ccbox alternative but
-  was accepted at create (201) and then broke the turn: Claude Code sends
-  it as `x-api-key` over the platform provider's bearer token. **Fixed** on
-  `milestone/m21-followups`: the create guard now refuses it with a
-  harness-specific 400 (`HARNESS_CONSUMED_ENV`); the live row runs on the
-  next deployed image.
-
-**#343** (two relayed credentials with the same env var are accepted;
-only the start backstop catches them) is backlog, not an M21 regression.
-
-## Known limitations and open work
-
-- **Advisor guide files are absent** (#335, upstream #3698 closed
-  `not_planned`; the supervisor's `/etc` is read-only). The API and
-  `policy.local` half works; no configuration installs the guide.
-- **#393** is an open M21-attached bug (above); **#394** is closed, its
-  live row due on the next deployed image; **#343** is the
-  relayed-vs-relayed collision backlog item.
-- **#117** (ompbox tree-sitter grammars) is image-side pre-bake;
-  **#323** (`helm_converge` reports `unchanged` after a failed revision);
-  **#275** (committed-then-500 audit), **#274** (frontend test leak),
-  **#271** (multi-replica tracker), **#135** (usernames/display names)
-  remain backlog.
-- The 158 DB-gated backend tests skip in-container; CI's `postgres:16`
-  job is their evidence.
-
-## Earlier release
-
-0.6.0 was released and deployed 2026-12-02 (`main` `d010411d`, tag
-`v0.6.0`); its history is in `CHANGELOG.md` and git.
+- Console pod runs the M21 image
+  (`quay.io/rh-aiservices-bu/agents-jukebox:milestone-m21-policy-advisor-9577a89@sha256:3c64b6a7…`);
+  gateway **OpenShell 0.1.11**, `maasProxy` enabled, health/ready/auth
+  200.
+- The M32 catalog rows were updated through the admin API (audited):
+  ccbox/qcbox/cxbox on run 4, ompbox on the run-5 grammar image; ocbox
+  unchanged.
+- Nine M32 test agents are stopped and left in place (no deletes):
+  `m32-ccbox-live`, `m32-qcbox-live`, `m32-qcbox-old`, `m32-qcbox-final`,
+  `m32-qcbox-final2`, `m32-cxbox-final`, `m32-ompbox-final`,
+  `m32-ompbox-grammars`, `m32-browser-live`; the two `m32-egress-probe*`
+  sandboxes are stopped.
+- The temporary M32 gateway registration `m32` and its port-forward are
+  session artifacts; the device token expires within hours.
 
 ## Owner actions
 
-M21:
+1. **M32 PR #422:** opened and merged into `dev` by the owner's order;
+   the branch merged `dev` `6cf3395f` and resolved the status/CHANGELOG
+   conflicts. Issue closing follows the PR's `Closes` lines.
+2. **Cleanup:** the M32 test agents and the two egress probes were deleted
+   on the owner's order; the M32 worktrees/branches and the temporary
+   gateway registration/port-forward on the host remain for the owner.
+3. **Browser-row finding (issue #423):** the console URL is not resolvable
+   from a sandbox (`ERR_NAME_NOT_RESOLVED`); browser rows that load the
+   console need a network/DNS policy decision.
+4. **cxbox proxy profile (issue #424):** `install.sh profiles` rewrites
+   only ccbox for the MaaS proxy; a fresh install with `maasProxy` needs
+   the cxbox rewrite.
+5. **Live rows on the final digests:** the ccbox/ompbox rows ran on
+   the run-3 images and qcbox on run 3 after the profile fix; run 4
+   differs only in the embedded contract-check script (no runtime path).
+   Re-running on run 4 is optional; the shipped pins and the live
+   evidence are documented.
 
-1. Milestone #25 has no open issue left (#112, #334, #335 and #394 are
-   closed): close it. #393 stays open, unmilestoned, until upstream
-   [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212)
-   lands (the split is documented); #394's live row is due on the next
-   deployed image.
-2. Cleanup (owner-gated): the leftover `smoke-*`/`new-test` agents from
-   earlier milestones remain; the M21 worktrees/branches and gate agents
-   were deleted by grant. Five merged remote branches still exist:
-   `docs/phase-5-orchestra-readiness`,
-   `docs/phase-5-spikes-desk-research`, `docs/phase-5-adr-017-in-m25`,
-   `docs/phase-5-backlog-into-plan` and `docs/phase-5-node26-and-sweep`.
+## Known limitations and open work
 
-Phase 5:
-
-1. #415 (32.1) and #417 (25.9) need a spec comment; `plan-milestone`
-   writes them when M32 and M25 are planned.
-2. The single-attach storage class of the dev cluster (#401): `aj-dev`
-   offers `ocs-external-storagecluster-ceph-rbd`, the default — RBD,
-   `WaitForFirstConsumer` — beside an Immediate RBD class and a CephFS
-   class, so the mode is a chart setting; the choice stays the owner's.
-3. Whether `omp` runs one issue in batch and exits (#403): yes on the
-   workstation's `omp 19.4.0`, `omp -p` finished a two-tool-call task and
-   exited 0; the ompbox image's own version is still unchecked.
-4. When the orchestra moves to another cluster (#405).
-5. Spike S22, first row: whether the gateway accepts
-   `github-app-installation` (#399) — the installed CLI was not available
-   this session; the real test needs the GitHub Apps of item 29.4.
-6. Item 22.6 (#350): to do from the workstation.
+- **qcbox MaaS** needs the live profile update
+  (`m8-qcbox-qwen-maas` binaries include `/usr/local/bin/node`); the
+  committed YAML and the shared table carry it, so a fresh dev-install
+  imports it. **cxbox MaaS** needs the proxy host in
+  `m8-cxbox-codex-maas`; `install.sh profiles` rewrites only ccbox today,
+  so a fresh install with `maasProxy` still needs the cxbox rewrite
+  (follow-up; the live profile was updated for the row).
+- **Browser rows** that need the console URL are blocked by the sandbox
+  DNS finding above; offline `data:` pages work.
+- **#393** (policy-advisor API proposals approve to an inert rule) and
+  **#343** (relayed-vs-relayed credential collision), **#323**
+  (`helm_converge` after a failed revision), **#275**, **#274**, **#271**
+  and **#135** remain backlog.
+- The 158 DB-gated backend tests skip in-container; CI's `postgres:16`
+  job is their evidence.
 
 ## Agent environment notes
 

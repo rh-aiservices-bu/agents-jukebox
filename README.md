@@ -2,11 +2,11 @@
 
 OpenShift-native console where users log in with Keycloak, create and share
 AI agents, and work with them in the browser. Each agent is an NVIDIA
-OpenShell sandbox running a harness image from the
-[ccbox](https://github.com/guimou/ccbox) family, with its own persistent
-volume, a governed network policy and credentials substituted outside the
-agent's reach. One console image serves the API, the `/term` websocket and
-the SPA.
+OpenShell sandbox running a Jukebox harness image (built in this
+repository; OpenCode still from the ccbox family until #357), with its own
+persistent volume, a governed network policy and credentials substituted
+outside the agent's reach. One console image serves the API, the `/term`
+websocket and the SPA.
 
 ## What it is
 

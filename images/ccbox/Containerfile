@@ -1,0 +1,66 @@
+# images/ccbox/Containerfile — Claude Code harness image (#398, M32).
+#
+# Built FROM the Jukebox harness base (#397) and adds only the Claude Code
+# CLI, its state dir and the state-dir manifest. What the image must
+# provide is docs/architecture/harness-image-contract.md, checked by
+# images/contract-check.sh (stage `harness`).
+#
+# The build context is the REPOSITORY ROOT, and both build arguments are
+# required — no default may hide a wrong base or a drifting version:
+#   docker build -f images/ccbox/Containerfile \
+#     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
+#     --build-arg HARNESS_VERSION=$(cat images/ccbox/version) .
+#
+# Integrity: the release's own versioned manifest.json carries the SHA-256
+# and size of linux-x64/claude; both are verified before the binary is
+# installed. The version guard after install is the backstop: a binary
+# that reports anything but HARNESS_VERSION fails the build.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG HARNESS_VERSION
+RUN test -n "$HARNESS_VERSION"
+
+LABEL org.opencontainers.image.title="agents-jukebox ccbox" \
+      org.opencontainers.image.version="${HARNESS_VERSION}" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# A missing or null manifest field aborts (jq -er), as does a size or
+# checksum mismatch: a changed upstream artifact never ships. The sandbox
+# gets DISABLE_AUTOUPDATER from the base's profile.d; the build sets it so
+# the version probe never checks for an update.
+RUN set -e; \
+    url="https://downloads.claude.ai/claude-code-releases/${HARNESS_VERSION}"; \
+    curl -fsSL -o /tmp/manifest.json "${url}/manifest.json"; \
+    checksum=$(jq -er '.platforms["linux-x64"].checksum' /tmp/manifest.json); \
+    size=$(jq -er '.platforms["linux-x64"].size' /tmp/manifest.json); \
+    curl -fsSL -o /tmp/claude "${url}/linux-x64/claude"; \
+    actual=$(stat -c %s /tmp/claude); \
+    if [ "$actual" != "$size" ]; then \
+      printf 'claude is %s bytes, manifest says %s\n' "$actual" "$size" >&2; \
+      exit 1; \
+    fi; \
+    printf '%s  %s\n' "$checksum" /tmp/claude | sha256sum -c -; \
+    install -m 0755 /tmp/claude /usr/local/bin/claude; \
+    mkdir -p /tmp/build-home; \
+    out=$(HOME=/tmp/build-home DISABLE_AUTOUPDATER=1 claude --version 2>&1); \
+    printf '%s\n' "$out"; \
+    case "$out" in \
+      *"$HARNESS_VERSION"*) ;; \
+      *) echo "claude version mismatch" >&2; exit 1 ;; \
+    esac; \
+    rm -rf /tmp/build-home /tmp/claude /tmp/manifest.json
+
+# Contract entry 3: the state dir 0777 and the exact manifest line. The
+# path equals HARNESS_STATE_DIRS.ccbox in packages/shared; the drift test
+# pins the contract table against it.
+RUN set -e; \
+    mkdir -p /sandbox/.claude; \
+    chmod 0777 /sandbox/.claude; \
+    printf '%s\n' /sandbox/.claude > /etc/codebox/sandbox-state-dirs; \
+    chmod 0644 /etc/codebox/sandbox-state-dirs
+
+# The harness key the contract check and the terminal bridge expect.
+ENV JUKEBOX_HARNESS=ccbox
+
+# No USER, WORKDIR or CMD: OpenShell runs the container as an arbitrary
+# non-root uid and the console starts the CLI in the mounted /sandbox/home.

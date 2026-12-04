@@ -17,6 +17,7 @@ task needs, don't guess.
 | [`docs/project/plans/phase-5.md`](docs/project/plans/phase-5.md) | Phase 5 plan, M22–M33 — revised with the owner on 2026-12-03 (decisions recorded), mirrored to GitHub (milestones and issues); pipelines agreed per milestone |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
+| [`docs/architecture/harness-image-contract.md`](docs/architecture/harness-image-contract.md) | What a harness image must guarantee the console and terminal bridge; read before changing `images/` or a harness pin |
 | [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
@@ -38,13 +39,13 @@ task needs, don't guess.
    upgrade, requires the Keycloak session; backend to gateway uses the
    service credential.
 5. One catalog entry per harness key, always digest-pinned
-   (`<registry>/<repo>:<tag>@sha256:<digest>`, e.g.
-   `quay.io/guimou/ccbox:2.1.303-1@sha256:<digest>`); never bundle
-   harnesses into one image. Two keys may share an image; the registry
-   is an administrator's choice — the shipped defaults come from
-   `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
-   GitHub repo for now). A catalog image change is security-sensitive:
-   it is audited (#194) and never shipped unpinned.
+   (`<registry>/<repo>:<tag>@sha256:<digest>`); never bundle harnesses
+   into one image. Two keys may share an image; the registry is an
+   administrator's choice. The shipped defaults for ccbox, qcbox, cxbox
+   and ompbox are built in this repository (`images/<key>`, published to
+   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox still
+   uses `quay.io/guimou/ocbox` until #357. A catalog image change is
+   security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected
    ConfigMap/Secret mounts for sandboxes — do not add them. This invariant

@@ -1,7 +1,7 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
 id: m8-cxbox-codex-maas
 display_name: cxbox Codex via RHOAI MaaS
-description: Codex CLI inside quay.io/guimou/cxbox calling the RHOAI MaaS OpenAI-compatible gateway
+description: Codex CLI inside the Jukebox cxbox image calling the RHOAI MaaS OpenAI-compatible gateway
 category: inference
 inference_capable: true
 credentials:

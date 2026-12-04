@@ -98,11 +98,13 @@ export interface HarnessRuntimeConfig {
 }
 
 // D8 five-entry catalog (ratified Decision 2026-10-13), pins updated for
-// #68 (invariant 5: `tag@sha256` manifest-list digest, not a bare tag).
+// #68 (invariant 5: `tag@sha256` digest, not a bare tag). The four coding
+// harnesses are built in this repository (#398); ocbox keeps the owner's
+// image until #357.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessRuntimeConfig> = {
   ccbox: {
     image:
-      'quay.io/guimou/ccbox:2.1.303-1@sha256:ece8da7e84dac5c2a91941633ae2c78de56d2a03a5f86c6602b054c56fa51b34',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b',
     cpu: '2',
     memory: '4Gi',
   },
@@ -114,19 +116,19 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessRuntimeConfig> = {
   },
   qcbox: {
     image:
-      'quay.io/guimou/qcbox:0.25.3-1@sha256:fd20e896b2b4e2904bc190825670b68cbfff58652f4a6f0611956fe191762319',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912',
     cpu: '2',
     memory: '4Gi',
   },
   cxbox: {
     image:
-      'quay.io/guimou/cxbox:0.163.0-1@sha256:ccb605df68cc76f0edfb6fe2e28ff33e81f7083ba32aab9e824eabb4c7c3101b',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061',
     cpu: '2',
     memory: '4Gi',
   },
   ompbox: {
     image:
-      'quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c93a57ae67a9415e83f47a4a99c5be991e999387fc22d8f327a7692f60',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284',
     cpu: '2',
     memory: '4Gi',
   },

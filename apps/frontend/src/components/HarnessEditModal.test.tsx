@@ -17,7 +17,7 @@ function renderModal(
   return { onSaved, onClose };
 }
 
-const CREATED_PIN = `quay.io/guimou/ompbox:1@sha256:${'b'.repeat(64)}`;
+const CREATED_PIN = `quay.io/example/ompbox:1@sha256:${'b'.repeat(64)}`;
 
 function fillValidCreateForm(): void {
   fireEvent.change(screen.getByLabelText('Image', { exact: false }), {
@@ -65,7 +65,7 @@ describe('HarnessEditModal', () => {
     const mock = stubApi({});
     const { onSaved } = renderModal();
     fireEvent.change(screen.getByLabelText('Image', { exact: false }), {
-      target: { value: 'quay.io/guimou/ccbox:latest' },
+      target: { value: 'quay.io/example/ccbox:latest' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(
@@ -137,7 +137,7 @@ describe('HarnessEditModal', () => {
   });
 
   it('an image change clears the prefilled tag/digest (the pin-bump body sends nulls)', async () => {
-    const newImage = `quay.io/guimou/ccbox:2.0.0@sha256:${'b'.repeat(64)}`;
+    const newImage = `quay.io/example/ccbox:2.0.0@sha256:${'b'.repeat(64)}`;
     const mock = stubApi({
       'PUT /api/admin/harnesses/ccbox': { status: 200, body: makeHarnessEntry() },
     });

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { HARNESS_IMAGE_PATTERN, HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -16,11 +16,9 @@ import {
 } from '../config.js';
 
 // Invariant 5 (AGENTS.md): one image per harness, pinned by digest.
-const PINNED_IMAGE_PATTERN = /^quay\.io\/guimou\/(cc|oc|qc|cx|omp)box:[\w.-]+@sha256:[0-9a-f]{64}$/;
-
 describe('DEFAULT_HARNESS_CATALOG images (invariant 5)', () => {
   it.each(HARNESS_NAMES)('pins %s by tag@digest', (harness: Harness) => {
-    expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(PINNED_IMAGE_PATTERN);
+    expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(HARNESS_IMAGE_PATTERN);
   });
 });
 

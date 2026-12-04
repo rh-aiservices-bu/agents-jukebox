@@ -399,8 +399,9 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `claude` now installs to `/usr/local/bin` (workstation keeps a
   `~/.local/bin/claude` symlink) and omp natives extract to
   `/usr/local/lib/omp/natives` (`PI_NATIVES_DIR`), both readable by any
-  uid. The user owns `guimou/ccbox`; it stays a base/example image, not
-  the project's own catalog.
+  uid. The ccbox images were the recipe until #398; the four coding
+  harnesses are now built in this repository and ocbox still comes from
+  the owner's image until #357.
 - Per-harness firewall allowlists exist in ccbox
   (`firewall-domains-<harness>.txt`); they are the natural egress
   baseline per harness.
@@ -515,9 +516,11 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   two profiles' `env_vars` instead of aliasing in the template.
 - **A node-script CLI connects as the node executable, not its own
   wrapper path (#70, spike S-C).** qwen's `/usr/local/bin/qwen` is a
-  node script; the process that opens the egress socket is
-  `/usr/bin/node-24`, so the profile's `binaries` allowlist must list
-  the node executable itself, not just the script path.
+  node script; the process that opens the egress socket is the node
+  interpreter, so the profile's `binaries` allowlist must list the
+  interpreter itself, not just the script path. It was `/usr/bin/node-24`
+  with the Stream package; the #398 tarball makes the real path
+  `/usr/local/bin/node`, so both are listed (below).
 - **codex ignores `OPENAI_BASE_URL` entirely (#70, spike S-C).** It
   still dials `wss://api.openai.com` regardless of env; it must be
   pointed at MaaS via `-c model_provider=…` flags (or a seeded
@@ -537,6 +540,145 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - **qwen's `--allowed-tools` swallows a following positional argument
   (#70, spike S-C).** It is an array-valued flag; the prompt must be
   given before `--allowed-tools`, not after.
+
+### Jukebox-built harness images (#398, 2026-12-04)
+
+- The first Jukebox-built harness images were published by
+  `harness-images.yml` run 47362790774 on base `stream10-2`. The
+  contract check passed on all four as uid 1000790000 — entries 1–9
+  plus `browser_absent` — so the arbitrary-uid, `HOME`, tmux, profile.d,
+  tools, no-token, node/npm and state-dir guarantees are satisfied by the
+  built images themselves. That run's Node was Stream's 24.22.3, which
+  segfaulted qwen; the Node 24.18.0 pin below rebuilt base `stream10-3`
+  as run 47368112129, and the final rebuild (commit E included) is run
+  47372660738 on base `stream10-4`; both passed the same contract.
+- Exact catalog pins from the final rebuild (run 47372660738):
+  - ccbox `2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+  - qcbox `0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+  - cxbox `0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+  - ompbox `18.12.2-4@sha256:8528a01e8af2aee0336633f3924a41f72dc54f49e382168564547a06a102cfff`
+- The live rows ran on the run-3 images; run 4 differs only in the
+  embedded contract-check script (no runtime path), and the qcbox MaaS
+  row was re-proven after the profile gained `/usr/local/bin/node`.
+- The `node_npm` entry proved the base contract on the first images:
+  `/usr/bin/node` resolved into the Node 24 runtime, npm's global
+  prefix/root are `/usr/local` and `/usr/local/lib/node_modules`, and
+  pnpm is 9.15.9. The `harness` entry proves
+  `/usr/local/bin/{claude,qwen,codex,omp}` and a `--version` containing
+  the pinned version for each.
+- The `no_token` entry passed with the assignment-shaped filesystem
+  marker. The released Claude Code 2.1.303 and Oh My Pi 18.12.2 binaries
+  contain the bare npm config key (1 and 3 occurrences, measured) and
+  zero `_authToken` followed by `=` or `:`; the bare-string match would
+  have failed both images.
+- **The 0.1.11 exec shell is `/usr/bin/bash`, not `/bin/bash` (#398,
+  2026-12-04).** An egress-preflight policy whose `binaries` list named
+  only `/bin/bash` denied the allowed host: `example.com:443`
+  `Permission denied` while `policy.local` answered `POLICY_LOCAL`. With
+  both `- { path: /bin/bash }` and `- { path: /usr/bin/bash }` the probe
+  printed `CONNECTED` and `POLICY_LOCAL`, and the supervisor log had no
+  `panicked` line. Always list both paths in a preflight policy
+  (`deployment.md` § Sandbox egress).
+- **Node minor compatibility broke qwen 0.25.3 (#398, 2026-12-04).**
+  qwen 0.25.3's TUI segfaults (status 139) on Node v24.22.3 and runs on
+  Node v24.18.0; the owner's image reports `node -v` = v24.18.0 and the
+  same qwen version works there. Stream's floating `nodejs24` package
+  resolved to 24.22.3 in `stream10-2`, so the harness base pins Node
+  24.18.0 from the checksum-verified official tarball
+  (`images/base/Containerfile`, `ARG NODE_VERSION`, sha256
+  `55aa7153…`), and the contract asserts `node --version` is exactly
+  v24.18.0 with both `/usr/bin/node` and `/usr/bin/node-24` resolving to
+  `/usr/local/bin/node`.
+- **The Node tarball changes the egress process real path (#398,
+  2026-12-04).** The supervisor matches the process's real executable,
+  not the `/usr/bin/node-24` symlink: on the run-3 qcbox image the MaaS
+  call failed with `API Error: Connection error` (`cause: connect EACCES
+  198.18.0.4:443 - Local (0.0.0.0:0)`) until the qcbox profile listed
+  `/usr/local/bin/node`. The shared `HARNESS_BINARIES.qcbox` and
+  `qcbox-qwen.yaml` now name both `/usr/bin/node-24` and
+  `/usr/local/bin/node`; the drift test pins the equality and the egress
+  preflight passes.
+
+### ompbox tree-sitter grammars (#117, 2026-12-04)
+
+- The grammar directory is derived, not configurable: omp installs into
+  `<PI_NATIVES_DIR>/grammars` (confirmed with the addon's
+  `__ompSetGrammarDir`), and the lazy first-use download writes there; a
+  root-owned `a+rX,go-w` natives tree makes that download fail softly
+  and retry every few minutes.
+- The addon's `wasmGrammarFor({lang})` returns
+  `{language,release,file,size,sha256,installed}` for the downloadable
+  languages and `null` for the embedded ones (`typescript`, `python`,
+  `bash`, `yaml` in 18.12.2). `installed` is **not** a content check: a
+  same-size corrupted file still reports `true`, so the contract
+  re-hashes every file instead of trusting it.
+- `stencil-hq/wasm-grammars` release `v1` has **39** grammars (not 40)
+  plus `manifest.json`; the manifest's `size` and `sha256` describe the
+  **decompressed `.wasm`**, not the `.zst` asset — decompress first,
+  then verify. The 39 decompressed files total **84,091,954 bytes**
+  (~80.2 MiB); a local fetch + verify took ~7 s.
+- The addon path varies by release: 18.12.2 extracts to
+  `<PI_NATIVES_DIR>/18.12.2/pi_natives.linux-x64-modern.node`, 19.4.0
+  nests it under `embedded-<hash>/`; always
+  `find -name 'pi_natives.*.node'`, never a fixed path.
+- Node 24.18.0 has `zlib.zstdDecompressSync`, so the build needs no
+  extra tooling; `GRAMMARS_RELEASE` (default `v1`) is a checked build
+  input — all 39 addon specs and the manifest's top-level `release` must
+  equal it, and any mismatch fails the build rather than falling back to
+  a runtime download.
+- The grammar-carrying ompbox image was built by `harness-images.yml`
+  run 47378143726; the contract check passed including `PASS grammars`.
+  Its pin is
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
+  (`DEFAULT_HARNESS_CATALOG.ompbox`).
+
+### cxbox and the MaaS proxy profile (#398, 2026-12-04)
+
+- Codex reaches MaaS through the translating proxy (`JUKEBOX_ANTHROPIC_BASE_URL`
+  is the proxy Route, `wire_api=responses`), but the live
+  `m8-cxbox-codex-maas` profile's endpoints listed only the MaaS host. The
+  first cxbox live row failed with `Connection failed: error sending request`
+  and retried; adding the proxy host
+  (`agents-jukebox-maas-proxy-aj-dev.apps.cluster-98hl9.dyn.redhatworkshops.io`,
+  port 443, path `/maas/v1/**`, enforce) to the profile made a new cxbox agent
+  answer `M32-CXBOX-OK2` in 2 s. `install.sh profiles` rewrites only the ccbox
+  profile for the proxy (#230); the cxbox profile needs the same treatment on
+  a fresh install (follow-up, not an image defect).
+- The cxbox TUI's prompt paste needs a second Enter (review-and-send), like
+  Claude's; the answer appears as `• M32-CXBOX-OK2 Worked for 2s`.
+
+### ompbox browser variant (#415, 2026-12-04)
+
+- **Browser tooling belongs under `/usr/local`, not `/opt`.** The sandbox
+  filesystem policy is an allowlist: `/usr` is read-only-granted, `/opt`
+  is not granted at all (Landlock deny-by-default). A Playwright prefix
+  under `/opt/jukebox-browser` would pass the CI `docker run` contract
+  check but EACCES in a real sandbox; the variant uses
+  `/usr/local/lib/jukebox-browser`. This was a spec/code contradiction
+  resolved conservatively (no policy change).
+- **Playwright 1.65.2 does not read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`.**
+  The smoke script passes `executablePath` explicitly; the image exposes
+  `CHROMIUM_PATH=/usr/bin/chromium-browser`. EPEL 10's
+  `chromium-158.0.8127.88` owns `/usr/bin/chromium-browser`;
+  `dejavu-sans-fonts` is BaseOS, not AppStream.
+- The offline `data:` smoke passes as the sandbox uid (a 7222-byte PNG,
+  signature `89 50 4e 47 0d 0a 1a 0a`); the contract check PASSes
+  `browser_chromium`, `browser_playwright`, `browser_env` and
+  `browser_smoke`.
+- **The sandbox cannot resolve the console Route (or example.com).**
+  Loading `https://agents-jukebox-aj-dev.apps.cluster-98hl9.dyn.redhatworkshops.io/`
+  from the browser variant fails `net::ERR_NAME_NOT_RESOLVED`, and
+  `getent hosts example.com` returns nothing inside the sandbox. The
+  browser can render allowed pages, but a browser row that loads the
+  console URL needs a DNS/network-policy decision on `aj-dev`; this is a
+  platform finding, not an image defect. The offline row is the
+  milestone's acceptance evidence.
+- The variant is a tag of the plain ompbox repository
+  (`<version>-<run>-browser`), built BY the workflow from the digest the
+  plain ompbox job published in the same run. Run 47382327891 produced
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-6-browser@sha256:89121c32846bca6882eabb09c11b5609554ab2feda7aeae3852e80d63799d414`
+  (plain run-6 ompbox `18.12.2-6@sha256:e86939c0…`). The plain ompbox
+  remains the compiled catalog default; an admin PUT selects the variant.
 
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 

@@ -34,7 +34,7 @@ afterEach(() => {
 
 function harnessCatalogFixture(): Record<string, HarnessRuntimeConfig> {
   const entry: HarnessRuntimeConfig = {
-    image: `quay.io/guimou/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
+    image: `quay.io/example/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
     cpu: '2',
     memory: '4Gi',
   };

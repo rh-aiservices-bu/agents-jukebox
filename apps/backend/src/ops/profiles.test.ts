@@ -102,7 +102,7 @@ const CCBOX_MAAS_YAML = {
   id: 'm8-ccbox-claude-maas',
   display_name: 'ccbox Claude Code via RHOAI MaaS',
   description:
-    'Claude Code CLI inside quay.io/guimou/ccbox calling the RHOAI MaaS OpenAI-compatible gateway',
+    'Claude Code CLI inside the Jukebox ccbox image calling the RHOAI MaaS OpenAI-compatible gateway',
   category: 'inference',
   inference_capable: true,
   credentials: [
@@ -138,7 +138,7 @@ const CCBOX_MAAS_EXPECTED = {
   id: 'm8-ccbox-claude-maas',
   displayName: 'ccbox Claude Code via RHOAI MaaS',
   description:
-    'Claude Code CLI inside quay.io/guimou/ccbox calling the RHOAI MaaS OpenAI-compatible gateway',
+    'Claude Code CLI inside the Jukebox ccbox image calling the RHOAI MaaS OpenAI-compatible gateway',
   category: ProviderProfileCategory.INFERENCE,
   credentials: [
     {
