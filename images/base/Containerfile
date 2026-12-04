@@ -1,0 +1,122 @@
+# agents-jukebox harness base image (#397, M32) — CentOS Stream 10.
+#
+# Every Jukebox harness image builds FROM this base and adds only its own
+# CLI, state dirs and manifest. What the base must provide, and the console
+# code that relies on each guarantee, is written down in
+# docs/architecture/harness-image-contract.md and checked by
+# images/contract-check.sh (stage `base`).
+#
+# The build context is the REPOSITORY ROOT, because the contract script is
+# copied from images/:
+#   docker build -f images/base/Containerfile .
+#
+# BASE_IMAGE is an overridable argument so a UBI 10 / RHEL 10 variant needs
+# no rewrite: --build-arg BASE_IMAGE=<ref>. The default is pinned to the
+# Stream 10 OCI index digest (amd64 member verified 2026-12-04).
+#
+# Install-only: no `dnf upgrade`. The digest pin plus this file is the
+# reproducibility guarantee; upgrading packages at build time would make
+# the same digest produce a different image.
+ARG BASE_IMAGE=quay.io/centos/centos:stream10@sha256:abf577fce5826c48210096f341287db694188426dcc0f8b68a02d0d96b936d33
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="agents-jukebox harness base" \
+      org.opencontainers.image.description="CentOS Stream 10 base for agents-jukebox harness images: tmux, Node 24, git and the common development tools" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# NPM_CONFIG_PREFIX: Stream's npm defaults to /usr, but HARNESS_BINARIES
+# and the provider profiles assume /usr/local/lib/node_modules. LANG: the
+# UTF-8 locale the terminal checks for.
+ENV LANG=C.UTF-8 \
+    NPM_CONFIG_PREFIX=/usr/local
+
+# One transaction for the BaseOS + AppStream set; EPEL is bootstrapped
+# separately because ripgrep lives there (the only EPEL package in the
+# base). The epel-release RPM is downloaded from the versioned path and
+# verified against a pinned sha256, so a changed or missing RPM fails the
+# build. Classification of every package: images/README.md.
+RUN dnf -y --setopt=install_weak_deps=False install \
+      ca-certificates \
+      curl \
+      file \
+      findutils \
+      glibc-langpack-en \
+      gzip \
+      jq \
+      less \
+      make \
+      procps-ng \
+      python3 \
+      tar \
+      tmux \
+      unzip \
+      which \
+      xz \
+      gcc \
+      gcc-c++ \
+      git \
+      nodejs24 \
+      nodejs24-npm \
+      python3-pip \
+    && curl -fsSL -o /tmp/epel-release.rpm \
+      https://dl.fedoraproject.org/pub/epel/10/Everything/x86_64/Packages/e/epel-release-10-9.el10_3.noarch.rpm \
+    && echo "f567aa5c3cde55f579ba5c41c79df97da692a391efddd14b123a4eec0824fbc0  /tmp/epel-release.rpm" \
+      | sha256sum -c - \
+    && dnf -y --setopt=install_weak_deps=False install /tmp/epel-release.rpm \
+    && rm -f /tmp/epel-release.rpm \
+    && dnf -y --setopt=install_weak_deps=False install ripgrep \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# nodejs24 ships only /usr/bin/node-24 and nodejs24-npm only
+# /usr/bin/npm-24; the console contract names `node`, `npm` and
+# /usr/bin/node-24 (HARNESS_BINARIES), so add the stable symlinks. Both
+# HARNESS_BINARIES curl paths must exist too — Stream ships curl only
+# under /usr/bin.
+RUN ln -sfn "$(command -v node-24)" /usr/bin/node \
+    && ln -sfn "$(command -v npm-24)" /usr/bin/npm \
+    && ln -sfn /usr/bin/curl /usr/local/bin/curl \
+    && npm install -g \
+      pnpm@9.15.9 \
+      typescript@7.0.2 \
+      typescript-language-server@6.1.0 \
+      yaml-language-server@2.0.0 \
+      bash-language-server@5.8.1 \
+      pyright@1.1.414 \
+    && npm cache clean --force \
+    && rm -rf /root/.npm /root/.cache
+
+# Image-owned sandbox layout (contract entries 3, 6 and 7):
+# - /sandbox is the image's own directory, never the agent mount (that is
+#   /sandbox/home, created by the driver). Root-owned 0755; the
+#   per-sandbox read_write grant is what makes it writable.
+# - omp and Qwen defaults pin "no update checks" and disable Qwen's own
+#   nested sandbox.
+# - the profile.d file restores what OpenShell exec sessions drop
+#   (lessons.md:105-110); `:=` lets an injected value win. Five vars,
+#   guarded by OPENSHELL_SANDBOX, so a non-sandbox use is untouched.
+RUN set -e; \
+    mkdir -p /sandbox /etc/codebox /etc/qwen-code; \
+    chmod 0755 /sandbox; \
+    printf 'startup:\n  checkUpdate: false\n' > /etc/codebox/omp-config.yml; \
+    printf '%s\n' '{"general":{"enableAutoUpdate":false},"tools":{"sandbox":false}}' \
+      > /etc/qwen-code/settings.json; \
+    printf '%s\n' \
+      'if [ -n "${OPENSHELL_SANDBOX:-}" ]; then' \
+      '  : "${DISABLE_AUTOUPDATER:=1}"; export DISABLE_AUTOUPDATER' \
+      '  : "${OPENCODE_DISABLE_AUTOUPDATE:=1}"; export OPENCODE_DISABLE_AUTOUPDATE' \
+      '  : "${PI_CONFIG_FILES:=/etc/codebox/omp-config.yml}"; export PI_CONFIG_FILES' \
+      '  : "${PI_NATIVES_DIR:=/usr/local/lib/omp/natives}"; export PI_NATIVES_DIR' \
+      '  : "${CLAUDE_CONFIG_DIR:=${HOME}/.claude}"; export CLAUDE_CONFIG_DIR' \
+      'fi' \
+      > /etc/profile.d/zz-codebox-openshell.sh; \
+    chmod 0644 /etc/profile.d/zz-codebox-openshell.sh
+
+# The executable contract (#397) — last, so editing it never invalidates
+# the package and npm layers above.
+COPY images/contract-check.sh /usr/local/bin/contract-check.sh
+RUN chmod 0755 /usr/local/bin/contract-check.sh
+
+# No WORKDIR and no CMD: the console starts a shell in the mounted
+# /sandbox/home with its own command, and no USER — OpenShell runs the
+# container as an arbitrary non-root uid either way.

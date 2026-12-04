@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(images): a written harness image contract, a CentOS Stream 10 base
+  image built from a digest-pinned `BASE_IMAGE`, the stage-aware
+  `images/contract-check.sh` and the harness-images workflow that
+  publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` with
+  the `tag@sha256:<digest>` pin in the job summary (#397, M32). No catalog
+  pin changes: the five harnesses keep their current images until
+  #398/#357.
 - docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
   the code for offerings and delegated identity; item 25.8 (#371), in
   M33, now adds skill delivery and first-task semantics to it. The M25

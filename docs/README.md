@@ -7,6 +7,7 @@ harmful — prune it.
 | Artifact | Question it answers | Where |
 |---|---|---|
 | Architecture overview | How does the system work? | [`architecture/overview.md`](architecture/overview.md) |
+| Harness image contract | What must any harness image provide, and how is it checked? | [`architecture/harness-image-contract.md`](architecture/harness-image-contract.md) |
 | Target architecture (north star) | Where is the system going? | [`architecture/target-architecture.md`](architecture/target-architecture.md) — proposed direction, not shipped behaviour |
 | Console API | Which agent routes exist, who may call them, what they answer? | [`architecture/api.md`](architecture/api.md) |
 | Decision records | Why is it this way? | [`architecture/adrs/`](architecture/adrs/) |
