@@ -52,6 +52,7 @@ on:
           - all
           - base
           - ccbox
+          - ocbox
           - qcbox
           - cxbox
           - ompbox
@@ -104,8 +105,8 @@ jobs:
           # The matrix carries the harness keys without a dependent
           # variant. ompbox has its own job (#415) because a matrix leg
           # cannot export the per-key digest the browser variant must
-          # extend; ocbox is #357.
-          fixed="ccbox qcbox cxbox"
+          # extend; ocbox has no dependent variant.
+          fixed="ccbox ocbox qcbox cxbox"
           selected=()
           ompbox=false
           browser=false
@@ -138,7 +139,7 @@ jobs:
               fi
               ;;
             all)
-              for key in ccbox qcbox cxbox ompbox; do
+              for key in ccbox ocbox qcbox cxbox ompbox; do
                 if [ ! -f "images/$key/Containerfile" ]; then
                   echo "::error::harness=all but images/$key/Containerfile is missing"
                   exit 1
@@ -148,13 +149,13 @@ jobs:
                 echo "::error::harness=all but images/browser/Containerfile or images/browser/playwright-smoke.cjs is missing"
                 exit 1
               fi
-              selected=(ccbox qcbox cxbox)
+              selected=(ccbox ocbox qcbox cxbox)
               ompbox=true
               browser=true
               ;;
             base)
               ;;
-            ccbox | qcbox | cxbox)
+            ccbox | ocbox | qcbox | cxbox)
               if [ ! -f "images/$harness/Containerfile" ]; then
                 echo "::error::harness=$harness but images/$harness/Containerfile is missing"
                 exit 1
@@ -177,7 +178,7 @@ jobs:
               browser=true
               ;;
             *)
-              echo "::error::unknown harness input '$harness' (expected auto, all, base, ccbox, qcbox, cxbox, ompbox or ompbox-browser)"
+              echo "::error::unknown harness input '$harness' (expected auto, all, base, ccbox, ocbox, qcbox, cxbox, ompbox or ompbox-browser)"
               exit 1
               ;;
           esac

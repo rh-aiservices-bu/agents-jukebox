@@ -1,16 +1,18 @@
 # images/ — Jukebox-built harness images
 
 The images the console runs its agents in are built here and published to
-`quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` (#397, M32). The
-four coding harnesses build here as of #398; the ocbox image arrives
-with #357, and #415 publishes the ompbox browser variant. What an image
-must provide, and the console code that relies on it, is the
+`quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` (#397, M32). All
+five harnesses build here: the four coding harnesses as of #398 and ocbox
+with #357 (terminal parity first; the session host follows). #415
+publishes the ompbox browser variant. What an image must provide, and the
+console code that relies on it, is the
 [harness image contract](../docs/architecture/harness-image-contract.md);
 the executable form is [`contract-check.sh`](contract-check.sh).
 
 The catalog pins the four coding harness images to the
 `tag@sha256:<digest>` references built here (#398); ocbox still comes
-from the owner's `quay.io/guimou/ocbox` until #357. The pins live in
+from the owner's `quay.io/guimou/ocbox` until #357 pins the image built
+here. The pins live in
 `DEFAULT_HARNESS_CATALOG` (`apps/backend/src/config.ts`); this directory
 alone changes no catalog entry.
 
@@ -21,8 +23,8 @@ images/
   base/Containerfile   shared CentOS Stream 10 base — published as .../base
   contract-check.sh    stage-aware contract check, copied into every image
   README.md            this file
-  <key>/Containerfile  one per harness image: ccbox, qcbox, cxbox and
-                       ompbox today (#398); ocbox arrives with #357
+  <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox
+                       and ompbox today (#398, #357)
   <key>/version        the pinned harness version (tag input default)
   ompbox/prebake-grammars.mjs
                        omp tree-sitter grammar pre-bake, deleted by its
@@ -40,6 +42,7 @@ images/
 | Key | CLI (`HARNESS_CLI`) | Version (`version`) | Install source / integrity | State dir (`HARNESS_STATE_DIRS`) |
 |---|---|---|---|---|
 | ccbox | `claude` | 2.1.303 | Claude Code release; the versioned `manifest.json` SHA-256 and size are verified before install | `/sandbox/.claude` |
+| ocbox | `opencode` | 1.19.3 | npm registry SRI — `opencode-ai@<version>` | `/sandbox/.config/opencode`, `/sandbox/.local/share/opencode`, `/sandbox/.local/state/opencode`, `/sandbox/.cache/opencode` |
 | qcbox | `qwen` | 0.25.3 | npm registry SRI — `@qwen-code/qwen-code@<version>` | `/sandbox/.qwen` |
 | cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>` | `/sandbox/.codex` |
 | ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
@@ -120,10 +123,11 @@ manifest-list digest.
 
 The workflow `.github/workflows/harness-images.yml` is one workflow with a
 `workflow_dispatch` input: `harness` (`auto`, `all`, `base`, one key or
-`ompbox-browser`; `auto` builds every harness directory that exists) and
-an optional `version` override (defaults to `images/<key>/version`). The
-base always builds. The matrix builds ccbox, qcbox and cxbox; ompbox has
-its own job because its pushed digest is the browser variant's
+`ompbox-browser`; `auto` builds every key in `fixed` that has a
+directory) and an optional `version` override (defaults to
+`images/<key>/version`). The
+base always builds. The matrix builds ccbox, ocbox, qcbox and cxbox;
+ompbox has its own job because its pushed digest is the browser variant's
 `BASE_IMAGE`, and any ompbox build (`auto`, `all`, `ompbox` or
 `ompbox-browser`) builds the pair: the plain image, then its
 `<plain tag>-browser` tag FROM the digest the same run published. Every
@@ -194,7 +198,7 @@ pins the resulting bits.
 
 ## Adding a harness
 
-A harness image is one directory and no workflow change:
+A harness image is one directory plus its workflow entry:
 
 1. `images/<key>/version` — the pinned version the workflow tags with
    (required: the plan job fails without it);
@@ -205,10 +209,13 @@ A harness image is one directory and no workflow change:
    `ENV JUKEBOX_HARNESS=<key>`;
 3. pre-create each `HARNESS_STATE_DIRS` path at 0777 and write the exact
    paths to `/etc/codebox/sandbox-state-dirs` (the contract entry 3);
-4. run `contract-check.sh harness` as uid 1000790000 — it must pass.
+4. add the key to `.github/workflows/harness-images.yml`: the dispatch
+   `options`, the `fixed` matrix list, the `all` required-file list and
+   selection, the per-key case arm, and the unknown-input message;
+5. run `contract-check.sh harness` as uid 1000790000 — it must pass.
 
-`auto` picks the directory up on the next run. Adding a harness key also
-means adding it to `HARNESS_NAMES`, `HARNESS_CLI`, `HARNESS_STATE_DIRS`
+`auto` builds every key in `fixed` that has a directory. Adding a harness
+key also means adding it to `HARNESS_NAMES`, `HARNESS_CLI`, `HARNESS_STATE_DIRS`
 and `HARNESS_BINARIES` in `packages/shared` and to the table in
 `contract-check.sh`; the drift test fails until the two sides agree.
 

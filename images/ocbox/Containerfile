@@ -1,0 +1,74 @@
+# images/ocbox/Containerfile — OpenCode harness image (#357, M23).
+#
+# Built FROM the Jukebox harness base (#397) and adds only the OpenCode
+# CLI, its four state dirs and the state-dir manifest. What the image must
+# provide is docs/architecture/harness-image-contract.md, checked by
+# images/contract-check.sh (stage `harness`).
+#
+# The build context is the REPOSITORY ROOT, and both build arguments are
+# required — no default may hide a wrong base or a drifting version:
+#   docker build -f images/ocbox/Containerfile \
+#     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
+#     --build-arg HARNESS_VERSION=$(cat images/ocbox/version) .
+#
+# Integrity: the npm registry's own SRI (the integrity that `npm install`
+# verifies against the registry metadata) is the provenance of the
+# package; the exact version is in the install spec. The version guard
+# after install is the backstop: a CLI that reports anything but
+# HARNESS_VERSION fails the build.
+#
+# This is the terminal-parity build: it carries no session host. The M23
+# phase-2 layer copies `/usr/local/bin/jukebox-session-host` from the
+# digest-pinned #352 OCI image and verifies its SHA-256 (D-G).
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG HARNESS_VERSION
+RUN test -n "$HARNESS_VERSION"
+
+LABEL org.opencontainers.image.title="agents-jukebox ocbox" \
+      org.opencontainers.image.version="${HARNESS_VERSION}" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# NPM_CONFIG_PREFIX=/usr/local is inherited from the base, so the package
+# lands under /usr/local/lib/node_modules/opencode-ai and the bin at
+# /usr/local/bin/opencode — the paths HARNESS_BINARIES and the MaaS
+# provider profile name. npm's cache is build debris, not image content.
+RUN set -e; \
+    npm install -g --no-audit --no-fund "opencode-ai@${HARNESS_VERSION}"; \
+    npm cache clean --force; \
+    rm -rf /root/.npm /root/.cache; \
+    chmod -R a+rX /usr/local/lib/node_modules/opencode-ai; \
+    mkdir -p /tmp/build-home; \
+    out=$(HOME=/tmp/build-home opencode --version 2>&1); \
+    printf '%s\n' "$out"; \
+    case "$out" in \
+      *"$HARNESS_VERSION"*) ;; \
+      *) echo "opencode version mismatch" >&2; exit 1 ;; \
+    esac; \
+    HOME=/tmp/build-home opencode acp --help >/dev/null; \
+    rm -rf /tmp/build-home
+
+# Contract entry 3: the four state dirs at 0777 and the exact manifest
+# lines. The paths equal HARNESS_STATE_DIRS.ocbox in packages/shared; the
+# drift test pins the contract table against it.
+RUN set -e; \
+    for dir in \
+      /sandbox/.config/opencode \
+      /sandbox/.local/share/opencode \
+      /sandbox/.local/state/opencode \
+      /sandbox/.cache/opencode; do \
+      mkdir -p "$dir"; \
+      chmod 0777 "$dir"; \
+    done; \
+    printf '%s\n' \
+      /sandbox/.config/opencode \
+      /sandbox/.local/share/opencode \
+      /sandbox/.local/state/opencode \
+      /sandbox/.cache/opencode > /etc/codebox/sandbox-state-dirs; \
+    chmod 0644 /etc/codebox/sandbox-state-dirs
+
+# The harness key the contract check and the terminal bridge expect.
+ENV JUKEBOX_HARNESS=ocbox
+
+# No USER, WORKDIR or CMD: OpenShell runs the container as an arbitrary
+# non-root uid and the console starts the CLI in the mounted /sandbox/home.
