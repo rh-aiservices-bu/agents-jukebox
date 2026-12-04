@@ -138,6 +138,12 @@ function errorDiagnostic(result: { diagnostics: { severity: string }[] }): boole
  * Any failure leaves the old key row untouched and aborts the create; the
  * caller maps it to the runtime's typed 502. The secret is released in
  * `finally`.
+ *
+ * Gateway request ids (#145, 1000 per caller per 24 h): a first create makes
+ * one import and one create (2 mutations); a recreate makes one profile
+ * update, one provider delete and one create (3 mutations); a start with the
+ * same generation makes none. A first create that collides with a leftover
+ * provider adds one delete. Reads (`listPlatformProfiles`) are not mutations.
  */
 export async function ensureChannelCredential(
   deps: EnsureChannelCredentialDeps,
