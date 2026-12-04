@@ -599,6 +599,39 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `/usr/local/bin/node`; the drift test pins the equality and the egress
   preflight passes.
 
+### ompbox tree-sitter grammars (#117, 2026-12-04)
+
+- The grammar directory is derived, not configurable: omp installs into
+  `<PI_NATIVES_DIR>/grammars` (confirmed with the addon's
+  `__ompSetGrammarDir`), and the lazy first-use download writes there; a
+  root-owned `a+rX,go-w` natives tree makes that download fail softly
+  and retry every few minutes.
+- The addon's `wasmGrammarFor({lang})` returns
+  `{language,release,file,size,sha256,installed}` for the downloadable
+  languages and `null` for the embedded ones (`typescript`, `python`,
+  `bash`, `yaml` in 18.12.2). `installed` is **not** a content check: a
+  same-size corrupted file still reports `true`, so the contract
+  re-hashes every file instead of trusting it.
+- `stencil-hq/wasm-grammars` release `v1` has **39** grammars (not 40)
+  plus `manifest.json`; the manifest's `size` and `sha256` describe the
+  **decompressed `.wasm`**, not the `.zst` asset — decompress first,
+  then verify. The 39 decompressed files total **84,091,954 bytes**
+  (~80.2 MiB); a local fetch + verify took ~7 s.
+- The addon path varies by release: 18.12.2 extracts to
+  `<PI_NATIVES_DIR>/18.12.2/pi_natives.linux-x64-modern.node`, 19.4.0
+  nests it under `embedded-<hash>/`; always
+  `find -name 'pi_natives.*.node'`, never a fixed path.
+- Node 24.18.0 has `zlib.zstdDecompressSync`, so the build needs no
+  extra tooling; `GRAMMARS_RELEASE` (default `v1`) is a checked build
+  input — all 39 addon specs and the manifest's top-level `release` must
+  equal it, and any mismatch fails the build rather than falling back to
+  a runtime download.
+- The grammar-carrying ompbox image was built by `harness-images.yml`
+  run 47378143726; the contract check passed including `PASS grammars`.
+  Its pin is
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
+  (`DEFAULT_HARNESS_CATALOG.ompbox`).
+
 ## Observed on other clusters (AgentOps workshop, 2026-10-22)
 
 Facts the team verified on the workshop clusters (OpenShift 4.22,

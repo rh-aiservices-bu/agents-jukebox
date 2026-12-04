@@ -24,6 +24,9 @@ images/
   <key>/Containerfile  one per harness image: ccbox, qcbox, cxbox and
                        ompbox today (#398); ocbox arrives with #357
   <key>/version        the pinned harness version (tag input default)
+  ompbox/prebake-grammars.mjs
+                       omp tree-sitter grammar pre-bake, deleted by its
+                       build (#117)
 ```
 
 ## Harnesses built here
@@ -33,7 +36,7 @@ images/
 | ccbox | `claude` | 2.1.303 | Claude Code release; the versioned `manifest.json` SHA-256 and size are verified before install | `/sandbox/.claude` |
 | qcbox | `qwen` | 0.25.3 | npm registry SRI — `@qwen-code/qwen-code@<version>` | `/sandbox/.qwen` |
 | cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>` | `/sandbox/.codex` |
-| ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install | `/sandbox/.omp` |
+| ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
 
 Every Containerfile requires `BASE_IMAGE` and `HARNESS_VERSION` and fails
 the build when the installed CLI's `--version` does not contain
@@ -68,6 +71,24 @@ same files: `--build-arg BASE_IMAGE=<digest-pinned ref>`. The base
 Containerfile defaults to the Stream 10 OCI index digest pinned there; a
 harness Containerfile requires the argument, so no default hides a wrong
 base.
+
+### ompbox grammars (#117)
+
+omp derives its tree-sitter grammar directory from `PI_NATIVES_DIR`
+(`<natives>/grammars`) and downloads a grammar on first use, which the
+root-owned read-only natives tree cannot accept (the download fails
+softly and is retried every few minutes). The ompbox build therefore
+pre-bakes the set: `images/ompbox/prebake-grammars.mjs` loads the
+installed addon, requires every grammar in the `stencil-hq/wasm-grammars`
+release (`ARG GRAMMARS_RELEASE`, default `v1`) to equal the addon's own
+`{file,size,sha256,release}` pin, decompresses each `.zst`, verifies the
+decompressed size and SHA-256, and writes the file atomically into
+`/usr/local/lib/omp/natives/grammars`. The 39 files total 84,091,954
+bytes. `GRAMMARS_RELEASE` is a checked build input: a release bump, or an
+omp bump whose addon pins changed, fails the build instead of falling
+back to a runtime download. `/etc/codebox/omp-grammars.txt` records the
+set and contract entry 10 (`check_grammars`) verifies it offline as the
+sandbox uid. No grammar needs network access at run time.
 
 ## Published references
 

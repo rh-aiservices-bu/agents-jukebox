@@ -34,6 +34,10 @@ PROFILE_D=/etc/profile.d/zz-codebox-openshell.sh
 # The base's Node pin (images/base/Containerfile ARG NODE_VERSION). Exact,
 # not v24.x: 24.22.3 segfaults qwen 0.25.3's TUI native module.
 NODE_VERSION=24.18.0
+# ompbox grammars (#117): the pre-baked tree-sitter set and its manifest.
+OMP_NATIVES=/usr/local/lib/omp/natives
+OMP_GRAMMARS=$OMP_NATIVES/grammars
+OMP_GRAMMAR_LIST=/etc/codebox/omp-grammars.txt
 
 fails=0
 ROW_CLI=''
@@ -492,6 +496,186 @@ check_node_npm() {
   return "$rc"
 }
 
+# 10. ompbox only (#117): the tree-sitter grammars omp would otherwise
+#    download on first use are pre-baked into the derived
+#    <PI_NATIVES_DIR>/grammars, and /etc/codebox/omp-grammars.txt records
+#    each file's decompressed size and SHA-256. The whole natives tree is
+#    root-owned and neither it nor the grammar dir is writable by the
+#    sandbox uid. `installed` alone is not a content check (a same-size
+#    corrupted file still reports true), so every file is re-hashed against
+#    the list and the addon's own pins here. Offline; no network.
+check_grammars() {
+  local rc=0 addon count hit mode path
+  if [ ! -r "$OMP_GRAMMAR_LIST" ]; then
+    printf '%s missing or unreadable\n' "$OMP_GRAMMAR_LIST"
+    rc=1
+  else
+    if [ "$(stat -c '%u' "$OMP_GRAMMAR_LIST")" != 0 ]; then
+      printf '%s is not root-owned\n' "$OMP_GRAMMAR_LIST"
+      rc=1
+    fi
+    mode=$(stat -c '%a' "$OMP_GRAMMAR_LIST")
+    if (( (8#$mode & 8#022) != 0 )); then
+      printf '%s mode is %s (group or other writable)\n' "$OMP_GRAMMAR_LIST" "$mode"
+      rc=1
+    fi
+    count=$(wc -l <"$OMP_GRAMMAR_LIST")
+    if [ "$count" -lt 39 ]; then
+      printf '%s has %s lines, expected at least 39\n' "$OMP_GRAMMAR_LIST" "$count"
+      rc=1
+    fi
+  fi
+
+  if [ ! -d "$OMP_GRAMMARS" ]; then
+    printf '%s missing\n' "$OMP_GRAMMARS"
+    rc=1
+  fi
+
+  addon=$(find "$OMP_NATIVES" -type f -name 'pi_natives.*.node' -print -quit 2>/dev/null)
+  if [ -z "$addon" ]; then
+    printf 'natives addon (pi_natives.*.node) not found under %s\n' "$OMP_NATIVES"
+    rc=1
+  fi
+
+  # The recursive find covers the pre-baked grammars too; the per-dir stat
+  # and -w checks keep the two directories explicit for the failure text.
+  for path in "$OMP_NATIVES" "$OMP_GRAMMARS"; do
+    if [ ! -e "$path" ]; then
+      continue
+    fi
+    if [ "$(stat -c '%u' "$path")" != 0 ]; then
+      printf '%s is not root-owned\n' "$path"
+      rc=1
+    fi
+    if [ -w "$path" ]; then
+      printf '%s is writable by uid %s\n' "$path" "$(id -u)"
+      rc=1
+    fi
+    hit=$(find "$path" \( -perm /022 -o ! -uid 0 \) -print 2>/dev/null)
+    if [ -n "$hit" ]; then
+      printf 'group/other-writable or non-root entries under %s:\n' "$path"
+      printf '%s\n' "$hit"
+      rc=1
+    fi
+  done
+
+  if [ -r "$OMP_GRAMMAR_LIST" ] && [ -d "$OMP_GRAMMARS" ] && [ -n "$addon" ]; then
+    if ! OMP_ADDON="$addon" OMP_GRAMMAR_DIR="$OMP_GRAMMARS" OMP_GRAMMAR_LIST="$OMP_GRAMMAR_LIST" node <<'NODE'
+const { createHash } = require('node:crypto');
+const { readFileSync, statSync } = require('node:fs');
+const { join } = require('node:path');
+
+const fail = (message) => {
+  throw new Error(message);
+};
+const digest = (buffer) => createHash('sha256').update(buffer).digest('hex');
+
+const main = () => {
+  const addon = require(process.env.OMP_ADDON);
+  const dir = process.env.OMP_GRAMMAR_DIR;
+  const listPath = process.env.OMP_GRAMMAR_LIST;
+  for (const name of ['__ompSetGrammarDir', 'wasmGrammarFor']) {
+    if (typeof addon[name] !== 'function') {
+      fail(`natives addon does not export ${name}`);
+    }
+  }
+  addon.__ompSetGrammarDir(dir);
+
+  const lines = readFileSync(listPath, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '');
+  if (lines.length < 39) {
+    fail(`grammar list has ${lines.length} entries, expected at least 39`);
+  }
+
+  const seenLanguages = new Set();
+  const seenFiles = new Set();
+  let release = null;
+  for (const line of lines) {
+    const fields = line.split('|');
+    if (fields.length !== 5) {
+      fail(`malformed grammar list line: ${JSON.stringify(line)}`);
+    }
+    const [language, file, sizeText, expectedSha, lineRelease] = fields;
+    if (!/^[a-z0-9][a-z0-9_+-]*$/.test(language)) {
+      fail(`unsafe language name: ${JSON.stringify(language)}`);
+    }
+    if (!/^[a-z0-9][a-z0-9._-]*\.wasm$/.test(file) || file.includes('..')) {
+      fail(`unsafe grammar file: ${JSON.stringify(file)}`);
+    }
+    if (!/^[1-9][0-9]*$/.test(sizeText)) {
+      fail(`${language}: invalid size ${JSON.stringify(sizeText)}`);
+    }
+    if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+      fail(`${language}: invalid sha256 ${JSON.stringify(expectedSha)}`);
+    }
+    if (!/^v[0-9][A-Za-z0-9._-]*$/.test(lineRelease)) {
+      fail(`${language}: invalid release ${JSON.stringify(lineRelease)}`);
+    }
+    if (release === null) {
+      release = lineRelease;
+    } else if (release !== lineRelease) {
+      fail(`${language}: release ${lineRelease} differs from ${release}`);
+    }
+    if (seenLanguages.has(language) || seenFiles.has(file)) {
+      fail(`${language}/${file}: duplicate grammar list entry`);
+    }
+    seenLanguages.add(language);
+    seenFiles.add(file);
+
+    const size = Number(sizeText);
+    if (!Number.isSafeInteger(size)) {
+      fail(`${language}: size ${sizeText} is out of range`);
+    }
+    const path = join(dir, file);
+    const stat = statSync(path);
+    if (!stat.isFile()) {
+      fail(`${path} is not a regular file`);
+    }
+    if (stat.size !== size) {
+      fail(`${file}: size is ${stat.size}, expected ${size}`);
+    }
+    const actualSha = digest(readFileSync(path));
+    if (actualSha !== expectedSha) {
+      fail(`${file}: sha256 is ${actualSha}, expected ${expectedSha}`);
+    }
+    const spec = addon.wasmGrammarFor({ lang: language });
+    if (!spec) {
+      fail(`${language}: the addon reports no grammar spec`);
+    }
+    if (!spec.installed) {
+      fail(`${language}: the addon reports the grammar not installed`);
+    }
+    for (const [key, expected] of [
+      ['language', language],
+      ['file', file],
+      ['size', size],
+      ['sha256', expectedSha],
+      ['release', release],
+    ]) {
+      if (spec[key] !== expected) {
+        fail(
+          `${language}: addon ${key} is ${JSON.stringify(spec[key])}, list says ${JSON.stringify(expected)}`,
+        );
+      }
+    }
+  }
+};
+
+try {
+  main();
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
+NODE
+    then
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
 # Browser add-on (#415): a plain harness image must not carry Chromium.
 check_browser_absent() {
   local rc=0 name
@@ -564,6 +748,9 @@ run_harness_stage() {
   run_base_stage
   run_check state_dirs check_state_dirs
   run_check harness check_harness
+  if [ "$ROW_CLI" = omp ]; then
+    run_check grammars check_grammars
+  fi
   run_check browser_absent check_browser_absent
 }
 
@@ -572,6 +759,9 @@ run_browser_stage() {
   run_base_stage
   run_check state_dirs check_state_dirs
   run_check harness check_harness
+  if [ "$ROW_CLI" = omp ]; then
+    run_check grammars check_grammars
+  fi
   run_check browser check_browser_present
 }
 

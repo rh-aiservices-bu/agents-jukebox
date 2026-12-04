@@ -1,6 +1,6 @@
 # Harness image contract
 
-Status: current (2026-12-04, #397). This is the contract every Jukebox
+Status: current (2026-12-04, #397, #117). This is the contract every Jukebox
 harness image must satisfy, and the code that relies on each entry. The
 machine-checkable form is [`../../images/contract-check.sh`](../../images/contract-check.sh);
 the layout, packages and build commands are in
@@ -44,7 +44,8 @@ so a one-sided harness edit fails CI instead of shipping a lying image.
 
 The published base (`agents-jukebox-images/base`) satisfies entries 1, 2,
 4, 6, 7, 8 and 9 for every harness. A harness image adds its CLI, its
-state directories and the manifest (entries 3 and 5), and nothing else
+state directories and the manifest (entries 3 and 5); the ompbox image
+also pre-bakes its tree-sitter grammars (entry 10), and nothing else
 from the desktop-integration world (clipboard, audio, display, firewall
 scripts, Podman launcher, browser). The base never creates
 `/sandbox/home` — that is the agent-volume mount the driver creates — and
@@ -55,8 +56,8 @@ Stage map (one line per entry, in `images/contract-check.sh`):
 | Stage | Entries |
 |---|---|
 | `base` | 1, 2, 4, 6, 7, 8, 9 |
-| `harness` | base + 3, 5 + the negative browser check |
-| `browser` | base + 3, 5 + a real Chromium launch |
+| `harness` | base + 3, 5 + 10 (ompbox only) + the negative browser check |
+| `browser` | base + 3, 5 + 10 (ompbox only) + a real Chromium launch |
 
 The browser variant is #415: the stage and its functions exist now, and
 the image and workflow job arrive with that item. A plain harness image
@@ -77,6 +78,7 @@ and render a screenshot (`browser_present`).
 | 7 | Locale and the everyday toolchain | `C.UTF-8` maps to the UTF-8 charmap; `git`, `curl` (with `/etc/pki/tls/certs/ca-bundle.crt`), `jq` and `rg` run. | `packages/shared/src/harness-binaries.ts:17` (both curl paths), `apps/backend/src/term/bootstrap.ts:283` (the wrapper runs `bash -lc`), `docs/architecture/overview.md:304` (agents fetch their repositories under `/sandbox/home/work`) | `check_tools`: `LC_ALL=C.UTF-8 locale charmap` is UTF-8, `--version` for each tool, the CA bundle is non-empty. |
 | 8 | No credential or token in the image | No registry credential, auth token or provider secret in any layer, history entry, image config or readable filesystem path. | `AGENTS.md:33-35` (invariant 3), pattern from `.github/workflows/console-image.yml:146-166` | `check_no_token` (an assignment-shaped marker — `_authToken` followed by `=` or `:` — split so the installed script cannot self-match; released Claude Code and Oh My Pi binaries legitimately contain the bare npm config key, and third-party `node_modules` source is excluded because pnpm's bundle names it too) plus the workflow's history/config literal check and the same assignment-shaped filesystem grep over `/usr/local /etc/codebox /sandbox /root`. |
 | 9 | Node 24.18.0 and the npm global prefix | Node 24.18.0 is installed from the checksum-verified official tarball under `/usr/local`; `/usr/bin/node-24` and `/usr/bin/node` both resolve to `/usr/local/bin/node` and `node --version` is exactly `v24.18.0`; npm's global prefix is `/usr/local` and its global root `/usr/local/lib/node_modules`; `pnpm` is 9.15.9; TypeScript and the four language servers resolve under `/usr/local/bin` and start. | `packages/shared/src/harness-binaries.ts:24-31`, `infra/openshell/profiles/qcbox-qwen.yaml:29,36-37` | `check_node_npm`: both symlink targets, `node --version` exactly `v24.18.0`, `npm prefix -g`, `npm root -g`, `pnpm --version`, each language-server `--version`. |
+| 10 | ompbox tree-sitter grammars (ompbox only) | The ompbox image pre-bakes the 39 tree-sitter grammars of the natives addon's grammar release into the derived `<PI_NATIVES_DIR>/grammars`, each file matching the addon's own `{file,size,sha256}` pin after decompression; `/etc/codebox/omp-grammars.txt` lists `language\|file\|size\|sha256\|release`. The natives tree is root-owned and `a+rX,go-w`, so the sandbox uid can neither write it nor make omp download a grammar at run time. | `images/ompbox/Containerfile`, the #117 acceptance (syntax-aware features without retry noise); the directory is derived from `PI_NATIVES_DIR` (issue #117 investigation, 2026-12-01) | `check_grammars`: the list is readable, root-owned and not group/other-writable with at least 39 lines; the grammar dir and the addon exist; `stat -c %u` is 0 and no `-perm /022` or `! -uid 0` entry is under the natives tree; neither dir is writable; a Node script reparses the list, rejects unsafe names and duplicates, re-hashes every file and asserts the addon's `wasmGrammarFor({lang})` reports `installed` with the same file/size/sha256/release (offline). |
 
 ## Changing the contract
 

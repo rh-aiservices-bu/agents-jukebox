@@ -128,7 +128,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessRuntimeConfig> = {
   },
   ompbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-4@sha256:8528a01e8af2aee0336633f3924a41f72dc54f49e382168564547a06a102cfff',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284',
     cpu: '2',
     memory: '4Gi',
   },

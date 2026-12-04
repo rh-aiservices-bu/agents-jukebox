@@ -1,8 +1,8 @@
 # images/ompbox/Containerfile — Oh My Pi harness image (#398, M32).
 #
 # Built FROM the Jukebox harness base (#397) and adds only the omp CLI, the
-# pre-extracted natives addon, the state dir and the state-dir manifest.
-# What the image must provide is
+# pre-extracted natives addon, the pre-baked tree-sitter grammars, the state
+# dir and the state-dir manifest. What the image must provide is
 # docs/architecture/harness-image-contract.md, checked by
 # images/contract-check.sh (stage `harness`).
 #
@@ -59,6 +59,22 @@ RUN set -e; \
       *) echo "omp version mismatch" >&2; exit 1 ;; \
     esac; \
     rm -rf /tmp/build-home /tmp/omp-linux-x64 /tmp/SHA256SUMS.txt
+
+# #117: pre-bake the grammars omp would otherwise download on first use.
+# The value is checked against the addon and the manifest, never trusted.
+COPY images/ompbox/prebake-grammars.mjs /tmp/prebake-grammars.mjs
+ARG GRAMMARS_RELEASE=v1
+RUN set -e; \
+    addon=$(find /usr/local/lib/omp/natives -type f -name 'pi_natives.*.node' -print -quit); \
+    test -n "$addon"; \
+    node /tmp/prebake-grammars.mjs "$addon" /usr/local/lib/omp/natives "$GRAMMARS_RELEASE"; \
+    rm -f /tmp/prebake-grammars.mjs; \
+    test "$(wc -l < /etc/codebox/omp-grammars.txt)" -ge 39; \
+    test "$(find /usr/local/lib/omp/natives/grammars -maxdepth 1 -type f -name '*.wasm' | wc -l)" -ge 39; \
+    GRAMMAR_DIR=/usr/local/lib/omp/natives/grammars \
+      node -e 'const a=require(process.argv[1]); a.__ompSetGrammarDir(process.env.GRAMMAR_DIR); for (const l of ["kotlin","ruby"]) { const s=a.wasmGrammarFor({lang:l}); if (!s || !s.installed) { console.error("grammar "+l+" not installed"); process.exit(1); } }' "$addon"; \
+    chmod 0644 /etc/codebox/omp-grammars.txt; \
+    chmod -R a+rX,go-w /usr/local/lib/omp
 
 # Contract entry 3: the state dir 0777 and the exact manifest line. The
 # path equals HARNESS_STATE_DIRS.ompbox in packages/shared; the drift test

@@ -10,6 +10,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(images): ompbox pre-bakes Oh My Pi's tree-sitter grammars
+  (#117, M32). The build runs `images/ompbox/prebake-grammars.mjs`
+  against the installed natives addon: it fetches the
+  `stencil-hq/wasm-grammars` release named by `GRAMMARS_RELEASE`
+  (default `v1`), requires every manifest entry to match the addon's
+  own `{file,size,sha256,release}` pin, verifies each decompressed
+  `.wasm` and writes it atomically into `<PI_NATIVES_DIR>/grammars`.
+  `/etc/codebox/omp-grammars.txt` records the 39 files (84,091,954
+  bytes); the natives tree stays root-owned `a+rX,go-w`, and omp needs
+  no network access for a grammar at run time. Contract entry 10
+  (`check_grammars`, ompbox only) verifies the list, the file hashes
+  and the addon's `installed` view offline. The ompbox catalog pin moves
+  to the run-5 digest (run 47378143726, whose contract passed including
+  `PASS grammars`); no other harness image changes.
 - feat(images): the four coding harness images — ccbox (Claude Code
   2.1.303), qcbox (Qwen Code 0.25.3), cxbox (Codex CLI 0.163.0) and
   ompbox (Oh My Pi 18.12.2) — each one directory on the harness base
