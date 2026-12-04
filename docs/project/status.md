@@ -4,24 +4,26 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-04 (**Phase 5 has started; M22 is merged into `dev` and
-M32 is ready for its PR**). `dev` = `6cf3395f` = `origin/dev` (PR #420,
-M22); `main` = `d010411d` with tag **`v0.6.0`**. The version surfaces stay
-0.6.0; `aj-dev` runs the M21 console image. The M32 milestone branch
-`milestone/m32-harness-images` (PR #422) is based on `08efa84d` (the
-owner's `docs/status-dev-cb0e50f7` commit) and merged with `dev`
-`6cf3395f` in this merge.
+Updated: 2026-12-04 (**M22 and M32 are merged into `dev`; M32 is cleaned
+up and milestone #36 is closed**). `dev` = `7e8247ef` = `origin/dev`
+(PR #422); `main` = `d010411d` with tag **`v0.6.0`**. The version surfaces
+stay 0.6.0; `aj-dev` runs the M21 console image.
 
 ## Repository
 
-- `dev` = `6cf3395f` = `origin/dev` — M22's PR #420 merged 2026-12-04,
-  dev CI green; five M22 issues closed (#408, #345, #346, #347, #349).
+- `dev` = `7e8247ef` = `origin/dev` — PR #422 merged M32 on 2026-12-04
+  (dev CI green; #397, #398, #117 and #415 closed; milestone #36 closed
+  4/4). M22's PR #420 (`6cf3395f`) is the preceding merge; five M22
+  issues closed (#408, #345, #346, #347, #349).
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- **M32 (PR #422, merged into `dev` by this merge):** #397, #398, #117
-  and #415 squashed onto `08efa84d`, plus the wrap-up docs. The M22
-  `dev` move was merged in; the status/CHANGELOG conflicts were resolved.
+- **M32:** merged as `7e8247ef`; the milestone branch, issue branches,
+  worktrees, ten test agents and two egress probes were removed after the
+  merge. The M22 `dev` move was merged in; the status/CHANGELOG conflicts
+  were resolved.
 
-## M32 — Harness images (this milestone)
+## M32 — Harness images (delivered)
+
+Merged into `dev` as `7e8247ef`; milestone #36 is closed (4/4 issues).
 
 Jukebox now builds and publishes its own harness images on CentOS
 Stream 10, with a written, executable contract:
@@ -86,22 +88,20 @@ tool guard forbids force deletion).
 - The M32 catalog rows were updated through the admin API (audited):
   ccbox/qcbox/cxbox on run 4, ompbox on the run-5 grammar image; ocbox
   unchanged.
-- Nine M32 test agents are stopped and left in place (no deletes):
-  `m32-ccbox-live`, `m32-qcbox-live`, `m32-qcbox-old`, `m32-qcbox-final`,
-  `m32-qcbox-final2`, `m32-cxbox-final`, `m32-ompbox-final`,
-  `m32-ompbox-grammars`, `m32-browser-live`; the two `m32-egress-probe*`
-  sandboxes are stopped.
-- The temporary M32 gateway registration `m32` and its port-forward are
-  session artifacts; the device token expires within hours.
+- The ten M32 test agents and the two `m32-egress-probe*` sandboxes were
+  deleted after the merge; no `m32-*` agents or sandboxes remain.
+- The temporary M32 gateway registration `m32` is a session artifact in
+  the ephemeral container home; the port-forward was stopped and the
+  device token expires within hours.
 
 ## Owner actions
 
-1. **M32 PR #422:** opened and merged into `dev` by the owner's order;
-   the branch merged `dev` `6cf3395f` and resolved the status/CHANGELOG
-   conflicts. Issue closing follows the PR's `Closes` lines.
-2. **Cleanup:** the M32 test agents and the two egress probes were deleted
-   on the owner's order; the M32 worktrees/branches and the temporary
-   gateway registration/port-forward on the host remain for the owner.
+1. **M32 PR #422:** merged into `dev` as `7e8247ef`; Quality/Test and
+   dev CI green; #397/#398/#117/#415 closed; milestone #36 closed.
+2. **Cleanup:** done — ten test agents and two egress probes deleted;
+   five worktrees, five local and four remote M32 branches removed; the
+   port-forward stopped. The ephemeral `m32` gateway registration in the
+   container home is the only session artifact left.
 3. **Browser-row finding (issue #423):** the console URL is not resolvable
    from a sandbox (`ERR_NAME_NOT_RESOLVED`); browser rows that load the
    console need a network/DNS policy decision.
