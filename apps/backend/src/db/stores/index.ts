@@ -122,6 +122,29 @@ export {
   updateQuotas,
 } from './quotas-store.js';
 export {
+  type AppendSessionEventResult,
+  appendSessionEvent,
+  countSessionEvents,
+  listSessionEvents,
+  SessionNotFoundError,
+} from './session-event-store.js';
+export {
+  type EnqueueOutboxInput,
+  enqueueOutbox,
+  listUndeliveredOutbox,
+  markOutboxDelivered,
+  type OutboxRow,
+} from './session-outbox-store.js';
+export {
+  bindHarnessSession,
+  createSession,
+  deleteSessionContent,
+  endSession,
+  getSessionForAgent,
+  listSessionsForAgent,
+  type SessionRow,
+} from './session-store.js';
+export {
   type CreateSharedProviderRowInput,
   type CreateSharedVolumeRowInput,
   deleteSharedProviderGuarded,
