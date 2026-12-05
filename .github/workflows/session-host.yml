@@ -7,9 +7,6 @@ name: Session host image
 # Triggers:
 #   - vX.Y.Z tag: release image
 #   - workflow_dispatch on a branch (once this file is on dev)
-#   - TEMPORARY (#352): pushes to milestone/m23-* so the image can be built
-#     during M23. Removed in the last commit before the milestone PR; the
-#     security reviewer reads both this trigger and its removal.
 #
 # Secrets: QUAY_USERNAME/QUAY_PASSWORD (robot account with Write on the
 # quay repo) — the only secret this workflow uses.
@@ -19,8 +16,6 @@ on:
   push:
     tags:
       - 'v*.*.*'
-    branches:
-      - 'milestone/m23-*'
 
 permissions:
   contents: read
