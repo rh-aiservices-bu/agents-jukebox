@@ -647,6 +647,12 @@ sweep, no entry cap — the `term_tickets` table is bounded only by those
 sweeps) are compiled-in, NOT tunable here; the tickets themselves are
 database rows.
 
+### `sessions.permissionTimeoutSeconds` (#356)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.permissionTimeoutSeconds` | `SESSION_PERMISSION_TIMEOUT_S` | `300` | How long a pending session permission request may stay unanswered before the console's sweeper expires it (`expired` event + `deny` command + one `session.permission` audit line). Positive integer; the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`), and `values.schema.json` rejects `< 1` before render. Nil-safe chart key: a release predating it renders nothing and the compiled-in default (300) applies. Two consumers from the one loaded value: the console's row `expires_at` + sweep cadence (`clamp(timeout/4, 1 s, 30 s)`), and the sandbox's `JUKEBOX_PERMISSION_TIMEOUT_S` (#354's runtime composition) for the host's own backstop at **setting + 30 s**. Both sides deny; whichever fires first wins and the other is a no-op. Deploy-time only — no per-agent, per-session or per-request override. |
+
 ### Session channel bound (#353)
 
 `SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's

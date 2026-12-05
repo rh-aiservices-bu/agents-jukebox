@@ -318,6 +318,16 @@ consoleLimits:
   sessionMaxStreamsPerAgent: 3
   sessionMaxStreamsPerUser: 8
 
+# #356 — how long a pending session permission request may stay unanswered
+# before the console expires it (deny) and the sandbox answers deny at this
+# value + 30 s (SESSION_PERMISSION_TIMEOUT_S, JUKEBOX_PERMISSION_TIMEOUT_S in
+# the sandbox). Positive integer; the backend fails loud at boot on 0 or a
+# non-integer, and the schema rejects < 1. Nil-safe: a release predating the
+# key renders nothing and the backend default (300) applies. Deploy-time
+# only — no per-agent/session/request knob.
+sessions:
+  permissionTimeoutSeconds: 300
+
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
 # Administration (#91, 10.2) supersedes this value once an admin saves

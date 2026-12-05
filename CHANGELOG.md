@@ -10,6 +10,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(sessions): hold, decide and expire permission requests (#356, M23) —
+  one `POST /api/agents/:id/sessions/:sid/permissions/:requestId` route
+  (`{ decision }` of `allow_once`/`allow_session`/`deny`) decides a pending
+  harness approval for the owner or a shared principal; an administrator
+  who is not the owner answers `403 admin_metadata_only` (D-F). The first
+  decision wins through ONE conditional update (one `200`, one `409`), and
+  exactly one `decided` event, one `permission_decision` command and one
+  `session.permission` audit line (ids + option only) are committed per
+  accepted decision. Unanswered requests expire to `deny` after
+  `sessions.permissionTimeoutSeconds` (default 300, new chart key →
+  `SESSION_PERMISSION_TIMEOUT_S`): the sweeper appends `expired`, queues the
+  deny and audits `option: 'expired'`, while the sandbox's own backstop
+  denies at the setting + 30 s. The OpenCode adapter now maps `always` to
+  the host-owned `allow_session` scope (never a permanent grant), only
+  offers it when a one-shot option exists, synthesizes `deny` as a cancel
+  when the harness has no reject path, and the host no longer duplicates a
+  console decision with a second `decided` event.
 - feat(images): ocbox at terminal parity plus the session host (#357, M23) —
   the in-repo ocbox image installs OpenCode 1.19.3 with the npm SRI and the
   version guard, creates the four state dirs, and copies

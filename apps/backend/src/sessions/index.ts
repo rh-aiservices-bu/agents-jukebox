@@ -10,6 +10,7 @@ import {
 } from '../db/stores/channel-key-store.js';
 import {
   appendSessionEvent,
+  appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   listSessionEvents,
 } from '../db/stores/session-event-store.js';
@@ -18,6 +19,11 @@ import {
   listUndeliveredOutbox,
   markOutboxDelivered,
 } from '../db/stores/session-outbox-store.js';
+import {
+  decidePermissionRequest,
+  expireDuePermissionRequests,
+  insertPermissionRequest,
+} from '../db/stores/session-permission-store.js';
 import {
   bindHarnessSession,
   createSessionWithOutbox,
@@ -28,6 +34,7 @@ import {
 } from '../db/stores/session-store.js';
 import type { SessionEventStore, SessionOutboxStore, SessionStore } from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import type { SessionPermissionStore } from './permissions.js';
 import type { SessionApiStores } from './service.js';
 
 export interface SessionStores {
@@ -52,6 +59,11 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
     },
     eventStore: {
       append: (draft) => appendSessionEvent(db, draft),
+      // #356 — the row and the `requested` event commit in one transaction;
+      // the permission store is bound as the effect, so the event store never
+      // imports it (one transaction implementation, no second convention).
+      appendPermissionRequested: (draft, input) =>
+        appendSessionEventWithEffect(db, draft, (client) => insertPermissionRequest(client, input)),
     },
     outboxStore: {
       listUndelivered: (agentId, limit) => listUndeliveredOutbox(db, agentId, limit),
@@ -71,6 +83,15 @@ export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
     appendEvent: (draft, outbox) => appendSessionEventWithOutbox(db, draft, outbox),
     listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),
     enqueueOutbox: (input) => enqueueOutbox(db, input),
+  };
+}
+
+/** #356 — the permission store slice, bound once (the `bindSessionStores`
+ *  pattern) and shared by the decision route and the timeout sweeper. */
+export function bindSessionPermissionStore(db: TransactionalDb): SessionPermissionStore {
+  return {
+    decide: (input) => decidePermissionRequest(db, input),
+    expireDue: (limit) => expireDuePermissionRequests(db, limit),
   };
 }
 
@@ -94,6 +115,21 @@ export {
   type EnsureChannelCredentialDeps,
   ensureChannelCredential,
 } from './channel-credential.js';
+export {
+  createPermissionDecision,
+  createPermissionSweeper,
+  INVALID_DECISION,
+  PERMISSION_ALREADY_DECIDED,
+  PERMISSION_REQUEST_ID_MAX_LENGTH,
+  PERMISSION_REQUEST_NOT_FOUND,
+  type PermissionDecisionService,
+  type PermissionDecisionValue,
+  type PermissionSweeper,
+  parsePermissionDecisionBody,
+  permissionRequestInput,
+  permissionSweepIntervalMs,
+  type SessionPermissionStore,
+} from './permissions.js';
 export { type ChannelRegistry, createChannelRegistry } from './registry.js';
 export { registerSessionRoutes, type SessionRouteDeps } from './routes.js';
 export {

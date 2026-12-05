@@ -132,6 +132,8 @@ describe('session host (#352)', () => {
           event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
       );
       expect(payload<{ reason: string }>(ended).reason).toBe('selected:once');
+      // The console records the decision durably (with `decidedBy`); the host
+      // must not append a second `decided` event for it.
       expect(
         harness.console
           .eventFrames()
@@ -139,7 +141,7 @@ describe('session host (#352)', () => {
             (event) =>
               event.type === 'permission' && payload<{ state: string }>(event).state === 'decided',
           ),
-      ).toHaveLength(1);
+      ).toHaveLength(0);
     } finally {
       await harness.stop();
     }
@@ -178,20 +180,28 @@ describe('session host (#352)', () => {
           (event) =>
             event.type === 'permission' && payload<{ state: string }>(event).state === 'decided',
         );
-      expect(decided).toHaveLength(2);
+      // Only the auto-answered second ask: that one never reached the
+      // console, so it has no other record; the console decision does not.
+      expect(decided).toHaveLength(1);
     } finally {
       await harness.stop();
     }
   });
 
-  it('answers the backstop deny and emits no expired event', async () => {
+  it('the backstop is the setting + 30 s (non-default values move it in lockstep)', () => {
+    expect(permissionBackstopMs(2)).toBe(32_000);
+    expect(permissionBackstopMs(1)).toBe(31_000);
     expect(permissionBackstopMs(300)).toBe(330_000);
+    expect(permissionBackstopMs(600)).toBe(630_000);
     expect(permissionBackstopMs(120)).toBe(150_000);
+  });
+
+  it('answers the backstop deny, emits no expired event, and ignores a later console decision', async () => {
     const harness = await startHost('permission-hang', { permissionBackstopMs: 200 });
     try {
       await createSession(harness);
       await prompt(harness);
-      await harness.console.waitForEvent(
+      const requested = await harness.console.waitForEvent(
         (event) =>
           event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
       );
@@ -208,6 +218,71 @@ describe('session host (#352)', () => {
               event.type === 'permission' && payload<{ state: string }>(event).state === 'expired',
           ),
       ).toHaveLength(0);
+
+      // The console's own decision arrives after the host answered: one
+      // unknown-status, no second ACP reply, no decided event.
+      const promptReplies = harness.console.frames.filter(
+        (frame) =>
+          frame.type === 'event' &&
+          frame.event.type === 'lifecycle' &&
+          payload<{ state: string }>(frame.event).state === 'turn_ended',
+      );
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: payload<{ requestId: string }>(requested).requestId,
+        decision: 'deny',
+      });
+      await harness.console.waitFor(
+        (frame) =>
+          frame.type === 'event' &&
+          frame.event.type === 'status' &&
+          payload<{ detail?: string }>(frame.event).detail === 'unknown_permission_request',
+      );
+      await delay(100);
+      expect(
+        harness.console.frames.filter(
+          (frame) =>
+            frame.type === 'event' &&
+            frame.event.type === 'lifecycle' &&
+            payload<{ state: string }>(frame.event).state === 'turn_ended',
+        ),
+      ).toHaveLength(promptReplies.length);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'permission' && payload<{ state: string }>(event).state === 'decided',
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a no-reject harness answers deny with a cancelled tool call and ends the turn', async () => {
+    const harness = await startHost('permission-no-reject');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const requested = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+      );
+      // No reject option exists, so the adapter still offers `deny`.
+      expect(payload<{ options: string[] }>(requested).options).toEqual(['allow_once', 'deny']);
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: payload<{ requestId: string }>(requested).requestId,
+        decision: 'deny',
+      });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('cancelled');
     } finally {
       await harness.stop();
     }

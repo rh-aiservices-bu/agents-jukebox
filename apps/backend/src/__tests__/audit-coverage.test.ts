@@ -62,6 +62,9 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/agents/:id/sessions': AUDIT_EVENTS.sessionCreate,
   'POST /api/agents/:id/sessions/:sid/messages': AUDIT_EVENTS.sessionMessage,
   'POST /api/agents/:id/sessions/:sid/cancel': AUDIT_EVENTS.sessionCancel,
+  // #356 — the permission decision (the sweeper's non-route expiry line is
+  // the documented same-name emitter in audit.ts, not a route row).
+  'POST /api/agents/:id/sessions/:sid/permissions/:requestId': AUDIT_EVENTS.sessionPermission,
 };
 
 /** Every unsafe route registered on the console app instance (#113 widened
@@ -128,17 +131,17 @@ describe('#194 audit coverage', () => {
 
   it('the vocabulary matches AUDIT_EVENTS in both directions', () => {
     expect(new Set(Object.values(ROUTE_EVENTS))).toEqual(new Set(Object.values(AUDIT_EVENTS)));
-    // No event mapped to two routes: 28 rows, 28 distinct events.
+    // No event mapped to two routes: 29 rows, 29 distinct events.
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('28 mapped + 6 exempt = 34 unsafe routes', async () => {
-    // 34 = 28 audited + 2 exemptions + #113's four-row transport class
+  it('29 mapped + 6 exempt = 35 unsafe routes', async () => {
+    // 35 = 29 audited + 2 exemptions + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
     // a route also disappeared.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(34);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(28);
+    expect(routes).toHaveLength(35);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(29);
     expect(EXEMPT.size).toBe(6);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.

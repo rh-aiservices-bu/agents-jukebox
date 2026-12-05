@@ -527,6 +527,7 @@ a vanished row emits nothing.
 | `session.create` | `POST /api/agents/:id/sessions` | `agentId`, `sessionId` |
 | `session.message` | `POST /api/agents/:id/sessions/:sid/messages` | `agentId`, `sessionId`, `textBytes` (never the text) |
 | `session.cancel` | `POST /api/agents/:id/sessions/:sid/cancel` | `agentId`, `sessionId` |
+| `session.permission` | `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `agentId`, `sessionId`, `requestId`, `option` (the decision, or `expired` for the timeout sweep) |
 
 Six unsafe routes are deliberately **not** audited (two route exemptions
 plus the four-row transport class of #113):
@@ -543,7 +544,11 @@ reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
 `__tests__/audit-coverage.test.ts` asserts that every unsafe route
 registered on the console app instance maps to exactly one event or one
-exemption (25 + 6 = 31 today), so a new write route cannot ship silent.
+exemption (29 + 6 = 35 today), so a new write route cannot ship silent.
+`session.permission` has one documented non-route emitter: the permission
+timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
+binding — the sweep has no actor). The sweeper is not a route, so the
+route↔event bijection is unchanged.
 
 ## Console authentication
 

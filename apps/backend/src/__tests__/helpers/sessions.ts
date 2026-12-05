@@ -9,19 +9,39 @@
 // Invariant 9 still applies to the tests: nothing here prints an event.
 import { randomUUID } from 'node:crypto';
 
-import type { SessionEvent, SessionEventDraft } from '@agents-jukebox/shared';
+import type { SessionCommand, SessionEvent, SessionEventDraft } from '@agents-jukebox/shared';
 
 import type { AppendSessionEventResult } from '../../db/stores/session-event-store.js';
 import type { EnqueueOutboxInput, OutboxRow } from '../../db/stores/session-outbox-store.js';
+import {
+  type DecidePermissionInput,
+  type DecidePermissionOutcome,
+  type ExpiredPermission,
+  type InsertPermissionRequestInput,
+  PERMISSION_SWEEPER_PRINCIPAL,
+  type PermissionRequestRow,
+} from '../../db/stores/session-permission-store.js';
 import type { SessionRow } from '../../db/stores/session-store.js';
 import type {
   ChannelKeyStore,
   SessionApiStores,
   SessionEventStore,
   SessionOutboxStore,
+  SessionPermissionStore,
   SessionStore,
 } from '../../sessions/index.js';
 import { deferred } from './deferred.js';
+
+/** #356 — the permission state-row double. `decide` performs the
+ *  read-check-claim synchronously before its first await, so it cannot
+ *  double-decide; `expireDue` mirrors the SQL predicate (past `expires_at`
+ *  or the session ended). */
+export interface MemoryPermissionStore extends SessionPermissionStore {
+  rows: Map<string, PermissionRequestRow>;
+  /** Test-only seed: the row with its `requestedAt`/`expiresAt` from the
+   *  fixture clock, without an event. */
+  insert(input: InsertPermissionRequestInput): PermissionRequestRow;
+}
 
 export interface MemorySessions {
   keyStore: ChannelKeyStore;
@@ -29,6 +49,7 @@ export interface MemorySessions {
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
   api: SessionApiStores;
+  permissions: MemoryPermissionStore;
   rows: Map<string, SessionRow>;
   eventsBySession: Map<string, SessionEvent[]>;
   outbox: OutboxRow[];
@@ -48,6 +69,7 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   const rows = new Map<string, SessionRow>();
   const eventsBySession = new Map<string, SessionEvent[]>();
   const outbox: OutboxRow[] = [];
+  const permissionRows = new Map<string, PermissionRequestRow>();
   let appendGate: Promise<void> | undefined;
   let listGate: Promise<void> | undefined;
   const started = deferred<void>();
@@ -152,6 +174,96 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     return true;
   }
 
+  function permissionKey(sessionId: string, requestId: string): string {
+    return `${sessionId}:${requestId}`;
+  }
+
+  function insertPermissionRow(input: InsertPermissionRequestInput): PermissionRequestRow {
+    const key = permissionKey(input.sessionId, input.requestId);
+    const existing = permissionRows.get(key);
+    if (existing !== undefined) return existing;
+    const row: PermissionRequestRow = {
+      sessionId: input.sessionId,
+      requestId: input.requestId,
+      agentId: input.agentId,
+      state: 'requested',
+      options: [...input.options],
+      option: null,
+      decidedBy: null,
+      requestedAt: new Date(now()).toISOString(),
+      expiresAt: new Date(now() + input.timeoutS * 1_000).toISOString(),
+      decidedAt: null,
+    };
+    permissionRows.set(key, row);
+    return row;
+  }
+
+  const permissions: MemoryPermissionStore = {
+    rows: permissionRows,
+    insert(input) {
+      return insertPermissionRow(input);
+    },
+    async decide(input: DecidePermissionInput): Promise<DecidePermissionOutcome> {
+      const row = permissionRows.get(permissionKey(input.sessionId, input.requestId));
+      if (row === undefined) return { outcome: 'not_found' };
+      if (row.state !== 'requested') return { outcome: 'already_decided' };
+      if (!row.options.includes(input.option)) return { outcome: 'invalid_option' };
+      // Claim synchronously (no await between the check and this write), so
+      // two concurrent decisions cannot both win.
+      row.state = 'decided';
+      row.option = input.option;
+      row.decidedBy = input.decidedBy;
+      row.decidedAt = new Date(now()).toISOString();
+      const appended = await append(input.event, input.outbox);
+      return { outcome: 'decided', seq: appended.seq };
+    },
+    async expireDue(limit: number): Promise<ExpiredPermission[]> {
+      const due = [...permissionRows.values()]
+        .filter(
+          (row) =>
+            row.state === 'requested' &&
+            (Date.parse(row.expiresAt) <= now() || rows.get(row.sessionId)?.state === 'ended'),
+        )
+        .sort((a, b) => (a.expiresAt < b.expiresAt ? -1 : a.expiresAt > b.expiresAt ? 1 : 0))
+        .slice(0, limit);
+      const expired: ExpiredPermission[] = [];
+      for (const row of due) {
+        row.state = 'expired';
+        row.decidedAt = new Date(now()).toISOString();
+        const draft: SessionEventDraft = {
+          sessionId: row.sessionId,
+          hostEventId: `console:${randomUUID()}`,
+          type: 'permission',
+          at: new Date(now()).toISOString(),
+          payload: { requestId: row.requestId, state: 'expired' },
+        };
+        const commandId = randomUUID();
+        const payload: SessionCommand = {
+          kind: 'permission_decision',
+          sessionId: row.sessionId,
+          requestId: row.requestId,
+          decision: 'deny',
+        };
+        const appended = await append(draft, {
+          id: commandId,
+          agentId: row.agentId,
+          sessionId: row.sessionId,
+          kind: 'permission_decision',
+          payload,
+          createdBy: PERMISSION_SWEEPER_PRINCIPAL,
+        });
+        expired.push({
+          agentId: row.agentId,
+          sessionId: row.sessionId,
+          requestId: row.requestId,
+          event: { ...draft, seq: appended.seq } as SessionEvent,
+          command: { id: commandId, payload },
+        });
+      }
+      return expired;
+    },
+  };
+
   const keyStore: ChannelKeyStore = {
     async get() {
       return undefined;
@@ -186,6 +298,13 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   const eventStore: SessionEventStore = {
     async append(draft) {
       return append(draft);
+    },
+    async appendPermissionRequested(draft, input) {
+      const appended = await append(draft);
+      if (!appended.duplicate) {
+        insertPermissionRow(input);
+      }
+      return appended;
     },
   };
 
@@ -236,6 +355,7 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     eventStore,
     outboxStore,
     api,
+    permissions,
     rows,
     eventsBySession,
     outbox,
@@ -288,6 +408,9 @@ export function channelStubs(): {
       async append() {
         throw new Error('channel event append is not part of the session API tests');
       },
+      async appendPermissionRequested() {
+        throw new Error('channel permission append is not part of the session API tests');
+      },
     },
     outboxStore: {
       async listUndelivered() {
@@ -296,6 +419,19 @@ export function channelStubs(): {
       async markDelivered() {
         return false;
       },
+    },
+  };
+}
+
+/** #356 — the permission store slot for fixtures that read/stream only and
+ *  never decide or sweep. */
+export function permissionsStub(): SessionPermissionStore {
+  return {
+    async decide() {
+      throw new Error('permission decide is not part of the session API tests');
+    },
+    async expireDue() {
+      throw new Error('permission sweep is not part of the session API tests');
     },
   };
 }
