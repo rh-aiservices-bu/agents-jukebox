@@ -68,6 +68,23 @@ describe('loadConfig (providers + shared env keys)', () => {
     );
   });
 
+  it('defaults the session stream caps to 3/8 (#355)', async () => {
+    const config = await loadWith({});
+    expect(config.sessionMaxStreamsPerAgent).toBe(3);
+    expect(config.sessionMaxStreamsPerUser).toBe(8);
+  });
+
+  it('SESSION_MAX_STREAMS_PER_AGENT / _PER_USER reject 0 and non-integers (#355)', async () => {
+    for (const name of ['SESSION_MAX_STREAMS_PER_AGENT', 'SESSION_MAX_STREAMS_PER_USER']) {
+      await expect(loadWith({ [name]: '0' })).rejects.toThrow(
+        new RegExp(`${name} value 0 is not a valid positive integer`),
+      );
+      await expect(loadWith({ [name]: 'abc' })).rejects.toThrow('not a valid positive integer');
+    }
+    const config = await loadWith({ SESSION_MAX_STREAMS_PER_AGENT: '2' });
+    expect(config.sessionMaxStreamsPerAgent).toBe(2);
+  });
+
   it('READY_DB_TIMEOUT_MS at or above the 5000 probe-timeout ceiling fails loud (#182, r1)', async () => {
     await expect(loadWith({ READY_DB_TIMEOUT_MS: '5000' })).rejects.toThrow('must stay below 5000');
     await expect(loadWith({ READY_DB_TIMEOUT_MS: '6000' })).rejects.toThrow(

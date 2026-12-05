@@ -21,6 +21,22 @@
         }
       }
     },
+    "consoleLimits": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "sessionMaxStreamsPerAgent": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "SESSION_MAX_STREAMS_PER_AGENT (#355): the per-agent session SSE stream cap. The backend loader rejects 0 and non-integers at boot."
+        },
+        "sessionMaxStreamsPerUser": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "SESSION_MAX_STREAMS_PER_USER (#355): the per-user session SSE stream cap; admins are exempt from this bound only. The backend loader rejects 0 and non-integers at boot."
+        }
+      }
+    },
     "maasProxy": {
       "type": "object",
       "additionalProperties": true,

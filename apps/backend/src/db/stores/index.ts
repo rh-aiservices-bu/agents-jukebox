@@ -130,6 +130,7 @@ export {
 export {
   type AppendSessionEventResult,
   appendSessionEvent,
+  appendSessionEventWithOutbox,
   countSessionEvents,
   listSessionEvents,
   SessionNotFoundError,
@@ -144,6 +145,7 @@ export {
 export {
   bindHarnessSession,
   createSession,
+  createSessionWithOutbox,
   deleteSessionContent,
   endSession,
   getSessionForAgent,

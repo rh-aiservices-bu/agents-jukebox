@@ -638,6 +638,8 @@ replay semantics own the retry.
 | `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
 | `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
 | `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
+| `consoleLimits.sessionMaxStreamsPerAgent` | `SESSION_MAX_STREAMS_PER_AGENT` | `3` | The per-agent session SSE stream cap (#355): admission happens before any header and answers `429 stream_limit_reached`. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
+| `consoleLimits.sessionMaxStreamsPerUser` | `SESSION_MAX_STREAMS_PER_USER` | `8` | The per-user session SSE stream cap across all of a caller's agents (#355); members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still applies). Same fail-loud contract and nil-safe chart key as `sessionMaxStreamsPerAgent` (backend default 8). |
 
 The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint
 30/min) and the `/term` ticket TTL (30 s, purge on every mint plus the login
@@ -654,6 +656,20 @@ chart key in M23 — a deployment that needs another bound sets it on the
 console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
 at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
 the 20 s ping and the two-miss termination are protocol constants, not values.
+
+### Session stream bounds (#355)
+
+The session event stream (`GET /api/agents/:id/sessions/:sid/stream`,
+api.md § Session API) is `no-store`, never compressed and never buffered;
+it writes one raw frame per event behind `reply.hijack()`. The heartbeat is
+the code constant `SESSION_STREAM_HEARTBEAT_MS = 15000` (a `: keep-alive`
+comment while idle) — deliberately NOT a chart knob in M23. The two
+`consoleLimits.sessionMaxStreams*` values above are the only stream knobs;
+the 1 MiB pending-frame bound and the 500-row backlog page are code
+constants (a slow consumer is disconnected and resumes from
+`Last-Event-ID`). Revocation and shutdown end a stream with the final
+`event: revoked` frame and FIN, so a draining pod never waits on a
+keep-alive SSE connection.
 
 ### `storageQuota.*` (#139)
 

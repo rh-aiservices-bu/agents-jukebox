@@ -71,6 +71,7 @@ import {
   INVALID_BODY,
   KEPT_VOLUME_LIMIT_REACHED,
   type LoadAgentForUser,
+  RATE_LIMIT_BODY,
   RUNNING_LIMIT_REACHED,
   routeErrorHandlerFor,
   SANDBOX_NAME_CONFLICT,
@@ -411,15 +412,6 @@ async function checkRunningCap(input: {
   }
   return undefined;
 }
-
-// #184 — the rate limiter's thrown plain object (its errorResponseBuilder
-// result) carries statusCode 429; the branch below answers the static
-// unified body — mapping it through the invalid_body branch would rewrite
-// the code.
-const RATE_LIMIT_BODY: AgentErrorBody = agentError(
-  'rate_limited',
-  'too many requests; retry later',
-);
 
 const agent500 = routeErrorHandlerFor('agent', INVALID_BODY);
 

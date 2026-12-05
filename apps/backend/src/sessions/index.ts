@@ -1,17 +1,26 @@
-// Session layer module barrel (#353, M23). Builds the four bound stores once
-// (the `bindAgentStore` pattern) and exposes the channel registration and
-// credential helpers. #355 adds the routes/bus on top of the same stores.
-
+// Session layer module barrel (#351/#353/#355, M23). Builds the four bound
+// channel stores and the session API store slice once (the
+// `bindAgentStore` pattern) and exposes the channel registration, the
+// in-process bus, the service and the API/stream routes.
 import type { TransactionalDb } from '../db/connection.js';
 import {
   type ChannelKeyRow,
   getChannelKey,
   upsertChannelKey,
 } from '../db/stores/channel-key-store.js';
-import { appendSessionEvent } from '../db/stores/session-event-store.js';
-import { listUndeliveredOutbox, markOutboxDelivered } from '../db/stores/session-outbox-store.js';
+import {
+  appendSessionEvent,
+  appendSessionEventWithOutbox,
+  listSessionEvents,
+} from '../db/stores/session-event-store.js';
+import {
+  enqueueOutbox,
+  listUndeliveredOutbox,
+  markOutboxDelivered,
+} from '../db/stores/session-outbox-store.js';
 import {
   bindHarnessSession,
+  createSessionWithOutbox,
   endSession,
   getSessionForAgent,
   listSessionsForAgent,
@@ -19,6 +28,7 @@ import {
 } from '../db/stores/session-store.js';
 import type { SessionEventStore, SessionOutboxStore, SessionStore } from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import type { SessionApiStores } from './service.js';
 
 export interface SessionStores {
   keyStore: ChannelKeyStore;
@@ -50,6 +60,21 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
   };
 }
 
+/** #355 — the session API's store slice. The two `…WithOutbox` functions
+ *  keep the exactly-once writes atomic (event + prompt command commit in one
+ *  transaction; session row + `session_new` likewise). */
+export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
+  return {
+    create: (input, outbox) => createSessionWithOutbox(db, input, outbox),
+    get: (agentId, sessionId) => getSessionForAgent(db, agentId, sessionId),
+    list: (agentId, limit) => listSessionsForAgent(db, agentId, limit),
+    appendEvent: (draft, outbox) => appendSessionEventWithOutbox(db, draft, outbox),
+    listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),
+    enqueueOutbox: (input) => enqueueOutbox(db, input),
+  };
+}
+
+export { createSessionBus, type SessionBus } from './bus.js';
 export {
   type ChannelLog,
   registerSessionChannelRoutes,
@@ -70,5 +95,30 @@ export {
   ensureChannelCredential,
 } from './channel-credential.js';
 export { type ChannelRegistry, createChannelRegistry } from './registry.js';
+export { registerSessionRoutes, type SessionRouteDeps } from './routes.js';
+export {
+  createSessionService,
+  INVALID_AFTER,
+  INVALID_MESSAGE,
+  parseAfterValue,
+  parseSessionCreateBody,
+  parseSessionMessageBody,
+  SESSION_ENDED,
+  SESSION_NOT_FOUND,
+  SESSION_TITLE_MAX_LENGTH,
+  type SessionApiStores,
+  type SessionResult,
+  type SessionService,
+  toSessionSummary,
+} from './service.js';
+export {
+  createSessionStreams,
+  SESSION_STREAM_HEADERS,
+  SESSION_STREAM_HEARTBEAT_MS,
+  type SessionStreamDeps,
+  type SessionStreamLimits,
+  type SessionStreams,
+  STREAM_LIMIT_REACHED,
+} from './stream.js';
 
 export type { ChannelKeyRow, SessionRow };

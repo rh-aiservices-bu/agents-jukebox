@@ -57,9 +57,16 @@ Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `GET /api/agents/:id/effective-policy` (#86),
 `GET /api/agents/:id/network-requests` (#111),
 `POST /api/agents/:id/network-requests/:chunkId/approve` (#111),
-`POST /api/agents/:id/network-requests/:chunkId/reject` (#111) and see
+`POST /api/agents/:id/network-requests/:chunkId/reject` (#111),
+the session list/create (`GET|POST /api/agents/:id/sessions`), the
+stored-event and live-stream reads (`GET …/sessions/:sid/events`,
+`GET …/sessions/:sid/stream`) and the message/cancel writes (#355:
+`POST …/sessions/:sid/messages`, `POST …/sessions/:sid/cancel`) and see
 the agent in `GET /api/agents`; they may never rename, delete, re-share,
-reconfigure it or relay a credential.
+reconfigure it or relay a credential. Administrators who are not the
+owner see session **metadata** only — the list and each
+`SessionSummary` — and every session content read or write answers `403
+admin_metadata_only` (#355).
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
 callers may all trigger them, recreate included.
@@ -408,6 +415,88 @@ Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 404 `network_request_not_found` (as in approve); 409
 `network_request_stale` (stale token or decided meanwhile); 502
 `network_requests_unavailable`; 500.
+
+### Session API (#355)
+
+The session layer's console half (ADR-016 § D7): a REST surface for
+sessions, stored events and the live event stream. Every route resolves
+the agent through `loadAgentForUser(req, id, { requireOwner: false })`
+first (invariant 8), so the access matrix is the agent one: owner,
+shared user and shared group may list, read content, create and write;
+an administrator who is **not** the owner sees metadata only (the list
+and each `SessionSummary`) and every content or write route answers
+`403 admin_metadata_only`. An admin who owns the agent is `role:
+'owner'` and follows the owner column. A stranger, an unknown or
+malformed agent id and an unauthenticated call are the gate's own `404
+agent_not_found` / `401 unauthenticated`; after the gate, a malformed,
+unknown or another agent's session id is one `404 session_not_found`
+body — never "exists but not yours".
+
+`SessionSummary` is `{ id, agentId, title, state: 'active' | 'ended',
+createdBy, createdAt, lastEventAt, lastSeq }`. `lastSeq` is the highest
+assigned event `seq` (0 before the first event). The events response's
+`nextSeq` is the highest `seq` in the page, or the request's `after`
+when the page is empty — pass it back as `after` to continue.
+
+| Method and path | Purpose | Access | Success |
+|---|---|---|---|
+| `GET /api/agents/:id/sessions?limit=` | List, newest first; `limit` 1–500, default 500 | owner/shared; admin metadata | `200 { sessions: SessionSummary[] }` |
+| `POST /api/agents/:id/sessions` | Create; queues `session_new` | owner/shared | `201 SessionSummary` |
+| `GET /api/agents/:id/sessions/:sid/events?after=<seq>&limit=` | Stored events after a sequence | owner/shared | `200 { events, nextSeq }` |
+| `GET /api/agents/:id/sessions/:sid/stream` | Server-sent events, live | owner/shared | `200 text/event-stream` |
+| `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues `prompt` | owner/shared | `202 { sessionId, seq }` |
+| `POST /api/agents/:id/sessions/:sid/cancel` | Queues `cancel` | owner/shared | `202 { sessionId }` |
+
+Rate limits (per caller `sub`, 60 s buckets, the shared `rate_limited`
+body and `retry-after` header): create 10/min, message 30/min, cancel
+30/min. The three GETs are unlimited.
+
+Create (`POST /sessions`): the body is optional; `{ title? }` accepts a
+string title of at most 200 characters. An absent/`null` body, `{}` and
+extra keys are accepted; a non-object body, a non-string title or a
+201-character title is `400 invalid_body`. The session row and its
+`session_new` command commit in one transaction; a stopped agent queues
+the command and #353's reconnect flush delivers it after the next start
+(no status check on create).
+
+Message (`POST …/messages`): `{ text }` must be a non-empty string of at
+most 32768 UTF-8 bytes (`400 invalid_message`). The session must be
+`active` (`409 session_ended`) and the agent must be `running`
+(`409 agent_not_running`, nothing stored; a failed status read is
+`502 agent_runtime_failed`). The user event (`role: 'user'`, `final:
+true`, `author: { sub, name }`, `hostEventId: console:<uuid>`) and the
+prompt outbox command commit in one transaction. A live channel is
+flushed immediately; a channel-down prompt stays queued and is replayed
+after the next `hello`, the host de-duplicating by command id, so it is
+delivered exactly once. `delivered_at` flips only on the host's
+`command_ack`, never on write-to-socket. The stored event is published
+on the in-process bus before the `202` reaches the caller.
+
+Cancel (`POST …/cancel`): the same `404`/`409` legs as message
+(`409 session_ended`, `409 agent_not_running`, `502
+agent_runtime_failed`); queues one `cancel` command.
+
+Stream (`GET …/stream`): a plain authenticated GET (the Origin rule does
+not apply — the method is safe and the stream never writes). Headers:
+`content-type: text/event-stream; charset=utf-8`, `cache-control:
+no-store`, `connection: keep-alive`, `x-accel-buffering: no`; the stream
+is never compressed or buffered (`reply.hijack()` plus raw writes). Each
+event is `id: <seq>\ndata: <JSON SessionEvent>\n\n`. On open the stream
+subscribes before reading the backlog, so a live event that commits
+during the replay is buffered and flushed in order; de-duplication is by
+`seq` only (no gap, no duplicate). Resume: `Last-Event-ID` first, else
+`?after=`, default `0`; anything but a non-negative decimal integer is
+`400 invalid_after`. While idle, a `: keep-alive` comment is written
+every 15 s (`SESSION_STREAM_HEARTBEAT_MS`, a code constant, no chart
+knob). Open streams are bounded per agent
+(`consoleLimits.sessionMaxStreamsPerAgent`, default 3) and per non-admin
+user (`consoleLimits.sessionMaxStreamsPerUser`, default 8); admission
+happens before any header and answers `429 stream_limit_reached`.
+Revocation (share removal, agent delete) and shutdown end the stream
+with one final `event: revoked` frame whose data is
+`{"sessionId","reason":"revoked"|"shutdown"}`, then FIN; a client that
+reconnects with the last `id` resumes without loss, and a slow consumer
+is disconnected so it can resume from `Last-Event-ID`.
 
 ### `GET /api/agents/:id/approved-rules` (#193)
 

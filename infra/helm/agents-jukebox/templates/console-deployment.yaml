@@ -190,6 +190,17 @@ spec:
             - name: TERM_MAX_SOCKETS_PER_USER
               value: {{ $limits184.termMaxSocketsPerUser | int | quote }}
             {{- end }}
+            # #355 — the session SSE stream caps share the fail-loud
+            # positiveIntEnv contract (`| int` so a coerced 0 is rejected at
+            # boot, never silently admitted).
+            {{- if not (kindIs "invalid" $limits184.sessionMaxStreamsPerAgent) }}
+            - name: SESSION_MAX_STREAMS_PER_AGENT
+              value: {{ $limits184.sessionMaxStreamsPerAgent | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $limits184.sessionMaxStreamsPerUser) }}
+            - name: SESSION_MAX_STREAMS_PER_USER
+              value: {{ $limits184.sessionMaxStreamsPerUser | int | quote }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT

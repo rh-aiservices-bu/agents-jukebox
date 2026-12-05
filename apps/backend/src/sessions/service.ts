@@ -1,0 +1,353 @@
+// Session API service (#355, M23; ADR-016). The message flow lives here so
+// #375 (wake on message) changes one place: validate, require a running
+// agent, append the user event and the prompt outbox row in ONE transaction,
+// publish, then flush the command when a channel is live. `delivered_at` is
+// never set here — only the host's `command_ack` flips it (#353), so a
+// channel-down message is queued and replayed exactly once on reconnect.
+//
+// Invariant 9: ids, seqs, byte counts, event types and statuses are the only
+// things this module may log. Message text, event payloads and command
+// bodies never reach a log line or an error body.
+import { randomUUID } from 'node:crypto';
+
+import {
+  type Agent,
+  type AgentStatus,
+  SESSION_MESSAGE_MAX_BYTES,
+  type SessionCommand,
+  type SessionEvent,
+  type SessionEventDraft,
+  type SessionSummary,
+} from '@agents-jukebox/shared';
+import type { FastifyBaseLogger } from 'fastify';
+
+import {
+  AGENT_NOT_RUNNING,
+  AGENT_RUNTIME_FAILED,
+  type AgentErrorBody,
+  agentError,
+  INVALID_BODY,
+} from '../agents/access.js';
+import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
+import type { EnqueueOutboxInput, OutboxRow } from '../db/stores/session-outbox-store.js';
+import type { SessionRow } from '../db/stores/session-store.js';
+import type { SessionBus } from './bus.js';
+import type { ChannelRegistry } from './registry.js';
+
+/** Console session ids are UUIDs; a malformed one is normalized to
+ *  `session_not_found` before any store call (Postgres would cast-fail). */
+const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** `POST /api/agents/:id/sessions` title bound (characters, not bytes). */
+export const SESSION_TITLE_MAX_LENGTH = 200;
+
+// The session API's error vocabulary. One body per meaning, shared by every
+// route so a caller can never tell "unknown" from "another agent's".
+export const SESSION_NOT_FOUND: AgentErrorBody = agentError(
+  'session_not_found',
+  'session not found',
+);
+export const SESSION_ENDED: AgentErrorBody = agentError('session_ended', 'this session has ended');
+export const INVALID_MESSAGE: AgentErrorBody = agentError(
+  'invalid_message',
+  `message text must be a non-empty string of at most ${SESSION_MESSAGE_MAX_BYTES} bytes`,
+);
+export const INVALID_AFTER: AgentErrorBody = agentError(
+  'invalid_after',
+  'after must be a non-negative integer',
+);
+
+export type SessionResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; status: 400 | 404 | 409 | 502; body: AgentErrorBody };
+
+function failure<S extends 400 | 404 | 409 | 502>(
+  status: S,
+  body: AgentErrorBody,
+): { ok: false; status: S; body: AgentErrorBody } {
+  return { ok: false, status, body };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** `POST /api/agents/:id/sessions`: absent/`null` body or `{}` creates an
+ *  untitled session; only `title` is read (extra keys are ignored). */
+export function parseSessionCreateBody(body: unknown): SessionResult<{ title?: string }> {
+  if (body === undefined || body === null) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(body)) {
+    return failure(400, INVALID_BODY);
+  }
+  const title = body.title;
+  if (title === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (typeof title !== 'string' || title.length > SESSION_TITLE_MAX_LENGTH) {
+    return failure(400, INVALID_BODY);
+  }
+  return { ok: true, value: { title } };
+}
+
+/** `POST /api/agents/:id/sessions/:sid/messages`: a non-empty string within
+ *  #351's `SESSION_MESSAGE_MAX_BYTES` (UTF-8 bytes). */
+export function parseSessionMessageBody(body: unknown): SessionResult<{ text: string }> {
+  if (!isPlainObject(body)) {
+    return failure(400, INVALID_MESSAGE);
+  }
+  const text = body.text;
+  if (
+    typeof text !== 'string' ||
+    text.length === 0 ||
+    Buffer.byteLength(text, 'utf8') > SESSION_MESSAGE_MAX_BYTES
+  ) {
+    return failure(400, INVALID_MESSAGE);
+  }
+  return { ok: true, value: { text } };
+}
+
+/** The resume cursor: `Last-Event-ID` first, then `?after=`, default 0.
+ *  Any non-string (a repeated header/query is an array) or a value that is
+ *  not a plain decimal integer is `400 invalid_after`. */
+export function parseAfterValue(raw: unknown): SessionResult<number> {
+  if (raw === undefined) {
+    return { ok: true, value: 0 };
+  }
+  if (typeof raw !== 'string' || !/^[0-9]{1,15}$/.test(raw)) {
+    return failure(400, INVALID_AFTER);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    return failure(400, INVALID_AFTER);
+  }
+  return { ok: true, value };
+}
+
+/** The wire projection of a session row: exactly the contract's
+ *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker). */
+export function toSessionSummary(row: SessionRow): SessionSummary {
+  return {
+    id: row.id,
+    agentId: row.agentId,
+    title: row.title,
+    state: row.state,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    lastEventAt: row.lastEventAt,
+    lastSeq: row.lastSeq,
+  };
+}
+
+/** The bound store slice the API reads. `sessions/index.ts` binds it over a
+ *  real pool; the route tests use an in-memory double. */
+export interface SessionApiStores {
+  create(
+    input: { id: string; agentId: string; title?: string; createdBy: string },
+    outbox: EnqueueOutboxInput,
+  ): Promise<SessionRow>;
+  get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
+  list(agentId: string, limit: number): Promise<SessionRow[]>;
+  appendEvent(
+    draft: SessionEventDraft,
+    outbox: EnqueueOutboxInput,
+  ): Promise<AppendSessionEventResult>;
+  listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
+  enqueueOutbox(input: EnqueueOutboxInput): Promise<OutboxRow>;
+}
+
+export interface SessionService {
+  create(input: {
+    agentId: string;
+    createdBy: string;
+    title?: string;
+  }): Promise<SessionResult<SessionRow>>;
+  list(agentId: string, limit: number): Promise<SessionRow[]>;
+  get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
+  events(input: {
+    agentId: string;
+    sessionId: string;
+    after?: number;
+    limit?: number;
+  }): Promise<SessionResult<{ events: SessionEvent[]; nextSeq: number }>>;
+  message(input: {
+    agent: Agent;
+    sessionId: string;
+    text: string;
+    author: { sub: string; name: string };
+  }): Promise<SessionResult<{ seq: number; textBytes: number }>>;
+  cancel(input: {
+    agent: Agent;
+    sessionId: string;
+    createdBy: string;
+  }): Promise<SessionResult<{ sessionId: string }>>;
+}
+
+export function createSessionService(deps: {
+  stores: SessionApiStores;
+  bus: SessionBus;
+  channels: Pick<ChannelRegistry, 'has' | 'send'>;
+  statusOf(agent: Agent): Promise<AgentStatus>;
+  log: Pick<FastifyBaseLogger, 'warn'>;
+}): SessionService {
+  const { stores, bus, channels, statusOf, log } = deps;
+
+  /** Delivers a committed command when a channel is live. A failure here is
+   *  never a request failure: the row stays undelivered and #353's reconnect
+   *  flush replays it, the host de-duplicating by command id. */
+  function flushCommand(agentId: string, command: { id: string; payload: SessionCommand }): void {
+    if (!channels.has(agentId)) return;
+    try {
+      channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
+    } catch (err) {
+      log.warn(
+        { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+        'session command flush failed',
+      );
+    }
+  }
+
+  async function loadSession(agentId: string, sessionId: string): Promise<SessionRow | undefined> {
+    if (!SESSION_ID_PATTERN.test(sessionId)) return undefined;
+    return stores.get(agentId, sessionId);
+  }
+
+  async function requireRunning(
+    agent: Agent,
+  ): Promise<{ ok: true } | { ok: false; status: 409 | 502; body: AgentErrorBody }> {
+    let status: AgentStatus;
+    try {
+      status = await statusOf(agent);
+    } catch {
+      // The status read's own failure is not a session verdict; answer the
+      // family's runtime error and write nothing.
+      return failure(502, AGENT_RUNTIME_FAILED);
+    }
+    if (status !== 'running') {
+      return failure(409, AGENT_NOT_RUNNING);
+    }
+    return { ok: true };
+  }
+
+  return {
+    async create(input) {
+      const sessionId = randomUUID();
+      const commandId = randomUUID();
+      const outbox = {
+        id: commandId,
+        agentId: input.agentId,
+        sessionId,
+        kind: 'session_new',
+        payload: { kind: 'session_new', sessionId },
+        createdBy: input.createdBy,
+      } satisfies EnqueueOutboxInput;
+      // No status check: a stopped agent just queues `session_new`; #353's
+      // resume flush delivers it after the next start.
+      const row = await stores.create(
+        { id: sessionId, agentId: input.agentId, title: input.title, createdBy: input.createdBy },
+        outbox,
+      );
+      flushCommand(input.agentId, outbox);
+      return { ok: true, value: row };
+    },
+
+    async list(agentId, limit) {
+      return stores.list(agentId, limit);
+    },
+
+    async get(agentId, sessionId) {
+      return loadSession(agentId, sessionId);
+    },
+
+    async events(input) {
+      const session = await loadSession(input.agentId, input.sessionId);
+      if (session === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      // History stays readable on an ended session: no status read here.
+      const events = await stores.listEvents(input.sessionId, input.after, input.limit);
+      const nextSeq = events.at(-1)?.seq ?? input.after ?? 0;
+      return { ok: true, value: { events, nextSeq } };
+    },
+
+    async message(input) {
+      const session = await loadSession(input.agent.id, input.sessionId);
+      if (session === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      if (session.state !== 'active') {
+        return failure(409, SESSION_ENDED);
+      }
+      const running = await requireRunning(input.agent);
+      if (!running.ok) {
+        return failure(running.status, running.body);
+      }
+      const draft: SessionEventDraft = {
+        sessionId: input.sessionId,
+        hostEventId: `console:${randomUUID()}`,
+        type: 'message',
+        at: new Date().toISOString(),
+        payload: {
+          role: 'user',
+          text: input.text,
+          final: true,
+          author: { sub: input.author.sub, name: input.author.name },
+        },
+      };
+      const outbox = {
+        id: randomUUID(),
+        agentId: input.agent.id,
+        sessionId: input.sessionId,
+        kind: 'prompt',
+        payload: {
+          kind: 'prompt',
+          sessionId: input.sessionId,
+          text: input.text,
+          ...(session.harnessSessionId !== null
+            ? { harnessSessionId: session.harnessSessionId }
+            : {}),
+        },
+        createdBy: input.author.sub,
+      } satisfies EnqueueOutboxInput;
+      // One transaction: the user event and the prompt command commit
+      // together, so a crash between them cannot lose the prompt.
+      const appended = await stores.appendEvent(draft, outbox);
+      if (!appended.duplicate) {
+        // Before the 202 reaches the caller, so a live stream sees it first.
+        bus.publish(input.sessionId, { ...draft, seq: appended.seq } as SessionEvent);
+        flushCommand(input.agent.id, outbox);
+      }
+      return {
+        ok: true,
+        value: { seq: appended.seq, textBytes: Buffer.byteLength(input.text, 'utf8') },
+      };
+    },
+
+    async cancel(input) {
+      const session = await loadSession(input.agent.id, input.sessionId);
+      if (session === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      if (session.state !== 'active') {
+        return failure(409, SESSION_ENDED);
+      }
+      // A queued cancel would fire against a later host lifetime, so the
+      // agent must be running now (the message rule).
+      const running = await requireRunning(input.agent);
+      if (!running.ok) {
+        return failure(running.status, running.body);
+      }
+      const outbox = {
+        id: randomUUID(),
+        agentId: input.agent.id,
+        sessionId: input.sessionId,
+        kind: 'cancel',
+        payload: { kind: 'cancel', sessionId: input.sessionId },
+        createdBy: input.createdBy,
+      } satisfies EnqueueOutboxInput;
+      const row = await stores.enqueueOutbox(outbox);
+      flushCommand(input.agent.id, row);
+      return { ok: true, value: { sessionId: input.sessionId } };
+    },
+  };
+}

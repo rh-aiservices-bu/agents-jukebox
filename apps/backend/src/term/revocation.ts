@@ -28,6 +28,19 @@ import type { AgentStore } from '../agents/store.js';
 import type { TermPrincipal } from '../auth/tickets.js';
 import type { AgentWithShares } from '../db/index.js';
 
+export type RevocationSurface = 'term' | 'app' | 'stream';
+
+/** Anything the registry can close on revocation. `/term` and `/apps` wrap
+ *  their WebSocket (close code 4403); #355's SSE streams end the response
+ *  with a final `event: revoked` frame. `onClosed` is the connection's own
+ *  end callback, so every death path deregisters exactly once. */
+export interface RevocableConnection {
+  /** Ends the connection; idempotent. */
+  close(): void;
+  /** Registers the connection's own end callback (deregistration). */
+  onClosed(listener: () => void): void;
+}
+
 export interface TermRevocation {
   /** Registers an upgraded socket under its agent and principal snapshot,
    *  then re-checks that one entry against a fresh row (closing 4403 if the
@@ -41,21 +54,26 @@ export interface TermRevocation {
     ws: WebSocket,
     surface?: 'term' | 'app',
   ): void;
+  /** #355 — registers a non-WebSocket watched connection (the SSE stream).
+   *  Same registration guarantee as `register`: re-checked once against a
+   *  fresh row so a revocation that raced the route's lookup still closes. */
+  registerStream(agentId: string, principal: TermPrincipal, connection: RevocableConnection): void;
   /** Re-decides every registered socket of `agentId` against a fresh row
    *  and closes (4403) the ones that no longer pass. Resolves with the
    *  number closed; never throws (fail-open, one warn record). */
   redecide(agentId: string): Promise<number>;
 }
 
-interface WatchedSocket {
+interface WatchedEntry {
   principal: TermPrincipal;
-  ws: WebSocket;
-  surface: 'term' | 'app';
+  surface: RevocationSurface;
+  connection: RevocableConnection;
 }
 
-const REVOKED_LOG: Record<'term' | 'app', string> = {
+const REVOKED_LOG: Record<RevocationSurface, string> = {
   term: 'term socket closed: authorization revoked',
   app: 'app socket closed: authorization revoked',
+  stream: 'session stream closed: authorization revoked',
 };
 const RECHECK_FAILED_LOG = 'term revocation re-check failed; live sockets left open';
 
@@ -64,32 +82,63 @@ export function createTermRevocation(deps: {
   log: Pick<FastifyBaseLogger, 'info' | 'warn'>;
 }): TermRevocation {
   const { store, log } = deps;
-  const sockets = new Map<string, Set<WatchedSocket>>();
+  const sockets = new Map<string, Set<WatchedEntry>>();
 
-  function remove(agentId: string, entry: WatchedSocket): void {
+  function remove(agentId: string, entry: WatchedEntry): void {
     const set = sockets.get(agentId);
     if (set === undefined) return;
     set.delete(entry);
     if (set.size === 0) sockets.delete(agentId);
   }
 
-  function closeRevoked(agentId: string, entry: WatchedSocket): void {
+  function closeRevoked(agentId: string, entry: WatchedEntry): void {
     // Removal first: a second check can never close the same socket again,
-    // and the socket's own 'close' listener finds nothing to remove.
+    // and the connection's own end listener finds nothing to remove.
     remove(agentId, entry);
-    // Content hazards: agentId, the principal's sub (a UUID) and the close
-    // code only — never terminal bytes, env, credentials or tickets.
-    log.info(
-      { agentId, sub: entry.principal.sub, closeCode: TERM_CLOSE_REVOKED },
-      REVOKED_LOG[entry.surface],
-    );
+    // Content hazards: agentId, the principal's sub (a UUID) and — for the
+    // WebSocket surfaces — the close code only; never terminal bytes, env,
+    // credentials, tickets or an event payload. The text is a per-surface
+    // lookup, not a ternary chain.
+    if (entry.surface === 'stream') {
+      log.info({ agentId, sub: entry.principal.sub }, REVOKED_LOG.stream);
+    } else {
+      log.info(
+        { agentId, sub: entry.principal.sub, closeCode: TERM_CLOSE_REVOKED },
+        REVOKED_LOG[entry.surface],
+      );
+    }
     // The close reaches runSession as a ws 'close' event, so onTerminated
     // does the usual `closing` bookkeeping and the #122 classifier logs the
-    // bridge's cancel at debug — nothing at error level.
-    entry.ws.close(TERM_CLOSE_REVOKED);
+    // bridge's cancel at debug — nothing at error level. A stream's close
+    // writes its final `revoked` frame and ends the response.
+    entry.connection.close();
   }
 
-  async function checkOne(agentId: string, entry: WatchedSocket): Promise<void> {
+  function addEntry(
+    agentId: string,
+    principal: TermPrincipal,
+    surface: RevocationSurface,
+    connection: RevocableConnection,
+  ): void {
+    let set = sockets.get(agentId);
+    if (set === undefined) {
+      set = new Set<WatchedEntry>();
+      sockets.set(agentId, set);
+    }
+    const entry: WatchedEntry = { principal, surface, connection };
+    set.add(entry);
+    // Every death path (bootstrap failure, 4409, client detach, a revocation
+    // close, a stream end) deregisters here — no other cleanup call site.
+    connection.onClosed(() => remove(agentId, entry));
+    // Fire-and-forget: checkOne's own read failure is absorbed inside; the
+    // catch only keeps a surprise throw from becoming an unhandled
+    // rejection (Node would take the process down).
+    void checkOne(agentId, entry).catch((err: unknown) => {
+      log.warn({ agentId, err }, RECHECK_FAILED_LOG);
+    });
+  }
+
+  async function checkOne(agentId: string, entry: WatchedEntry): Promise<void> {
     const set = sockets.get(agentId);
     if (set === undefined || !set.has(entry)) return;
     let found: AgentWithShares | undefined;
@@ -110,22 +159,14 @@ export function createTermRevocation(deps: {
 
   return {
     register(agentId, principal, ws, surface = 'term') {
-      let set = sockets.get(agentId);
-      if (set === undefined) {
-        set = new Set<WatchedSocket>();
-        sockets.set(agentId, set);
-      }
-      const entry: WatchedSocket = { principal, ws, surface };
-      set.add(entry);
-      // Every socket-death path (bootstrap failure, 4409, client detach,
-      // a revocation close) deregisters here — no other cleanup call site.
-      ws.once('close', () => remove(agentId, entry));
-      // Fire-and-forget: checkOne's own read failure is absorbed inside;
-      // the catch only keeps a surprise throw from becoming an unhandled
-      // rejection (Node would take the process down).
-      void checkOne(agentId, entry).catch((err: unknown) => {
-        log.warn({ agentId, err }, RECHECK_FAILED_LOG);
+      addEntry(agentId, principal, surface, {
+        close: () => ws.close(TERM_CLOSE_REVOKED),
+        onClosed: (listener) => ws.once('close', listener),
       });
+    },
+
+    registerStream(agentId, principal, connection) {
+      addEntry(agentId, principal, 'stream', connection);
     },
 
     async redecide(agentId) {
