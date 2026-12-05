@@ -23,9 +23,7 @@
   | `JUKEBOX_PERMISSION_TIMEOUT_S` | console setting; the host backstop is +30 s |
   | `JUKEBOX_JOURNAL_MAX_BYTES` | optional, default 64 MiB |
   | `HOME` | journal root `$HOME/.jukebox/session-host/` |
-
-  `JUKEBOX_CHANNEL_TOKEN` is a provider placeholder: the host never reads it
-  and never adds an `authorization` header.
+  | `JUKEBOX_CHANNEL_TOKEN` | `openshell:resolve:env:` placeholder; sent as `Authorization: Bearer`, substituted by the egress proxy (S18). The real secret never reaches the host. |
 
 ## Hard rules
 
@@ -33,8 +31,9 @@
   metadata. `src/log.ts` has no free-text field; the child's stderr is drained
   and discarded; journal lines carry events (which are the content store) and
   command ids only.
-- **Invariant 3/6:** the channel secret exists only in the provider. Never read
-  `JUKEBOX_CHANNEL_TOKEN`, never log an `authorization` value.
+- **Invariant 3/6:** the channel secret exists only in the provider. The host
+  reads only the `openshell:resolve:env:` placeholder and sends it as the
+  handshake bearer; never log an `authorization` value or any token.
 - The journal appends **before** a frame is sent and never drops an unacked
   event: a full journal pauses the child's stdout instead.
 - Commands are at-least-once: the row id is recorded before execution and
