@@ -26,6 +26,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   at a time; the log line carries counts only. No route deletes a session
   row and no admin content view exists (D1: admins stay metadata-only).
 
+- chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
+  session host built from milestone `45b6cf2f` is pinned
+  (`images/ocbox/session-host.pin`,
+  `session-host:0.1.0-9@sha256:032784c752c5083b7645c8672c6c83dc09f9926392d1eece8e8adb317aeae9fd`)
+  and the default catalog row pins the rebuilt image
+  (`ocbox:1.19.3-14@sha256:c9881a079b14278d768560b810a8fc32fe82c2e4124366448fba0cc08eea6a13`);
+  no behaviour beyond #438's streaming.
 - feat(presence): the session presence tier and the AgentPage Chat tab (#361,
   M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
   session channel writes it from stored `status` events (`blocked` +
