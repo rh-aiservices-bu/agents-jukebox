@@ -17,6 +17,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the digest-pinned #352 OCI image; the build verifies the checksum and
   the contract's `session_host` entry. The catalog pin moves to the
   in-repo digest; the chat row stays behind the M23 gate.
+- feat(sessions): the session host in the sandbox (#352, M23) — a new
+  `apps/session-host` workspace that owns the harness over ACP (stdio
+  JSON-RPC), maps OpenCode notifications to the shared seven-kind event
+  model, journals unacked events and executed command ids in
+  `$HOME/.jukebox/session-host/`, and dials out to the console channel with
+  hello/ack/command_ack, a 20 s ping and 1 s→15 s reconnect backoff. It holds
+  no credential (the supervisor substitutes it in the handshake), splits
+  oversized agent text at the payload bound (D-A), suppresses `session/load`
+  replay, owns `allow_session` scope and the permission backstop, and logs
+  ids/types/sizes/codes only. CI publishes a digest-pinned OCI image with
+  `/jukebox-session-host` and its SHA-256 for the ocbox image to copy.
 - feat(sessions): session composition and the harness chat catalog fields
   (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
   `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
@@ -25,7 +36,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
   `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
   from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
-  platform rule for the console host, scoped to `/agent-channel/**` and the session-host binary. Every
+  platform rule for the console host, restricted to the session-host binary
+  (the channel provider's own `/agent-channel/**` path scope belongs to
+  #353). Every
   other source naming that host is refused at write time
   (`console_host_reserved` on agent config hosts, shared-provider attach and
   approval) and dropped at compose time; a chat agent's start runs an
