@@ -1,0 +1,24 @@
+/* #359 — chat geometry. PF height utilities carry no paired min-height and
+ * no scroll-pane composite, so the conversation pane needs its own class
+ * (the AgentPage.css .aj-agent-terminal-pane precedent). No colors, no
+ * tokens. */
+.aj-chat {
+  display: flex;
+  flex-direction: column;
+  height: 70vh;
+  min-height: 24rem;
+}
+.aj-chat-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.aj-chat-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.aj-chat-user-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

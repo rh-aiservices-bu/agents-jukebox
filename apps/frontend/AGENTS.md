@@ -92,6 +92,25 @@
   mint-time 404 keeps the generic not-shared copy (#225). In production
   the backend serves the built SPA (single image).
 
+- Chat: `chat/` (`Chat`, `MessageList`, `Message`, `ToolActivity`,
+  `Composer`, `useSessionStream`) is the #359 chat view, mounted only
+  through the temporary `/agents/:id/chat` route until #361 adds the
+  AgentPage Chat tab. `useSessionStream` takes an injectable
+  `SessionStreamFactory` because happy-dom has no `EventSource`; cursor
+  rules: `?after=` on every deliberate reconnect (`Last-Event-ID` only
+  when the browser reconnects on its own), dedupe by `seq`, one source
+  per mounted view. Backoff: 1 s base, doubling, 15 s cap, five
+  attempts, and the budget resets only after a source stayed open 15 s.
+  Agent messages render as Markdown through `react-markdown` +
+  `remark-gfm` + `rehype-sanitize` with raw HTML dropped (`skipHtml`,
+  no `rehype-raw`, never `dangerouslySetInnerHTML`), a chat-local
+  sanitiser schema that also drops `img` elements (markdown images would
+  only be blocked by the app CSP — a beacon surface), and links
+  `target="_blank" rel="noopener noreferrer"`; user text, tool
+  summaries and permission descriptions stay plain text. Privacy:
+  message text never enters `localStorage`/`sessionStorage`, the URL,
+  notifications or logs; a malformed stream frame is dropped silently.
+
 - Configuration tab: `AgentConfigTab` + its three sections
   (`AgentAllowedHostsSection`, `AgentEnvSection`,
   `AgentCredentialsSection`) consume `GET|PUT /api/agents/:id/config`

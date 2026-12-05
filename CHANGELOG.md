@@ -10,6 +10,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(chat): the chat view streams a session and sends messages (#359, M24) —
+  `lib/sessionApi.ts` wraps the six session routes through `apiJson` with one
+  error mapper; `chat/useSessionStream.ts` follows the event stream from a
+  `seq` cursor (dedupe, `?after=` reconnect, 1 s→15 s backoff, five attempts,
+  manual reconnect) behind an injectable `EventSource` factory; the view folds
+  the seven shared event kinds into messages, in-place tool activity and an
+  approval placeholder (#360), renders agent Markdown through
+  `react-markdown`+`remark-gfm`+`rehype-sanitize` with raw HTML dropped and
+  safe links, and covers empty, connecting, waking and error states with a
+  keyboard- and screen-reader-usable composer. No message text enters browser
+  storage or the URL. Mounted only behind the temporary `/agents/:id/chat`
+  route until #361; Vitest only — browser rows are the verifier's.
 - docs(sessions): the M23 session layer is documented (#358, M23) — the
   architecture overview now carries the in-sandbox session host (ACP
   ownership, dial-out channel, journal and replay), the `sessions/` module
