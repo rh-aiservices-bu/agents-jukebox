@@ -34,7 +34,12 @@ import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
-import { type BackendConfig, DEFAULT_PROVIDERS } from './config.js';
+import {
+  type BackendConfig,
+  DEFAULT_PROVIDERS,
+  SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+  SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+} from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialHosts } from './credentials/store.js';
@@ -46,10 +51,24 @@ import {
   resolveCeiling,
 } from './policy/network-ceiling.js';
 import { registerSecurityHeaders } from './security-headers.js';
+import {
+  type ChannelRegistry,
+  createChannelRegistry,
+  createSessionBus,
+  createSessionStreams,
+  registerSessionChannelRoutes,
+  registerSessionRoutes,
+  type SessionApiStores,
+  type SessionBus,
+  type SessionPermissionStore,
+  type SessionStores,
+  type SessionStreamLimits,
+  type SessionStreams,
+} from './sessions/index.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
-import type { UpgradeRoute } from './upgrade.js';
+import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig };
@@ -163,6 +182,28 @@ export interface CreateAppOptions {
     // (fail-closed for every test app).
     appExposure?: AppExposure;
   };
+  // #353 — the session channel's stores and frame-rate bound. Optional like
+  // the rest of the block: absent = no /agent-channel/ surface (DB-free
+  // apps), production always wires it (index.ts).
+  // #355 — `api` present = the session API/SSE routes register (production
+  // always passes it; channel-only test apps omit it). `streamHeartbeatMs` is
+  // a test seam. `bus`/`registry` may be omitted (a DB-free app builds its
+  // own); index.ts passes the process-wide instances so #356's sweeper shares
+  // them with the channel and the API.
+  // #356 — `permissions` and `permissionTimeoutS` are REQUIRED inside the
+  // block: index.ts always wires the one bound store and the one loaded
+  // setting (row `expires_at` + sweeper cadence, and the channel's requested
+  // rows), so a forgotten production wiring fails compilation.
+  sessions?: SessionStores & {
+    frameRate: number;
+    api?: SessionApiStores;
+    streamLimits?: SessionStreamLimits;
+    bus?: SessionBus;
+    registry?: ChannelRegistry;
+    streamHeartbeatMs?: number;
+    permissions: SessionPermissionStore;
+    permissionTimeoutS: number;
+  };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #182 — the /api/ready DB leg. Optional like every other block: absent =
@@ -202,6 +243,8 @@ export interface CreateAppOptions {
       volumes: Pick<AgentVolumes, 'getPvc'>;
       configWorkspace: string;
       adminGroup: string | undefined;
+      // #354 — the console host a registration may not declare.
+      sessionChannel?: { publicOrigin: string };
     };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -333,25 +376,51 @@ export async function registerRoutes(
   app: FastifyInstance,
   options?: CreateAppOptions,
 ): Promise<void> {
-  // #150 — the live-terminal revocation registry: the bridge registers its
-  // attached sockets, the agent routes (shares replacement, agent delete)
-  // re-decide them. Built here because this is the only place both
-  // registrations meet; only meaningful when both are wired (a term-only
-  // app has no agent API, so no socket can attach).
+  // #150 — the live-connection revocation registry: the bridge registers its
+  // attached sockets (#355 adds the session SSE streams), the agent routes
+  // (shares replacement, agent delete) re-decide them. Built here because
+  // this is the only place the registrations meet; only meaningful when the
+  // agent API is wired (a term-only app has no agent API, so no socket can
+  // attach), and #355 needs it without `/term`.
   const revocation =
-    options?.term !== undefined && options.agents !== undefined
+    options?.agents !== undefined &&
+    (options.term !== undefined || options.sessions?.api !== undefined)
       ? createTermRevocation({ store: options.agents.store, log: app.log })
       : undefined;
   // #113 — the ONE upgrade table: term pushes `/term/`, the apps plugin
   // pushes `/apps/`; the listener closes over the array (`upgrade.ts`).
   const upgradeRoutes: UpgradeRoute[] = [];
 
+  // #355 — the session API's two shared singletons: the in-process event bus
+  // (#353's channel publishes into it) and the live-channel registry the
+  // message route flushes through. The stream set exists only when the
+  // agent API can authorize callers; both test seams are optional.
+  const sessionBus: SessionBus | undefined =
+    options?.sessions?.api === undefined ? undefined : (options.sessions.bus ?? createSessionBus());
+  const channelRegistry: ChannelRegistry | undefined =
+    options?.sessions === undefined
+      ? undefined
+      : (options.sessions.registry ?? createChannelRegistry());
+  const sessionStreams: SessionStreams | undefined =
+    options?.agents !== undefined && options.sessions?.api !== undefined && sessionBus !== undefined
+      ? createSessionStreams({
+          listEvents: options.sessions.api.listEvents,
+          bus: sessionBus,
+          revocation,
+          limits: options.sessions.streamLimits ?? {
+            maxPerAgent: SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+            maxPerUser: SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+          },
+          heartbeatMs: options.sessions.streamHeartbeatMs,
+          log: app.log,
+        })
+      : undefined;
+
   if (options?.term) {
     registerTermRoutes(app, {
       ...options.term,
       app,
       tickets: options.auth?.tickets,
-      allowedOrigin: options.auth?.config.publicOrigin,
       // The /term/:agentId upgrade needs a store lookup and a status
       // projection; absent when no agent API is wired. #198 — the bootstrap's
       // catalog read (the same store the #90 create guard and the runtime
@@ -365,6 +434,22 @@ export async function registerRoutes(
         : undefined,
       revocation,
       upgradeRoutes,
+    });
+  }
+
+  // #353 — the channel needs the term/apps dispatcher's shared table and the
+  // agent store. Registered after the term surface (order is irrelevant: the
+  // dispatcher closes over the array and is installed once below).
+  if (options?.sessions !== undefined && options.agents !== undefined) {
+    registerSessionChannelRoutes({
+      ...options.sessions,
+      store: options.agents.store,
+      upgradeRoutes,
+      log: app.log,
+      registry: channelRegistry,
+      ...(sessionBus === undefined
+        ? {}
+        : { publish: (event) => sessionBus.publish(event.sessionId, event) }),
     });
   }
 
@@ -449,6 +534,11 @@ export async function registerRoutes(
       // #236 — the DELETE's one time budget (absent = the routes'
       // compiled-in defaults; index.ts always wires the derived values).
       deleteBudget: options.agents.deleteBudget,
+      // #354 — the console's own host (platform channel rule, console-host
+      // refusals and the compose-time drop). Absent = pre-#354 composition
+      // (a router-only test app).
+      sessionChannel:
+        options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
@@ -480,6 +570,32 @@ export async function registerRoutes(
         // counts the attached shared providers' hosts; present exactly when
         // the registries are wired.
         listSharedProviderHosts,
+        // #354 — the platform rule in the budget and the console-host
+        // refusal at approve time.
+        getHarness: harnessStore === undefined ? undefined : (h) => harnessStore.getHarness(h),
+        sessionChannel:
+          options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin },
+      });
+    }
+    // #355 — the session API and SSE stream, beside the agent routes: the
+    // same `loadAgentForUser` instance, the same runtime status projection.
+    if (
+      options.sessions?.api !== undefined &&
+      sessionStreams !== undefined &&
+      sessionBus !== undefined &&
+      channelRegistry !== undefined
+    ) {
+      registerSessionRoutes(app, {
+        loadAgentForUser,
+        adminGroup,
+        statusOf: (agent) => runtime.statusOf(agent),
+        api: options.sessions.api,
+        bus: sessionBus,
+        channels: channelRegistry,
+        streams: sessionStreams,
+        permissions: options.sessions.permissions,
       });
     }
   }
@@ -531,8 +647,11 @@ export async function registerRoutes(
   // decorator, same error shape). #93 — the per-agent advanced-policy-panel
   // routes register beside both.
   if (options?.admin) {
+    // #354 — captured for the closure below (a narrowed `options.admin` is
+    // not preserved inside a callback).
+    const adminHarnessStore = options.admin.harnessStore;
     registerAdminRoutes(app, {
-      harnessStore: options.admin.harnessStore,
+      harnessStore: adminHarnessStore,
       refreshHarnessProfiles: options.admin.refreshHarnessProfiles,
       exposureCatalogChanged: options.admin.exposureCatalogChanged,
     });
@@ -565,12 +684,28 @@ export async function registerRoutes(
         ...options.admin.policy,
         listSharedProviderHosts: options.admin.policy.listSharedProviderHosts ?? derived,
         listCredentialHosts: options.admin.policy.listCredentialHosts ?? derivedCredentialHosts,
+        // #354 — the platform console-channel rule and the console-host
+        // drop must match the create compose (one harness row read).
+        getHarness:
+          options.admin.policy.getHarness ?? ((harness) => adminHarnessStore.getHarness(harness)),
+        sessionChannel:
+          options.admin.policy.sessionChannel ??
+          (options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin }),
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,
-    // the same error shape).
+    // the same error shape). #354 — the console-host refusal at registration.
     if (options.admin.sharedRegistry !== undefined) {
-      registerSharedRegistryRoutes(app, options.admin.sharedRegistry);
+      registerSharedRegistryRoutes(app, {
+        ...options.admin.sharedRegistry,
+        sessionChannel:
+          options.admin.sharedRegistry.sessionChannel ??
+          (options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin }),
+      });
     }
   }
 
@@ -601,6 +736,16 @@ export async function registerRoutes(
       allowedOrigin: auth.config.publicOrigin,
       publicOrigin: auth.config.publicOrigin,
       adminGroup: auth.config.adminGroup,
+    });
+  }
+
+  // #353 — ONE `upgrade` listener for every pushed surface. Term no longer
+  // installs it; a channel-only or apps-only app still dispatches, and an
+  // unknown prefix is destroyed by the dispatcher. No surface = no listener
+  // (the pre-#113 behaviour for a router-only test app).
+  if (upgradeRoutes.length > 0) {
+    installUpgradeDispatcher(app, upgradeRoutes, {
+      allowedOrigin: options?.auth?.config.publicOrigin,
     });
   }
 }

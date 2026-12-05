@@ -1,0 +1,480 @@
+// Session channel endpoint (#353, M23; ADR-016 § 3-4, D-D). The session host
+// in the sandbox dials `wss://<console>/agent-channel/<agentId>`; the
+// OpenShell provider substitutes the bearer credential in the handshake and
+// the console verifies `sha256(value)` against `agent_channel_keys` before
+// the WebSocket upgrade completes. Only ids, types, counts and close codes
+// are logged — never a frame, a header or a payload (invariant 9).
+//
+// The handler owns one frame pipeline per channel: hello (5 s) → resume acks
+// + outbox flush → events (stored, acked) / command_ack. A second valid
+// channel replaces the first (4414). Foreign sessions/agent ids close 4413.
+// Frames above the protocol cap close 4411; the token bucket closes 4412.
+
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+import {
+  AGENT_ID_PATTERN,
+  CONSOLE_CHANNEL_PATH_PREFIX,
+  checkSessionEventDraft,
+  SESSION_CLOSE_FOREIGN,
+  SESSION_CLOSE_FRAME_TOO_LARGE,
+  SESSION_CLOSE_PROTOCOL,
+  SESSION_CLOSE_RATE_LIMIT,
+  SESSION_CLOSE_REPLACED,
+  SESSION_FRAME_MAX_BYTES,
+  SESSION_PROTOCOL_VERSION,
+  type SessionEvent,
+  type SessionEventDraft,
+  type SessionFrame,
+} from '@agents-jukebox/shared';
+import { type RawData, type WebSocket, WebSocketServer } from 'ws';
+
+import type { AgentStore } from '../agents/store.js';
+import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
+import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
+import type { OutboxRow } from '../db/stores/session-outbox-store.js';
+import type { InsertPermissionRequestInput } from '../db/stores/session-permission-store.js';
+import type { SessionRow } from '../db/stores/session-store.js';
+import {
+  awaitUpgradeLookup,
+  rejectUpgrade,
+  type UpgradeLookup,
+  type UpgradeRoute,
+} from '../upgrade.js';
+import type { ChannelKeyStore } from './channel-credential.js';
+import { permissionRequestInput } from './permissions.js';
+import { type ChannelRegistry, createChannelRegistry } from './registry.js';
+
+/** One channel per agent carries at most this many sessions on resume; the
+ *  same bound batches the outbox. Both are defensively large, not user-set. */
+const RESUME_SESSION_LIMIT = 1000;
+const OUTBOX_FLUSH_LIMIT = 1000;
+/** The host has this long to send its first `hello`. */
+const HELLO_TIMEOUT_MS = 5_000;
+/** S18 held a channel open 60 min with 20 s pings; two misses terminate. */
+const PING_INTERVAL_MS = 20_000;
+const PING_MISS_LIMIT = 2;
+
+/** The session stores the channel reads. The bound forms live in
+ *  `sessions/index.ts`; the channel never sees a pool. */
+export interface SessionStore {
+  listForAgent(agentId: string, limit: number): Promise<SessionRow[]>;
+  getForAgent(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
+  bindHarnessSession(sessionId: string, harnessSessionId: string): Promise<SessionRow | undefined>;
+  end(sessionId: string): Promise<SessionRow | undefined>;
+}
+
+export interface SessionEventStore {
+  append(draft: SessionEventDraft): Promise<AppendSessionEventResult>;
+  /** #356 — one transaction: the `requested` event and its permission row
+   *  commit together. Required (not optional): a miswired app is a compile
+   *  error, never a silently unrow'd approval. */
+  appendPermissionRequested(
+    draft: SessionEventDraft,
+    input: InsertPermissionRequestInput,
+  ): Promise<AppendSessionEventResult>;
+}
+
+export interface SessionOutboxStore {
+  listUndelivered(agentId: string, limit: number): Promise<OutboxRow[]>;
+  markDelivered(agentId: string, id: string): Promise<boolean>;
+}
+
+export interface ChannelLog {
+  info(obj: Record<string, unknown>, msg: string): void;
+  warn(obj: Record<string, unknown>, msg: string): void;
+  error(obj: Record<string, unknown>, msg: string): void;
+}
+
+export interface SessionChannelDeps {
+  store: Pick<AgentStore, 'getAgentWithShares'>;
+  keyStore: ChannelKeyStore;
+  sessionStore: SessionStore;
+  eventStore: SessionEventStore;
+  outboxStore: SessionOutboxStore;
+  frameRate: number;
+  upgradeRoutes: UpgradeRoute[];
+  log: ChannelLog;
+  /** #356 — the deploy setting every `requested` row's `expires_at` uses
+   *  (the same value #354 composes into the sandbox as the host backstop). */
+  permissionTimeoutS: number;
+  /** #355 wires the in-process event bus; absent is a no-op in #353. */
+  publish?: (event: SessionEvent) => void;
+  /** Test seam; production uses the module constants. */
+  helloTimeoutMs?: number;
+  pingIntervalMs?: number;
+  registry?: ChannelRegistry;
+}
+
+interface ChannelState {
+  hello: boolean;
+  closeReason: string;
+  events: number;
+  commands: number;
+}
+
+function rawBytes(data: RawData): number {
+  if (Array.isArray(data)) {
+    return data.reduce((total, chunk) => total + chunk.length, 0);
+  }
+  return Buffer.isBuffer(data) ? data.length : data.byteLength;
+}
+
+function rawText(data: RawData): string {
+  if (Array.isArray(data)) {
+    return Buffer.concat(data).toString('utf8');
+  }
+  return Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.from(data).toString('utf8');
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function secretMatches(value: string, expectedHex: string): boolean {
+  const actual = sha256Hex(value);
+  if (actual.length !== expectedHex.length) {
+    return false;
+  }
+  return timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expectedHex, 'hex'));
+}
+
+function bearerToken(header: string | undefined): string | undefined {
+  if (header === undefined) {
+    return undefined;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match?.[1];
+}
+
+function send(socket: WebSocket, frame: SessionFrame | Record<string, unknown>): void {
+  if (socket.readyState === 1) {
+    socket.send(JSON.stringify(frame));
+  }
+}
+
+function closeWith(socket: WebSocket, code: number, reason: string): void {
+  try {
+    socket.close(code, reason);
+  } catch {
+    socket.terminate();
+  }
+}
+
+interface ChannelLookup {
+  agentId: string;
+  key: ChannelKeyRow;
+}
+
+/**
+ * Registers the `/agent-channel/` upgrade surface. The caller owns the one
+ * dispatcher (`app.ts` installs it after every surface has pushed its route).
+ */
+export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
+  const registry = deps.registry ?? createChannelRegistry();
+  const frameRate = deps.frameRate;
+  const helloTimeoutMs = deps.helloTimeoutMs ?? HELLO_TIMEOUT_MS;
+  const pingIntervalMs = deps.pingIntervalMs ?? PING_INTERVAL_MS;
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 2 * SESSION_FRAME_MAX_BYTES,
+  });
+
+  function handleUpgrade(
+    req: Parameters<UpgradeRoute['handle']>[0],
+    socket: Parameters<UpgradeRoute['handle']>[1],
+    head: Buffer,
+    _url: URL,
+    pathname: string,
+  ): void {
+    const rawId = pathname.slice(CONSOLE_CHANNEL_PATH_PREFIX.length);
+    if (!AGENT_ID_PATTERN.test(rawId)) {
+      rejectUpgrade(socket, 404, 'agent_not_found');
+      return;
+    }
+    const token = bearerToken(req.headers.authorization);
+    if (token === undefined) {
+      rejectUpgrade(socket, 401, 'channel_unauthorized');
+      return;
+    }
+    const lookup = (async (): Promise<ChannelLookup | undefined> => {
+      const agent = await deps.store.getAgentWithShares(rawId);
+      if (agent === undefined) {
+        return undefined;
+      }
+      const key = await deps.keyStore.get(rawId);
+      if (key === undefined) {
+        return undefined;
+      }
+      return { agentId: rawId, key };
+    })();
+    void (async () => {
+      let outcome: UpgradeLookup<ChannelLookup>;
+      try {
+        outcome = await awaitUpgradeLookup(socket, lookup);
+      } catch (err) {
+        deps.log.error(
+          { agentId: rawId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'session channel: agent lookup failed',
+        );
+        rejectUpgrade(socket, 500, 'channel_lookup_failed');
+        return;
+      }
+      if (outcome.kind === 'timeout') {
+        rejectUpgrade(socket, 503, 'channel_lookup_timeout');
+        return;
+      }
+      if (outcome.kind === 'gone' || outcome.found === undefined) {
+        rejectUpgrade(socket, 404, 'agent_not_found');
+        return;
+      }
+      if (!secretMatches(token, outcome.found.key.keySha256)) {
+        rejectUpgrade(socket, 401, 'channel_unauthorized');
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        attach(ws, outcome.found as ChannelLookup);
+      });
+    })();
+  }
+
+  function attach(ws: WebSocket, lookup: ChannelLookup): void {
+    const { agentId } = lookup;
+    const state: ChannelState = { hello: false, closeReason: 'peer', events: 0, commands: 0 };
+    let tokens = frameRate * 2;
+    let lastRefill = Date.now();
+    let missedPings = 0;
+    let helloTimer: NodeJS.Timeout | undefined;
+    let pingTimer: NodeJS.Timeout | undefined;
+    let queue = Promise.resolve();
+
+    const close = (code: number, reason: string): void => {
+      state.closeReason = reason;
+      closeWith(ws, code, reason);
+    };
+
+    // Token bucket: `frameRate` frames/s with a 2x burst; every inbound frame
+    // (including hello/ack) costs one token.
+    const allowFrame = (): boolean => {
+      const now = Date.now();
+      tokens = Math.min(frameRate * 2, tokens + ((now - lastRefill) / 1000) * frameRate);
+      lastRefill = now;
+      if (tokens < 1) {
+        return false;
+      }
+      tokens -= 1;
+      return true;
+    };
+
+    const flushResume = async (): Promise<void> => {
+      const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
+      for (const session of sessions) {
+        // The resume ack carries no host id; the host trims its journal from
+        // event acks, where the host id is known.
+        send(ws, {
+          type: 'ack',
+          sessionId: session.id,
+          upTo: session.lastSeq,
+          hostEventId: '',
+        });
+      }
+      const pending = await deps.outboxStore.listUndelivered(agentId, OUTBOX_FLUSH_LIMIT);
+      for (const row of pending) {
+        send(ws, { type: 'command', id: row.id, command: row.payload });
+        state.commands += 1;
+      }
+    };
+
+    const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
+      if (state.hello) {
+        close(SESSION_CLOSE_PROTOCOL, 'duplicate_hello');
+        return;
+      }
+      if (frame.protocol !== SESSION_PROTOCOL_VERSION) {
+        close(SESSION_CLOSE_PROTOCOL, 'protocol');
+        return;
+      }
+      if (frame.agentId !== agentId) {
+        close(SESSION_CLOSE_FOREIGN, 'foreign_agent');
+        return;
+      }
+      state.hello = true;
+      if (helloTimer !== undefined) {
+        clearTimeout(helloTimer);
+        helloTimer = undefined;
+      }
+      const previous = registry.register(agentId, ws);
+      if (previous !== undefined) {
+        closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
+      }
+      deps.log.info({ agentId }, 'session channel open');
+      try {
+        await flushResume();
+      } catch (err) {
+        deps.log.error(
+          { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'session channel: resume flush failed',
+        );
+        close(1011, 'resume_failed');
+      }
+    };
+
+    const onEvent = async (draft: SessionEventDraft): Promise<void> => {
+      const session = await deps.sessionStore.getForAgent(agentId, draft.sessionId);
+      if (session === undefined) {
+        close(SESSION_CLOSE_FOREIGN, 'foreign_session');
+        return;
+      }
+      const permission = permissionRequestInput(draft, agentId, deps.permissionTimeoutS);
+      const appended =
+        permission === undefined
+          ? await deps.eventStore.append(draft)
+          : await deps.eventStore.appendPermissionRequested(draft, permission);
+      if (draft.type === 'lifecycle') {
+        const harnessSessionId = draft.payload.harnessSessionId;
+        if (
+          (draft.payload.state === 'started' || draft.payload.state === 'resumed') &&
+          typeof harnessSessionId === 'string' &&
+          harnessSessionId.length > 0
+        ) {
+          await deps.sessionStore.bindHarnessSession(draft.sessionId, harnessSessionId);
+        } else if (draft.payload.state === 'ended') {
+          await deps.sessionStore.end(draft.sessionId);
+        }
+      }
+      state.events += 1;
+      deps.publish?.({ ...draft, seq: appended.seq } as SessionEvent);
+      send(ws, {
+        type: 'ack',
+        sessionId: draft.sessionId,
+        upTo: appended.seq,
+        hostEventId: draft.hostEventId,
+      });
+    };
+
+    const onMessage = async (data: RawData, isBinary: boolean): Promise<void> => {
+      if (isBinary) {
+        close(SESSION_CLOSE_PROTOCOL, 'binary_frame');
+        return;
+      }
+      if (rawBytes(data) > SESSION_FRAME_MAX_BYTES) {
+        close(SESSION_CLOSE_FRAME_TOO_LARGE, 'frame_too_large');
+        return;
+      }
+      if (!allowFrame()) {
+        close(SESSION_CLOSE_RATE_LIMIT, 'rate_limit');
+        return;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText(data));
+      } catch {
+        close(SESSION_CLOSE_PROTOCOL, 'invalid_json');
+        return;
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+        return;
+      }
+      const frame = parsed as Record<string, unknown>;
+      switch (frame.type) {
+        case 'hello': {
+          if (
+            typeof frame.protocol !== 'number' ||
+            !Number.isInteger(frame.protocol) ||
+            typeof frame.agentId !== 'string' ||
+            frame.agentId.length === 0
+          ) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
+            return;
+          }
+          await onHello({ protocol: frame.protocol, agentId: frame.agentId });
+          return;
+        }
+        case 'event': {
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          const checked = checkSessionEventDraft(frame.event);
+          if (!checked.ok) {
+            close(
+              checked.reason === 'too_large'
+                ? SESSION_CLOSE_FRAME_TOO_LARGE
+                : SESSION_CLOSE_PROTOCOL,
+              checked.reason,
+            );
+            return;
+          }
+          await onEvent(checked.event);
+          return;
+        }
+        case 'command_ack': {
+          if (!state.hello || typeof frame.id !== 'string' || frame.id.length === 0) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_command_ack');
+            return;
+          }
+          await deps.outboxStore.markDelivered(agentId, frame.id);
+          return;
+        }
+        default:
+          close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+      }
+    };
+
+    ws.on('message', (data, isBinary) => {
+      queue = queue
+        .then(() => onMessage(data, isBinary))
+        .catch((err: unknown) => {
+          deps.log.error(
+            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session channel: frame handling failed',
+          );
+          close(1011, 'internal_error');
+        });
+    });
+
+    ws.on('pong', () => {
+      missedPings = 0;
+    });
+    pingTimer = setInterval(() => {
+      if (missedPings >= PING_MISS_LIMIT) {
+        close(1011, 'ping_timeout');
+        return;
+      }
+      missedPings += 1;
+      try {
+        ws.ping();
+      } catch {
+        close(1011, 'ping_failed');
+      }
+    }, pingIntervalMs);
+
+    helloTimer = setTimeout(() => {
+      if (!state.hello) {
+        close(SESSION_CLOSE_PROTOCOL, 'hello_timeout');
+      }
+    }, helloTimeoutMs);
+
+    ws.on('close', (code) => {
+      clearTimeout(helloTimer);
+      clearInterval(pingTimer);
+      registry.remove(agentId, ws);
+      deps.log.info(
+        {
+          agentId,
+          closeCode: code,
+          reason: state.closeReason,
+          events: state.events,
+          commands: state.commands,
+        },
+        'session channel closed',
+      );
+    });
+    ws.on('error', (err: NodeJS.ErrnoException) => {
+      deps.log.warn({ agentId, code: err.code ?? null }, 'session channel socket error');
+    });
+  }
+
+  deps.upgradeRoutes.push({ pathPrefix: CONSOLE_CHANNEL_PATH_PREFIX, handle: handleUpgrade });
+}

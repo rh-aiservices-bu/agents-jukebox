@@ -11,11 +11,12 @@ import {
   HARNESS_NAMES,
   type Harness,
   type HarnessCatalogEntry,
+  type HarnessInterface,
   type HarnessProfileTemplate,
   parseImagePin,
 } from '@agents-jukebox/shared';
 
-import type { HarnessRuntimeConfig } from '../../config.js';
+import type { HarnessCatalogDefault } from '../../config.js';
 import type { Queryable } from '../connection.js';
 
 interface HarnessRow {
@@ -32,6 +33,10 @@ interface HarnessRow {
   profile_template: HarnessProfileTemplate | null;
   exposed_port: number | null;
   service_name: string | null;
+  // #354 — the session-layer declaration (migration 022).
+  interfaces: string[];
+  session_command: string[];
+  session_resume: boolean;
   updated_by: string | null;
   created_at: Date;
   updated_at: Date;
@@ -53,6 +58,12 @@ export interface CreateHarnessRowInput {
   profileTemplate: HarnessProfileTemplate | null;
   exposedPort: number | null;
   serviceName: string | null;
+  // #354 — optional so existing literal inserts keep compiling; the admin
+  // parser always supplies all three and `insertHarness` applies the SQL
+  // defaults for an absent value.
+  interfaces?: HarnessInterface[];
+  sessionCommand?: string[];
+  sessionResume?: boolean;
   // #194 — the creating administrator's Keycloak sub (the routes stamp it);
   // optional because `parseCreateHarnessBody` returns this type and the
   // parser must not invent provenance.
@@ -74,6 +85,9 @@ export interface UpdateHarnessRowInput {
   profileTemplate?: HarnessProfileTemplate | null;
   exposedPort?: number | null;
   serviceName?: string | null;
+  interfaces?: HarnessInterface[];
+  sessionCommand?: string[];
+  sessionResume?: boolean;
   updatedBy?: string | null;
 }
 
@@ -101,6 +115,9 @@ const UPDATE_COLUMNS: Record<keyof UpdateHarnessRowInput, string> = {
   profileTemplate: 'profile_template',
   exposedPort: 'exposed_port',
   serviceName: 'service_name',
+  interfaces: 'interfaces',
+  sessionCommand: 'session_command',
+  sessionResume: 'session_resume',
   updatedBy: 'updated_by',
 };
 
@@ -125,6 +142,11 @@ function toHarnessCatalogEntry(row: HarnessRow): HarnessCatalogEntry {
     profileTemplate: row.profile_template,
     exposedPort: row.exposed_port,
     serviceName: row.service_name,
+    // The admin write path validates; a direct-SQL value only ever degrades
+    // `chat` to false (`isChatCatalogDeclared`).
+    interfaces: row.interfaces as HarnessInterface[],
+    sessionCommand: row.session_command,
+    sessionResume: row.session_resume,
     updatedBy: row.updated_by,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -159,8 +181,10 @@ export async function insertHarness(
   try {
     result = await db.query<HarnessRow>(
       `INSERT INTO harnesses (key, display_name, image, tag, digest, default_command, cpu, memory,
-         volume_size, enabled, profile_template, exposed_port, service_name, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12, $13, $14)
+         volume_size, enabled, profile_template, exposed_port, service_name, updated_by,
+         interfaces, session_command, session_resume)
+       VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12, $13, $14,
+         $15::text[], $16::text[], $17)
        RETURNING *`,
       [
         input.key,
@@ -177,6 +201,9 @@ export async function insertHarness(
         input.exposedPort,
         input.serviceName,
         input.updatedBy ?? null,
+        input.interfaces ?? ['terminal'],
+        input.sessionCommand ?? [],
+        input.sessionResume ?? false,
       ],
     );
   } catch (err) {
@@ -277,17 +304,28 @@ export async function countAgentsForHarness(db: Queryable, key: Harness): Promis
  */
 export async function seedHarnessCatalog(
   db: Queryable,
-  catalog: Record<Harness, HarnessRuntimeConfig>,
+  catalog: Record<Harness, HarnessCatalogDefault>,
   opts?: { log?: (line: string) => void },
 ): Promise<void> {
   for (const key of HARNESS_NAMES) {
     const entry = catalog[key];
     const pin = parseImagePin(entry.image);
     await db.query(
-      `INSERT INTO harnesses (key, image, tag, digest, cpu, memory)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO harnesses (key, image, tag, digest, cpu, memory,
+         interfaces, session_command, session_resume)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8::text[], $9)
        ON CONFLICT (key) DO NOTHING`,
-      [key, entry.image, pin?.tag ?? null, pin?.digest ?? null, entry.cpu, entry.memory],
+      [
+        key,
+        entry.image,
+        pin?.tag ?? null,
+        pin?.digest ?? null,
+        entry.cpu,
+        entry.memory,
+        entry.interfaces,
+        entry.sessionCommand,
+        entry.sessionResume,
+      ],
     );
   }
   // The seed is insert-only (spec § Design): a compiled pin/resource bump in

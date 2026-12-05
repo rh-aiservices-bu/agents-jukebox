@@ -1,0 +1,999 @@
+// #355 — the session API authorization matrix, the exactly-once message
+// flow, validation, audit lines and the route-level stream refusals. The
+// wire stream itself (backlog/live, caps, revocation, shutdown) is
+// `session-stream.test.ts` over a real listener.
+//
+// Invariant 9 assertions live here too: the audit line names ids and the
+// text's byte length, and no captured log line contains the sentinel text.
+import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
+
+import {
+  type Agent,
+  type AgentStatus,
+  SESSION_MESSAGE_MAX_BYTES,
+  type SessionEvent,
+  type SessionEventDraft,
+  type SessionFrame,
+} from '@agents-jukebox/shared';
+import type { FastifyInstance } from 'fastify';
+import { describe, expect, it } from 'vitest';
+
+import { createApp } from '../app.js';
+import { buildLoggerOptions } from '../logging.js';
+import { type ChannelRegistry, createSessionBus, type SessionBus } from '../sessions/index.js';
+import {
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  createMemoryAgentStore,
+  GROUP_MEMBER,
+  NO_AGENT_LIMIT,
+  OWNER,
+  SHARED_USER,
+  STRANGER,
+  seedAgentFixture,
+} from './helpers/agents.js';
+import {
+  sessionHeaders,
+  TEST_ADMIN,
+  TEST_PUBLIC_URL,
+  testAuthDeps,
+  withSession,
+} from './helpers/auth.js';
+import { createMemorySessions, type MemorySessions } from './helpers/sessions.js';
+
+interface CapturedLogs {
+  stream: Writable;
+  text: () => string;
+  lines: () => Array<Record<string, unknown>>;
+}
+
+function captureLogger(): CapturedLogs {
+  const chunks: string[] = [];
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(chunk.toString('utf8'));
+      cb();
+    },
+  });
+  return {
+    stream,
+    text: () => chunks.join(''),
+    lines: () =>
+      chunks
+        .join('')
+        .split('\n')
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>),
+  };
+}
+
+function createFakeRegistry(): {
+  registry: ChannelRegistry;
+  live: Set<string>;
+  sent: Array<{ agentId: string; frame: SessionFrame }>;
+} {
+  const live = new Set<string>();
+  const sent: Array<{ agentId: string; frame: SessionFrame }> = [];
+  return {
+    live,
+    sent,
+    registry: {
+      register() {
+        return undefined;
+      },
+      remove() {
+        return false;
+      },
+      has(agentId) {
+        return live.has(agentId);
+      },
+      send(agentId, frame) {
+        if (!live.has(agentId)) return false;
+        sent.push({ agentId, frame });
+        return true;
+      },
+    },
+  };
+}
+
+interface RouteFixture {
+  app: FastifyInstance;
+  memory: MemorySessions;
+  live: Set<string>;
+  sent: Array<{ agentId: string; frame: SessionFrame }>;
+  publishes: Array<{ event: SessionEvent; beforeResponse: boolean }>;
+  timing: { responseSeen: boolean };
+  logs: CapturedLogs;
+  agentA: Agent;
+  agentB: Agent;
+  agentC: Agent;
+}
+
+async function createRouteFixture(opts?: {
+  statusOf?: AgentStatus;
+  statusOfThrows?: boolean;
+}): Promise<RouteFixture> {
+  const store = createMemoryAgentStore();
+  const { agentA, agentB } = await seedAgentFixture(store);
+  const agentC = await store.createAgent({
+    id: 'c0000000-0000-4000-8000-000000000003',
+    name: 'agent-c',
+    description: '',
+    ownerSub: OWNER.sub,
+    harness: 'ccbox',
+    storageMode: 'private',
+    volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+    sharedVolumeName: null,
+  });
+  let nowMs = Date.parse('2026-12-04T00:00:00.000Z');
+  const memory = createMemorySessions({ now: () => (nowMs += 1000) });
+  const busImpl = createSessionBus();
+  const timing = { responseSeen: false };
+  const publishes: Array<{ event: SessionEvent; beforeResponse: boolean }> = [];
+  const bus: SessionBus = {
+    publish(sessionId, event) {
+      publishes.push({ event, beforeResponse: !timing.responseSeen });
+      busImpl.publish(sessionId, event);
+    },
+    subscribe: (sessionId, listener) => busImpl.subscribe(sessionId, listener),
+  };
+  const fake = createFakeRegistry();
+  const logs = captureLogger();
+  const app = await createApp({
+    auth: await testAuthDeps(),
+    agents: {
+      store,
+      volumes: createFakeAgentVolumes(),
+      limits: NO_AGENT_LIMIT,
+      runtime: createFakeAgentRuntime({
+        statusOf: opts?.statusOf ?? 'running',
+        statusOfThrows: opts?.statusOfThrows,
+      }),
+    },
+    sessions: {
+      ...memory,
+      frameRate: 100,
+      permissionTimeoutS: 300,
+      bus,
+      registry: fake.registry,
+      streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+    },
+    logger: buildLoggerOptions('info', logs.stream),
+  });
+  // Marks the send stage so a test can prove the publish happened inside the
+  // handler, before the 202 reached the caller.
+  app.addHook('onSend', (_req, _reply, payload, done) => {
+    timing.responseSeen = true;
+    done(null, payload);
+  });
+  return {
+    app,
+    memory,
+    live: fake.live,
+    sent: fake.sent,
+    publishes,
+    timing,
+    logs,
+    agentA,
+    agentB,
+    agentC,
+  };
+}
+
+const sessionsUrl = (agentId: string): string => `/api/agents/${agentId}/sessions`;
+const sessionUrl = (agentId: string, sessionId: string, suffix: string): string =>
+  `/api/agents/${agentId}/sessions/${sessionId}${suffix}`;
+
+function expectError(body: unknown, code: string): void {
+  expect(body).toMatchObject({ error: { code } });
+}
+
+async function seedEvents(
+  memory: MemorySessions,
+  agentId: string,
+  sessionId: string,
+  texts: string[],
+): Promise<void> {
+  for (const text of texts) {
+    await memory.api.appendEvent(
+      {
+        sessionId,
+        hostEventId: `seed:${randomUUID()}`,
+        type: 'message',
+        at: new Date().toISOString(),
+        payload: { role: 'agent', text, final: true },
+      },
+      {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text },
+        createdBy: OWNER.sub,
+      },
+    );
+  }
+}
+
+describe('#355 session API authorization', () => {
+  it('GET /sessions: owner/shared/group 200, admin metadata-only, stranger 404, anonymous 401', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'visible' },
+      });
+      expect(created.statusCode).toBe(201);
+
+      for (const user of [OWNER, SHARED_USER, GROUP_MEMBER]) {
+        const res = await withSession(
+          f.app,
+          user,
+        )({
+          method: 'GET',
+          url: sessionsUrl(f.agentA.id),
+        });
+        expect(res.statusCode).toBe(200);
+        expect((res.json() as { sessions: unknown[] }).sessions).toHaveLength(1);
+      }
+
+      const adminRes = await withSession(
+        f.app,
+        TEST_ADMIN,
+      )({
+        method: 'GET',
+        url: sessionsUrl(f.agentA.id),
+      });
+      expect(adminRes.statusCode).toBe(200);
+      const adminBody = adminRes.json() as { sessions: Array<Record<string, unknown>> };
+      expect(adminBody.sessions).toHaveLength(1);
+      // Metadata only: the contract's SessionSummary fields, no harness id.
+      expect(Object.keys(adminBody.sessions[0] ?? {}).sort()).toEqual(
+        [
+          'agentId',
+          'createdAt',
+          'createdBy',
+          'id',
+          'lastEventAt',
+          'lastSeq',
+          'state',
+          'title',
+        ].sort(),
+      );
+
+      const stranger = await withSession(
+        f.app,
+        STRANGER,
+      )({
+        method: 'GET',
+        url: sessionsUrl(f.agentA.id),
+      });
+      expect(stranger.statusCode).toBe(404);
+      expectError(stranger.json(), 'agent_not_found');
+
+      const anonymous = await f.app.inject({ method: 'GET', url: sessionsUrl(f.agentA.id) });
+      expect(anonymous.statusCode).toBe(401);
+      expectError(anonymous.json(), 'unauthenticated');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('POST /sessions: owner/shared/group 201, admin 403, stranger 404, anonymous 401, one session_new row', async () => {
+    const f = await createRouteFixture();
+    try {
+      for (const user of [OWNER, SHARED_USER, GROUP_MEMBER]) {
+        const res = await withSession(
+          f.app,
+          user,
+        )({
+          method: 'POST',
+          url: sessionsUrl(f.agentA.id),
+        });
+        expect(res.statusCode).toBe(201);
+        const body = res.json() as Record<string, unknown>;
+        expect(body).toMatchObject({ agentId: f.agentA.id, state: 'active', lastSeq: 0 });
+        expect(body.title).toBe('');
+      }
+      expect(f.memory.outbox).toHaveLength(3);
+      for (const row of f.memory.outbox) {
+        expect(row.kind).toBe('session_new');
+        expect(row.payload).toEqual({ kind: 'session_new', sessionId: row.sessionId });
+        expect(row.agentId).toBe(f.agentA.id);
+      }
+
+      const adminRes = await withSession(
+        f.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+      });
+      expect(adminRes.statusCode).toBe(403);
+      expectError(adminRes.json(), 'admin_metadata_only');
+
+      const stranger = await withSession(
+        f.app,
+        STRANGER,
+      )({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+      });
+      expect(stranger.statusCode).toBe(404);
+      expectError(stranger.json(), 'agent_not_found');
+
+      const anonymous = await f.app.inject({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      expect(anonymous.statusCode).toBe(401);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('create body: title accepted, invalid titles 400, extra keys ignored, absent body accepted', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const titled = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'x' },
+      });
+      expect(titled.statusCode).toBe(201);
+      expect((titled.json() as { title: string }).title).toBe('x');
+
+      const badType = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 1 },
+      });
+      expect(badType.statusCode).toBe(400);
+      expectError(badType.json(), 'invalid_body');
+
+      const tooLong = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'x'.repeat(201) },
+      });
+      expect(tooLong.statusCode).toBe(400);
+      expectError(tooLong.json(), 'invalid_body');
+
+      const extra = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'ok', ignored: true },
+      });
+      expect(extra.statusCode).toBe(201);
+
+      const absent = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      expect(absent.statusCode).toBe(201);
+      expect((absent.json() as { title: string }).title).toBe('');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('emits exactly one session.create audit line with ids only', async () => {
+    const f = await createRouteFixture();
+    try {
+      const res = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'audited' },
+      });
+      expect(res.statusCode).toBe(201);
+      const sessionId = (res.json() as { id: string }).id;
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.create');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ audit: true, agentId: f.agentA.id, sessionId });
+      expect(JSON.stringify(audits[0])).not.toContain('audited');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('GET …/events: after/limit window, nextSeq echo, admin 403, stranger 404, invalid params 400', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      await seedEvents(f.memory, f.agentA.id, sessionId, ['one', 'two', 'three']);
+
+      const window = await owner({
+        method: 'GET',
+        url: `${sessionUrl(f.agentA.id, sessionId, '/events')}?after=1`,
+      });
+      expect(window.statusCode).toBe(200);
+      const windowBody = window.json() as { events: Array<{ seq: number }>; nextSeq: number };
+      expect(windowBody.events.map((event) => event.seq)).toEqual([2, 3]);
+      expect(windowBody.nextSeq).toBe(3);
+
+      const limited = await owner({
+        method: 'GET',
+        url: `${sessionUrl(f.agentA.id, sessionId, '/events')}?limit=2`,
+      });
+      expect(limited.statusCode).toBe(200);
+      const limitedBody = limited.json() as { events: Array<{ seq: number }>; nextSeq: number };
+      expect(limitedBody.events.map((event) => event.seq)).toEqual([1, 2]);
+      expect(limitedBody.nextSeq).toBe(2);
+
+      const empty = await owner({
+        method: 'GET',
+        url: `${sessionUrl(f.agentA.id, sessionId, '/events')}?after=3`,
+      });
+      expect(empty.statusCode).toBe(200);
+      expect(empty.json()).toEqual({ events: [], nextSeq: 3 });
+
+      const shared = await withSession(
+        f.app,
+        SHARED_USER,
+      )({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/events'),
+      });
+      expect(shared.statusCode).toBe(200);
+
+      const admin = await withSession(
+        f.app,
+        TEST_ADMIN,
+      )({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/events'),
+      });
+      expect(admin.statusCode).toBe(403);
+      expectError(admin.json(), 'admin_metadata_only');
+
+      // The admin gate runs BEFORE the session lookup: an unknown or foreign
+      // id still answers 403, never 404 (no session-id enumeration).
+      const foreign = (await owner({ method: 'POST', url: sessionsUrl(f.agentB.id) })).json() as {
+        id: string;
+      };
+      for (const sid of [randomUUID(), foreign.id]) {
+        const probed = await withSession(
+          f.app,
+          TEST_ADMIN,
+        )({
+          method: 'GET',
+          url: sessionUrl(f.agentA.id, sid, '/events'),
+        });
+        expect(probed.statusCode).toBe(403);
+        expectError(probed.json(), 'admin_metadata_only');
+      }
+
+      const stranger = await withSession(
+        f.app,
+        STRANGER,
+      )({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/events'),
+      });
+      expect(stranger.statusCode).toBe(404);
+      expectError(stranger.json(), 'agent_not_found');
+
+      const badAfter = await owner({
+        method: 'GET',
+        url: `${sessionUrl(f.agentA.id, sessionId, '/events')}?after=abc`,
+      });
+      expect(badAfter.statusCode).toBe(400);
+      expectError(badAfter.json(), 'invalid_after');
+
+      const badLimit = await owner({
+        method: 'GET',
+        url: `${sessionUrl(f.agentA.id, sessionId, '/events')}?limit=0`,
+      });
+      expect(badLimit.statusCode).toBe(400);
+      expectError(badLimit.json(), 'invalid_limit');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('GET …/stream refusals: admin 403, stranger 404, anonymous 401, unknown/malformed/foreign 404 with one body', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const foreign = await owner({ method: 'POST', url: sessionsUrl(f.agentC.id) });
+      const foreignId = (foreign.json() as { id: string }).id;
+
+      const admin = await withSession(
+        f.app,
+        TEST_ADMIN,
+      )({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/stream'),
+      });
+      expect(admin.statusCode).toBe(403);
+      expectError(admin.json(), 'admin_metadata_only');
+
+      // The admin gate runs BEFORE the session lookup: an unknown or foreign
+      // id still answers 403, never 404 (no session-id enumeration).
+      for (const sid of [randomUUID(), foreignId]) {
+        const probed = await withSession(
+          f.app,
+          TEST_ADMIN,
+        )({
+          method: 'GET',
+          url: sessionUrl(f.agentA.id, sid, '/stream'),
+        });
+        expect(probed.statusCode).toBe(403);
+        expectError(probed.json(), 'admin_metadata_only');
+      }
+
+      const stranger = await withSession(
+        f.app,
+        STRANGER,
+      )({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/stream'),
+      });
+      expect(stranger.statusCode).toBe(404);
+      expectError(stranger.json(), 'agent_not_found');
+
+      const anonymous = await f.app.inject({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/stream'),
+      });
+      expect(anonymous.statusCode).toBe(401);
+
+      const bodies = [];
+      for (const sid of [randomUUID(), 'not-a-uuid', foreignId]) {
+        const res = await owner({
+          method: 'GET',
+          url: sessionUrl(f.agentA.id, sid, '/stream'),
+        });
+        expect(res.statusCode).toBe(404);
+        expectError(res.json(), 'session_not_found');
+        bodies.push(res.body);
+      }
+      expect(new Set(bodies).size).toBe(1);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('POST …/messages, channel up: stored event, flushed prompt, delivery on ack, bus before 202, audit without text', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      f.live.add(f.agentA.id);
+      f.timing.responseSeen = false;
+      const sentinel = 'sentinel-message-text-never-logged';
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: sentinel },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toEqual({ sessionId, seq: 1 });
+
+      const events = f.memory.eventsBySession.get(sessionId) ?? [];
+      expect(events).toHaveLength(1);
+      const event = events[0];
+      expect(event?.type).toBe('message');
+      expect(event?.hostEventId).toMatch(/^console:[0-9a-f-]{36}$/);
+      expect(event?.payload).toMatchObject({
+        role: 'user',
+        text: sentinel,
+        final: true,
+        author: { sub: OWNER.sub, name: 'owner' },
+      });
+
+      const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');
+      expect(prompts).toHaveLength(1);
+      const prompt = prompts[0];
+      expect(prompt?.payload).toEqual({ kind: 'prompt', sessionId, text: sentinel });
+
+      expect(f.sent).toHaveLength(1);
+      const frame = f.sent[0]?.frame;
+      expect(frame).toMatchObject({
+        type: 'command',
+        id: prompt?.id,
+        command: { kind: 'prompt', sessionId, text: sentinel },
+      });
+
+      // Delivered only on the host's ack, and at most once.
+      expect(prompt?.deliveredAt).toBeNull();
+      expect(f.memory.markDelivered(f.agentA.id, prompt?.id ?? '')).toBe(true);
+      expect(f.memory.markDelivered(f.agentA.id, prompt?.id ?? '')).toBe(false);
+
+      // On the bus inside the handler, before the 202 reached the caller.
+      const published = f.publishes.filter((entry) => entry.event.sessionId === sessionId);
+      expect(published).toHaveLength(1);
+      expect(published[0]?.beforeResponse).toBe(true);
+
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({
+        agentId: f.agentA.id,
+        sessionId,
+        textBytes: Buffer.byteLength(sentinel, 'utf8'),
+      });
+      expect(f.logs.text()).not.toContain(sentinel);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('POST …/messages, channel down: queued, replayed once on reconnect, a duplicate never inserts twice', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'queued' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(f.sent).toHaveLength(0);
+      const prompt = f.memory.outbox.find((row) => row.kind === 'prompt');
+      expect(prompt?.deliveredAt).toBeNull();
+
+      // The reconnect flush (#353 `hello`) reads the undelivered list,
+      // sends it, and the host's ack flips delivered_at.
+      f.live.add(f.agentA.id);
+      const pending = f.memory.listUndelivered(f.agentA.id);
+      // Both the queued prompt and the still-unacked `session_new` replay.
+      expect(pending.map((row) => row.id)).toContain(prompt?.id);
+      expect(pending.length).toBeGreaterThanOrEqual(1);
+      for (const row of pending) {
+        f.sent.push({
+          agentId: f.agentA.id,
+          frame: { type: 'command', id: row.id, command: row.payload },
+        });
+        expect(f.memory.markDelivered(row.agentId, row.id)).toBe(true);
+      }
+      expect(f.memory.markDelivered(f.agentA.id, prompt?.id ?? '')).toBe(false);
+      expect(f.memory.listUndelivered(f.agentA.id)).toEqual([]);
+
+      // A replayed append with the same hostEventId is a duplicate: no second
+      // event and no second prompt row.
+      const stored = (f.memory.eventsBySession.get(sessionId) ?? [])[0];
+      expect(stored).toBeDefined();
+      if (stored !== undefined) {
+        const { seq: _seq, ...draft } = stored as SessionEvent & SessionEventDraft;
+        const replay = await f.memory.api.appendEvent(draft, {
+          agentId: f.agentA.id,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'queued' },
+          createdBy: OWNER.sub,
+        });
+        expect(replay).toEqual({ seq: 1, duplicate: true });
+      }
+      expect(f.memory.eventsBySession.get(sessionId)).toHaveLength(1);
+      expect(f.memory.outbox.filter((row) => row.kind === 'prompt')).toHaveLength(1);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('two sessions on one agent: each prompt carries its own harnessSessionId and events stay separate', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const first = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const second = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const firstId = (first.json() as { id: string }).id;
+      const secondId = (second.json() as { id: string }).id;
+      const firstRow = f.memory.rows.get(firstId);
+      const secondRow = f.memory.rows.get(secondId);
+      if (firstRow !== undefined) firstRow.harnessSessionId = 'harness-first';
+      if (secondRow !== undefined) secondRow.harnessSessionId = 'harness-second';
+      f.live.add(f.agentA.id);
+
+      expect(
+        (
+          await owner({
+            method: 'POST',
+            url: sessionUrl(f.agentA.id, firstId, '/messages'),
+            payload: { text: 'first-message' },
+          })
+        ).statusCode,
+      ).toBe(202);
+      expect(
+        (
+          await owner({
+            method: 'POST',
+            url: sessionUrl(f.agentA.id, secondId, '/messages'),
+            payload: { text: 'second-message' },
+          })
+        ).statusCode,
+      ).toBe(202);
+
+      const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');
+      const firstPrompt = prompts.find((row) => row.sessionId === firstId);
+      const secondPrompt = prompts.find((row) => row.sessionId === secondId);
+      expect(firstPrompt?.payload).toMatchObject({ harnessSessionId: 'harness-first' });
+      expect(secondPrompt?.payload).toMatchObject({ harnessSessionId: 'harness-second' });
+
+      const secondEvents = await owner({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, secondId, '/events'),
+      });
+      const body = secondEvents.json() as { events: Array<{ sessionId: string; seq: number }> };
+      expect(body.events).toHaveLength(1);
+      expect(body.events[0]).toMatchObject({ sessionId: secondId, seq: 1 });
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('not running: 409 agent_not_running writes nothing; a failed status read is 502', async () => {
+    const stopped = await createRouteFixture({ statusOf: 'off' });
+    try {
+      const owner = withSession(stopped.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(stopped.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(stopped.agentA.id, sessionId, '/messages'),
+        payload: { text: 'never' },
+      });
+      expect(res.statusCode).toBe(409);
+      expectError(res.json(), 'agent_not_running');
+      expect(stopped.memory.eventsBySession.get(sessionId)).toEqual([]);
+      expect(stopped.memory.outbox.filter((row) => row.kind === 'prompt')).toHaveLength(0);
+    } finally {
+      await stopped.app.close();
+    }
+
+    const failing = await createRouteFixture({ statusOfThrows: true });
+    try {
+      const owner = withSession(failing.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(failing.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(failing.agentA.id, sessionId, '/messages'),
+        payload: { text: 'never' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectError(res.json(), 'agent_runtime_failed');
+      expect(failing.memory.eventsBySession.get(sessionId)).toEqual([]);
+    } finally {
+      await failing.app.close();
+    }
+  });
+
+  it('an ended session refuses message/cancel with session_ended but keeps history readable', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      await seedEvents(f.memory, f.agentA.id, sessionId, ['history']);
+      const row = f.memory.rows.get(sessionId);
+      if (row !== undefined) row.state = 'ended';
+
+      const message = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'late' },
+      });
+      expect(message.statusCode).toBe(409);
+      expectError(message.json(), 'session_ended');
+
+      const cancel = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/cancel'),
+      });
+      expect(cancel.statusCode).toBe(409);
+      expectError(cancel.json(), 'session_ended');
+
+      const events = await owner({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/events'),
+      });
+      expect(events.statusCode).toBe(200);
+      expect((events.json() as { events: unknown[] }).events).toHaveLength(1);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('message validation: empty/non-string/missing/oversized 400, the exact bound passes', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const url = sessionUrl(f.agentA.id, sessionId, '/messages');
+
+      for (const payload of [{ text: '' }, { text: 1 }, {}]) {
+        const res = await owner({ method: 'POST', url, payload });
+        expect(res.statusCode).toBe(400);
+        expectError(res.json(), 'invalid_message');
+      }
+      const oversized = await owner({
+        method: 'POST',
+        url,
+        payload: { text: 'a'.repeat(SESSION_MESSAGE_MAX_BYTES + 1) },
+      });
+      expect(oversized.statusCode).toBe(400);
+      expectError(oversized.json(), 'invalid_message');
+
+      const exact = await owner({
+        method: 'POST',
+        url,
+        payload: { text: 'a'.repeat(SESSION_MESSAGE_MAX_BYTES) },
+      });
+      expect(exact.statusCode).toBe(202);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('cancel: 202 with one cancel row and one audit line; over 30/min answers 429 rate_limited', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const url = sessionUrl(f.agentA.id, sessionId, '/cancel');
+
+      const first = await owner({ method: 'POST', url });
+      expect(first.statusCode).toBe(202);
+      expect(first.json()).toEqual({ sessionId });
+      const cancels = f.memory.outbox.filter((row) => row.kind === 'cancel');
+      expect(cancels).toHaveLength(1);
+      expect(cancels[0]?.payload).toEqual({ kind: 'cancel', sessionId });
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.cancel');
+      expect(audits).toHaveLength(1);
+
+      // 30/min: 29 more pass, the 31st is refused through the shared handler.
+      for (let i = 0; i < 29; i += 1) {
+        expect((await owner({ method: 'POST', url })).statusCode).toBe(202);
+      }
+      const limited = await owner({ method: 'POST', url });
+      expect(limited.statusCode).toBe(429);
+      expectError(limited.json(), 'rate_limited');
+      expect(limited.headers['retry-after']).toBeDefined();
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('create rate limit: 10/min then 429 rate_limited', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      for (let i = 0; i < 10; i += 1) {
+        expect((await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) })).statusCode).toBe(
+          201,
+        );
+      }
+      const limited = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      expect(limited.statusCode).toBe(429);
+      expectError(limited.json(), 'rate_limited');
+      expect(limited.headers['retry-after']).toBeDefined();
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('origin: a wrong Origin is 403 origin_mismatch; same-origin and Sec-Fetch-Site pass', async () => {
+    const f = await createRouteFixture();
+    try {
+      const { cookie } = sessionHeaders(f.app, OWNER);
+      const evil = await f.app.inject({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        headers: { cookie, origin: 'https://evil.test' },
+        payload: {},
+      });
+      expect(evil.statusCode).toBe(403);
+      expectError(evil.json(), 'origin_mismatch');
+
+      const matching = await f.app.inject({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        headers: { cookie, origin: TEST_PUBLIC_URL },
+        payload: {},
+      });
+      expect(matching.statusCode).toBe(201);
+
+      const fetchMeta = await f.app.inject({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        headers: { cookie, 'sec-fetch-site': 'same-origin' },
+        payload: {},
+      });
+      expect(fetchMeta.statusCode).toBe(201);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('404 uniformity: unknown/foreign/malformed sessions share one body; stranger and unknown-agent share another', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const foreign = await owner({ method: 'POST', url: sessionsUrl(f.agentC.id) });
+      const foreignId = (foreign.json() as { id: string }).id;
+
+      const bodies = new Set<string>();
+      for (const sid of [randomUUID(), foreignId, 'not-a-uuid']) {
+        const res = await owner({
+          method: 'POST',
+          url: sessionUrl(f.agentA.id, sid, '/messages'),
+          payload: { text: 'x' },
+        });
+        expect(res.statusCode).toBe(404);
+        expectError(res.json(), 'session_not_found');
+        bodies.add(res.body);
+      }
+      expect(bodies.size).toBe(1);
+
+      const strangerProbe = await withSession(
+        f.app,
+        STRANGER,
+      )({
+        method: 'GET',
+        url: sessionsUrl(f.agentA.id),
+      });
+      const unknownAgent = await owner({
+        method: 'GET',
+        url: sessionsUrl(randomUUID()),
+      });
+      expect(strangerProbe.statusCode).toBe(404);
+      expect(unknownAgent.statusCode).toBe(404);
+      expectError(strangerProbe.json(), 'agent_not_found');
+      expect(strangerProbe.body).toBe(unknownAgent.body);
+
+      const malformedSessionOk = await owner({
+        method: 'GET',
+        url: sessionUrl(f.agentA.id, sessionId, '/events'),
+      });
+      expect(malformedSessionOk.statusCode).toBe(200);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('create flushes session_new only when a channel is live and never marks it delivered', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const queued = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      expect(queued.statusCode).toBe(201);
+      expect(f.sent).toHaveLength(0);
+      const queuedId = (queued.json() as { id: string }).id;
+      const queuedRow = f.memory.outbox.find((row) => row.sessionId === queuedId);
+      expect(queuedRow?.deliveredAt).toBeNull();
+
+      f.live.add(f.agentA.id);
+      const flushed = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const flushedId = (flushed.json() as { id: string }).id;
+      expect(f.sent).toHaveLength(1);
+      const frame = f.sent[0]?.frame;
+      expect(frame).toMatchObject({
+        type: 'command',
+        command: { kind: 'session_new', sessionId: flushedId },
+      });
+      const flushedRow = f.memory.outbox.find((row) => row.sessionId === flushedId);
+      expect(flushedRow?.deliveredAt).toBeNull();
+    } finally {
+      await f.app.close();
+    }
+  });
+});

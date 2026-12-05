@@ -10,6 +10,109 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs(sessions): the M23 session layer is documented (#358, M23) — the
+  architecture overview now carries the in-sandbox session host (ACP
+  ownership, dial-out channel, journal and replay), the `sessions/` module
+  and its stores, the 29-event audit table and the `/agent-channel/`
+  authentication and endpoint-exclusivity rules; `api.md` documents the
+  seven routes with their authorization matrix and the catalog
+  `interfaces`/`sessionCommand`/`sessionResume` fields; `deployment.md`
+  the three new values; `agent-profile.md` and `apps/backend/AGENTS.md`
+  the new workspace, hard triggers and session test matrix; `AGENTS.md`
+  gains invariant 9 (owner wording, D8) and an ADR-016 index row; the
+  harness-image contract's shifted references are corrected. Live facts
+  are the gate's; the permission rows and the console-restart row are
+  unit-tested, not live.
+- feat(sessions): hold, decide and expire permission requests (#356, M23) —
+  one `POST /api/agents/:id/sessions/:sid/permissions/:requestId` route
+  (`{ decision }` of `allow_once`/`allow_session`/`deny`) decides a pending
+  harness approval for the owner or a shared principal; an administrator
+  who is not the owner answers `403 admin_metadata_only` (D-F). The first
+  decision wins through ONE conditional update (one `200`, one `409`), and
+  exactly one `decided` event, one `permission_decision` command and one
+  `session.permission` audit line (ids + option only) are committed per
+  accepted decision. Unanswered requests expire to `deny` after
+  `sessions.permissionTimeoutSeconds` (default 300, new chart key →
+  `SESSION_PERMISSION_TIMEOUT_S`): the sweeper appends `expired`, queues the
+  deny and audits `option: 'expired'`, while the sandbox's own backstop
+  denies at the setting + 30 s. The OpenCode adapter now maps `always` to
+  the host-owned `allow_session` scope (never a permanent grant), only
+  offers it when a one-shot option exists, synthesizes `deny` as a cancel
+  when the harness has no reject path, and the host no longer duplicates a
+  console decision with a second `decided` event.
+- feat(images): ocbox at terminal parity plus the session host (#357, M23) —
+  the in-repo ocbox image installs OpenCode 1.19.3 with the npm SRI and the
+  version guard, creates the four state dirs, and copies
+  `/usr/local/bin/jukebox-session-host` plus its published SHA-256 from
+  the digest-pinned #352 OCI image; the build verifies the checksum and
+  the contract's `session_host` entry. The catalog pin moves to the
+  in-repo digest; the chat row stays behind the M23 gate.
+- feat(sessions): the session API and the SSE event stream (#355, M23) —
+  six authenticated routes under `/api/agents/:id` (list/create sessions,
+  stored events, the live stream, messages and cancel) with the agent
+  access matrix (owner/shared read and write; administrators see session
+  metadata only) and one `404 session_not_found` body for unknown, foreign
+  and malformed session ids. A message appends the user event and its
+  `prompt` command in one transaction, publishes the event before the
+  `202` and sets `delivered_at` only on the host's `command_ack`, so a
+  channel-down prompt is replayed exactly once. The stream is server-sent
+  events with `Last-Event-ID`/`?after=` resume, `seq` de-duplication, a
+  15 s keep-alive and a final `event: revoked` frame on share removal or
+  shutdown; open streams are bounded by
+  `consoleLimits.sessionMaxStreamsPerAgent` (default 3) and
+  `consoleLimits.sessionMaxStreamsPerUser` (default 8, admins exempt from
+  the per-user bound only). Three new audit events (`session.create`,
+  `session.message`, `session.cancel`) carry ids and the text's byte
+  length only, never conversation content.
+- feat(sessions): the session host in the sandbox (#352, M23) — a new
+  `apps/session-host` workspace that owns the harness over ACP (stdio
+  JSON-RPC), maps OpenCode notifications to the shared seven-kind event
+  model, journals unacked events and executed command ids in
+  `$HOME/.jukebox/session-host/`, and dials out to the console channel with
+  hello/ack/command_ack, a 20 s ping and 1 s→15 s reconnect backoff. It holds
+  no credential (the supervisor substitutes it in the handshake), splits
+  oversized agent text at the payload bound (D-A), suppresses `session/load`
+  replay, owns `allow_session` scope and the permission backstop, and logs
+  ids/types/sizes/codes only. CI publishes a digest-pinned OCI image with
+  `/jukebox-session-host` and its SHA-256 for the ocbox image to copy.
+- feat(sessions): session composition and the harness chat catalog fields
+  (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
+  `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
+  and `sessionResume` (migration `022`; ocbox seeded as `chat`). A
+  chat-declared harness composes the `aj-channel-<agentId>` provider, four
+  non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
+  `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
+  from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
+  platform rule for the console host, restricted to the session-host binary
+  (the channel provider's own `/agent-channel/**` path scope belongs to
+  #353). Every
+  other source naming that host is refused at write time
+  (`console_host_reserved` on agent config hosts, shared-provider attach and
+  approval) and dropped at compose time; a chat agent's start runs an
+  idempotent `tmux -L jukebox-session-host has-session || new-session`.
+  The admin catalog UI shows the declaration and edits it, with a
+  server-mirrored chat↔command cross-field rule.
+- feat(sessions): the session channel endpoint and per-agent credential
+  (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
+  dispatcher; the session host's bearer is verified as `sha256` against
+  `agent_channel_keys` (migration `021`) before the handshake, then hello
+  protocol 1, one live channel per agent (4414), foreign session/agent
+  (4413), 256 KiB frame and token-bucket caps (4411/4412), resume acks and
+  the at-least-once outbox flush. The `aj-channel-<agentId>` provider
+  authorizes only the console host and port with `/agent-channel/**` for
+  `SESSION_CHANNEL_BINARIES`, is minted on create, reused on start and
+  rotated on recreate; only the hash is stored. The agent DELETE releases
+  it and the orphan sweep recognises it. No session API or UI yet.
+- feat(sessions): the shared session contract and its schema (#351, M23) —
+  `packages/shared/src/sessions.ts` defines the seven event kinds, the
+  channel frames (`hello`/`event`/`ack`/`command`/`command_ack`), the five
+  commands, the 240 KiB payload / 256 KiB frame / 32 KiB message caps,
+  protocol 1, the channel constants and the console-host-only predicate.
+  Migrations `018`–`020` add `sessions` (with `last_event_at` and
+  `content_deleted_at` for retention), `session_events` (payload is the only
+  conversation content; unique `(session_id, host_event_id)`) and
+  `session_outbox` (delivered only on `command_ack`); the three stores make
+  the append gap-free under concurrency and idempotent on a replay.
 - feat(images): the ompbox browser variant (#415, M32) — a
   harness-agnostic layer built FROM the plain ompbox digest of the same
   workflow run and published as the second tag
@@ -185,6 +288,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   deployment known-limit note and `lessons.md` carry the split.
 
 ### Fixed
+
+- fix(sessions): three defects found by the M23 gate (#352/#353/#357, M23) —
+  the ocbox image installs `libatomic` (the Node SEA session host failed to
+  exec without it, and the build now fails on any unresolved library); the
+  host sends the supervisor's `openshell:resolve:env:` placeholder as the
+  WebSocket handshake bearer (the egress proxy substitutes the real secret;
+  without the header the console answered 401 and the host reconnected
+  forever); and the resume ack's empty `hostEventId` is accepted (the host
+  rejected it as `channel_invalid_frame`, so the outbox never flushed after a
+  reconnect). Images: ocbox `1.19.3-13`, session-host `0.1.0-8`.
 
 - fix(dev-install): with `MAAS_PROXY_ENABLED=true`, `install.sh profiles`
   now also points the cxbox Codex profile (`m8-cxbox-codex-maas`) at the

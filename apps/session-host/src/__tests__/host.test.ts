@@ -1,0 +1,574 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { SessionEventDraft } from '@agents-jukebox/shared';
+import { describe, expect, it } from 'vitest';
+
+import { permissionBackstopMs, SessionHost } from '../host.js';
+import {
+  AGENT_ID,
+  captureLogs,
+  delay,
+  FAKE_ACP,
+  FakeConsole,
+  nextCommandId,
+  startHost,
+  type TestHarness,
+} from './helpers.js';
+
+const SESSION = 'console-session-1';
+const SESSION_TWO = 'console-session-2';
+
+function payload<T>(event: SessionEventDraft): T {
+  return event.payload as T;
+}
+
+function eventAt(events: SessionEventDraft[], index: number): SessionEventDraft {
+  const event = events[index];
+  if (event === undefined) {
+    throw new Error(`missing event at index ${index}`);
+  }
+  return event;
+}
+
+async function createSession(harness: TestHarness, sessionId = SESSION): Promise<string> {
+  harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId });
+  const started = await harness.console.waitForEvent(
+    (event) =>
+      event.sessionId === sessionId &&
+      event.type === 'lifecycle' &&
+      payload<{ state: string }>(event).state === 'started',
+  );
+  return payload<{ harnessSessionId: string }>(started).harnessSessionId;
+}
+
+async function prompt(
+  harness: TestHarness,
+  sessionId = SESSION,
+  text = 'question',
+): Promise<string> {
+  const id = nextCommandId();
+  harness.console.sendCommand(id, { kind: 'prompt', sessionId, text });
+  return id;
+}
+
+describe('session host (#352)', () => {
+  it('runs a full turn: message, tools, usage, idle, turn end, command acks', async () => {
+    const harness = await startHost('full');
+    try {
+      const harnessSessionId = await createSession(harness);
+      expect(harnessSessionId).toMatch(/^ses_fake_/);
+      const promptId = await prompt(harness, SESSION, 'hello');
+
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      expect(events.map((event) => event.type)).toEqual([
+        'lifecycle',
+        'status',
+        'lifecycle',
+        'message',
+        'tool',
+        'tool',
+        'usage',
+        'status',
+        'lifecycle',
+      ]);
+      expect(payload<{ text: string }>(eventAt(events, 3))).toMatchObject({
+        role: 'agent',
+        text: 'Hello!',
+        final: false,
+      });
+      expect(payload<{ totalTokens: number }>(eventAt(events, 6))).toMatchObject({
+        inputTokens: 3,
+        outputTokens: 4,
+        totalTokens: 7,
+      });
+      expect(payload<{ reason: string }>(ended)).toEqual({
+        state: 'turn_ended',
+        reason: 'end_turn',
+      });
+      expect(new Set(events.map((event) => event.hostEventId)).size).toBe(events.length);
+      const acks = harness.console.frames.filter(
+        (frame) => frame.type === 'command_ack' && frame.id === promptId,
+      );
+      expect(acks).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('offers the three options, answers allow_once, and never offers allow_always', async () => {
+    const harness = await startHost('permission');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const requested = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+      );
+      const request = payload<{ requestId: string; options: string[] }>(requested);
+      expect(request.options).toEqual(['allow_once', 'allow_session', 'deny']);
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'status' && payload<{ state: string }>(event).state === 'blocked',
+          ),
+      ).toBe(true);
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: request.requestId,
+        decision: 'allow_once',
+      });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('selected:once');
+      // The console records the decision durably (with `decidedBy`); the host
+      // must not append a second `decided` event for it.
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'permission' && payload<{ state: string }>(event).state === 'decided',
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('auto-answers a second request of an allow_session tool kind', async () => {
+    const harness = await startHost('permission-session');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const requested = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+      );
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: payload<{ requestId: string }>(requested).requestId,
+        decision: 'allow_session',
+      });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('selected:once,once');
+      const requestedEvents = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+        );
+      expect(requestedEvents).toHaveLength(1);
+      const decided = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'permission' && payload<{ state: string }>(event).state === 'decided',
+        );
+      // Only the auto-answered second ask: that one never reached the
+      // console, so it has no other record; the console decision does not.
+      expect(decided).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('the backstop is the setting + 30 s (non-default values move it in lockstep)', () => {
+    expect(permissionBackstopMs(2)).toBe(32_000);
+    expect(permissionBackstopMs(1)).toBe(31_000);
+    expect(permissionBackstopMs(300)).toBe(330_000);
+    expect(permissionBackstopMs(600)).toBe(630_000);
+    expect(permissionBackstopMs(120)).toBe(150_000);
+  });
+
+  it('answers the backstop deny, emits no expired event, and ignores a later console decision', async () => {
+    const harness = await startHost('permission-hang', { permissionBackstopMs: 200 });
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const requested = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+      );
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('selected:reject');
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'permission' && payload<{ state: string }>(event).state === 'expired',
+          ),
+      ).toHaveLength(0);
+
+      // The console's own decision arrives after the host answered: one
+      // unknown-status, no second ACP reply, no decided event.
+      const promptReplies = harness.console.frames.filter(
+        (frame) =>
+          frame.type === 'event' &&
+          frame.event.type === 'lifecycle' &&
+          payload<{ state: string }>(frame.event).state === 'turn_ended',
+      );
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: payload<{ requestId: string }>(requested).requestId,
+        decision: 'deny',
+      });
+      await harness.console.waitFor(
+        (frame) =>
+          frame.type === 'event' &&
+          frame.event.type === 'status' &&
+          payload<{ detail?: string }>(frame.event).detail === 'unknown_permission_request',
+      );
+      await delay(100);
+      expect(
+        harness.console.frames.filter(
+          (frame) =>
+            frame.type === 'event' &&
+            frame.event.type === 'lifecycle' &&
+            payload<{ state: string }>(frame.event).state === 'turn_ended',
+        ),
+      ).toHaveLength(promptReplies.length);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'permission' && payload<{ state: string }>(event).state === 'decided',
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a no-reject harness answers deny with a cancelled tool call and ends the turn', async () => {
+    const harness = await startHost('permission-no-reject');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const requested = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'permission' && payload<{ state: string }>(event).state === 'requested',
+      );
+      // No reject option exists, so the adapter still offers `deny`.
+      expect(payload<{ options: string[] }>(requested).options).toEqual(['allow_once', 'deny']);
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'permission_decision',
+        sessionId: SESSION,
+        requestId: payload<{ requestId: string }>(requested).requestId,
+        decision: 'deny',
+      });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('cancelled');
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('implements fs/write_text_file and emits a file event', async () => {
+    const harness = await startHost('fs');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('write:{}');
+      expect(readFileSync(join(harness.home, 'written.txt'), 'utf8')).toBe('written-content');
+      const fileEvents = harness.console.eventFrames().filter((event) => event.type === 'file');
+      expect(payload<{ path: string; change: string }>(eventAt(fileEvents, 0))).toMatchObject({
+        path: join(harness.home, 'written.txt'),
+        change: 'created',
+      });
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('cancels a mid-turn prompt and ends with stopReason cancelled', async () => {
+    const harness = await startHost('cancel');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      await harness.console.waitForEvent(
+        (event) => event.type === 'status' && payload<{ state: string }>(event).state === 'working',
+      );
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('cancelled');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'status' && payload<{ state: string }>(event).state === 'idle',
+          ),
+      ).toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('suppresses session/load replay and emits exactly one resumed event', async () => {
+    const harness = await startHost('history');
+    try {
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      const resumed = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+      );
+      expect(payload<{ harnessSessionId: string }>(resumed).harnessSessionId).toBe('ses_old');
+      await delay(100);
+      expect(
+        harness.console.eventFrames().filter((event) => event.sessionId === SESSION),
+      ).toHaveLength(1);
+      await prompt(harness);
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('end_turn');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'message' && payload<{ text: string }>(event).text === 'after-load',
+          ),
+      ).toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('answers a command it cannot run with a status error carrying the command id', async () => {
+    const harness = await startHost('full');
+    try {
+      const id = 'cancel-unloaded';
+      harness.console.sendCommand(id, { kind: 'cancel', sessionId: 'missing-session' });
+      const event = await harness.console.waitForEvent(
+        (candidate) =>
+          candidate.type === 'status' &&
+          payload<{ detail?: string }>(candidate).detail === 'session_not_loaded',
+      );
+      expect(payload<{ commandId?: string }>(event).commandId).toBe(id);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('runs two sessions and keeps their events separately tagged', async () => {
+    const harness = await startHost('full');
+    try {
+      const first = await createSession(harness, SESSION);
+      const second = await createSession(harness, SESSION_TWO);
+      expect(first).not.toBe(second);
+      await prompt(harness, SESSION, 'one');
+      await prompt(harness, SESSION_TWO, 'two');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const sessionOne = harness.console
+        .eventFrames()
+        .filter((event) => event.sessionId === SESSION);
+      const sessionTwo = harness.console
+        .eventFrames()
+        .filter((event) => event.sessionId === SESSION_TWO);
+      expect(sessionOne.some((event) => event.type === 'message')).toBe(true);
+      expect(sessionTwo.some((event) => event.type === 'message')).toBe(true);
+      for (const event of [...sessionOne, ...sessionTwo]) {
+        expect([SESSION, SESSION_TWO]).toContain(event.sessionId);
+      }
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('pauses on a full journal, emits one journal_full, and loses no event after acks', async () => {
+    const harness = await startHost('flood', { journalMaxBytes: 600 });
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'status' && payload<{ detail?: string }>(event).detail === 'journal_full',
+      );
+      let ended = false;
+      for (let attempt = 0; attempt < 100 && !ended; attempt += 1) {
+        const last = harness.console.eventFrames().at(-1);
+        if (last !== undefined) {
+          harness.console.ack(last.sessionId, last.hostEventId, 1);
+        }
+        try {
+          await harness.console.waitForEvent(
+            (event) =>
+              event.type === 'lifecycle' &&
+              payload<{ state: string }>(event).state === 'turn_ended',
+            100,
+          );
+          ended = true;
+        } catch {
+          await delay(50);
+        }
+      }
+      expect(ended).toBe(true);
+      expect(harness.console.eventFrames().filter((event) => event.type === 'tool')).toHaveLength(
+        50,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('resends journaled events after a reconnect with their original ids', async () => {
+    const harness = await startHost('full');
+    try {
+      await createSession(harness);
+      await prompt(harness);
+      await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const before = harness.console.eventFrames().map((event) => event.hostEventId);
+      expect(before.length).toBeGreaterThan(0);
+      harness.console.closeAll();
+      await harness.console.waitForConnection(2, 15_000);
+      const deadline = Date.now() + 15_000;
+      while (harness.console.eventFrames().length < before.length * 2 && Date.now() < deadline) {
+        await delay(50);
+      }
+      const after = harness.console.eventFrames().map((event) => event.hostEventId);
+      expect(after.slice(0, before.length)).toEqual(before);
+      expect(after.slice(before.length, before.length * 2)).toEqual(before);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('replays a killed host journal but does not re-execute a replayed command id', async () => {
+    const consoleOne = await FakeConsole.start();
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-restart-'));
+    const logs = captureLogs();
+    const hostOne = new SessionHost({
+      agentId: AGENT_ID,
+      channelUrl: consoleOne.url(AGENT_ID),
+      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
+      home,
+      log: logs.log,
+      bootId: 'boot-a',
+      singleInstance: false,
+    });
+    hostOne.start();
+    await consoleOne.waitFor((frame) => frame.type === 'hello');
+    consoleOne.sendCommand('new-1', { kind: 'session_new', sessionId: SESSION });
+    await consoleOne.waitForEvent(
+      (event) =>
+        event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+    );
+    const promptId = 'prompt-1';
+    consoleOne.sendCommand(promptId, { kind: 'prompt', sessionId: SESSION, text: 'hang' });
+    await consoleOne.waitForEvent(
+      (event) =>
+        event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_started',
+    );
+    hostOne.stop();
+    await consoleOne.stop();
+
+    const consoleTwo = await FakeConsole.start();
+    const hostTwo = new SessionHost({
+      agentId: AGENT_ID,
+      channelUrl: consoleTwo.url(AGENT_ID),
+      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
+      home,
+      log: logs.log,
+      bootId: 'boot-b',
+      singleInstance: false,
+    });
+    hostTwo.start();
+    try {
+      await consoleTwo.waitFor((frame) => frame.type === 'hello');
+      await consoleTwo.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_started',
+      );
+      consoleTwo.sendCommand(promptId, { kind: 'prompt', sessionId: SESSION, text: 'hang' });
+      await consoleTwo.waitFor((frame) => frame.type === 'command_ack' && frame.id === promptId);
+      await delay(200);
+      expect(
+        consoleTwo
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' &&
+              payload<{ state: string }>(event).state === 'turn_started',
+          ),
+      ).toHaveLength(1);
+    } finally {
+      hostTwo.stop();
+      await consoleTwo.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never logs prompt/answer/tool content or the channel token', async () => {
+    process.env.JUKEBOX_CHANNEL_TOKEN = 'TOKEN_SENTINEL_352';
+    const harness = await startHost('full');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'PROMPT_SENTINEL_352');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const text = JSON.stringify(harness.logs.lines);
+      for (const secret of [
+        'PROMPT_SENTINEL_352',
+        'Hello!',
+        'tool-output',
+        'secret-input',
+        'TOKEN_SENTINEL_352',
+        'authorization',
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+    } finally {
+      await harness.stop();
+      delete process.env.JUKEBOX_CHANNEL_TOKEN;
+    }
+  });
+});

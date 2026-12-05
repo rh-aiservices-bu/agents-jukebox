@@ -1,0 +1,160 @@
+// Session layer module barrel (#351/#353/#355, M23). Builds the four bound
+// channel stores and the session API store slice once (the
+// `bindAgentStore` pattern) and exposes the channel registration, the
+// in-process bus, the service and the API/stream routes.
+import type { TransactionalDb } from '../db/connection.js';
+import {
+  type ChannelKeyRow,
+  getChannelKey,
+  upsertChannelKey,
+} from '../db/stores/channel-key-store.js';
+import {
+  appendSessionEvent,
+  appendSessionEventWithEffect,
+  appendSessionEventWithOutbox,
+  listSessionEvents,
+} from '../db/stores/session-event-store.js';
+import {
+  enqueueOutbox,
+  listUndeliveredOutbox,
+  markOutboxDelivered,
+} from '../db/stores/session-outbox-store.js';
+import {
+  decidePermissionRequest,
+  expireDuePermissionRequests,
+  insertPermissionRequest,
+} from '../db/stores/session-permission-store.js';
+import {
+  bindHarnessSession,
+  createSessionWithOutbox,
+  endSession,
+  getSessionForAgent,
+  listSessionsForAgent,
+  type SessionRow,
+} from '../db/stores/session-store.js';
+import type { SessionEventStore, SessionOutboxStore, SessionStore } from './channel.js';
+import type { ChannelKeyStore } from './channel-credential.js';
+import type { SessionPermissionStore } from './permissions.js';
+import type { SessionApiStores } from './service.js';
+
+export interface SessionStores {
+  keyStore: ChannelKeyStore;
+  sessionStore: SessionStore;
+  eventStore: SessionEventStore;
+  outboxStore: SessionOutboxStore;
+}
+
+export function bindSessionStores(db: TransactionalDb): SessionStores {
+  return {
+    keyStore: {
+      get: (agentId) => getChannelKey(db, agentId),
+      upsert: (input) => upsertChannelKey(db, input),
+    },
+    sessionStore: {
+      listForAgent: (agentId, limit) => listSessionsForAgent(db, agentId, limit),
+      getForAgent: (agentId, sessionId) => getSessionForAgent(db, agentId, sessionId),
+      bindHarnessSession: (sessionId, harnessSessionId) =>
+        bindHarnessSession(db, sessionId, harnessSessionId),
+      end: (sessionId) => endSession(db, sessionId),
+    },
+    eventStore: {
+      append: (draft) => appendSessionEvent(db, draft),
+      // #356 — the row and the `requested` event commit in one transaction;
+      // the permission store is bound as the effect, so the event store never
+      // imports it (one transaction implementation, no second convention).
+      appendPermissionRequested: (draft, input) =>
+        appendSessionEventWithEffect(db, draft, (client) => insertPermissionRequest(client, input)),
+    },
+    outboxStore: {
+      listUndelivered: (agentId, limit) => listUndeliveredOutbox(db, agentId, limit),
+      markDelivered: (agentId, id) => markOutboxDelivered(db, id, agentId),
+    },
+  };
+}
+
+/** #355 — the session API's store slice. The two `…WithOutbox` functions
+ *  keep the exactly-once writes atomic (event + prompt command commit in one
+ *  transaction; session row + `session_new` likewise). */
+export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
+  return {
+    create: (input, outbox) => createSessionWithOutbox(db, input, outbox),
+    get: (agentId, sessionId) => getSessionForAgent(db, agentId, sessionId),
+    list: (agentId, limit) => listSessionsForAgent(db, agentId, limit),
+    appendEvent: (draft, outbox) => appendSessionEventWithOutbox(db, draft, outbox),
+    listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),
+    enqueueOutbox: (input) => enqueueOutbox(db, input),
+  };
+}
+
+/** #356 — the permission store slice, bound once (the `bindSessionStores`
+ *  pattern) and shared by the decision route and the timeout sweeper. */
+export function bindSessionPermissionStore(db: TransactionalDb): SessionPermissionStore {
+  return {
+    decide: (input) => decidePermissionRequest(db, input),
+    expireDue: (limit) => expireDuePermissionRequests(db, limit),
+  };
+}
+
+export { createSessionBus, type SessionBus } from './bus.js';
+export {
+  type ChannelLog,
+  registerSessionChannelRoutes,
+  type SessionChannelDeps,
+  type SessionEventStore,
+  type SessionOutboxStore,
+  type SessionStore,
+} from './channel.js';
+export {
+  CHANNEL_PROVIDER_NAME_PATTERN,
+  type ChannelAgent,
+  type ChannelCredentialGateway,
+  type ChannelKeyStore,
+  channelProviderName,
+  channelProviderProfile,
+  channelSecretHash,
+  type EnsureChannelCredentialDeps,
+  ensureChannelCredential,
+} from './channel-credential.js';
+export {
+  createPermissionDecision,
+  createPermissionSweeper,
+  INVALID_DECISION,
+  PERMISSION_ALREADY_DECIDED,
+  PERMISSION_REQUEST_ID_MAX_LENGTH,
+  PERMISSION_REQUEST_NOT_FOUND,
+  type PermissionDecisionService,
+  type PermissionDecisionValue,
+  type PermissionSweeper,
+  parsePermissionDecisionBody,
+  permissionRequestInput,
+  permissionSweepIntervalMs,
+  type SessionPermissionStore,
+} from './permissions.js';
+export { type ChannelRegistry, createChannelRegistry } from './registry.js';
+export { registerSessionRoutes, type SessionRouteDeps } from './routes.js';
+export {
+  createSessionService,
+  INVALID_AFTER,
+  INVALID_MESSAGE,
+  parseAfterValue,
+  parseSessionCreateBody,
+  parseSessionMessageBody,
+  SESSION_ENDED,
+  SESSION_NOT_FOUND,
+  SESSION_TITLE_MAX_LENGTH,
+  type SessionApiStores,
+  type SessionResult,
+  type SessionService,
+  toSessionSummary,
+} from './service.js';
+export {
+  createSessionStreams,
+  SESSION_STREAM_HEADERS,
+  SESSION_STREAM_HEARTBEAT_MS,
+  type SessionStreamDeps,
+  type SessionStreamLimits,
+  type SessionStreams,
+  STREAM_LIMIT_REACHED,
+} from './stream.js';
+
+export type { ChannelKeyRow, SessionRow };

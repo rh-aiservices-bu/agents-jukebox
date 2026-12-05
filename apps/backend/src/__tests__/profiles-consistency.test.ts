@@ -18,6 +18,7 @@ import {
   HARNESS_NAMES,
   HARNESS_PLATFORM_ENV,
   type Harness,
+  SESSION_HOST_PATH,
 } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROVIDERS } from '../config.js';
@@ -168,6 +169,13 @@ describe('credential relay drift guards (#87)', () => {
         ...HARNESS_BINARIES[harness],
       ]);
     }
+  });
+
+  // S18: substitution is endpoint-scoped, not binary-scoped, so the host must
+  // never enter the MaaS allow-list; only #353's channel profile may list it.
+  it('keeps the session host out of the MaaS binaries (#357)', () => {
+    expect(HARNESS_BINARIES.ocbox).not.toContain(SESSION_HOST_PATH);
+    expect(extractBinaries(readProfile('ocbox-opencode.yaml'))).not.toContain(SESSION_HOST_PATH);
   });
 
   it('AUTH_STYLE_BY_HARNESS equals the auth_style/header_name read out of each profile', () => {

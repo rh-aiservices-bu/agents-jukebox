@@ -21,13 +21,21 @@ import { loadPresencePacks } from './agents/presence/index.js';
 import { createRecompose } from './agents/recompose.js';
 import { createApp } from './app.js';
 import { createAppExposure } from './apps/exposure.js';
+import { AUDIT_EVENTS, auditLog } from './audit.js';
 import {
   bindAuthStores,
   createOidcClient,
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
-import { DEFAULT_HARNESS_CATALOG, loadConfig } from './config.js';
+import {
+  DEFAULT_HARNESS_CATALOG,
+  loadConfig,
+  SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+  SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+  SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+  SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+} from './config.js';
 import {
   bindCredentialStore,
   credentialProviderName,
@@ -57,6 +65,15 @@ import {
   createNetworkCeilingProvider,
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
+import {
+  bindSessionApiStores,
+  bindSessionPermissionStore,
+  bindSessionStores,
+  channelProviderName,
+  createChannelRegistry,
+  createPermissionSweeper,
+  createSessionBus,
+} from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 
@@ -105,6 +122,19 @@ async function run(): Promise<void> {
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
+  // #353 — the session channel stores, bound once (the credentialStore
+  // pattern) and shared by the runtime's credential ensure and the channel
+  // endpoint.
+  const sessionStores = bindSessionStores(db);
+  // #355 — the session API's store slice (the two `…WithOutbox` functions
+  // keep the exactly-once writes atomic).
+  const sessionApiStores = bindSessionApiStores(db);
+  // #356 — the permission state rows and the two shared singletons the
+  // decision route, the sweeper and the channel all read: the in-process
+  // event bus and the live-channel registry (built once, not per surface).
+  const sessionPermissions = bindSessionPermissionStore(db);
+  const sessionBus = createSessionBus();
+  const channelRegistry = createChannelRegistry();
   // #92 — the shared registries: one bound store shared by the admin routes,
   // the agent routes and the runtime read.
   const sharedRegistryStore = bindSharedRegistryStore(db);
@@ -183,6 +213,15 @@ async function run(): Promise<void> {
     warn: (message) => runtimeWarn(message),
     // #113 — the same instance `createApp` hands to the proxy.
     appExposure,
+    // #353 — the channel credential: same bound key store the endpoint
+    // verifies against; the public origin is the provider's endpoint host.
+    // #354 — the permission timeout rides `JUKEBOX_PERMISSION_TIMEOUT_S`
+    // (the same deploy setting #356's sweeper consumes).
+    channel: {
+      keyStore: sessionStores.keyStore,
+      publicOrigin: authConfig.publicOrigin,
+      permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+    },
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -217,6 +256,9 @@ async function run(): Promise<void> {
     networkGlobalAllow: config.networkGlobalAllow,
     networkCeiling,
     sharedRegistry: sharedRegistryStore,
+    // #354 — the platform rule / console-host drop match the create compose.
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    sessionChannel: { publicOrigin: authConfig.publicOrigin },
     lockWaitMs: agentLockConfig.lockWaitMs,
   });
   // #302 — the relayed-credential endpoint path follows the deployment's
@@ -283,9 +325,12 @@ async function run(): Promise<void> {
       // row id carries the provider name; non-secret identifiers, invariant 3
       // not engaged).
       listCredentialProviderNames: (agentId) =>
-        credentialStore
-          .list(agentId)
-          .then((rows) => rows.map((row) => credentialProviderName(row.id))),
+        credentialStore.list(agentId).then((rows) => [
+          ...rows.map((row) => credentialProviderName(row.id)),
+          // #353 — deterministic, so no extra read is needed; a missing
+          // provider is an `allowMissing` delete at teardown.
+          channelProviderName(agentId),
+        ]),
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.
       lockWaitMs: agentLockConfig.lockWaitMs,
@@ -385,6 +430,23 @@ async function run(): Promise<void> {
         adminGroup: authConfig.adminGroup,
       },
     },
+    sessions: {
+      ...sessionStores,
+      api: sessionApiStores,
+      bus: sessionBus,
+      registry: channelRegistry,
+      permissions: sessionPermissions,
+      // #356 — one setting, two consumers: this value stamps every
+      // `requested` row's `expires_at` and the sweeper cadence, and #354's
+      // runtime composes the same value into the sandbox as
+      // JUKEBOX_PERMISSION_TIMEOUT_S for the host backstop (setting + 30 s).
+      permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+      frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+      streamLimits: {
+        maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+        maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+      },
+    },
     staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a
@@ -406,6 +468,19 @@ async function run(): Promise<void> {
   // #148 — the app exists now, so the runtime's warnings go through the pino
   // logger and its #87 credential scrubber for the rest of the process.
   runtimeWarn = (message) => app.log.warn(message);
+  // #356 — the permission timeout sweep starts beside the presence collector
+  // (after the logger exists, before the listener): an unanswered request is
+  // expired to `deny` at the deploy setting, one `session.permission` audit
+  // line with option `expired` per expiry (the documented non-route emitter).
+  const permissionSweeper = createPermissionSweeper({
+    stores: sessionPermissions,
+    bus: sessionBus,
+    channels: channelRegistry,
+    timeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+    log: app.log,
+    audit: (fields) => auditLog(app.log, AUDIT_EVENTS.sessionPermission, fields),
+  });
+  permissionSweeper.start();
   await app.listen({ port: config.port, host: '0.0.0.0' });
   // #180 — signal handlers registered only AFTER the listener is up: a
   // signal during boot falls through to the default terminate (a
@@ -415,6 +490,7 @@ async function run(): Promise<void> {
   const onShutdown = createShutdownHandler({
     app,
     presenceCollector,
+    permissionSweeper,
     graceMs: shutdownConfig.graceMs,
   });
   process.on('SIGTERM', onShutdown);

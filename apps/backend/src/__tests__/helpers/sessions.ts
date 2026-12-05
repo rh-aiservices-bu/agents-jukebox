@@ -1,0 +1,437 @@
+// In-memory session stores (#355 test double). Mirrors the SQL semantics the
+// session API relies on: create/append write their outbox row in the same
+// "transaction", `appendEvent` returns the stored seq for a duplicate
+// `hostEventId` without inserting a second outbox row, seqs are per-session
+// and gap-free, and `markDelivered` flips at most once. The channel stores
+// (`sessionStore`/`eventStore`/`outboxStore`) double as #353's store slice so
+// one fixture can serve both surfaces.
+//
+// Invariant 9 still applies to the tests: nothing here prints an event.
+import { randomUUID } from 'node:crypto';
+
+import type { SessionCommand, SessionEvent, SessionEventDraft } from '@agents-jukebox/shared';
+
+import type { AppendSessionEventResult } from '../../db/stores/session-event-store.js';
+import type { EnqueueOutboxInput, OutboxRow } from '../../db/stores/session-outbox-store.js';
+import {
+  type DecidePermissionInput,
+  type DecidePermissionOutcome,
+  type ExpiredPermission,
+  type InsertPermissionRequestInput,
+  PERMISSION_SWEEPER_PRINCIPAL,
+  type PermissionRequestRow,
+} from '../../db/stores/session-permission-store.js';
+import type { SessionRow } from '../../db/stores/session-store.js';
+import type {
+  ChannelKeyStore,
+  SessionApiStores,
+  SessionEventStore,
+  SessionOutboxStore,
+  SessionPermissionStore,
+  SessionStore,
+} from '../../sessions/index.js';
+import { deferred } from './deferred.js';
+
+/** #356 — the permission state-row double. `decide` performs the
+ *  read-check-claim synchronously before its first await, so it cannot
+ *  double-decide; `expireDue` mirrors the SQL predicate (past `expires_at`
+ *  or the session ended). */
+export interface MemoryPermissionStore extends SessionPermissionStore {
+  rows: Map<string, PermissionRequestRow>;
+  /** Test-only seed: the row with its `requestedAt`/`expiresAt` from the
+   *  fixture clock, without an event. */
+  insert(input: InsertPermissionRequestInput): PermissionRequestRow;
+}
+
+export interface MemorySessions {
+  keyStore: ChannelKeyStore;
+  sessionStore: SessionStore;
+  eventStore: SessionEventStore;
+  outboxStore: SessionOutboxStore;
+  api: SessionApiStores;
+  permissions: MemoryPermissionStore;
+  rows: Map<string, SessionRow>;
+  eventsBySession: Map<string, SessionEvent[]>;
+  outbox: OutboxRow[];
+  /** Flips `delivered_at` at most once; true only for the flipping call. */
+  markDelivered(agentId: string, id: string): boolean;
+  listUndelivered(agentId: string): OutboxRow[];
+  /** The next `appendEvent` waits for this before it writes (race tests). */
+  deferNextAppend(wait: Promise<void>): void;
+  /** The next `listEvents` waits for this before it returns (race tests). */
+  deferNextListEvents(wait: Promise<void>): void;
+  /** Resolves when the first backlog read begins. */
+  listEventsStarted: Promise<void>;
+}
+
+export function createMemorySessions(opts?: { now?: () => number }): MemorySessions {
+  const now = opts?.now ?? (() => Date.now());
+  const rows = new Map<string, SessionRow>();
+  const eventsBySession = new Map<string, SessionEvent[]>();
+  const outbox: OutboxRow[] = [];
+  const permissionRows = new Map<string, PermissionRequestRow>();
+  let appendGate: Promise<void> | undefined;
+  let listGate: Promise<void> | undefined;
+  const started = deferred<void>();
+  let startedResolved = false;
+
+  function buildOutbox(input: EnqueueOutboxInput): OutboxRow {
+    const id = input.id ?? randomUUID();
+    if (outbox.some((row) => row.id === id)) {
+      throw new Error(`duplicate outbox id: ${id}`);
+    }
+    return {
+      id,
+      agentId: input.agentId,
+      sessionId: input.sessionId,
+      kind: input.kind,
+      payload: input.payload,
+      createdBy: input.createdBy,
+      createdAt: new Date(now()).toISOString(),
+      deliveredAt: null,
+    };
+  }
+
+  function insertRow(input: {
+    id: string;
+    agentId: string;
+    title?: string;
+    createdBy: string;
+  }): SessionRow {
+    if (rows.has(input.id)) {
+      throw new Error(`duplicate session id: ${input.id}`);
+    }
+    const row: SessionRow = {
+      id: input.id,
+      agentId: input.agentId,
+      harnessSessionId: null,
+      title: input.title ?? '',
+      state: 'active',
+      nextSeq: 1,
+      lastSeq: 0,
+      createdBy: input.createdBy,
+      createdAt: new Date(now()).toISOString(),
+      lastEventAt: null,
+      contentDeletedAt: null,
+    };
+    rows.set(row.id, row);
+    eventsBySession.set(row.id, []);
+    return row;
+  }
+
+  async function append(
+    draft: SessionEventDraft,
+    outboxInput?: EnqueueOutboxInput,
+  ): Promise<AppendSessionEventResult> {
+    const row = rows.get(draft.sessionId);
+    if (row === undefined) {
+      throw new Error('session not found');
+    }
+    const existing = (eventsBySession.get(draft.sessionId) ?? []).find(
+      (event) => event.hostEventId === draft.hostEventId,
+    );
+    if (existing !== undefined) {
+      return { seq: existing.seq, duplicate: true };
+    }
+    // Build the outbox row first: a duplicate id throws before any write,
+    // so the memory "transaction" leaves neither row behind.
+    const outboxRow = outboxInput === undefined ? undefined : buildOutbox(outboxInput);
+    const gate = appendGate;
+    appendGate = undefined;
+    if (gate !== undefined) await gate;
+    const seq = row.nextSeq;
+    const event = { ...draft, seq } as SessionEvent;
+    (eventsBySession.get(draft.sessionId) ?? []).push(event);
+    row.nextSeq = seq + 1;
+    row.lastSeq = seq;
+    row.lastEventAt = new Date(now()).toISOString();
+    if (outboxRow !== undefined) outbox.push(outboxRow);
+    return { seq, duplicate: false };
+  }
+
+  async function listEvents(
+    sessionId: string,
+    afterSeq?: number,
+    limit?: number,
+  ): Promise<SessionEvent[]> {
+    if (!startedResolved) {
+      startedResolved = true;
+      started.resolve();
+    }
+    const gate = listGate;
+    listGate = undefined;
+    if (gate !== undefined) await gate;
+    const filtered = (eventsBySession.get(sessionId) ?? []).filter(
+      (event) => event.seq > (afterSeq ?? 0),
+    );
+    return limit === undefined ? filtered : filtered.slice(0, limit);
+  }
+
+  function markDelivered(agentId: string, id: string): boolean {
+    const row = outbox.find((candidate) => candidate.id === id && candidate.agentId === agentId);
+    if (row === undefined || row.deliveredAt !== null) return false;
+    row.deliveredAt = new Date(now()).toISOString();
+    return true;
+  }
+
+  function permissionKey(sessionId: string, requestId: string): string {
+    return `${sessionId}:${requestId}`;
+  }
+
+  function insertPermissionRow(input: InsertPermissionRequestInput): PermissionRequestRow {
+    const key = permissionKey(input.sessionId, input.requestId);
+    const existing = permissionRows.get(key);
+    if (existing !== undefined) return existing;
+    const row: PermissionRequestRow = {
+      sessionId: input.sessionId,
+      requestId: input.requestId,
+      agentId: input.agentId,
+      state: 'requested',
+      options: [...input.options],
+      option: null,
+      decidedBy: null,
+      requestedAt: new Date(now()).toISOString(),
+      expiresAt: new Date(now() + input.timeoutS * 1_000).toISOString(),
+      decidedAt: null,
+    };
+    permissionRows.set(key, row);
+    return row;
+  }
+
+  const permissions: MemoryPermissionStore = {
+    rows: permissionRows,
+    insert(input) {
+      return insertPermissionRow(input);
+    },
+    async decide(input: DecidePermissionInput): Promise<DecidePermissionOutcome> {
+      const row = permissionRows.get(permissionKey(input.sessionId, input.requestId));
+      if (row === undefined) return { outcome: 'not_found' };
+      if (row.state !== 'requested') return { outcome: 'already_decided' };
+      if (!row.options.includes(input.option)) return { outcome: 'invalid_option' };
+      // Claim synchronously (no await between the check and this write), so
+      // two concurrent decisions cannot both win.
+      row.state = 'decided';
+      row.option = input.option;
+      row.decidedBy = input.decidedBy;
+      row.decidedAt = new Date(now()).toISOString();
+      const appended = await append(input.event, input.outbox);
+      return { outcome: 'decided', seq: appended.seq };
+    },
+    async expireDue(limit: number): Promise<ExpiredPermission[]> {
+      const due = [...permissionRows.values()]
+        .filter(
+          (row) =>
+            row.state === 'requested' &&
+            (Date.parse(row.expiresAt) <= now() || rows.get(row.sessionId)?.state === 'ended'),
+        )
+        .sort((a, b) => (a.expiresAt < b.expiresAt ? -1 : a.expiresAt > b.expiresAt ? 1 : 0))
+        .slice(0, limit);
+      const expired: ExpiredPermission[] = [];
+      for (const row of due) {
+        row.state = 'expired';
+        row.decidedAt = new Date(now()).toISOString();
+        const draft: SessionEventDraft = {
+          sessionId: row.sessionId,
+          hostEventId: `console:${randomUUID()}`,
+          type: 'permission',
+          at: new Date(now()).toISOString(),
+          payload: { requestId: row.requestId, state: 'expired' },
+        };
+        const commandId = randomUUID();
+        const payload: SessionCommand = {
+          kind: 'permission_decision',
+          sessionId: row.sessionId,
+          requestId: row.requestId,
+          decision: 'deny',
+        };
+        const appended = await append(draft, {
+          id: commandId,
+          agentId: row.agentId,
+          sessionId: row.sessionId,
+          kind: 'permission_decision',
+          payload,
+          createdBy: PERMISSION_SWEEPER_PRINCIPAL,
+        });
+        expired.push({
+          agentId: row.agentId,
+          sessionId: row.sessionId,
+          requestId: row.requestId,
+          event: { ...draft, seq: appended.seq } as SessionEvent,
+          command: { id: commandId, payload },
+        });
+      }
+      return expired;
+    },
+  };
+
+  const keyStore: ChannelKeyStore = {
+    async get() {
+      return undefined;
+    },
+    async upsert() {
+      throw new Error('channel key upsert is not part of the session API tests');
+    },
+  };
+
+  const sessionStore: SessionStore = {
+    async listForAgent(agentId, limit) {
+      return [...rows.values()].filter((row) => row.agentId === agentId).slice(0, limit);
+    },
+    async getForAgent(agentId, sessionId) {
+      const row = rows.get(sessionId);
+      return row?.agentId === agentId ? row : undefined;
+    },
+    async bindHarnessSession(sessionId, harnessSessionId) {
+      const row = rows.get(sessionId);
+      if (row !== undefined && row.harnessSessionId === null) {
+        row.harnessSessionId = harnessSessionId;
+      }
+      return row;
+    },
+    async end(sessionId) {
+      const row = rows.get(sessionId);
+      if (row !== undefined) row.state = 'ended';
+      return row;
+    },
+  };
+
+  const eventStore: SessionEventStore = {
+    async append(draft) {
+      return append(draft);
+    },
+    async appendPermissionRequested(draft, input) {
+      const appended = await append(draft);
+      if (!appended.duplicate) {
+        insertPermissionRow(input);
+      }
+      return appended;
+    },
+  };
+
+  const outboxStore: SessionOutboxStore = {
+    async listUndelivered(agentId, limit) {
+      return outbox
+        .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+        .slice(0, limit);
+    },
+    async markDelivered(agentId, id) {
+      return markDelivered(agentId, id);
+    },
+  };
+
+  const api: SessionApiStores = {
+    async create(input, outboxInput) {
+      const outboxRow = buildOutbox(outboxInput);
+      const row = insertRow(input);
+      outbox.push(outboxRow);
+      return row;
+    },
+    async get(agentId, sessionId) {
+      const row = rows.get(sessionId);
+      return row?.agentId === agentId ? row : undefined;
+    },
+    async list(agentId, limit) {
+      return [...rows.values()]
+        .filter((row) => row.agentId === agentId)
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
+        .slice(0, limit);
+    },
+    async appendEvent(draft, outboxInput) {
+      return append(draft, outboxInput);
+    },
+    async listEvents(sessionId, afterSeq, limit) {
+      return listEvents(sessionId, afterSeq, limit);
+    },
+    async enqueueOutbox(input) {
+      const row = buildOutbox(input);
+      outbox.push(row);
+      return row;
+    },
+  };
+
+  return {
+    keyStore,
+    sessionStore,
+    eventStore,
+    outboxStore,
+    api,
+    permissions,
+    rows,
+    eventsBySession,
+    outbox,
+    markDelivered,
+    listUndelivered(agentId) {
+      return outbox.filter((row) => row.agentId === agentId && row.deliveredAt === null);
+    },
+    deferNextAppend(wait) {
+      appendGate = wait;
+    },
+    deferNextListEvents(wait) {
+      listGate = wait;
+    },
+    listEventsStarted: started.promise,
+  };
+}
+
+/** #353's four store slots with no-op/empty behaviour: for fixtures that
+ *  exercise the API/stream only and never open a channel. */
+export function channelStubs(): {
+  keyStore: ChannelKeyStore;
+  sessionStore: SessionStore;
+  eventStore: SessionEventStore;
+  outboxStore: SessionOutboxStore;
+} {
+  return {
+    keyStore: {
+      async get() {
+        return undefined;
+      },
+      async upsert() {
+        throw new Error('channel key upsert is not part of the session API tests');
+      },
+    },
+    sessionStore: {
+      async listForAgent() {
+        return [];
+      },
+      async getForAgent() {
+        return undefined;
+      },
+      async bindHarnessSession() {
+        return undefined;
+      },
+      async end() {
+        return undefined;
+      },
+    },
+    eventStore: {
+      async append() {
+        throw new Error('channel event append is not part of the session API tests');
+      },
+      async appendPermissionRequested() {
+        throw new Error('channel permission append is not part of the session API tests');
+      },
+    },
+    outboxStore: {
+      async listUndelivered() {
+        return [];
+      },
+      async markDelivered() {
+        return false;
+      },
+    },
+  };
+}
+
+/** #356 — the permission store slot for fixtures that read/stream only and
+ *  never decide or sweep. */
+export function permissionsStub(): SessionPermissionStore {
+  return {
+    async decide() {
+      throw new Error('permission decide is not part of the session API tests');
+    },
+    async expireDue() {
+      throw new Error('permission sweep is not part of the session API tests');
+    },
+  };
+}

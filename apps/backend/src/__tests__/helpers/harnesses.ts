@@ -45,6 +45,9 @@ function seededEntry(key: Harness): HarnessCatalogEntry {
     profileTemplate: null,
     exposedPort: null,
     serviceName: null,
+    interfaces: seeded.interfaces,
+    sessionCommand: seeded.sessionCommand,
+    sessionResume: seeded.sessionResume,
     updatedBy: null,
     createdAt: new Date('2026-01-01T00:00:00.000Z').toISOString(),
     updatedAt: new Date('2026-01-01T00:00:00.000Z').toISOString(),
@@ -95,6 +98,9 @@ export function createMemoryHarnessStore(opts?: {
       }
       const entry: HarnessCatalogEntry = {
         ...input,
+        interfaces: input.interfaces ?? ['terminal'],
+        sessionCommand: input.sessionCommand ?? [],
+        sessionResume: input.sessionResume ?? false,
         createdAt: nextTimestamp(),
         updatedAt: nextTimestamp(),
       };

@@ -1,0 +1,214 @@
+#!/usr/bin/env node
+// Fake ACP harness for the session-host tests (#352). Plain ESM, no
+// dependencies: newline-delimited JSON-RPC 2.0 on stdio, one scenario per
+// invocation. It emits notifications and server→client requests so the real
+// AcpClient and adapter are exercised end to end.
+import { join } from 'node:path';
+
+const scenario = process.argv[2] ?? 'full';
+let requestId = 1000;
+let sessionCounter = 0;
+let pendingPrompt = null;
+const pendingReplies = new Map();
+
+const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const respond = (id, result) => send({ jsonrpc: '2.0', id, result });
+const notify = (method, params) => send({ jsonrpc: '2.0', method, params });
+const request = (method, params) => {
+  requestId += 1;
+  const id = requestId;
+  send({ jsonrpc: '2.0', id, method, params });
+  return new Promise((resolve) => pendingReplies.set(id, resolve));
+};
+
+const update = (sessionId, body) => notify('session/update', { sessionId, update: body });
+
+const chunk = (sessionId, role, messageId, text) =>
+  update(sessionId, {
+    sessionUpdate: role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
+    messageId,
+    content: { type: 'text', text },
+  });
+
+const PERMISSION_OPTIONS = [
+  { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+  { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+  { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+];
+
+const permissionRequest = (sessionId, options = PERMISSION_OPTIONS) =>
+  request('session/request_permission', {
+    sessionId,
+    toolCall: {
+      toolCallId: 'call-1',
+      title: 'edit a file',
+      kind: 'edit',
+      status: 'pending',
+      locations: [{ path: 'a.txt' }],
+      rawInput: { content: 'secret-input' },
+    },
+    options,
+  });
+
+/** A cancelled reply (the synthesized-deny path) has no optionId. */
+const stopReasonFrom = (reply) =>
+  reply.result?.outcome?.outcome === 'cancelled'
+    ? 'cancelled'
+    : `selected:${reply.result.outcome.optionId}`;
+
+async function onPrompt(message) {
+  const sessionId = message.params.sessionId;
+  switch (scenario) {
+    case 'full': {
+      chunk(sessionId, 'agent', 'm1', 'Hel');
+      chunk(sessionId, 'agent', 'm1', 'lo');
+      chunk(sessionId, 'agent', 'm1', '!');
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-1',
+        title: 'read a file',
+        kind: 'read',
+        status: 'pending',
+      });
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-1',
+        status: 'completed',
+        rawOutput: { output: 'tool-output' },
+      });
+      return respond(message.id, {
+        stopReason: 'end_turn',
+        usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
+      });
+    }
+    case 'permission': {
+      const reply = await permissionRequest(sessionId);
+      return respond(message.id, {
+        stopReason: stopReasonFrom(reply),
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      });
+    }
+    case 'permission-session': {
+      const first = await permissionRequest(sessionId);
+      const second = await permissionRequest(sessionId);
+      return respond(message.id, {
+        stopReason: `selected:${first.result.outcome.optionId},${second.result.outcome.optionId}`,
+      });
+    }
+    case 'permission-hang': {
+      const reply = await permissionRequest(sessionId);
+      return respond(message.id, { stopReason: stopReasonFrom(reply) });
+    }
+    case 'permission-no-reject': {
+      // No reject option: the adapter synthesizes `deny` and implements it
+      // by cancelling the tool call (S19: cancel works).
+      const reply = await permissionRequest(sessionId, [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+      ]);
+      return respond(message.id, { stopReason: stopReasonFrom(reply) });
+    }
+    case 'fs': {
+      const path = join(process.cwd(), 'written.txt');
+      const reply = await request('fs/write_text_file', {
+        sessionId,
+        path,
+        content: 'written-content',
+      });
+      return respond(message.id, { stopReason: `write:${JSON.stringify(reply.result)}` });
+    }
+    case 'cancel': {
+      pendingPrompt = message;
+      return undefined;
+    }
+    case 'history': {
+      chunk(sessionId, 'agent', 'after-load', 'after-load');
+      return respond(message.id, {
+        stopReason: 'end_turn',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+      });
+    }
+    case 'big': {
+      chunk(sessionId, 'agent', 'big', 'é'.repeat(150_000));
+      return respond(message.id, { stopReason: 'end_turn' });
+    }
+    case 'flood': {
+      for (let index = 0; index < 50; index += 1) {
+        update(sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: `call-${index}`,
+          title: `tool-${index}`,
+          status: 'completed',
+        });
+      }
+      return respond(message.id, { stopReason: 'end_turn' });
+    }
+    default:
+      return respond(message.id, { stopReason: 'end_turn' });
+  }
+}
+
+async function handle(message) {
+  if (message.method === 'initialize') {
+    return respond(message.id, {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true, promptCapabilities: {} },
+      agentInfo: { name: 'fake-acp', version: '0.0.1' },
+    });
+  }
+  if (message.method === 'session/new') {
+    sessionCounter += 1;
+    return respond(message.id, { sessionId: `ses_fake_${sessionCounter}` });
+  }
+  if (message.method === 'session/load') {
+    if (scenario === 'history') {
+      const sessionId = message.params.sessionId;
+      chunk(sessionId, 'user', 'old-1', 'old question');
+      chunk(sessionId, 'agent', 'old-2', 'old answer');
+      chunk(sessionId, 'agent', 'old-3', 'old answer 2');
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'old-tool',
+        title: 'old tool',
+        kind: 'read',
+        status: 'completed',
+      });
+    }
+    return respond(message.id, {});
+  }
+  if (message.method === 'session/prompt') {
+    return onPrompt(message);
+  }
+  if (message.method === 'session/cancel') {
+    if (pendingPrompt !== null) {
+      respond(pendingPrompt.id, {
+        stopReason: 'cancelled',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      });
+      pendingPrompt = null;
+    }
+    return undefined;
+  }
+  if (message.id !== undefined && pendingReplies.has(message.id)) {
+    const resolve = pendingReplies.get(message.id);
+    pendingReplies.delete(message.id);
+    resolve(message);
+  }
+  return undefined;
+}
+
+process.stdin.setEncoding('utf8');
+let buffer = '';
+process.stdin.on('data', (input) => {
+  buffer += input;
+  for (;;) {
+    const newline = buffer.indexOf('\n');
+    if (newline === -1) {
+      break;
+    }
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (line.length > 0) {
+      void handle(JSON.parse(line));
+    }
+  }
+});

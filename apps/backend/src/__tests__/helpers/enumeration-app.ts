@@ -28,6 +28,7 @@ import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './har
 import { createMemoryNetworkPolicyStore } from './network-policy.js';
 import { createFakePolicyPush } from './policy-push.js';
 import { createMemoryQuotasStore } from './quotas.js';
+import { createMemorySessions } from './sessions.js';
 import { createMemorySharedRegistryStore } from './shared-registry.js';
 
 // The gate is global today, so these routes never reach a handler — the
@@ -79,6 +80,9 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
   const agentsStore = createMemoryAgentStore();
   const volumes = createFakeAgentVolumes();
   const sharedRegistry = createMemorySharedRegistryStore();
+  // #355 — the session API/stream routes register beside the agent routes
+  // (in-memory stores; the channel surface is not exercised here).
+  const sessions = createMemorySessions();
   return createApp({
     auth,
     term: { gateway, config },
@@ -133,6 +137,14 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
         adminGroup: TEST_ADMIN_GROUP,
       },
     },
+    sessions: {
+      ...sessions,
+      frameRate: 100,
+      streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      // #356 — the route registers; the auth gate answers before any decide.
+      permissions: sessions.permissions,
+      permissionTimeoutS: 300,
+    },
   });
 }
 
@@ -174,4 +186,13 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/admin/shared-volumes',
   '/api/admin/shared-volumes/:pvcName',
   '/api/agents/:id/shared-providers',
+  // #355 — the session API: list/create share one path; the four
+  // session-scoped reads/writes.
+  '/api/agents/:id/sessions',
+  '/api/agents/:id/sessions/:sid/events',
+  '/api/agents/:id/sessions/:sid/stream',
+  '/api/agents/:id/sessions/:sid/messages',
+  '/api/agents/:id/sessions/:sid/cancel',
+  // #356 — the permission decision route.
+  '/api/agents/:id/sessions/:sid/permissions/:requestId',
 ];

@@ -21,13 +21,16 @@ import type {
   NetworkPolicyRule,
 } from '@agents-jukebox/shared';
 import {
+  channelUrlFor,
+  isChatCatalogDeclared,
   isExposureDeclared,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
+  SESSION_ENV_NAMES,
 } from '@agents-jukebox/shared';
 import type { AppExposure } from '../apps/exposure.js';
-import type { HarnessRuntimeConfig } from '../config.js';
+import { type HarnessRuntimeConfig, SESSION_PERMISSION_TIMEOUT_S_DEFAULT } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
 import {
   AGENT_HOME_MOUNT_PATH,
@@ -58,6 +61,7 @@ import {
   type PolicyOverride,
   parsePolicyOverrideYaml,
 } from '../policy/override.js';
+import { type ChannelKeyStore, ensureChannelCredential } from '../sessions/index.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
@@ -201,10 +205,26 @@ export function agentRequestId(input: AgentRequestIdInput): string {
 
 // --- D7: inline create shape -------------------------------------------------
 
+/** #354 — the four non-secret session values `composeAgentEnvironment`
+ *  writes. The token is the provider's env var (#353), never set here. */
+export interface AgentSessionEnvironment {
+  agentId: string;
+  channelUrl: string;
+  sessionCommand: readonly string[];
+  permissionTimeoutS: number;
+}
+
+/** #354 — the composer's session input: the environment values plus the
+ *  per-agent channel provider name appended to `spec.providers`. */
+export interface AgentSessionComposition extends AgentSessionEnvironment {
+  providerName: string;
+}
+
 /** Composed sandbox env, merged in a FIXED order (ADR-012 § Decision):
  *  admin shared env → agent env (wins key-for-key except reserved names)
  *  → derived inference env (wins over both; a collision still throws,
- *  inference-env.ts:149-155) → `HOME` forced last. `log` receives each
+ *  inference-env.ts:149-155) → #354 session values (when given; the four
+ *  non-secret keys only) → `HOME` forced last. `log` receives each
  *  dropped reserved key and the forced `HOME` — key names only, never
  *  values (invariant 3). The compose-time drop is defence in depth for
  *  agent_config rows that predate #85's PUT rejection; the API-level
@@ -214,6 +234,7 @@ export function composeAgentEnvironment(
   sharedEnv: Record<string, string>,
   agentEnv: Record<string, string> = {},
   log?: (key: string) => void,
+  session?: AgentSessionEnvironment,
 ): Record<string, string> {
   const filteredAgentEnv: Record<string, string> = {};
   for (const [key, value] of Object.entries(agentEnv)) {
@@ -224,6 +245,16 @@ export function composeAgentEnvironment(
     filteredAgentEnv[key] = value;
   }
   const merged = harnessEnvironment(harness, { ...sharedEnv, ...filteredAgentEnv });
+  // #354 — exactly four non-secret keys, no derived keys, no
+  // `JUKEBOX_SESSION_HOST`, no `JUKEBOX_CHANNEL_TOKEN` (the provider's env
+  // var). The session command rides as a JSON argv array, never a shell
+  // string. With `session` absent nothing is added or overwritten.
+  if (session !== undefined) {
+    merged[SESSION_ENV_NAMES.channelUrl] = session.channelUrl;
+    merged[SESSION_ENV_NAMES.agentId] = session.agentId;
+    merged[SESSION_ENV_NAMES.sessionCommand] = JSON.stringify(session.sessionCommand);
+    merged[SESSION_ENV_NAMES.permissionTimeout] = String(session.permissionTimeoutS);
+  }
   if (Object.hasOwn(merged, 'HOME')) {
     log?.('HOME');
   }
@@ -290,7 +321,16 @@ export function composeAgentCreateRequest(input: {
   // the create publishes it, no second RPC. Absent = byte-identical to
   // pre-#113.
   serviceExposure?: { service: string; targetPort: number };
+  // #354 — the session channel: appends the per-agent provider (deduped).
+  // Absent = byte-identical to pre-#354. The four non-secret env values are
+  // composed by `composeAgentEnvironment`; the token is the provider's env
+  // var. `sessionCommand` never reaches `command`.
+  session?: AgentSessionComposition;
 }): AgentCreateRequest {
+  const providers =
+    input.session === undefined
+      ? input.providers
+      : [...new Set([...input.providers, input.session.providerName])];
   return {
     name: input.agent.sandboxName,
     labels: {
@@ -324,7 +364,7 @@ export function composeAgentCreateRequest(input: {
           : composeAgentPolicy({ sharedName: input.sharedVolumeName })),
         networkPolicies: composeNetworkPolicies(input.networkPolicy),
       },
-      providers: input.providers,
+      providers,
       command: [],
       tty: true,
       restartPolicy: AGENT_RESTART_POLICY,
@@ -474,6 +514,14 @@ export type AgentRuntimeGateway = Pick<
   | 'stopSandbox'
   | 'deleteAndWait'
   | 'updateNetworkPolicy'
+  | 'listPlatformProfiles'
+  | 'importPlatformProfiles'
+  | 'updatePlatformProfile'
+  | 'createProvider'
+  | 'deleteProvider'
+  | 'deleteProviderProfile'
+  // #354 — the fixed-literal session-host start (tmux has-session || new-session).
+  | 'execStream'
 >;
 
 export interface AgentRuntime {
@@ -494,6 +542,35 @@ export interface AgentRuntime {
   // AgentRuntimeError('agent_runtime_failed') on a gateway failure.
   applyNetworkPolicy(agent: Agent, rules: readonly NetworkPolicyRule[]): Promise<void>;
 }
+
+// --- #354: session host start ------------------------------------------------
+
+// ONE compile-time literal: no catalog/agent/user value is ever interpolated
+// into this shell text (the `HARNESS_CLI_SHIM` discipline, term/bootstrap.ts).
+// `$HOME` and the log path are expanded by the SANDBOX shell only. The tmux
+// `has-session` makes a second call a no-op (one host per sandbox); the
+// harness argv reaches the host through `JUKEBOX_SESSION_COMMAND`, never the
+// command line.
+const SESSION_HOST_START_SCRIPT =
+  'mkdir -p "$HOME/.jukebox/session-host"; ' +
+  'tmux -L jukebox-session-host has-session -t host 2>/dev/null || ' +
+  'tmux -L jukebox-session-host new-session -d -s host -- /usr/local/bin/jukebox-session-host ' +
+  '>>"$HOME/.jukebox/session-host/tmux.log" 2>&1';
+// The fire-and-forget start waits for `ready` this long, polling at this
+// interval; the exec itself is bounded separately. Neither gates the HTTP
+// response.
+const SESSION_HOST_READY_TIMEOUT_MS = 30_000;
+const SESSION_HOST_READY_POLL_MS = 1_000;
+const SESSION_HOST_EXEC_TIMEOUT_MS = 5_000;
+// Phases that will not become `ready` by themselves: stop polling.
+const SESSION_HOST_ABORTED_PHASES: readonly string[] = [
+  'stopped',
+  'completed',
+  'error',
+  'stopping',
+  'deleting',
+  'suspended',
+];
 
 export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
@@ -558,6 +635,16 @@ export function createAgentRuntime(deps: {
   // network-request-counts.ts's ttlMs. Optional with the compiled-in
   // 3000 default; production never passes it (index.ts unchanged).
   statusMapCacheMs?: number;
+  // #353 — the session channel credential: one provider per agent,
+  // minted/rotated in createSandbox before composition (#354 narrows the
+  // attach and the host start to chat-declared harnesses). Optional so
+  // DB-free tests and every existing call site stay unchanged.
+  channel?: {
+    keyStore: ChannelKeyStore;
+    publicOrigin: string;
+    // #354 — `JUKEBOX_PERMISSION_TIMEOUT_S`; absent = the compiled default.
+    permissionTimeoutS?: number;
+  };
   // #148 — optional injected warn sink; every site below passes one
   // preformatted message. The runtime is built before `createApp`
   // (index.ts), so it cannot take the Fastify logger directly: index.ts
@@ -584,6 +671,7 @@ export function createAgentRuntime(deps: {
     deleteTimeoutMs,
     lockWaitMs,
     statusMapCacheMs,
+    channel,
     // Dereference `console.warn` per call, never capture it: a test that
     // installs its spy after the runtime is built must still see the
     // warnings (the ten console-spy cases depend on both orders).
@@ -620,6 +708,71 @@ export function createAgentRuntime(deps: {
     }
   }
 
+  // #354 — after a create/start, if this harness declares chat, run ONE
+  // fixed-literal tmux command that starts the session host (idempotent:
+  // `has-session` makes a second call a no-op). Fire-and-forget by
+  // contract: it never throws and it never gates the HTTP response; a
+  // failure surfaces as "channel not connected" (#373 names the state).
+  // Warn lines carry the agent id and a fixed code only — never gateway
+  // text, never command output (invariant 3).
+  async function maybeStartSessionHost(agent: Agent, row?: HarnessCatalogEntry): Promise<void> {
+    if (channel === undefined) {
+      return;
+    }
+    try {
+      const catalogRow = row ?? (await getHarness(agent.harness));
+      if (catalogRow === undefined || !isChatCatalogDeclared(catalogRow)) {
+        return;
+      }
+      const deadline = Date.now() + SESSION_HOST_READY_TIMEOUT_MS;
+      for (;;) {
+        let sandbox: SandboxSummary | null;
+        try {
+          sandbox = await gateway.getSandbox(agent.sandboxName);
+        } catch {
+          // Absent (not_found) or unreadable: nothing to start a host in.
+          return;
+        }
+        if (sandbox === null) {
+          return;
+        }
+        if (sandbox.phase === 'ready') {
+          break;
+        }
+        if (SESSION_HOST_ABORTED_PHASES.includes(sandbox.phase)) {
+          return;
+        }
+        if (Date.now() >= deadline) {
+          warn(`agent session host: ${agent.id}: not ready (session_host_not_ready)`);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, SESSION_HOST_READY_POLL_MS));
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SESSION_HOST_EXEC_TIMEOUT_MS);
+      let exitCode: number | null = null;
+      try {
+        for await (const event of gateway.execStream(
+          agent.sandboxName,
+          ['sh', '-c', SESSION_HOST_START_SCRIPT],
+          { signal: controller.signal },
+        )) {
+          // Drain and discard every chunk: pane output stays in tmux.
+          if ('type' in event) {
+            exitCode = event.exitCode;
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      if (exitCode !== 0) {
+        warn(`agent session host: ${agent.id}: start failed (session_host_exec_failed)`);
+      }
+    } catch {
+      warn(`agent session host: ${agent.id}: start failed (session_host_exec_failed)`);
+    }
+  }
+
   // #179 — the caller always holds the per-agent lock (start and recreate
   // are the only call sites, both wrapped in `withLock`); no lock inside.
   async function createSandbox(agent: Agent): Promise<AgentStatus> {
@@ -628,15 +781,38 @@ export function createAgentRuntime(deps: {
     // `agent_env_invalid`. getConfig never returns undefined (#85): no row
     // yields the empty config.
     const agentConfig = await store.getConfig(agent.id);
+    // #90/#354 — the catalog row is needed twice below (the chat
+    // declaration for the env/network/platform rule AND the runtime
+    // image/resources). One read, outside the composition try, like the
+    // config read: a database failure is the generic 500.
+    const catalogRow = await getHarness(agent.harness);
+    const chatDeclared = catalogRow !== undefined && isChatCatalogDeclared(catalogRow);
+    // #354 — the four non-secret session values, only for a chat-declared
+    // harness with the channel wired. Absent = byte-identical env.
+    const sessionEnv: AgentSessionEnvironment | undefined =
+      channel !== undefined && catalogRow !== undefined && isChatCatalogDeclared(catalogRow)
+        ? {
+            agentId: agent.id,
+            channelUrl: channelUrlFor(channel.publicOrigin, agent.id),
+            sessionCommand: catalogRow.sessionCommand,
+            permissionTimeoutS: channel.permissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+          }
+        : undefined;
     let environment: Record<string, string>;
     try {
       const sharedEnv = await readSharedEnv();
-      environment = composeAgentEnvironment(agent.harness, sharedEnv, agentConfig.env, (key) => {
-        // Key name only, never a value (invariant 3). Source-neutral: this
-        // callback fires for a dropped agent env key AND for a shared-env
-        // HOME caught by the forced-last branch.
-        warn(`agent create: env key ${key} is reserved and was dropped`);
-      });
+      environment = composeAgentEnvironment(
+        agent.harness,
+        sharedEnv,
+        agentConfig.env,
+        (key) => {
+          // Key name only, never a value (invariant 3). Source-neutral: this
+          // callback fires for a dropped agent env key AND for a shared-env
+          // HOME caught by the forced-last branch.
+          warn(`agent create: env key ${key} is reserved and was dropped`);
+        },
+        sessionEnv,
+      );
     } catch (err) {
       throw new AgentRuntimeError('agent_env_invalid', err);
     }
@@ -693,13 +869,19 @@ export function createAgentRuntime(deps: {
           sharedHosts,
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
+          // #354 — endpoint exclusivity + the chat-declared platform rule
+          // (one fixed console host, session-host binary only).
+          sessionChannel:
+            channel === undefined
+              ? undefined
+              : { publicOrigin: channel.publicOrigin, chatDeclared },
           // #171: a stored row the composer cannot represent is dropped
           // with a warn (the composeAgentEnvironment callback pattern
           // above) instead of failing the create.
           onDroppedRule: (drop) =>
             warn(
-              `agent create: approved rule for agent ${agent.id} dropped ` +
-                `(unrepresentable host ${JSON.stringify(drop.host)}, port ${drop.port}, ` +
+              `agent create: network rule for agent ${agent.id} dropped ` +
+                `(host ${JSON.stringify(drop.host)}, port ${drop.port}, ` +
                 `reason ${drop.reason})`,
             ),
         });
@@ -707,12 +889,10 @@ export function createAgentRuntime(deps: {
     } catch (err) {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
-    // #90 — the admin-curated catalog row supplies image/cpu/memory; a
-    // missing row falls back to the compiled defaults (the catalog is a
-    // curation layer, never a blocker for an existing agent). The read stays
-    // OUTSIDE the composition try, like the config read above: a database
-    // failure is the generic 500, never a misleading `agent_env_invalid`.
-    const catalogRow = await getHarness(agent.harness);
+    // #90 — the admin-curated catalog row (read above) supplies
+    // image/cpu/memory; a missing row falls back to the compiled defaults
+    // (the catalog is a curation layer, never a blocker for an existing
+    // agent).
     const runtime: HarnessRuntimeConfig =
       catalogRow === undefined
         ? config.harnessCatalog[agent.harness]
@@ -774,6 +954,29 @@ export function createAgentRuntime(deps: {
         .filter(({ refused }) => refused.length === 0)
         .map(({ row }) => row.providerName);
     }
+    // #353 — the channel provider exists only for a chat-declared harness
+    // (#354 narrowed this from "every M23 agent"). The ensure is idempotent
+    // by generation (0 gateway calls on a start) and fail-closed: a failed
+    // provisioning aborts the create with the typed 502, never a sandbox
+    // without its provider.
+    let channelProvider: string | undefined;
+    if (channel !== undefined && chatDeclared) {
+      try {
+        channelProvider = await ensureChannelCredential(
+          {
+            gateway,
+            keyStore: channel.keyStore,
+            publicOrigin: channel.publicOrigin,
+            log: {
+              warn: (obj, msg) => warn(`${msg} (${obj.code})`),
+            },
+          },
+          agent,
+        );
+      } catch (err) {
+        throw new AgentRuntimeError('agent_runtime_failed', err);
+      }
+    }
     const providers = [
       ...new Set([
         ...(staticProvider ? [staticProvider] : []),
@@ -808,6 +1011,12 @@ export function createAgentRuntime(deps: {
       generation: agent.generation,
       op: 'create',
     });
+    // #354 — the composer appends the channel provider (deduped) and the
+    // env already carries the four non-secret values.
+    const session =
+      sessionEnv !== undefined && channelProvider !== undefined
+        ? { ...sessionEnv, providerName: channelProvider }
+        : undefined;
     const req = composeAgentCreateRequest({
       agent,
       workspace: config.workspace,
@@ -822,6 +1031,7 @@ export function createAgentRuntime(deps: {
       sharedVolumeName: agent.sharedVolumeName ?? undefined,
       requestId,
       ...(serviceExposure !== undefined ? { serviceExposure } : {}),
+      ...(session !== undefined ? { session } : {}),
     });
     // Recreate deletes, bumps the generation, then calls
     // createSandbox(bumped) — the recreate path therefore reads the CURRENT
@@ -933,6 +1143,13 @@ export function createAgentRuntime(deps: {
         );
       }
     }
+    // #354 — after the create attempts, the chat-declared harness gets its
+    // one idempotent session-host exec. Fire-and-forget: the helper polls
+    // readiness and never throws, so the HTTP answer is not gated and a
+    // failure surfaces as "channel not connected", never a failed start.
+    if (chatDeclared) {
+      void maybeStartSessionHost(agent, catalogRow);
+    }
     return 'starting';
   }
 
@@ -978,12 +1195,18 @@ export function createAgentRuntime(deps: {
           } catch (err) {
             throw mapError(err);
           }
+          // #354 — idempotent, fire-and-forget: whatever path woke the
+          // sandbox, a chat-declared harness gets its host start attempted.
+          void maybeStartSessionHost(fresh.agent);
           return 'starting';
         }
         case 'provisioning':
         case 'starting':
+          void maybeStartSessionHost(fresh.agent);
           return 'starting';
         case 'ready':
+          // A second start adds no second host (tmux `has-session`).
+          void maybeStartSessionHost(fresh.agent);
           return 'running';
         case 'stopping':
         case 'deleting':

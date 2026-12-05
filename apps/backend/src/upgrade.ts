@@ -73,8 +73,8 @@ export function rejectUpgrade(
   socket.end(response);
 }
 
-export type UpgradeLookup =
-  | { kind: 'done'; found: AgentWithShares | undefined }
+export type UpgradeLookup<T = AgentWithShares> =
+  | { kind: 'done'; found: T | undefined }
   | { kind: 'timeout' }
   | { kind: 'gone' };
 
@@ -88,11 +88,11 @@ export type UpgradeLookup =
  * listener is never touched. Does not cancel the store call. A peer FIN
  * alone is not observed (the upgrade socket is half-open and not yet
  * read), so a half-closed peer waits out the deadline. */
-export function awaitUpgradeLookup(
+export function awaitUpgradeLookup<T>(
   socket: Duplex,
-  lookup: Promise<AgentWithShares | undefined>,
-): Promise<UpgradeLookup> {
-  return new Promise<UpgradeLookup>((resolve, reject) => {
+  lookup: Promise<T | undefined>,
+): Promise<UpgradeLookup<T>> {
+  return new Promise<UpgradeLookup<T>>((resolve, reject) => {
     let settled = false;
     // `settle` and `onClose` are only ever invoked asynchronously or after
     // every binding below is initialized.

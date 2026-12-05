@@ -6,6 +6,7 @@ import {
   createPool,
   listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
+  listChannelProviderNames,
   listHarnesses,
   listSharedProviderNames,
   loadDatabaseConfig,
@@ -148,13 +149,14 @@ async function runOrphans(args: readonly string[], gateway: GatewayClient): Prom
     // Two row sources: live agents' credentials AND the admin registry — a
     // relay-shaped provider adopted as a shared provider is operator state,
     // not an orphan.
-    const [agentNames, sharedNames] = await Promise.all([
+    const [agentNames, channelNames, sharedNames] = await Promise.all([
       listAllAgentCredentialProviderNames(pool),
+      listChannelProviderNames(pool),
       listSharedProviderNames(pool),
     ]);
     const candidates = selectOrphanedRelayNames(
       { providerNames: providers.map((p) => p.name), profileIds: profiles.map((p) => p.id) },
-      relayExclusionSet(agentNames, sharedNames),
+      relayExclusionSet([...agentNames, ...channelNames], sharedNames),
     );
     if (!deleteMode) {
       console.log(`orphans: ${candidates.length} candidate(s)`);

@@ -215,14 +215,18 @@ Creating this profile does not activate paid models in the current session.
 
 - **pnpm workspace** (pnpm 9 + Turborepo): `apps/frontend` (React 19 +
   PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@ai-openshell/sdk`
-  ^0.1.11 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
+  ^0.1.11 + `pg`), `apps/session-host` (the sandbox-side ACP host, Node 26
+  SEA build in CI; in `pnpm -r typecheck/test`), `packages/shared`,
+  `packages/tsconfig`, per-area
   `AGENTS.md` files. Phase 3 target module map:
   `docs/architecture/overview.md` § Backend modules — backend
   `src/gateway/` (the only SDK runtime connection; `SdkError` may be
   imported where a facade error is classified), `src/db/` (pool + numbered SQL
   migrations), `src/auth/` (Keycloak code flow, session JWT, tickets),
   `src/agents/` (entity, lifecycle, authorization helper), `src/policy/`,
-  `src/credentials/` (relay, never at rest), `src/term/`, `src/admin/`,
+  `src/credentials/` (relay, never at rest), `src/term/`, `src/sessions/`
+  (channel endpoint + per-agent credential, routes/service/bus, SSE stream,
+  permissions), `src/admin/`,
   `src/kube/` (the single Kubernetes REST seam, #185);
   frontend `src/App.tsx` shell + `contexts/` + `pages/` ported from
   `rh-aiservices-bu/sardeenz` (ADR-013). Phase 0–2 modules that the plan
@@ -269,6 +273,15 @@ Creating this profile does not activate paid models in the current session.
   gate is authoritative).
 - **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox --set console.image.tag=test`,
   `helm template` renders, values documented in `docs/architecture/`.
+- **Session host:** `pnpm -C apps/session-host test` (fake ACP agent: a full
+  turn, permission round trip, cancel, reconnect/resume, journal cap, and the
+  no-content-in-logs test); `node --build-sea` runs on Node 26 in CI
+  (`session-host.yml`), never in-container.
+- **Session API matrix:** every route in
+  `apps/backend/src/sessions/routes.ts` carries owner / shared user / shared
+  group / admin (metadata-only `403 admin_metadata_only`) / stranger (`404`)
+  / unauthenticated tests, plus the stream caps, revocation and
+  `session_not_found` cases.
 - **Completeness layers:** for a docs/config change — every referencing file
   updated (grep the changed symbol), no stale links. For code — shared
   types, DB migration + store, backend route + authorization, frontend,
@@ -363,12 +376,13 @@ Map to the generic list in `implement-milestone`:
 |---|---|
 | Schema or migrations | anything under `apps/backend/src/db/` (numbered SQL migrations, advisory-locked runner) |
 | Shared packages | `packages/shared` (agent/harness/config types consumed by both apps) |
-| Auth/session/scoping | `apps/backend/src/auth/` (Keycloak code flow, session JWT, websocket tickets), the agent authorization helper in `src/agents/`, admin group resolution — invariants 4/8, ADR-011 |
+| Auth/session/scoping | `apps/backend/src/auth/` (Keycloak code flow, session JWT, websocket tickets), `apps/backend/src/sessions/` (the channel bearer and its per-agent authorization, the raw `/agent-channel/` upgrade, the SSE/authorization matrix), the agent authorization helper in `src/agents/`, admin group resolution — invariants 4/8, ADR-011 |
 | Secrets, credentials, env | `apps/backend/src/credentials/` relay, provider attachment, env composition, log scrubbing — invariants 3/6, ADR-012 |
-| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image) |
+| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image), the session-host SEA workflow |
 | Security label | issue carries `security` |
-| External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms |
-| Cross-service | console ↔ gateway contract (`@ai-openshell/sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak |
+| External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms, the catalog `sessionCommand` argv |
+| Cross-service | console ↔ gateway contract (`@ai-openshell/sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak, console ↔ sandbox session channel (endpoint exclusivity, ACP ownership in `apps/session-host/`) |
+| Sandbox-side contract | `apps/session-host/` — ACP client, journal, permission bridge and backstop, the content-free logger |
 
 ## Project references
 
