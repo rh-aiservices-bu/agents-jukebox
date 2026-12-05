@@ -41,8 +41,10 @@ start can kill the host — #373's reconciler). Gate-found fixes:
 `libatomic` in the ocbox image, the host sends the supervisor's
 placeholder as the handshake bearer, and the empty-`hostEventId` resume
 ack is legal. The final pins (`1.19.3-13`, `0.1.0-8`) are post-gate:
-they differ only by the resume-ack validator fix and are exercised by the
-reconnect/restart row.
+they differ only by the resume-ack validator fix. On them, a sandbox
+restart was observed live to reconnect the channel, accept the resume ack
+and deliver the 4 queued commands with no invalid frame; the
+console-restart mid-turn row remains deferred.
 
 ## M32 — Harness images (delivered)
 
