@@ -2,8 +2,12 @@
 // 2026-11-04): the `harnesses` row as the API emits it, the create/update
 // request bodies, the invariant-5 image-pin rule, the profile-template guard
 // (invariant 3) and the frontend path builders. Change
-// `apps/backend/src/db/migrations/008-harness-catalog.sql`, this module and
-// the harness route sections of `docs/architecture/api.md` together.
+// `apps/backend/src/db/migrations/008-harness-catalog.sql` (and the additive
+// `022-harness-interfaces.sql` for the session-layer columns), this module and
+// the harness route sections of `docs/architecture/api.md` together. Migration
+// `022` adds `interfaces`, `session_command` and `session_resume` — additive
+// columns with terminal-only defaults, so a rollback leaves three inert
+// columns and a pre-#354 row reads as a terminal-only harness.
 //
 // The key set stays the fixed five (`Harness`); admin CRUD curates them, it
 // never introduces a sixth key — a new key has no `HARNESS_CLI`, no
@@ -14,6 +18,14 @@
 // are not among the allowed fields (the credential request's `envVar` drives
 // the generated profile, the relay supplies the value).
 import type { Harness } from './index.js';
+// #354 — the interface vocabulary, the token shape and #351's lower-half
+// predicate live in `sessions.ts` (D-B owns that file). Direct module import:
+// `sessions.ts` imports nothing, so there is no cycle; never the barrel.
+import {
+  type HarnessInterface,
+  isChatDeclared,
+  SESSION_COMMAND_TOKEN_PATTERN,
+} from './sessions.js';
 
 /** One harness catalog row as the API emits it (GET /api/harnesses and the
  *  admin list). Dates are ISO-8601 strings. `profileTemplate` is a partial
@@ -39,6 +51,13 @@ export interface HarnessCatalogEntry {
   // decides whether a row serves a web UI.
   exposedPort: number | null;
   serviceName: string | null;
+  // #354 — declared interfaces; `web` is accepted and unused in M23.
+  interfaces: HarnessInterface[];
+  // #354 — the session-host argv (JSON-encoded into the sandbox env); empty
+  // for a terminal-only row.
+  sessionCommand: string[];
+  // #354 — the host may resume a harness session (`session/load`, S19).
+  sessionResume: boolean;
   // Admin-only provenance (#194): like `profileTemplate`, the admin list
   // carries it and the any-session read omits it; null = never edited in
   // the console (a boot-seeded row, or one re-created by the seed).
@@ -113,6 +132,45 @@ export function isExposureDeclared(
  *  (`apps/backend/src/term/bootstrap.ts:90`, `HARNESS_CLI_PATTERN`). */
 export const HARNESS_DEFAULT_COMMAND_PATTERN = /^[a-z]+$/;
 export const HARNESS_DEFAULT_COMMAND_MAX = 16;
+
+// #354 — `session_command` bounds (the DB columns are unbounded text[]). The
+// token SHAPE is #351's `SESSION_COMMAND_TOKEN_PATTERN` (`sessions.ts`): a
+// bare word, or a flag with an optional value (`-x`, `--model`,
+// `--flag=value`); `HARNESS_DEFAULT_COMMAND_PATTERN` is deliberately not
+// reused — it forbids the flags a harness needs.
+export const SESSION_COMMAND_MAX_TOKENS = 8;
+export const SESSION_COMMAND_TOKEN_MAX_BYTES = 64;
+export const SESSION_COMMAND_MAX_BYTES = 256;
+
+/** A non-empty argv of at most 8 shell-free tokens (64 B each, 256 B total). */
+export function isValidSessionCommand(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > SESSION_COMMAND_MAX_TOKENS) {
+    return false;
+  }
+  const encoder = new TextEncoder();
+  let total = 0;
+  for (const token of value) {
+    if (typeof token !== 'string' || !SESSION_COMMAND_TOKEN_PATTERN.test(token)) {
+      return false;
+    }
+    const bytes = encoder.encode(token).length;
+    if (bytes > SESSION_COMMAND_TOKEN_MAX_BYTES) {
+      return false;
+    }
+    total += bytes;
+  }
+  return total <= SESSION_COMMAND_MAX_BYTES;
+}
+
+/** #354 — the bounds-complete catalog predicate. #351's `isChatDeclared`
+ *  supplies interface + token-shape; the numeric bounds live here because
+ *  `sessions.ts` is #351's file (D-B). Every downstream decision reads this
+ *  one predicate. */
+export function isChatCatalogDeclared(
+  row: Pick<HarnessCatalogEntry, 'interfaces' | 'sessionCommand'>,
+): boolean {
+  return isChatDeclared(row) && isValidSessionCommand(row.sessionCommand);
+}
 /** Kubernetes CPU limit: whole cores or millicores (`2`, `500m`). */
 export const HARNESS_CPU_PATTERN = /^[1-9][0-9]*m?$/;
 /** The PVC size pattern (Mi/Gi/Ti), moved here from
@@ -216,6 +274,11 @@ export interface CreateHarnessRequest {
   profileTemplate?: HarnessProfileTemplate | null;
   exposedPort?: number | null;
   serviceName?: string | null;
+  // #354 — the session-layer declaration (optional; the SQL defaults are
+  // `['terminal']`, `[]`, `false`).
+  interfaces?: HarnessInterface[];
+  sessionCommand?: string[];
+  sessionResume?: boolean;
 }
 
 /** Every editable field optional (`key` is immutable and lives in the path);
@@ -233,6 +296,9 @@ export interface UpdateHarnessRequest {
   profileTemplate?: HarnessProfileTemplate | null;
   exposedPort?: number | null;
   serviceName?: string | null;
+  interfaces?: HarnessInterface[];
+  sessionCommand?: string[];
+  sessionResume?: boolean;
 }
 
 export type ProfileTemplateParseResult =

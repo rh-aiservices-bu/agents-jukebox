@@ -28,7 +28,12 @@ import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { CredentialRefreshLog, ProfileRefreshReport } from '../credentials/refresh.js';
 import { HarnessExistsError } from '../db/index.js';
 import type { HarnessStore } from './store.js';
-import { exposurePairError, parseCreateHarnessBody, parseUpdateHarnessBody } from './validation.js';
+import {
+  chatCommandError,
+  exposurePairError,
+  parseCreateHarnessBody,
+  parseUpdateHarnessBody,
+} from './validation.js';
 
 /** #191 — the catalog-PUT regeneration hook: regenerate and push every
  *  existing credential profile of one harness (index.ts composes it from
@@ -150,6 +155,16 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
       const parsed = parseUpdateHarnessBody(req.body);
       if (!parsed.ok) {
         return reply.code(400).send(parsed.body);
+      }
+      // #354 — the chat declaration is judged on the row that will EXIST
+      // (body over stored), like the exposure pair below: a partial update
+      // cannot set `chat` on a row without a valid command, nor clear the
+      // command of a stored chat row.
+      const nextInterfaces = parsed.value.interfaces ?? existing.interfaces;
+      const nextCommand = parsed.value.sessionCommand ?? existing.sessionCommand;
+      const chatError = chatCommandError(nextInterfaces, nextCommand);
+      if (chatError !== undefined) {
+        return reply.code(400).send(chatError);
       }
       // #113 — the exposure pair is judged on the row that will EXIST (body
       // over stored): a partial update can otherwise clear the name of a row
