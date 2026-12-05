@@ -307,10 +307,16 @@ shutdown:
 # in-process locks and the live-revocation registry. The lifecycle/ticket
 # rate limits (start/stop/recreate 10/min, ticket mint 30/min, 60 s
 # per-user buckets) are compiled-in constants, NOT tunable here.
+# #355 — the session SSE stream caps share the same fail-loud positive-int
+# contract (SESSION_MAX_STREAMS_PER_AGENT / SESSION_MAX_STREAMS_PER_USER,
+# admins exempt from the per-user bound only). The stream heartbeat is a
+# code constant (15 s), NOT a chart value.
 consoleLimits:
   credentialMaxPerAgent: 20
   termMaxSocketsPerAgent: 3
   termMaxSocketsPerUser: 8
+  sessionMaxStreamsPerAgent: 3
+  sessionMaxStreamsPerUser: 8
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under

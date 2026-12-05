@@ -46,6 +46,12 @@ export interface BackendConfig {
   // (`JUKEBOX_PERMISSION_TIMEOUT_S`); #356 ships the chart value and the
   // sweeper. Optional with the compiled default (the `appProxy` precedent).
   sessionPermissionTimeoutS?: number; // SESSION_PERMISSION_TIMEOUT_S, default 300
+  // #355 — open SSE stream bounds per agent and per non-admin user
+  // (`SESSION_MAX_STREAMS_PER_AGENT` / `SESSION_MAX_STREAMS_PER_USER`).
+  // Optional with the compiled defaults so literal test configs stay
+  // unchanged; positiveIntEnv rejects 0/non-integers at boot.
+  sessionMaxStreamsPerAgent?: number; // SESSION_MAX_STREAMS_PER_AGENT, default 3
+  sessionMaxStreamsPerUser?: number; // SESSION_MAX_STREAMS_PER_USER, default 8
   // #201 — the presence poll interval; `0` = presence polling off.
   presencePollMs: number; // PRESENCE_POLL_MS, default 5000
   // #181 — per-call deadlines for every console→gateway RPC (reads/lists
@@ -75,6 +81,10 @@ export const SESSION_CHANNEL_FRAME_RATE_DEFAULT = 100;
 
 /** #354 — the compiled production default of `SESSION_PERMISSION_TIMEOUT_S`. */
 export const SESSION_PERMISSION_TIMEOUT_S_DEFAULT = 300;
+
+/** #355 — the compiled defaults of the SSE stream caps. */
+export const SESSION_MAX_STREAMS_PER_AGENT_DEFAULT = 3;
+export const SESSION_MAX_STREAMS_PER_USER_DEFAULT = 8;
 
 /** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
 export interface AppProxyConfig {
@@ -422,6 +432,17 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     'SESSION_PERMISSION_TIMEOUT_S',
     SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
   );
+  // #355 — the SSE stream caps: positive ints (positiveIntEnv rejects 0).
+  const sessionMaxStreamsPerAgent = positiveIntEnv(
+    env,
+    'SESSION_MAX_STREAMS_PER_AGENT',
+    SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+  );
+  const sessionMaxStreamsPerUser = positiveIntEnv(
+    env,
+    'SESSION_MAX_STREAMS_PER_USER',
+    SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+  );
   const presencePollMs = loadPresencePollMs(env);
   // #181 — per-call RPC deadlines (the same positive-integer fail-loud
   // `positiveIntEnv` pattern the TERM_* bounds use).
@@ -565,6 +586,8 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termIdleCloseMs,
     sessionChannelFrameRate,
     sessionPermissionTimeoutS,
+    sessionMaxStreamsPerAgent,
+    sessionMaxStreamsPerUser,
     presencePollMs,
     rpcTimeoutMs,
     rpcCreateTimeoutMs,

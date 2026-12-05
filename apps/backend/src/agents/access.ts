@@ -27,6 +27,23 @@ export const INVALID_BODY: AgentErrorBody = agentError(
   'request body must be a JSON object within the size limit',
 );
 
+// #355 — the one 429 body of the route families that install a per-route
+// limiter: the plugin's thrown plain object (statusCode 429 + an `error`
+// key) is answered with this through the family's error handler
+// (`agentRouteErrorHandler`, `sessionRouteErrorHandler`). Moved here from
+// agents/routes.ts so the two handlers cannot drift.
+export const RATE_LIMIT_BODY: AgentErrorBody = agentError(
+  'rate_limited',
+  'too many requests; retry later',
+);
+
+// #355 — the session API's administrator boundary: an admin who is not the
+// agent's owner sees metadata (the session list) and nothing else.
+export const ADMIN_METADATA_ONLY: AgentErrorBody = agentError(
+  'admin_metadata_only',
+  'administrators can see session metadata only',
+);
+
 /** #185 — the one route error handler: 4xx → the family's `invalidBody`,
  *  everything else → logged with the cause and answered as the fixed
  *  `internal` body (never the message).
