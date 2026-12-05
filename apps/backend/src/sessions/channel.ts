@@ -497,6 +497,12 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         queue = queue
           .catch(() => undefined)
           .then(async () => {
+            // A successor may have registered between the identity check and
+            // this chained step (replacement handshake): its tier is live, so
+            // the predecessor must not clear it.
+            if (registry.has(agentId)) {
+              return;
+            }
             await deps.clearSession(agentId);
           })
           .catch((err: unknown) =>
