@@ -18,12 +18,14 @@
 // is the lock-acquiring entry for callers that hold nothing. A route that
 // holds the lock and calls `andApply` deadlocks until the wait bound
 // expires.
-import type {
-  Agent,
-  AgentStatus,
-  EffectivePolicy,
-  Harness,
-  NetworkPolicyRule,
+import {
+  type Agent,
+  type AgentStatus,
+  type EffectivePolicy,
+  type Harness,
+  type HarnessCatalogEntry,
+  isChatCatalogDeclared,
+  type NetworkPolicyRule,
 } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
 import type { SharedRegistryStore } from '../admin/index.js';
@@ -42,6 +44,12 @@ export interface RecomposeDeps {
   networkGlobalAllow: readonly string[];
   networkCeiling?: NetworkCeilingProvider;
   sharedRegistry?: SharedRegistryStore;
+  // #354 — the harness catalog row (chat declaration) and the console's
+  // public origin: together they emit the platform rule and drop every
+  // non-platform console-host source. Optional like `sharedRegistry`:
+  // absent = pre-#354 composition (byte-identical).
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  sessionChannel?: { publicOrigin: string };
   // The route's resolved bound (routes.ts `lockWaitMs`): the same value the
   // route-layer spans use, so `andApply` waits exactly as long.
   lockWaitMs: number;
@@ -108,6 +116,10 @@ export function createRecompose(deps: RecomposeDeps): Recompose {
     // before every composition: a cold provider failure propagates and the
     // caller answers its sanitized 502 with nothing persisted or applied.
     const ceiling = await resolveCeiling(deps.networkCeiling, deps.networkGlobalAllow);
+    // #354 — the chat declaration decides the platform rule/drop. A failed
+    // read propagates like the ceiling read (the caller's sanitized 502).
+    const harnessRow =
+      deps.getHarness === undefined ? undefined : await deps.getHarness(agent.harness);
     return composeEffectiveNetworkPolicy({
       harness: agent.harness,
       agentHosts: opts?.allowedHosts ?? (await deps.store.getConfig(agent.id)).allowedHosts,
@@ -125,13 +137,24 @@ export function createRecompose(deps: RecomposeDeps): Recompose {
             ),
       globalAllow: ceiling.globalAllow,
       globalBlock: ceiling.globalBlock,
+      // #354 — platform rule + console-host drop, matching the create
+      // compose (endpoint exclusivity).
+      ...(deps.sessionChannel === undefined
+        ? {}
+        : {
+            sessionChannel: {
+              publicOrigin: deps.sessionChannel.publicOrigin,
+              chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+            },
+          }),
       // #171: a stored row the composer cannot represent is dropped with a
       // warn (agent + host) instead of failing the live apply. `op` keeps
-      // the line attributable to its caller.
+      // the line attributable to its caller; #354 also drops console-host
+      // sources through this seam.
       onDroppedRule: (drop) =>
         log.warn(
           { agentId: agent.id, host: drop.host, port: drop.port, reason: drop.reason },
-          `${op}: approved rule dropped (unrepresentable)`,
+          `${op}: network rule dropped`,
         ),
     });
   }

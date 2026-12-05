@@ -10,6 +10,42 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(sessions): session composition and the harness chat catalog fields
+  (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
+  `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
+  and `sessionResume` (migration `022`; ocbox seeded as `chat`). A
+  chat-declared harness composes the `aj-channel-<agentId>` provider, four
+  non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
+  `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
+  from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
+  platform rule for the console host, scoped to `/agent-channel/**` and the session-host binary. Every
+  other source naming that host is refused at write time
+  (`console_host_reserved` on agent config hosts, shared-provider attach and
+  approval) and dropped at compose time; a chat agent's start runs an
+  idempotent `tmux -L jukebox-session-host has-session || new-session`.
+  The admin catalog UI shows the declaration and edits it, with a
+  server-mirrored chat↔command cross-field rule.
+- feat(sessions): the session channel endpoint and per-agent credential
+  (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
+  dispatcher; the session host's bearer is verified as `sha256` against
+  `agent_channel_keys` (migration `021`) before the handshake, then hello
+  protocol 1, one live channel per agent (4414), foreign session/agent
+  (4413), 256 KiB frame and token-bucket caps (4411/4412), resume acks and
+  the at-least-once outbox flush. The `aj-channel-<agentId>` provider
+  authorizes only the console host and port with `/agent-channel/**` for
+  `SESSION_CHANNEL_BINARIES`, is minted on create, reused on start and
+  rotated on recreate; only the hash is stored. The agent DELETE releases
+  it and the orphan sweep recognises it. No session API or UI yet.
+- feat(sessions): the shared session contract and its schema (#351, M23) —
+  `packages/shared/src/sessions.ts` defines the seven event kinds, the
+  channel frames (`hello`/`event`/`ack`/`command`/`command_ack`), the five
+  commands, the 240 KiB payload / 256 KiB frame / 32 KiB message caps,
+  protocol 1, the channel constants and the console-host-only predicate.
+  Migrations `018`–`020` add `sessions` (with `last_event_at` and
+  `content_deleted_at` for retention), `session_events` (payload is the only
+  conversation content; unique `(session_id, host_event_id)`) and
+  `session_outbox` (delivered only on `command_ack`); the three stores make
+  the append gap-free under concurrency and idempotent on a replay.
 - feat(images): the ompbox browser variant (#415, M32) — a
   harness-agnostic layer built FROM the plain ompbox digest of the same
   workflow run and published as the second tag

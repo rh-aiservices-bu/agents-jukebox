@@ -73,6 +73,12 @@ export {
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {
+  type ChannelKeyRow,
+  getChannelKey,
+  listChannelProviderNames,
+  upsertChannelKey,
+} from './channel-key-store.js';
+export {
   type GlobalNetworkPolicyRow,
   getGlobalNetworkPolicy,
   type UpsertGlobalNetworkPolicyInput,
@@ -121,6 +127,29 @@ export {
   type UpdateQuotasInput,
   updateQuotas,
 } from './quotas-store.js';
+export {
+  type AppendSessionEventResult,
+  appendSessionEvent,
+  countSessionEvents,
+  listSessionEvents,
+  SessionNotFoundError,
+} from './session-event-store.js';
+export {
+  type EnqueueOutboxInput,
+  enqueueOutbox,
+  listUndeliveredOutbox,
+  markOutboxDelivered,
+  type OutboxRow,
+} from './session-outbox-store.js';
+export {
+  bindHarnessSession,
+  createSession,
+  deleteSessionContent,
+  endSession,
+  getSessionForAgent,
+  listSessionsForAgent,
+  type SessionRow,
+} from './session-store.js';
 export {
   type CreateSharedProviderRowInput,
   type CreateSharedVolumeRowInput,

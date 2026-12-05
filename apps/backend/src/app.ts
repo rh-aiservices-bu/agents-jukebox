@@ -46,10 +46,11 @@ import {
   resolveCeiling,
 } from './policy/network-ceiling.js';
 import { registerSecurityHeaders } from './security-headers.js';
+import { registerSessionChannelRoutes, type SessionStores } from './sessions/index.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
-import type { UpgradeRoute } from './upgrade.js';
+import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig };
@@ -163,6 +164,10 @@ export interface CreateAppOptions {
     // (fail-closed for every test app).
     appExposure?: AppExposure;
   };
+  // #353 — the session channel's stores and frame-rate bound. Optional like
+  // the rest of the block: absent = no /agent-channel/ surface (DB-free
+  // apps), production always wires it (index.ts).
+  sessions?: SessionStores & { frameRate: number };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #182 — the /api/ready DB leg. Optional like every other block: absent =
@@ -202,6 +207,8 @@ export interface CreateAppOptions {
       volumes: Pick<AgentVolumes, 'getPvc'>;
       configWorkspace: string;
       adminGroup: string | undefined;
+      // #354 — the console host a registration may not declare.
+      sessionChannel?: { publicOrigin: string };
     };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -351,7 +358,6 @@ export async function registerRoutes(
       ...options.term,
       app,
       tickets: options.auth?.tickets,
-      allowedOrigin: options.auth?.config.publicOrigin,
       // The /term/:agentId upgrade needs a store lookup and a status
       // projection; absent when no agent API is wired. #198 — the bootstrap's
       // catalog read (the same store the #90 create guard and the runtime
@@ -365,6 +371,18 @@ export async function registerRoutes(
         : undefined,
       revocation,
       upgradeRoutes,
+    });
+  }
+
+  // #353 — the channel needs the term/apps dispatcher's shared table and the
+  // agent store. Registered after the term surface (order is irrelevant: the
+  // dispatcher closes over the array and is installed once below).
+  if (options?.sessions !== undefined && options.agents !== undefined) {
+    registerSessionChannelRoutes({
+      ...options.sessions,
+      store: options.agents.store,
+      upgradeRoutes,
+      log: app.log,
     });
   }
 
@@ -449,6 +467,11 @@ export async function registerRoutes(
       // #236 — the DELETE's one time budget (absent = the routes'
       // compiled-in defaults; index.ts always wires the derived values).
       deleteBudget: options.agents.deleteBudget,
+      // #354 — the console's own host (platform channel rule, console-host
+      // refusals and the compose-time drop). Absent = pre-#354 composition
+      // (a router-only test app).
+      sessionChannel:
+        options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
@@ -480,6 +503,13 @@ export async function registerRoutes(
         // counts the attached shared providers' hosts; present exactly when
         // the registries are wired.
         listSharedProviderHosts,
+        // #354 — the platform rule in the budget and the console-host
+        // refusal at approve time.
+        getHarness: harnessStore === undefined ? undefined : (h) => harnessStore.getHarness(h),
+        sessionChannel:
+          options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin },
       });
     }
   }
@@ -531,8 +561,11 @@ export async function registerRoutes(
   // decorator, same error shape). #93 — the per-agent advanced-policy-panel
   // routes register beside both.
   if (options?.admin) {
+    // #354 — captured for the closure below (a narrowed `options.admin` is
+    // not preserved inside a callback).
+    const adminHarnessStore = options.admin.harnessStore;
     registerAdminRoutes(app, {
-      harnessStore: options.admin.harnessStore,
+      harnessStore: adminHarnessStore,
       refreshHarnessProfiles: options.admin.refreshHarnessProfiles,
       exposureCatalogChanged: options.admin.exposureCatalogChanged,
     });
@@ -565,12 +598,28 @@ export async function registerRoutes(
         ...options.admin.policy,
         listSharedProviderHosts: options.admin.policy.listSharedProviderHosts ?? derived,
         listCredentialHosts: options.admin.policy.listCredentialHosts ?? derivedCredentialHosts,
+        // #354 — the platform console-channel rule and the console-host
+        // drop must match the create compose (one harness row read).
+        getHarness:
+          options.admin.policy.getHarness ?? ((harness) => adminHarnessStore.getHarness(harness)),
+        sessionChannel:
+          options.admin.policy.sessionChannel ??
+          (options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin }),
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,
-    // the same error shape).
+    // the same error shape). #354 — the console-host refusal at registration.
     if (options.admin.sharedRegistry !== undefined) {
-      registerSharedRegistryRoutes(app, options.admin.sharedRegistry);
+      registerSharedRegistryRoutes(app, {
+        ...options.admin.sharedRegistry,
+        sessionChannel:
+          options.admin.sharedRegistry.sessionChannel ??
+          (options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin }),
+      });
     }
   }
 
@@ -601,6 +650,16 @@ export async function registerRoutes(
       allowedOrigin: auth.config.publicOrigin,
       publicOrigin: auth.config.publicOrigin,
       adminGroup: auth.config.adminGroup,
+    });
+  }
+
+  // #353 — ONE `upgrade` listener for every pushed surface. Term no longer
+  // installs it; a channel-only or apps-only app still dispatches, and an
+  // unknown prefix is destroyed by the dispatcher. No surface = no listener
+  // (the pre-#113 behaviour for a router-only test app).
+  if (upgradeRoutes.length > 0) {
+    installUpgradeDispatcher(app, upgradeRoutes, {
+      allowedOrigin: options?.auth?.config.publicOrigin,
     });
   }
 }

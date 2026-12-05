@@ -62,12 +62,7 @@ import {
   type TermSessionControl,
   type TermStreamEvent,
 } from '../gateway/client.js';
-import {
-  awaitUpgradeLookup,
-  installUpgradeDispatcher,
-  rejectUpgrade,
-  type UpgradeRoute,
-} from '../upgrade.js';
+import { awaitUpgradeLookup, rejectUpgrade, type UpgradeRoute } from '../upgrade.js';
 import {
   agentBootstrapRecipe,
   attachCommand,
@@ -81,7 +76,6 @@ export interface TermDeps {
   config: BackendConfig;
   app: FastifyInstance;
   tickets?: TicketStore;
-  allowedOrigin?: string;
   // #81 — needed to re-authorize and bootstrap an agent terminal; absent
   // when no agent API is wired (every upgrade is then refused 401).
   agents?: {
@@ -264,7 +258,7 @@ function agentTarget(
 }
 
 export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
-  const { config, tickets, allowedOrigin, agents } = deps;
+  const { config, tickets, agents } = deps;
 
   const wss = new WebSocketServer({
     noServer: true,
@@ -482,7 +476,6 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
     void handleTicketUpgrade(req, socket, head, url, decodedPath, ticket, store);
   }
   deps.upgradeRoutes.push({ pathPrefix: '/term/', handle: handleTermUpgrade });
-  installUpgradeDispatcher(app, deps.upgradeRoutes, { allowedOrigin });
 }
 
 async function handleSocket(

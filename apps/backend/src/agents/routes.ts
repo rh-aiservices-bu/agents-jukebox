@@ -21,7 +21,11 @@ import type {
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
-import { isExposureDeclared } from '@agents-jukebox/shared';
+import {
+  isChatCatalogDeclared,
+  isConsoleChannelHost,
+  isExposureDeclared,
+} from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import { appPath as appPathFor } from '../apps/prefix.js';
@@ -60,6 +64,7 @@ import {
   type AgentCaller,
   type AgentErrorBody,
   agentError,
+  CONSOLE_HOST_RESERVED,
   CREDENTIAL_ENV_VAR_CONFLICT,
   callerFromRequest,
   HARNESS_DISABLED,
@@ -208,6 +213,12 @@ export interface AgentRouteDeps {
       'detachSandboxProvider' | 'deleteProvider' | 'deleteProviderProfile'
     >;
   };
+  // #354 — the console's public origin: the platform console-channel rule
+  // (chat-declared harnesses), the compose-time console-host drop, and the
+  // `400 console_host_reserved` refusals (agent config hosts, shared-provider
+  // attach). Optional like the rest of the block: absent = pre-#354
+  // composition. Production always wires it (app.ts from `options.auth`).
+  sessionChannel?: { publicOrigin: string };
 }
 
 // #212 — the gateway refused a create because a credentialed host sat in an
@@ -447,6 +458,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     listCredentialProviderNames,
     credentials,
     presencePollMs,
+    sessionChannel,
   } = deps;
   // #179 — one resolution for both locked routes (DELETE, config PUT);
   // the runtime resolves the same default in production (index.ts).
@@ -469,6 +481,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     networkGlobalAllow,
     networkCeiling,
     sharedRegistry,
+    // #354 — the platform rule and the console-host drop must match the
+    // create compose at every live-apply site.
+    getHarness: harnessStore === undefined ? undefined : (h) => harnessStore.getHarness(h),
+    sessionChannel: deps.sessionChannel,
     lockWaitMs,
   });
   // #224 — best-effort lifecycle-attempt stamp: `updatedAt` means the last
@@ -973,6 +989,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         // row); a cold provider failure is a sanitized 502 below, never a
         // report composed against an unknown ceiling.
         const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
+        // #354 — the catalog row decides the platform rule/drop.
+        const row =
+          harnessStore === undefined
+            ? undefined
+            : await harnessStore.getHarness(lookup.agent.harness);
         const composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: config.allowedHosts,
@@ -999,6 +1020,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             listCredentialHosts === undefined ? [] : await listCredentialHosts(lookup.agent.id),
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
+          // #354 — platform console-channel rule for a chat-declared
+          // harness; every non-platform console-host source is dropped.
+          sessionChannel:
+            sessionChannel === undefined
+              ? undefined
+              : {
+                  publicOrigin: sessionChannel.publicOrigin,
+                  chatDeclared: row !== undefined && isChatCatalogDeclared(row),
+                },
           // #171: a stored row the composer cannot represent is dropped
           // with a warn (agent + host) instead of failing the report.
           onDroppedRule: (drop) =>
@@ -1009,7 +1039,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
                 port: drop.port,
                 reason: drop.reason,
               },
-              'agent effective-policy: approved rule dropped (unrepresentable)',
+              'agent effective-policy: network rule dropped',
             ),
         });
         return reply.code(200).send({
@@ -1119,7 +1149,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const v = parseUpdateConfigBody(req.body);
+      const v = parseUpdateConfigBody(req.body, sessionChannel?.publicOrigin);
       if (!v.ok) {
         if (v.secretKeys !== undefined) {
           // One info line: keys only, never values (invariant 3).
@@ -1952,13 +1982,34 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // sanitized 502. 409, a distinct code (`quota_exceeded` stays
       // PVC-ResourceQuota-only); the stored set is unchanged.
       const agentConfig = await store.getConfig(lookup.agent.id);
+      // #354 — one candidate list feeds both the console-host refusal and
+      // the budget guard.
       const candidateHosts = registered.flatMap((row) => row.hosts);
+      if (
+        sessionChannel !== undefined &&
+        candidateHosts.some((h) => isConsoleChannelHost(h, sessionChannel.publicOrigin))
+      ) {
+        return reply.code(400).send(CONSOLE_HOST_RESERVED);
+      }
+      // #354 — the budget projection counts the platform rule too: read the
+      // chat declaration once for the guard below.
+      const harnessRow =
+        harnessStore === undefined
+          ? undefined
+          : await harnessStore.getHarness(lookup.agent.harness);
       if (
         !withinRuleBudget({
           harness: lookup.agent.harness,
           agentHosts: agentConfig.allowedHosts,
           approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
           sharedHosts: candidateHosts,
+          sessionChannel:
+            sessionChannel === undefined
+              ? undefined
+              : {
+                  publicOrigin: sessionChannel.publicOrigin,
+                  chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+                },
         })
       ) {
         return reply.code(409).send(SHARED_PROVIDER_RULE_BUDGET_EXCEEDED);

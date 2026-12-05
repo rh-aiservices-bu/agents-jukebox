@@ -17,8 +17,10 @@ import {
   HARNESS_SERVICE_NAME_MAX_LENGTH,
   HARNESS_SERVICE_NAME_PATTERN,
   HARNESS_VOLUME_SIZE_PATTERN,
+  type HarnessInterface,
   type HarnessProfileTemplate,
   hasControlChar,
+  isValidSessionCommand,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
@@ -39,6 +41,10 @@ export const HARNESS_DIGEST_INVALID =
   'Use the 64 lowercase hex characters of the image digest, or leave empty.';
 export const HARNESS_DEFAULT_COMMAND_INVALID = `Use at most ${HARNESS_DEFAULT_COMMAND_MAX} bare lowercase CLI words.`;
 export const HARNESS_TEMPLATE_INVALID_JSON = 'Use a JSON object, or leave empty.';
+// #354 — the session command (mirrors the backend's `isValidSessionCommand`).
+export const HARNESS_SESSION_COMMAND_INVALID =
+  'Session command must be at most 8 comma-separated tokens (a word or a flag such as --model / --flag=value), 64 bytes per token and 256 bytes total.';
+export const HARNESS_SESSION_COMMAND_REQUIRED = 'A chat harness needs a session command.';
 
 export function validateHarnessImage(image: string): string | undefined {
   if (image === '') {
@@ -184,10 +190,32 @@ export function parseHarnessDefaultCommand(text: string): {
   };
 }
 
+/** #354 — the comma-separated session argv the modal edits. Empty is an
+ *  error only for a chat interface; a non-empty array must pass the shared
+ *  bounds check. */
+export function parseHarnessSessionCommand(
+  text: string,
+  interfaces: readonly HarnessInterface[],
+): { entries: string[]; error: string | undefined } {
+  const entries = text
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+  if (entries.length === 0) {
+    return {
+      entries,
+      error: interfaces.includes('chat') ? HARNESS_SESSION_COMMAND_REQUIRED : undefined,
+    };
+  }
+  return {
+    entries,
+    error: isValidSessionCommand(entries) ? undefined : HARNESS_SESSION_COMMAND_INVALID,
+  };
+}
+
 export type TemplateTextParseResult =
   | { ok: true; value: HarnessProfileTemplate | null }
   | { ok: false; error: string };
-
 /** The profile-template textarea: empty = no template; otherwise a JSON
  *  object validated by the shared parser (same allow-list as the backend). */
 export function parseHarnessProfileTemplateText(text: string): TemplateTextParseResult {

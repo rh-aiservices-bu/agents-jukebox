@@ -605,6 +605,34 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
     }
   });
 
+  it('JUKEBOX_CHANNEL_TOKEN -> 400 even with no platform provider and no gateway call', async () => {
+    const guarded = await setup({
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      const res = await withSession(
+        guarded.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(guarded.agentA),
+        payload: { ...VALID_BODY, envVar: 'JUKEBOX_CHANNEL_TOKEN' },
+      });
+      expect(res.statusCode).toBe(400);
+      // The existing `JUKEBOX_` reserved prefix (credentials/validation.ts)
+      // already covers the channel env; the create is refused before any
+      // gateway read, so no second guard is needed.
+      expectErrorBody(res.json(), 'reserved_env_var');
+      expect(res.json().error.message).toContain('JUKEBOX_CHANNEL_TOKEN');
+      expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
+      expect(guarded.gateway.calls).toEqual([]);
+      const config = await guarded.store.getConfig(guarded.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await guarded.app.close();
+    }
+  });
+
   it('an empty platform provider skips the check and the profile read', async () => {
     const skipped = await setup({
       platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },

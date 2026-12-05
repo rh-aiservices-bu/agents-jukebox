@@ -27,7 +27,12 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
-import { DEFAULT_HARNESS_CATALOG, loadConfig } from './config.js';
+import {
+  DEFAULT_HARNESS_CATALOG,
+  loadConfig,
+  SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+  SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+} from './config.js';
 import {
   bindCredentialStore,
   credentialProviderName,
@@ -57,6 +62,7 @@ import {
   createNetworkCeilingProvider,
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
+import { bindSessionStores, channelProviderName } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 
@@ -105,6 +111,10 @@ async function run(): Promise<void> {
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
+  // #353 — the session channel stores, bound once (the credentialStore
+  // pattern) and shared by the runtime's credential ensure and the channel
+  // endpoint.
+  const sessionStores = bindSessionStores(db);
   // #92 — the shared registries: one bound store shared by the admin routes,
   // the agent routes and the runtime read.
   const sharedRegistryStore = bindSharedRegistryStore(db);
@@ -183,6 +193,15 @@ async function run(): Promise<void> {
     warn: (message) => runtimeWarn(message),
     // #113 — the same instance `createApp` hands to the proxy.
     appExposure,
+    // #353 — the channel credential: same bound key store the endpoint
+    // verifies against; the public origin is the provider's endpoint host.
+    // #354 — the permission timeout rides `JUKEBOX_PERMISSION_TIMEOUT_S`
+    // (the same deploy setting #356's sweeper consumes).
+    channel: {
+      keyStore: sessionStores.keyStore,
+      publicOrigin: authConfig.publicOrigin,
+      permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+    },
   });
   // #201 — the presence collector: one background loop beside the server,
   // fed by the runtime's own statusMap (one labelSelector sweep per tick)
@@ -217,6 +236,9 @@ async function run(): Promise<void> {
     networkGlobalAllow: config.networkGlobalAllow,
     networkCeiling,
     sharedRegistry: sharedRegistryStore,
+    // #354 — the platform rule / console-host drop match the create compose.
+    getHarness: (harness) => harnessStore.getHarness(harness),
+    sessionChannel: { publicOrigin: authConfig.publicOrigin },
     lockWaitMs: agentLockConfig.lockWaitMs,
   });
   // #302 — the relayed-credential endpoint path follows the deployment's
@@ -283,9 +305,12 @@ async function run(): Promise<void> {
       // row id carries the provider name; non-secret identifiers, invariant 3
       // not engaged).
       listCredentialProviderNames: (agentId) =>
-        credentialStore
-          .list(agentId)
-          .then((rows) => rows.map((row) => credentialProviderName(row.id))),
+        credentialStore.list(agentId).then((rows) => [
+          ...rows.map((row) => credentialProviderName(row.id)),
+          // #353 — deterministic, so no extra read is needed; a missing
+          // provider is an `allowMissing` delete at teardown.
+          channelProviderName(agentId),
+        ]),
       // #179 — the per-agent lock's bounded wait: the routes' DELETE/PUT
       // spans wait the same bound the runtime's start/stop/recreate do.
       lockWaitMs: agentLockConfig.lockWaitMs,
@@ -384,6 +409,10 @@ async function run(): Promise<void> {
         configWorkspace: config.workspace,
         adminGroup: authConfig.adminGroup,
       },
+    },
+    sessions: {
+      ...sessionStores,
+      frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
     },
     staticDir: config.staticDir,
     db,

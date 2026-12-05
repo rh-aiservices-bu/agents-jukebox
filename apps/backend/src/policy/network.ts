@@ -23,20 +23,39 @@
 // through the caller-supplied `onDroppedRule` callback instead of thrown
 // — fail-loud stays for the baseline and agent sources (user input,
 // validated at the API boundary).
+//
+// #354 — endpoint exclusivity (S18): when `sessionChannel` is given, ANY
+// non-platform source naming the console's own host (`baseline`, `agent`,
+// `shared-provider`, `credential`, `approved`/`advisor`) is dropped with
+// reason `'console-host'` (never thrown: a stored row must not 502 the
+// report/recreate), and a chat-declared harness gets ONE extra `platform`
+// rule that the admin ceiling and blocklist never filter.
 
 import {
   type ApprovedNetworkRule,
+  consoleChannelHostname,
+  consoleChannelPort,
   type EffectiveNetworkHost,
   type EffectivePolicy,
   HARNESS_BINARIES,
   type Harness,
   harnessNetworkBaseline,
+  isConsoleChannelHost,
   type NetworkHostSource,
   type NetworkPolicyRule,
   normalizeAgentHost,
+  SESSION_CHANNEL_BINARIES,
 } from '@agents-jukebox/shared';
 
 export const MAX_RULES = 512;
+
+/** #354 — the console's own channel endpoint and whether this harness
+ *  declares chat. Present = endpoint exclusivity applies; `chatDeclared`
+ *  also emits the platform rule. */
+export interface SessionChannelPolicyInput {
+  publicOrigin: string;
+  chatDeclared: boolean;
+}
 
 // Set once from S11's Q2/Q3 verdict: host additions AND removals apply
 // live (the supervisor settings poll reloads within ~10 s) and a running
@@ -141,12 +160,18 @@ export function composeEffectiveNetworkPolicy(input: {
   // #171 — receives every dropped `approved` row: the RAW host (the only
   // representation that exists for an unnormalizable one), its port as
   // stored, and the reason. Hosts and port numbers only — never a
-  // credential value, never a token (invariant 3).
+  // credential value, never a token (invariant 3). #354 adds
+  // `'console-host'`: any non-platform source naming the console's own
+  // host is dropped (endpoint exclusivity, S18), never thrown.
   onDroppedRule?: (drop: {
     host: string;
     port: number;
-    reason: 'invalid-host' | 'wildcard' | 'invalid-port';
+    reason: 'invalid-host' | 'wildcard' | 'invalid-port' | 'console-host';
   }) => void;
+  // #354 — the console's channel endpoint and this harness's chat
+  // declaration. Omitted = byte-identical to pre-#354 (no platform rule,
+  // no console-host drop).
+  sessionChannel?: SessionChannelPolicyInput;
 }): Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } {
   if (input.globalAllow.length === 0) {
     throw new Error('networkGlobalAllow is empty — an empty ceiling denies every host');
@@ -157,6 +182,12 @@ export function composeEffectiveNetworkPolicy(input: {
       `networkGlobalAllow mixes * with other entries: ${JSON.stringify(input.globalAllow)}`,
     );
   }
+  // #354 — the console's own host (undefined = unparsable: no platform rule,
+  // no drop — fail-closed; AUTH_PUBLIC_URL is validated at boot).
+  const consoleHost =
+    input.sessionChannel === undefined
+      ? undefined
+      : consoleChannelHostname(input.sessionChannel.publicOrigin);
 
   // 1. Collect baseline → agent → shared-provider → credential →
   //    approved, normalizing each. A
@@ -175,6 +206,17 @@ export function composeEffectiveNetworkPolicy(input: {
           `supervisor DNS-mapping path on OpenShell 0.1.5 (spike S11 Q1 probes 4/5): ` +
           `${JSON.stringify(raw)}`,
       );
+    }
+    // #354 — endpoint exclusivity (S18): a non-platform source naming the
+    // console host is dropped and reported, never thrown (a bad stored row
+    // must not 502 the report/recreate). The predicate handles the
+    // trailing-dot/port/case spellings.
+    if (
+      input.sessionChannel !== undefined &&
+      isConsoleChannelHost(raw, input.sessionChannel.publicOrigin)
+    ) {
+      input.onDroppedRule?.({ host: normalized, port: rule?.port ?? 443, reason: 'console-host' });
+      return;
     }
     collected.push({ host: normalized, source, rule });
   };
@@ -210,6 +252,15 @@ export function composeEffectiveNetworkPolicy(input: {
     }
     if (normalized.startsWith('*.')) {
       input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'wildcard' });
+      continue;
+    }
+    // #354 — endpoint exclusivity: an approved/advisor row naming the
+    // console host is dropped (never thrown) so the report keeps rendering.
+    if (
+      input.sessionChannel !== undefined &&
+      isConsoleChannelHost(rule.host, input.sessionChannel.publicOrigin)
+    ) {
+      input.onDroppedRule?.({ host: rule.host, port: rule.port, reason: 'console-host' });
       continue;
     }
     // #93/#112 (c): the rule's own origin is the source label — an
@@ -274,6 +325,25 @@ export function composeEffectiveNetworkPolicy(input: {
     }
   }
 
+  // 3b. #354 — the platform rule: the console's own channel endpoint is
+  // reachable from the sandbox whenever this harness declares chat, in
+  // ADDITION to the ceiling (the chat cannot work without it; owner
+  // decision 2026-12-03). Never filtered by `adminCeilingAllows` or
+  // `globalBlock`, never removable through an admin route.
+  let platformRule: { host: string; port: number } | undefined;
+  if (input.sessionChannel?.chatDeclared === true && consoleHost !== undefined) {
+    const port = consoleChannelPort(input.sessionChannel.publicOrigin) ?? 443;
+    const entry: EffectiveNetworkHost = {
+      host: consoleHost,
+      sources: ['platform'],
+      allowed: true,
+      blockedByAdmin: false,
+    };
+    hosts.push(entry);
+    byHost.set(consoleHost, entry);
+    platformRule = { host: consoleHost, port };
+  }
+
   // 4. Rules from allowed entries: the harness table (or `input.binaries`)
   //    for baseline/agent entries, the approved rule's own list for
   //    approved; port 443 for baseline/agent, the chunk's for approved;
@@ -294,6 +364,27 @@ export function composeEffectiveNetworkPolicy(input: {
     const composed: NetworkPolicyRule = { host, port, binaries: [...entryBinaries].sort() };
     byKey.set(key, composed);
     rules.push(composed);
+  }
+  // 4b. #354 — append the platform rule (dedupe by (host, port), merging
+  // binaries if a rule already exists). After the loop so a pre-existing
+  // rule on the same endpoint keeps one entry; before the budget check so
+  // the platform rule is counted exactly once.
+  if (platformRule !== undefined) {
+    const key = `${platformRule.host}\u0000${platformRule.port}`;
+    const existing = byKey.get(key);
+    if (existing !== undefined) {
+      (existing.binaries as string[]) = Array.from(
+        new Set([...existing.binaries, ...SESSION_CHANNEL_BINARIES]),
+      ).sort();
+    } else {
+      const composed: NetworkPolicyRule = {
+        host: platformRule.host,
+        port: platformRule.port,
+        binaries: [...SESSION_CHANNEL_BINARIES],
+      };
+      byKey.set(key, composed);
+      rules.push(composed);
+    }
   }
   if (rules.length > MAX_RULES) {
     throw new Error(`composed network policy exceeds ${MAX_RULES} rules (${rules.length})`);
@@ -340,6 +431,9 @@ export function withinRuleBudget(input: {
   // #92 — the attached shared providers' hosts: the projection must count
   // what recreate will compose (the seam rule).
   sharedHosts?: readonly string[];
+  // #354 — a chat-declared harness's platform rule is counted too (passed
+  // straight through to the composer by the spread below).
+  sessionChannel?: SessionChannelPolicyInput;
 }): boolean {
   try {
     const composed = composeEffectiveNetworkPolicy({ ...input, globalAllow: ['*'] });

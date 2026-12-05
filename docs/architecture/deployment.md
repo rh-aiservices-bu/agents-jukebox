@@ -645,6 +645,16 @@ sweep, no entry cap — the `term_tickets` table is bounded only by those
 sweeps) are compiled-in, NOT tunable here; the tickets themselves are
 database rows.
 
+### Session channel bound (#353)
+
+`SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's
+per-agent token bucket: `frameRate` inbound frames/s with a 2× burst, and a
+burst over it closes the channel with 4412. It is an environment value, not a
+chart key in M23 — a deployment that needs another bound sets it on the
+console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
+at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
+the 20 s ping and the two-miss termination are protocol constants, not values.
+
 ### `storageQuota.*` (#139)
 
 | Value | Env var | Default | Notes |
