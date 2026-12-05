@@ -73,6 +73,12 @@ export {
   recordApprovedNetworkRule,
 } from './approved-rules-store.js';
 export {
+  type ChannelKeyRow,
+  getChannelKey,
+  listChannelProviderNames,
+  upsertChannelKey,
+} from './channel-key-store.js';
+export {
   type GlobalNetworkPolicyRow,
   getGlobalNetworkPolicy,
   type UpsertGlobalNetworkPolicyInput,

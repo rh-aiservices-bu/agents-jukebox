@@ -341,6 +341,16 @@ function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntime
       settingsRevision: 'r',
       deleted: false,
     })),
+    listPlatformProfiles: vi.fn(async () => []),
+    importPlatformProfiles: vi.fn(async () => ({
+      diagnostics: [],
+      profiles: [],
+      imported: true,
+    })),
+    updatePlatformProfile: vi.fn(async () => ({ diagnostics: [], updated: true })),
+    createProvider: vi.fn(async () => {}),
+    deleteProvider: vi.fn(async () => {}),
+    deleteProviderProfile: vi.fn(async () => {}),
     ...overrides,
   };
 }
