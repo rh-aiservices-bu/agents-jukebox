@@ -89,6 +89,11 @@ function opencodeConfigContent(baseUrl: string, model: string): string {
         },
       },
     },
+    // #356 (M23) — approvals are the product: without a permission block
+    // OpenCode auto-approves every tool call, so no `permission_request`
+    // ever reaches the console. `edit` + `bash` are the S19-proven pair;
+    // the console maps the options to allow_once/allow_session/deny.
+    permission: { edit: 'ask', bash: 'ask' },
     model: `maas/${model}`,
   });
 }

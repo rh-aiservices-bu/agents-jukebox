@@ -67,6 +67,7 @@ describe('deriveInferenceEnv', () => {
           },
         },
       },
+      permission: { edit: 'ask', bash: 'ask' },
       model: `maas/${M}`,
     });
   });
