@@ -55,9 +55,7 @@ describe('channel client (#352)', () => {
 
   it('accepts a resume ack with an empty hostEventId (no trim, no close)', async () => {
     const port = await startServer((socket) => {
-      socket.send(
-        JSON.stringify({ type: 'ack', sessionId: 's1', upTo: 0, hostEventId: '' }),
-      );
+      socket.send(JSON.stringify({ type: 'ack', sessionId: 's1', upTo: 0, hostEventId: '' }));
     });
     const logs = captureLogs();
     const opened = Promise.withResolvers<void>();
