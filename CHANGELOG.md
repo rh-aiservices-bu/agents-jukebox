@@ -27,6 +27,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the per-user bound only). Three new audit events (`session.create`,
   `session.message`, `session.cancel`) carry ids and the text's byte
   length only, never conversation content.
+- feat(sessions): the session host in the sandbox (#352, M23) — a new
+  `apps/session-host` workspace that owns the harness over ACP (stdio
+  JSON-RPC), maps OpenCode notifications to the shared seven-kind event
+  model, journals unacked events and executed command ids in
+  `$HOME/.jukebox/session-host/`, and dials out to the console channel with
+  hello/ack/command_ack, a 20 s ping and 1 s→15 s reconnect backoff. It holds
+  no credential (the supervisor substitutes it in the handshake), splits
+  oversized agent text at the payload bound (D-A), suppresses `session/load`
+  replay, owns `allow_session` scope and the permission backstop, and logs
+  ids/types/sizes/codes only. CI publishes a digest-pinned OCI image with
+  `/jukebox-session-host` and its SHA-256 for the ocbox image to copy.
 - feat(sessions): session composition and the harness chat catalog fields
   (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
   `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
