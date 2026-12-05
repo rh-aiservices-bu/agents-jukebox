@@ -161,7 +161,10 @@ different name:
   `OPENAI_MODEL`, `AIAND_BASE_URL`).
 - ocbox: a single `OPENCODE_CONFIG_CONTENT` JSON blob (non-secret; its
   API key field is opencode's own `{env:…}` runtime reference, resolved
-  by opencode itself, not baked by the backend).
+  by opencode itself, not baked by the backend), including the
+  `permission` block (`edit`/`bash`: `ask`) that makes the harness request
+  approval instead of auto-approving — the console's approval UI needs
+  those requests (#356, M23).
 - cxbox: codex ignores base-URL env entirely, so its wiring is a fixed
   CLI shim in the term bootstrap's wrapper script
   (`apps/backend/src/term/bootstrap.ts`), not inline spec env — see below.
