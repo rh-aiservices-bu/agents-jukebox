@@ -345,9 +345,10 @@ at decide time — `origin` is the chunk's gateway origin (`denial` |
 (it carries no requesting binary, so the proposed host stays denied),
 whereas a `denial` approval is the live merge described below. The row is
 gone from `requests`, so an admin approving a ceiling-blocked host —
-`decided.blockedByPolicy: true` — must be told the approved rule merged
-live and that the next composed apply (config PUT / recreate) will close
-the blocked hosts again until the admin policy admits them. The gateway merges the rule live (S11 Q4); `agent_config` is NOT
+`decided.blockedByPolicy: true` — must be told the outcome for its origin:
+a `denial` approval merged live and the next composed apply (config PUT /
+recreate) will close the blocked hosts again until the admin policy admits
+them; an `advisor` approval is recorded but the host stays denied. The gateway merges the rule live (S11 Q4); `agent_config` is NOT
 written, `restartRequired`/the banner is unaffected, `applyNote` stays
 `'live'`. The approved endpoints
 are recorded in `agent_approved_rules` (migration 007; #93 adds the
@@ -368,10 +369,11 @@ chunk endpoint host the console cannot represent in a composed policy —
 an IP literal or a `*.` wildcard; refused for EVERY caller, admins
 included, before the decision RPC, and nothing is recorded); 403
 `network_request_blocked_by_policy` (a caller without the admin flag
-approving a host the admin policy blocks — an admin may approve; the
-gateway merges the rule live (S11 Q4), so a blocked host opens at approve
-time, and #86's ceiling filter closes it again at the next composed apply
-until the admin policy admits the host); 400
+approving a host the admin policy blocks — an admin may approve; for a
+`denial` draft the gateway merges the rule live (S11 Q4), so a blocked
+host opens at approve time, and #86's ceiling filter closes it again at the
+next composed apply until the admin policy admits the host; an `advisor`
+proposal is recorded but does not open the host); 400
 `network_request_unapproved_field` (any proposed endpoint carries a
 field outside the composer's emitted shape — the ALLOWLIST verdict: an
 endpoint is approvable only if it carries nothing beyond `{host, port(s),
