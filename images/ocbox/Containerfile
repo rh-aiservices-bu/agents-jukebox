@@ -60,13 +60,25 @@ RUN set -e; \
 # built here. The published checksum must match the installed bytes; the
 # host is 0755 root-owned, readable/executable by an arbitrary uid, and is
 # not in HARNESS_BINARIES (the MaaS profile).
+#
+# The host is a Node SEA binary linked against libatomic.so.1; the Stream 10
+# base does not install it by default (the host image's own base does). The
+# `ldd` guard below turns a missing runtime library into a build failure
+# instead of a gate failure.
+RUN dnf -y --setopt=install_weak_deps=False install libatomic \
+    && dnf clean all && rm -rf /var/cache/dnf
 COPY --from=session-host /jukebox-session-host /usr/local/bin/jukebox-session-host
 COPY --from=session-host /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
 RUN set -e; \
     cd /usr/local/bin; \
     sha256sum -c /etc/codebox/session-host.sha256; \
     chmod 0755 /usr/local/bin/jukebox-session-host; \
-    chmod 0644 /etc/codebox/session-host.sha256
+    chmod 0644 /etc/codebox/session-host.sha256; \
+    if ldd /usr/local/bin/jukebox-session-host | grep -q 'not found'; then \
+      ldd /usr/local/bin/jukebox-session-host >&2; \
+      echo "session host has unresolved shared libraries" >&2; \
+      exit 1; \
+    fi
 
 # Contract entry 3: the four state dirs at 0777 and the exact manifest
 # lines. The paths equal HARNESS_STATE_DIRS.ocbox in packages/shared; the
