@@ -141,6 +141,7 @@ describe('session frames and commands (#351)', () => {
       { type: 'hello', protocol: SESSION_PROTOCOL_VERSION, agentId: 'a1' },
       { type: 'event', event: draft() },
       { type: 'ack', sessionId: 's1', upTo: 3, hostEventId: 'host-3' },
+      { type: 'ack', sessionId: 's1', upTo: 0, hostEventId: '' },
       {
         type: 'command',
         id: '00000000-0000-4000-8000-000000000001',

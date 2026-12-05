@@ -358,7 +358,9 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       return (
         isNonEmptyString(value.sessionId) &&
         isSeqOrZero(value.upTo) &&
-        isNonEmptyString(value.hostEventId)
+        // The resume ack carries no host id (empty = trim nothing); an event
+        // ack carries the id of the event at `upTo`.
+        typeof value.hostEventId === 'string'
       );
     case 'command':
       return isNonEmptyString(value.id) && isSessionCommand(value.command);
