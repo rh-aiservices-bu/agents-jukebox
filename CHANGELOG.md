@@ -247,6 +247,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- docs(status): record M23 merged into `dev` (PR #435), the permission-ask
+  fix (PR #436), and the M24 plan awaiting approval.
+
 - feat(harness-catalog): pin ccbox, qcbox, cxbox and ompbox to the images
   built in this repository (#398, M32). The four catalog refs (the final
   Node-pinned rebuild, run 47372660738):
