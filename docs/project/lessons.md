@@ -2239,3 +2239,28 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   detached WebSocket client died with its socket seconds after the exec ended
   (a repeat survived), while tmux-hosted clients survive — supervision, not
   `setsid` alone, is what makes the session host's home stable.
+
+## Session layer (M23, live 2026-12-05)
+
+- **The provider env placeholder is injected per exec session, not into the
+  container spec.** `kubectl exec … env` on a console-created sandbox does
+  **not** show `JUKEBOX_CHANNEL_TOKEN`; `openshell sandbox exec … env` and the
+  host process's `/proc/<pid>/environ` do (e.g.
+  `JUKEBOX_CHANNEL_TOKEN=openshell:resolve:env:v8070…_JUKEBOX_CHANNEL_TOKEN`).
+  Diagnose provider env through the gateway exec path, never `kubectl exec`.
+- **The channel client must send the placeholder itself.** The egress proxy
+  substitutes the real secret only where the request already carries the
+  `openshell:resolve:env:` value; it does not add an `Authorization` header on
+  its own. S18's working client sent `Authorization: Bearer <placeholder>`;
+  #352's first host sent none and the console answered `401
+  channel_unauthorized` in a silent reconnect loop.
+- **The session host is a Node SEA binary linked against `libatomic.so.1`.**
+  The CentOS Stream 10 harness base does not install it, so copying only the
+  binary from the #352 image produced
+  `error while loading shared libraries: libatomic.so.1` at exec. Install
+  `libatomic` in the harness image and fail the build on any `ldd` "not found".
+- **Live numbers on `aj-dev` (console `c0fff9e`, ocbox `1.19.3-12`, host
+  `0.1.0-7`):** `session channel open` 16 s after a recreate; an idle SSE
+  stream survives >10 min through the Route with a 15 s `: keep-alive`;
+  resuming with `?after=<seq>` continues exactly at the next seq with no
+  duplicate or gap (a `Last-Event-ID` header is equivalent).
