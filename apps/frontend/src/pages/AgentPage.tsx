@@ -194,13 +194,14 @@ export function AgentPage() {
   const [activeTab, setActiveTab] = useState<
     'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
   >('terminal');
-  // #361 — Chat tab visibility and default: `null` = the catalog has not
-  // answered (fail-open: the tab shows), `true` = declared, `false` =
-  // declared without chat. `tabTouched` stops the default from overriding a
-  // tab the user picked.
-  const [chatKnown, setChatKnown] = useState<boolean | null>(null);
+  // #361 — Chat tab visibility and default: only a positive catalog
+  // declaration shows it (the spec: an agent without chat behaves exactly as
+  // before; the enabled list omits disabled rows, and unknown is not a
+  // declaration). `tabTouched` stops the default from overriding a tab the
+  // user picked.
+  const [chatKnown, setChatKnown] = useState(false);
   const [tabTouched, setTabTouched] = useState(false);
-  const chatVisible = chatKnown !== false;
+  const chatVisible = chatKnown;
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
@@ -229,36 +230,36 @@ export function AgentPage() {
     }
   }, [liveStatus]);
 
-  // #361 — fetch the enabled catalog once per harness key. Fail-open on
-  // every transition: a null key (loading/not-found view), a missing row and
-  // a failed fetch all keep the tab visible, so a previous harness's `false`
-  // can never leak onto the next agent.
+  // #361 — fetch the enabled catalog once per harness key. Closed by default:
+  // a null key (loading/not-found view), a missing or disabled row (the
+  // enabled list omits it) and a failed fetch all leave the Chat tab hidden,
+  // so a previous harness's declaration can never leak onto the next agent.
   useEffect(() => {
     if (harnessKey === null) {
-      setChatKnown(null);
+      setChatKnown(false);
       return;
     }
     let cancelled = false;
-    setChatKnown(null);
+    setChatKnown(false);
     void listEnabledHarnesses()
       .then((rows) => {
         if (cancelled) {
           return;
         }
         const row = rows.find((r) => r.key === harnessKey);
-        setChatKnown(row === undefined ? null : isChatDeclared(row));
+        setChatKnown(row !== undefined && isChatDeclared(row));
       })
       .catch(() => {
-        // fail-open: Chat's own errors are the surface
+        // A failed catalog fetch hides Chat (spec: terminal-only unchanged).
       });
     return () => {
       cancelled = true;
     };
   }, [harnessKey]);
 
-  // The default tab (#361, 24.3): Chat for a chat-capable agent, Terminal
-  // otherwise. Runs only until the user has picked a tab, and steps off a
-  // Chat tab that the next harness no longer offers.
+  // The default tab (#361, 24.3): Chat once the catalog positively declares
+  // it, Terminal otherwise. Runs only until the user has picked a tab, and
+  // steps off a Chat tab that the next harness no longer offers.
   useEffect(() => {
     if (tabTouched) {
       return;

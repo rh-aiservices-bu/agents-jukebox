@@ -357,7 +357,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // frame queue so a write still in flight at disconnect finishes before
       // the close-path clear (security review LOW); a failed write is logged
       // and never fails the channel.
-      if (draft.type === 'status') {
+      if (draft.type === 'status' && registry.isCurrent(agentId, ws)) {
         await deps
           .upsertSession(agentId, {
             state: draft.payload.state,
@@ -372,6 +372,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
               'session presence write failed',
             ),
           );
+        // The write may land after its channel left and after a successor's
+        // close already cleared: never leave an unaged tier with no live
+        // channel (replaced-socket sequence, acceptance review).
+        if (!registry.has(agentId)) {
+          await deps
+            .clearSession(agentId)
+            .catch((err: unknown) =>
+              deps.log.warn(
+                { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                'session presence clear failed',
+              ),
+            );
+        }
       }
       send(ws, {
         type: 'ack',

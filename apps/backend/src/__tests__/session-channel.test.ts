@@ -625,6 +625,53 @@ describe('session presence tier (#361, M24 24.3)', () => {
     await vi.waitFor(() => expect(order).toEqual(['write', 'clear']));
   });
 
+  it('a write that lands after its channel left never leaves a tier with no channel', async () => {
+    const order: string[] = [];
+    // The backend lib target predates Promise.withResolvers; manual deferred.
+    let releaseWrite!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    fixture = await createFixture({
+      upsertSession: async () => {
+        order.push('write');
+        await gate;
+      },
+      clearSession: async () => {
+        order.push('clear');
+      },
+    });
+    const session = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000005');
+    fixture.sessions.set(session.id, session);
+    const first = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    first.send(hello(fixture.agentA.agent.id));
+    await nextMessage(first); // resume ack
+    first.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: session.id,
+          hostEventId: 'presence-late-1',
+          at: '2026-12-04T00:00:01.000Z',
+          type: 'status',
+          payload: { state: 'working' },
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(order).toEqual(['write']));
+    // A successor replaces the first socket, then closes and clears. The
+    // first socket's gated write then lands with no live channel: it must
+    // clear after it, or an unaged tier outlives its channel.
+    const replaced = nextClose(first);
+    const second = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    second.send(hello(fixture.agentA.agent.id));
+    await replaced;
+    second.close();
+    await vi.waitFor(() => expect(order).toEqual(['write', 'clear']));
+    releaseWrite();
+    await vi.waitFor(() => expect(order).toEqual(['write', 'clear', 'clear']));
+  });
+
   it('a replaced socket close does not clear its successor', async () => {
     const cleared: string[] = [];
     fixture = await createFixture({

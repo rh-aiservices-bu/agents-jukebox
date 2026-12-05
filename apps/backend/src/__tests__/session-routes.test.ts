@@ -85,6 +85,9 @@ function createFakeRegistry(): {
       remove() {
         return false;
       },
+      isCurrent() {
+        return false;
+      },
       has(agentId) {
         return live.has(agentId);
       },

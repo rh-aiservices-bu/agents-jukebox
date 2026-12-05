@@ -119,9 +119,8 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
-    // The default fixture's row declares terminal only; the tab starts
-    // fail-open, disappears once the catalog answers, and Terminal stays the
-    // default (24.3).
+    // The default fixture's row declares terminal only: no Chat tab and
+    // Terminal stays the default (24.3).
     await vi.waitFor(() =>
       expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
     );
@@ -146,7 +145,8 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     const chat = await screen.findByRole('tab', { name: 'Chat' });
-    expect(chat).toHaveAttribute('aria-selected', 'true');
+    // The tab appears and the default effect selects it in the next commit.
+    await vi.waitFor(() => expect(chat).toHaveAttribute('aria-selected', 'true'));
     expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute('aria-selected', 'false');
     // Not running: the spec's start prompt, not #359's session flow.
     expect(await screen.findByText('Start the agent to chat with it.')).toBeInTheDocument();
@@ -497,7 +497,7 @@ describe('AgentPage', () => {
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
   });
 
-  it('a missing catalog row for the next harness keeps Chat fail-open (#361)', async () => {
+  it('a harness with no enabled catalog row gets no Chat tab (#361)', async () => {
     // A genuinely different harness: the shared fixture is also `ompbox`.
     const ccboxAgent = { ...AGENT_SHARED, harness: 'ccbox' };
     stubApi(
@@ -528,8 +528,11 @@ describe('AgentPage', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: 'go-to-ccbox' }));
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
-    // ccbox has no catalog row: fail-open, not the previous harness's false.
-    expect(await screen.findByRole('tab', { name: 'Chat' })).toBeInTheDocument();
+    // ccbox has no enabled catalog row: unknown is not a declaration, so the
+    // tab neither shows nor leaks from the previous harness (24.3).
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
+    );
   });
 
   // #205 — the pane's OSC 0/2 title in the Terminal tab header: rendered
