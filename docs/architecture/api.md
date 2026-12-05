@@ -339,12 +339,15 @@ Success: 200 `NetworkRequestDecisionResponse` computed locally — the
 fetched set minus the decided chunk re-projected as in GET (no second
 RPC), `decision: 'approved'`, `policyVersion` (string) and `policyHash`
 from the approve result, and `decided: { chunkId, ruleName,
-blockedByPolicy, blockedHosts }` for the decided chunk as it read at
-decide time (the row is gone from `requests`, so an admin approving a
-ceiling-blocked host — `decided.blockedByPolicy: true` — must be told the
-approved rule merged live and that the next composed apply (config PUT /
-recreate) will close the blocked hosts again until the admin policy admits
-them). The gateway merges the rule live (S11 Q4); `agent_config` is NOT
+blockedByPolicy, blockedHosts, origin }` for the decided chunk as it read
+at decide time — `origin` is the chunk's gateway origin (`denial` |
+`advisor`): an `advisor` approval is recorded but does not take effect
+(it carries no requesting binary, so the proposed host stays denied),
+whereas a `denial` approval is the live merge described below. The row is
+gone from `requests`, so an admin approving a ceiling-blocked host —
+`decided.blockedByPolicy: true` — must be told the approved rule merged
+live and that the next composed apply (config PUT / recreate) will close
+the blocked hosts again until the admin policy admits them. The gateway merges the rule live (S11 Q4); `agent_config` is NOT
 written, `restartRequired`/the banner is unaffected, `applyNote` stays
 `'live'`. The approved endpoints
 are recorded in `agent_approved_rules` (migration 007; #93 adds the

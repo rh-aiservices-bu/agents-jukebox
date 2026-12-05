@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import type { NetworkRequest } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PERMISSION_DECIDED_MESSAGE } from '../lib/sessionApi';
+import { PERMISSION_DECIDED_MESSAGE, PERMISSION_GONE_MESSAGE } from '../lib/sessionApi';
 import { stubApi } from '../test/api';
 import { makeNetworkRequest } from '../test/fixtures';
 import { ApprovalPrompt } from './ApprovalPrompt';
@@ -24,9 +24,18 @@ function requested(over: Partial<ChatPermissionItem> = {}): ChatPermissionItem {
   };
 }
 
-function renderPermission(item: ChatPermissionItem) {
+function renderPermission(
+  item: ChatPermissionItem,
+  { onPermissionConflict }: { onPermissionConflict?: () => void } = {},
+) {
   return render(
-    <ApprovalPrompt kind="permission" item={item} agentId={AGENT_ID} sessionId={SESSION_ID} />,
+    <ApprovalPrompt
+      kind="permission"
+      item={item}
+      agentId={AGENT_ID}
+      sessionId={SESSION_ID}
+      onPermissionConflict={onPermissionConflict}
+    />,
   );
 }
 
@@ -121,17 +130,34 @@ describe('ApprovalPrompt — permission', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('a 409 shows the already-answered copy and keeps the request locked', async () => {
+  it('a 409 shows the already-answered copy, keeps the request locked and reconnects the stream', async () => {
+    const onPermissionConflict = vi.fn();
     stubApi({
       [`POST ${DECISION_PATH}`]: {
         status: 409,
         body: { error: { code: 'permission_already_decided', message: 'already decided' } },
       },
     });
-    renderPermission(requested());
+    renderPermission(requested(), { onPermissionConflict });
     fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
     expect(await screen.findByText(PERMISSION_DECIDED_MESSAGE)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Allow once' })).toBeDisabled();
+    expect(onPermissionConflict).toHaveBeenCalledTimes(1);
+  });
+
+  it('a 404 does not reconnect the stream (only a 409 recovers the winner’s event)', async () => {
+    const onPermissionConflict = vi.fn();
+    stubApi({
+      [`POST ${DECISION_PATH}`]: {
+        status: 404,
+        body: { error: { code: 'permission_request_not_found', message: 'not found' } },
+      },
+    });
+    renderPermission(requested(), { onPermissionConflict });
+    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    expect(await screen.findByText(PERMISSION_GONE_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Allow once' })).toBeDisabled();
+    expect(onPermissionConflict).not.toHaveBeenCalled();
   });
 
   it('renders an expired request with no controls', () => {
@@ -141,18 +167,25 @@ describe('ApprovalPrompt — permission', () => {
     expect(screen.queryByText('The agent is waiting for approval')).not.toBeInTheDocument();
   });
 
-  it('renders a decided request compactly with the option and the decider', () => {
+  it('renders a decided request with the decider’s display name, not the subject', () => {
     renderPermission(
-      requested({ state: 'decided', decision: 'allow_session', decidedBy: 'user-2' }),
+      requested({
+        state: 'decided',
+        decision: 'allow_session',
+        decidedBy: 'user-2-sub',
+        decidedByName: 'Ada Lovelace',
+      }),
     );
     expect(screen.getByText('Allowed for this session')).toBeInTheDocument();
-    expect(screen.getByText('Decided by user-2')).toBeInTheDocument();
+    expect(screen.getByText('Decided by Ada Lovelace')).toBeInTheDocument();
+    expect(screen.queryByText(/user-2-sub/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
   });
 
-  it('renders a denial as denied', () => {
+  it('falls back to the subject on a decided request without a display name', () => {
     renderPermission(requested({ state: 'decided', decision: 'deny', decidedBy: 'user-2' }));
     expect(screen.getByText('Denied')).toBeInTheDocument();
+    expect(screen.getByText('Decided by user-2')).toBeInTheDocument();
   });
 });
 

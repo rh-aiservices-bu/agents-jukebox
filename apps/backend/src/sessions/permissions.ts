@@ -5,7 +5,8 @@
 // HOST-OWNED process memory keyed by harness session + tool kind — it
 // re-asks after the host restarts and is never surfaced as "always allow".
 //
-// Invariant 9: this module carries ids, option names, seqs and counts only.
+// Invariant 9: this module carries ids, option names, seqs, counts and the
+// decider's display name only.
 // The request's description (what the harness asked to do) stays in the
 // `requested` event payload — the decision route and the sweeper never read
 // it, and no log line or audit field here may carry it.
@@ -73,6 +74,7 @@ export interface PermissionDecisionService {
     requestId: string;
     option: PermissionOption;
     decidedBy: string;
+    decidedByName: string;
   }): Promise<SessionResult<PermissionDecisionValue>>;
 }
 
@@ -185,6 +187,7 @@ export function createPermissionDecision(deps: {
           state: 'decided',
           decision: input.option,
           decidedBy: input.decidedBy,
+          decidedByName: input.decidedByName,
         },
       };
       const commandId = randomUUID();

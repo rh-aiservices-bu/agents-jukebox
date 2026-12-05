@@ -237,6 +237,7 @@ function ConversationView({
             turnRunning={view.turnRunning}
             agentId={agentId}
             sessionId={sessionId}
+            onPermissionConflict={stream.reconnect}
           />
           <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
             {actionError !== null ? <Alert variant="danger" isInline title={actionError} /> : null}

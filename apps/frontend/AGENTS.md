@@ -101,9 +101,15 @@
   rendering optimistically (409 = already answered, timeout = expired);
   pending network rules render through the Configuration tab's own
   `lib/useNetworkRequests.ts` poll, with the server-computed gating, the
-  Administration advisory wording for API-origin proposals and the tab's
-  ceiling advisory after an admin approves a blocked host; the pane's empty
-  state stays off while any prompt or notice renders. The chat
+  Administration advisory wording for pending API-origin proposals and,
+  after a decision, one shared note that says either that an advisor
+  proposal was recorded but does not take effect (the proposed host stays
+  denied) or — a denial draft on a ceiling-blocked host — that the rule is
+  live now and the next apply closes it again. A decided request names the
+  deciding user (username, subject fallback on pre-existing events), and a
+  409 already-answered answer reconnects the stream from the last seq so
+  the winner's `decided` event arrives; the pane's empty state stays off
+  while any prompt or notice renders. The chat
   list takes the agent and session ids. `useSessionStream` takes an
   injectable `SessionStreamFactory` because happy-dom has no
   `EventSource`; cursor rules: `?after=` on every deliberate reconnect

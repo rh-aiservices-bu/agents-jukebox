@@ -38,9 +38,12 @@ export interface ChatPermissionItem {
   description?: string;
   options?: PermissionOption[];
   decision?: PermissionOption;
-  /** The deciding user's subject from the decided event (a display name is
-   *  not part of the shared permission shape). */
+  /** The deciding user's subject from the decided event. */
   decidedBy?: string;
+  /** The deciding user's display name (optional: events stored before
+   *  #360's fix carry only the subject, so consumers fall back to
+   *  `decidedBy`). */
+  decidedByName?: string;
 }
 
 export type ChatItem = ChatMessageItem | ChatToolItem | ChatPermissionItem;
@@ -183,6 +186,9 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
           if (payload.decidedBy !== undefined) {
             item.decidedBy = payload.decidedBy;
           }
+          if (payload.decidedByName !== undefined) {
+            item.decidedByName = payload.decidedByName;
+          }
           items.push(item);
         } else {
           const existing = items[index];
@@ -199,6 +205,9 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
             }
             if (payload.decidedBy !== undefined) {
               existing.decidedBy = payload.decidedBy;
+            }
+            if (payload.decidedByName !== undefined) {
+              existing.decidedByName = payload.decidedByName;
             }
           }
         }

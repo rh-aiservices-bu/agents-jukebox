@@ -31,17 +31,37 @@ export function endpointText(req: NetworkRequest): string {
   return req.endpoints.map((e) => `${e.host}:${e.port}`).join(', ');
 }
 
-// The ceiling advisory after an approval (S11 Q4): an admin may approve a
-// host the administrator's policy blocks and the rule merges live, but the
-// next configuration change or recreate closes it again until the ceiling
-// admits it. One sentence for the Configuration tab and the chat, which both
-// surface the decision.
-export function PolicyCeilingNote({ note }: { note: NetworkRequestDecided }): ReactElement {
+// The Administration screen's advisory sentence (#393): a proposal sent
+// through the in-sandbox API is recorded but does not take effect yet.
+export const ADVISOR_ADVISORY =
+  'A proposal sent through the in-sandbox API is recorded but does not take effect yet (upstream ai-openshell/openshell#6212). Approving a denial draft is what opens a host.';
+
+// The post-decision note for an advisor approval: the rule merges but the
+// proposed host stays denied (an API proposal carries no requesting binary —
+// docs/architecture/deployment.md § Policy advisor).
+export const ADVISOR_APPROVED_NOTE =
+  'The request was approved and recorded, but it came from the in-sandbox policy advisor and does not take effect: the proposed host stays denied, so the agent still cannot reach it (upstream ai-openshell/openshell#6212). Approving a denial draft is what opens a host.';
+
+// The one post-decision note for the Configuration tab and the chat. A
+// denial approval merges live (S11 Q4): an admin may approve a host the
+// administrator's policy blocks, and the next configuration change or
+// recreate closes it again until the ceiling admits it. An advisor approval
+// never opens the host whether or not the ceiling blocks it, so the two
+// cases must not share copy (`origin` comes from the gateway chunk; the
+// ceiling verdict is independent of it).
+export function NetworkDecisionNote({ note }: { note: NetworkRequestDecided }): ReactElement {
   return (
-    <Alert variant="info" isInline isLiveRegion title="Network policy note">
-      {`The request was approved and the rule is live now; the administrator\u2019s policy does not admit ${note.blockedHosts.join(
-        ', ',
-      )}, so the next configuration change or recreate will close them again until the ceiling admits them.`}
+    <Alert
+      variant="info"
+      isInline
+      isLiveRegion
+      title={note.origin === 'advisor' ? 'Advisory proposal note' : 'Network policy note'}
+    >
+      {note.origin === 'advisor'
+        ? ADVISOR_APPROVED_NOTE
+        : `The request was approved and the rule is live now; the administrator\u2019s policy does not admit ${note.blockedHosts.join(
+            ', ',
+          )}, so the next configuration change or recreate will close them again until the ceiling admits them.`}
     </Alert>
   );
 }

@@ -160,6 +160,7 @@ export interface PermissionEventOptions {
   options?: PermissionOption[];
   decision?: PermissionOption;
   decidedBy?: string;
+  decidedByName?: string;
 }
 
 export function permissionEvent(options: PermissionEventOptions): SessionPermissionEvent {
@@ -173,6 +174,7 @@ export function permissionEvent(options: PermissionEventOptions): SessionPermiss
       options: options.options,
       decision: options.decision,
       decidedBy: options.decidedBy,
+      decidedByName: options.decidedByName,
     },
   };
 }

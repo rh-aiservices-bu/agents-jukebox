@@ -101,6 +101,7 @@ describe('foldSessionEvents', () => {
         state: 'decided',
         decision: 'deny',
         decidedBy: 'user-2',
+        decidedByName: 'Alice',
       }),
     ]);
     expect(view.items).toHaveLength(1);
@@ -111,6 +112,7 @@ describe('foldSessionEvents', () => {
       description: 'Run a command?',
       decision: 'deny',
       decidedBy: 'user-2',
+      decidedByName: 'Alice',
     });
   });
 

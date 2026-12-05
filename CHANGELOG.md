@@ -15,20 +15,26 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   button per offered option (`allow_once`/`allow_session`/`deny`, no
   fourth option or remember control), sends the choice once and waits for
   the stream's `decided` event instead of rendering optimistically (a 409
-  shows the already-answered copy, a timeout renders as expired with the
-  decider when one exists). Pending network rules render in the same list
+  shows the already-answered copy, a timeout renders as expired). Pending
+  network rules render in the same list
   through the Configuration tab's own polled path (now
   `lib/useNetworkRequests.ts`, shared with `NetworkRequestsList`): the
   server-computed blocked/unsupported/unapprovable states gate Approve
   exactly as on the tab, an admin-only ceiling is reflected from the
-  session flag, and an API-origin proposal carries the Administration
-  screen's advisory wording (upstream ai-openshell/openshell#6212) so it is
-  never presented as an effective approval; approving a ceiling-blocked
-  host still shows the Configuration tab's "rule is live now, the next
-  apply closes it again" advisory, and the empty-state copy never renders
-  beside a pending approval. `lib/sessionApi.ts` gains
+  session flag; a pending API-origin proposal carries the Administration
+  advisory wording (upstream ai-openshell/openshell#6212); after a decision
+  one shared note distinguishes the two approvals — an advisor proposal is
+  approved and recorded but does not take effect (the proposed host stays
+  denied), while a denial draft on a ceiling-blocked host keeps the
+  Configuration tab's "rule is live now, the next apply closes it again"
+  advisory; and the empty-state copy never renders beside a pending
+  approval. `lib/sessionApi.ts` gains
   `decidePermission`; the chat list takes the agent and session ids it
-  needs. Vitest only — live and both-theme rows belong to the #363 gate.
+  needs. A 409 `permission_already_decided` reconnects the event stream
+  from the last seq so the winner's `decided` event arrives, and a decided
+  request names the deciding user's username (subject fallback on
+  pre-existing events). Vitest only — live and both-theme rows belong to
+  the #363 gate.
 - feat(chat): the chat view streams a session and sends messages (#359, M24) —
   `lib/sessionApi.ts` wraps the six session routes through `apiJson` with one
   error mapper; `chat/useSessionStream.ts` follows the event stream from a

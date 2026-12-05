@@ -73,6 +73,7 @@ describe('session event union (#351)', () => {
           options: ['allow_once', 'allow_session', 'deny'],
           decision: 'allow_once',
           decidedBy: 'alice',
+          decidedByName: 'Alice',
           description: 'write a file',
         },
       }),
@@ -93,6 +94,14 @@ describe('session event union (#351)', () => {
       expect(isSessionEvent(sample)).toBe(true);
     }
     expect(new Set(samples.map((sample) => sample.type)).size).toBe(7);
+  });
+
+  it('a decided permission without decidedByName still validates (events stored before the fix)', () => {
+    const stored = event({
+      type: 'permission',
+      payload: { requestId: 'r1', state: 'decided', decision: 'deny', decidedBy: 'alice-sub' },
+    });
+    expect(checkSessionEvent(stored).ok).toBe(true);
   });
 
   it('accepts a payload of exactly the bound and rejects one byte more', () => {

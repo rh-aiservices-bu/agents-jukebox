@@ -11,15 +11,18 @@
  * they render as plain text here, never in a toast, a notification or
  * browser storage. The choice is not rendered optimistically: another user
  * may have decided first, so the prompt waits for the stream's `decided`
- * event (a 409 shows the already-answered copy).
+ * event (a 409 shows the already-answered copy and reconnects the stream
+ * from the last seq, so the winner's `decided` event is replayed; 404/other
+ * failures keep the copy and the lock).
  *
  * Network approvals reuse the Configuration tab's path — one poller per
  * mounted conversation through `useNetworkRequests`, the shared endpoint
  * text and Approve gating from `components/networkRequestView.tsx`. A
- * proposal that came through the in-sandbox policy-advisor API is advisory
- * (upstream ai-openshell/openshell#6212): it is shown with the
- * Administration screen's wording and never presented as an effective
- * approval.
+ * pending proposal that came through the in-sandbox policy-advisor API is
+ * advisory (upstream ai-openshell/openshell#6212): it is shown with the
+ * Administration screen's wording, and after a decision the shared
+ * `NetworkDecisionNote` says that an advisor proposal was recorded but does
+ * not take effect — never that the rule is live.
  */
 import {
   type NetworkRequest,
@@ -27,11 +30,12 @@ import {
   type PermissionOption,
 } from '@agents-jukebox/shared';
 import { Alert, Button, Content, ContentVariants, Flex, Label } from '@patternfly/react-core';
-import { type ReactElement, useContext, useEffect, useState } from 'react';
+import { type ReactElement, useContext, useEffect, useRef, useState } from 'react';
 import {
+  ADVISOR_ADVISORY,
   ApproveAction,
   endpointText,
-  PolicyCeilingNote,
+  NetworkDecisionNote,
   unsupportedText,
 } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
@@ -52,16 +56,13 @@ const DECISION_TEXT: Record<PermissionOption, string> = {
   deny: 'Denied',
 };
 
-// The Administration screen's advisory sentence (#393): a proposal sent
-// through the in-sandbox API is recorded but does not take effect yet.
-const ADVISOR_ADVISORY =
-  'A proposal sent through the in-sandbox API is recorded but does not take effect yet (upstream ai-openshell/openshell#6212). Approving a denial draft is what opens a host.';
-
 interface PermissionPromptProps {
   kind: 'permission';
   item: ChatPermissionItem;
   agentId: string;
   sessionId: string;
+  /** Recovers the winner's `decided` event after a 409 already-answered. */
+  onPermissionConflict?: () => void;
 }
 
 interface NetworkPromptProps {
@@ -76,10 +77,23 @@ interface NetworkPromptProps {
 
 export type ApprovalPromptProps = PermissionPromptProps | NetworkPromptProps;
 
+// The decider's display name when the event carries one; events stored
+// before #360's fix (or an empty username) fall back to the subject.
+function deciderName(item: ChatPermissionItem): string | undefined {
+  if (item.decidedByName !== undefined && item.decidedByName !== '') {
+    return item.decidedByName;
+  }
+  if (item.decidedBy !== undefined && item.decidedBy !== '') {
+    return item.decidedBy;
+  }
+  return undefined;
+}
+
 function PermissionPrompt({
   item,
   agentId,
   sessionId,
+  onPermissionConflict,
 }: Omit<PermissionPromptProps, 'kind'>): ReactElement {
   // The option whose POST is in flight; kept set after a success so the
   // buttons stay disabled until the stream's `decided` event replaces this
@@ -89,8 +103,21 @@ function PermissionPrompt({
     undefined,
   );
 
+  // A 409 catch runs in the click's closure. When the winner's `decided`
+  // event already arrived, the fold moved the request out of the pending
+  // list and MessageList unmounted this prompt (the outcome renders from
+  // history) — reconnecting would only repeat the backlog GET.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   if (item.state === 'decided') {
     const decision = item.decision;
+    const decider = deciderName(item);
     return (
       <Flex
         spaceItems={{ default: 'spaceItemsSm' }}
@@ -100,8 +127,8 @@ function PermissionPrompt({
         <Label color={decision === 'deny' ? 'red' : decision === undefined ? 'grey' : 'green'}>
           {decision === undefined ? 'Decided' : DECISION_TEXT[decision]}
         </Label>
-        {item.decidedBy !== undefined ? (
-          <Content component={ContentVariants.small}>Decided by {item.decidedBy}</Content>
+        {decider !== undefined ? (
+          <Content component={ContentVariants.small}>Decided by {decider}</Content>
         ) : null}
       </Flex>
     );
@@ -128,6 +155,13 @@ function PermissionPrompt({
         message: mapSessionError(err),
         terminal: code === 'permission_already_decided' || code === 'permission_request_not_found',
       });
+      // The winner's `decided` event may not have arrived on the live
+      // stream yet; reconnecting replays the backlog from the last seq. A
+      // 404 (request gone) has no event to recover, and a prompt the fold
+      // already replaced has nothing left to replay.
+      if (code === 'permission_already_decided' && mountedRef.current) {
+        onPermissionConflict?.();
+      }
     }
   };
 
@@ -248,7 +282,12 @@ function NetworkPrompt({
 
 export function ApprovalPrompt(props: ApprovalPromptProps): ReactElement {
   return props.kind === 'permission' ? (
-    <PermissionPrompt item={props.item} agentId={props.agentId} sessionId={props.sessionId} />
+    <PermissionPrompt
+      item={props.item}
+      agentId={props.agentId}
+      sessionId={props.sessionId}
+      onPermissionConflict={props.onPermissionConflict}
+    />
   ) : (
     <NetworkPrompt
       request={props.request}
@@ -336,7 +375,7 @@ export function NetworkApprovals({
 
   return (
     <Flex direction={{ default: 'column' }} spaceItems={{ default: 'spaceItemsMd' }}>
-      {policyNote !== undefined ? <PolicyCeilingNote note={policyNote} /> : null}
+      {policyNote !== undefined ? <NetworkDecisionNote note={policyNote} /> : null}
       {decisionError !== undefined ? (
         <Alert variant="danger" isInline isLiveRegion title={decisionError} />
       ) : null}

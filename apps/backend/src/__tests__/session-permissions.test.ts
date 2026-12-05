@@ -302,6 +302,7 @@ describe('#356 permission decisions', () => {
         state: 'decided',
         decision: 'allow_once',
         decidedBy: OWNER.sub,
+        decidedByName: OWNER.username,
       });
 
       const commands = permissionCommands(f);
@@ -487,6 +488,29 @@ describe('#356 permission decisions', () => {
         payload: { decision: 'allow_once' },
       });
       expect(anonymous.statusCode).toBe(401);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it("a shared user's decision records their own username", async () => {
+    const f = await createPermissionFixture();
+    try {
+      const sessionId = await createOwnerSession(f);
+      const requestId = await seedRequest(f, sessionId);
+      const res = await withSession(
+        f.app,
+        SHARED_USER,
+      )({
+        method: 'POST',
+        url: decisionUrl(f.agentA.id, sessionId, requestId),
+        payload: { decision: 'deny' },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(decidedEvents(f, sessionId)[0]?.payload).toMatchObject({
+        decidedBy: 'shared-sub',
+        decidedByName: 'shared',
+      });
     } finally {
       await f.app.close();
     }
@@ -695,12 +719,14 @@ describe('#356 permission decisions', () => {
       expect(f.auditLines[0]).toMatchObject({ requestId: pending, option: 'expired' });
       for (const audit of [...routeAudits, ...f.auditLines]) {
         expect(audit).not.toHaveProperty('decidedBy');
+        expect(audit).not.toHaveProperty('decidedByName');
         expect(audit).not.toHaveProperty('description');
         expect(audit).not.toHaveProperty('toolName');
       }
       const decided = decidedEvents(f, sessionId)[0];
       expect(Object.keys(decided?.payload ?? {}).sort()).toEqual([
         'decidedBy',
+        'decidedByName',
         'decision',
         'requestId',
         'state',

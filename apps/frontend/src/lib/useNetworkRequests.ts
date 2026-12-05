@@ -35,6 +35,9 @@ export interface NetworkRequestsState {
   decisionError: string | undefined;
   busyChunkId: string | undefined;
   isDeciding: boolean;
+  /** The post-decision note: a denial approval of a ceiling-blocked host
+   *  (live now, the next apply closes it again) or an advisor approval that
+   *  was recorded but does not take effect. */
   policyNote: NetworkRequestDecided | undefined;
   approve: (chunkId: string) => Promise<NetworkDecisionResult>;
   reject: (chunkId: string, reason?: string) => Promise<NetworkDecisionResult>;
@@ -145,13 +148,16 @@ export function useNetworkRequests(agentId: string): NetworkRequestsState {
       decisionEpoch.current = ++loadSeq.current;
       setData(next);
       setLoadError(undefined);
-      // An admin's approval of a ceiling-blocked host succeeds and merges
-      // the rule live (S11 Q4) — say so once, above the list. Set on EVERY
-      // successful decision (undefined when the decided chunk was not
-      // blocked): the note describes exactly one decision, so it must not
-      // outlive it.
+      // An advisor approval is recorded but never opens the host, and a
+      // denial approval of a ceiling-blocked host merges live (S11 Q4) — say
+      // which once, above the list. Set on EVERY successful decision
+      // (undefined when neither applies): the note describes exactly one
+      // decision, so it must not outlive it.
       setPolicyNote(
-        decision === 'approve' && next.decided.blockedByPolicy ? next.decided : undefined,
+        decision === 'approve' &&
+          (next.decided.origin === 'advisor' || next.decided.blockedByPolicy)
+          ? next.decided
+          : undefined,
       );
       return { ok: true };
     } catch (err) {

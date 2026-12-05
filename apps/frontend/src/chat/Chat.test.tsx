@@ -1,10 +1,16 @@
-import type { SessionSummary } from '@agents-jukebox/shared';
+import type { NetworkRequestsResponse, SessionSummary } from '@agents-jukebox/shared';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ADMIN_METADATA_ONLY_MESSAGE, SESSION_ENDED_MESSAGE } from '../lib/sessionApi';
 import { type StubReply, stubApi } from '../test/api';
-import { type FakeStreams, fakeStreams, messageEvent, toolEvent } from '../test/stream';
+import {
+  type FakeStreams,
+  fakeStreams,
+  messageEvent,
+  permissionEvent,
+  toolEvent,
+} from '../test/stream';
 import { Chat } from './Chat';
 
 const AGENT_ID = 'a';
@@ -14,8 +20,18 @@ const EVENTS_PATH = `${SESSIONS_PATH}/${SESSION_ID}/events?limit=500`;
 const EVENTS_AFTER_ONE = `${SESSIONS_PATH}/${SESSION_ID}/events?after=1&limit=500`;
 const MESSAGES_PATH = `${SESSIONS_PATH}/${SESSION_ID}/messages`;
 const CANCEL_PATH = `${SESSIONS_PATH}/${SESSION_ID}/cancel`;
+const PERMISSION_PATH = `${SESSIONS_PATH}/${SESSION_ID}/permissions/req-1`;
+const NETWORK_REQUESTS_PATH = `/api/agents/${AGENT_ID}/network-requests`;
 const START_PATH = `/api/agents/${AGENT_ID}/start`;
 const STREAM_PATH = `${SESSIONS_PATH}/${SESSION_ID}/stream`;
+
+// The chat mounts the shared network-request poll; keep it quiet.
+const EMPTY_REQUESTS: NetworkRequestsResponse = {
+  requests: [],
+  pendingCount: 0,
+  sandboxPresent: true,
+  applyNote: 'live',
+};
 
 const SESSION: SessionSummary = {
   id: SESSION_ID,
@@ -326,6 +342,123 @@ describe('Chat', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     await flushMicrotasks();
     expect(streams.current()?.url).toBe(`${STREAM_PATH}?after=1`);
+  });
+
+  it('a 409 already-answered decision reconnects the stream and shows the winner’s outcome', async () => {
+    stubApi(
+      handlers({
+        [`GET ${EVENTS_AFTER_ONE}`]: {
+          status: 200,
+          body: {
+            events: [
+              permissionEvent({
+                seq: 2,
+                requestId: 'req-1',
+                state: 'decided',
+                decision: 'allow_once',
+                decidedBy: 'shared-sub',
+                decidedByName: 'shared',
+              }),
+            ],
+            nextSeq: 2,
+          },
+        },
+        [`POST ${PERMISSION_PATH}`]: {
+          status: 409,
+          body: { error: { code: 'permission_already_decided', message: 'already decided' } },
+        },
+        [`GET ${NETWORK_REQUESTS_PATH}`]: { status: 200, body: EMPTY_REQUESTS },
+      }),
+    );
+    const streams = fakeStreams();
+    renderSession(streams);
+    await openStream(streams);
+    act(() => {
+      streams.current()?.emit(
+        permissionEvent({
+          seq: 1,
+          requestId: 'req-1',
+          state: 'requested',
+          description: 'Run a command?',
+          options: ['allow_once', 'deny'],
+        }),
+      );
+    });
+    await screen.findByText('The agent is waiting for approval');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    await waitFor(() => expect(streams.sources).toHaveLength(2));
+    expect(streams.sources[0]?.closed).toBe(true);
+    // The reconnect replays the backlog from the last seq (the GET is
+    // `?after=1`), so the winner's `decided` event arrives without waiting
+    // for a live delivery; the replay advances the cursor to seq 2 and the
+    // new source opens from there.
+    expect(streams.current()?.url).toBe(`${STREAM_PATH}?after=2`);
+    expect(await screen.findByText('Allowed once')).toBeInTheDocument();
+    expect(screen.getByText('Decided by shared')).toBeInTheDocument();
+    expect(screen.queryByText('The agent is waiting for approval')).not.toBeInTheDocument();
+  });
+
+  it('a 409 loser does not reconnect when the winner’s event already arrived', async () => {
+    const post = deferred<Response>();
+    const mock = stubApi(
+      handlers({ [`GET ${NETWORK_REQUESTS_PATH}`]: { status: 200, body: EMPTY_REQUESTS } }),
+    );
+    const stub = mock.getMockImplementation();
+    if (stub === undefined) {
+      throw new Error('stubApi returned no stub implementation');
+    }
+    mock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      if (String(input) === PERMISSION_PATH && (init?.method ?? 'GET') === 'POST') {
+        return post.promise;
+      }
+      return stub(input, init);
+    });
+    const streams = fakeStreams();
+    renderSession(streams);
+    await openStream(streams);
+    act(() => {
+      streams.current()?.emit(
+        permissionEvent({
+          seq: 1,
+          requestId: 'req-1',
+          state: 'requested',
+          description: 'Run a command?',
+          options: ['allow_once', 'deny'],
+        }),
+      );
+    });
+    await screen.findByText('The agent is waiting for approval');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    // The winner's `decided` event lands on the live stream while this
+    // prompt's POST is still in flight: the fold replaces the pending
+    // prompt with its history row.
+    act(() => {
+      streams.current()?.emit(
+        permissionEvent({
+          seq: 2,
+          requestId: 'req-1',
+          state: 'decided',
+          decision: 'allow_once',
+          decidedBy: 'shared-sub',
+          decidedByName: 'shared',
+        }),
+      );
+    });
+    expect(await screen.findByText('Allowed once')).toBeInTheDocument();
+
+    await act(async () => {
+      post.resolve(
+        jsonResponse(409, {
+          error: { code: 'permission_already_decided', message: 'already decided' },
+        }),
+      );
+    });
+    // The outcome is already rendered from the fold: nothing is left to
+    // replay, so the source stays open and no second one opens.
+    expect(streams.sources).toHaveLength(1);
+    expect(streams.sources[0]?.closed).toBe(false);
   });
 
   it('ends the conversation when cancel answers 409 session_ended', async () => {

@@ -55,6 +55,9 @@ export interface MessageListProps {
   turnRunning: boolean;
   agentId: string;
   sessionId: string;
+  /** Recovers the winner's `decided` event after a 409 already-answered
+   *  (the stream replays its backlog from the last seq). */
+  onPermissionConflict?: () => void;
 }
 
 export function MessageList({
@@ -62,6 +65,7 @@ export function MessageList({
   turnRunning,
   agentId,
   sessionId,
+  onPermissionConflict,
 }: MessageListProps): ReactElement {
   const containerRef = useRef<HTMLElement | null>(null);
   const pinnedRef = useRef(true);
@@ -156,6 +160,7 @@ export function MessageList({
             item={item}
             agentId={agentId}
             sessionId={sessionId}
+            onPermissionConflict={onPermissionConflict}
           />
         ))}
         <NetworkApprovals agentId={agentId} onContentChange={setNetworkContent} />

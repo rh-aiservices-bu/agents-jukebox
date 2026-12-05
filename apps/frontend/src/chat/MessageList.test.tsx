@@ -1,6 +1,7 @@
 import type { NetworkRequest, NetworkRequestsResponse } from '@agents-jukebox/shared';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ADVISOR_APPROVED_NOTE } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
 import { stubApi } from '../test/api';
 import { makeAuthValue, makeNetworkRequest } from '../test/fixtures';
@@ -11,6 +12,7 @@ const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 const SESSION_ID = '22222222-2222-4222-8222-222222222222';
 const LIST_PATH = `/api/agents/${AGENT_ID}/network-requests`;
 const APPROVE_PATH = `${LIST_PATH}/allow_github_com_443/approve`;
+const REJECT_PATH = `${LIST_PATH}/allow_github_com_443/reject`;
 
 const EMPTY_REQUESTS: NetworkRequestsResponse = {
   requests: [],
@@ -159,7 +161,7 @@ describe('MessageList', () => {
 
   it('re-announces a repeated final agent reply with the same text', () => {
     const answer: ChatItem = { ...AGENT_MESSAGE, authorName: 'Build', text: 'Same answer' };
-    const { rerender } = render(<MessageList items={[USER_MESSAGE, answer]} turnRunning={false} agentId="a1" sessionId="s1" />);
+    const { rerender } = renderList([USER_MESSAGE, answer]);
     const status = screen.getByRole('status', { name: 'Agent messages' });
     const firstAnnouncement = status.textContent;
     expect(firstAnnouncement).toBe('Build, message 1: Same answer');
@@ -168,8 +170,8 @@ describe('MessageList', () => {
       <MessageList
         items={[USER_MESSAGE, answer, { ...answer, key: 'message:5' }]}
         turnRunning={false}
-        agentId="a1"
-        sessionId="s1"
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
       />,
     );
     expect(status.textContent).toBe('Build, message 2: Same answer');
@@ -235,6 +237,7 @@ describe('MessageList', () => {
             ruleName: request.ruleName,
             blockedByPolicy: false,
             blockedHosts: [],
+            origin: 'denial',
           },
         },
       },
@@ -292,6 +295,7 @@ describe('MessageList', () => {
             ruleName: request.ruleName,
             blockedByPolicy: true,
             blockedHosts: ['github.com'],
+            origin: 'denial',
           },
         },
       },
@@ -313,5 +317,118 @@ describe('MessageList', () => {
     expect(screen.queryByText('Network access request: github.com:443')).not.toBeInTheDocument();
     // The notice itself is content: no empty state next to it.
     await waitFor(() => expect(screen.queryByText('No messages yet')).not.toBeInTheDocument());
+  });
+
+  it('approving a ceiling-blocked advisor proposal says recorded, never that the rule is live', async () => {
+    // The acceptance reproduction: the advisor-origin row is ceiling-blocked
+    // too, so a blocked-only branch would falsely say the rule went live.
+    const request = makeNetworkRequest({ origin: 'advisor' });
+    stubApi({
+      [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([request]) },
+      [`POST ${APPROVE_PATH}`]: {
+        status: 200,
+        body: {
+          ...EMPTY_REQUESTS,
+          decision: 'approved',
+          policyVersion: '3',
+          policyHash: 'h',
+          decided: {
+            chunkId: request.chunkId,
+            ruleName: request.ruleName,
+            blockedByPolicy: true,
+            blockedHosts: ['github.com'],
+            origin: 'advisor',
+          },
+        },
+      },
+    });
+    render(
+      <AuthContext.Provider value={makeAuthValue({ isAdmin: true })}>
+        <MessageList items={[]} turnRunning={false} agentId={AGENT_ID} sessionId={SESSION_ID} />
+      </AuthContext.Provider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(await screen.findByText(ADVISOR_APPROVED_NOTE)).toBeInTheDocument();
+    expect(screen.queryByText(/the rule is live now/)).not.toBeInTheDocument();
+  });
+
+  it('a non-blocked advisor approval still says recorded, never live', async () => {
+    const request = makeNetworkRequest({
+      origin: 'advisor',
+      blockedByPolicy: false,
+      blockedHosts: [],
+    });
+    stubApi({
+      [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([request]) },
+      [`POST ${APPROVE_PATH}`]: {
+        status: 200,
+        body: {
+          ...EMPTY_REQUESTS,
+          decision: 'approved',
+          policyVersion: '3',
+          policyHash: 'h',
+          decided: {
+            chunkId: request.chunkId,
+            ruleName: request.ruleName,
+            blockedByPolicy: false,
+            blockedHosts: [],
+            origin: 'advisor',
+          },
+        },
+      },
+    });
+    render(
+      <MessageList items={[]} turnRunning={false} agentId={AGENT_ID} sessionId={SESSION_ID} />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(await screen.findByText(ADVISOR_APPROVED_NOTE)).toBeInTheDocument();
+  });
+
+  it('Reject posts to the reject route and removes the row', async () => {
+    const request = makeNetworkRequest();
+    const mock = stubApi({
+      [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([request]) },
+      [`POST ${REJECT_PATH}`]: {
+        status: 200,
+        body: {
+          ...EMPTY_REQUESTS,
+          decision: 'rejected',
+          policyVersion: null,
+          policyHash: null,
+          decided: {
+            chunkId: request.chunkId,
+            ruleName: request.ruleName,
+            blockedByPolicy: true,
+            blockedHosts: ['github.com'],
+            origin: 'denial',
+          },
+        },
+      },
+    });
+    render(
+      <MessageList
+        items={[USER_MESSAGE]}
+        turnRunning={false}
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+      />,
+    );
+
+    await screen.findByText('Network access request: github.com:443');
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    await waitFor(() =>
+      expect(mock.mock.calls.some(([input]) => String(input) === REJECT_PATH)).toBe(true),
+    );
+    const rejectCalls = mock.mock.calls.filter(([input]) => String(input) === REJECT_PATH);
+    expect(rejectCalls).toHaveLength(1);
+    // The chat's inline Reject is reason-less (the Configuration tab owns the
+    // reason modal).
+    expect(JSON.parse(String(rejectCalls[0]?.[1]?.body))).toEqual({});
+    // The adopted decision response removes the row without a refetch.
+    await waitFor(() =>
+      expect(screen.queryByText('Network access request: github.com:443')).not.toBeInTheDocument(),
+    );
   });
 });

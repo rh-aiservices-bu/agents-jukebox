@@ -335,6 +335,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
         requestId,
         option: parsed.value.decision,
         decidedBy: req.user.sub,
+        decidedByName: req.user.username,
       });
       if (!result.ok) {
         return reply.code(result.status).send(result.body);

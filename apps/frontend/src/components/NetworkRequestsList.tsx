@@ -58,7 +58,7 @@ import { useNetworkRequests } from '../lib/useNetworkRequests';
 import {
   ApproveAction,
   endpointText,
-  PolicyCeilingNote,
+  NetworkDecisionNote,
   unsupportedText,
 } from './networkRequestView';
 
@@ -160,7 +160,7 @@ export function NetworkRequestsList({ agentId, admin }: NetworkRequestsListProps
           {APPLY_NOTE_COPY[applyNote]}
         </Alert>
       )}
-      {policyNote !== undefined && <PolicyCeilingNote note={policyNote} />}
+      {policyNote !== undefined && <NetworkDecisionNote note={policyNote} />}
       {loadError !== undefined && (
         <Alert variant="danger" isInline isLiveRegion title={loadError} />
       )}

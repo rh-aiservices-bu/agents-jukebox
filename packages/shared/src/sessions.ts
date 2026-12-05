@@ -81,6 +81,10 @@ export interface SessionPermissionEvent extends SessionEventBase {
     options?: PermissionOption[];
     decision?: PermissionOption;
     decidedBy?: string;
+    /** The deciding user's display name from the authenticated session.
+     *  Absent on events stored before #360's fix, where consumers fall back
+     *  to `decidedBy` (the subject). */
+    decidedByName?: string;
     description?: string;
   };
 }
@@ -242,6 +246,7 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
           (Array.isArray(payload.options) && payload.options.every(isPermissionOption))) &&
         (payload.decision === undefined || isPermissionOption(payload.decision)) &&
         isOptionalString(payload.decidedBy) &&
+        isOptionalString(payload.decidedByName) &&
         isOptionalString(payload.description)
       );
     case 'status':

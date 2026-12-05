@@ -17,6 +17,7 @@ import { stubApi } from '../test/api';
 import { makeNetworkRequest } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
 import { NetworkRequestsList } from './NetworkRequestsList';
+import { ADVISOR_APPROVED_NOTE } from './networkRequestView';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
 const LIST_PATH = `/api/agents/${AGENT_ID}/network-requests`;
@@ -66,6 +67,7 @@ function decided(over: Partial<NetworkRequestDecided> = {}): NetworkRequestDecid
     ruleName: 'allow_github_com_443',
     blockedByPolicy: false,
     blockedHosts: [],
+    origin: 'denial',
     ...over,
   };
 }
@@ -605,6 +607,30 @@ describe('NetworkRequestsList', () => {
         'The request was approved and the rule is live now; the administrator\u2019s policy does not admit github.com, so the next configuration change or recreate will close them again until the ceiling admits them.',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('an advisor approval shows the recorded-not-effective note, never live', async () => {
+    stubApi({
+      [`GET ${LIST_PATH}`]: {
+        status: 200,
+        body: pendingResponse([
+          flaggedRequest({ origin: 'advisor', blockedByPolicy: false, blockedHosts: [] }),
+        ]),
+      },
+      [`POST ${APPROVE_PATH}`]: {
+        status: 200,
+        body: pendingResponse([], {
+          decision: 'approved',
+          policyVersion: '3',
+          policyHash: 'abc123',
+          decided: decided({ origin: 'advisor' }),
+        }),
+      },
+    });
+    renderWithProviders(<NetworkRequestsList agentId={AGENT_ID} admin={true} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(await screen.findByText(ADVISOR_APPROVED_NOTE)).toBeInTheDocument();
+    expect(screen.queryByText(/the rule is live now/)).not.toBeInTheDocument();
   });
 
   it('the ceiling note is cleared by a later plain decision', async () => {
