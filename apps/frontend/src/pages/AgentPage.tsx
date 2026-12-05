@@ -332,7 +332,7 @@ export function AgentPage() {
   // beyond the #183 cap) earns exactly one re-read of the detail, and a
   // `name`/`role` that drifted from the loaded detail earns one too. These
   // are primitives on purpose: every poll rebuilds `agents`, so an
-  // identity-keyed effect would refetch every 5 s (plan decision 6).
+  // identity-keyed effect would refetch every poll (plan decision 6).
   const storeLoaded = !storeLoading && storeError === undefined;
   const idMissing = storeLoaded && storeSummary === undefined;
   const storeName = storeSummary?.name;

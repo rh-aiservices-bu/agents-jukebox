@@ -823,7 +823,7 @@ describe('AgentPage presence (#203)', () => {
 
 // #187 — the polling store is the authority on existence and name/role: an
 // agent deleted (or a share revoked) must not keep rendering a usable page.
-// One detail re-read per store transition, never one per 5 s poll.
+// One detail re-read per store transition, never one per poll.
 describe('AgentPage store truth (#187)', () => {
   const detailGets = (calls: ReadonlyArray<readonly unknown[]>, id: string) =>
     calls.filter(([url]) => String(url) === `/api/agents/${id}`).length;
