@@ -372,4 +372,38 @@ describeWithDatabase('session stores (integration, #351)', () => {
       expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
     });
   });
+
+  it('a duplicate command_ack flips delivered_at once; a second ack and a wrong agent are no-ops (#355)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      const row = await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'ack me' },
+        createdBy: 'alice',
+      });
+      const deliveredAt = async (): Promise<Date | null> => {
+        const result = await pool.query<{ delivered_at: Date | null }>(
+          'SELECT delivered_at FROM session_outbox WHERE id = $1',
+          [row.id],
+        );
+        return result.rows[0]?.delivered_at ?? null;
+      };
+      expect(await deliveredAt()).toBeNull();
+
+      // The channel scopes an ack by agent: a foreign agent's ack cannot
+      // suppress this agent's queued command.
+      await expect(markOutboxDelivered(pool, row.id, randomUUID())).resolves.toBe(false);
+      expect(await deliveredAt()).toBeNull();
+
+      // The first ack flips the timestamp; replaying it (a reconnect)
+      // changes nothing, so `delivered_at` is written exactly once.
+      await expect(markOutboxDelivered(pool, row.id, agentId)).resolves.toBe(true);
+      const first = await deliveredAt();
+      expect(first).not.toBeNull();
+      await expect(markOutboxDelivered(pool, row.id, agentId)).resolves.toBe(false);
+      expect(await deliveredAt()).toEqual(first);
+      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+    });
+  });
 });

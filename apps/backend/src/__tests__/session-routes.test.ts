@@ -449,6 +449,23 @@ describe('#355 session API authorization', () => {
       expect(admin.statusCode).toBe(403);
       expectError(admin.json(), 'admin_metadata_only');
 
+      // The admin gate runs BEFORE the session lookup: an unknown or foreign
+      // id still answers 403, never 404 (no session-id enumeration).
+      const foreign = (await owner({ method: 'POST', url: sessionsUrl(f.agentB.id) })).json() as {
+        id: string;
+      };
+      for (const sid of [randomUUID(), foreign.id]) {
+        const probed = await withSession(
+          f.app,
+          TEST_ADMIN,
+        )({
+          method: 'GET',
+          url: sessionUrl(f.agentA.id, sid, '/events'),
+        });
+        expect(probed.statusCode).toBe(403);
+        expectError(probed.json(), 'admin_metadata_only');
+      }
+
       const stranger = await withSession(
         f.app,
         STRANGER,
@@ -495,6 +512,20 @@ describe('#355 session API authorization', () => {
       });
       expect(admin.statusCode).toBe(403);
       expectError(admin.json(), 'admin_metadata_only');
+
+      // The admin gate runs BEFORE the session lookup: an unknown or foreign
+      // id still answers 403, never 404 (no session-id enumeration).
+      for (const sid of [randomUUID(), foreignId]) {
+        const probed = await withSession(
+          f.app,
+          TEST_ADMIN,
+        )({
+          method: 'GET',
+          url: sessionUrl(f.agentA.id, sid, '/stream'),
+        });
+        expect(probed.statusCode).toBe(403);
+        expectError(probed.json(), 'admin_metadata_only');
+      }
 
       const stranger = await withSession(
         f.app,

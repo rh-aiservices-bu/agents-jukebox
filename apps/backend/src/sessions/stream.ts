@@ -34,8 +34,9 @@ export const SESSION_STREAM_HEADERS = {
   'x-accel-buffering': 'no',
 } as const;
 
-/** Pending-frame bytes a client may fall behind by before the stream is
- *  destroyed; the client resumes from `Last-Event-ID`. */
+/** Bytes a client may fall behind by — in the emit queue or in the
+ *  pre-backlog live buffer — before the stream is destroyed; the client
+ *  resumes from `Last-Event-ID`. */
 const PENDING_BYTES_MAX = 1_048_576;
 const BACKLOG_PAGE_SIZE_DEFAULT = 500;
 
@@ -81,6 +82,7 @@ interface StreamEntry {
   lastSeq: number;
   backlogDone: boolean;
   buffered: SessionEvent[];
+  bufferedBytes: number;
   queue: string[];
   pendingBytes: number;
   pumping: boolean;
@@ -122,6 +124,8 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
   function teardown(entry: StreamEntry): void {
     if (entry.closed) return;
     entry.closed = true;
+    entry.buffered.length = 0;
+    entry.bufferedBytes = 0;
     entry.queue.length = 0;
     entry.pendingBytes = 0;
     release(entry);
@@ -142,6 +146,8 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
   function close(entry: StreamEntry, reason: 'revoked' | 'shutdown'): void {
     if (entry.closed) return;
     entry.closed = true;
+    entry.buffered.length = 0;
+    entry.bufferedBytes = 0;
     entry.queue.length = 0;
     entry.pendingBytes = 0;
     release(entry);
@@ -214,6 +220,19 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
     void pump(entry);
   }
 
+  /** A live event that commits while the backlog is still being paged in.
+   *  Bounded by the same byte cap as the emit queue: a producer that floods
+   *  this window closes the stream (the client resumes from `Last-Event-ID`)
+   *  instead of growing the buffer without limit. */
+  function bufferLive(entry: StreamEntry, event: SessionEvent): void {
+    entry.bufferedBytes += Buffer.byteLength(JSON.stringify(event), 'utf8');
+    if (entry.bufferedBytes > PENDING_BYTES_MAX) {
+      destroy(entry);
+      return;
+    }
+    entry.buffered.push(event);
+  }
+
   function emit(entry: StreamEntry, event: SessionEvent): void {
     if (entry.closed) return;
     // Dedupe by seq only: a live event that also appeared in a backlog page
@@ -261,6 +280,7 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
         lastSeq: input.after,
         backlogDone: false,
         buffered: [],
+        bufferedBytes: 0,
         queue: [],
         pendingBytes: 0,
         pumping: false,
@@ -300,7 +320,7 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       entry.unsubscribe = deps.bus.subscribe(sessionId, (event) => {
         if (entry.closed) return;
         if (!entry.backlogDone) {
-          entry.buffered.push(event);
+          bufferLive(entry, event);
           return;
         }
         emit(entry, event);
@@ -332,6 +352,7 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       entry.backlogDone = true;
       entry.buffered.sort((a, b) => a.seq - b.seq);
       const buffered = entry.buffered.splice(0);
+      entry.bufferedBytes = 0;
       for (const event of buffered) emit(entry, event);
       return { ok: true };
     },

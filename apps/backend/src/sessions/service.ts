@@ -31,6 +31,7 @@ import {
 import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
 import type { EnqueueOutboxInput, OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
+import type { SessionBus } from './bus.js';
 import type { ChannelRegistry } from './registry.js';
 
 /** Console session ids are UUIDs; a malformed one is normalized to
@@ -184,7 +185,7 @@ export interface SessionService {
 
 export function createSessionService(deps: {
   stores: SessionApiStores;
-  bus: Pick<{ publish(sessionId: string, event: SessionEvent): void }, 'publish'>;
+  bus: SessionBus;
   channels: Pick<ChannelRegistry, 'has' | 'send'>;
   statusOf(agent: Agent): Promise<AgentStatus>;
   log: Pick<FastifyBaseLogger, 'warn'>;
@@ -194,20 +195,15 @@ export function createSessionService(deps: {
   /** Delivers a committed command when a channel is live. A failure here is
    *  never a request failure: the row stays undelivered and #353's reconnect
    *  flush replays it, the host de-duplicating by command id. */
-  function flushCommand(
-    agentId: string,
-    command: { id: string; payload: SessionCommand },
-  ): boolean {
-    if (!channels.has(agentId)) return false;
+  function flushCommand(agentId: string, command: { id: string; payload: SessionCommand }): void {
+    if (!channels.has(agentId)) return;
     try {
       channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
-      return true;
     } catch (err) {
       log.warn(
         { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
         'session command flush failed',
       );
-      return false;
     }
   }
 

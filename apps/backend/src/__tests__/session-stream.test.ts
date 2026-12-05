@@ -7,6 +7,7 @@
 // The routes' refusals are also unit-tested in `session-routes.test.ts`; here
 // every assertion is on bytes a real HTTP client received.
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { get, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
@@ -17,7 +18,7 @@ import {
   type SessionEvent,
   type SessionEventDraft,
 } from '@agents-jukebox/shared';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
@@ -26,6 +27,7 @@ import { buildLoggerOptions } from '../logging.js';
 import {
   type ChannelRegistry,
   createSessionBus,
+  createSessionStreams,
   type SessionBus,
   type SessionStreamLimits,
 } from '../sessions/index.js';
@@ -701,5 +703,150 @@ describe('#355 session stream', () => {
     } finally {
       await f.close();
     }
+  });
+});
+
+// The stream's admission slots are process-wide counters, so a teardown path
+// that forgets `release()` refuses every later caller until restart. These
+// unit tests drive the two failure paths a real client cannot provoke
+// (`reply.hijack()` throwing, and a client falling more than the byte cap
+// behind) and prove the slot is reusable afterwards with `maxPerAgent: 1`.
+class FakeRaw extends EventEmitter {
+  destroyed = false;
+  writableEnded = false;
+  shouldKeepAlive = true;
+  writeHead = vi.fn();
+  flushHeaders = vi.fn();
+  write = vi.fn((_frame: string): boolean => !this.parkWrites);
+  end = vi.fn((): void => {
+    this.writableEnded = true;
+  });
+
+  /** `parkWrites` makes every `write()` return false, so the pump waits on a
+   *  drain that never comes and frames pile up in the queue. */
+  constructor(private readonly parkWrites = false) {
+    super();
+  }
+
+  destroy = (): void => {
+    this.destroyed = true;
+    this.emit('close');
+  };
+}
+
+function fakeReply(raw: FakeRaw): FastifyReply {
+  return { hijack() {}, raw } as unknown as FastifyReply;
+}
+
+const UNIT_AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+const UNIT_PRINCIPAL = { sub: OWNER.sub, groups: [], admin: false };
+
+function openInput(raw: FastifyReply) {
+  return {
+    req: {} as never,
+    reply: raw,
+    agentId: UNIT_AGENT_ID,
+    sessionId: randomUUID(),
+    principal: UNIT_PRINCIPAL,
+    after: 0,
+  };
+}
+
+describe('#355 session stream teardown bounds (unit)', () => {
+  it('a hijack failure destroys the reply and releases the admission slot', async () => {
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus: createSessionBus(),
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+    });
+    const destroy = vi.fn();
+    const failedReply = {
+      hijack() {
+        throw new Error('reply already sent');
+      },
+      raw: { destroy },
+    } as unknown as FastifyReply;
+
+    await expect(streams.open(openInput(failedReply))).resolves.toEqual({ ok: true });
+    expect(destroy).toHaveBeenCalledTimes(1);
+
+    // maxPerAgent is 1: a leaked first slot would answer 429 here.
+    const raw = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(raw)))).resolves.toEqual({ ok: true });
+    streams.closeAll('shutdown');
+    expect(raw.writableEnded).toBe(true);
+  });
+
+  it('a client more than the byte cap behind is destroyed and its slot released', async () => {
+    const bus = createSessionBus();
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus,
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+    });
+    const raw = new FakeRaw(true);
+    const input = openInput(fakeReply(raw));
+    await expect(streams.open(input)).resolves.toEqual({ ok: true });
+
+    // The first frame parks the pump; every later frame only grows the queue.
+    const text = 'x'.repeat(64 * 1024);
+    for (let seq = 1; seq <= 32 && !raw.destroyed; seq += 1) {
+      bus.publish(input.sessionId, liveEvent(input.sessionId, seq, text));
+    }
+    expect(raw.destroyed).toBe(true);
+
+    const reopened = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(reopened)))).resolves.toEqual({ ok: true });
+    streams.closeAll('shutdown');
+  });
+
+  it('a pre-backlog flood above the byte cap closes the stream instead of buffering forever', async () => {
+    const listeners = new Set<(event: SessionEvent) => void>();
+    const bus: SessionBus = {
+      publish(_sessionId, event) {
+        for (const listener of [...listeners]) listener(event);
+      },
+      subscribe(_sessionId, listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+    const gate = deferred();
+    let firstRead = true;
+    const streams = createSessionStreams({
+      listEvents: async () => {
+        if (firstRead) {
+          firstRead = false;
+          await gate.promise;
+        }
+        return [];
+      },
+      bus,
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+    });
+    const raw = new FakeRaw();
+    const input = openInput(fakeReply(raw));
+    const opening = streams.open(input);
+    // `open()` has already subscribed before it awaits the backlog read.
+    expect(listeners.size).toBe(1);
+
+    const text = 'x'.repeat(64 * 1024);
+    for (let seq = 1; seq <= 32 && !raw.destroyed; seq += 1) {
+      bus.publish(input.sessionId, liveEvent(input.sessionId, seq, text));
+    }
+    expect(raw.destroyed).toBe(true);
+    expect(listeners.size).toBe(0);
+
+    gate.resolve();
+    await expect(opening).resolves.toEqual({ ok: true });
+
+    const reopened = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(reopened)))).resolves.toEqual({ ok: true });
+    streams.closeAll('shutdown');
   });
 });
