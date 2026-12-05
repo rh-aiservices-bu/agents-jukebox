@@ -281,12 +281,18 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
   // The agent a create call was issued for; a completion that lands after a
   // navigation must not write state for the new agent.
   const agentIdRef = useRef(agentId);
+  // The create request identity: A→B→A lets a late A1 land after A2 and the
+  // agent-only guard cannot tell them apart, so only the newest request may
+  // write the session state.
+  const createRequestRef = useRef(0);
 
   // Reset the per-agent create state when the id changes (the AgentPage
   // reset-block pattern). The tagged `created` value also keeps the stale
-  // pair out of the render that precedes this effect.
+  // pair out of the render that precedes this effect, and bumping the request
+  // counter drops every request issued before the navigation.
   useEffect(() => {
     agentIdRef.current = agentId;
+    createRequestRef.current += 1;
     setCreated(undefined);
     setCreating(false);
     setCreateError(null);
@@ -298,19 +304,20 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
 
   const create = async (): Promise<void> => {
     const forAgent = agentId;
+    const request = ++createRequestRef.current;
     setCreating(true);
     setCreateError(null);
     try {
       const summary = await createSession(forAgent);
-      if (agentIdRef.current === forAgent) {
+      if (createRequestRef.current === request && agentIdRef.current === forAgent) {
         setCreated({ agentId: forAgent, sessionId: summary.id });
       }
     } catch (err) {
-      if (agentIdRef.current === forAgent) {
+      if (createRequestRef.current === request && agentIdRef.current === forAgent) {
         setCreateError(mapSessionError(err));
       }
     } finally {
-      if (agentIdRef.current === forAgent) {
+      if (createRequestRef.current === request && agentIdRef.current === forAgent) {
         setCreating(false);
       }
     }
