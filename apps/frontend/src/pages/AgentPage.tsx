@@ -203,22 +203,24 @@ export function AgentPage() {
   }, [liveStatus]);
 
   // #361 — fetch the enabled catalog once per harness key and hide the Chat
-  // tab when its row does not declare chat (no interface entry -> hidden; a
-  // failed fetch keeps the fail-open default).
+  // tab when its row does not declare chat. Fail-open on every transition:
+  // a null key (loading/not-found view), a missing row and a failed fetch all
+  // keep the tab, so a previous harness's `false` can never leak onto the
+  // next agent.
   useEffect(() => {
     if (harnessKey === null) {
+      setChatDeclared(true);
       return;
     }
     let cancelled = false;
+    setChatDeclared(true);
     void listEnabledHarnesses()
       .then((rows) => {
         if (cancelled) {
           return;
         }
         const row = rows.find((r) => r.key === harnessKey);
-        if (row !== undefined) {
-          setChatDeclared(isChatDeclared(row));
-        }
+        setChatDeclared(row === undefined ? true : isChatDeclared(row));
       })
       .catch(() => {
         // fail-open: Chat's own errors are the surface

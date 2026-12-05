@@ -353,10 +353,12 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       state.events += 1;
       deps.publish?.({ ...draft, seq: appended.seq } as SessionEvent);
       // #361 — the session presence tier: a stored `status` event is the only
-      // writer (never the payload's detail/commandId). Best-effort: a failed
-      // presence write must not fail the channel.
+      // writer (never the payload's detail/commandId). Awaited inside the
+      // frame queue so a write still in flight at disconnect finishes before
+      // the close-path clear (security review LOW); a failed write is logged
+      // and never fails the channel.
       if (draft.type === 'status') {
-        void deps
+        await deps
           .upsertSession(agentId, {
             state: draft.payload.state,
             kind:
@@ -488,10 +490,15 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       clearInterval(pingTimer);
       // #361 — the session tier's lifetime is the connection. Only the socket
       // that was still the registered one may clear it: a replaced socket's
-      // close must not clear its successor's tier.
+      // close must not clear its successor's tier. Chained onto the frame
+      // queue (prior errors swallowed) so an in-flight status write always
+      // lands before the clear — otherwise it could resurrect the tier.
       if (registry.remove(agentId, ws)) {
-        void deps
-          .clearSession(agentId)
+        queue = queue
+          .catch(() => undefined)
+          .then(async () => {
+            await deps.clearSession(agentId);
+          })
           .catch((err: unknown) =>
             deps.log.warn(
               { agentId, code: (err as NodeJS.ErrnoException).code ?? null },

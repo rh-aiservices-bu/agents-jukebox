@@ -583,6 +583,48 @@ describe('session presence tier (#361, M24 24.3)', () => {
     await vi.waitFor(() => expect(cleared).toEqual([fixture?.agentA.agent.id]));
   });
 
+  it('the close clear waits for an in-flight status write (queue ordering)', async () => {
+    const order: string[] = [];
+    // The backend lib target predates Promise.withResolvers (ES2024), so the
+    // deferred is manual; the test only gates a promise.
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    fixture = await createFixture({
+      upsertSession: async () => {
+        order.push('write');
+        await gate;
+      },
+      clearSession: async () => {
+        order.push('clear');
+      },
+    });
+    const session = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000004');
+    fixture.sessions.set(session.id, session);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    socket.send(hello(fixture.agentA.agent.id));
+    await nextMessage(socket); // resume ack
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: session.id,
+          hostEventId: 'presence-order-1',
+          at: '2026-12-04T00:00:01.000Z',
+          type: 'status',
+          payload: { state: 'working' },
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(order).toEqual(['write']));
+    socket.close();
+    // The clear is chained behind the gated write, so it cannot run yet.
+    expect(order).toEqual(['write']);
+    openGate();
+    await vi.waitFor(() => expect(order).toEqual(['write', 'clear']));
+  });
+
   it('a replaced socket close does not clear its successor', async () => {
     const cleared: string[] = [];
     fixture = await createFixture({

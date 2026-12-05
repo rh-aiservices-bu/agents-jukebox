@@ -450,6 +450,41 @@ describe('AgentPage', () => {
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
   });
 
+  it('a missing catalog row for the next harness keeps Chat fail-open (#361)', async () => {
+    // A genuinely different harness: the shared fixture is also `ompbox`.
+    const ccboxAgent = { ...AGENT_SHARED, harness: 'ccbox' };
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: ccboxAgent },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [makeHarnessEntry({ key: 'ompbox', interfaces: ['terminal'] })],
+        },
+      }),
+    );
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate(`/agents/${AGENT_SHARED.id}`)}>
+            go-to-ccbox
+          </button>
+          <App />
+        </>
+      );
+    }
+    renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'go-to-ccbox' }));
+    await screen.findByRole('heading', { name: 'team-bot', level: 2 });
+    // ccbox has no catalog row: fail-open, not the previous harness's false.
+    expect(await screen.findByRole('tab', { name: 'Chat' })).toBeInTheDocument();
+  });
+
   // #205 — the pane's OSC 0/2 title in the Terminal tab header: rendered
   // next to the static label while running, absent before any title,
   // reset when the agent id changes, and dropped the moment the agent
