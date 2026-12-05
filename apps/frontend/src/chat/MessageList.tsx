@@ -80,14 +80,22 @@ export function MessageList({ items, turnRunning }: MessageListProps): ReactElem
   const containerRef = useRef<HTMLElement | null>(null);
   const pinnedRef = useRef(true);
 
+  // The hidden announcement leads with the reply's position and author. A
+  // live region only announces a text change, so a new final reply that
+  // repeats the previous reply's text would otherwise be silent; the ordinal
+  // makes every final agent message change the region (visible UI unchanged).
   let liveText = '';
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    if (item?.kind === 'message' && item.role === 'agent' && item.final) {
+  let liveOrdinal = 0;
+  let liveAuthor: string | undefined;
+  for (const item of items) {
+    if (item.kind === 'message' && item.role === 'agent' && item.final) {
+      liveOrdinal += 1;
       liveText = item.text;
-      break;
+      liveAuthor = item.authorName;
     }
   }
+  const announcement =
+    liveOrdinal === 0 ? '' : `${liveAuthor ?? 'Agent'}, message ${liveOrdinal}: ${liveText}`;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: autoscroll runs on every items change; the body reads refs, not the value.
   useEffect(() => {
@@ -121,7 +129,7 @@ export function MessageList({ items, turnRunning }: MessageListProps): ReactElem
         aria-label="Agent messages"
         className="pf-v6-u-screen-reader"
       >
-        {liveText}
+        {announcement}
       </div>
       {items.length === 0 ? (
         <EmptyState titleText="No messages yet" headingLevel="h3">

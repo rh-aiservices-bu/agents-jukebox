@@ -74,7 +74,7 @@ describe('MessageList', () => {
       <MessageList items={[USER_MESSAGE, AGENT_MESSAGE, AGENT_CHUNK]} turnRunning={false} />,
     );
     const status = screen.getByRole('status', { name: 'Agent messages' });
-    expect(status).toHaveTextContent(/^First answer$/);
+    expect(status).toHaveTextContent(/^Agent, message 1: First answer$/);
 
     rerender(
       <MessageList
@@ -86,7 +86,24 @@ describe('MessageList', () => {
         turnRunning={false}
       />,
     );
-    expect(status).toHaveTextContent(/^First answer$/);
+    expect(status).toHaveTextContent(/^Agent, message 1: First answer$/);
+  });
+
+  it('re-announces a repeated final agent reply with the same text', () => {
+    const answer: ChatItem = { ...AGENT_MESSAGE, authorName: 'Build', text: 'Same answer' };
+    const { rerender } = render(<MessageList items={[USER_MESSAGE, answer]} turnRunning={false} />);
+    const status = screen.getByRole('status', { name: 'Agent messages' });
+    const firstAnnouncement = status.textContent;
+    expect(firstAnnouncement).toBe('Build, message 1: Same answer');
+
+    rerender(
+      <MessageList
+        items={[USER_MESSAGE, answer, { ...answer, key: 'message:5' }]}
+        turnRunning={false}
+      />,
+    );
+    expect(status.textContent).toBe('Build, message 2: Same answer');
+    expect(status.textContent).not.toBe(firstAnnouncement);
   });
 
   it('autoscrolls while pinned and stays put after the user scrolled up', () => {
