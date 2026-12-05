@@ -33,6 +33,7 @@ import type { AgentStore } from '../agents/store.js';
 import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
 import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
+import type { InsertPermissionRequestInput } from '../db/stores/session-permission-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import {
   awaitUpgradeLookup,
@@ -41,6 +42,7 @@ import {
   type UpgradeRoute,
 } from '../upgrade.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import { permissionRequestInput } from './permissions.js';
 import { type ChannelRegistry, createChannelRegistry } from './registry.js';
 
 /** One channel per agent carries at most this many sessions on resume; the
@@ -64,6 +66,13 @@ export interface SessionStore {
 
 export interface SessionEventStore {
   append(draft: SessionEventDraft): Promise<AppendSessionEventResult>;
+  /** #356 — one transaction: the `requested` event and its permission row
+   *  commit together. Required (not optional): a miswired app is a compile
+   *  error, never a silently unrow'd approval. */
+  appendPermissionRequested(
+    draft: SessionEventDraft,
+    input: InsertPermissionRequestInput,
+  ): Promise<AppendSessionEventResult>;
 }
 
 export interface SessionOutboxStore {
@@ -86,6 +95,9 @@ export interface SessionChannelDeps {
   frameRate: number;
   upgradeRoutes: UpgradeRoute[];
   log: ChannelLog;
+  /** #356 — the deploy setting every `requested` row's `expires_at` uses
+   *  (the same value #354 composes into the sandbox as the host backstop). */
+  permissionTimeoutS: number;
   /** #355 wires the in-process event bus; absent is a no-op in #353. */
   publish?: (event: SessionEvent) => void;
   /** Test seam; production uses the module constants. */
@@ -313,7 +325,11 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         close(SESSION_CLOSE_FOREIGN, 'foreign_session');
         return;
       }
-      const appended = await deps.eventStore.append(draft);
+      const permission = permissionRequestInput(draft, agentId, deps.permissionTimeoutS);
+      const appended =
+        permission === undefined
+          ? await deps.eventStore.append(draft)
+          : await deps.eventStore.appendPermissionRequested(draft, permission);
       if (draft.type === 'lifecycle') {
         const harnessSessionId = draft.payload.harnessSessionId;
         if (

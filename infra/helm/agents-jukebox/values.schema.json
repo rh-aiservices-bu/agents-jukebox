@@ -37,6 +37,17 @@
         }
       }
     },
+    "sessions": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "permissionTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "SESSION_PERMISSION_TIMEOUT_S (#356): how long a pending session permission request may stay unanswered before the console expires it and the sandbox backstop denies (setting + 30 s). The backend loader rejects 0 and non-integers at boot; the chart schema rejects < 1 before render."
+        }
+      }
+    },
     "maasProxy": {
       "type": "object",
       "additionalProperties": true,

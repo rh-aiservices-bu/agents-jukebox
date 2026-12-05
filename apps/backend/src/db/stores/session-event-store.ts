@@ -44,11 +44,63 @@ function toEvent(row: SessionEventDbRow): SessionEvent {
   } as SessionEvent;
 }
 
+/** The append body on an ALREADY-OPEN transaction: bump `next_seq` (the row
+ *  lock serialises concurrent appends), insert the event, and on a duplicate
+ *  `hostEventId` return the stored seq without consuming the assigned
+ *  number. It must NOT BEGIN/COMMIT/ROLLBACK — #356's decision and expiry
+ *  transactions append their event under the same lock as their state row.
+ *  A duplicate inside such an outer transaction leaves the counter bump for
+ *  the caller to roll back (the permission store treats a duplicate as an
+ *  error, so its transaction never commits one). */
+export async function appendSessionEventTo(
+  client: Queryable,
+  draft: SessionEventDraft,
+): Promise<AppendSessionEventResult> {
+  const bumped = await client.query<{ seq: string | number }>(
+    `UPDATE sessions
+        SET next_seq = next_seq + 1, last_event_at = now()
+      WHERE id = $1
+      RETURNING next_seq - 1 AS seq`,
+    [draft.sessionId],
+  );
+  const assigned = bumped.rows[0];
+  if (assigned === undefined) {
+    throw new SessionNotFoundError(draft.sessionId);
+  }
+  const inserted = await client.query<{ seq: string | number }>(
+    `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
+     VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()))
+     ON CONFLICT (session_id, host_event_id) DO NOTHING
+     RETURNING seq`,
+    [
+      draft.sessionId,
+      assigned.seq,
+      draft.hostEventId,
+      draft.type,
+      JSON.stringify(draft.payload),
+      draft.at,
+    ],
+  );
+  const row = inserted.rows[0];
+  if (row !== undefined) {
+    return { seq: Number(row.seq), duplicate: false };
+  }
+  const existing = await client.query<{ seq: string | number }>(
+    'SELECT seq FROM session_events WHERE session_id = $1 AND host_event_id = $2',
+    [draft.sessionId, draft.hostEventId],
+  );
+  const stored = existing.rows[0];
+  if (stored === undefined) {
+    throw new Error('appendSessionEvent: conflict row not found');
+  }
+  return { seq: Number(stored.seq), duplicate: true };
+}
+
 /** The one transaction body. `afterInsert` runs only in the new-row branch,
- *  between the INSERT and the COMMIT — #355's prompt command rides there so
- *  the user event and the outbox row are atomic. The duplicate branch rolls
- *  the counter bump back and never calls it. */
-async function runAppend(
+ *  between the INSERT and the COMMIT — #355's prompt command and #356's
+ *  permission row ride there so the event and its side row are atomic. The
+ *  duplicate branch rolls the counter bump back and never calls it. */
+export async function appendSessionEventWithEffect(
   db: TransactionalDb,
   draft: SessionEventDraft,
   afterInsert?: (client: Queryable) => Promise<void>,
@@ -58,49 +110,14 @@ async function runAppend(
   try {
     await client.query('BEGIN');
     try {
-      const bumped = await client.query<{ seq: string | number }>(
-        `UPDATE sessions
-            SET next_seq = next_seq + 1, last_event_at = now()
-          WHERE id = $1
-          RETURNING next_seq - 1 AS seq`,
-        [draft.sessionId],
-      );
-      const assigned = bumped.rows[0];
-      if (assigned === undefined) {
-        throw new SessionNotFoundError(draft.sessionId);
-      }
-      const inserted = await client.query<{ seq: string | number }>(
-        `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
-         VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, now()))
-         ON CONFLICT (session_id, host_event_id) DO NOTHING
-         RETURNING seq`,
-        [
-          draft.sessionId,
-          assigned.seq,
-          draft.hostEventId,
-          draft.type,
-          JSON.stringify(draft.payload),
-          draft.at,
-        ],
-      );
-      const row = inserted.rows[0];
-      if (row !== undefined) {
+      const appended = await appendSessionEventTo(client, draft);
+      if (!appended.duplicate) {
         await afterInsert?.(client);
         await client.query('COMMIT');
-        return { seq: Number(row.seq), duplicate: false };
-      }
-      // The duplicate branch: read the stored seq, then discard the counter
-      // bump so the next new event takes the assigned number.
-      const existing = await client.query<{ seq: string | number }>(
-        'SELECT seq FROM session_events WHERE session_id = $1 AND host_event_id = $2',
-        [draft.sessionId, draft.hostEventId],
-      );
-      const stored = existing.rows[0];
-      if (stored === undefined) {
-        throw new Error('appendSessionEvent: conflict row not found');
+        return appended;
       }
       await client.query('ROLLBACK');
-      return { seq: Number(stored.seq), duplicate: true };
+      return appended;
     } catch (err) {
       try {
         await client.query('ROLLBACK');
@@ -118,7 +135,7 @@ export async function appendSessionEvent(
   db: TransactionalDb,
   draft: SessionEventDraft,
 ): Promise<AppendSessionEventResult> {
-  return runAppend(db, draft);
+  return appendSessionEventWithEffect(db, draft);
 }
 
 /** #355 — the user message event and its prompt command commit in one
@@ -128,7 +145,7 @@ export async function appendSessionEventWithOutbox(
   draft: SessionEventDraft,
   outbox: EnqueueOutboxInput,
 ): Promise<AppendSessionEventResult> {
-  return runAppend(db, draft, async (client) => {
+  return appendSessionEventWithEffect(db, draft, async (client) => {
     await enqueueOutbox(client, outbox);
   });
 }

@@ -1,7 +1,10 @@
 // Host wiring (#352): starts the channel, owns the harness child lazily,
 // executes the five commands, journals before sending, and owns the
-// host-side permission scope and backstop. All conversation content stays in
-// session events; logs carry ids, types, sizes and codes only (invariant 9).
+// host-side permission scope and backstop. `allow_session` is process
+// memory keyed by harness session + tool kind: it re-asks after the host
+// restarts and is never a permanent grant (the console never surfaces it as
+// "always allow"). All conversation content stays in session events; logs
+// carry ids, types, sizes and codes only (invariant 9).
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -434,17 +437,13 @@ export class SessionHost {
       }
       kinds.add(pending.toolKind);
     }
+    // No `permission_decided` event here: a console decision is recorded
+    // durably by the console's route (with `decidedBy`) and the console's
+    // sweep owns the durable `expired`, so the host must not append a second
+    // record. The auto-answered `allow_session` short-circuit in
+    // `requestPermission` emits its own event — that ask never reached the
+    // console, so it has no other record.
     pending.resolve(reply);
-    if (decision !== undefined) {
-      this.emitMany(
-        this.adapter.toEvents({
-          type: 'permission_decided',
-          sessionId: pending.sessionId,
-          requestId: pending.requestId,
-          decision,
-        }),
-      );
-    }
   }
 
   private async ensureAcp(sessionId?: string): Promise<AcpClient> {

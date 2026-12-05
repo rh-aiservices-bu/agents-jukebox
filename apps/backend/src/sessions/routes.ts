@@ -1,6 +1,7 @@
-// Session API routes (#355, M23; ADR-016, ADR-011). Six routes under
-// `/api/agents/:id` — list, create, events, stream, messages, cancel — all
-// resolved through the one `loadAgentForUser({ requireOwner: false })` gate.
+// Session API routes (#355/#356, M23; ADR-016, ADR-011). Seven routes under
+// `/api/agents/:id` — list, create, events, stream, messages, cancel and the
+// permission decision — all resolved through the one
+// `loadAgentForUser({ requireOwner: false })` gate.
 // The owner and the principals an agent is shared with may list, read
 // content, create sessions and send; administrators see metadata only (the
 // list), and every content or write route answers `403 admin_metadata_only`.
@@ -13,8 +14,9 @@
 // pattern is noted there and not built. The SSE GET is a safe method, so the
 // gate's Origin rule does not apply to it and it performs no writes.
 //
-// Audit (ADR-015): create/message/cancel each emit exactly one event; the
-// lines carry ids, the seq and the text's byte length — never the text.
+// Audit (ADR-015): create/message/cancel/permission each emit exactly one
+// event; the lines carry ids, the seq, the text's byte length and the chosen
+// option — never the text or the request's description.
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -28,6 +30,13 @@ import {
 import { parseListLimit } from '../agents/validation.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { SessionBus } from './bus.js';
+import {
+  createPermissionDecision,
+  PERMISSION_REQUEST_ID_MAX_LENGTH,
+  PERMISSION_REQUEST_NOT_FOUND,
+  parsePermissionDecisionBody,
+  type SessionPermissionStore,
+} from './permissions.js';
 import type { ChannelRegistry } from './registry.js';
 import {
   createSessionService,
@@ -48,6 +57,8 @@ export interface SessionRouteDeps {
   bus: SessionBus;
   channels: Pick<ChannelRegistry, 'has' | 'send'>;
   streams: SessionStreams;
+  /** #356 — the permission state row's bound store (decision route). */
+  permissions: SessionPermissionStore;
 }
 
 const session500 = routeErrorHandlerFor('session', INVALID_BODY);
@@ -74,6 +85,12 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     bus: deps.bus,
     channels: deps.channels,
     statusOf: deps.statusOf,
+    log: app.log,
+  });
+  const permissions = createPermissionDecision({
+    stores: deps.permissions,
+    bus: deps.bus,
+    channels: deps.channels,
     log: app.log,
   });
 
@@ -274,6 +291,65 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
         sessionId: req.params.sid,
       });
       return reply.code(202).send({ sessionId: req.params.sid });
+    },
+  );
+
+  // 7. Decide a pending permission request — owner/shared only (D-F: an
+  //    administrator who is not the owner gets `403 admin_metadata_only`;
+  //    a decision requires reading what the harness asked, which the content
+  //    routes already refuse admins). One accepted decision → one `decided`
+  //    event, one `permission_decision` command, one audit line; the commit
+  //    is the durable fact, so the answer is always `200` (delivery rides
+  //    the outbox id and does not gate the status).
+  app.post<{ Params: { id: string; sid: string; requestId: string }; Body: unknown }>(
+    '/api/agents/:id/sessions/:sid/permissions/:requestId',
+    {
+      errorHandler: sessionRouteErrorHandler,
+      config: { rateLimit: { max: 30, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
+      const parsed = parsePermissionDecisionBody(req.body);
+      if (!parsed.ok) {
+        return reply.code(parsed.status).send(parsed.body);
+      }
+      const session = await service.get(lookup.agent.id, req.params.sid);
+      if (session === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
+      const requestId = req.params.requestId;
+      if (requestId.length === 0 || requestId.length > PERMISSION_REQUEST_ID_MAX_LENGTH) {
+        // Never reaches SQL. The empty case is unreachable through Fastify;
+        // the bound keeps an opaque host id out of the statement.
+        return reply.code(404).send(PERMISSION_REQUEST_NOT_FOUND);
+      }
+      const result = await permissions.decide({
+        agentId: lookup.agent.id,
+        sessionId: req.params.sid,
+        requestId,
+        option: parsed.value.decision,
+        decidedBy: req.user.sub,
+      });
+      if (!result.ok) {
+        return reply.code(result.status).send(result.body);
+      }
+      auditWrite(req, AUDIT_EVENTS.sessionPermission, {
+        agentId: lookup.agent.id,
+        sessionId: req.params.sid,
+        requestId,
+        option: parsed.value.decision,
+      });
+      return reply.code(200).send({
+        requestId,
+        option: parsed.value.decision,
+        seq: result.value.seq,
+      });
     },
   );
 

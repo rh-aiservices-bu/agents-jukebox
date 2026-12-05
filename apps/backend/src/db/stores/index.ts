@@ -130,6 +130,8 @@ export {
 export {
   type AppendSessionEventResult,
   appendSessionEvent,
+  appendSessionEventTo,
+  appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   countSessionEvents,
   listSessionEvents,
@@ -142,6 +144,18 @@ export {
   markOutboxDelivered,
   type OutboxRow,
 } from './session-outbox-store.js';
+export {
+  type DecidePermissionInput,
+  type DecidePermissionOutcome,
+  decidePermissionRequest,
+  type ExpiredPermission,
+  expireDuePermissionRequests,
+  type InsertPermissionRequestInput,
+  insertPermissionRequest,
+  PERMISSION_SWEEP_BATCH,
+  PERMISSION_SWEEPER_PRINCIPAL,
+  type PermissionRequestRow,
+} from './session-permission-store.js';
 export {
   bindHarnessSession,
   createSession,

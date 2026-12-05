@@ -446,10 +446,11 @@ when the page is empty — pass it back as `after` to continue.
 | `GET /api/agents/:id/sessions/:sid/stream` | Server-sent events, live | owner/shared | `200 text/event-stream` |
 | `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues `prompt` | owner/shared | `202 { sessionId, seq }` |
 | `POST /api/agents/:id/sessions/:sid/cancel` | Queues `cancel` | owner/shared | `202 { sessionId }` |
+| `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `{ decision }`; decides a pending approval | owner/shared | `200 { requestId, option, seq }` |
 
 Rate limits (per caller `sub`, 60 s buckets, the shared `rate_limited`
 body and `retry-after` header): create 10/min, message 30/min, cancel
-30/min. The three GETs are unlimited.
+30/min, permission decision 30/min. The three GETs are unlimited.
 
 Create (`POST /sessions`): the body is optional; `{ title? }` accepts a
 string title of at most 200 characters. An absent/`null` body, `{}` and
@@ -475,6 +476,29 @@ on the in-process bus before the `202` reaches the caller.
 Cancel (`POST …/cancel`): the same `404`/`409` legs as message
 (`409 session_ended`, `409 agent_not_running`, `502
 agent_runtime_failed`); queues one `cancel` command.
+
+Permission decision (`POST …/permissions/:requestId`): the body
+`{ decision }` is required and is one of `allow_once`, `allow_session` or
+`deny` — anything else, or an option the harness did not offer for this
+request (the row stores the offered set exactly as the host reported it),
+is `400 invalid_decision` with no state change. The session must belong
+to the agent (`404 session_not_found`); an unknown request id and another
+session's request id are the same `404 permission_request_not_found`
+body. A request already decided or expired is `409
+permission_already_decided` (the first decision wins, applied with one
+conditional update). An administrator who is not the owner answers `403
+admin_metadata_only` (D-F — deciding requires reading what the harness
+asked, which the content routes already refuse admins); a stranger is the
+agent gate's `404 agent_not_found`; an unauthenticated call is `401`.
+Exactly one `decided` event, one `permission_decision` command and one
+`session.permission` audit line (ids + the chosen option) are committed
+per accepted decision. The response is always `200` after that commit —
+delivery is exactly-once on the outbox id and does not gate the status.
+An undecided request is expired after
+`sessions.permissionTimeoutSeconds` (default 300) and answered `deny`
+(one `expired` event, one deny command, one audit line with option
+`expired`); the sandbox's own backstop denies at the setting + 30 s.
+`allow_always` never exists.
 
 Stream (`GET …/stream`): a plain authenticated GET (the Origin rule does
 not apply — the method is safe and the stream never writes). Headers:

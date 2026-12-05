@@ -626,6 +626,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     const onShutdown = createShutdownHandler({
       app,
       presenceCollector: { stop() {} },
+      permissionSweeper: { stop() {} },
       graceMs: 500,
       exit: exitSpy,
     });

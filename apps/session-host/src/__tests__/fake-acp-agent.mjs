@@ -36,7 +36,7 @@ const PERMISSION_OPTIONS = [
   { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
 ];
 
-const permissionRequest = (sessionId) =>
+const permissionRequest = (sessionId, options = PERMISSION_OPTIONS) =>
   request('session/request_permission', {
     sessionId,
     toolCall: {
@@ -47,8 +47,14 @@ const permissionRequest = (sessionId) =>
       locations: [{ path: 'a.txt' }],
       rawInput: { content: 'secret-input' },
     },
-    options: PERMISSION_OPTIONS,
+    options,
   });
+
+/** A cancelled reply (the synthesized-deny path) has no optionId. */
+const stopReasonFrom = (reply) =>
+  reply.result?.outcome?.outcome === 'cancelled'
+    ? 'cancelled'
+    : `selected:${reply.result.outcome.optionId}`;
 
 async function onPrompt(message) {
   const sessionId = message.params.sessionId;
@@ -78,7 +84,7 @@ async function onPrompt(message) {
     case 'permission': {
       const reply = await permissionRequest(sessionId);
       return respond(message.id, {
-        stopReason: `selected:${reply.result.outcome.optionId}`,
+        stopReason: stopReasonFrom(reply),
         usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
       });
     }
@@ -91,7 +97,15 @@ async function onPrompt(message) {
     }
     case 'permission-hang': {
       const reply = await permissionRequest(sessionId);
-      return respond(message.id, { stopReason: `selected:${reply.result.outcome.optionId}` });
+      return respond(message.id, { stopReason: stopReasonFrom(reply) });
+    }
+    case 'permission-no-reject': {
+      // No reject option: the adapter synthesizes `deny` and implements it
+      // by cancelling the tool call (S19: cancel works).
+      const reply = await permissionRequest(sessionId, [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+      ]);
+      return respond(message.id, { stopReason: stopReasonFrom(reply) });
     }
     case 'fs': {
       const path = join(process.cwd(), 'written.txt');

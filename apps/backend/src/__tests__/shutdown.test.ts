@@ -137,6 +137,7 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app,
         presenceCollector: { stop: vi.fn() },
+        permissionSweeper: { stop: vi.fn() },
         graceMs: 500,
         exit: exitSpy,
       });
@@ -172,6 +173,7 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app,
         presenceCollector: { stop: vi.fn() },
+        permissionSweeper: { stop: vi.fn() },
         graceMs: 500,
         exit: exitSpy,
       });
@@ -219,6 +221,7 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app,
         presenceCollector: { stop: vi.fn() },
+        permissionSweeper: { stop: vi.fn() },
         graceMs: 500,
         exit: exitSpy,
       });
@@ -239,6 +242,7 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app,
         presenceCollector: { stop: vi.fn() },
+        permissionSweeper: { stop: vi.fn() },
         // The production race timer IS the mechanism under test: 50 ms of
         // real time, with the gated route deterministically still blocked.
         graceMs: 50,
@@ -273,6 +277,7 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app,
         presenceCollector: { stop: vi.fn() },
+        permissionSweeper: { stop: vi.fn() },
         graceMs: 500,
         exit: exitSpy,
       });
@@ -296,6 +301,7 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app,
         presenceCollector: { stop: vi.fn() },
+        permissionSweeper: { stop: vi.fn() },
         graceMs: 500,
         exit: exitSpy,
       });
@@ -314,6 +320,7 @@ describe('createShutdownHandler', () => {
     try {
       const order: string[] = [];
       const stopSpy = vi.fn(() => order.push('stop'));
+      const sweepStopSpy = vi.fn(() => order.push('sweep-stop'));
       const closeOriginal = app.close.bind(app);
       const appWithSpy = Object.assign(app, {
         close: async (): Promise<undefined> => {
@@ -326,12 +333,14 @@ describe('createShutdownHandler', () => {
       const onShutdown = createShutdownHandler({
         app: appWithSpy,
         presenceCollector: { stop: stopSpy },
+        permissionSweeper: { stop: sweepStopSpy },
         graceMs: 500,
         exit: exitSpy,
       });
       await onShutdown('SIGTERM');
       expect(stopSpy).toHaveBeenCalledTimes(1);
-      expect(order).toEqual(['stop', 'close']);
+      expect(sweepStopSpy).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['stop', 'sweep-stop', 'close']);
       expect(exitSpy).toHaveBeenCalledWith(0);
     } finally {
       await app.close();

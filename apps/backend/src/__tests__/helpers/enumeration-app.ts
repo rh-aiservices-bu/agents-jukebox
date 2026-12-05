@@ -141,6 +141,9 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
       ...sessions,
       frameRate: 100,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      // #356 — the route registers; the auth gate answers before any decide.
+      permissions: sessions.permissions,
+      permissionTimeoutS: 300,
     },
   });
 }
@@ -190,4 +193,6 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/agents/:id/sessions/:sid/stream',
   '/api/agents/:id/sessions/:sid/messages',
   '/api/agents/:id/sessions/:sid/cancel',
+  // #356 — the permission decision route.
+  '/api/agents/:id/sessions/:sid/permissions/:requestId',
 ];

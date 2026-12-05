@@ -60,6 +60,7 @@ import {
   registerSessionRoutes,
   type SessionApiStores,
   type SessionBus,
+  type SessionPermissionStore,
   type SessionStores,
   type SessionStreamLimits,
   type SessionStreams,
@@ -185,8 +186,14 @@ export interface CreateAppOptions {
   // the rest of the block: absent = no /agent-channel/ surface (DB-free
   // apps), production always wires it (index.ts).
   // #355 — `api` present = the session API/SSE routes register (production
-  // always passes it; channel-only test apps omit it). `bus`, `registry` and
-  // `streamHeartbeatMs` are test seams only; production leaves them unset.
+  // always passes it; channel-only test apps omit it). `streamHeartbeatMs` is
+  // a test seam. `bus`/`registry` may be omitted (a DB-free app builds its
+  // own); index.ts passes the process-wide instances so #356's sweeper shares
+  // them with the channel and the API.
+  // #356 — `permissions` and `permissionTimeoutS` are REQUIRED inside the
+  // block: index.ts always wires the one bound store and the one loaded
+  // setting (row `expires_at` + sweeper cadence, and the channel's requested
+  // rows), so a forgotten production wiring fails compilation.
   sessions?: SessionStores & {
     frameRate: number;
     api?: SessionApiStores;
@@ -194,6 +201,8 @@ export interface CreateAppOptions {
     bus?: SessionBus;
     registry?: ChannelRegistry;
     streamHeartbeatMs?: number;
+    permissions: SessionPermissionStore;
+    permissionTimeoutS: number;
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
@@ -586,6 +595,7 @@ export async function registerRoutes(
         bus: sessionBus,
         channels: channelRegistry,
         streams: sessionStreams,
+        permissions: options.sessions.permissions,
       });
     }
   }

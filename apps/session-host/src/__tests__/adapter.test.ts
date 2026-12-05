@@ -168,6 +168,71 @@ describe('OpenCode adapter (#352, S19 mapping)', () => {
     ).toEqual({ outcome: { outcome: 'cancelled' } });
   });
 
+  it('drops session scope when there is no one-shot option and keeps deny', () => {
+    const adapter = makeAdapter();
+    const alwaysOnly = {
+      sessionId: 's',
+      options: [
+        { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    };
+    expect(adapter.toPermissionOptions(alwaysOnly)).toEqual(['deny']);
+    expect(adapter.fromDecision(alwaysOnly, 'deny')).toEqual({
+      outcome: { outcome: 'selected', optionId: 'reject' },
+    });
+
+    const onceAndReject = {
+      sessionId: 's',
+      options: [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_always', name: 'Never', kind: 'reject_always' },
+      ],
+    };
+    expect(adapter.toPermissionOptions(onceAndReject)).toEqual(['allow_once', 'deny']);
+    expect(adapter.fromDecision(onceAndReject, 'deny')).toEqual({
+      outcome: { outcome: 'cancelled' },
+    });
+  });
+
+  it('synthesizes deny as a cancel when the harness offers no reject path', () => {
+    const adapter = makeAdapter();
+    const request = {
+      sessionId: 's',
+      options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }],
+    };
+    expect(adapter.fromDecision(request, 'deny')).toEqual({
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(adapter.toPermissionOptions(request)).toEqual(['allow_once', 'deny']);
+  });
+
+  it('never emits allow_always or an unknown kind in the requested event', () => {
+    const adapter = makeAdapter();
+    const events = adapter.toEvents({
+      type: 'permission_request',
+      sessionId: SESSION,
+      requestId: 'req-1',
+      request: {
+        sessionId: 'ses_1',
+        toolCall: { toolCallId: 'c', title: 'edit', kind: 'edit', status: 'pending' },
+        options: [
+          { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+          { optionId: 'weird', name: 'Something', kind: 'future_kind' },
+        ],
+      },
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.payload).toMatchObject({
+      requestId: 'req-1',
+      state: 'requested',
+      options: ['allow_once', 'allow_session', 'deny'],
+      description: 'edit',
+    });
+    expect(JSON.stringify(events[0]?.payload)).not.toContain('allow_always');
+  });
+
   it('ignores unknown update variants and maps user chunks to the user role', () => {
     const adapter = makeAdapter();
     expect(

@@ -93,6 +93,10 @@ export class OpenCodeAdapter implements HarnessAdapter {
         );
         return events;
       }
+      // Only the host's own auto-answered `allow_session` short-circuit uses
+      // this variant: a console decision is recorded durably by the console
+      // (with `decidedBy`), so the host must not append a second `decided`
+      // event for it (the console's sweep owns the durable `expired` too).
       case 'permission_decided': {
         const events = this.flush(message.sessionId, false);
         events.push(
@@ -107,20 +111,35 @@ export class OpenCodeAdapter implements HarnessAdapter {
     }
   }
 
+  /** S19 mapping: `once` → `allow_once`, `always` → `allow_session` (the
+   *  host-owned process-memory scope, never a permanent grant), any reject
+   *  → `deny`; unknown kinds are dropped. `allow_session` is implemented by
+   *  selecting the harness's `allow_once` option and remembering the tool
+   *  kind in the host, so it is only offered when that option exists. A
+   *  harness with no reject path gets a synthesized `deny` implemented by
+   *  cancelling the tool call (S19: cancel works). */
   toPermissionOptions(request: AcpPermissionRequest): PermissionOption[] {
     const offered = new Set<PermissionOption>();
     for (const option of request.options ?? []) {
-      if (option.kind === 'allow_once' || option.kind === 'allow_always') {
-        offered.add('allow_once');
-      } else if (option.kind === 'reject_once' || option.kind === 'reject_always') {
-        offered.add('deny');
+      switch (option.kind) {
+        case 'allow_once':
+          offered.add('allow_once');
+          break;
+        case 'allow_always':
+          offered.add('allow_session');
+          break;
+        case 'reject_once':
+        case 'reject_always':
+          offered.add('deny');
+          break;
+        default:
+          break;
       }
     }
-    if (offered.has('allow_once')) {
-      // Host-owned session scope is offered even though ACP has no such option.
-      offered.add('allow_session');
+    if (offered.has('allow_session') && !offered.has('allow_once')) {
+      offered.delete('allow_session');
     }
-    if (offered.size === 0) {
+    if (!offered.has('deny')) {
       offered.add('deny');
     }
     return PERMISSION_OPTIONS.filter((option) => offered.has(option));

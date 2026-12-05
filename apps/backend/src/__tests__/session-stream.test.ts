@@ -44,7 +44,12 @@ import {
 } from './helpers/agents.js';
 import { sessionHeaders, TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
 import { deferred } from './helpers/deferred.js';
-import { channelStubs, createMemorySessions, type MemorySessions } from './helpers/sessions.js';
+import {
+  channelStubs,
+  createMemorySessions,
+  type MemorySessions,
+  permissionsStub,
+} from './helpers/sessions.js';
 
 interface CapturedLogs {
   stream: Writable;
@@ -140,6 +145,8 @@ async function createStreamFixture(opts?: {
     sessions: {
       ...channelStubs(),
       api: memory.api,
+      permissions: permissionsStub(),
+      permissionTimeoutS: 300,
       frameRate: 100,
       bus,
       registry: fake.registry,

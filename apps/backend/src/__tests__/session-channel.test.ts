@@ -40,6 +40,7 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_PUBLIC_URL } from './helpers/auth.js';
+import { permissionsStub } from './helpers/sessions.js';
 
 const SECRET = 'channel-secret-9f8e7d6c5b4a';
 
@@ -154,6 +155,12 @@ async function createFixture(opts?: {
         events.push({ sessionId: draft.sessionId, seq: next });
         return { seq: next, duplicate: false };
       },
+      async appendPermissionRequested(draft) {
+        const next = (seq.get(draft.sessionId) ?? 0) + 1;
+        seq.set(draft.sessionId, next);
+        events.push({ sessionId: draft.sessionId, seq: next });
+        return { seq: next, duplicate: false };
+      },
     },
     outboxStore: {
       async listUndelivered(agentId, limit) {
@@ -171,6 +178,7 @@ async function createFixture(opts?: {
       },
     },
     frameRate: opts?.frameRate ?? 1000,
+    permissionTimeoutS: 300,
     upgradeRoutes: [] as UpgradeRoute[],
     log,
   };
@@ -467,6 +475,9 @@ describe('session channel endpoint', () => {
           async append() {
             throw new Error('not used');
           },
+          async appendPermissionRequested() {
+            throw new Error('not used');
+          },
         },
         outboxStore: {
           async listUndelivered() {
@@ -477,6 +488,8 @@ describe('session channel endpoint', () => {
           },
         },
         frameRate: 100,
+        permissions: permissionsStub(),
+        permissionTimeoutS: 300,
       },
     });
     await app.listen({ port: 0, host: '127.0.0.1' });
