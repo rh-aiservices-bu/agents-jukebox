@@ -53,6 +53,32 @@ describe('channel client (#352)', () => {
     client.stop();
   });
 
+  it('accepts a resume ack with an empty hostEventId (no trim, no close)', async () => {
+    const port = await startServer((socket) => {
+      socket.send(
+        JSON.stringify({ type: 'ack', sessionId: 's1', upTo: 0, hostEventId: '' }),
+      );
+    });
+    const logs = captureLogs();
+    const opened = Promise.withResolvers<void>();
+    const client = new ChannelClient({
+      url: `ws://127.0.0.1:${port}/agent-channel/a1`,
+      agentId: 'a1',
+      log: logs.log,
+      handlers: {
+        onReady: () => opened.resolve(),
+        onFrame: () => undefined,
+        onFatal: () => undefined,
+      },
+    });
+    client.start();
+    await opened.promise;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(logs.lines.filter((line) => line.code === 'channel_invalid_frame')).toHaveLength(0);
+    expect(client.connected).toBe(true);
+    client.stop();
+  });
+
   it('treats a 4410 close as a fatal protocol refusal and logs it once', async () => {
     const port = await startServer((socket) => {
       socket.close(4410, 'protocol');
