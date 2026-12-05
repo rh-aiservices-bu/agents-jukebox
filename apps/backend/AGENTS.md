@@ -195,6 +195,38 @@
   the agent id plus a snapshot of the minting principal (`sub`, groups,
   admin flag) for the upgrade's re-authorization.
 
+## Sessions
+
+- Tables and stores: `sessions` (`018`), `session_events` (`019`; the payload
+  is the only place conversation content lives), `session_outbox` (`020`;
+  delivered only on `command_ack`), `agent_channel_keys` (`021`; SHA-256
+  only) and `session_permission_requests` (`023`). Bind them once in
+  `src/sessions/index.ts` (`bindSessionStores`, `bindSessionApiStores`,
+  `bindSessionPermissionStore`); a route never opens a pool.
+- The channel (`sessions/channel.ts`) owns `/agent-channel/<agentId>` on the
+  ONE raw upgrade table (`upgrade.ts`, installed once by `registerRoutes`).
+  Hash the bearer and compare it with the key row before the handshake; one
+  live channel per agent (4414), a foreign session/agent closes 4413, frame
+  and token-bucket caps close 4411/4412. `channel-credential.ts` mints the
+  `aj-channel-<agentId>` provider (hash-only row, reused on start, rotated on
+  recreate, released by the agent DELETE and the orphan sweep).
+- Endpoint exclusivity is load-bearing (S18): the console host is a
+  `platform` network rule for the session-host binary only, emitted after the
+  ceiling and blocklist; every other rule source naming it is refused
+  (`400 console_host_reserved`) or dropped at compose. Never put the host in
+  a user rule, an approved rule or the MaaS profile.
+- The API and stream (`routes.ts`, `stream.ts`, `service.ts`, `bus.ts`,
+  `permissions.ts`): seven routes under `/api/agents/:id` through
+  `loadAgentForUser`, admin metadata-only, one `session_not_found` body; SSE
+  with `Last-Event-ID`/`after`, `seq` de-duplication and a 15 s heartbeat;
+  caps `SESSION_MAX_STREAMS_PER_AGENT`/`_USER`; revocation and the `preClose`
+  drain close every stream. Permission decisions are owner/shared only
+  (D-F), one conditional update; the sweeper owns `expired`.
+- Hard rule (invariant 9): no message text, tool input/output or file content
+  in a log line, an audit line or a non-session column — ids, types, sizes,
+  `seq` and the actor only. Each unsafe route audits exactly once
+  (`session.create|message|cancel|permission`; `audit-coverage.test.ts`).
+
 ## Ops CLI, term bootstrap, harness wiring
 
 - `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles|settings [--check]`) is a

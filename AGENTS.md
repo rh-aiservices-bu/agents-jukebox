@@ -18,7 +18,7 @@ task needs, don't guess.
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
 | [`docs/architecture/harness-image-contract.md`](docs/architecture/harness-image-contract.md) | What a harness image must guarantee the console and terminal bridge; read before changing `images/` or a harness pin |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
@@ -58,6 +58,11 @@ task needs, don't guess.
 7. Never push directly to `main` or `dev`; everything goes through PRs.
 8. Authorization is enforced in the backend for every agent operation
    (owner, shared-with, admin). The UI is never the only gate (ADR-011).
+9. Nothing from a conversation — message text, tool input/output, file
+   names or content, first-task text — appears in a log line, an audit
+   line or the database outside the session event tables. Ids, event
+   types, sizes, `seq` and the audit actor are allowed. ADR-016 records
+   the owner's 2026-12-03 acceptance of D8, without exception.
 
 ## Instructions
 
@@ -90,7 +95,8 @@ task needs, don't guess.
 - Documentation is the project's memory: update
   `docs/architecture/`, `docs/project/status.md`, `lessons.md` and ADRs
   whenever behavior or design changes; remove obsolete docs.
-- Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`) hold
+- Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`,
+  `apps/session-host/`) hold
   only that area's specifics; keep this file lean — derivable content
   moves to docs.
 - **Parallel sessions:** sessions sharing this checkout coordinate through

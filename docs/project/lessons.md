@@ -2264,3 +2264,8 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   stream survives >10 min through the Route with a 15 s `: keep-alive`;
   resuming with `?after=<seq>` continues exactly at the next seq with no
   duplicate or gap (a `Last-Event-ID` header is equivalent).
+- **One chat round trip through the API, and the preflight:** a prompt posted
+  to a session reached the harness and its answer returned as `message`
+  events (`M23-GATE-OK`) with no terminal or browser attached to the sandbox;
+  the egress preflight passed for both `/bin/bash` and `/usr/bin/bash` before
+  the network rows.

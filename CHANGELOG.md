@@ -10,6 +10,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs(sessions): the M23 session layer is documented (#358, M23) — the
+  architecture overview now carries the in-sandbox session host (ACP
+  ownership, dial-out channel, journal and replay), the `sessions/` module
+  and its stores, the 29-event audit table and the `/agent-channel/`
+  authentication and endpoint-exclusivity rules; `api.md` documents the
+  seven routes with their authorization matrix and the catalog
+  `interfaces`/`sessionCommand`/`sessionResume` fields; `deployment.md`
+  the three new values; `agent-profile.md` and `apps/backend/AGENTS.md`
+  the new workspace, hard triggers and session test matrix; `AGENTS.md`
+  gains invariant 9 (owner wording, D8) and an ADR-016 index row; the
+  harness-image contract's shifted references are corrected. Live facts
+  are the gate's; the permission rows and the console-restart row are
+  unit-tested, not live.
 - feat(sessions): hold, decide and expire permission requests (#356, M23) —
   one `POST /api/agents/:id/sessions/:sid/permissions/:requestId` route
   (`{ decision }` of `allow_once`/`allow_session`/`deny`) decides a pending

@@ -498,7 +498,10 @@ An undecided request is expired after
 `sessions.permissionTimeoutSeconds` (default 300) and answered `deny`
 (one `expired` event, one deny command, one audit line with option
 `expired`); the sandbox's own backstop denies at the setting + 30 s.
-`allow_always` never exists.
+`allow_always` never exists. The M23 gate did not exercise an approval —
+OpenCode 1.19.3 auto-approves tool calls, so no `permission` event fired; the
+route, store and sweeper are unit- and store-tested, and the live row stays
+deferred.
 
 Stream (`GET …/stream`): a plain authenticated GET (the Origin rule does
 not apply — the method is safe and the stream never writes). Headers:
@@ -520,7 +523,9 @@ Revocation (share removal, agent delete) and shutdown end the stream
 with one final `event: revoked` frame whose data is
 `{"sessionId","reason":"revoked"|"shutdown"}`, then FIN; a client that
 reconnects with the last `id` resumes without loss, and a slow consumer
-is disconnected so it can resume from `Last-Event-ID`.
+is disconnected so it can resume from `Last-Event-ID`. The console restart
+mid-turn was not exercised in the M23 gate; the reconnect and resume path is
+unit-tested.
 
 ### `GET /api/agents/:id/approved-rules` (#193)
 
