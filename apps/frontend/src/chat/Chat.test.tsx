@@ -46,6 +46,7 @@ const SESSION: SessionSummary = {
 
 function handlers(over: Record<string, StubReply> = {}): Record<string, StubReply> {
   return {
+    [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [] } },
     [`GET ${EVENTS_PATH}`]: { status: 200, body: { events: [], nextSeq: 0 } },
     [`POST ${MESSAGES_PATH}`]: { status: 202, body: { sessionId: SESSION_ID, seq: 2 } },
     [`POST ${CANCEL_PATH}`]: { status: 202, body: { sessionId: SESSION_ID } },
@@ -111,7 +112,7 @@ describe('Chat', () => {
     expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled();
 
     await openStream(streams);
-    expect(screen.getByText('Conversation')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Conversation' })).toBeInTheDocument();
     expect(mock).toHaveBeenCalledWith(SESSIONS_PATH, expect.objectContaining({ method: 'POST' }));
   });
 
@@ -495,7 +496,7 @@ describe('Chat', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
     await openStream(streams);
-    expect(screen.getByText('Conversation')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Conversation' })).toBeInTheDocument();
 
     rerender(<Chat agentId="b" streamFactory={streams.factory} />);
     expect(screen.getByText('Start a conversation')).toBeInTheDocument();
@@ -618,11 +619,218 @@ describe('Chat', () => {
     expect(streams.sources).toHaveLength(1);
   });
 
-  it('never lists sessions', async () => {
-    const mock = stubApi(handlers());
+  it('lists sessions and opens the newest when no session id is given', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+
+    expect(await screen.findByText('Newest topic')).toBeInTheDocument();
+    expect(screen.getByText('Older topic')).toBeInTheDocument();
+    await waitFor(() => expect(streams.current()).toBeDefined());
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`);
+    expect(
+      mock.mock.calls.some(([input]) => String(input) === `${SESSIONS_PATH}/s2/events?limit=500`),
+    ).toBe(true);
+    // The older session never opened a stream or a backlog.
+    expect(mock.mock.calls.some(([input]) => String(input).includes('/sessions/s1/'))).toBe(false);
+    expect(streams.sources).toHaveLength(1);
+  });
+
+  it('selecting an earlier session switches the stream and reloads its backlog', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+
+    fireEvent.click(screen.getByRole('button', { name: /Older topic/ }));
+    await waitFor(() => expect(streams.sources).toHaveLength(2));
+    expect(streams.sources[0]?.closed).toBe(true);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    expect(
+      mock.mock.calls.some(([input]) => String(input) === `${SESSIONS_PATH}/s1/events?limit=500`),
+    ).toBe(true);
+  });
+
+  it('new session is created, selected and its title refreshes after the first send', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    const created: SessionSummary = { ...SESSION, id: 'sNew', title: '' };
+    const titled: SessionSummary = { ...created, title: 'Hello agent' };
+    let listCalls = 0;
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`GET ${SESSIONS_PATH}/sNew/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`POST ${SESSIONS_PATH}`]: { status: 201, body: created },
+        [`POST ${SESSIONS_PATH}/sNew/messages`]: {
+          status: 202,
+          body: { sessionId: 'sNew', seq: 1 },
+        },
+      }),
+    );
+    const base = mock.getMockImplementation();
+    if (base === undefined) {
+      throw new Error('stubApi returned no stub implementation');
+    }
+    mock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET' && String(input) === SESSIONS_PATH) {
+        listCalls += 1;
+        return jsonResponse(200, { sessions: listCalls === 1 ? [existing] : [titled, existing] });
+      }
+      return base(input, init);
+    });
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+
+    fireEvent.click(screen.getByRole('button', { name: 'New session' }));
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sNew/stream`));
+    expect(screen.getByText('Untitled session')).toBeInTheDocument();
+    await openStream(streams);
+
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    const messagePosts = (): number =>
+      mock.mock.calls.filter(
+        ([input, init]) =>
+          String(input) === `${SESSIONS_PATH}/sNew/messages` && init?.method === 'POST',
+      ).length;
+    fireEvent.change(textarea, { target: { value: 'Hello agent' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(messagePosts()).toBe(1));
+    await waitFor(() => expect(listCalls).toBe(2));
+    expect(screen.getByText('Hello agent')).toBeInTheDocument();
+    expect(screen.queryByText('Untitled session')).toBeNull();
+
+    // A second send never refetches the list again.
+    fireEvent.change(textarea, { target: { value: 'Second' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(messagePosts()).toBe(2));
+    await waitFor(() => expect(textarea).toHaveValue(''));
+    expect(listCalls).toBe(2);
+  });
+
+  it('an ended session opens with the ended notice and a disabled composer', async () => {
+    const endedSession: SessionSummary = {
+      ...SESSION,
+      id: 'sEnded',
+      title: 'Finished',
+      state: 'ended',
+    };
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [endedSession] } },
+        [`GET ${SESSIONS_PATH}/sEnded/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    await openStream(streams);
+
+    expect(await screen.findByText('This session has ended.')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message the agent' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+    expect(
+      mock.mock.calls.some(
+        ([input, init]) =>
+          String(input).includes('/messages') && (init?.method ?? 'GET') === 'POST',
+      ),
+    ).toBe(false);
+  });
+
+  it('a reload renders the stored backlog and live events with no duplicate', async () => {
+    const backlog = [
+      messageEvent({ seq: 1, role: 'user', text: 'Hello there', final: true }),
+      messageEvent({ seq: 2, role: 'agent', text: 'Stored answer', final: true }),
+    ];
+    stubApi(
+      handlers({
+        [`GET ${EVENTS_PATH}`]: { status: 200, body: { events: backlog, nextSeq: 2 } },
+      }),
+    );
     const streams = fakeStreams();
     renderSession(streams);
     await openStream(streams);
-    expect(mock.mock.calls.some(([input]) => String(input) === SESSIONS_PATH)).toBe(false);
+    expect(streams.current()?.url).toBe(`${STREAM_PATH}?after=2`);
+
+    act(() => {
+      streams
+        .current()
+        ?.emit(messageEvent({ seq: 3, role: 'agent', text: 'Live answer', final: true }));
+      // The server may replay the stored page from the resume cursor.
+      streams
+        .current()
+        ?.emit(messageEvent({ seq: 2, role: 'agent', text: 'Stored answer', final: true }));
+    });
+
+    const list = screen.getByRole('list', { name: 'Conversation' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(3);
+    expect(within(list).getAllByText('Stored answer')).toHaveLength(1);
+    expect(within(list).getByText('Live answer')).toBeInTheDocument();
+  });
+
+  it('a failed list shows its mapped copy and Retry refetches', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    let listCalls = 0;
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const base = mock.getMockImplementation();
+    if (base === undefined) {
+      throw new Error('stubApi returned no stub implementation');
+    }
+    mock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET' && String(input) === SESSIONS_PATH) {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return jsonResponse(500, { error: { code: 'internal', message: 'list failed' } });
+        }
+        return jsonResponse(200, { sessions: [existing] });
+      }
+      return base(input, init);
+    });
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+
+    expect(await screen.findByText('list failed')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Existing topic')).toBeInTheDocument();
+    expect(listCalls).toBe(2);
   });
 });

@@ -2,6 +2,43 @@
  * no scroll-pane composite, so the conversation pane needs its own class
  * (the AgentPage.css .aj-agent-terminal-pane precedent). No colors, no
  * tokens. */
+/* #362 — the session sidebar beside the conversation. The row wraps on a
+ * narrow pane (no drawer; the spec does not require one). */
+.aj-chat-layout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pf-t--global--spacer--md);
+}
+.aj-chat-main {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+.aj-session-nav {
+  flex: 0 1 16rem;
+  min-width: 12rem;
+}
+.aj-session-nav .pf-v6-c-button {
+  width: 100%;
+  text-align: start;
+}
+.aj-session-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--pf-t--global--spacer--xs);
+}
+.aj-session-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aj-session-activity {
+  display: block;
+  font-size: smaller;
+}
 .aj-chat {
   display: flex;
   flex-direction: column;

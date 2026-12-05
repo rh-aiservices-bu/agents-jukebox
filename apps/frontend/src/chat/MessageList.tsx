@@ -16,7 +16,8 @@ import {
   Flex,
   Spinner,
 } from '@patternfly/react-core';
-import { type ReactElement, useEffect, useRef, useState } from 'react';
+import { type ReactElement, useContext, useEffect, useRef, useState } from 'react';
+import { AuthContext } from '../contexts/AuthContext';
 import { ApprovalPrompt, NetworkApprovals } from './ApprovalPrompt';
 import { Message } from './Message';
 import { ToolActivity } from './ToolActivity';
@@ -26,14 +27,28 @@ function ChatItemView({
   item,
   agentId,
   sessionId,
+  viewerSub,
 }: {
   item: ChatItem;
   agentId: string;
   sessionId: string;
+  viewerSub?: string;
 }): ReactElement {
   switch (item.kind) {
     case 'message':
-      return <Message role={item.role} authorName={item.authorName} text={item.text} />;
+      // The viewer's own message reads "You" (Message's fallback); another
+      // user's keeps the recorded name.
+      return (
+        <Message
+          role={item.role}
+          authorName={
+            item.authorSub !== undefined && item.authorSub === viewerSub
+              ? undefined
+              : item.authorName
+          }
+          text={item.text}
+        />
+      );
     case 'tool':
       return (
         <ToolActivity
@@ -73,6 +88,11 @@ export function MessageList({
   // rule (or its load/decision notice) is conversation content even when the
   // session has no messages, so the empty state must stay off while it shows.
   const [networkContent, setNetworkContent] = useState(false);
+
+  // Optional read (no provider required in a test): the auth value names the
+  // viewer so their own messages show "You" instead of the recorded name.
+  const auth = useContext(AuthContext);
+  const viewerSub = auth?.user?.sub;
 
   const pendingPermissions: ChatPermissionItem[] = [];
   const historyItems: ChatItem[] = [];
@@ -143,7 +163,12 @@ export function MessageList({
         <ul aria-label="Conversation" className="aj-chat-list">
           {historyItems.map((item) => (
             <li key={item.key} className="pf-v6-u-mb-md">
-              <ChatItemView item={item} agentId={agentId} sessionId={sessionId} />
+              <ChatItemView
+                item={item}
+                agentId={agentId}
+                sessionId={sessionId}
+                viewerSub={viewerSub}
+              />
             </li>
           ))}
         </ul>

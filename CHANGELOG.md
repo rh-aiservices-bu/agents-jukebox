@@ -10,6 +10,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(chat): session list, history switcher and content retention (#362,
+  M24) — the Chat view gains a session sidebar listing the agent's sessions
+  newest-first with an "Untitled session" fallback, an "Ended" label and the
+  last activity, plus a New session control; a page without a session id
+  opens the newest session, and selecting another switches the conversation.
+  An untitled session takes its title from its first accepted user message
+  (whitespace-collapsed, first 200 code points) in the same transaction, and
+  the sidebar refreshes once after that send so the title appears without a
+  reload. `sessions.retentionDays` (`SESSION_RETENTION_DAYS`, default 90,
+  `0` = keep everything) expires a session's conversation content hourly in
+  bounded batches: its events, queued commands and permission rows are
+  deleted in one transaction while the row, title and sequence counter stay,
+  and the session lists as ended with an empty history. One replica sweeps
+  at a time; the log line carries counts only. No route deletes a session
+  row and no admin content view exists (D1: admins stay metadata-only).
+
 - feat(presence): the session presence tier and the AgentPage Chat tab (#361,
   M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
   session channel writes it from stored `status` events (`blocked` +

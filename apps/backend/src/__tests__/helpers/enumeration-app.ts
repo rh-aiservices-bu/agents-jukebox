@@ -58,6 +58,7 @@ export function stubConfig(): BackendConfig {
     termStdinWatermarkBytes: 4_194_304,
     termIdleCloseMs: 55_000,
     presencePollMs: 5000,
+    sessionRetentionDays: 90,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,

@@ -9,7 +9,7 @@
  * the URL, or a log; agent output is untrusted and rendered as sanitised
  * Markdown (`Message`).
  */
-import type { SessionStatusEvent } from '@agents-jukebox/shared';
+import type { SessionStatusEvent, SessionSummary } from '@agents-jukebox/shared';
 import {
   Alert,
   Button,
@@ -26,12 +26,19 @@ import {
   Title,
 } from '@patternfly/react-core';
 import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
-import { mapLifecycleError, startAgent } from '../lib/agentApi';
+import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
-import { cancelTurn, createSession, mapSessionError, sendMessage } from '../lib/sessionApi';
+import {
+  cancelTurn,
+  createSession,
+  listSessions,
+  mapSessionError,
+  sendMessage,
+} from '../lib/sessionApi';
 import './chat.css';
 import { Composer } from './Composer';
 import { MessageList } from './MessageList';
+import { SessionList } from './SessionList';
 import {
   type SessionStreamFactory,
   type SessionStreamState,
@@ -101,12 +108,18 @@ interface ConversationViewProps {
   agentId: string;
   sessionId: string;
   streamFactory?: SessionStreamFactory;
+  /** The list says this session has ended (its content may have expired). */
+  ended?: boolean;
+  /** Called once after a successful send, so the list can refresh the title. */
+  onMessageAccepted?: (sessionId: string) => void;
 }
 
 function ConversationView({
   agentId,
   sessionId,
   streamFactory,
+  ended,
+  onMessageAccepted,
 }: ConversationViewProps): ReactElement {
   const stream = useSessionStream({ agentId, sessionId, factory: streamFactory });
   const view = useMemo(() => foldSessionEvents(stream.events), [stream.events]);
@@ -117,7 +130,7 @@ function ConversationView({
   const [waking, setWaking] = useState(false);
   const [starting, setStarting] = useState(false);
   const [started, setStarted] = useState(false);
-  const [ended, setEnded] = useState(false);
+  const [endedLocally, setEndedLocally] = useState(false);
 
   const send = async (): Promise<void> => {
     if (draft.trim() === '') {
@@ -130,6 +143,7 @@ function ConversationView({
       await sendMessage(agentId, sessionId, draft);
       setDraft('');
       setWaking(false);
+      onMessageAccepted?.(sessionId);
     } catch (err) {
       if (err instanceof ApiError && err.code === 'agent_not_running') {
         // Keep the draft: the user sends it again once the agent runs.
@@ -137,7 +151,7 @@ function ConversationView({
       } else {
         setActionError(mapSessionError(err));
         if (err instanceof ApiError && err.code === 'session_ended') {
-          setEnded(true);
+          setEndedLocally(true);
         }
       }
     } finally {
@@ -154,7 +168,7 @@ function ConversationView({
       setActionError(mapSessionError(err));
       // A 409 `session_ended` on cancel ends the conversation just like send.
       if (err instanceof ApiError && err.code === 'session_ended') {
-        setEnded(true);
+        setEndedLocally(true);
       }
     } finally {
       setCancelling(false);
@@ -176,7 +190,8 @@ function ConversationView({
 
   const agentPresentation =
     view.agentState === undefined ? undefined : AGENT_STATE_PRESENTATION[view.agentState];
-  const composerDisabled = stream.state !== 'live' || view.sessionEnded || ended;
+  const composerDisabled =
+    stream.state !== 'live' || view.sessionEnded || ended === true || endedLocally;
   const showConnecting = stream.state === 'connecting' && stream.events.length === 0;
   const showError = stream.state === 'error';
   const showClosed = stream.state === 'closed';
@@ -251,7 +266,7 @@ function ConversationView({
                 title="The agent is starting. Send your message again when it is running."
               />
             ) : null}
-            {view.sessionEnded ? (
+            {view.sessionEnded || ended === true || endedLocally ? (
               <Alert variant="info" isInline title="This session has ended." />
             ) : null}
             <Composer
@@ -284,6 +299,15 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
   const [created, setCreated] = useState<CreatedSession | undefined>(undefined);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<string | undefined>(undefined);
+  // Bumped by Retry and by the first accepted message; a plain refresh keeps
+  // the rendered list (no skeleton flash).
+  const [listVersion, setListVersion] = useState(0);
+  // The session the user chose from the list, tagged with its agent (the
+  // `created` shape and the same cross-agent guard).
+  const [selected, setSelected] = useState<CreatedSession | undefined>(undefined);
   // The agent a create call was issued for; a completion that lands after a
   // navigation must not write state for the new agent.
   const agentIdRef = useRef(agentId);
@@ -291,32 +315,113 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
   // agent-only guard cannot tell them apart, so only the newest request may
   // write the session state.
   const createRequestRef = useRef(0);
+  // The list request identity (the same guard family as the create one).
+  const listRequestRef = useRef(0);
+  // The newest session is auto-opened once, and only while the user has not
+  // chosen a session themselves.
+  const autoSelectedRef = useRef(false);
+  const chosenRef = useRef(false);
+  // Sessions already refreshed after a successful send: one list refresh per
+  // session per page load is enough to show the backend-written title.
+  const titledRef = useRef(new Set<string>());
 
-  // Reset the per-agent create state when the id changes (the AgentPage
-  // reset-block pattern). The tagged `created` value also keeps the stale
-  // pair out of the render that precedes this effect, and bumping the request
-  // counter drops every request issued before the navigation.
+  // Reset the per-agent state when the id changes (the AgentPage reset-block
+  // pattern). The tagged values keep a stale pair out of the render that
+  // precedes this effect, and bumping the request counters drops every
+  // request issued before the navigation.
   useEffect(() => {
     agentIdRef.current = agentId;
     createRequestRef.current += 1;
+    listRequestRef.current += 1;
     setCreated(undefined);
+    setSelected(undefined);
     setCreating(false);
     setCreateError(null);
+    setSessions([]);
+    setListError(undefined);
+    setListLoading(true);
+    autoSelectedRef.current = false;
+    chosenRef.current = false;
+    titledRef.current.clear();
   }, [agentId]);
 
+  // The session list, newest first (the route's order). A page without a
+  // session id opens the newest session once, so a reload lands on the same
+  // conversation; a create/select that starts before the list answers wins
+  // (`chosenRef`). A malformed body is a mapped list error, never a crash.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: listVersion is the refresh trigger — the body never reads it; Retry and the first accepted message bump it.
+  useEffect(() => {
+    const forAgent = agentId;
+    const request = ++listRequestRef.current;
+    const isCurrent = (): boolean =>
+      listRequestRef.current === request && agentIdRef.current === forAgent;
+    void (async () => {
+      try {
+        const data = await listSessions(forAgent);
+        if (!isCurrent()) return;
+        if (!Array.isArray(data.sessions)) {
+          setListError(UNEXPECTED_ERROR_MESSAGE);
+          setListLoading(false);
+          return;
+        }
+        setSessions(data.sessions);
+        setListLoading(false);
+        setListError(undefined);
+        const newest = data.sessions[0];
+        if (
+          sessionId === undefined &&
+          !chosenRef.current &&
+          !autoSelectedRef.current &&
+          newest !== undefined
+        ) {
+          autoSelectedRef.current = true;
+          setSelected({ agentId: forAgent, sessionId: newest.id });
+        }
+      } catch (err) {
+        if (!isCurrent()) return;
+        setListError(mapSessionError(err));
+        setListLoading(false);
+      }
+    })();
+  }, [agentId, listVersion, sessionId]);
+
+  // The prop always wins; a create clears the selected entry and vice versa.
   const activeSessionId =
     sessionId ??
+    (selected !== undefined && selected.agentId === agentId ? selected.sessionId : undefined) ??
     (created !== undefined && created.agentId === agentId ? created.sessionId : undefined);
+
+  const activeSummary = sessions.find((session) => session.id === activeSessionId);
+  const activeEnded = activeSummary?.state === 'ended';
+
+  const select = (id: string): void => {
+    chosenRef.current = true;
+    setCreated(undefined);
+    setSelected({ agentId, sessionId: id });
+  };
+
+  const acceptMessage = (sessionIdFromView: string): void => {
+    if (titledRef.current.has(sessionIdFromView)) {
+      return;
+    }
+    titledRef.current.add(sessionIdFromView);
+    setListVersion((version) => version + 1);
+  };
 
   const create = async (): Promise<void> => {
     const forAgent = agentId;
     const request = ++createRequestRef.current;
+    chosenRef.current = true;
     setCreating(true);
     setCreateError(null);
     try {
       const summary = await createSession(forAgent);
       if (createRequestRef.current === request && agentIdRef.current === forAgent) {
         setCreated({ agentId: forAgent, sessionId: summary.id });
+        setSelected(undefined);
+        // Show the new session in the sidebar immediately (the list refresh
+        // after the first send replaces this with the server's copy).
+        setSessions((previous) => [summary, ...previous.filter((s) => s.id !== summary.id)]);
       }
     } catch (err) {
       if (createRequestRef.current === request && agentIdRef.current === forAgent) {
@@ -329,31 +434,45 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
     }
   };
 
-  if (activeSessionId === undefined) {
-    return (
-      <div className="aj-chat">
-        <Title headingLevel="h2">Chat</Title>
-        <EmptyState titleText="Start a conversation" headingLevel="h3">
-          <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
-          <EmptyStateFooter>
-            <EmptyStateActions>
-              <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
-                Start session
-              </Button>
-            </EmptyStateActions>
-          </EmptyStateFooter>
-        </EmptyState>
-        {createError !== null ? <Alert variant="danger" isInline title={createError} /> : null}
-      </div>
-    );
-  }
-
   return (
-    <ConversationView
-      key={activeSessionId}
-      agentId={agentId}
-      sessionId={activeSessionId}
-      streamFactory={streamFactory}
-    />
+    <div className="aj-chat-layout">
+      <SessionList
+        sessions={sessions}
+        selectedId={activeSessionId}
+        loading={listLoading}
+        error={listError}
+        creating={creating}
+        onSelect={select}
+        onCreate={() => void create()}
+        onRetry={() => setListVersion((version) => version + 1)}
+      />
+      <div className="aj-chat-main">
+        {activeSessionId === undefined ? (
+          <div className="aj-chat">
+            <Title headingLevel="h2">Chat</Title>
+            <EmptyState titleText="Start a conversation" headingLevel="h3">
+              <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
+              <EmptyStateFooter>
+                <EmptyStateActions>
+                  <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
+                    Start session
+                  </Button>
+                </EmptyStateActions>
+              </EmptyStateFooter>
+            </EmptyState>
+            {createError !== null ? <Alert variant="danger" isInline title={createError} /> : null}
+          </div>
+        ) : (
+          <ConversationView
+            key={activeSessionId}
+            agentId={agentId}
+            sessionId={activeSessionId}
+            streamFactory={streamFactory}
+            ended={activeEnded}
+            onMessageAccepted={acceptMessage}
+          />
+        )}
+      </div>
+    </div>
   );
 }

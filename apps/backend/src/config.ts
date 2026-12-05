@@ -52,6 +52,12 @@ export interface BackendConfig {
   // unchanged; positiveIntEnv rejects 0/non-integers at boot.
   sessionMaxStreamsPerAgent?: number; // SESSION_MAX_STREAMS_PER_AGENT, default 3
   sessionMaxStreamsPerUser?: number; // SESSION_MAX_STREAMS_PER_USER, default 8
+  // #362 — how long conversation content is kept after the session's last
+  // activity (SESSION_RETENTION_DAYS); 0 = keep everything. Required:
+  // `loadConfig` always computes it from the compiled default, and the
+  // sweep's pool floor is validated against it at load time. Deliberately
+  // NOT positiveIntEnv (which rejects 0).
+  sessionRetentionDays: number;
   // #201 — the presence poll interval; `0` = presence polling off.
   presencePollMs: number; // PRESENCE_POLL_MS, default 5000
   // #181 — per-call deadlines for every console→gateway RPC (reads/lists
@@ -85,6 +91,16 @@ export const SESSION_PERMISSION_TIMEOUT_S_DEFAULT = 300;
 /** #355 — the compiled defaults of the SSE stream caps. */
 export const SESSION_MAX_STREAMS_PER_AGENT_DEFAULT = 3;
 export const SESSION_MAX_STREAMS_PER_USER_DEFAULT = 8;
+
+/** The compiled default of `DATABASE_POOL_MAX` (`db/connection.ts` uses it
+ *  too). #362's retention sweep holds one client for its advisory lock while
+ *  its batches use others, so an enabled sweep needs at least 2. */
+export const DATABASE_POOL_MAX_DEFAULT = 10;
+
+/** #362 — the compiled default and accepted ceiling of
+ *  `SESSION_RETENTION_DAYS` (0 = keep everything). */
+export const SESSION_RETENTION_DAYS_DEFAULT = 90;
+export const SESSION_RETENTION_DAYS_MAX = 3650;
 
 /** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
 export interface AppProxyConfig {
@@ -251,6 +267,22 @@ export function loadPresencePollMs(env: Record<string, string | undefined>): num
   }
   if (!/^(0|[1-9][0-9]{0,5})$/.test(raw) || Number(raw) > 1_000_000) {
     throw new Error(`PRESENCE_POLL_MS value ${raw} is not an integer between 0 and 1000000`);
+  }
+  return Number(raw);
+}
+
+/** #362 — SESSION_RETENTION_DAYS. 0 = keep everything. Range 0–3650
+ *  (`/^(0|[1-9][0-9]{0,3})$/` + the max check); absent/'' ⇒ 90. Fail loud
+ *  on anything else — a typo must never silently disable retention. */
+export function loadSessionRetentionDays(env: Record<string, string | undefined>): number {
+  const raw = env.SESSION_RETENTION_DAYS;
+  if (raw === undefined || raw === '') {
+    return SESSION_RETENTION_DAYS_DEFAULT;
+  }
+  if (!/^(0|[1-9][0-9]{0,3})$/.test(raw) || Number(raw) > SESSION_RETENTION_DAYS_MAX) {
+    throw new Error(
+      `SESSION_RETENTION_DAYS value ${raw} is not an integer between 0 and ${SESSION_RETENTION_DAYS_MAX}`,
+    );
   }
   return Number(raw);
 }
@@ -444,6 +476,19 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     SESSION_MAX_STREAMS_PER_USER_DEFAULT,
   );
   const presencePollMs = loadPresencePollMs(env);
+  // #362 — the content retention window: 0 = keep everything.
+  const sessionRetentionDays = loadSessionRetentionDays(env);
+  // The sweep holds one pool client for its advisory lock while its batch
+  // queries use others; a one-client pool can never sweep. Fail loud at load
+  // (this loader family's principle) instead of a self-healing hourly miss.
+  if (sessionRetentionDays > 0) {
+    const poolMax = positiveIntEnv(env, 'DATABASE_POOL_MAX', DATABASE_POOL_MAX_DEFAULT);
+    if (poolMax < 2) {
+      throw new Error(
+        `DATABASE_POOL_MAX value ${poolMax} is too small: SESSION_RETENTION_DAYS needs at least 2 pool clients`,
+      );
+    }
+  }
   // #181 — per-call RPC deadlines (the same positive-integer fail-loud
   // `positiveIntEnv` pattern the TERM_* bounds use).
   const rpcTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_TIMEOUT_MS', 15_000);
@@ -588,6 +633,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     sessionPermissionTimeoutS,
     sessionMaxStreamsPerAgent,
     sessionMaxStreamsPerUser,
+    sessionRetentionDays,
     presencePollMs,
     rpcTimeoutMs,
     rpcCreateTimeoutMs,

@@ -457,13 +457,29 @@ Rate limits (per caller `sub`, 60 s buckets, the shared `rate_limited`
 body and `retry-after` header): create 10/min, message 30/min, cancel
 30/min, permission decision 30/min. The three GETs are unlimited.
 
+**Retention.** `sessions.retentionDays` (default 90 days; `0` = keep
+everything) is measured from a session's last event, or its creation time
+before the first event. Expired content — the session's events, queued
+commands and permission-request rows — is deleted in one transaction per
+session while the row, its title and `next_seq` stay; the row becomes
+`state: 'ended'`. `SessionSummary` has no deletion marker, so an expired
+session reads as an ended session with an empty history. The list order is
+`created_at DESC` (newest first). **No route deletes a session row and no
+admin content view exists**; an administrator stays metadata-only (D1 — the
+title is metadata and survives content expiry).
+
 Create (`POST /sessions`): the body is optional; `{ title? }` accepts a
 string title of at most 200 characters. An absent/`null` body, `{}` and
 extra keys are accepted; a non-object body, a non-string title or a
 201-character title is `400 invalid_body`. The session row and its
 `session_new` command commit in one transaction; a stopped agent queues
 the command and #353's reconnect flush delivers it after the next start
-(no status check on create).
+(no status check on create). An untitled session (`title: ''`) gets its
+title, in the same transaction as the first accepted user message, from
+that message's whitespace-collapsed first 200 code points (never split
+surrogate pairs); a title supplied
+at creation is never overwritten. The title is metadata (list/admin-visible
+per D1), never logged or audited.
 
 Message (`POST …/messages`): `{ text }` must be a non-empty string of at
 most 32768 UTF-8 bytes (`400 invalid_message`). The session must be

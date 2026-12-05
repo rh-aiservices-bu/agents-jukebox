@@ -132,12 +132,15 @@ export {
 } from './quotas-store.js';
 export {
   type AppendSessionEventResult,
+  type AppendSessionOptions,
   appendSessionEvent,
   appendSessionEventTo,
   appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   countSessionEvents,
   listSessionEvents,
+  type SessionAppendEffects,
+  SessionEndedError,
   SessionNotFoundError,
 } from './session-event-store.js';
 export {
@@ -166,8 +169,13 @@ export {
   deleteSessionContent,
   endSession,
   getSessionForAgent,
+  listExpiredSessionIds,
   listSessionsForAgent,
+  SESSION_CONTENT_DELETE_CHUNK,
+  SESSION_RETENTION_LOCK_KEY,
   type SessionRow,
+  setSessionTitleIfEmpty,
+  tryAcquireSessionRetentionLock,
 } from './session-store.js';
 export {
   type CreateSharedProviderRowInput,

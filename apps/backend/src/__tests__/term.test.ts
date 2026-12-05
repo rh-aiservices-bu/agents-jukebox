@@ -423,6 +423,7 @@ function makeConfig(): BackendConfig {
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
     presencePollMs: 5000,
+    sessionRetentionDays: 90,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,
@@ -627,6 +628,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
       app,
       presenceCollector: { stop() {} },
       permissionSweeper: { stop() {} },
+      retentionSweeper: { stop() {} },
       graceMs: 500,
       exit: exitSpy,
     });

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ADVISOR_APPROVED_NOTE } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
 import { stubApi } from '../test/api';
-import { makeAuthValue, makeNetworkRequest } from '../test/fixtures';
+import { ME_USER, makeAuthValue, makeNetworkRequest } from '../test/fixtures';
 import { MessageList } from './MessageList';
 import type { ChatItem } from './viewModel';
 
@@ -104,6 +104,41 @@ describe('MessageList', () => {
     expect(screen.getByRole('button', { name: 'Allow once' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Allow for this session' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument();
+  });
+
+  it('shows the viewer’s own message as "You" and another user’s by name', () => {
+    const items: ChatItem[] = [
+      {
+        kind: 'message',
+        key: 'message:1',
+        role: 'user',
+        text: 'Mine',
+        final: true,
+        authorSub: ME_USER.sub,
+        authorName: 'Me',
+      },
+      {
+        kind: 'message',
+        key: 'message:2',
+        role: 'user',
+        text: 'Theirs',
+        final: true,
+        authorSub: 'other-user',
+        authorName: 'Ada',
+      },
+    ];
+    stubApi({ [`GET ${LIST_PATH}`]: { status: 200, body: EMPTY_REQUESTS } });
+    render(
+      <AuthContext.Provider value={makeAuthValue()}>
+        <MessageList items={items} turnRunning={false} agentId={AGENT_ID} sessionId={SESSION_ID} />
+      </AuthContext.Provider>,
+    );
+
+    // The viewer's recorded name is dropped for their own message; another
+    // user's name still renders.
+    expect(screen.queryByText('Me')).toBeNull();
+    expect(screen.getByText('You')).toBeInTheDocument();
+    expect(screen.getByText('Ada')).toBeInTheDocument();
   });
 
   it('keeps a decided permission in its history position with the decider and no controls', () => {

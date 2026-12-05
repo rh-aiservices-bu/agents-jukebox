@@ -71,10 +71,12 @@ import {
 import {
   bindSessionApiStores,
   bindSessionPermissionStore,
+  bindSessionRetention,
   bindSessionStores,
   channelProviderName,
   createChannelRegistry,
   createPermissionSweeper,
+  createRetentionSweeper,
   createSessionBus,
 } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
@@ -489,6 +491,14 @@ async function run(): Promise<void> {
     audit: (fields) => auditLog(app.log, AUDIT_EVENTS.sessionPermission, fields),
   });
   permissionSweeper.start();
+  // #362 — the content retention sweep: hourly, bounded batches, one replica
+  // at a time via the 'ajrt' advisory lock. 0 = keep everything (never starts).
+  const retentionSweeper = createRetentionSweeper({
+    ...bindSessionRetention(db),
+    retentionDays: config.sessionRetentionDays,
+    log: app.log,
+  });
+  retentionSweeper.start();
   // #361 — the session tier's lifetime is the channel; a killed console
   // process leaves rows behind, so clear them before the listener serves
   // anyone (Decision: console start is the authority for a stale row).
@@ -504,6 +514,7 @@ async function run(): Promise<void> {
     app,
     presenceCollector,
     permissionSweeper,
+    retentionSweeper,
     graceMs: shutdownConfig.graceMs,
   });
   process.on('SIGTERM', onShutdown);

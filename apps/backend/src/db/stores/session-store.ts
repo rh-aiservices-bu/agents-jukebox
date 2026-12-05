@@ -174,6 +174,82 @@ export async function endSession(
   return row === undefined ? undefined : toSession(row);
 }
 
+/** Retention (#362) — the cross-replica sweep mutex ('ajrt' as int4,
+ *  distinct from migrate.ts' 'ajdb'). Holds one pool client. */
+export const SESSION_RETENTION_LOCK_KEY = 1634366068;
+
+const SESSION_RETENTION_LOCK_SQL = 'SELECT pg_try_advisory_lock($1) AS locked';
+const SESSION_RETENTION_UNLOCK_SQL = 'SELECT pg_advisory_unlock($1)';
+
+/** Retention (#362): the cross-replica sweep lock. The pool must allow at
+ *  least two clients (one for the lock, one for the work); `undefined` means
+ *  another replica holds the tick. A failed acquire or unlock destroys the
+ *  client (its session state is unknown) and rethrows. */
+export async function tryAcquireSessionRetentionLock(
+  db: TransactionalDb,
+): Promise<{ release(): Promise<void> } | undefined> {
+  const client = await db.connect();
+  try {
+    const result = await client.query<{ locked: boolean }>(SESSION_RETENTION_LOCK_SQL, [
+      SESSION_RETENTION_LOCK_KEY,
+    ]);
+    if (result.rows[0]?.locked !== true) {
+      client.release();
+      return undefined;
+    }
+  } catch (err) {
+    client.release(true);
+    throw err;
+  }
+  let released = false;
+  return {
+    async release() {
+      if (released) return;
+      released = true;
+      try {
+        await client.query(SESSION_RETENTION_UNLOCK_SQL, [SESSION_RETENTION_LOCK_KEY]);
+      } catch (err) {
+        client.release(true);
+        throw err;
+      }
+      client.release();
+    },
+  };
+}
+
+/** Retention (#362): the next bounded batch, oldest activity first. A row
+ *  with no events yet ages by created_at. */
+export async function listExpiredSessionIds(
+  db: Queryable,
+  olderThanDays: number,
+  limit: number,
+): Promise<string[]> {
+  const result = await db.query<{ id: string }>(
+    `SELECT id FROM sessions
+      WHERE content_deleted_at IS NULL
+        AND COALESCE(last_event_at, created_at) < now() - make_interval(days => $1::int)
+      ORDER BY COALESCE(last_event_at, created_at)
+      LIMIT $2`,
+    [olderThanDays, limit],
+  );
+  return result.rows.map((row) => row.id);
+}
+
+/** Title (#362): first user message wins; never overwrites a set title. */
+export async function setSessionTitleIfEmpty(
+  db: Queryable,
+  sessionId: string,
+  title: string,
+): Promise<void> {
+  await db.query("UPDATE sessions SET title = $2 WHERE id = $1 AND title = ''", [sessionId, title]);
+}
+
+/** Retention (#362): rows per `DELETE` statement inside the one content
+ *  transaction. A long-lived session's event history is the only unbounded
+ *  table, so it is deleted in bounded chunks instead of one statement that
+ *  could trip the pool's `statement_timeout` and stall the whole sweep. */
+export const SESSION_CONTENT_DELETE_CHUNK = 1000;
+
 /** Retention (#362): delete the content in one transaction, keep the row,
  *  and never reset `next_seq` — a stale resume cursor must not resurrect an
  *  old sequence number. Idempotent: a second call keeps the first timestamp. */
@@ -199,8 +275,23 @@ export async function deleteSessionContent(
         await client.query('ROLLBACK');
         return undefined;
       }
-      await client.query('DELETE FROM session_events WHERE session_id = $1', [sessionId]);
+      for (;;) {
+        const deleted = await client.query(
+          `DELETE FROM session_events
+            WHERE ctid IN (
+              SELECT ctid FROM session_events WHERE session_id = $1 LIMIT $2
+            )`,
+          [sessionId, SESSION_CONTENT_DELETE_CHUNK],
+        );
+        if ((deleted.rowCount ?? 0) < SESSION_CONTENT_DELETE_CHUNK) break;
+      }
       await client.query('DELETE FROM session_outbox WHERE session_id = $1', [sessionId]);
+      // Migration 023 promises retention removes a session's requests: the
+      // rows carry no description, but leaving them alive would keep
+      // who-asked-what ids forever (invariant 9 comment in 023).
+      await client.query('DELETE FROM session_permission_requests WHERE session_id = $1', [
+        sessionId,
+      ]);
       await client.query('COMMIT');
       return toSession(row);
     } catch (err) {

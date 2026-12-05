@@ -653,6 +653,20 @@ database rows.
 | --- | --- | --- | --- |
 | `sessions.permissionTimeoutSeconds` | `SESSION_PERMISSION_TIMEOUT_S` | `300` | How long a pending session permission request may stay unanswered before the console's sweeper expires it (`expired` event + `deny` command + one `session.permission` audit line). Positive integer; the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`), and `values.schema.json` rejects `< 1` before render. Nil-safe chart key: a release predating it renders nothing and the compiled-in default (300) applies. Two consumers from the one loaded value: the console's row `expires_at` + sweep cadence (`clamp(timeout/4, 1 s, 30 s)`), and the sandbox's `JUKEBOX_PERMISSION_TIMEOUT_S` (#354's runtime composition) for the host's own backstop at **setting + 30 s**. Both sides deny; whichever fires first wins and the other is a no-op. Deploy-time only — no per-agent, per-session or per-request override. |
 
+### `sessions.retentionDays` (#362)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.retentionDays` | `SESSION_RETENTION_DAYS` | `90` | How long conversation content is kept after a session's last activity; `0` = keep everything (valid here, unlike the positive-only session values). Expiry deletes the session's `session_events`, `session_outbox` and `session_permission_requests` rows and sets `content_deleted_at` + `state = 'ended'` in one transaction per session, keeping the row, its title and `next_seq` (never reset — a stale resume cursor must not reuse a seq). The session then lists as ended with an empty history. The sweep runs ~60 s after boot and hourly, at most 20 batches of 500 ids per tick, one replica at a time via the `'ajrt'` advisory lock (a replica that cannot take it skips the tick); its log line carries counts only. Accepted range 0–3650, fail-loud at boot, schema rejects outside; nil-safe chart key (backend default 90). No new table, index or migration — `018`'s `sessions_retention_idx` serves the candidate scan (the query uses `COALESCE(last_event_at, created_at)`, so PostgreSQL may filter rows after the partial-index scan; that residual is bounded to one hourly batch scan per deployment). No per-agent or per-session knob. An administrator still sees metadata only (D1): the title is metadata and survives content expiry; no admin content view exists and no route deletes a session row. |
+
+The advisory lock holds one pool client for the tick, so the console's
+`DATABASE_POOL_MAX` must be at least 2 (default 10); the backend refuses to
+start when retention is enabled (any non-zero value) with a smaller pool, and
+`0` (keep everything) never locks a client. A session's event rows are deleted
+in bounded chunks per statement inside the one transaction, so an
+unusually long history cannot trip `DATABASE_STATEMENT_TIMEOUT_MS`; one
+session's failure is counted and skipped, never an aborted tick.
+
 ### Session channel bound (#353)
 
 `SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's

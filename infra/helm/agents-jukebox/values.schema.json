@@ -45,6 +45,12 @@
           "type": "integer",
           "minimum": 1,
           "description": "SESSION_PERMISSION_TIMEOUT_S (#356): how long a pending session permission request may stay unanswered before the console expires it and the sandbox backstop denies (setting + 30 s). The backend loader rejects 0 and non-integers at boot; the chart schema rejects < 1 before render."
+        },
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3650,
+          "description": "SESSION_RETENTION_DAYS (#362): days of conversation content to keep after a session's last activity; 0 = keep everything (valid here, unlike the other session values). The backend fails loud at boot outside 0-3650 and the chart schema rejects it before render. Nil-safe: a release predating it renders nothing (backend default 90)."
         }
       }
     },

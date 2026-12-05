@@ -40,6 +40,7 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
+import { deferred } from './helpers/deferred.js';
 import { createMemorySessions, type MemorySessions } from './helpers/sessions.js';
 
 interface CapturedLogs {
@@ -632,6 +633,78 @@ describe('#355 session API authorization', () => {
     }
   });
 
+  it('the first user message titles an untitled session once', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const sentinel = 'titlesentinel';
+      const first = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: `  ${sentinel}\n\n  world  ` },
+      });
+      expect(first.statusCode).toBe(202);
+      // Whitespace collapses to one line.
+      expect(f.memory.rows.get(sessionId)?.title).toBe(`${sentinel} world`);
+
+      // A second message never re-titles.
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'second message' },
+      });
+      expect(f.memory.rows.get(sessionId)?.title).toBe(`${sentinel} world`);
+
+      // A whitespace-only first message yields no title.
+      const blank = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const blankId = (blank.json() as { id: string }).id;
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, blankId, '/messages'),
+        payload: { text: '   \n\t  ' },
+      });
+      expect(f.memory.rows.get(blankId)?.title).toBe('');
+
+      // A title supplied at creation is never overwritten.
+      const titled = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'Keep' },
+      });
+      const titledId = (titled.json() as { id: string }).id;
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, titledId, '/messages'),
+        payload: { text: 'new title candidate' },
+      });
+      expect(f.memory.rows.get(titledId)?.title).toBe('Keep');
+
+      // 200 code points, never a split surrogate pair (the emoji survives).
+      const long = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const longId = (long.json() as { id: string }).id;
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, longId, '/messages'),
+        payload: { text: `${'a'.repeat(199)}😀${'b'.repeat(100)}` },
+      });
+      const longTitle = f.memory.rows.get(longId)?.title ?? '';
+      expect(Array.from(longTitle)).toHaveLength(200);
+      expect(longTitle.endsWith('😀')).toBe(true);
+      expect(longTitle).not.toContain('\uFFFD');
+
+      // Invariant 9: neither the message text nor a title (the derived one
+      // included) reaches a log or audit line.
+      const logged = f.logs.text();
+      expect(logged).not.toContain(sentinel);
+      expect(logged).not.toContain(`${sentinel} world`);
+      expect(logged).not.toContain('new title candidate');
+    } finally {
+      await f.app.close();
+    }
+  });
+
   it('POST …/messages, channel down: queued, replayed once on reconnect, a duplicate never inserts twice', async () => {
     const f = await createRouteFixture();
     try {
@@ -807,6 +880,41 @@ describe('#355 session API authorization', () => {
       });
       expect(events.statusCode).toBe(200);
       expect((events.json() as { events: unknown[] }).events).toHaveLength(1);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a session that ends between the read and the append answers session_ended and stores nothing (#362 review)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      // JSON boundary of the inject response; the route returns `{ id }`.
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextAppend(release.promise);
+      const pending = owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'raced' },
+      });
+      // The pre-check already passed: the append is parked at its gate, the
+      // point where the SQL bump re-checks `state` under the row lock.
+      await f.memory.appendStarted;
+      const row = f.memory.rows.get(sessionId);
+      if (row !== undefined) row.state = 'ended';
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(409);
+      expectError(res.json(), 'session_ended');
+      // No event, no prompt command (only the create's session_new row), no
+      // seq consumed, nothing published.
+      expect(f.memory.eventsBySession.get(sessionId)).toEqual([]);
+      expect(f.memory.outbox.filter((row) => row.kind === 'prompt')).toEqual([]);
+      expect(f.memory.rows.get(sessionId)?.nextSeq).toBe(1);
+      expect(f.publishes).toEqual([]);
     } finally {
       await f.app.close();
     }

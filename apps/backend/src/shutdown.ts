@@ -14,7 +14,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import type { PresenceCollector } from './agents/presence/collector.js';
-import type { PermissionSweeper } from './sessions/index.js';
+import type { PermissionSweeper, RetentionSweeper } from './sessions/index.js';
 
 // --- loadShutdownConfig (SHUTDOWN_GRACE_MS) --------------------------------
 
@@ -53,6 +53,11 @@ export function createShutdownHandler(deps: {
   // presence collector. A cut in-flight tick's rows stay due; the decision
   // CAS makes a retry idempotent (the presence residual's shape).
   permissionSweeper: Pick<PermissionSweeper, 'stop'>;
+  // #362 — the content retention sweep stops before `app.close()` too. A cut
+  // in-flight tick leaves rows due; the dead session's advisory lock is
+  // released by the server and the next pod's tick repeats the idempotent
+  // delete.
+  retentionSweeper: Pick<RetentionSweeper, 'stop'>;
   graceMs: number;
   // The test hook — production leaves it unset (the real `process.exit`).
   exit?: (code: number) => void;
@@ -76,6 +81,7 @@ export function createShutdownHandler(deps: {
     // next pod re-derives state from the taps.)
     deps.presenceCollector.stop();
     deps.permissionSweeper.stop();
+    deps.retentionSweeper.stop();
     let drained = false;
     try {
       // `app.close()` sets `closing` (new requests → 503), runs the

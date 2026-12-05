@@ -8,6 +8,7 @@ import type { SessionEvent, SessionEventDraft, SessionEventType } from '@agents-
 
 import type { Queryable, TransactionalDb } from '../connection.js';
 import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
+import { setSessionTitleIfEmpty } from './session-store.js';
 
 export class SessionNotFoundError extends Error {
   constructor(sessionId: string) {
@@ -16,10 +17,35 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+/** #362 — `requireActive` re-checked the state under the append's row lock
+ *  and the session was no longer `active` (retention or the host ended it
+ *  between the caller's read and the append). The caller answers 409. */
+export class SessionEndedError extends Error {
+  constructor(sessionId: string) {
+    super(`session has ended: ${sessionId}`);
+    this.name = 'SessionEndedError';
+  }
+}
+
 export interface AppendSessionEventResult {
   seq: number;
   /** True when `(session_id, host_event_id)` already existed. */
   duplicate: boolean;
+}
+
+/** #362 — append options. `requireActive` makes the `next_seq` bump succeed
+ *  only on an `active` session, so a user message can never commit after
+ *  retention ended and emptied the session (the expiry-vs-message race).
+ *  Internal lifecycle/permission appends stay permissive: an `expired`
+ *  permission event legitimately lands on an ended session. */
+export interface AppendSessionOptions {
+  requireActive?: boolean;
+}
+
+/** #362 — side writes that ride the same transaction as the new event row. */
+export interface SessionAppendEffects {
+  /** Write the session's title in the same transaction, only when empty. */
+  sessionTitle?: string;
 }
 
 interface SessionEventDbRow {
@@ -55,16 +81,29 @@ function toEvent(row: SessionEventDbRow): SessionEvent {
 export async function appendSessionEventTo(
   client: Queryable,
   draft: SessionEventDraft,
+  options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
+  const requireActive = options?.requireActive === true;
   const bumped = await client.query<{ seq: string | number }>(
-    `UPDATE sessions
-        SET next_seq = next_seq + 1, last_event_at = now()
-      WHERE id = $1
-      RETURNING next_seq - 1 AS seq`,
+    requireActive
+      ? `UPDATE sessions
+          SET next_seq = next_seq + 1, last_event_at = now()
+        WHERE id = $1 AND state = 'active'
+        RETURNING next_seq - 1 AS seq`
+      : `UPDATE sessions
+          SET next_seq = next_seq + 1, last_event_at = now()
+        WHERE id = $1
+        RETURNING next_seq - 1 AS seq`,
     [draft.sessionId],
   );
   const assigned = bumped.rows[0];
   if (assigned === undefined) {
+    if (requireActive) {
+      const exists = await client.query('SELECT 1 FROM sessions WHERE id = $1', [draft.sessionId]);
+      if ((exists.rowCount ?? 0) > 0) {
+        throw new SessionEndedError(draft.sessionId);
+      }
+    }
     throw new SessionNotFoundError(draft.sessionId);
   }
   const inserted = await client.query<{ seq: string | number }>(
@@ -104,13 +143,14 @@ export async function appendSessionEventWithEffect(
   db: TransactionalDb,
   draft: SessionEventDraft,
   afterInsert?: (client: Queryable) => Promise<void>,
+  options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
   const client = await db.connect();
   let destroy = false;
   try {
     await client.query('BEGIN');
     try {
-      const appended = await appendSessionEventTo(client, draft);
+      const appended = await appendSessionEventTo(client, draft, options);
       if (!appended.duplicate) {
         await afterInsert?.(client);
         await client.query('COMMIT');
@@ -139,15 +179,28 @@ export async function appendSessionEvent(
 }
 
 /** #355 — the user message event and its prompt command commit in one
- *  transaction (exactly-once delivery starts at the durable write). */
+ *  transaction (exactly-once delivery starts at the durable write). #362's
+ *  title rides the same `afterInsert`, so a duplicate `hostEventId` (which
+ *  rolls the transaction back without running it) can never title a
+ *  session. */
 export async function appendSessionEventWithOutbox(
   db: TransactionalDb,
   draft: SessionEventDraft,
   outbox: EnqueueOutboxInput,
+  effects?: SessionAppendEffects,
+  options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
-  return appendSessionEventWithEffect(db, draft, async (client) => {
-    await enqueueOutbox(client, outbox);
-  });
+  return appendSessionEventWithEffect(
+    db,
+    draft,
+    async (client) => {
+      await enqueueOutbox(client, outbox);
+      if (effects?.sessionTitle !== undefined) {
+        await setSessionTitleIfEmpty(client, draft.sessionId, effects.sessionTitle);
+      }
+    },
+    options,
+  );
 }
 
 export async function listSessionEvents(

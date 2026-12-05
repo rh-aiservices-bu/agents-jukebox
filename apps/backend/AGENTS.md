@@ -222,6 +222,18 @@
   caps `SESSION_MAX_STREAMS_PER_AGENT`/`_USER`; revocation and the `preClose`
   drain close every stream. Permission decisions are owner/shared only
   (D-F), one conditional update; the sweeper owns `expired`.
+- Retention (`retention.ts`): hourly in bounded batches (20 × 500 ids), one
+  replica at a time under the `'ajrt'` advisory lock (the pool needs ≥ 2
+  clients; boot fails loud when retention is enabled with
+  `DATABASE_POOL_MAX < 2`), `0` = keep everything. It deletes a session's
+  content in one transaction per session via `deleteSessionContent` (event
+  rows in bounded chunks, then outbox + permission rows) and keeps the row,
+  its title and `next_seq`; one session's failure is counted and skipped,
+  never an aborted tick. The log line carries `{deleted,failed,batches}`
+  only, plus a code-and-counts warn for failures. The first user message
+  titles an untitled session inside the message transaction (never
+  overwrites a supplied title), and the message append re-checks
+  `state = 'active'` under the row lock.
 - Hard rule (invariant 9): no message text, tool input/output or file content
   in a log line, an audit line or a non-session column — ids, types, sizes,
   `seq` and the actor only. Each unsafe route audits exactly once

@@ -27,14 +27,18 @@ import {
 import {
   bindHarnessSession,
   createSessionWithOutbox,
+  deleteSessionContent,
   endSession,
   getSessionForAgent,
+  listExpiredSessionIds,
   listSessionsForAgent,
   type SessionRow,
+  tryAcquireSessionRetentionLock,
 } from '../db/stores/session-store.js';
 import type { SessionEventStore, SessionOutboxStore, SessionStore } from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
 import type { SessionPermissionStore } from './permissions.js';
+import type { RetentionLock, RetentionStores } from './retention.js';
 import type { SessionApiStores } from './service.js';
 
 export interface SessionStores {
@@ -80,7 +84,8 @@ export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
     create: (input, outbox) => createSessionWithOutbox(db, input, outbox),
     get: (agentId, sessionId) => getSessionForAgent(db, agentId, sessionId),
     list: (agentId, limit) => listSessionsForAgent(db, agentId, limit),
-    appendEvent: (draft, outbox) => appendSessionEventWithOutbox(db, draft, outbox),
+    appendEvent: (draft, outbox, effects, options) =>
+      appendSessionEventWithOutbox(db, draft, outbox, effects, options),
     listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),
     enqueueOutbox: (input) => enqueueOutbox(db, input),
   };
@@ -92,6 +97,22 @@ export function bindSessionPermissionStore(db: TransactionalDb): SessionPermissi
   return {
     decide: (input) => decidePermissionRequest(db, input),
     expireDue: (limit) => expireDuePermissionRequests(db, limit),
+  };
+}
+
+/** #362 — the retention sweep's bound slice + cross-replica lock. The one
+ *  composition point, shared by the process and the integration test so the
+ *  production and test wiring cannot drift. */
+export function bindSessionRetention(db: TransactionalDb): {
+  stores: RetentionStores;
+  tryLock: () => Promise<RetentionLock | undefined>;
+} {
+  return {
+    stores: {
+      listExpired: (days, limit) => listExpiredSessionIds(db, days, limit),
+      deleteContent: async (id) => (await deleteSessionContent(db, id)) !== undefined,
+    },
+    tryLock: () => tryAcquireSessionRetentionLock(db),
   };
 }
 
@@ -131,6 +152,16 @@ export {
   type SessionPermissionStore,
 } from './permissions.js';
 export { type ChannelRegistry, createChannelRegistry } from './registry.js';
+export {
+  createRetentionSweeper,
+  type RetentionLock,
+  type RetentionStores,
+  type RetentionSweeper,
+  SESSION_RETENTION_BATCH,
+  SESSION_RETENTION_FIRST_SWEEP_DELAY_MS,
+  SESSION_RETENTION_INTERVAL_MS,
+  SESSION_RETENTION_MAX_BATCHES,
+} from './retention.js';
 export { registerSessionRoutes, type SessionRouteDeps } from './routes.js';
 export {
   createSessionService,

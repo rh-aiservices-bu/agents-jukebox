@@ -28,7 +28,12 @@ import {
   agentError,
   INVALID_BODY,
 } from '../agents/access.js';
-import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
+import {
+  type AppendSessionEventResult,
+  type AppendSessionOptions,
+  type SessionAppendEffects,
+  SessionEndedError,
+} from '../db/stores/session-event-store.js';
 import type { EnqueueOutboxInput, OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { SessionBus } from './bus.js';
@@ -124,6 +129,16 @@ export function parseAfterValue(raw: unknown): SessionResult<number> {
   return { ok: true, value };
 }
 
+/** #362 — the stored title is one line, ≤ SESSION_TITLE_MAX_LENGTH code
+ *  points (`String.slice` could split a surrogate pair and store U+FFFD).
+ *  A whitespace-only message yields no title; the full text stays only in
+ *  the event payload. */
+export function sessionTitleFromMessage(text: string): string | undefined {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized === '') return undefined;
+  return Array.from(normalized).slice(0, SESSION_TITLE_MAX_LENGTH).join('');
+}
+
 /** The wire projection of a session row: exactly the contract's
  *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker). */
 export function toSessionSummary(row: SessionRow): SessionSummary {
@@ -151,6 +166,8 @@ export interface SessionApiStores {
   appendEvent(
     draft: SessionEventDraft,
     outbox: EnqueueOutboxInput,
+    effects?: SessionAppendEffects,
+    options?: AppendSessionOptions,
   ): Promise<AppendSessionEventResult>;
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
   enqueueOutbox(input: EnqueueOutboxInput): Promise<OutboxRow>;
@@ -310,8 +327,28 @@ export function createSessionService(deps: {
         createdBy: input.author.sub,
       } satisfies EnqueueOutboxInput;
       // One transaction: the user event and the prompt command commit
-      // together, so a crash between them cannot lose the prompt.
-      const appended = await stores.appendEvent(draft, outbox);
+      // together, so a crash between them cannot lose the prompt. #362 — an
+      // untitled session takes its title from this first message in the same
+      // transaction; a supplied title is never overwritten.
+      const sessionTitle = session.title === '' ? sessionTitleFromMessage(input.text) : undefined;
+      let appended: AppendSessionEventResult;
+      try {
+        // `requireActive`: re-check the state under the append's row lock, so
+        // an expiry tick that committed between the read above and here
+        // answers session_ended instead of stranding an event on deleted
+        // content (the `state` check above stays the common-path fast no).
+        appended = await stores.appendEvent(
+          draft,
+          outbox,
+          sessionTitle === undefined ? undefined : { sessionTitle },
+          { requireActive: true },
+        );
+      } catch (err) {
+        if (err instanceof SessionEndedError) {
+          return failure(409, SESSION_ENDED);
+        }
+        throw err;
+      }
       if (!appended.duplicate) {
         // Before the 202 reaches the caller, so a live stream sees it first.
         bus.publish(input.sessionId, { ...draft, seq: appended.seq } as SessionEvent);

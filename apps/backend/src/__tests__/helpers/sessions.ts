@@ -11,7 +11,12 @@ import { randomUUID } from 'node:crypto';
 
 import type { SessionCommand, SessionEvent, SessionEventDraft } from '@agents-jukebox/shared';
 
-import type { AppendSessionEventResult } from '../../db/stores/session-event-store.js';
+import {
+  type AppendSessionEventResult,
+  type AppendSessionOptions,
+  type SessionAppendEffects,
+  SessionEndedError,
+} from '../../db/stores/session-event-store.js';
 import type { EnqueueOutboxInput, OutboxRow } from '../../db/stores/session-outbox-store.js';
 import {
   type DecidePermissionInput,
@@ -58,6 +63,8 @@ export interface MemorySessions {
   listUndelivered(agentId: string): OutboxRow[];
   /** The next `appendEvent` waits for this before it writes (race tests). */
   deferNextAppend(wait: Promise<void>): void;
+  /** Resolves when a deferred `appendEvent` reaches its gate. */
+  appendStarted: Promise<void>;
   /** The next `listEvents` waits for this before it returns (race tests). */
   deferNextListEvents(wait: Promise<void>): void;
   /** Resolves when the first backlog read begins. */
@@ -74,6 +81,8 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   let listGate: Promise<void> | undefined;
   const started = deferred<void>();
   let startedResolved = false;
+  const appendStarted = deferred<void>();
+  let appendStartedResolved = false;
 
   function buildOutbox(input: EnqueueOutboxInput): OutboxRow {
     const id = input.id ?? randomUUID();
@@ -122,6 +131,8 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   async function append(
     draft: SessionEventDraft,
     outboxInput?: EnqueueOutboxInput,
+    effects?: SessionAppendEffects,
+    options?: AppendSessionOptions,
   ): Promise<AppendSessionEventResult> {
     const row = rows.get(draft.sessionId);
     if (row === undefined) {
@@ -138,7 +149,17 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     const outboxRow = outboxInput === undefined ? undefined : buildOutbox(outboxInput);
     const gate = appendGate;
     appendGate = undefined;
-    if (gate !== undefined) await gate;
+    if (gate !== undefined) {
+      if (!appendStartedResolved) {
+        appendStartedResolved = true;
+        appendStarted.resolve();
+      }
+      await gate;
+    }
+    // #362 — the SQL `next_seq` bump re-checks the state under the row lock.
+    if (options?.requireActive === true && row.state !== 'active') {
+      throw new SessionEndedError(draft.sessionId);
+    }
     const seq = row.nextSeq;
     const event = { ...draft, seq } as SessionEvent;
     (eventsBySession.get(draft.sessionId) ?? []).push(event);
@@ -146,6 +167,11 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     row.lastSeq = seq;
     row.lastEventAt = new Date(now()).toISOString();
     if (outboxRow !== undefined) outbox.push(outboxRow);
+    // #362 — the title rides the same atomic append; a session that already
+    // has one is never overwritten (the SQL `WHERE title = ''`).
+    if (effects?.sessionTitle !== undefined && row.title === '') {
+      row.title = effects.sessionTitle;
+    }
     return { seq, duplicate: false };
   }
 
@@ -336,8 +362,8 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
         .slice(0, limit);
     },
-    async appendEvent(draft, outboxInput) {
-      return append(draft, outboxInput);
+    async appendEvent(draft, outboxInput, effects, options) {
+      return append(draft, outboxInput, effects, options);
     },
     async listEvents(sessionId, afterSeq, limit) {
       return listEvents(sessionId, afterSeq, limit);
@@ -366,6 +392,7 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     deferNextAppend(wait) {
       appendGate = wait;
     },
+    appendStarted: appendStarted.promise,
     deferNextListEvents(wait) {
       listGate = wait;
     },
