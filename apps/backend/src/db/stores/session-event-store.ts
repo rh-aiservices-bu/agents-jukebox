@@ -7,6 +7,7 @@
 import type { SessionEvent, SessionEventDraft, SessionEventType } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../connection.js';
+import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
 
 export class SessionNotFoundError extends Error {
   constructor(sessionId: string) {
@@ -43,9 +44,14 @@ function toEvent(row: SessionEventDbRow): SessionEvent {
   } as SessionEvent;
 }
 
-export async function appendSessionEvent(
+/** The one transaction body. `afterInsert` runs only in the new-row branch,
+ *  between the INSERT and the COMMIT — #355's prompt command rides there so
+ *  the user event and the outbox row are atomic. The duplicate branch rolls
+ *  the counter bump back and never calls it. */
+async function runAppend(
   db: TransactionalDb,
   draft: SessionEventDraft,
+  afterInsert?: (client: Queryable) => Promise<void>,
 ): Promise<AppendSessionEventResult> {
   const client = await db.connect();
   let destroy = false;
@@ -79,6 +85,7 @@ export async function appendSessionEvent(
       );
       const row = inserted.rows[0];
       if (row !== undefined) {
+        await afterInsert?.(client);
         await client.query('COMMIT');
         return { seq: Number(row.seq), duplicate: false };
       }
@@ -105,6 +112,25 @@ export async function appendSessionEvent(
   } finally {
     client.release(destroy ? true : undefined);
   }
+}
+
+export async function appendSessionEvent(
+  db: TransactionalDb,
+  draft: SessionEventDraft,
+): Promise<AppendSessionEventResult> {
+  return runAppend(db, draft);
+}
+
+/** #355 — the user message event and its prompt command commit in one
+ *  transaction (exactly-once delivery starts at the durable write). */
+export async function appendSessionEventWithOutbox(
+  db: TransactionalDb,
+  draft: SessionEventDraft,
+  outbox: EnqueueOutboxInput,
+): Promise<AppendSessionEventResult> {
+  return runAppend(db, draft, async (client) => {
+    await enqueueOutbox(client, outbox);
+  });
 }
 
 export async function listSessionEvents(

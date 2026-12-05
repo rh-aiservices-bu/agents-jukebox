@@ -10,6 +10,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(sessions): the session API and the SSE event stream (#355, M23) —
+  six authenticated routes under `/api/agents/:id` (list/create sessions,
+  stored events, the live stream, messages and cancel) with the agent
+  access matrix (owner/shared read and write; administrators see session
+  metadata only) and one `404 session_not_found` body for unknown, foreign
+  and malformed session ids. A message appends the user event and its
+  `prompt` command in one transaction, publishes the event before the
+  `202` and sets `delivered_at` only on the host's `command_ack`, so a
+  channel-down prompt is replayed exactly once. The stream is server-sent
+  events with `Last-Event-ID`/`?after=` resume, `seq` de-duplication, a
+  15 s keep-alive and a final `event: revoked` frame on share removal or
+  shutdown; open streams are bounded by
+  `consoleLimits.sessionMaxStreamsPerAgent` (default 3) and
+  `consoleLimits.sessionMaxStreamsPerUser` (default 8, admins exempt from
+  the per-user bound only). Three new audit events (`session.create`,
+  `session.message`, `session.cancel`) carry ids and the text's byte
+  length only, never conversation content.
 - feat(sessions): session composition and the harness chat catalog fields
   (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
   `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)

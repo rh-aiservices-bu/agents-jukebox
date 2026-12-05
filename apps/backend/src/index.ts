@@ -31,6 +31,8 @@ import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
   SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+  SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+  SESSION_MAX_STREAMS_PER_USER_DEFAULT,
   SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import {
@@ -62,7 +64,7 @@ import {
   createNetworkCeilingProvider,
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
-import { bindSessionStores, channelProviderName } from './sessions/index.js';
+import { bindSessionApiStores, bindSessionStores, channelProviderName } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 
@@ -115,6 +117,9 @@ async function run(): Promise<void> {
   // pattern) and shared by the runtime's credential ensure and the channel
   // endpoint.
   const sessionStores = bindSessionStores(db);
+  // #355 — the session API's store slice (the two `…WithOutbox` functions
+  // keep the exactly-once writes atomic).
+  const sessionApiStores = bindSessionApiStores(db);
   // #92 — the shared registries: one bound store shared by the admin routes,
   // the agent routes and the runtime read.
   const sharedRegistryStore = bindSharedRegistryStore(db);
@@ -412,7 +417,12 @@ async function run(): Promise<void> {
     },
     sessions: {
       ...sessionStores,
+      api: sessionApiStores,
       frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+      streamLimits: {
+        maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+        maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+      },
     },
     staticDir: config.staticDir,
     db,

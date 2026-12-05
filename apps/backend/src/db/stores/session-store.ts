@@ -4,6 +4,7 @@
 // to remember the counter's off-by-one. #353's channel handler owns
 // `bindHarnessSession`/`endSession`; #362 owns `deleteSessionContent`.
 import type { Queryable, TransactionalDb } from '../connection.js';
+import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
 
 export interface SessionRow {
   id: string;
@@ -53,7 +54,8 @@ function toSession(row: SessionDbRow): SessionRow {
   };
 }
 
-export async function createSession(
+/** The bare insert, shared by the single-statement and transactional paths. */
+async function insertSession(
   db: Queryable,
   input: { id: string; agentId: string; title?: string; createdBy: string },
 ): Promise<SessionRow> {
@@ -68,6 +70,43 @@ export async function createSession(
     throw new Error('createSession: no row returned');
   }
   return toSession(row);
+}
+
+export async function createSession(
+  db: Queryable,
+  input: { id: string; agentId: string; title?: string; createdBy: string },
+): Promise<SessionRow> {
+  return insertSession(db, input);
+}
+
+/** #355 — the session row and its `session_new` command commit together, so
+ *  a crash between the two writes can never leave a session the host was
+ *  never told about (or a command for a session that does not exist). */
+export async function createSessionWithOutbox(
+  db: TransactionalDb,
+  input: { id: string; agentId: string; title?: string; createdBy: string },
+  outbox: EnqueueOutboxInput,
+): Promise<SessionRow> {
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const row = await insertSession(client, input);
+      await enqueueOutbox(client, outbox);
+      await client.query('COMMIT');
+      return row;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
 }
 
 export async function getSessionForAgent(

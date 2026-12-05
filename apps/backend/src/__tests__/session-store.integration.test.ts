@@ -7,8 +7,10 @@ import { expect, it } from 'vitest';
 
 import {
   appendSessionEvent,
+  appendSessionEventWithOutbox,
   createAgent,
   createSession,
+  createSessionWithOutbox,
   deleteSessionContent,
   enqueueOutbox,
   getSessionForAgent,
@@ -229,6 +231,113 @@ describeWithDatabase('session stores (integration, #351)', () => {
       // Idempotent: a second call keeps the first timestamp.
       const again = await deleteSessionContent(pool, sessionId);
       expect(again?.contentDeletedAt).toBe(deleted?.contentDeletedAt);
+    });
+  });
+
+  it('createSessionWithOutbox writes both rows or neither (#355)', async () => {
+    await withAgentDb(async (pool, agentId) => {
+      const sessionId = randomUUID();
+      const outboxId = randomUUID();
+      const row = await createSessionWithOutbox(
+        pool,
+        { id: sessionId, agentId, title: 'atomic', createdBy: 'alice' },
+        {
+          id: outboxId,
+          agentId,
+          sessionId,
+          kind: 'session_new',
+          payload: { kind: 'session_new', sessionId },
+          createdBy: 'alice',
+        },
+      );
+      expect(row.id).toBe(sessionId);
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.title).toBe('atomic');
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((r) => r.id)).toContain(outboxId);
+
+      // A colliding outbox id rolls the session insert back.
+      const colliding = randomUUID();
+      await enqueueOutbox(pool, {
+        id: colliding,
+        agentId,
+        sessionId,
+        kind: 'cancel',
+        payload: { kind: 'cancel', sessionId },
+        createdBy: 'alice',
+      });
+      const rolledBack = randomUUID();
+      await expect(
+        createSessionWithOutbox(
+          pool,
+          { id: rolledBack, agentId, createdBy: 'alice' },
+          {
+            id: colliding,
+            agentId,
+            sessionId: rolledBack,
+            kind: 'session_new',
+            payload: { kind: 'session_new', sessionId: rolledBack },
+            createdBy: 'alice',
+          },
+        ),
+      ).rejects.toBeDefined();
+      expect(await getSessionForAgent(pool, agentId, rolledBack)).toBeUndefined();
+    });
+  });
+
+  it('appendSessionEventWithOutbox commits both rows, rolls back together and skips the outbox on a duplicate (#355)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      const first = messageDraft(sessionId);
+      const outboxId = randomUUID();
+      await expect(
+        appendSessionEventWithOutbox(pool, first, {
+          id: outboxId,
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'hello' },
+          createdBy: 'alice',
+        }),
+      ).resolves.toEqual({ seq: 1, duplicate: false });
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((r) => r.id)).toEqual([outboxId]);
+
+      // A failing outbox insert rolls the event and the next_seq bump back.
+      const colliding = randomUUID();
+      await enqueueOutbox(pool, {
+        id: colliding,
+        agentId,
+        sessionId,
+        kind: 'cancel',
+        payload: { kind: 'cancel', sessionId },
+        createdBy: 'alice',
+      });
+      await expect(
+        appendSessionEventWithOutbox(pool, messageDraft(sessionId), {
+          id: colliding,
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'lost' },
+          createdBy: 'alice',
+        }),
+      ).rejects.toBeDefined();
+      expect((await listSessionEvents(pool, sessionId)).map((event) => event.seq)).toEqual([1]);
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.nextSeq).toBe(2);
+
+      // The duplicate hostEventId branch returns the stored seq and inserts
+      // no outbox row (a retry is idempotent end to end).
+      const secondOutbox = randomUUID();
+      await expect(
+        appendSessionEventWithOutbox(pool, first, {
+          id: secondOutbox,
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'hello' },
+          createdBy: 'alice',
+        }),
+      ).resolves.toEqual({ seq: 1, duplicate: true });
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((r) => r.id)).not.toContain(
+        secondOutbox,
+      );
     });
   });
 

@@ -34,7 +34,12 @@ import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
-import { type BackendConfig, DEFAULT_PROVIDERS } from './config.js';
+import {
+  type BackendConfig,
+  DEFAULT_PROVIDERS,
+  SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+  SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+} from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialHosts } from './credentials/store.js';
@@ -46,7 +51,19 @@ import {
   resolveCeiling,
 } from './policy/network-ceiling.js';
 import { registerSecurityHeaders } from './security-headers.js';
-import { registerSessionChannelRoutes, type SessionStores } from './sessions/index.js';
+import {
+  type ChannelRegistry,
+  createChannelRegistry,
+  createSessionBus,
+  createSessionStreams,
+  registerSessionChannelRoutes,
+  registerSessionRoutes,
+  type SessionApiStores,
+  type SessionBus,
+  type SessionStores,
+  type SessionStreamLimits,
+  type SessionStreams,
+} from './sessions/index.js';
 import { registerStatic } from './static.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
@@ -167,7 +184,17 @@ export interface CreateAppOptions {
   // #353 — the session channel's stores and frame-rate bound. Optional like
   // the rest of the block: absent = no /agent-channel/ surface (DB-free
   // apps), production always wires it (index.ts).
-  sessions?: SessionStores & { frameRate: number };
+  // #355 — `api` present = the session API/SSE routes register (production
+  // always passes it; channel-only test apps omit it). `bus`, `registry` and
+  // `streamHeartbeatMs` are test seams only; production leaves them unset.
+  sessions?: SessionStores & {
+    frameRate: number;
+    api?: SessionApiStores;
+    streamLimits?: SessionStreamLimits;
+    bus?: SessionBus;
+    registry?: ChannelRegistry;
+    streamHeartbeatMs?: number;
+  };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #182 — the /api/ready DB leg. Optional like every other block: absent =
@@ -340,18 +367,45 @@ export async function registerRoutes(
   app: FastifyInstance,
   options?: CreateAppOptions,
 ): Promise<void> {
-  // #150 — the live-terminal revocation registry: the bridge registers its
-  // attached sockets, the agent routes (shares replacement, agent delete)
-  // re-decide them. Built here because this is the only place both
-  // registrations meet; only meaningful when both are wired (a term-only
-  // app has no agent API, so no socket can attach).
+  // #150 — the live-connection revocation registry: the bridge registers its
+  // attached sockets (#355 adds the session SSE streams), the agent routes
+  // (shares replacement, agent delete) re-decide them. Built here because
+  // this is the only place the registrations meet; only meaningful when the
+  // agent API is wired (a term-only app has no agent API, so no socket can
+  // attach), and #355 needs it without `/term`.
   const revocation =
-    options?.term !== undefined && options.agents !== undefined
+    options?.agents !== undefined &&
+    (options.term !== undefined || options.sessions?.api !== undefined)
       ? createTermRevocation({ store: options.agents.store, log: app.log })
       : undefined;
   // #113 — the ONE upgrade table: term pushes `/term/`, the apps plugin
   // pushes `/apps/`; the listener closes over the array (`upgrade.ts`).
   const upgradeRoutes: UpgradeRoute[] = [];
+
+  // #355 — the session API's two shared singletons: the in-process event bus
+  // (#353's channel publishes into it) and the live-channel registry the
+  // message route flushes through. The stream set exists only when the
+  // agent API can authorize callers; both test seams are optional.
+  const sessionBus: SessionBus | undefined =
+    options?.sessions?.api === undefined ? undefined : (options.sessions.bus ?? createSessionBus());
+  const channelRegistry: ChannelRegistry | undefined =
+    options?.sessions === undefined
+      ? undefined
+      : (options.sessions.registry ?? createChannelRegistry());
+  const sessionStreams: SessionStreams | undefined =
+    options?.agents !== undefined && options.sessions?.api !== undefined && sessionBus !== undefined
+      ? createSessionStreams({
+          listEvents: options.sessions.api.listEvents,
+          bus: sessionBus,
+          revocation,
+          limits: options.sessions.streamLimits ?? {
+            maxPerAgent: SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+            maxPerUser: SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+          },
+          heartbeatMs: options.sessions.streamHeartbeatMs,
+          log: app.log,
+        })
+      : undefined;
 
   if (options?.term) {
     registerTermRoutes(app, {
@@ -383,6 +437,10 @@ export async function registerRoutes(
       store: options.agents.store,
       upgradeRoutes,
       log: app.log,
+      registry: channelRegistry,
+      ...(sessionBus === undefined
+        ? {}
+        : { publish: (event) => sessionBus.publish(event.sessionId, event) }),
     });
   }
 
@@ -510,6 +568,24 @@ export async function registerRoutes(
           options.auth === undefined
             ? undefined
             : { publicOrigin: options.auth.config.publicOrigin },
+      });
+    }
+    // #355 — the session API and SSE stream, beside the agent routes: the
+    // same `loadAgentForUser` instance, the same runtime status projection.
+    if (
+      options.sessions?.api !== undefined &&
+      sessionStreams !== undefined &&
+      sessionBus !== undefined &&
+      channelRegistry !== undefined
+    ) {
+      registerSessionRoutes(app, {
+        loadAgentForUser,
+        adminGroup,
+        statusOf: (agent) => runtime.statusOf(agent),
+        api: options.sessions.api,
+        bus: sessionBus,
+        channels: channelRegistry,
+        streams: sessionStreams,
       });
     }
   }
