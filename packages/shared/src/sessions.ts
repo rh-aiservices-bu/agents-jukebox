@@ -296,7 +296,8 @@ export interface SessionAckFrame {
   type: 'ack';
   sessionId: string;
   upTo: number;
-  /** The host event id of the event at `upTo`; the host trims its journal through it. */
+  /** The host event id of the event at `upTo`; the host trims its journal
+   *  through it. Empty on the resume ack: nothing to trim. */
   hostEventId: string;
 }
 
