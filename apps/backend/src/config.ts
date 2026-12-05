@@ -157,7 +157,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   },
   ocbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-11@sha256:6e7cf5dc58c14dee5360865d219c9fd1aa8cbd479be2f4d8de22c788abae1c80',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-12@sha256:18cf45f6159df1d7aed83b91a8bf79a590cd2cc8522e42999eda9e6e32d42a00',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
