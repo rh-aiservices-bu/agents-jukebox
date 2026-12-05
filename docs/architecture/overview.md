@@ -145,6 +145,19 @@ reverted: every agent pane reports `bash` under the multi-command
 wrapper), and the bottom slice fed to the packs is capped at 1 KiB per
 line.
 
+Since #361 the resolver reads a third and highest tier: while a session
+channel is connected, the session host's stored `status` events write
+`session_state`/`session_kind` onto the same `agent_status` row (migration
+024), and that tier outranks both screen-derived tiers. It is not aged —
+its lifetime is the channel, not the clock, so a long turn or a long held
+approval stays `working`/`blocked` instead of ageing to idle. The channel
+clears it on an identity-checked close (a replaced socket's close never
+clears its successor's tier) and the console clears every row before
+`listen`, because a killed process cannot; absent a live channel the OSC
+and manifest tiers apply again. A held permission request maps to `blocked`
+with kind `permission`. The session writer follows the same 12.5 rule as
+the other two: `last_activity_at` moves only on a state-word change.
+
 ### Inference wiring (#70)
 
 Two non-secret ADR-006 channel 1 shared-env keys, `JUKEBOX_LLM_BASE_URL`
