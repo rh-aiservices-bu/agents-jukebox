@@ -289,6 +289,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
+  `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
+  'ask' }`; without it OpenCode auto-approves every tool call, so no
+  `permission` event ever reached the console and the approval UI had nothing
+  to show. `webfetch` stays auto-approved (the S19-proven minimum); the filter
+  is the harness's per-create env, so the terminal TUI asks too and an
+  existing agent picks it up on recreate.
+
 - fix(sessions): three defects found by the M23 gate (#352/#353/#357, M23) —
   the ocbox image installs `libatomic` (the Node SEA session host failed to
   exec without it, and the build now fails on any unresolved library); the
