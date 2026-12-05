@@ -385,6 +385,51 @@ describe('Chat', () => {
     expect(await screen.findByText('Could not load the conversation')).toBeInTheDocument();
   });
 
+  it('keeps the newest create when an A→B→A request answers late', async () => {
+    // A1 (agent a), then A→B→A and A2 (agent a again), both still in flight.
+    // Each request mints its own session; A2 answers first and A1 lands late.
+    // Only the newest request for the current agent may own the view.
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const pendingCreates = [first, second];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        if ((init?.method ?? 'GET') === 'POST' && path === SESSIONS_PATH) {
+          const reply = pendingCreates.shift();
+          if (reply !== undefined) {
+            return reply.promise;
+          }
+        }
+        return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+      }),
+    );
+    const streams = fakeStreams();
+    const { rerender } = render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
+    rerender(<Chat agentId="b" streamFactory={streams.factory} />);
+    rerender(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
+
+    await act(async () => {
+      second.resolve(jsonResponse(201, { ...SESSION, id: 's-a2' }));
+    });
+    await openStream(streams);
+    expect(streams.current()?.url).toBe('/api/agents/a/sessions/s-a2/stream');
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'draft on A2' } });
+
+    // The stale A1 completion must not replace A2 or remount the view.
+    await act(async () => {
+      first.resolve(jsonResponse(201, { ...SESSION, id: 's-a1' }));
+    });
+    expect(streams.sources).toHaveLength(1);
+    expect(streams.current()?.url).toBe('/api/agents/a/sessions/s-a2/stream');
+    expect(screen.getByRole('textbox', { name: 'Message the agent' })).toHaveValue('draft on A2');
+  });
+
   it('never writes message text to localStorage or sessionStorage', async () => {
     localStorage.clear();
     sessionStorage.clear();

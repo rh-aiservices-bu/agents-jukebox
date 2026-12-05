@@ -74,9 +74,13 @@ describe('useSessionStream', () => {
     const firstPage = Array.from({ length: 500 }, (_unused, index) =>
       chunk(index + 1, `chunk ${index + 1}`),
     );
+    // The server answers `nextSeq` with the last returned seq
+    // (`sessions/service.ts`) and the next page selects `seq > after`
+    // (`session-event-store.ts`), so a full first page ends its cursor at 500
+    // and 501 is the first row of the second page.
     const mock = stubApi({
-      [`GET ${eventsPath()}`]: { status: 200, body: { events: firstPage, nextSeq: 501 } },
-      [`GET ${eventsPath(501)}`]: {
+      [`GET ${eventsPath()}`]: { status: 200, body: { events: firstPage, nextSeq: 500 } },
+      [`GET ${eventsPath(500)}`]: {
         status: 200,
         body: { events: [chunk(501, 'last', true)], nextSeq: 501 },
       },
@@ -87,7 +91,7 @@ describe('useSessionStream', () => {
     await waitFor(() => expect(result.current.events).toHaveLength(501));
     expect(mock.mock.calls.map(([input]) => String(input))).toEqual([
       eventsPath(),
-      eventsPath(501),
+      eventsPath(500),
     ]);
     await waitFor(() => expect(streams.current()).toBeDefined());
     expect(streams.current()?.url).toBe(`${STREAM_PATH}?after=501`);

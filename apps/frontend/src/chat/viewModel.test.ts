@@ -95,7 +95,13 @@ describe('foldSessionEvents', () => {
         description: 'Run a command?',
         options: ['allow_once', 'deny'],
       }),
-      permissionEvent({ seq: 2, requestId: 'req-1', state: 'decided', decision: 'deny' }),
+      permissionEvent({
+        seq: 2,
+        requestId: 'req-1',
+        state: 'decided',
+        decision: 'deny',
+        decidedBy: 'user-2',
+      }),
     ]);
     expect(view.items).toHaveLength(1);
     expect(view.items[0]).toMatchObject({
@@ -104,6 +110,7 @@ describe('foldSessionEvents', () => {
       state: 'decided',
       description: 'Run a command?',
       decision: 'deny',
+      decidedBy: 'user-2',
     });
   });
 

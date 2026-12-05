@@ -159,6 +159,7 @@ export interface PermissionEventOptions {
   description?: string;
   options?: PermissionOption[];
   decision?: PermissionOption;
+  decidedBy?: string;
 }
 
 export function permissionEvent(options: PermissionEventOptions): SessionPermissionEvent {
@@ -171,6 +172,7 @@ export function permissionEvent(options: PermissionEventOptions): SessionPermiss
       description: options.description,
       options: options.options,
       decision: options.decision,
+      decidedBy: options.decidedBy,
     },
   };
 }
