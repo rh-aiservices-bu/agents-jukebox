@@ -2269,3 +2269,9 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   events (`M23-GATE-OK`) with no terminal or browser attached to the sandbox;
   the egress preflight passed for both `/bin/bash` and `/usr/bin/bash` before
   the network rows.
+- **The resume ack may omit the host event id.** `flushResume` sends one
+  `ack` per known session with `hostEventId: ''` (it trims nothing); the
+  host's `isSessionFrame` must accept an empty string there. Requiring a
+  non-empty id made the host reject the first frame after every reconnect
+  (`channel_invalid_frame`, close 1005) so the outbox never flushed (#353,
+  gate 2026-12-05).

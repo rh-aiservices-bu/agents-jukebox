@@ -289,6 +289,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(sessions): three defects found by the M23 gate (#352/#353/#357, M23) —
+  the ocbox image installs `libatomic` (the Node SEA session host failed to
+  exec without it, and the build now fails on any unresolved library); the
+  host sends the supervisor's `openshell:resolve:env:` placeholder as the
+  WebSocket handshake bearer (the egress proxy substitutes the real secret;
+  without the header the console answered 401 and the host reconnected
+  forever); and the resume ack's empty `hostEventId` is accepted (the host
+  rejected it as `channel_invalid_frame`, so the outbox never flushed after a
+  reconnect). Images: ocbox `1.19.3-13`, session-host `0.1.0-8`.
+
 - fix(dev-install): with `MAAS_PROXY_ENABLED=true`, `install.sh profiles`
   now also points the cxbox Codex profile (`m8-cxbox-codex-maas`) at the
   proxy host with `/maas/v1/**`, matching the console's existing cxbox
