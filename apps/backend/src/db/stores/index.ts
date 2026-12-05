@@ -21,14 +21,17 @@ export {
 } from './agent-credential-store.js';
 export {
   type AgentStatusRow,
+  clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
+  clearSessionTier,
   deleteForAgent,
   getAgentStatus,
   type PresenceReportInput,
   touchSeen,
   upsertManifest,
   upsertReported,
+  upsertSession,
 } from './agent-status-store.js';
 export {
   type AgentAccess,

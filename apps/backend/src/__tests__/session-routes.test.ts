@@ -155,6 +155,8 @@ async function createRouteFixture(opts?: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
       bus,
       registry: fake.registry,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },

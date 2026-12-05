@@ -100,6 +100,14 @@ export interface SessionChannelDeps {
   permissionTimeoutS: number;
   /** #355 wires the in-process event bus; absent is a no-op in #353. */
   publish?: (event: SessionEvent) => void;
+  /** #361 — the session presence tier: a stored `status` event writes it,
+   *  an identity-checked close clears it. Injected (the collector's
+   *  `upsertReported` pattern), never a pool. */
+  upsertSession: (
+    agentId: string,
+    input: { state: string; kind: string | null },
+  ) => Promise<unknown>;
+  clearSession: (agentId: string) => Promise<unknown>;
   /** Test seam; production uses the module constants. */
   helloTimeoutMs?: number;
   pingIntervalMs?: number;
@@ -344,6 +352,25 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       state.events += 1;
       deps.publish?.({ ...draft, seq: appended.seq } as SessionEvent);
+      // #361 — the session presence tier: a stored `status` event is the only
+      // writer (never the payload's detail/commandId). Best-effort: a failed
+      // presence write must not fail the channel.
+      if (draft.type === 'status') {
+        void deps
+          .upsertSession(agentId, {
+            state: draft.payload.state,
+            kind:
+              draft.payload.state === 'blocked' && draft.payload.detail === 'permission_requested'
+                ? 'permission'
+                : null,
+          })
+          .catch((err: unknown) =>
+            deps.log.warn(
+              { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+              'session presence write failed',
+            ),
+          );
+      }
       send(ws, {
         type: 'ack',
         sessionId: draft.sessionId,
@@ -459,7 +486,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     ws.on('close', (code) => {
       clearTimeout(helloTimer);
       clearInterval(pingTimer);
-      registry.remove(agentId, ws);
+      // #361 — the session tier's lifetime is the connection. Only the socket
+      // that was still the registered one may clear it: a replaced socket's
+      // close must not clear its successor's tier.
+      if (registry.remove(agentId, ws)) {
+        void deps
+          .clearSession(agentId)
+          .catch((err: unknown) =>
+            deps.log.warn(
+              { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+              'session presence clear failed',
+            ),
+          );
+      }
       deps.log.info(
         {
           agentId,

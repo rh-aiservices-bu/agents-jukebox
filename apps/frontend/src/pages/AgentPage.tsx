@@ -14,6 +14,7 @@ import {
   type AgentDetail,
   type AgentPresence,
   type AgentStatus,
+  isChatDeclared,
 } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -46,6 +47,7 @@ import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
+import { Chat } from '../chat/Chat';
 import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
@@ -56,6 +58,7 @@ import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
+import { listEnabledHarnesses } from '../lib/adminApi';
 import { getAgent } from '../lib/agentApi';
 import {
   useAgentPresenceNotifications,
@@ -163,9 +166,14 @@ export function AgentPage() {
   const { addNotification } = useNotifications();
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
-  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration' | 'policy'>(
-    'terminal',
-  );
+  const [activeTab, setActiveTab] = useState<
+    'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
+  >('terminal');
+  // #361 — the Chat tab exists only for a harness whose enabled catalog row
+  // declares a usable chat interface (#353's `isChatDeclared`). Fail-open
+  // until the fetch answers (and on failure): Chat renders its own
+  // unavailable state and the server stays the authority.
+  const [chatDeclared, setChatDeclared] = useState(true);
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
@@ -187,11 +195,38 @@ export function AgentPage() {
   // decision.
   const storeSummary = agents.find((a) => a.id === id);
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
+  const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
     if (liveStatus !== 'running') {
       setPaneTitle('');
     }
   }, [liveStatus]);
+
+  // #361 — fetch the enabled catalog once per harness key and hide the Chat
+  // tab when its row does not declare chat (no interface entry -> hidden; a
+  // failed fetch keeps the fail-open default).
+  useEffect(() => {
+    if (harnessKey === null) {
+      return;
+    }
+    let cancelled = false;
+    void listEnabledHarnesses()
+      .then((rows) => {
+        if (cancelled) {
+          return;
+        }
+        const row = rows.find((r) => r.key === harnessKey);
+        if (row !== undefined) {
+          setChatDeclared(isChatDeclared(row));
+        }
+      })
+      .catch(() => {
+        // fail-open: Chat's own errors are the surface
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [harnessKey]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
@@ -439,7 +474,7 @@ export function AgentPage() {
         <Tabs
           activeKey={activeTab}
           onSelect={(_e, k) =>
-            setActiveTab(k as 'terminal' | 'sharing' | 'configuration' | 'policy')
+            setActiveTab(k as 'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy')
           }
           aria-label="Agent sections"
           mountOnEnter
@@ -497,6 +532,14 @@ export function AgentPage() {
               </EmptyState>
             )}
           </Tab>
+          {chatDeclared && (
+            <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
+              {/* #361 — #359's streamed view; `mountOnEnter` (the Tabs
+                  default above) mounts it on first open and unmounts it on
+                  switch, which closes its EventSource. */}
+              <Chat agentId={agent.id} />
+            </Tab>
+          )}
           {canManage && (
             <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
               {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline

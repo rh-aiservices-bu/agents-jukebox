@@ -150,6 +150,8 @@ async function createPermissionFixture(opts?: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: timeoutS,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
       bus,
       registry: fake.registry,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },

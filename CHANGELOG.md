@@ -10,6 +10,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(presence): the session presence tier and the AgentPage Chat tab (#361,
+  M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
+  session channel writes it from stored `status` events (`blocked` +
+  `permission_requested` → kind `permission`), clears it on an
+  identity-checked close (a replaced socket never clears its successor) and
+  the console clears every row before `listen`; the resolver ranks it above
+  the OSC and manifest tiers and never ages it, so a long turn or a long
+  hold is not reported idle. The agent page gains a Chat tab
+  (`Chat` from #359) only for a harness whose enabled catalog row passes
+  `isChatDeclared`; the temporary `/agents/:id/chat` route is removed.
+  The OSC and manifest tiers keep their writers and stamps; the PG cases run in CI.
+
 - feat(chat): the chat view streams a session and sends messages (#359, M24) —
   `lib/sessionApi.ts` wraps the six session routes through `apiJson` with one
   error mapper; `chat/useSessionStream.ts` follows the event stream from a

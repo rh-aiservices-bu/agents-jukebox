@@ -11,6 +11,7 @@ import {
   AGENT_SHARED,
   authenticatedApi,
   ME_ADMIN,
+  makeHarnessEntry,
   makeNetworkRequest,
   makePresence,
   toSummary,
@@ -110,6 +111,44 @@ describe('AgentPage', () => {
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 
+  it('the Chat tab is hidden when the harness row does not declare chat (#361)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    // The default fixture's row declares terminal only; the tab starts
+    // fail-open and disappears once the catalog answers.
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('the Chat tab appears for a chat-declared harness and opens the streamed view (#361)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    const tab = await screen.findByRole('tab', { name: 'Chat' });
+    fireEvent.click(tab);
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeInTheDocument();
+  });
+
   it('shared: no Edit, no Delete, no Sharing tab, no Open button; lifecycle actions present', async () => {
     stubApi(
       authenticatedApi(undefined, {
@@ -146,9 +185,11 @@ describe('AgentPage', () => {
     renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     await screen.findByTestId('mock-terminal');
-    expect(terminalProps).toEqual([
-      { agentId: AGENT_SHARED.id, label: 'team-bot', onTitleChange: expect.any(Function) },
-    ]);
+    expect(terminalProps.at(-1)).toEqual({
+      agentId: AGENT_SHARED.id,
+      label: 'team-bot',
+      onTitleChange: expect.any(Function),
+    });
   });
 
   it('admin: Edit, Delete and the Sharing tab are present', async () => {
@@ -176,9 +217,11 @@ describe('AgentPage', () => {
     await screen.findByRole('heading', { name: 'demo', level: 2 });
     expect(await screen.findByText('Running')).toBeInTheDocument();
     await screen.findByTestId('mock-terminal');
-    expect(terminalProps).toEqual([
-      { agentId: AGENT_OWNED.id, label: 'demo', onTitleChange: expect.any(Function) },
-    ]);
+    expect(terminalProps.at(-1)).toEqual({
+      agentId: AGENT_OWNED.id,
+      label: 'demo',
+      onTitleChange: expect.any(Function),
+    });
     expect(screen.queryByText('The agent is not running')).not.toBeInTheDocument();
     // #260 — the provider above the routed page hands the terminal the
     // applied theme (light by default here).

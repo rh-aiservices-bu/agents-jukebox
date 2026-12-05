@@ -80,6 +80,11 @@ async function createFixture(opts?: {
   frameRate?: number;
   seededSession?: SessionRow;
   seededOutbox?: OutboxRow;
+  upsertSession?: (
+    agentId: string,
+    input: { state: string; kind: string | null },
+  ) => Promise<unknown>;
+  clearSession?: (agentId: string) => Promise<unknown>;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const { agentA: a, agentB: b } = await seedAgentFixture(store);
@@ -179,6 +184,8 @@ async function createFixture(opts?: {
     },
     frameRate: opts?.frameRate ?? 1000,
     permissionTimeoutS: 300,
+    upsertSession: opts?.upsertSession ?? (async () => undefined),
+    clearSession: opts?.clearSession ?? (async () => undefined),
     upgradeRoutes: [] as UpgradeRoute[],
     log,
   };
@@ -490,6 +497,8 @@ describe('session channel endpoint', () => {
         frameRate: 100,
         permissions: permissionsStub(),
         permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
       },
     });
     await app.listen({ port: 0, host: '127.0.0.1' });
@@ -521,3 +530,82 @@ function rejectionWithOrigin(url: string, secret: string, origin: string): Promi
     socket.once('close', () => reject(new Error('closed without a response')));
   });
 }
+
+describe('session presence tier (#361, M24 24.3)', () => {
+  it('writes the tier from a stored status event and derives the permission kind', async () => {
+    const writes: Array<{ agentId: string; state: string; kind: string | null }> = [];
+    fixture = await createFixture({
+      upsertSession: async (agentId, input) => {
+        writes.push({ agentId, state: input.state, kind: input.kind });
+      },
+    });
+    const session = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000003');
+    fixture.sessions.set(session.id, session);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    socket.send(hello(fixture.agentA.agent.id));
+    await nextMessage(socket); // resume ack
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: session.id,
+          hostEventId: 'presence-1',
+          at: '2026-12-04T00:00:01.000Z',
+          type: 'status',
+          payload: { state: 'blocked', detail: 'permission_requested' },
+        },
+      }),
+    );
+    await nextMessage(socket); // event ack
+    await vi.waitFor(() =>
+      expect(writes).toEqual([
+        {
+          agentId: fixture?.agentA.agent.id,
+          state: 'blocked',
+          kind: 'permission',
+        },
+      ]),
+    );
+    socket.close();
+  });
+
+  it('clears the tier on close', async () => {
+    const cleared: string[] = [];
+    fixture = await createFixture({
+      clearSession: async (agentId) => {
+        cleared.push(agentId);
+      },
+    });
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    socket.send(hello(fixture.agentA.agent.id));
+    await waitForOpen(fixture);
+    socket.close();
+    await vi.waitFor(() => expect(cleared).toEqual([fixture?.agentA.agent.id]));
+  });
+
+  it('a replaced socket close does not clear its successor', async () => {
+    const cleared: string[] = [];
+    fixture = await createFixture({
+      clearSession: async (agentId) => {
+        cleared.push(agentId);
+      },
+    });
+    const first = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    first.send(hello(fixture.agentA.agent.id));
+    await waitForOpen(fixture);
+    const replaced = nextClose(first);
+    const second = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    second.send(hello(fixture.agentA.agent.id));
+    await replaced; // the server closed the replaced socket (4414)
+    // The replaced socket's server-side close handler has run once the close
+    // log line exists; a wrongful clear would have pushed synchronously before
+    // that log (the spy body is synchronous), so this is a real signal, not
+    // a guess at a duration.
+    await vi.waitFor(() =>
+      expect(fixture?.logs.some((line) => line.includes('session channel closed'))).toBe(true),
+    );
+    expect(cleared).toEqual([]);
+    second.close();
+    await vi.waitFor(() => expect(cleared).toEqual([fixture?.agentA.agent.id]));
+  });
+});
