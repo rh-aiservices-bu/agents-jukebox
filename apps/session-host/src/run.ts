@@ -1,6 +1,7 @@
 // Runnable entry (#352): parse the composed env, wire the host, exit codes.
-// `JUKEBOX_CHANNEL_TOKEN` is deliberately never read: the supervisor injects
-// the real credential in the WebSocket handshake (invariant 3/6).
+// `JUKEBOX_CHANNEL_TOKEN` is read as the provider placeholder and sent as the
+// handshake bearer; the supervisor substitutes the real secret (S18,
+// invariant 3/6).
 import { ConfigError, type HostConfig, readConfig } from './config.js';
 import { AlreadyRunningError, SessionHost } from './host.js';
 import { createLogger, type Logger } from './log.js';

@@ -1,9 +1,8 @@
 // Dial-out channel client (#352; S18/ADR-016). One WebSocket per agent. The
-// supervisor substitutes the bearer credential in the handshake, so this file
-// adds no headers and never reads the token env. Reconnects with 1 s → 15 s
-// exponential backoff (±20 % jitter); a 4410 protocol close is fatal, never a
-// reconnect loop.
-
+// supervisor injects `JUKEBOX_CHANNEL_TOKEN` as an `openshell:resolve:env:`
+// placeholder and substitutes the real secret in the handshake (S18: the
+// header must carry the placeholder; the proxy never adds one by itself). The
+// real value never reaches this process and is never logged.
 import {
   isSessionFrame,
   SESSION_CLOSE_PROTOCOL,
@@ -27,6 +26,8 @@ export interface ChannelHandlers {
 export interface ChannelOptions {
   url: string;
   agentId: string;
+  /** `JUKEBOX_CHANNEL_TOKEN` placeholder; sent as `Authorization: Bearer`. */
+  token?: string;
   log: Logger;
   handlers: ChannelHandlers;
   pingIntervalMs?: number;
@@ -93,6 +94,9 @@ export class ChannelClient {
     const socket = new WebSocket(this.options.url, {
       handshakeTimeout: 10_000,
       maxPayload: SESSION_FRAME_MAX_BYTES,
+      ...(this.options.token === undefined
+        ? {}
+        : { headers: { authorization: `Bearer ${this.options.token}` } }),
     });
     this.socket = socket;
 

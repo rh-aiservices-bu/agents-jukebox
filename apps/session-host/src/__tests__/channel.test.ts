@@ -27,6 +27,32 @@ async function startServer(onConnection: (socket: WebSocket) => void): Promise<n
 }
 
 describe('channel client (#352)', () => {
+  it('sends the provider placeholder as the handshake bearer (S18)', async () => {
+    const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    servers.push(server);
+    const authorization = Promise.withResolvers<string | undefined>();
+    server.on('connection', (_socket, request) => {
+      authorization.resolve(request.headers.authorization);
+    });
+    await once(server, 'listening');
+    const address = server.address();
+    if (typeof address !== 'object' || address === null) {
+      throw new Error('no port');
+    }
+    const client = new ChannelClient({
+      url: `ws://127.0.0.1:${address.port}/agent-channel/a1`,
+      agentId: 'a1',
+      token: 'openshell:resolve:env:1_JUKEBOX_CHANNEL_TOKEN',
+      log: captureLogs().log,
+      handlers: { onReady: () => undefined, onFrame: () => undefined, onFatal: () => undefined },
+    });
+    client.start();
+    await expect(authorization.promise).resolves.toBe(
+      'Bearer openshell:resolve:env:1_JUKEBOX_CHANNEL_TOKEN',
+    );
+    client.stop();
+  });
+
   it('treats a 4410 close as a fatal protocol refusal and logs it once', async () => {
     const port = await startServer((socket) => {
       socket.close(4410, 'protocol');

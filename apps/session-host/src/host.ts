@@ -46,6 +46,8 @@ export interface SessionHostOptions {
   channelUrl: string;
   sessionCommand: string[];
   home: string;
+  /** The provider placeholder sent as the bearer credential (S18). */
+  channelToken?: string;
   permissionTimeoutS?: number;
   /** Test-only override; production derives it from permissionTimeoutS. */
   permissionBackstopMs?: number;
@@ -128,6 +130,7 @@ export class SessionHost {
       url: options.channelUrl,
       agentId: options.agentId,
       log: this.log,
+      ...(options.channelToken === undefined ? {} : { token: options.channelToken }),
       handlers: this.channelHandlers(),
     });
   }

@@ -7,11 +7,11 @@ const BASE = {
   JUKEBOX_CHANNEL_URL: 'wss://console.example/agent-channel/a1',
   JUKEBOX_SESSION_COMMAND: '["opencode","acp"]',
   HOME: '/tmp/session-host-home',
-  JUKEBOX_CHANNEL_TOKEN: 'TOKEN_SENTINEL_352',
+  JUKEBOX_CHANNEL_TOKEN: 'openshell:resolve:env:1_JUKEBOX_CHANNEL_TOKEN',
 };
 
 describe('composed env (#352)', () => {
-  it('parses the four names plus HOME and never carries the token', () => {
+  it('parses the composed values and carries the provider placeholder', () => {
     const config = readConfig(BASE);
     expect(config).toEqual({
       agentId: 'a1',
@@ -20,8 +20,15 @@ describe('composed env (#352)', () => {
       home: '/tmp/session-host-home',
       permissionTimeoutS: 300,
       journalMaxBytes: 67_108_864,
+      channelToken: 'openshell:resolve:env:1_JUKEBOX_CHANNEL_TOKEN',
     });
-    expect(JSON.stringify(config)).not.toContain('TOKEN_SENTINEL_352');
+    // The supervisor's placeholder is the only token shape this process sees.
+    expect(config.channelToken).toMatch(/^openshell:resolve:env:/);
+  });
+
+  it('omits the token when the supervisor injected none', () => {
+    const { JUKEBOX_CHANNEL_TOKEN: _omit, ...noToken } = BASE;
+    expect(readConfig(noToken).channelToken).toBeUndefined();
   });
 
   it('accepts overrides and rejects a URL whose agent does not match', () => {

@@ -1,6 +1,8 @@
-// Composed environment (#352). Only the four SESSION_ENV_NAMES values plus
-// HOME and the journal cap are read. `JUKEBOX_CHANNEL_TOKEN` is never touched:
-// the supervisor injects the credential in the WebSocket handshake.
+// Composed environment (#352). The four SESSION_ENV_NAMES values plus HOME
+// and the journal cap are read, and `JUKEBOX_CHANNEL_TOKEN` when the
+// supervisor injected it: its value is the `openshell:resolve:env:` placeholder
+// that the egress proxy substitutes in the WebSocket handshake (S18). The real
+// secret never reaches this process.
 import { homedir } from 'node:os';
 
 import { DEFAULT_JOURNAL_MAX_BYTES } from './journal.js';
@@ -12,6 +14,8 @@ export interface HostConfig {
   home: string;
   permissionTimeoutS: number;
   journalMaxBytes: number;
+  /** The provider placeholder; absent in tests and non-provider runs. */
+  channelToken?: string;
 }
 
 export class ConfigError extends Error {
@@ -29,6 +33,7 @@ export function readConfig(env: NodeJS.ProcessEnv): HostConfig {
   const channelUrl = required(env, 'JUKEBOX_CHANNEL_URL');
   const sessionCommand = parseCommand(required(env, 'JUKEBOX_SESSION_COMMAND'));
   validateChannelUrl(channelUrl, agentId);
+  const channelToken = env.JUKEBOX_CHANNEL_TOKEN;
   return {
     agentId,
     channelUrl,
@@ -36,6 +41,7 @@ export function readConfig(env: NodeJS.ProcessEnv): HostConfig {
     home: env.HOME ?? homedir(),
     permissionTimeoutS: positiveInt(env, 'JUKEBOX_PERMISSION_TIMEOUT_S', 300),
     journalMaxBytes: positiveInt(env, 'JUKEBOX_JOURNAL_MAX_BYTES', DEFAULT_JOURNAL_MAX_BYTES),
+    ...(channelToken === undefined || channelToken.length === 0 ? {} : { channelToken }),
   };
 }
 
