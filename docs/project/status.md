@@ -41,8 +41,9 @@ Stream 10, with a written, executable contract:
   `qcbox` (Qwen Code 0.25.3), `cxbox` (Codex 0.163.0), `ompbox`
   (Oh My Pi 18.12.2). The compiled catalog defaults pin the run-4
   digests (`2.1.303-4`, `0.25.3-4`, `0.163.0-4`); ompbox pins the
-  grammar-carrying run-5 digest (`18.12.2-5`). ocbox still uses
-  `quay.io/guimou/ocbox` until #357.
+  grammar-carrying run-5 digest (`18.12.2-5`). The in-repo ocbox image
+  (`1.19.3-10`) installs OpenCode 1.19.3 and carries the session host; it
+  is the catalog pin (#357, M23).
 - **ompbox grammars (#117):** the 39 tree-sitter grammars are pre-baked
   from the addon-pinned `stencil-hq/wasm-grammars` v1 release into
   `<PI_NATIVES_DIR>/grammars` (84,091,954 bytes, root-owned read-only);

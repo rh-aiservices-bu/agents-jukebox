@@ -905,12 +905,10 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   them (no repository, git-fetch, sandbox or legacy terminal endpoints, and no
   shared `repos-pvc` mount). They are neither migrated nor deleted
   (ADR-010); an operator removes them with the `openshell` CLI.
-- Harness images: the shipped defaults for ccbox, qcbox, cxbox and ompbox
-  are
+- Harness images: the shipped defaults for all five harnesses are
   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>@sha256:<digest>`,
-  built in this repository (`images/<key>`, #398) on the shared base
-  (#397); ocbox keeps `quay.io/guimou/ocbox:1.19.3-1@sha256:<digest>`
-  until #357. All are seeded from `config.ts`
+  built in this repository (`images/<key>`, #398, #357) on the shared base
+  (#397); ocbox also carries the session host. All are seeded from `config.ts`
   `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary uid (#68):
   per-harness state dirs pre-created 0777 under `/sandbox` (manifest
   `/etc/codebox/sandbox-state-dirs`, matching `HARNESS_STATE_DIRS`) and

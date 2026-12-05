@@ -51,6 +51,11 @@ BROWSER_PREFIX=/usr/local/lib/jukebox-browser
 CHROMIUM_BIN=/usr/bin/chromium-browser
 FONT_TTF=/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf
 PLAYWRIGHT_VERSION=1.65.2
+# Session host (#357): copied from the digest-pinned #352 OCI image; the
+# published checksum is the manifest. Deliberately not a HARNESS_BINARIES
+# entry (the MaaS profile); only the channel profile allow-lists it.
+SESSION_HOST=/usr/local/bin/jukebox-session-host
+SESSION_HOST_SUM=/etc/codebox/session-host.sha256
 
 fails=0
 ROW_CLI=''
@@ -66,8 +71,9 @@ ROW_BINS=()
 # are the literals of packages/shared/src/index.ts (HARNESS_CLI,
 # HARNESS_STATE_DIRS) and packages/shared/src/harness-binaries.ts
 # (HARNESS_BINARIES); the drift test fails on any mismatch.
-# ocbox is in the contract but has no M32 image (#357); its provider
-# profile still pins the binaries list.
+# ocbox is in the contract and its image is built with #357 (terminal
+# parity at phase 1, the session host at phase 2); its provider profile
+# pins the binaries list.
 ccbox|claude|/sandbox/.claude|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/claude
 ocbox|opencode|/sandbox/.config/opencode,/sandbox/.local/share/opencode,/sandbox/.local/state/opencode,/sandbox/.cache/opencode|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/opencode,/usr/local/lib/node_modules/opencode-ai/**
 qcbox|qwen|/sandbox/.qwen|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/qwen,/usr/local/lib/node_modules/@qwen-code/**,/usr/bin/node-24,/usr/local/bin/node
@@ -838,6 +844,52 @@ check_browser_smoke() {
   return "$rc"
 }
 
+# 15. ocbox only (#357): the session host is the SEA copied from the
+#     digest-pinned #352 image, root-owned 0755, and its installed bytes
+#     match the published checksum. The size and hash are the evidence.
+check_session_host() {
+  local rc=0 expected actual bytes mode
+  if [ ! -x "$SESSION_HOST" ]; then
+    printf '%s missing or not executable\n' "$SESSION_HOST"
+    return 1
+  fi
+  if [ "$(stat -c '%u' "$SESSION_HOST")" != 0 ]; then
+    printf '%s is not root-owned\n' "$SESSION_HOST"
+    rc=1
+  fi
+  mode=$(stat -c '%a' "$SESSION_HOST")
+  if [ "$mode" != 755 ]; then
+    printf '%s mode is %s, expected 755\n' "$SESSION_HOST" "$mode"
+    rc=1
+  fi
+  if [ ! -r "$SESSION_HOST_SUM" ]; then
+    printf '%s missing or unreadable\n' "$SESSION_HOST_SUM"
+    return 1
+  fi
+  if [ "$(stat -c '%u' "$SESSION_HOST_SUM")" != 0 ]; then
+    printf '%s is not root-owned\n' "$SESSION_HOST_SUM"
+    rc=1
+  fi
+  mode=$(stat -c '%a' "$SESSION_HOST_SUM")
+  if [ "$mode" != 644 ]; then
+    printf '%s mode is %s, expected 644\n' "$SESSION_HOST_SUM" "$mode"
+    rc=1
+  fi
+  expected=$(cut -d' ' -f1 "$SESSION_HOST_SUM" 2>/dev/null || true)
+  actual=$(sha256sum "$SESSION_HOST" 2>/dev/null | cut -d' ' -f1)
+  if [ "$expected" != "$actual" ]; then
+    printf 'session host sha256 is %s, manifest says %s\n' "$actual" "$expected"
+    rc=1
+  fi
+  if ! (cd /usr/local/bin && sha256sum -c "$SESSION_HOST_SUM" >/dev/null 2>&1); then
+    printf 'sha256sum -c %s failed\n' "$SESSION_HOST_SUM"
+    rc=1
+  fi
+  bytes=$(stat -c '%s' "$SESSION_HOST" 2>/dev/null || echo 0)
+  printf 'session host %s bytes, sha256 %s\n' "$bytes" "$actual"
+  return "$rc"
+}
+
 run_base_stage() {
   run_check nonroot check_nonroot
   run_check home check_home
@@ -855,6 +907,9 @@ run_harness_stage() {
   run_check harness check_harness
   if [ "$ROW_CLI" = omp ]; then
     run_check grammars check_grammars
+  fi
+  if [ "$ROW_CLI" = opencode ]; then
+    run_check session_host check_session_host
   fi
   run_check browser_absent check_browser_absent
 }

@@ -41,10 +41,10 @@ task needs, don't guess.
 5. One catalog entry per harness key, always digest-pinned
    (`<registry>/<repo>:<tag>@sha256:<digest>`); never bundle harnesses
    into one image. Two keys may share an image; the registry is an
-   administrator's choice. The shipped defaults for ccbox, qcbox, cxbox
-   and ompbox are built in this repository (`images/<key>`, published to
-   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox still
-   uses `quay.io/guimou/ocbox` until #357. A catalog image change is
+   administrator's choice. All five shipped defaults are built in this
+   repository (`images/<key>`, published to
+   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox also
+   carries the session host (#357). A catalog image change is
    security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected

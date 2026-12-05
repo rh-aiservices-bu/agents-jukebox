@@ -136,9 +136,9 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 }
 
 // D8 five-entry catalog (ratified Decision 2026-10-13), pins updated for
-// #68 (invariant 5: `tag@sha256` digest, not a bare tag). The four coding
-// harnesses are built in this repository (#398); ocbox keeps the owner's
-// image until #357.
+// #68 (invariant 5: `tag@sha256` digest, not a bare tag). The five harness
+// images are built in this repository (#398, #357); ocbox also carries the
+// session host.
 //
 // #354 — the chat declaration: `interfaces` names how the harness can be
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
@@ -157,7 +157,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   },
   ocbox: {
     image:
-      'quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-10@sha256:15add0826fd0f7c5fad59883c5821203d1b9ce4158d3b58bda20d17978a9a81c',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
