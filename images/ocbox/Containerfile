@@ -24,6 +24,10 @@
 # published SHA-256. It is not a HARNESS_BINARIES entry (the MaaS profile);
 # #353's channel profile allow-lists it.
 ARG BASE_IMAGE
+ARG SESSION_HOST_IMAGE
+# BuildKit cannot expand a variable in COPY --from; define the pinned
+# session-host image as a build-time stage and copy from its name.
+FROM ${SESSION_HOST_IMAGE} AS session-host
 FROM ${BASE_IMAGE}
 ARG HARNESS_VERSION
 ARG SESSION_HOST_IMAGE
@@ -56,8 +60,8 @@ RUN set -e; \
 # built here. The published checksum must match the installed bytes; the
 # host is 0755 root-owned, readable/executable by an arbitrary uid, and is
 # not in HARNESS_BINARIES (the MaaS profile).
-COPY --from=${SESSION_HOST_IMAGE} /jukebox-session-host /usr/local/bin/jukebox-session-host
-COPY --from=${SESSION_HOST_IMAGE} /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
+COPY --from=session-host /jukebox-session-host /usr/local/bin/jukebox-session-host
+COPY --from=session-host /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
 RUN set -e; \
     cd /usr/local/bin; \
     sha256sum -c /etc/codebox/session-host.sha256; \
