@@ -329,6 +329,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(session-host): stream assistant text as it arrives (#438, M24) — the
+  adapter coalesces ACP message chunks per console session and flushes at most
+  every 250 ms, holding back the trailing code point so every started message
+  ends with exactly one non-empty `final: true` slice; a tool call, a permission
+  ask, a message-id change and the turn end flush immediately, a failed prompt
+  or harness exit finalizes the held tail before its status/ended event, and a
+  chunk that arrives after the turn ended is dropped instead of reopening the
+  run; the 240 KiB payload bound still splits before the cap. The chat view now
+  shows a tool-free answer streaming in; no console, backend, shared or
+  frontend change.
+
 - fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
   `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
   'ask' }`; without it OpenCode auto-approves every tool call, so no

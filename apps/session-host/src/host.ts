@@ -125,6 +125,7 @@ export class SessionHost {
     this.adapter = new OpenCodeAdapter({
       nextHostEventId: () => this.journal.nextHostEventId(),
       now: this.now,
+      emit: (events) => this.emitMany(events),
     });
     this.channel = new ChannelClient({
       url: options.channelUrl,
@@ -147,6 +148,7 @@ export class SessionHost {
   }
 
   stop(): void {
+    this.adapter.reset();
     this.channel.stop();
     if (this.resendTimer !== undefined) {
       clearTimeout(this.resendTimer);
@@ -375,6 +377,7 @@ export class SessionHost {
       this.emitStatus(state.sessionId, 'error', 'session_not_loaded', commandId);
       return;
     }
+    this.adapter.beginTurn(state.sessionId);
     this.emit(this.event(state.sessionId, 'status', { state: 'working' }));
     this.emit(this.event(state.sessionId, 'lifecycle', { state: 'turn_started' }));
     let result: unknown;
@@ -384,6 +387,10 @@ export class SessionHost {
         prompt: [{ type: 'text', text }],
       });
     } catch {
+      // Text the harness produced before the prompt failed still ends with its
+      // final slice, before the error status; nothing stays buffered into the
+      // next turn (#438).
+      this.emitMany(this.adapter.endTurn(state.sessionId));
       this.emitStatus(state.sessionId, 'error', 'prompt_failed', commandId);
       return;
     }
@@ -680,6 +687,9 @@ export class SessionHost {
     this.lastProtocolError = undefined;
     for (const state of this.sessions.values()) {
       if (state.harnessSessionId !== null) {
+        // Text the harness produced before the exit still ends with its final
+        // slice, before the error status and the ended event (#438).
+        this.emitMany(this.adapter.endTurn(state.sessionId));
         if (protocolError === undefined) {
           this.emitStatus(state.sessionId, 'error', 'acp_exited');
         }
@@ -695,6 +705,7 @@ export class SessionHost {
         state.harnessSessionId = null;
       }
     }
+    this.adapter.reset();
     for (const pending of [...this.pendingPermissions.values()]) {
       this.resolvePermission(pending, { outcome: { outcome: 'cancelled' } }, undefined);
     }

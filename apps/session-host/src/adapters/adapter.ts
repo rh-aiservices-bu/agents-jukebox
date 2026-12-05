@@ -67,4 +67,15 @@ export interface HarnessAdapter {
   fromDecision(request: AcpPermissionRequest, decision: PermissionOption): AcpPermissionReply;
   /** Harness skill directory (#25.5); undefined when the harness has none. */
   skillDir(home: string): string | undefined;
+  /** Mark the session's turn open so harness chunks are accepted again. The
+   *  host calls this before it sends `session/prompt` (#438). */
+  beginTurn(sessionId: string): void;
+  /** Flush the session's held text as final, close the turn, and drop chunks
+   *  that arrive afterwards instead of reopening a run. `toEvents` calls it
+   *  for `prompt_result`; the host calls it on prompt failure and harness
+   *  exit (#438). */
+  endTurn(sessionId: string): SessionEventDraft[];
+  /** Drop buffered harness text and pending cadence timers. Called when the
+   *  harness exits or the host stops; must not emit events. */
+  reset(): void;
 }

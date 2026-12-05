@@ -18,9 +18,27 @@ import {
 
 const SESSION = 'console-session-1';
 const SESSION_TWO = 'console-session-2';
+const STREAM_TEXT = 'Streaming chat text arrives in several events.';
 
 function payload<T>(event: SessionEventDraft): T {
   return event.payload as T;
+}
+
+async function waitForMessages(
+  harness: TestHarness,
+  sessionId: string,
+  count: number,
+): Promise<SessionEventDraft[]> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const messages = harness.console
+      .eventFrames()
+      .filter((event) => event.sessionId === sessionId && event.type === 'message');
+    if (messages.length >= count) {
+      return messages;
+    }
+    await delay(25);
+  }
+  throw new Error(`timed out waiting for ${count} message events`);
 }
 
 function eventAt(events: SessionEventDraft[], index: number): SessionEventDraft {
@@ -81,7 +99,7 @@ describe('session host (#352)', () => {
       expect(payload<{ text: string }>(eventAt(events, 3))).toMatchObject({
         role: 'agent',
         text: 'Hello!',
-        final: false,
+        final: true,
       });
       expect(payload<{ totalTokens: number }>(eventAt(events, 6))).toMatchObject({
         inputTokens: 3,
@@ -97,6 +115,183 @@ describe('session host (#352)', () => {
         (frame) => frame.type === 'command_ack' && frame.id === promptId,
       );
       expect(acks).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('streams a tool-free answer in several message events before the turn ends', async () => {
+    const harness = await startHost('stream');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'stream');
+      await waitForMessages(harness, SESSION, 2);
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('cancelled');
+
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      const messages = events.filter((event) => event.type === 'message');
+      expect(
+        messages.filter((event) => payload<{ final: boolean }>(event).final === false).length,
+      ).toBeGreaterThanOrEqual(2);
+      const finals = messages.filter((event) => payload<{ final: boolean }>(event).final);
+      expect(finals).toHaveLength(1);
+      const finalMessage = finals[0];
+      if (finalMessage === undefined) {
+        throw new Error('missing final message');
+      }
+      expect(messages.at(-1)).toBe(finalMessage);
+      for (const message of messages) {
+        expect(payload<{ role: string }>(message).role).toBe('agent');
+        expect(payload<{ messageId?: string }>(message).messageId).toBe('stream-1');
+      }
+      expect(messages.map((event) => payload<{ text: string }>(event).text).join('')).toBe(
+        STREAM_TEXT,
+      );
+
+      const finalIndex = events.indexOf(finalMessage);
+      const idleIndex = events.findIndex(
+        (event) => event.type === 'status' && payload<{ state: string }>(event).state === 'idle',
+      );
+      const endedIndex = events.indexOf(ended);
+      expect(finalIndex).toBeLessThan(idleIndex);
+      expect(finalIndex).toBeLessThan(endedIndex);
+      expect(events.slice(endedIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('finalizes the held tail before the harness exit lifecycle event', async () => {
+    const harness = await startHost('crash');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'crash');
+      // One cadence slice is out; the rest is still held when the harness dies.
+      await waitForMessages(harness, SESSION, 1);
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('harness_exited');
+
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      const messages = events.filter((event) => event.type === 'message');
+      expect(
+        messages.map((event) => (event.type === 'message' ? event.payload.text : '')).join(''),
+      ).toBe('text before crash');
+      const finals = messages.filter(
+        (event) => event.type === 'message' && event.payload.final === true,
+      );
+      expect(finals).toHaveLength(1);
+      const finalMessage = finals[0];
+      if (finalMessage === undefined) {
+        throw new Error('missing final message');
+      }
+      expect(messages.at(-1)).toBe(finalMessage);
+      const endedIndex = events.indexOf(ended);
+      expect(events.indexOf(finalMessage)).toBeLessThan(endedIndex);
+      expect(events.slice(endedIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('finalizes the held tail on a failed prompt and starts the next turn clean', async () => {
+    const harness = await startHost('fail');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'fail');
+      const error = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'status' &&
+          payload<{ detail?: string }>(event).detail === 'prompt_failed',
+      );
+      // A surviving cadence timer would fire inside this window.
+      await delay(400);
+      let events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      let errorIndex = events.indexOf(error);
+      expect(errorIndex).toBeGreaterThan(-1);
+      expect(events.slice(errorIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
+      const first = events.slice(0, errorIndex).filter((event) => event.type === 'message');
+      expect(
+        first.map((event) => (event.type === 'message' ? event.payload.text : '')).join(''),
+      ).toBe('partial answer');
+      const firstFinals = first.filter(
+        (event) => event.type === 'message' && event.payload.final === true,
+      );
+      expect(firstFinals).toHaveLength(1);
+      expect(first.at(-1)).toBe(firstFinals[0]);
+
+      await prompt(harness, SESSION, 'recover');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      errorIndex = events.indexOf(error);
+      const after = events.slice(errorIndex + 1).filter((event) => event.type === 'message');
+      expect(
+        after.map((event) => (event.type === 'message' ? event.payload.text : '')).join(''),
+      ).toBe('second answer');
+      const afterFinals = after.filter(
+        (event) => event.type === 'message' && event.payload.final === true,
+      );
+      expect(afterFinals).toHaveLength(1);
+      expect(after.at(-1)).toBe(afterFinals[0]);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('drops a chunk that arrives after the turn ended', async () => {
+    const harness = await startHost('late-chunk');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'late');
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      // The fake sends the late chunk before this tool marker, so observing it
+      // proves the chunk was ingested (and dropped).
+      await harness.console.waitForEvent(
+        (event) => event.sessionId === SESSION && event.type === 'tool',
+      );
+      await delay(300);
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      const messages = events.filter((event) => event.type === 'message');
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.type === 'message' ? messages[0].payload : undefined).toMatchObject({
+        role: 'agent',
+        text: 'answer',
+        final: true,
+        messageId: 'late-1',
+      });
+      const endedIndex = events.indexOf(ended);
+      expect(events.slice(endedIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
     } finally {
       await harness.stop();
     }

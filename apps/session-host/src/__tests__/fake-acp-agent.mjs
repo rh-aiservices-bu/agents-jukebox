@@ -8,11 +8,13 @@ import { join } from 'node:path';
 const scenario = process.argv[2] ?? 'full';
 let requestId = 1000;
 let sessionCounter = 0;
+let promptCount = 0;
 let pendingPrompt = null;
 const pendingReplies = new Map();
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const respond = (id, result) => send({ jsonrpc: '2.0', id, result });
+const respondError = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const notify = (method, params) => send({ jsonrpc: '2.0', method, params });
 const request = (method, params) => {
   requestId += 1;
@@ -29,6 +31,9 @@ const chunk = (sessionId, role, messageId, text) =>
     messageId,
     content: { type: 'text', text },
   });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const STREAM_TEXT = 'Streaming chat text arrives in several events.';
 
 const PERMISSION_OPTIONS = [
   { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
@@ -80,6 +85,59 @@ async function onPrompt(message) {
         stopReason: 'end_turn',
         usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
       });
+    }
+    case 'stream': {
+      pendingPrompt = message;
+      for (const text of STREAM_TEXT.slice(0, 20).match(/.{1,5}/g) ?? []) {
+        chunk(sessionId, 'agent', 'stream-1', text);
+      }
+      await sleep(300);
+      if (pendingPrompt === null) {
+        return undefined;
+      }
+      for (const text of STREAM_TEXT.slice(20).match(/.{1,8}/g) ?? []) {
+        chunk(sessionId, 'agent', 'stream-1', text);
+      }
+      await sleep(700);
+      return undefined;
+    }
+    case 'crash': {
+      // Stream one chunk and wait for the host's cancel to kill the process
+      // mid-turn, so the test controls when the exit happens (#438 fix round).
+      pendingPrompt = message;
+      chunk(sessionId, 'agent', 'crash-1', 'text before crash');
+      return undefined;
+    }
+    case 'fail': {
+      promptCount += 1;
+      if (promptCount === 1) {
+        // Answer fails while the cadence timer is still armed: the buffered
+        // text must be finalized before the error status (#438 fix round).
+        chunk(sessionId, 'agent', 'fail-1', 'partial answer');
+        await sleep(50);
+        return respondError(message.id, -32000, 'prompt failed');
+      }
+      chunk(sessionId, 'agent', 'recovered', 'second answer');
+      return respond(message.id, { stopReason: 'end_turn' });
+    }
+    case 'late-chunk': {
+      // A trailing chunk after the prompt response must not reopen the run;
+      // the sleep lets the host dispatch the turn end first (a chunk in the
+      // same stdout batch as the response is not late and folds into the
+      // final slice). The tool marker proves the host ingested the late chunk
+      // before we assert.
+      chunk(sessionId, 'agent', 'late-1', 'answer');
+      respond(message.id, { stopReason: 'end_turn' });
+      await sleep(20);
+      chunk(sessionId, 'agent', 'late-1', ' late');
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'late-marker',
+        title: 'late marker',
+        kind: 'read',
+        status: 'pending',
+      });
+      return undefined;
     }
     case 'permission': {
       const reply = await permissionRequest(sessionId);
@@ -180,6 +238,10 @@ async function handle(message) {
   }
   if (message.method === 'session/cancel') {
     if (pendingPrompt !== null) {
+      if (scenario === 'crash') {
+        pendingPrompt = null;
+        process.exit(1);
+      }
       respond(pendingPrompt.id, {
         stopReason: 'cancelled',
         usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },

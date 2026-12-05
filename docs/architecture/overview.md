@@ -81,7 +81,11 @@ fails the start.
 
 Inside the sandbox the session host owns the harness over ACP in structured
 mode, translates its traffic into the seven-kind event model, journals the
-unacked events and dials the console over the channel; the console assigns
+unacked events and dials the console over the channel; assistant text is
+streamed — chunks are coalesced per console session and flushed at most every
+250 ms and at each tool, permission, message-id and turn boundary, split at the
+payload bound (#438); a failed prompt or harness exit finalizes the held tail
+first and a chunk after the turn ended is dropped; the console assigns
 the per-session `seq`, stores every event in the session tables and relays
 it over an authenticated SSE stream. The host reconnects and replays after a
 provider or policy attach cuts the channel (ADR-016). The browser never
