@@ -31,8 +31,8 @@ deploy values: `consoleLimits.sessionMaxStreamsPerAgent` (3),
 `consoleLimits.sessionMaxStreamsPerUser` (8) and
 `sessions.permissionTimeoutSeconds` (300).
 
-Gate 2026-12-05 (console `c0fff9e`, ocbox `1.19.3-13`, host `0.1.0-8`):
-audited catalog PUT, channel open 16 s after recreate, one host per
+Gate 2026-12-05 (console `c0fff9e`; rows on ocbox `1.19.3-12`,
+session-host `0.1.0-7`): audited catalog PUT, channel open 16 s after recreate, one host per
 sandbox, qcbox negative, platform rule and S18 curl fail-closed, egress
 preflight, chat round trip, idle SSE >10 min, exact resume. Deferred, on
 the issues: permission live rows (opencode 1.19.3 auto-approves tools)
@@ -40,7 +40,9 @@ and the owner-run console restart mid-turn (a restart during the host
 start can kill the host — #373's reconciler). Gate-found fixes:
 `libatomic` in the ocbox image, the host sends the supervisor's
 placeholder as the handshake bearer, and the empty-`hostEventId` resume
-ack is legal.
+ack is legal. The final pins (`1.19.3-13`, `0.1.0-8`) are post-gate:
+they differ only by the resume-ack validator fix and are exercised by the
+reconnect/restart row.
 
 ## M32 — Harness images (delivered)
 
