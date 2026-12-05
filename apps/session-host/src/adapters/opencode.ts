@@ -44,7 +44,9 @@ interface MessageBuffer {
   messageId: string;
   /** Unemitted text; non-empty by construction. */
   text: string;
-  /** UTF-8 bytes of text; maintained on append and after a streaming flush. */
+  /** JSON-escaped bytes `text` contributes to the serialized payload — the
+   *  measure the payload cap is defined on (#438); maintained on append and
+   *  after a streaming flush. */
   bytes: number;
 }
 
@@ -256,7 +258,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
     if (state.buffer !== null && state.buffer.key !== key) {
       events.push(...this.flushFinal(sessionId));
     }
-    const chunkBytes = Buffer.byteLength(text);
+    const chunkBytes = escapedTextBytes(text);
     const budget = messageTextBudget(role, messageId);
     if (state.buffer !== null && state.buffer.bytes + chunkBytes > budget) {
       events.push(...this.flushStreaming(sessionId));
@@ -341,7 +343,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
       return []; // one code point held: nothing to stream
     }
     buffer.text = tail;
-    buffer.bytes = Buffer.byteLength(tail);
+    buffer.bytes = escapedTextBytes(tail);
     return splitMessage(buffer, head, false, (type, payload) =>
       this.event(sessionId, type, payload),
     );
@@ -415,6 +417,14 @@ function extractText(content: unknown): string {
   return typeof content.text === 'string' ? content.text : '';
 }
 
+/** JSON-escaped UTF-8 bytes a text value contributes inside the serialized
+ *  payload (`JSON.stringify` quotes stripped). This — not the raw UTF-8
+ *  length — is what the payload cap bounds: escapes like `\n` expand, so a
+ *  raw-byte check lets escape-heavy text cross the cap (#438). */
+function escapedTextBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), 'utf8') - 2;
+}
+
 function splitMessage(
   buffer: MessageBuffer,
   text: string,
@@ -433,7 +443,7 @@ function splitMessage(
   let current = '';
   let used = 0;
   for (const character of text) {
-    const size = Buffer.byteLength(JSON.stringify(character), 'utf8') - 2;
+    const size = escapedTextBytes(character);
     if (used + size > budget && current.length > 0) {
       parts.push(current);
       current = '';

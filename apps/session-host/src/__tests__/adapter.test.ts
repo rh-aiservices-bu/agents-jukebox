@@ -423,6 +423,33 @@ describe('OpenCode adapter (#352, S19 mapping)', () => {
     }
   });
 
+  it('flushes immediately when escape-heavy text crosses the payload cap', () => {
+    const { adapter, emitted } = makeAdapter();
+    // Each chunk is 45_000 code points of 'x\n': 90_000 raw bytes but 135_000
+    // JSON-escaped bytes, so two in one window cross the cap only in the
+    // serialized measure (#438 acceptance finding).
+    const half = 'x\n'.repeat(45_000);
+    take(adapter, emitted, chunk(half, 'esc'));
+    expect(emitted).toEqual([]);
+
+    const split = take(adapter, emitted, chunk(half, 'esc'));
+    expect(split.length).toBeGreaterThan(0);
+    expect(split.every((event) => event.type === 'message')).toBe(true);
+    expect(split.every((event) => messageFinal(event) === false)).toBe(true);
+
+    take(adapter, emitted, promptResult());
+    const messages = emitted.filter((event) => event.type === 'message');
+    expect(messages.map(messageText).join('')).toBe(half + half);
+    expect(messageFinal(messages.at(-1) as SessionEventDraft)).toBe(true);
+    for (const event of messages) {
+      expect(sessionPayloadBytes(event)).toBeLessThanOrEqual(SESSION_EVENT_PAYLOAD_MAX_BYTES);
+      const frame = { type: 'event', event };
+      expect(new TextEncoder().encode(JSON.stringify(frame)).length).toBeLessThanOrEqual(
+        SESSION_FRAME_MAX_BYTES,
+      );
+    }
+  });
+
   it('splits a single oversized multi-byte chunk immediately', () => {
     const { adapter, emitted } = makeAdapter();
     const text = 'é'.repeat(150_000);
