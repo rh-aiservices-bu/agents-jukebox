@@ -513,6 +513,30 @@ describe('AgentPage', () => {
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
   });
 
+  it('a pending catalog never exposes Terminal before capability is known (#361)', async () => {
+    const mock = stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    const realFetch = global.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) =>
+        String(input) === '/api/harnesses'
+          ? new Promise<Response>(() => {})
+          : mock(input as RequestInfo, init),
+      ),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    // Header renders; the tab bar does not: nothing to attach to before the
+    // catalog answers (the fallback timer settles later, outside this test).
+    expect(screen.getByLabelText('Loading agent capabilities')).toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    vi.stubGlobal('fetch', realFetch);
+  });
+
   it('a harness with no enabled catalog row gets no Chat tab (#361)', async () => {
     // A genuinely different harness: the shared fixture is also `ompbox`.
     const ccboxAgent = { ...AGENT_SHARED, harness: 'ccbox' };

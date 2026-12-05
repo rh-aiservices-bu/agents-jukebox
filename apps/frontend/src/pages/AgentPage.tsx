@@ -245,12 +245,15 @@ export function AgentPage() {
       return;
     }
     let cancelled = false;
+    let settled = false;
     setChatResolved(false);
     setChatKnown(false);
     const settle = (declared: boolean): void => {
-      if (cancelled) {
+      if (cancelled || settled) {
         return;
       }
+      settled = true;
+      clearTimeout(fallback);
       // Same batch as the tab bar's first paint: a chat-capable agent opens
       // on Chat, never on Terminal-then-flip.
       if (declared) {
@@ -259,6 +262,9 @@ export function AgentPage() {
       setChatKnown(declared);
       setChatResolved(true);
     };
+    // A hung catalog must not spinner-lock the tab area: settle to the
+    // before-#361 page (Terminal, no Chat) after a bounded wait.
+    const fallback = setTimeout(() => settle(false), 4_000);
     void listEnabledHarnesses()
       .then((rows) => {
         const row = rows.find((r) => r.key === harnessKey);
@@ -270,6 +276,7 @@ export function AgentPage() {
       });
     return () => {
       cancelled = true;
+      clearTimeout(fallback);
     };
   }, [harnessKey]);
 
