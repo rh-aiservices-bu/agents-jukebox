@@ -161,7 +161,11 @@ describe('AgentPage', () => {
 
   it('the Chat stream mounts only while selected, and the default follows the user (#361)', async () => {
     const running = { ...AGENT_OWNED, status: 'running' as const };
-    const summary = { ...toSummary(running), status: 'running' as const };
+    const summary = {
+      ...toSummary(running),
+      status: 'running' as const,
+      presence: makePresence({ state: 'working', kind: undefined, msg: undefined }),
+    };
     stubApi(
       authenticatedApi(undefined, {
         'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
@@ -180,6 +184,9 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    // The page-level presence follows the same poll as the cards, outside
+    // the selected conversation.
+    expect(await screen.findByText('Working')).toBeInTheDocument();
     // Switching away unmounts Chat (its EventSource would otherwise hold a
     // stream slot while hidden), and the user's choice is not overridden.
     fireEvent.click(screen.getByRole('tab', { name: 'Terminal' }));
@@ -360,7 +367,7 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
   });
 
   it('an admin sees the Configuration tab', async () => {
@@ -460,7 +467,7 @@ describe('AgentPage', () => {
     const configCalls = () =>
       mock.mock.calls.filter(([input]) => String(input).endsWith('/config')).length;
     expect(configCalls()).toBe(0);
-    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Configuration' }));
     // The tab mounts on selection and hits the config route exactly once;
     // the credentials section (which always renders once the tab body is up)
     // confirms the body mounted.
@@ -493,7 +500,9 @@ describe('AgentPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'go-to-shared' }));
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal', selected: true })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('tab', { name: 'Terminal', selected: true }),
+    ).toBeInTheDocument();
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
   });
 
@@ -700,7 +709,7 @@ describe('AgentPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'go-to-shared' }));
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     expect(screen.queryByText('first agent pane')).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
   });
 });
 

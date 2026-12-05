@@ -1,7 +1,7 @@
 /**
  * Agent polling store (#82) — a plain `useSyncExternalStore` module, no
  * state/routing library (`apps/frontend/AGENTS.md`). Polls `GET /api/agents`
- * every second while at least one component is subscribed (the interval is
+ * every 500 ms while at least one component is subscribed (the interval is
  * the UI half of #361's "presence follows a session event within a second";
  * the route's 3 s `statusMap` cache keeps the cluster reads bounded); stops
  * on the last unsubscribe and resets so a later login never shows a
@@ -12,11 +12,11 @@ import { useSyncExternalStore } from 'react';
 import { listAgents } from './agentApi';
 import { ApiError } from './api';
 
-// #361 (24.3) — a status change must be visible within a second; the poll is
-// the presence transport for the page and the cards. Single-flight keeps it
+// #361 (24.3) — a status change must be visible within a second; a poll at
+// half that interval leaves the other half for the request and rendering. Single-flight keeps it
 // at one request in flight, and the backend's statusMap TTL keeps the K8s
 // fan-out off this cadence.
-export const POLL_INTERVAL_MS = 1_000;
+export const POLL_INTERVAL_MS = 500;
 
 export interface AgentStoreState {
   agents: AgentSummary[];

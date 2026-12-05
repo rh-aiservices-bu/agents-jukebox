@@ -24,8 +24,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   status-matched start prompt otherwise, carries the decided note that chat
   and terminal are separate processes sharing files but not the
   conversation, and mounts the stream only while selected. The agent store
-  polls every second (was five) so a status change is visible within a
-  second, and the session tier clears again if a write lands after its
+  polls every 500 ms (was five seconds) so a status change is visible within
+  a second, and the session tier clears again if a write lands after its
   channel has gone. The temporary `/agents/:id/chat` route is removed.
   The OSC and manifest tiers keep their writers and stamps; the PG cases run in CI.
 

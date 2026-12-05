@@ -114,6 +114,26 @@ export interface SessionChannelDeps {
   registry?: ChannelRegistry;
 }
 
+// #361 — one presence chain per agent: the session-tier write and the close
+// clear run in enqueue order across sockets, so a predecessor's in-flight
+// write can never commit after (and clobber) a successor's, and a clear
+// always runs after the writes enqueued before it. The queue's map entry is
+// dropped once the chain drains.
+const presenceChains = new Map<string, Promise<void>>();
+
+function enqueuePresence(agentId: string, run: () => Promise<void>): Promise<void> {
+  const next = (presenceChains.get(agentId) ?? Promise.resolve()).catch(() => undefined).then(run);
+  presenceChains.set(agentId, next);
+  void next
+    .catch(() => undefined)
+    .then(() => {
+      if (presenceChains.get(agentId) === next) {
+        presenceChains.delete(agentId);
+      }
+    });
+  return next;
+}
+
 interface ChannelState {
   hello: boolean;
   closeReason: string;
@@ -357,34 +377,45 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // frame queue so a write still in flight at disconnect finishes before
       // the close-path clear (security review LOW); a failed write is logged
       // and never fails the channel.
-      if (draft.type === 'status' && registry.isCurrent(agentId, ws)) {
-        await deps
-          .upsertSession(agentId, {
-            state: draft.payload.state,
-            kind:
-              draft.payload.state === 'blocked' && draft.payload.detail === 'permission_requested'
-                ? 'permission'
-                : null,
-          })
-          .catch((err: unknown) =>
-            deps.log.warn(
-              { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
-              'session presence write failed',
-            ),
-          );
-        // The write may land after its channel left and after a successor's
-        // close already cleared: never leave an unaged tier with no live
-        // channel (replaced-socket sequence, acceptance review).
-        if (!registry.has(agentId)) {
+      if (draft.type === 'status') {
+        const { state, detail } = draft.payload;
+        await enqueuePresence(agentId, async () => {
+          // A replaced socket's queued write is dropped at its turn; a write
+          // that already passed this check still orders before a successor's
+          // (per-agent FIFO), so the live tier is never clobbered.
+          if (!registry.isCurrent(agentId, ws)) {
+            return;
+          }
           await deps
-            .clearSession(agentId)
+            .upsertSession(agentId, {
+              state,
+              kind: state === 'blocked' && detail === 'permission_requested' ? 'permission' : null,
+            })
             .catch((err: unknown) =>
               deps.log.warn(
                 { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
-                'session presence clear failed',
+                'session presence write failed',
               ),
             );
-        }
+          // The write may land after its channel left and after a successor's
+          // close already cleared: never leave an unaged tier with no live
+          // channel (replaced-socket sequence, acceptance review).
+          if (!registry.has(agentId)) {
+            await deps
+              .clearSession(agentId)
+              .catch((err: unknown) =>
+                deps.log.warn(
+                  { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                  'session presence clear failed',
+                ),
+              );
+          }
+        }).catch((err: unknown) =>
+          deps.log.warn(
+            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session presence chain failed',
+          ),
+        );
       }
       send(ws, {
         type: 'ack',
@@ -507,23 +538,21 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // queue (prior errors swallowed) so an in-flight status write always
       // lands before the clear — otherwise it could resurrect the tier.
       if (registry.remove(agentId, ws)) {
-        queue = queue
-          .catch(() => undefined)
-          .then(async () => {
-            // A successor may have registered between the identity check and
-            // this chained step (replacement handshake): its tier is live, so
-            // the predecessor must not clear it.
-            if (registry.has(agentId)) {
-              return;
-            }
-            await deps.clearSession(agentId);
-          })
-          .catch((err: unknown) =>
-            deps.log.warn(
-              { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
-              'session presence clear failed',
-            ),
-          );
+        void enqueuePresence(agentId, async () => {
+          // A successor may have registered before this clear's turn: its
+          // tier is live, so the predecessor must not clear it.
+          if (registry.has(agentId)) {
+            return;
+          }
+          await deps
+            .clearSession(agentId)
+            .catch((err: unknown) =>
+              deps.log.warn(
+                { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                'session presence clear failed',
+              ),
+            );
+        });
       }
       deps.log.info(
         {
