@@ -4,20 +4,25 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-05 (**M23 — Session layer is delivered on
-`milestone/m23-session-layer`, PR #435 into `dev`; gate recorded on the
-issues**). `dev` = `117e6a47` = `origin/dev` (PR #428); `main` =
-`d010411d` with tag **`v0.6.0`**. The version surfaces stay 0.6.0;
-`aj-dev` runs the M23 console image (`c0fff9e`, rev 25).
+Updated: 2026-12-05 (**M23 — Session layer is merged into `dev`**; the
+gate is recorded on the issues, and #356's permission rows are unblocked
+by PR #436, pending one console deploy). `dev` = `5fbcff4b` =
+`origin/dev` (PR #436); `main` = `d010411d` with tag **`v0.6.0`**. The
+version surfaces stay 0.6.0; `aj-dev` still runs the M23 console image
+(`c0fff9e`, rev 25) — the 0.7.0 deploy comes with M24.
 
 ## Repository
 
-- `dev` = `117e6a47` = `origin/dev` — PR #428 (cxbox MaaS profile) on
-  2026-12-05. M22 (`6cf3395f`) and M32 (`7e8247ef`) are the preceding
-  merges; M32's milestone #36 is closed 4/4.
-- `milestone/m23-session-layer` — M23, #351-#358; PR #435 is ready
-  against `dev`. The gate and its two deferrals are recorded on the
-  issues; the branch carries the three gate-found fixes.
+- `dev` = `5fbcff4b` = `origin/dev` — PR #435 merged M23 (`ec06dda4`)
+  and PR #436 the permission-ask fix (`5fbcff4b`), 2026-12-05. M22
+  (`6cf3395f`) and M32 (`7e8247ef`) are the preceding merges; M32's
+  milestone #36 is closed 4/4.
+- `milestone/m23-session-layer` — M23, #351-#358, merged by PR #435; the
+  milestone #27 has 8/8 issues closed. The gate and its two deferrals are
+  recorded on the issues.
+- **M24 — Chat interface** (milestone #28, #359-#363) — plan drafted in
+  `.omp/plans/m24-plan.md`, awaiting the owner's approval; base
+  `5fbcff4b`.
 - `main` = `d010411d`, annotated tag `v0.6.0`.
 
 ## M23 — Session layer (delivered)
@@ -35,7 +40,9 @@ Gate 2026-12-05 (console `c0fff9e`; rows on ocbox `1.19.3-12`,
 session-host `0.1.0-7`): audited catalog PUT, channel open 16 s after recreate, one host per
 sandbox, qcbox negative, platform rule and S18 curl fail-closed, egress
 preflight, chat round trip, idle SSE >10 min, exact resume. Deferred, on
-the issues: permission live rows (opencode 1.19.3 auto-approves tools)
+the issues: permission live rows — **unblocked by PR #436**: opencode
+asks only when the derived config carries the `permission` block, which
+it now does; the rows run after one console deploy + agent recreate —
 and the owner-run console restart mid-turn (a restart during the host
 start can kill the host — #373's reconciler). Gate-found fixes:
 `libatomic` in the ocbox image, the host sends the supervisor's
