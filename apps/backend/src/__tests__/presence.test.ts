@@ -293,6 +293,8 @@ function row(partial: Partial<AgentStatusRow>): AgentStatusRow {
     reportedAt: null,
     manifestState: null,
     manifestAt: null,
+    sessionState: null,
+    sessionKind: null,
     lastActivityAt: null,
     seenAt: null,
     ...partial,
@@ -613,6 +615,64 @@ describe('resolvePresence — lifetimes', () => {
         VOLATILE_MS,
       ),
     ).toBeNull();
+  });
+});
+
+describe('resolvePresence — the session tier (#361)', () => {
+  const VOLATILE_MS = 15_000;
+
+  it('outranks a fresh reported tier and keeps the derived permission kind', () => {
+    expect(
+      resolvePresence(
+        row({
+          reportedState: 'done',
+          reportedAt: FRESH,
+          sessionState: 'blocked',
+          sessionKind: 'permission',
+        }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toEqual({ state: 'blocked', kind: 'permission', lastActivityAt: NOW.toISOString() });
+  });
+
+  it('is not aged: an old last activity still wins (a long turn or hold is not idle)', () => {
+    expect(
+      resolvePresence(
+        row({
+          reportedState: 'idle',
+          reportedAt: FRESH,
+          sessionState: 'working',
+          lastActivityAt: OLD,
+        }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toEqual({ state: 'working', lastActivityAt: OLD });
+  });
+
+  it('falls through to the reported tier when the session tier is cleared', () => {
+    expect(
+      resolvePresence(
+        row({ reportedState: 'working', reportedAt: FRESH, sessionState: null, sessionKind: null }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toEqual({ state: 'working', lastActivityAt: FRESH });
+  });
+
+  it('carries no kind for a blocked state that is not a permission hold', () => {
+    expect(
+      resolvePresence(
+        row({ sessionState: 'blocked', sessionKind: null }),
+        'running',
+        NOW,
+        VOLATILE_MS,
+      ),
+    ).toEqual({ state: 'blocked', lastActivityAt: NOW.toISOString() });
   });
 });
 
