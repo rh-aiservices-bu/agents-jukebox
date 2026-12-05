@@ -1,7 +1,7 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
 id: m8-ocbox-opencode-maas
 display_name: ocbox OpenCode via RHOAI MaaS
-description: OpenCode CLI inside quay.io/guimou/ocbox calling the RHOAI MaaS OpenAI-compatible gateway
+description: OpenCode CLI inside the Jukebox ocbox image calling the RHOAI MaaS OpenAI-compatible gateway
 category: inference
 inference_capable: true
 credentials:

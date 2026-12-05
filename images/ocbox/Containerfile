@@ -5,11 +5,13 @@
 # provide is docs/architecture/harness-image-contract.md, checked by
 # images/contract-check.sh (stage `harness`).
 #
-# The build context is the REPOSITORY ROOT, and both build arguments are
-# required — no default may hide a wrong base or a drifting version:
+# The build context is the REPOSITORY ROOT, and the three build arguments
+# are required — no default may hide a wrong base, a drifting version or an
+# unpinned host:
 #   docker build -f images/ocbox/Containerfile \
 #     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
-#     --build-arg HARNESS_VERSION=$(cat images/ocbox/version) .
+#     --build-arg HARNESS_VERSION=$(cat images/ocbox/version) \
+#     --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin) .
 #
 # Integrity: the npm registry's own SRI (the integrity that `npm install`
 # verifies against the registry metadata) is the provenance of the
@@ -17,13 +19,15 @@
 # after install is the backstop: a CLI that reports anything but
 # HARNESS_VERSION fails the build.
 #
-# This is the terminal-parity build: it carries no session host. The M23
-# phase-2 layer copies `/usr/local/bin/jukebox-session-host` from the
-# digest-pinned #352 OCI image and verifies its SHA-256 (D-G).
+# The session host (D-G) is copied from the digest-pinned #352 OCI image;
+# the pin is images/ocbox/session-host.pin and the build verifies its
+# published SHA-256. It is not a HARNESS_BINARIES entry (the MaaS profile);
+# #353's channel profile allow-lists it.
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG HARNESS_VERSION
-RUN test -n "$HARNESS_VERSION"
+ARG SESSION_HOST_IMAGE
+RUN test -n "$HARNESS_VERSION" && test -n "$SESSION_HOST_IMAGE"
 
 LABEL org.opencontainers.image.title="agents-jukebox ocbox" \
       org.opencontainers.image.version="${HARNESS_VERSION}" \
@@ -47,6 +51,18 @@ RUN set -e; \
     esac; \
     HOME=/tmp/build-home opencode acp --help >/dev/null; \
     rm -rf /tmp/build-home
+
+# Session host (D-G): copied from the digest-pinned #352 OCI image, never
+# built here. The published checksum must match the installed bytes; the
+# host is 0755 root-owned, readable/executable by an arbitrary uid, and is
+# not in HARNESS_BINARIES (the MaaS profile).
+COPY --from=${SESSION_HOST_IMAGE} /jukebox-session-host /usr/local/bin/jukebox-session-host
+COPY --from=${SESSION_HOST_IMAGE} /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
+RUN set -e; \
+    cd /usr/local/bin; \
+    sha256sum -c /etc/codebox/session-host.sha256; \
+    chmod 0755 /usr/local/bin/jukebox-session-host; \
+    chmod 0644 /etc/codebox/session-host.sha256
 
 # Contract entry 3: the four state dirs at 0777 and the exact manifest
 # lines. The paths equal HARNESS_STATE_DIRS.ocbox in packages/shared; the

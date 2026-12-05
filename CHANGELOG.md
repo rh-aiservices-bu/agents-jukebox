@@ -10,6 +10,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(images): ocbox at terminal parity plus the session host (#357, M23) —
+  the in-repo ocbox image installs OpenCode 1.19.3 with the npm SRI and the
+  version guard, creates the four state dirs, and copies
+  `/usr/local/bin/jukebox-session-host` plus its published SHA-256 from
+  the digest-pinned #352 OCI image; the build verifies the checksum and
+  the contract's `session_host` entry. The catalog pin moves to the
+  in-repo digest; the chat row stays behind the M23 gate.
 - feat(sessions): session composition and the harness chat catalog fields
   (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
   `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)

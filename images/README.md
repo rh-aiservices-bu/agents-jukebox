@@ -3,16 +3,15 @@
 The images the console runs its agents in are built here and published to
 `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` (#397, M32). All
 five harnesses build here: the four coding harnesses as of #398 and ocbox
-with #357 (terminal parity first; the session host follows). #415
+with #357 (terminal parity plus the session-host layer). #415
 publishes the ompbox browser variant. What an image must provide, and the
 console code that relies on it, is the
 [harness image contract](../docs/architecture/harness-image-contract.md);
 the executable form is [`contract-check.sh`](contract-check.sh).
 
 The catalog pins the four coding harness images to the
-`tag@sha256:<digest>` references built here (#398); ocbox still comes
-from the owner's `quay.io/guimou/ocbox` until #357 pins the image built
-here. The pins live in
+`tag@sha256:<digest>` references built here (#398); ocbox is built here
+with the session host and pinned to its in-repo digest by #357. The pins live in
 `DEFAULT_HARNESS_CATALOG` (`apps/backend/src/config.ts`); this directory
 alone changes no catalog entry.
 
@@ -42,10 +41,17 @@ images/
 | Key | CLI (`HARNESS_CLI`) | Version (`version`) | Install source / integrity | State dir (`HARNESS_STATE_DIRS`) |
 |---|---|---|---|---|
 | ccbox | `claude` | 2.1.303 | Claude Code release; the versioned `manifest.json` SHA-256 and size are verified before install | `/sandbox/.claude` |
-| ocbox | `opencode` | 1.19.3 | npm registry SRI — `opencode-ai@<version>` | `/sandbox/.config/opencode`, `/sandbox/.local/share/opencode`, `/sandbox/.local/state/opencode`, `/sandbox/.cache/opencode` |
+| ocbox | `opencode` | 1.19.3 | npm registry SRI — `opencode-ai@<version>`; the session host is copied from the digest-pinned #352 OCI image (`images/ocbox/session-host.pin`) and checksum-verified (#357) | `/sandbox/.config/opencode`, `/sandbox/.local/share/opencode`, `/sandbox/.local/state/opencode`, `/sandbox/.cache/opencode` |
 | qcbox | `qwen` | 0.25.3 | npm registry SRI — `@qwen-code/qwen-code@<version>` | `/sandbox/.qwen` |
 | cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>` | `/sandbox/.codex` |
 | ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
+
+The ocbox image is the only one that also carries the session host
+(`/usr/local/bin/jukebox-session-host`): `COPY --from` the digest-pinned #352
+OCI image recorded in `images/ocbox/session-host.pin`, with the
+published SHA-256 verified in the build. It is deliberately absent from
+`HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
+the only allow-list.
 
 Every Containerfile requires `BASE_IMAGE` and `HARNESS_VERSION` and fails
 the build when the installed CLI's `--version` does not contain

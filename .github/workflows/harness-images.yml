@@ -421,6 +421,13 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read the session host pin
+        id: session_host
+        run: |
+          set -euo pipefail
+          test -s images/ocbox/session-host.pin
+          echo "image=$(cat images/ocbox/session-host.pin)" >> "$GITHUB_OUTPUT"
+
       - name: Check required secrets
         env:
           HAVE_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
@@ -470,6 +477,7 @@ jobs:
           build-args: |
             BASE_IMAGE=${{ needs.base.outputs.ref }}
             HARNESS_VERSION=${{ matrix.version }}
+            SESSION_HOST_IMAGE=${{ steps.session_host.outputs.image }}
           provenance: false
           sbom: false
           cache-from: type=gha,scope=harness-${{ matrix.key }}

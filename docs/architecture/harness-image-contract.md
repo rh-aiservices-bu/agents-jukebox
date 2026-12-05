@@ -1,6 +1,6 @@
 # Harness image contract
 
-Status: current (2026-12-04, #397, #117, #415). This is the contract every
+Status: current (2026-12-05, #397, #117, #415, #357). This is the contract every
 Jukebox harness image must satisfy, and the code that relies on each
 entry. The machine-checkable form is
 [`../../images/contract-check.sh`](../../images/contract-check.sh);
@@ -51,9 +51,10 @@ so a one-sided harness edit fails CI instead of shipping a lying image.
 The published base (`agents-jukebox-images/base`) satisfies entries 1, 2,
 4, 6, 7, 8 and 9 for every harness. A harness image adds its CLI, its
 state directories and the manifest (entries 3 and 5); the ompbox image
-also pre-bakes its tree-sitter grammars (entry 10), and nothing else
-from the desktop-integration world (clipboard, audio, display, firewall
-scripts, Podman launcher). The base never creates `/sandbox/home` — that
+also pre-bakes its tree-sitter grammars (entry 10); the ocbox image also
+carries the session host (entry 15), copied from the digest-pinned #352
+image. Nothing else from the desktop-integration world (clipboard, audio,
+display, firewall scripts, Podman launcher). The base never creates `/sandbox/home` — that
 is the agent-volume mount the driver creates — and never creates
 `/home/coder`.
 
@@ -62,7 +63,7 @@ Stage map (one line per entry, in `images/contract-check.sh`):
 | Stage | Entries |
 |---|---|
 | `base` | 1, 2, 4, 6, 7, 8, 9 |
-| `harness` | base + 3, 5 + 10 (ompbox only) + the negative browser check |
+| `harness` | base + 3, 5 + 10 (ompbox only) + 15 (ocbox only) + the negative browser check |
 | `browser` | base + 3, 5 + 10 (ompbox only) + 11, 12, 13, 14 |
 
 ## Browser variant (#415)
@@ -122,6 +123,7 @@ plain pin.
 | 12 | Browser: pinned Playwright under the image prefix | `playwright` and `playwright-core` 1.65.2 are installed under `/usr/local/lib/jukebox-browser/node_modules`, and `require.resolve('playwright', {paths:['/usr/local/lib/jukebox-browser']})` stays under that prefix, so an arbitrary uid loads the image's pinned driver and never installs one from the network. | `images/browser/playwright-smoke.cjs`; the browser rows above | `check_browser_playwright`: both `package.json` versions are exactly 1.65.2; `require.resolve` starts with the prefix; the versions are printed as evidence. |
 | 13 | Browser: executable-path env | The image config carries `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1` and `CHROMIUM_PATH=/usr/bin/chromium-browser`, and that path is executable. Playwright does not read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, so a script must pass `executablePath` explicitly. | `images/browser/Containerfile`, `images/browser/playwright-smoke.cjs` | `check_browser_env`: both values compared exactly, `/usr/bin/chromium-browser` executable; the values are printed as evidence. |
 | 14 | Browser: real headless launch and screenshot | Playwright drives the packaged Chromium headless as the sandbox uid with `--no-sandbox --disable-dev-shm-usage`, renders a `data:` page and writes a non-empty PNG. No network is opened. | `docs/development/agent-profile.md:314`; the #415 live row | `check_browser_smoke`: `node <prefix>/smoke.cjs <tmp>/shot.png` under `timeout 180`, exit 0, the exact `browser contract OK: <path> (<n> bytes)` line naming the file, the reported size equal to the file size, and the first 8 bytes `89504e470d0a1a0a`; the line is printed on PASS. |
+| 15 | Session host (ocbox only) | `/usr/local/bin/jukebox-session-host` is the Node 26 SEA copied from the digest-pinned #352 OCI image, root-owned 0755; `/etc/codebox/session-host.sha256` is 0644 and matches its SHA-256. It is deliberately not in `HARNESS_BINARIES` or the MaaS profile; the channel provider profile allow-lists it. | `packages/shared/src/sessions.ts:416-419`, `apps/backend/src/sessions/channel-credential.ts:122`, `apps/backend/src/agents/runtime.ts:555-558`; #357 | `check_session_host`: executable, root-owned 0755, checksum file 0644, `sha256sum -c` passes; size and hash printed. |
 
 ## Changing the contract
 
