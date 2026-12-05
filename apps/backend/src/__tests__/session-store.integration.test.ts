@@ -473,7 +473,11 @@ describeWithDatabase('session stores (integration, #351)', () => {
       ).rejects.toBeInstanceOf(SessionEndedError);
       expect((await getSessionForAgent(pool, agentId, ended))?.nextSeq).toBe(2);
       expect(await listSessionEvents(pool, ended)).toEqual([]);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      // Agent-scoped list: the earlier `untitled` outbox rows are still
+      // undelivered, so scope this check to the ended session.
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, 10)).filter((r) => r.sessionId === ended),
+      ).toEqual([]);
 
       // The guard is opt-in: the permission sweeper terminalises requests on
       // an ended session, so a plain append must still land.
