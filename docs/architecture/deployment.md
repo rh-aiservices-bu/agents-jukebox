@@ -399,9 +399,9 @@ Requirements and consequences:
   before the proxy was enabled shows `needsReEntry` until it is re-entered,
   or converged with
   `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
-  provider `m8-ccbox-claude-maas`
+  providers `m8-ccbox-claude-maas` and `m8-cxbox-codex-maas`
   ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
-  remains the operator-created route; neither path is live-verified yet
+  remain the operator-created routes; neither path is live-verified yet
   (#295).
 - Read the route host back with
   `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
