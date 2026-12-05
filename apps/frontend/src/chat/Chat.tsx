@@ -272,9 +272,9 @@ function ConversationView({
 }
 
 // A session minted by this component, tagged with the agent it belongs to:
-// `/agents/:id/chat` renders the same `Chat` instance across ids (only the
-// param changes), so a session created for one agent must never be streamed
-// against another (the AgentPage per-agent reset lesson, quality review M2).
+// the AgentPage Chat tab remounts across agents (and across tab switches),
+// so a session created for one agent must never be streamed against another
+// (the AgentPage per-agent reset lesson, quality review M2).
 interface CreatedSession {
   agentId: string;
   sessionId: string;

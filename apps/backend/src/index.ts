@@ -43,8 +43,10 @@ import {
 } from './credentials/index.js';
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
+  clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
+  clearSessionTier,
   createMigrationPool,
   createPool,
   getAgent,
@@ -55,6 +57,7 @@ import {
   seedQuotasFromEnv,
   upsertManifest,
   upsertReported,
+  upsertSession,
   verifyConnection,
 } from './db/index.js';
 import { createGatewayClient } from './gateway/client.js';
@@ -436,6 +439,11 @@ async function run(): Promise<void> {
       bus: sessionBus,
       registry: channelRegistry,
       permissions: sessionPermissions,
+      // #361 — the session presence tier: the channel writes it on a stored
+      // `status` event and clears it on an identity-checked close; the boot
+      // clear below handles a killed process.
+      upsertSession: (agentId, input) => upsertSession(db, agentId, input),
+      clearSession: (agentId) => clearSessionTier(db, agentId),
       // #356 — one setting, two consumers: this value stamps every
       // `requested` row's `expires_at` and the sweeper cadence, and #354's
       // runtime composes the same value into the sandbox as
@@ -481,6 +489,11 @@ async function run(): Promise<void> {
     audit: (fields) => auditLog(app.log, AUDIT_EVENTS.sessionPermission, fields),
   });
   permissionSweeper.start();
+  // #361 — the session tier's lifetime is the channel; a killed console
+  // process leaves rows behind, so clear them before the listener serves
+  // anyone (Decision: console start is the authority for a stale row).
+  const clearedSessionTiers = await clearAllSessionTiers(db);
+  app.log.info({ cleared: clearedSessionTiers }, 'session presence tiers cleared at boot');
   await app.listen({ port: config.port, host: '0.0.0.0' });
   // #180 — signal handlers registered only AFTER the listener is up: a
   // signal during boot falls through to the default terminate (a

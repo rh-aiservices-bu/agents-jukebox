@@ -46,8 +46,7 @@ import SunIcon from '@patternfly/react-icons/dist/esm/icons/sun-icon';
 import UserIcon from '@patternfly/react-icons/dist/esm/icons/user-icon';
 import type { ComponentType, ReactNode } from 'react';
 import { useState } from 'react';
-import { Link, Navigate, Outlet, Route, Routes, useLocation, useParams } from 'react-router';
-import { Chat } from './chat/Chat';
+import { Link, Navigate, Outlet, Route, Routes, useLocation } from 'react-router';
 import { AlertToastGroup } from './components/AlertToastGroup';
 import { AppBrand, BrandMasthead } from './components/AppBrand';
 import { NotificationBadgeButton, NotificationDrawer } from './components/NotificationDrawer';
@@ -92,20 +91,6 @@ function StatusPage({
         </EmptyState>
       </PageSection>
     </Page>
-  );
-}
-
-// #359 temporary chat route for browser verification — REMOVED by #361 when
-// the AgentPage Chat tab lands. Ids only; never message text in the URL.
-function ChatRoute() {
-  const { id } = useParams();
-  if (id === undefined) {
-    return <NotFound />;
-  }
-  return (
-    <PageSection isFilled>
-      <Chat agentId={id} />
-    </PageSection>
   );
 }
 
@@ -317,8 +302,6 @@ export function App() {
             />
           ))}
           <Route path="/agents/:id" element={<AgentPage />} />
-          {/* #359 temporary chat route — REMOVED by #361. */}
-          <Route path="/agents/:id/chat" element={<ChatRoute />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

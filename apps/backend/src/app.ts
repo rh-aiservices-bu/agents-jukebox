@@ -203,6 +203,12 @@ export interface CreateAppOptions {
     streamHeartbeatMs?: number;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
+    /** #361 — the channel's session presence tier writer/clearer. */
+    upsertSession: (
+      agentId: string,
+      input: { state: string; kind: string | null },
+    ) => Promise<unknown>;
+    clearSession: (agentId: string) => Promise<unknown>;
   };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.

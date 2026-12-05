@@ -144,6 +144,8 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
       // #356 — the route registers; the auth gate answers before any decide.
       permissions: sessions.permissions,
       permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
     },
   });
 }

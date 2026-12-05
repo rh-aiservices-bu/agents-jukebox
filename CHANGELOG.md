@@ -10,6 +10,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(presence): the session presence tier and the AgentPage Chat tab (#361,
+  M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
+  session channel writes it from stored `status` events (`blocked` +
+  `permission_requested` → kind `permission`), clears it on an
+  identity-checked close (a replaced socket never clears its successor) and
+  the console clears every row before `listen`; the resolver ranks it above
+  the OSC and manifest tiers and never ages it, so a long turn or a long
+  hold is not reported idle. The agent page gains a Chat tab (`Chat` from
+  #359) only for a harness whose enabled catalog row passes
+  `isChatDeclared`; it comes first and is the default tab for such an agent
+  (Terminal for every other), renders #359's view while the agent runs and a
+  status-matched start prompt otherwise, carries the decided note that chat
+  and terminal are separate processes sharing files but not the
+  conversation, and mounts the stream only while selected. The agent store
+  polls every 500 ms (was five seconds) so a status change is visible within
+  a second, and the session tier clears again if a write lands after its
+  channel has gone. The temporary `/agents/:id/chat` route is removed.
+  The OSC and manifest tiers keep their writers and stamps; the PG cases run in CI.
+
 - feat(chat): inline approvals in the conversation (#360, M24) —
   `chat/ApprovalPrompt.tsx` renders a harness permission request with one
   button per offered option (`allow_once`/`allow_session`/`deny`, no

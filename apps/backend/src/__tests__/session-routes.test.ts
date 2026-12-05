@@ -85,6 +85,9 @@ function createFakeRegistry(): {
       remove() {
         return false;
       },
+      isCurrent() {
+        return false;
+      },
       has(agentId) {
         return live.has(agentId);
       },
@@ -155,6 +158,8 @@ async function createRouteFixture(opts?: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
       bus,
       registry: fake.registry,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },

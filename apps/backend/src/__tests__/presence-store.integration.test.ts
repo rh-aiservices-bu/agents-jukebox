@@ -10,14 +10,17 @@ import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 import {
+  clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
+  clearSessionTier,
   createAgent,
   deleteForAgent,
   getAgentStatus,
   touchSeen,
   upsertManifest,
   upsertReported,
+  upsertSession,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -265,6 +268,64 @@ describeWithDatabase('agent status store (integration)', () => {
       expect(stub).toMatchObject({ seenAt: expect.any(String), reportedState: null });
       await deleteForAgent(pool, id);
       await expect(getAgentStatus(pool, id)).resolves.toBeUndefined();
+    });
+  });
+
+  it('upsertSession writes only session_*, stamps on the word change, and both clears are scoped (24.3)', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'session-tier');
+      await upsertReported(pool, id, { state: 'working' });
+      const first = await upsertSession(pool, id, { state: 'blocked', kind: 'permission' });
+      expect(first).toMatchObject({
+        sessionState: 'blocked',
+        sessionKind: 'permission',
+        reportedState: 'working',
+      });
+      const stamp1 = first?.lastActivityAt;
+      // REAL pauses, not fake timers: the stamp is Postgres `now()` inside
+      // the SQL, which deterministic time control cannot drive (same
+      // exception as the reported-tier test above).
+      await new Promise((r) => setTimeout(r, 5));
+      // Same word: the stamp does not move (12.5).
+      const same = await upsertSession(pool, id, { state: 'blocked', kind: null });
+      expect(same?.lastActivityAt).toBe(stamp1);
+      expect(same?.sessionKind).toBeNull();
+      // New word: it moves.
+      await new Promise((r) => setTimeout(r, 5));
+      const changed = await upsertSession(pool, id, { state: 'idle', kind: null });
+      expect(changed?.lastActivityAt).not.toBe(stamp1);
+      // The per-agent clear keeps reported_* (the OSC fallback) ...
+      await clearSessionTier(pool, id);
+      await expect(getAgentStatus(pool, id)).resolves.toMatchObject({
+        sessionState: null,
+        sessionKind: null,
+        reportedState: 'working',
+      });
+      // ... and the boot clear is global.
+      await upsertSession(pool, id, { state: 'working', kind: null });
+      await expect(clearAllSessionTiers(pool)).resolves.toBeGreaterThanOrEqual(1);
+      await expect(getAgentStatus(pool, id)).resolves.toMatchObject({
+        sessionState: null,
+        sessionKind: null,
+      });
+    });
+  });
+
+  it('024 CHECK rejects a bad session_state and a bad session_kind (23514)', async () => {
+    await withAgentsDb(async (pool) => {
+      const id = await createTestAgent(pool, 'session-check');
+      await expect(
+        pool.query(
+          `INSERT INTO agent_status (agent_id, session_state, seen_at) VALUES ($1, 'napping', now())`,
+          [id],
+        ),
+      ).rejects.toMatchObject({ code: '23514' });
+      await expect(
+        pool.query(
+          `INSERT INTO agent_status (agent_id, session_kind, seen_at) VALUES ($1, 'question', now())`,
+          [id],
+        ),
+      ).rejects.toMatchObject({ code: '23514' });
     });
   });
 

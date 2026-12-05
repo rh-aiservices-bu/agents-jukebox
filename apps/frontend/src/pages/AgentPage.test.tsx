@@ -11,6 +11,7 @@ import {
   AGENT_SHARED,
   authenticatedApi,
   ME_ADMIN,
+  makeHarnessEntry,
   makeNetworkRequest,
   makePresence,
   toSummary,
@@ -99,8 +100,8 @@ describe('AgentPage', () => {
     expect(screen.getByText('ompbox')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Open terminal/ })).not.toBeInTheDocument();
     const breadcrumbLink = screen
@@ -108,6 +109,100 @@ describe('AgentPage', () => {
       .find((el) => el.className.includes('breadcrumb'));
     fireEvent.click(breadcrumbLink as HTMLElement);
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
+  });
+
+  it('the Chat tab is hidden when the harness row does not declare chat (#361)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    // The default fixture's row declares terminal only: no Chat tab and
+    // Terminal stays the default (24.3).
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
+    );
+    expect(
+      await screen.findByRole('tab', { name: 'Terminal', selected: true }),
+    ).toBeInTheDocument();
+  });
+
+  it('a chat-declared agent opens on Chat with the start prompt while off (#361, 24.3)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    const chat = await screen.findByRole('tab', { name: 'Chat' });
+    // The tab appears and the default effect selects it in the next commit.
+    await vi.waitFor(() => expect(chat).toHaveAttribute('aria-selected', 'true'));
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toHaveAttribute(
+      'aria-selected',
+      'false',
+    );
+    // Not running: the spec's start prompt, not #359's session flow.
+    expect(await screen.findByText('Start the agent to chat with it.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start session' })).not.toBeInTheDocument();
+    // The decided switch note is on the tab the user switches at.
+    expect(
+      screen.getByText(
+        'Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('the Chat stream mounts only while selected, and the default follows the user (#361)', async () => {
+    const running = { ...AGENT_OWNED, status: 'running' as const };
+    const summary = {
+      ...toSummary(running),
+      status: 'running' as const,
+      presence: makePresence({ state: 'working', kind: undefined, msg: undefined }),
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    // The page-level presence follows the same poll as the cards, outside
+    // the selected conversation.
+    expect(await screen.findByText('Working')).toBeInTheDocument();
+    // Switching away unmounts Chat (its EventSource would otherwise hold a
+    // stream slot while hidden), and the user's choice is not overridden.
+    fireEvent.click(await screen.findByRole('tab', { name: 'Terminal' }));
+    await vi.waitFor(() =>
+      expect(screen.queryByText('Start a conversation')).not.toBeInTheDocument(),
+    );
+    expect(
+      await screen.findByRole('tab', { name: 'Terminal', selected: true }),
+    ).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Chat' }));
+    expect(await screen.findByRole('button', { name: 'Start session' })).toBeInTheDocument();
   });
 
   it('shared: no Edit, no Delete, no Sharing tab, no Open button; lifecycle actions present', async () => {
@@ -146,9 +241,11 @@ describe('AgentPage', () => {
     renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     await screen.findByTestId('mock-terminal');
-    expect(terminalProps).toEqual([
-      { agentId: AGENT_SHARED.id, label: 'team-bot', onTitleChange: expect.any(Function) },
-    ]);
+    expect(terminalProps.at(-1)).toEqual({
+      agentId: AGENT_SHARED.id,
+      label: 'team-bot',
+      onTitleChange: expect.any(Function),
+    });
   });
 
   it('admin: Edit, Delete and the Sharing tab are present', async () => {
@@ -161,7 +258,7 @@ describe('AgentPage', () => {
     await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Sharing' })).toBeInTheDocument();
   });
 
   it('live status: the store returning running overrides the header label and mounts the terminal', async () => {
@@ -176,9 +273,11 @@ describe('AgentPage', () => {
     await screen.findByRole('heading', { name: 'demo', level: 2 });
     expect(await screen.findByText('Running')).toBeInTheDocument();
     await screen.findByTestId('mock-terminal');
-    expect(terminalProps).toEqual([
-      { agentId: AGENT_OWNED.id, label: 'demo', onTitleChange: expect.any(Function) },
-    ]);
+    expect(terminalProps.at(-1)).toEqual({
+      agentId: AGENT_OWNED.id,
+      label: 'demo',
+      onTitleChange: expect.any(Function),
+    });
     expect(screen.queryByText('The agent is not running')).not.toBeInTheDocument();
     // #260 — the provider above the routed page hands the terminal the
     // applied theme (light by default here).
@@ -246,8 +345,13 @@ describe('AgentPage', () => {
     handlers[`DELETE /api/agents/${AGENT_OWNED.id}?deleteData=false`] = { status: 204 };
     handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
     // Scoped to the dialog (quality review L9): relies on the modal's own
-    // "Delete" button, not on the header one being hidden behind it.
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    // "Delete" button, not on the header one being hidden behind it. Wait for
+    // focus-trap to attach first: confirming while its delayed initial-focus
+    // timer is pending unmounts the modal first, and the timer then throws
+    // (unhandled "needs at least one focusable element" flake).
+    const dialog = screen.getByRole('dialog');
+    await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 
@@ -259,7 +363,7 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     await screen.findByRole('heading', { name: 'demo', level: 2 });
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
   });
 
   it('a shared user sees the Configuration tab too (read-only surface)', async () => {
@@ -270,7 +374,7 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
   });
 
   it('an admin sees the Configuration tab', async () => {
@@ -281,7 +385,7 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_ADMIN_VIEW.id}` });
     await screen.findByRole('heading', { name: 'ops-agent', level: 2 });
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
   });
 
   it('an admin session enables Approve on a blocked row of the agent they own (#111 — the session flag, not the projected role)', async () => {
@@ -329,7 +433,7 @@ describe('AgentPage', () => {
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     await screen.findByRole('heading', { name: 'demo', level: 2 });
-    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Configuration' }));
     // The fixture row is policy-blocked (`blockedByPolicy: true`).
     expect(await screen.findByText('github.com:443')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).not.toBeDisabled();
@@ -370,7 +474,7 @@ describe('AgentPage', () => {
     const configCalls = () =>
       mock.mock.calls.filter(([input]) => String(input).endsWith('/config')).length;
     expect(configCalls()).toBe(0);
-    fireEvent.click(screen.getByRole('tab', { name: 'Configuration' }));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Configuration' }));
     // The tab mounts on selection and hits the config route exactly once;
     // the credentials section (which always renders once the tab body is up)
     // confirms the body mounted.
@@ -398,13 +502,77 @@ describe('AgentPage', () => {
     }
     renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
     await screen.findByRole('heading', { name: 'demo', level: 2 });
-    fireEvent.click(screen.getByRole('tab', { name: 'Sharing' }));
-    expect(screen.getByRole('tab', { name: 'Sharing', selected: true })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Sharing' }));
+    expect(await screen.findByRole('tab', { name: 'Sharing', selected: true })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'go-to-shared' }));
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal', selected: true })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('tab', { name: 'Terminal', selected: true }),
+    ).toBeInTheDocument();
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
+  });
+
+  it('a pending catalog never exposes Terminal before capability is known (#361)', async () => {
+    const mock = stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    const realFetch = global.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) =>
+        String(input) === '/api/harnesses'
+          ? new Promise<Response>(() => {})
+          : mock(input as RequestInfo, init),
+      ),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    // Header renders; the tab bar does not: nothing to attach to before the
+    // catalog answers (the fallback timer settles later, outside this test).
+    expect(screen.getByLabelText('Loading agent capabilities')).toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    vi.stubGlobal('fetch', realFetch);
+  });
+
+  it('a harness with no enabled catalog row gets no Chat tab (#361)', async () => {
+    // A genuinely different harness: the shared fixture is also `ompbox`.
+    const ccboxAgent = { ...AGENT_SHARED, harness: 'ccbox' };
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: ccboxAgent },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [makeHarnessEntry({ key: 'ompbox', interfaces: ['terminal'] })],
+        },
+      }),
+    );
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate(`/agents/${AGENT_SHARED.id}`)}>
+            go-to-ccbox
+          </button>
+          <App />
+        </>
+      );
+    }
+    renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
+    await screen.findByRole('heading', { name: 'demo', level: 2 });
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'go-to-ccbox' }));
+    await screen.findByRole('heading', { name: 'team-bot', level: 2 });
+    // ccbox has no enabled catalog row: unknown is not a declaration, so the
+    // tab neither shows nor leaks from the previous harness (24.3).
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
+    );
   });
 
   // #205 — the pane's OSC 0/2 title in the Terminal tab header: rendered
@@ -426,7 +594,7 @@ describe('AgentPage', () => {
     // Before any OSC 0/2: the static label only — no title span exists
     // (the accessible-name assertion alone would also pass with a title
     // present, so assert the span's absence directly).
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
     expect(document.querySelector('span[aria-hidden="true"] .pf-v6-c-truncate')).toBeNull();
 
     // The mock Terminal records the wiring prop; firing it mimics the
@@ -446,7 +614,7 @@ describe('AgentPage', () => {
     expect(document.querySelector('span[aria-hidden="true"] img')).toBeNull();
 
     // The accessible tab name stays the static label.
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /claude/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /img/ })).not.toBeInTheDocument();
   });
@@ -522,7 +690,7 @@ describe('AgentPage', () => {
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
     });
     expect(screen.getByText('The agent is not running')).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
     expect(screen.queryByText('claude: ~/project')).not.toBeInTheDocument();
 
     // A same-id restart (no id change, so no reset block) starts empty:
@@ -536,7 +704,7 @@ describe('AgentPage', () => {
     });
     await screen.findByTestId('mock-terminal');
     expect(screen.queryByText('claude: ~/project')).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
   });
 
   it('pane title: resets when the agent id changes (#205)', async () => {
@@ -572,7 +740,7 @@ describe('AgentPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'go-to-shared' }));
     await screen.findByRole('heading', { name: 'team-bot', level: 2 });
     expect(screen.queryByText('first agent pane')).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeInTheDocument();
   });
 });
 
@@ -695,7 +863,7 @@ describe('AgentPage presence (#203)', () => {
 
 // #187 — the polling store is the authority on existence and name/role: an
 // agent deleted (or a share revoked) must not keep rendering a usable page.
-// One detail re-read per store transition, never one per 5 s poll.
+// One detail re-read per store transition, never one per poll.
 describe('AgentPage store truth (#187)', () => {
   const detailGets = (calls: ReadonlyArray<readonly unknown[]>, id: string) =>
     calls.filter(([url]) => String(url) === `/api/agents/${id}`).length;
@@ -724,7 +892,7 @@ describe('AgentPage store truth (#187)', () => {
     expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2);
     // A 200 probe never blanks the page.
     expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
   });
 
   it('a 404 on the re-probe shows "Agent not found"', async () => {
@@ -860,7 +1028,7 @@ describe('AgentPage store truth (#187)', () => {
     });
     // The errored store neither probes nor blanks the usable page.
     expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
     expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(1);
 
     // The list recovers without the id: the probe re-arms exactly once.
@@ -908,7 +1076,7 @@ describe('AgentPage store truth (#187)', () => {
     });
     await vi.waitFor(() => expect(detailGets(mock.mock.calls, AGENT_OWNED.id)).toBe(2));
     expect(screen.getByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Configuration' })).toBeInTheDocument();
     expect(screen.queryByText('Could not load the agent')).not.toBeInTheDocument();
     // Exactly one attempt: the deps do not move until the next transition.
     await act(async () => {
