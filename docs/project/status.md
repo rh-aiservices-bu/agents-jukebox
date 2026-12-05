@@ -4,22 +4,43 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-04 (**M22 and M32 are merged into `dev`; M32 is cleaned
-up and milestone #36 is closed**). `dev` = `7e8247ef` = `origin/dev`
-(PR #422); `main` = `d010411d` with tag **`v0.6.0`**. The version surfaces
-stay 0.6.0; `aj-dev` runs the M21 console image.
+Updated: 2026-12-05 (**M23 — Session layer is delivered on
+`milestone/m23-session-layer`, PR #435 into `dev`; gate recorded on the
+issues**). `dev` = `117e6a47` = `origin/dev` (PR #428); `main` =
+`d010411d` with tag **`v0.6.0`**. The version surfaces stay 0.6.0;
+`aj-dev` runs the M23 console image (`c0fff9e`, rev 25).
 
 ## Repository
 
-- `dev` = `7e8247ef` = `origin/dev` — PR #422 merged M32 on 2026-12-04
-  (dev CI green; #397, #398, #117 and #415 closed; milestone #36 closed
-  4/4). M22's PR #420 (`6cf3395f`) is the preceding merge; five M22
-  issues closed (#408, #345, #346, #347, #349).
+- `dev` = `117e6a47` = `origin/dev` — PR #428 (cxbox MaaS profile) on
+  2026-12-05. M22 (`6cf3395f`) and M32 (`7e8247ef`) are the preceding
+  merges; M32's milestone #36 is closed 4/4.
+- `milestone/m23-session-layer` — M23, #351-#358; PR #435 is ready
+  against `dev`. The gate and its two deferrals are recorded on the
+  issues; the branch carries the three gate-found fixes.
 - `main` = `d010411d`, annotated tag `v0.6.0`.
-- **M32:** merged as `7e8247ef`; the milestone branch, issue branches,
-  worktrees, ten test agents and two egress probes were removed after the
-  merge. The M22 `dev` move was merged in; the status/CHANGELOG conflicts
-  were resolved.
+
+## M23 — Session layer (delivered)
+
+The console composes a per-agent channel provider and a `platform`
+network rule for the console host; inside the sandbox the session host
+owns the harness over ACP, journals events and dials the console over an
+authenticated WebSocket; seven session routes expose chat with an
+authenticated SSE stream (`Last-Event-ID`/`after`, 15 s heartbeat). New
+deploy values: `consoleLimits.sessionMaxStreamsPerAgent` (3),
+`consoleLimits.sessionMaxStreamsPerUser` (8) and
+`sessions.permissionTimeoutSeconds` (300).
+
+Gate 2026-12-05 (console `c0fff9e`, ocbox `1.19.3-13`, host `0.1.0-8`):
+audited catalog PUT, channel open 16 s after recreate, one host per
+sandbox, qcbox negative, platform rule and S18 curl fail-closed, egress
+preflight, chat round trip, idle SSE >10 min, exact resume. Deferred, on
+the issues: permission live rows (opencode 1.19.3 auto-approves tools)
+and the owner-run console restart mid-turn (a restart during the host
+start can kill the host — #373's reconciler). Gate-found fixes:
+`libatomic` in the ocbox image, the host sends the supervisor's
+placeholder as the handshake bearer, and the empty-`hostEventId` resume
+ack is legal.
 
 ## M32 — Harness images (delivered)
 
@@ -42,8 +63,8 @@ Stream 10, with a written, executable contract:
   (Oh My Pi 18.12.2). The compiled catalog defaults pin the run-4
   digests (`2.1.303-4`, `0.25.3-4`, `0.163.0-4`); ompbox pins the
   grammar-carrying run-5 digest (`18.12.2-5`). The in-repo ocbox image
-  (`1.19.3-10`) installs OpenCode 1.19.3 and carries the session host; it
-  is the catalog pin (#357, M23).
+  (`1.19.3-13`) installs OpenCode 1.19.3, carries the session host
+  (`0.1.0-8`) and is the catalog pin (#357, M23).
 - **ompbox grammars (#117):** the 39 tree-sitter grammars are pre-baked
   from the addon-pinned `stencil-hq/wasm-grammars` v1 release into
   `<PI_NATIVES_DIR>/grammars` (84,091,954 bytes, root-owned read-only);
