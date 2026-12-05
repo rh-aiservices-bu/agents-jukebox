@@ -29,6 +29,7 @@ import {
 import {
   TEST_ADMIN,
   TEST_ADMIN_GROUP,
+  TEST_PUBLIC_URL,
   TEST_USER,
   testAuthDeps,
   withSession,
@@ -522,6 +523,24 @@ describe('POST /api/admin/shared-providers', () => {
       envVar: 'ANTHROPIC_AUTH_TOKEN',
       createdBy: TEST_ADMIN.sub,
     });
+  });
+
+  // #354 — endpoint exclusivity (S18): the console's own host (the
+  // AUTH_PUBLIC_URL origin the app derives) cannot enter the registry as a
+  // provider endpoint, whatever the live profile lists. Nothing registered.
+  it('hosts naming the console host -> 400 console_host_reserved, nothing registered', async () => {
+    const consoleHost = new URL(TEST_PUBLIC_URL).hostname;
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/shared-providers',
+      payload: { ...VALID_PROVIDER_BODY, hosts: [consoleHost] },
+    });
+    expect(res.statusCode).toBe(400);
+    expectErrorBody(res.json(), 'console_host_reserved');
+    expect(await ctx.store.listSharedProviders()).toEqual([]);
   });
 
   // #92 r2 — the profile is resolved THROUGH the instance: `getProvider`

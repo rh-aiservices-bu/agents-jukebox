@@ -207,6 +207,8 @@ export interface CreateAppOptions {
       volumes: Pick<AgentVolumes, 'getPvc'>;
       configWorkspace: string;
       adminGroup: string | undefined;
+      // #354 — the console host a registration may not declare.
+      sessionChannel?: { publicOrigin: string };
     };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
@@ -465,6 +467,11 @@ export async function registerRoutes(
       // #236 — the DELETE's one time budget (absent = the routes'
       // compiled-in defaults; index.ts always wires the derived values).
       deleteBudget: options.agents.deleteBudget,
+      // #354 — the console's own host (platform channel rule, console-host
+      // refusals and the compose-time drop). Absent = pre-#354 composition
+      // (a router-only test app).
+      sessionChannel:
+        options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
     });
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
@@ -496,6 +503,13 @@ export async function registerRoutes(
         // counts the attached shared providers' hosts; present exactly when
         // the registries are wired.
         listSharedProviderHosts,
+        // #354 — the platform rule in the budget and the console-host
+        // refusal at approve time.
+        getHarness: harnessStore === undefined ? undefined : (h) => harnessStore.getHarness(h),
+        sessionChannel:
+          options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin },
       });
     }
   }
@@ -547,8 +561,11 @@ export async function registerRoutes(
   // decorator, same error shape). #93 — the per-agent advanced-policy-panel
   // routes register beside both.
   if (options?.admin) {
+    // #354 — captured for the closure below (a narrowed `options.admin` is
+    // not preserved inside a callback).
+    const adminHarnessStore = options.admin.harnessStore;
     registerAdminRoutes(app, {
-      harnessStore: options.admin.harnessStore,
+      harnessStore: adminHarnessStore,
       refreshHarnessProfiles: options.admin.refreshHarnessProfiles,
       exposureCatalogChanged: options.admin.exposureCatalogChanged,
     });
@@ -581,12 +598,28 @@ export async function registerRoutes(
         ...options.admin.policy,
         listSharedProviderHosts: options.admin.policy.listSharedProviderHosts ?? derived,
         listCredentialHosts: options.admin.policy.listCredentialHosts ?? derivedCredentialHosts,
+        // #354 — the platform console-channel rule and the console-host
+        // drop must match the create compose (one harness row read).
+        getHarness:
+          options.admin.policy.getHarness ?? ((harness) => adminHarnessStore.getHarness(harness)),
+        sessionChannel:
+          options.admin.policy.sessionChannel ??
+          (options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin }),
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,
-    // the same error shape).
+    // the same error shape). #354 — the console-host refusal at registration.
     if (options.admin.sharedRegistry !== undefined) {
-      registerSharedRegistryRoutes(app, options.admin.sharedRegistry);
+      registerSharedRegistryRoutes(app, {
+        ...options.admin.sharedRegistry,
+        sessionChannel:
+          options.admin.sharedRegistry.sessionChannel ??
+          (options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin }),
+      });
     }
   }
 

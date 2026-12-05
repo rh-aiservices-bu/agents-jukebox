@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { HARNESS_SERVICE_NAME_PATTERN, hasControlChar, isExposureDeclared } from '../index.js';
+import {
+  HARNESS_INTERFACES,
+  HARNESS_SERVICE_NAME_PATTERN,
+  hasControlChar,
+  isChatCatalogDeclared,
+  isExposureDeclared,
+  isHarnessInterface,
+  isValidSessionCommand,
+} from '../index.js';
 
 describe('hasControlChar', () => {
   it('accepts empty and plain ASCII text', () => {
@@ -43,5 +51,73 @@ describe('exposure service name', () => {
   it('a 20-character legacy name declares no exposure (degrades, never fails at start)', () => {
     expect(isExposureDeclared({ exposedPort: 8080, serviceName: 'a'.repeat(20) })).toBe(false);
     expect(isExposureDeclared({ exposedPort: 8080, serviceName: 'a'.repeat(19) })).toBe(true);
+  });
+});
+
+// #354 — the session command's dedicated token grammar and bounds (the DB
+// columns are unbounded text[]; the write path enforces this predicate).
+describe('isValidSessionCommand', () => {
+  it('accepts bare words and flags with an optional value', () => {
+    expect(isValidSessionCommand(['opencode', 'acp'])).toBe(true);
+    expect(isValidSessionCommand(['--model', 'x'])).toBe(true);
+    expect(isValidSessionCommand(['--flag=value'])).toBe(true);
+    expect(isValidSessionCommand(['-x'])).toBe(true);
+    // #351's pattern is a deliberate superset of the spec's grammar.
+    expect(isValidSessionCommand(['a/b', 'm@2024:1'])).toBe(true);
+  });
+
+  it('bounds tokens and the row', () => {
+    expect(isValidSessionCommand(Array.from({ length: 8 }, () => 'a'))).toBe(true);
+    expect(isValidSessionCommand(Array.from({ length: 9 }, () => 'a'))).toBe(false);
+    expect(isValidSessionCommand(['a'.repeat(64)])).toBe(true);
+    expect(isValidSessionCommand(['a'.repeat(65)])).toBe(false);
+    // 4 tokens x 64 bytes = 256 (the row bound), 257 is over.
+    expect(isValidSessionCommand(Array.from({ length: 4 }, () => 'a'.repeat(64)))).toBe(true);
+    expect(
+      isValidSessionCommand([...Array.from({ length: 3 }, () => 'a'.repeat(64)), 'a'.repeat(65)]),
+    ).toBe(false);
+  });
+
+  it('rejects shell metacharacters, empty entries and non-arrays', () => {
+    for (const bad of ['a b', 'a;b', 'a|b', '$HOME', '`id`', "'x'", '"x"', 'name=value', '']) {
+      expect(isValidSessionCommand([bad])).toBe(false);
+    }
+    expect(isValidSessionCommand([])).toBe(false);
+    expect(isValidSessionCommand('opencode acp')).toBe(false);
+    expect(isValidSessionCommand(null)).toBe(false);
+  });
+});
+
+describe('isChatCatalogDeclared', () => {
+  it('is true only for chat + a bounded valid command', () => {
+    expect(
+      isChatCatalogDeclared({
+        interfaces: ['terminal', 'chat'],
+        sessionCommand: ['opencode', 'acp'],
+      }),
+    ).toBe(true);
+    expect(isChatCatalogDeclared({ interfaces: ['terminal'], sessionCommand: ['opencode'] })).toBe(
+      false,
+    );
+    expect(isChatCatalogDeclared({ interfaces: ['chat'], sessionCommand: [] })).toBe(false);
+    expect(isChatCatalogDeclared({ interfaces: ['chat'], sessionCommand: ['a;b'] })).toBe(false);
+    expect(
+      isChatCatalogDeclared({
+        interfaces: ['chat'],
+        sessionCommand: Array.from({ length: 9 }, () => 'a'),
+      }),
+    ).toBe(false);
+  });
+});
+
+describe('harness interfaces', () => {
+  it('accepts exactly chat, terminal and web', () => {
+    for (const value of HARNESS_INTERFACES) {
+      expect(isHarnessInterface(value)).toBe(true);
+    }
+    expect(isHarnessInterface('web')).toBe(true);
+    expect(isHarnessInterface('foo')).toBe(false);
+    expect(isHarnessInterface('CHAT')).toBe(false);
+    expect(isHarnessInterface(null)).toBe(false);
   });
 });

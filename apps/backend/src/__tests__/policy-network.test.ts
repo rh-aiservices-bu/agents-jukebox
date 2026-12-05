@@ -546,3 +546,135 @@ describe('credential hosts (#177)', () => {
     expect(without.network.hosts).toEqual(withEmpty.network.hosts);
   });
 });
+
+// #354 — the platform console-channel rule and endpoint exclusivity (S18).
+const CONSOLE_ORIGIN = 'https://console.test';
+const SESSION_HOST_BINARY = '/usr/local/bin/jukebox-session-host';
+const SESSION_CHANNEL = { publicOrigin: CONSOLE_ORIGIN, chatDeclared: true } as const;
+
+describe('session channel (#354)', () => {
+  it('happy: a chat row adds one platform host and one session-host-only rule on 443', () => {
+    const result = base({ sessionChannel: SESSION_CHANNEL });
+    const host = result.network.hosts.find((entry) => entry.host === 'console.test');
+    expect(host).toEqual({
+      host: 'console.test',
+      sources: ['platform'],
+      allowed: true,
+      blockedByAdmin: false,
+    });
+    expect(result.network.rules.filter((rule) => rule.host === 'console.test')).toEqual([
+      { host: 'console.test', port: 443, binaries: [SESSION_HOST_BINARY] },
+    ]);
+  });
+
+  it('edge: an explicit origin port rides the rule; chatDeclared false or no input adds nothing', () => {
+    const ported = base({
+      sessionChannel: { publicOrigin: 'https://console.test:8443', chatDeclared: true },
+    });
+    expect(ported.network.rules.find((rule) => rule.host === 'console.test')).toMatchObject({
+      port: 8443,
+    });
+    const off = base({ sessionChannel: { publicOrigin: CONSOLE_ORIGIN, chatDeclared: false } });
+    const absent = base({});
+    for (const result of [off, absent]) {
+      expect(result.network.hosts.find((entry) => entry.host === 'console.test')).toBeUndefined();
+      expect(result.network.rules.find((rule) => rule.host === 'console.test')).toBeUndefined();
+    }
+  });
+
+  it('ceiling: the platform rule survives an excluding allowlist and a naming blocklist', () => {
+    const excluded = base({
+      globalAllow: ['github.com'],
+      sessionChannel: SESSION_CHANNEL,
+    });
+    expect(excluded.network.hosts.find((entry) => entry.host === 'console.test')).toMatchObject({
+      allowed: true,
+      blockedByAdmin: false,
+    });
+    expect(excluded.network.rules.find((rule) => rule.host === 'console.test')).toBeDefined();
+    // The ceiling still blocks an ordinary host in the same compose.
+    const ordinary = excluded.network.hosts.find((entry) => entry.host === 'pypi.org');
+    expect(ordinary).toMatchObject({ blockedByAdmin: true });
+
+    const blocked = base({ globalBlock: ['console.test'], sessionChannel: SESSION_CHANNEL });
+    expect(blocked.network.hosts.find((entry) => entry.host === 'console.test')).toMatchObject({
+      allowed: true,
+      blockedByAdmin: false,
+    });
+    expect(blocked.network.rules.find((rule) => rule.host === 'console.test')).toBeDefined();
+  });
+
+  it('drops: every non-platform source naming the console host is reported and never composed', () => {
+    const drops: Array<{ host: string; port: number; reason: string }> = [];
+    const result = base({
+      agentHosts: ['CONSOLE.test'],
+      sharedHosts: ['console.test'],
+      credentialHosts: ['console.test'],
+      approvedRules: [
+        { host: 'console.test', port: 8443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+        { host: 'console.test', port: 443, binaries: ['/usr/bin/curl'], origin: 'advisor' },
+      ],
+      sessionChannel: SESSION_CHANNEL,
+      onDroppedRule: (drop) => drops.push(drop),
+    });
+    expect(drops).toEqual([
+      { host: 'console.test', port: 443, reason: 'console-host' },
+      { host: 'console.test', port: 443, reason: 'console-host' },
+      { host: 'console.test', port: 443, reason: 'console-host' },
+      { host: 'console.test', port: 8443, reason: 'console-host' },
+      { host: 'console.test', port: 443, reason: 'console-host' },
+    ]);
+    // The host appears once, as the platform source; no other source survives.
+    expect(result.network.hosts.filter((entry) => entry.host === 'console.test')).toEqual([
+      { host: 'console.test', sources: ['platform'], allowed: true, blockedByAdmin: false },
+    ]);
+    // Emitted once.
+    expect(result.network.rules.filter((rule) => rule.host === 'console.test')).toHaveLength(1);
+  });
+
+  it('off: without sessionChannel a stored console-host source is not dropped (pre-#354 behavior)', () => {
+    const result = base({ agentHosts: ['console.test'] });
+    expect(result.network.hosts.find((entry) => entry.host === 'console.test')).toMatchObject({
+      sources: ['agent'],
+      allowed: true,
+    });
+    expect(result.network.rules.find((rule) => rule.host === 'console.test')).toBeDefined();
+  });
+
+  it('MAX_RULES counts the platform rule exactly once', () => {
+    // ccbox's baseline is 14 hosts: 497 + 14 + 1 = 512 (inclusive), one more
+    // crosses it. Without the platform rule 498 + 14 = 512 still fits.
+    const fits = Array.from({ length: 497 }, (_, i) => `f${i}.example.com`);
+    expect(base({ agentHosts: fits, sessionChannel: SESSION_CHANNEL }).network.rules).toHaveLength(
+      512,
+    );
+    const over = Array.from({ length: 498 }, (_, i) => `f${i}.example.com`);
+    expect(() => base({ agentHosts: over, sessionChannel: SESSION_CHANNEL })).toThrow(
+      /exceeds 512 rules/,
+    );
+    expect(base({ agentHosts: over }).network.rules).toHaveLength(512);
+  });
+
+  it('withinRuleBudget counts the platform rule', () => {
+    const fits = Array.from({ length: 497 }, (_, i) => `f${i}.example.com`);
+    expect(
+      withinRuleBudget({
+        harness: 'ccbox',
+        agentHosts: fits,
+        approvedRules: [],
+        sessionChannel: SESSION_CHANNEL,
+      }),
+    ).toBe(true);
+    const over = Array.from({ length: 498 }, (_, i) => `f${i}.example.com`);
+    expect(
+      withinRuleBudget({
+        harness: 'ccbox',
+        agentHosts: over,
+        approvedRules: [],
+        sessionChannel: SESSION_CHANNEL,
+      }),
+    ).toBe(false);
+    // Absent sessionChannel reproduces the existing count.
+    expect(withinRuleBudget({ harness: 'ccbox', agentHosts: over, approvedRules: [] })).toBe(true);
+  });
+});

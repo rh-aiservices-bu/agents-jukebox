@@ -21,6 +21,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   replay, owns `allow_session` scope and the permission backstop, and logs
   ids/types/sizes/codes only. CI publishes a digest-pinned OCI image with
   `/jukebox-session-host` and its SHA-256 for the ocbox image to copy.
+- feat(sessions): session composition and the harness chat catalog fields
+  (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
+  `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
+  and `sessionResume` (migration `022`; ocbox seeded as `chat`). A
+  chat-declared harness composes the `aj-channel-<agentId>` provider, four
+  non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
+  `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
+  from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
+  platform rule for the console host, restricted to the session-host binary
+  (the channel provider's own `/agent-channel/**` path scope belongs to
+  #353). Every
+  other source naming that host is refused at write time
+  (`console_host_reserved` on agent config hosts, shared-provider attach and
+  approval) and dropped at compose time; a chat agent's start runs an
+  idempotent `tmux -L jukebox-session-host has-session || new-session`.
+  The admin catalog UI shows the declaration and edits it, with a
+  server-mirrored chat↔command cross-field rule.
 - feat(sessions): the session channel endpoint and per-agent credential
   (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
   dispatcher; the session host's bearer is verified as `sha256` against

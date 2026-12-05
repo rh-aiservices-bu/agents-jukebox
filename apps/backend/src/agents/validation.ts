@@ -14,6 +14,7 @@ import {
   HARNESS_NAMES,
   type Harness,
   hasControlChar,
+  isConsoleChannelHost,
   isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
@@ -29,7 +30,7 @@ import {
 } from '@agents-jukebox/shared';
 
 import type { AgentPatch, ShareGrant } from '../db/index.js';
-import { type AgentErrorBody, agentError } from './access.js';
+import { type AgentErrorBody, agentError, CONSOLE_HOST_RESERVED_MESSAGE } from './access.js';
 
 // Pure body/query parsers for the agent API (#78) — extended by #85's
 // `parseUpdateConfigBody`. Every failure is a 400
@@ -270,7 +271,10 @@ export function parseOwnerFilter(query: unknown): Validated<string | undefined> 
 // (the route forwards `v.body`). On success the hosts are canonicalized —
 // normalized, de-duplicated and sorted ascending — so a reordered resend
 // is a true no-op under the store's CONFIG_CHANGED compare.
-export function parseUpdateConfigBody(body: unknown): Validated<UpdateAgentConfigRequest> {
+export function parseUpdateConfigBody(
+  body: unknown,
+  publicOrigin?: string,
+): Validated<UpdateAgentConfigRequest> {
   if (!isPlainObject(body) || !hasOnlyKeys(body, ['allowedHosts', 'env'])) {
     return fail('invalid_body', 'request body must be a JSON object with allowedHosts and env');
   }
@@ -289,6 +293,11 @@ export function parseUpdateConfigBody(body: unknown): Validated<UpdateAgentConfi
     const normalized = normalizeAgentHost(entry);
     if (normalized === undefined) {
       return fail('invalid_host', `${INVALID_HOST_MESSAGE} (index ${i})`);
+    }
+    // #354 — endpoint exclusivity (S18): the console's own host is the
+    // session channel's endpoint and cannot enter an agent's allowlist.
+    if (publicOrigin !== undefined && isConsoleChannelHost(entry, publicOrigin)) {
+      return fail('console_host_reserved', CONSOLE_HOST_RESERVED_MESSAGE);
     }
     hosts.push(normalized);
   }

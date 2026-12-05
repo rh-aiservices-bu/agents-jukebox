@@ -61,6 +61,10 @@ export interface SharedRegistryRouteDeps {
   // The admin group for `callerFromRequest` (the module convention —
   // network-policy-routes.ts passes it; review r1 L3).
   adminGroup: string | undefined;
+  // #354 — the console's public origin: a `hosts` entry naming the console
+  // host is refused (`400 console_host_reserved`; endpoint exclusivity,
+  // S18). Optional like the other wiring: absent = no refusal.
+  sessionChannel?: { publicOrigin: string };
 }
 
 // The proto enum's snake_case spellings are DERIVED from
@@ -258,7 +262,7 @@ export function registerSharedRegistryRoutes(
     '/api/admin/shared-providers',
     { preHandler: app.requireAdmin, errorHandler: ERROR_HANDLER },
     async (req, reply) => {
-      const parsed = parseCreateSharedProviderBody(req.body);
+      const parsed = parseCreateSharedProviderBody(req.body, deps.sessionChannel?.publicOrigin);
       if (!parsed.ok) {
         return reply.code(400).send(parsed.body);
       }

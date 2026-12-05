@@ -25,10 +25,13 @@
 // (invariant 3): the facade's history mapping carries the four public
 // fields only, and the chunk verdicts are the prover's `validationResult`
 // text bounded at 4096 (OQ3 — displayed verbatim, never swallowed).
-import type {
-  AgentPolicyReport,
-  EffectiveNetworkHost,
-  PolicyAuditEntry,
+import {
+  type AgentPolicyReport,
+  type EffectiveNetworkHost,
+  type Harness,
+  type HarnessCatalogEntry,
+  isChatCatalogDeclared,
+  type PolicyAuditEntry,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 
@@ -92,6 +95,13 @@ export interface PolicyRouteDeps {
   // absent = no credential hosts in the compose. Production ALWAYS wires
   // it (index.ts derives it through `deriveCredentialHosts`).
   listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #354 — the harness catalog row: decides the chat-declared platform rule
+  // and the console-host drop. Optional like the host producers: absent =
+  // no platform rule (the route-only test app behavior).
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  // #354 — the console's public origin (endpoint exclusivity + platform
+  // rule). Optional: absent = no platform rule and no drop.
+  sessionChannel?: { publicOrigin: string };
 }
 
 /** The free-text bound the review list uses (network-requests.ts): the
@@ -126,6 +136,10 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
         // provenance matches what the create compose would produce.
         const config = await store.getConfig(lookup.agent.id);
         const resolved = await resolveCeiling(networkCeiling, envGlobalAllow);
+        // #354 — the catalog row decides the platform rule/drop (one read,
+        // inside the try: a failed read is the sanitized 502 like the rest).
+        const harnessRow =
+          deps.getHarness === undefined ? undefined : await deps.getHarness(lookup.agent.harness);
         const composed = composeEffectiveNetworkPolicy({
           harness: lookup.agent.harness,
           agentHosts: config.allowedHosts,
@@ -145,6 +159,16 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
               : await deps.listCredentialHosts(lookup.agent.id),
           globalAllow: resolved.globalAllow,
           globalBlock: resolved.globalBlock,
+          // #354 — the platform console-channel rule for a chat-declared
+          // harness; every non-platform source naming the console host is
+          // dropped with a warn.
+          sessionChannel:
+            deps.sessionChannel === undefined
+              ? undefined
+              : {
+                  publicOrigin: deps.sessionChannel.publicOrigin,
+                  chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+                },
           // #171: a stored row the composer cannot represent is dropped
           // with a warn (agent + host) instead of failing the report.
           onDroppedRule: (drop) =>
@@ -155,7 +179,7 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
                 port: drop.port,
                 reason: drop.reason,
               },
-              'agent policy report: approved rule dropped (unrepresentable)',
+              'agent policy report: network rule dropped',
             ),
         });
         hosts = composed.network.hosts;
