@@ -159,7 +159,7 @@ describe('MessageList', () => {
 
   it('re-announces a repeated final agent reply with the same text', () => {
     const answer: ChatItem = { ...AGENT_MESSAGE, authorName: 'Build', text: 'Same answer' };
-    const { rerender } = render(<MessageList items={[USER_MESSAGE, answer]} turnRunning={false} />);
+    const { rerender } = render(<MessageList items={[USER_MESSAGE, answer]} turnRunning={false} agentId="a1" sessionId="s1" />);
     const status = screen.getByRole('status', { name: 'Agent messages' });
     const firstAnnouncement = status.textContent;
     expect(firstAnnouncement).toBe('Build, message 1: Same answer');
@@ -168,6 +168,8 @@ describe('MessageList', () => {
       <MessageList
         items={[USER_MESSAGE, answer, { ...answer, key: 'message:5' }]}
         turnRunning={false}
+        agentId="a1"
+        sessionId="s1"
       />,
     );
     expect(status.textContent).toBe('Build, message 2: Same answer');
