@@ -232,7 +232,12 @@ function ConversationView({
         </EmptyState>
       ) : (
         <>
-          <MessageList items={view.items} turnRunning={view.turnRunning} />
+          <MessageList
+            items={view.items}
+            turnRunning={view.turnRunning}
+            agentId={agentId}
+            sessionId={sessionId}
+          />
           <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
             {actionError !== null ? <Alert variant="danger" isInline title={actionError} /> : null}
             {waking ? (

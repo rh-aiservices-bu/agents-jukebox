@@ -1,7 +1,41 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import type { NetworkRequest, NetworkRequestsResponse } from '@agents-jukebox/shared';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AuthContext } from '../contexts/AuthContext';
+import { stubApi } from '../test/api';
+import { makeAuthValue, makeNetworkRequest } from '../test/fixtures';
 import { MessageList } from './MessageList';
 import type { ChatItem } from './viewModel';
+
+const AGENT_ID = '11111111-1111-4111-8111-111111111111';
+const SESSION_ID = '22222222-2222-4222-8222-222222222222';
+const LIST_PATH = `/api/agents/${AGENT_ID}/network-requests`;
+const APPROVE_PATH = `${LIST_PATH}/allow_github_com_443/approve`;
+
+const EMPTY_REQUESTS: NetworkRequestsResponse = {
+  requests: [],
+  pendingCount: 0,
+  sandboxPresent: true,
+  applyNote: 'live',
+};
+
+function pendingResponse(requests: NetworkRequest[]): NetworkRequestsResponse {
+  return { ...EMPTY_REQUESTS, requests, pendingCount: requests.length };
+}
+
+// Every render stubs the network-request poll (the list runs on mount); a
+// test that needs pending rules stubs the paths itself.
+function renderList(items: readonly ChatItem[], turnRunning = false) {
+  stubApi({ [`GET ${LIST_PATH}`]: { status: 200, body: EMPTY_REQUESTS } });
+  return render(
+    <MessageList
+      items={items}
+      turnRunning={turnRunning}
+      agentId={AGENT_ID}
+      sessionId={SESSION_ID}
+    />,
+  );
+}
 
 const USER_MESSAGE: ChatItem = {
   kind: 'message',
@@ -35,8 +69,12 @@ function pane(container: HTMLElement): HTMLElement {
   return element;
 }
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe('MessageList', () => {
-  it('renders a Conversation list with message, tool and permission items in order', () => {
+  it('renders history in order and a pending permission prompt with its options at the end', () => {
     const items: ChatItem[] = [
       USER_MESSAGE,
       { kind: 'tool', key: 'tool:call-1', callId: 'call-1', name: 'bash', state: 'finished' },
@@ -46,22 +84,52 @@ describe('MessageList', () => {
         requestId: 'req-1',
         state: 'requested',
         description: 'Run a command?',
+        options: ['allow_once', 'allow_session', 'deny'],
       },
     ];
-    render(<MessageList items={items} turnRunning={false} />);
+    renderList(items);
     const list = screen.getByRole('list', { name: 'Conversation' });
     const rows = within(list).getAllByRole('listitem');
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent('Hello');
     expect(
       within(rows[1] as HTMLElement).getByRole('button', { name: 'Tool call: bash' }),
     ).toBeInTheDocument();
-    expect(rows[2]).toHaveTextContent('The agent is waiting for approval');
-    expect(rows[2]).toHaveTextContent('Run a command?');
+    // The still-pending request is interactive and lives at the end, not in
+    // the history list.
+    expect(screen.getByText('The agent is waiting for approval')).toBeInTheDocument();
+    expect(screen.getByText('Run a command?')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Allow once' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Allow for this session' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeInTheDocument();
+  });
+
+  it('keeps a decided permission in its history position with the decider and no controls', () => {
+    const items: ChatItem[] = [
+      USER_MESSAGE,
+      {
+        kind: 'permission',
+        key: 'permission:req-1',
+        requestId: 'req-1',
+        state: 'decided',
+        description: 'Run a command?',
+        decision: 'allow_once',
+        decidedBy: 'user-2',
+      },
+      AGENT_MESSAGE,
+    ];
+    renderList(items);
+    const rows = within(screen.getByRole('list', { name: 'Conversation' })).getAllByRole(
+      'listitem',
+    );
+    expect(rows).toHaveLength(3);
+    expect(rows[1]).toHaveTextContent('Allowed once');
+    expect(rows[1]).toHaveTextContent('Decided by user-2');
+    expect(screen.queryByRole('button', { name: 'Allow once' })).not.toBeInTheDocument();
   });
 
   it('exposes the scroll pane as a labelled, keyboard-focusable region', () => {
-    const { container } = render(<MessageList items={[USER_MESSAGE]} turnRunning={false} />);
+    const { container } = renderList([USER_MESSAGE]);
     const region = screen.getByRole('region', { name: 'Conversation history' });
     expect(region).toBe(pane(container));
     expect(region).toHaveAttribute('tabindex', '0');
@@ -70,9 +138,7 @@ describe('MessageList', () => {
   });
 
   it('announces the newest final agent message and ignores non-final chunks', () => {
-    const { rerender } = render(
-      <MessageList items={[USER_MESSAGE, AGENT_MESSAGE, AGENT_CHUNK]} turnRunning={false} />,
-    );
+    const { rerender } = renderList([USER_MESSAGE, AGENT_MESSAGE, AGENT_CHUNK]);
     const status = screen.getByRole('status', { name: 'Agent messages' });
     expect(status).toHaveTextContent(/^Agent, message 1: First answer$/);
 
@@ -84,6 +150,8 @@ describe('MessageList', () => {
           { ...AGENT_CHUNK, key: 'message:4', text: 'even more' },
         ]}
         turnRunning={false}
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
       />,
     );
     expect(status).toHaveTextContent(/^Agent, message 1: First answer$/);
@@ -107,35 +175,141 @@ describe('MessageList', () => {
   });
 
   it('autoscrolls while pinned and stays put after the user scrolled up', () => {
-    const { container, rerender } = render(
-      <MessageList items={[USER_MESSAGE]} turnRunning={false} />,
-    );
+    const { container, rerender } = renderList([USER_MESSAGE]);
     const element = pane(container);
     Object.defineProperty(element, 'scrollHeight', { configurable: true, value: 1_000 });
     Object.defineProperty(element, 'clientHeight', { configurable: true, value: 400 });
 
-    rerender(<MessageList items={[USER_MESSAGE, AGENT_MESSAGE]} turnRunning={false} />);
+    rerender(
+      <MessageList
+        items={[USER_MESSAGE, AGENT_MESSAGE]}
+        turnRunning={false}
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+      />,
+    );
     expect(element.scrollTop).toBe(1_000);
 
     // Scroll up: distance 600 > 48 unpins.
     element.scrollTop = 0;
     fireEvent.scroll(element);
     rerender(
-      <MessageList items={[USER_MESSAGE, AGENT_MESSAGE, AGENT_CHUNK]} turnRunning={false} />,
+      <MessageList
+        items={[USER_MESSAGE, AGENT_MESSAGE, AGENT_CHUNK]}
+        turnRunning={false}
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+      />,
     );
     expect(element.scrollTop).toBe(0);
   });
 
   it('shows the working indicator while a turn runs', () => {
-    render(<MessageList items={[USER_MESSAGE]} turnRunning />);
+    renderList([USER_MESSAGE], true);
     expect(screen.getByLabelText('The agent is working')).toBeInTheDocument();
     expect(screen.getByText('The agent is working…')).toBeInTheDocument();
   });
 
   it('renders the empty state and keeps the live region mounted', () => {
-    render(<MessageList items={[]} turnRunning={false} />);
+    renderList([]);
     expect(screen.getByText('No messages yet')).toBeInTheDocument();
     expect(screen.getByText('Type a message to start the conversation.')).toBeInTheDocument();
     expect(screen.getByRole('status', { name: 'Agent messages' })).toBeInTheDocument();
+  });
+
+  it('renders a pending network rule at the end and approves it through the existing route', async () => {
+    const request = makeNetworkRequest({ blockedByPolicy: false, blockedHosts: [] });
+    const mock = stubApi({
+      [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([request]) },
+      [`POST ${APPROVE_PATH}`]: {
+        status: 200,
+        body: {
+          ...EMPTY_REQUESTS,
+          decision: 'approved',
+          policyVersion: '3',
+          policyHash: 'h',
+          decided: {
+            chunkId: request.chunkId,
+            ruleName: request.ruleName,
+            blockedByPolicy: false,
+            blockedHosts: [],
+          },
+        },
+      },
+    });
+    render(
+      <MessageList
+        items={[USER_MESSAGE]}
+        turnRunning={false}
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+      />,
+    );
+
+    const heading = await screen.findByText('Network access request: github.com:443');
+    expect(heading).toBeInTheDocument();
+    expect(screen.getByText(/binary: \/usr\/bin\/gh/)).toBeInTheDocument();
+    expect(screen.getByText('Denied')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await waitFor(() =>
+      expect(mock.mock.calls.some(([input]) => String(input) === APPROVE_PATH)).toBe(true),
+    );
+    // The adopted decision response removes the row without a refetch.
+    await waitFor(() =>
+      expect(screen.queryByText('Network access request: github.com:443')).not.toBeInTheDocument(),
+    );
+  });
+
+  it('keeps the empty state off when a fresh session holds only a pending network rule', async () => {
+    const request = makeNetworkRequest();
+    stubApi({ [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([request]) } });
+    render(
+      <MessageList items={[]} turnRunning={false} agentId={AGENT_ID} sessionId={SESSION_ID} />,
+    );
+
+    // Network rules are per-agent, not per-session: the prompt is content, so
+    // "No messages yet" must not sit above it.
+    expect(await screen.findByText('Network access request: github.com:443')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('No messages yet')).not.toBeInTheDocument());
+  });
+
+  it('shows the Configuration tab ceiling advisory after an admin approves a blocked rule', async () => {
+    const request = makeNetworkRequest();
+    stubApi({
+      [`GET ${LIST_PATH}`]: { status: 200, body: pendingResponse([request]) },
+      [`POST ${APPROVE_PATH}`]: {
+        status: 200,
+        body: {
+          ...EMPTY_REQUESTS,
+          decision: 'approved',
+          policyVersion: '3',
+          policyHash: 'h',
+          decided: {
+            chunkId: request.chunkId,
+            ruleName: request.ruleName,
+            blockedByPolicy: true,
+            blockedHosts: ['github.com'],
+          },
+        },
+      },
+    });
+    render(
+      <AuthContext.Provider value={makeAuthValue({ isAdmin: true })}>
+        <MessageList items={[]} turnRunning={false} agentId={AGENT_ID} sessionId={SESSION_ID} />
+      </AuthContext.Provider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    // The same advisory the Configuration tab and Administration screen show:
+    // the rule is live now, but the ceiling will close it on the next apply.
+    expect(
+      await screen.findByText(
+        'The request was approved and the rule is live now; the administrator\u2019s policy does not admit github.com, so the next configuration change or recreate will close them again until the ceiling admits them.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Network access request: github.com:443')).not.toBeInTheDocument();
+    // The notice itself is content: no empty state next to it.
+    await waitFor(() => expect(screen.queryByText('No messages yet')).not.toBeInTheDocument());
   });
 });

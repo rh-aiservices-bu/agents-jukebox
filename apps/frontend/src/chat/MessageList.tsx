@@ -2,58 +2,35 @@
  * The conversation pane (#359, M24): an ordered list of message, tool and
  * permission items with a single polite live region for new agent messages
  * and a pinned autoscroll (scrolling up unpins; returning to the bottom
- * pins again). The permission item is the #360 placeholder — read-only, no
- * decision controls. The working indicator lives here because it closes the
- * list.
+ * pins again). Decided and expired approvals stay in the history at their
+ * position; a still-pending permission request and every pending network rule
+ * render as interactive `ApprovalPrompt`s at the end of the list (#360) — the
+ * network prompts come from the same polled review API as the Configuration
+ * tab. The working indicator lives here because it closes the list.
  */
-
-import type { PermissionOption } from '@agents-jukebox/shared';
 import {
-  Alert,
   Content,
   ContentVariants,
   EmptyState,
   EmptyStateBody,
   Flex,
-  Label,
   Spinner,
 } from '@patternfly/react-core';
-import { type ReactElement, useEffect, useRef } from 'react';
+import { type ReactElement, useEffect, useRef, useState } from 'react';
+import { ApprovalPrompt, NetworkApprovals } from './ApprovalPrompt';
 import { Message } from './Message';
 import { ToolActivity } from './ToolActivity';
 import type { ChatItem, ChatPermissionItem } from './viewModel';
 
-const DECISION_TEXT: Record<PermissionOption, string> = {
-  allow_once: 'Allowed once',
-  allow_session: 'Allowed for this session',
-  deny: 'Denied',
-};
-
-// #360 replaces this placeholder with the decision controls. Until then the
-// item is read-only: an unanswered request says it cannot be answered here.
-function PermissionPlaceholder({ item }: { item: ChatPermissionItem }): ReactElement {
-  if (item.state === 'requested') {
-    return (
-      <Alert variant="info" isInline title="The agent is waiting for approval">
-        {item.description !== undefined ? (
-          <Content component={ContentVariants.p}>{item.description}</Content>
-        ) : null}
-        <Content component={ContentVariants.p}>This request cannot be answered here yet.</Content>
-      </Alert>
-    );
-  }
-  if (item.state === 'decided') {
-    const decision = item.decision;
-    return (
-      <Label color={decision === 'deny' ? 'red' : decision === undefined ? 'grey' : 'green'}>
-        {decision === undefined ? 'Decided' : DECISION_TEXT[decision]}
-      </Label>
-    );
-  }
-  return <Label color="grey">Expired</Label>;
-}
-
-function ChatItemView({ item }: { item: ChatItem }): ReactElement {
+function ChatItemView({
+  item,
+  agentId,
+  sessionId,
+}: {
+  item: ChatItem;
+  agentId: string;
+  sessionId: string;
+}): ReactElement {
   switch (item.kind) {
     case 'message':
       return <Message role={item.role} authorName={item.authorName} text={item.text} />;
@@ -67,18 +44,41 @@ function ChatItemView({ item }: { item: ChatItem }): ReactElement {
         />
       );
     case 'permission':
-      return <PermissionPlaceholder item={item} />;
+      return (
+        <ApprovalPrompt kind="permission" item={item} agentId={agentId} sessionId={sessionId} />
+      );
   }
 }
 
 export interface MessageListProps {
   items: readonly ChatItem[];
   turnRunning: boolean;
+  agentId: string;
+  sessionId: string;
 }
 
-export function MessageList({ items, turnRunning }: MessageListProps): ReactElement {
+export function MessageList({
+  items,
+  turnRunning,
+  agentId,
+  sessionId,
+}: MessageListProps): ReactElement {
   const containerRef = useRef<HTMLElement | null>(null);
   const pinnedRef = useRef(true);
+  // Does the trailing approvals section render anything? A pending network
+  // rule (or its load/decision notice) is conversation content even when the
+  // session has no messages, so the empty state must stay off while it shows.
+  const [networkContent, setNetworkContent] = useState(false);
+
+  const pendingPermissions: ChatPermissionItem[] = [];
+  const historyItems: ChatItem[] = [];
+  for (const item of items) {
+    if (item.kind === 'permission' && item.state === 'requested') {
+      pendingPermissions.push(item);
+    } else {
+      historyItems.push(item);
+    }
+  }
 
   // The hidden announcement leads with the reply's position and author. A
   // live region only announces a text change, so a new final reply that
@@ -131,19 +131,35 @@ export function MessageList({ items, turnRunning }: MessageListProps): ReactElem
       >
         {announcement}
       </div>
-      {items.length === 0 ? (
+      {historyItems.length === 0 && pendingPermissions.length === 0 && !networkContent ? (
         <EmptyState titleText="No messages yet" headingLevel="h3">
           <EmptyStateBody>Type a message to start the conversation.</EmptyStateBody>
         </EmptyState>
       ) : (
         <ul aria-label="Conversation" className="aj-chat-list">
-          {items.map((item) => (
+          {historyItems.map((item) => (
             <li key={item.key} className="pf-v6-u-mb-md">
-              <ChatItemView item={item} />
+              <ChatItemView item={item} agentId={agentId} sessionId={sessionId} />
             </li>
           ))}
         </ul>
       )}
+      <Flex
+        direction={{ default: 'column' }}
+        spaceItems={{ default: 'spaceItemsMd' }}
+        className="pf-v6-u-mt-md"
+      >
+        {pendingPermissions.map((item) => (
+          <ApprovalPrompt
+            key={item.key}
+            kind="permission"
+            item={item}
+            agentId={agentId}
+            sessionId={sessionId}
+          />
+        ))}
+        <NetworkApprovals agentId={agentId} onContentChange={setNetworkContent} />
+      </Flex>
       {turnRunning ? (
         <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
           <Spinner size="sm" aria-label="The agent is working" />

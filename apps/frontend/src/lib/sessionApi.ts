@@ -6,16 +6,20 @@
  * mirrors. Every call goes through `apiJson`/`jsonRequest` (`./api`), so a
  * 401 still dispatches `auth:unauthorized`; components never call `fetch`.
  *
- * The permission decision route is #360's; its three error codes are mapped
- * here anyway because this module owns the single session error mapper.
+ * The permission decision route is #360's: `decidePermission` answers one
+ * pending approval, and its three error codes are mapped by this module's
+ * single session error mapper.
  */
 import {
   AGENTS_LIST_MAX,
   agentSessionCancelPath,
   agentSessionEventsPath,
   agentSessionMessagesPath,
+  agentSessionPermissionPath,
   agentSessionStreamPath,
   agentSessionsPath,
+  type PermissionDecisionRequest,
+  type PermissionOption,
   type SessionAcceptedResponse,
   type SessionActionResponse,
   type SessionEventsResponse,
@@ -77,6 +81,30 @@ export function cancelTurn(agentId: string, sessionId: string): Promise<SessionA
   return apiJson<SessionActionResponse>(agentSessionCancelPath(agentId, sessionId), {
     method: 'POST',
   });
+}
+
+// `POST /api/agents/:id/sessions/:sid/permissions/:requestId` — `{ decision }`
+// answers one pending approval; `200 { requestId, option, seq }` after the
+// durable commit (delivery rides the outbox and does not gate the status).
+// The outcome itself arrives as the stream's `decided` event, so callers never
+// render the decision optimistically.
+export interface PermissionDecisionResponse {
+  requestId: string;
+  option: PermissionOption;
+  seq: number;
+}
+
+export function decidePermission(
+  agentId: string,
+  sessionId: string,
+  requestId: string,
+  decision: PermissionOption,
+): Promise<PermissionDecisionResponse> {
+  const body: PermissionDecisionRequest = { decision };
+  return apiJson<PermissionDecisionResponse>(
+    agentSessionPermissionPath(agentId, sessionId, requestId),
+    jsonRequest('POST', body),
+  );
 }
 
 // Same-origin path for the browser's `EventSource`; ids and seq only, never

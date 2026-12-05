@@ -93,14 +93,24 @@
   the backend serves the built SPA (single image).
 
 - Chat: `chat/` (`Chat`, `MessageList`, `Message`, `ToolActivity`,
-  `Composer`, `useSessionStream`) is the #359 chat view, mounted only
-  through the temporary `/agents/:id/chat` route until #361 adds the
-  AgentPage Chat tab. `useSessionStream` takes an injectable
-  `SessionStreamFactory` because happy-dom has no `EventSource`; cursor
-  rules: `?after=` on every deliberate reconnect (`Last-Event-ID` only
-  when the browser reconnects on its own), dedupe by `seq`, one source
-  per mounted view. Backoff: 1 s base, doubling, 15 s cap, five
-  attempts, and the budget resets only after a source stayed open 15 s.
+  `Composer`, `useSessionStream`, `ApprovalPrompt`) is the #359 chat view,
+  mounted only through the temporary `/agents/:id/chat` route until #361
+  adds the AgentPage Chat tab. `ApprovalPrompt` (#360) renders a pending
+  permission request with one button per offered option (never a fourth or
+  a remember control) and waits for the stream's `decided` event instead of
+  rendering optimistically (409 = already answered, timeout = expired);
+  pending network rules render through the Configuration tab's own
+  `lib/useNetworkRequests.ts` poll, with the server-computed gating, the
+  Administration advisory wording for API-origin proposals and the tab's
+  ceiling advisory after an admin approves a blocked host; the pane's empty
+  state stays off while any prompt or notice renders. The chat
+  list takes the agent and session ids. `useSessionStream` takes an
+  injectable `SessionStreamFactory` because happy-dom has no
+  `EventSource`; cursor rules: `?after=` on every deliberate reconnect
+  (`Last-Event-ID` only when the browser reconnects on its own), dedupe by
+  `seq`, one source per mounted view. Backoff: 1 s base, doubling, 15 s
+  cap, five attempts, and the budget resets only after a source stayed open
+  15 s.
   Agent messages render as Markdown through `react-markdown` +
   `remark-gfm` + `rehype-sanitize` with raw HTML dropped (`skipHtml`,
   no `rehype-raw`, never `dangerouslySetInnerHTML`), a chat-local
@@ -123,7 +133,9 @@
   pre-filled, cleared on success/close, never rendered (invariant 3).
 - The Configuration tab also hosts `NetworkRequestsList` (#111): the
   gateway's pending network rules, mounted outside `canManage` because
-  shared-with users decide too (ADR-012). Its admin gate is the session
+  shared-with users decide too (ADR-012). Its data and decision path lives
+  in `lib/useNetworkRequests.ts`, shared with the chat's inline approvals
+  (#360); its admin gate is the session
   flag `useAuth().isAdmin` passed down from `AgentPage`, **never**
   `agent.role` — `decideAgentAccess` projects owner precedence, so an
   admin who owns an agent is `role: 'owner'`. A disabled control that
