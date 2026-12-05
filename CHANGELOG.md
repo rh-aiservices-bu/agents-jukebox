@@ -17,9 +17,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   identity-checked close (a replaced socket never clears its successor) and
   the console clears every row before `listen`; the resolver ranks it above
   the OSC and manifest tiers and never ages it, so a long turn or a long
-  hold is not reported idle. The agent page gains a Chat tab
-  (`Chat` from #359) only for a harness whose enabled catalog row passes
-  `isChatDeclared`; the temporary `/agents/:id/chat` route is removed.
+  hold is not reported idle. The agent page gains a Chat tab (`Chat` from
+  #359) only for a harness whose enabled catalog row passes
+  `isChatDeclared`; it comes first and is the default tab for such an agent
+  (Terminal for every other), renders #359's view while the agent runs and a
+  status-matched start prompt otherwise, carries the decided note that chat
+  and terminal are separate processes sharing files but not the
+  conversation, and mounts the stream only while selected. The temporary
+  `/agents/:id/chat` route is removed.
   The OSC and manifest tiers keep their writers and stamps; the PG cases run in CI.
 
 - feat(chat): the chat view streams a session and sends messages (#359, M24) —

@@ -120,13 +120,15 @@ describe('AgentPage', () => {
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
     // The default fixture's row declares terminal only; the tab starts
-    // fail-open and disappears once the catalog answers.
+    // fail-open, disappears once the catalog answers, and Terminal stays the
+    // default (24.3).
     await vi.waitFor(() =>
       expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument(),
     );
+    expect(screen.getByRole('tab', { name: 'Terminal', selected: true })).toBeInTheDocument();
   });
 
-  it('the Chat tab appears for a chat-declared harness and opens the streamed view (#361)', async () => {
+  it('a chat-declared agent opens on Chat with the start prompt while off (#361, 24.3)', async () => {
     stubApi(
       authenticatedApi(undefined, {
         [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
@@ -143,10 +145,50 @@ describe('AgentPage', () => {
       }),
     );
     renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
-    const tab = await screen.findByRole('tab', { name: 'Chat' });
-    fireEvent.click(tab);
+    const chat = await screen.findByRole('tab', { name: 'Chat' });
+    expect(chat).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute('aria-selected', 'false');
+    // Not running: the spec's start prompt, not #359's session flow.
+    expect(await screen.findByText('Start the agent to chat with it.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start session' })).not.toBeInTheDocument();
+    // The decided switch note is on the tab the user switches at.
+    expect(
+      screen.getByText(
+        'Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress.',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('the Chat stream mounts only while selected, and the default follows the user (#361)', async () => {
+    const running = { ...AGENT_OWNED, status: 'running' as const };
+    const summary = { ...toSummary(running), status: 'running' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': { status: 200, body: { agents: [summary], total: 1, truncated: false } },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: AGENT_OWNED.harness,
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
     expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Start session' })).toBeInTheDocument();
+    // Switching away unmounts Chat (its EventSource would otherwise hold a
+    // stream slot while hidden), and the user's choice is not overridden.
+    fireEvent.click(screen.getByRole('tab', { name: 'Terminal' }));
+    await vi.waitFor(() =>
+      expect(screen.queryByText('Start a conversation')).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole('tab', { name: 'Terminal', selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Chat' }));
+    expect(await screen.findByRole('button', { name: 'Start session' })).toBeInTheDocument();
   });
 
   it('shared: no Edit, no Delete, no Sharing tab, no Open button; lifecycle actions present', async () => {
@@ -289,8 +331,13 @@ describe('AgentPage', () => {
     handlers[`DELETE /api/agents/${AGENT_OWNED.id}?deleteData=false`] = { status: 204 };
     handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
     // Scoped to the dialog (quality review L9): relies on the modal's own
-    // "Delete" button, not on the header one being hidden behind it.
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    // "Delete" button, not on the header one being hidden behind it. Wait for
+    // focus-trap to attach first: confirming while its delayed initial-focus
+    // timer is pending unmounts the modal first, and the timer then throws
+    // (unhandled "needs at least one focusable element" flake).
+    const dialog = screen.getByRole('dialog');
+    await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 

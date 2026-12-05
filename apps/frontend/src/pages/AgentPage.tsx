@@ -39,6 +39,7 @@ import {
   Tooltip,
   Truncate,
 } from '@patternfly/react-core';
+import CommentIcon from '@patternfly/react-icons/dist/esm/icons/comment-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
 import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external-link-alt-icon';
@@ -97,6 +98,30 @@ const TERMINAL_EMPTY_STATE: Record<
   error: {
     titleText: 'The agent is in an error state',
     body: 'Stop and start it again; the terminal opens when it is running.',
+  },
+};
+
+// #361 (24.3) — the Chat tab's start prompt for every non-`running` status
+// (the running case renders #359's streamed view instead).
+const CHAT_EMPTY_STATE: Record<
+  Exclude<AgentStatus, 'running'>,
+  { titleText: string; body: string }
+> = {
+  off: {
+    titleText: 'The agent is not running',
+    body: 'Start the agent to chat with it.',
+  },
+  starting: {
+    titleText: 'The agent is starting',
+    body: 'Chat opens as soon as the agent is running.',
+  },
+  stopping: {
+    titleText: 'The agent is stopping',
+    body: 'Start it again once it is off to chat with it.',
+  },
+  error: {
+    titleText: 'The agent is in an error state',
+    body: 'Stop and start it again; chat opens when it is running.',
   },
 };
 
@@ -169,11 +194,13 @@ export function AgentPage() {
   const [activeTab, setActiveTab] = useState<
     'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
   >('terminal');
-  // #361 — the Chat tab exists only for a harness whose enabled catalog row
-  // declares a usable chat interface (#353's `isChatDeclared`). Fail-open
-  // until the fetch answers (and on failure): Chat renders its own
-  // unavailable state and the server stays the authority.
-  const [chatDeclared, setChatDeclared] = useState(true);
+  // #361 — Chat tab visibility and default: `null` = the catalog has not
+  // answered (fail-open: the tab shows), `true` = declared, `false` =
+  // declared without chat. `tabTouched` stops the default from overriding a
+  // tab the user picked.
+  const [chatKnown, setChatKnown] = useState<boolean | null>(null);
+  const [tabTouched, setTabTouched] = useState(false);
+  const chatVisible = chatKnown !== false;
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
@@ -202,25 +229,24 @@ export function AgentPage() {
     }
   }, [liveStatus]);
 
-  // #361 — fetch the enabled catalog once per harness key and hide the Chat
-  // tab when its row does not declare chat. Fail-open on every transition:
-  // a null key (loading/not-found view), a missing row and a failed fetch all
-  // keep the tab, so a previous harness's `false` can never leak onto the
-  // next agent.
+  // #361 — fetch the enabled catalog once per harness key. Fail-open on
+  // every transition: a null key (loading/not-found view), a missing row and
+  // a failed fetch all keep the tab visible, so a previous harness's `false`
+  // can never leak onto the next agent.
   useEffect(() => {
     if (harnessKey === null) {
-      setChatDeclared(true);
+      setChatKnown(null);
       return;
     }
     let cancelled = false;
-    setChatDeclared(true);
+    setChatKnown(null);
     void listEnabledHarnesses()
       .then((rows) => {
         if (cancelled) {
           return;
         }
         const row = rows.find((r) => r.key === harnessKey);
-        setChatDeclared(row === undefined ? true : isChatDeclared(row));
+        setChatKnown(row === undefined ? null : isChatDeclared(row));
       })
       .catch(() => {
         // fail-open: Chat's own errors are the surface
@@ -229,6 +255,21 @@ export function AgentPage() {
       cancelled = true;
     };
   }, [harnessKey]);
+
+  // The default tab (#361, 24.3): Chat for a chat-capable agent, Terminal
+  // otherwise. Runs only until the user has picked a tab, and steps off a
+  // Chat tab that the next harness no longer offers.
+  useEffect(() => {
+    if (tabTouched) {
+      return;
+    }
+    if (chatKnown === true && activeTab === 'terminal') {
+      setActiveTab('chat');
+    }
+    if (chatKnown === false && activeTab === 'chat') {
+      setActiveTab('terminal');
+    }
+  }, [chatKnown, tabTouched, activeTab]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
@@ -240,6 +281,7 @@ export function AgentPage() {
     // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
     // turns out to be `shared`, which has no Sharing tab.
     setActiveTab('terminal');
+    setTabTouched(false);
     setIsEditOpen(false);
     setIsDeleteOpen(false);
     // #205 — a pane title minted for the previous agent must not survive
@@ -475,12 +517,40 @@ export function AgentPage() {
       <PageSection isFilled>
         <Tabs
           activeKey={activeTab}
-          onSelect={(_e, k) =>
-            setActiveTab(k as 'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy')
-          }
+          onSelect={(_e, k) => {
+            setTabTouched(true);
+            setActiveTab(k as 'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy');
+          }}
           aria-label="Agent sections"
           mountOnEnter
         >
+          {chatVisible && (
+            <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
+              {/* #361 (24.3) — the decided note at the switch: chat and
+                  terminal are separate harness processes; they share files
+                  and settings, not the conversation in progress. */}
+              <Alert
+                variant="info"
+                isInline
+                isPlain
+                title="Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress."
+              />
+              {status === 'running' ? (
+                // Rendered only while selected: the Tabs block keeps mounted
+                // children in the DOM across switches, and a hidden Chat
+                // would hold a stream slot; unmounting closes its EventSource.
+                activeTab === 'chat' && <Chat agentId={agent.id} />
+              ) : (
+                <EmptyState
+                  titleText={CHAT_EMPTY_STATE[status].titleText}
+                  headingLevel="h3"
+                  icon={CommentIcon}
+                >
+                  <EmptyStateBody>{CHAT_EMPTY_STATE[status].body}</EmptyStateBody>
+                </EmptyState>
+              )}
+            </Tab>
+          )}
           {/* #205 — the pane's OSC 0/2 title while the tab body shows the
               live terminal (`status === 'running'`; cleared by the effect
               above when the agent leaves running, so a stop or a same-id
@@ -534,14 +604,6 @@ export function AgentPage() {
               </EmptyState>
             )}
           </Tab>
-          {chatDeclared && (
-            <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
-              {/* #361 — #359's streamed view; `mountOnEnter` (the Tabs
-                  default above) mounts it on first open and unmounts it on
-                  switch, which closes its EventSource. */}
-              <Chat agentId={agent.id} />
-            </Tab>
-          )}
           {canManage && (
             <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
               {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
