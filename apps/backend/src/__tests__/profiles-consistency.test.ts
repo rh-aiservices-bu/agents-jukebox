@@ -17,8 +17,8 @@ import {
   HARNESS_BINARIES,
   HARNESS_NAMES,
   HARNESS_PLATFORM_ENV,
-  SESSION_HOST_PATH,
   type Harness,
+  SESSION_HOST_PATH,
 } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROVIDERS } from '../config.js';
