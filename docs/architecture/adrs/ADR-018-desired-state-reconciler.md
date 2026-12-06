@@ -84,14 +84,16 @@ operation toward the intent, and records the outcome with backoff.
    - the awaited shared-env ConfigMap GET (`KUBERNETES_TIMEOUT_MS`, a
      compiled 10 s WALL-CLOCK deadline over the whole call, not only the
      socket-inactivity timeout; a trickling response cannot outlive it);
-   - seventeen awaited database statements — the 13 step statements (the
+   - nineteen awaited database statements — the 15 step statements (the
      fresh-agent and two config reads, the harness/shared-provider/ceiling/
-     approved-rule/override/credential reads, the channel key read + upsert
-     and `markConfigApplied`; the ceiling read counted twice for its cold
-     re-read race) plus `finishClaim`'s BEGIN/SELECT/UPDATE/COMMIT — each
+     approved-rule/override/credential reads, the channel key read + upsert,
+     the two #373 composition writes — the fail-closed pre-create marker and
+     the accepted-composition record — and `markConfigApplied`; the ceiling
+     read counted twice for its cold re-read race) plus `finishClaim`'s
+     BEGIN/SELECT/UPDATE/COMMIT — each
      bounded by BOTH `DATABASE_STATEMENT_TIMEOUT_MS` (the server timer,
      which also bounds lock waits) and `DATABASE_QUERY_TIMEOUT_MS` (the
-     independent client timer), and fourteen pool checkouts bounded by
+     independent client timer), and sixteen pool checkouts bounded by
      `DATABASE_CONNECT_TIMEOUT_MS`. These are the pool's EFFECTIVE timers:
      the loader drops a `statement_timeout`/`query_timeout` query parameter
      from `DATABASE_URL`, so pg's URI-over-options precedence cannot raise
@@ -107,7 +109,7 @@ operation toward the intent, and records the outcome with backoff.
    fixed 5 s exec and the same finish write — all below this envelope; a
    supervision deadline that ever becomes configurable belongs in the same
    sum. The TTL is the next whole minute strictly
-   above that sum (2 880 000 ms at the compiled fallback bounds: the delete
+   above that sum (3 000 000 ms at the compiled fallback bounds: the delete
    loader maximum plus the compiled RPC and database defaults; it scales
    with any raised bound at boot, including the database timeouts the
    workload pool applies to the step's own queries). The guarantee: no

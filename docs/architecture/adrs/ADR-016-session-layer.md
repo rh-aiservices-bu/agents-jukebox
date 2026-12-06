@@ -188,9 +188,14 @@ live catalog row — a catalog edit applies to the next create/recreate. The
 step brackets its gateway create with a fail-closed pre-create marker and
 the accepted record (written in the same statement as that create's runtime
 status), so a replacement whose record did not commit can only under-claim
-chat and is never exec'd. The lifecycle intents reset the phase only, never
-the composition, so a Start on an existing chat sandbox keeps supervision
-armed. Every absence on a composed sandbox — a fresh create/recreate, an
+chat and is never exec'd. Only a create ACCEPTED for the sandbox the name
+now resolves to records a composition: a replayed success naming a
+different sandbox id, or a fresh-id retry that collides with a sandbox this
+operation did not create, leaves the fail-closed marker
+(non-chat/unsupervised) for the next create/recreate to recompute. The
+lifecycle intents reset the phase only, never the composition, so a Start
+on an existing chat sandbox keeps supervision armed. Every absence on a
+composed sandbox — a fresh create/recreate, an
 intent reset or a dropped channel — first spends a 20 s grace, then one
 idempotent `has-session || new-session` exec runs; a connected channel is
 proof and executes nothing, and the pre-exec check is re-sampled after the

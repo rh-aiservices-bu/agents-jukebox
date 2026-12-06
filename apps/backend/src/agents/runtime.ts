@@ -1154,7 +1154,15 @@ export function createAgentRuntime(deps: {
     // reconciler's PostgreSQL lease serializes lifecycle, so the D5
     // stale-replay retry below and this marker write share the step's scope —
     // no in-process lock here.
-    let specApplied = false;
+    //
+    // #373 round 4 — the ACCEPTED create's sandbox id, and nothing weaker,
+    // decides whether this operation may record a composition: the gateway
+    // replays an old success for the same requestId (ADR-009), so a replay
+    // alone proves nothing about the sandbox that now exists. Null = no
+    // accepted create attributable to the observed sandbox — the pre-create
+    // marker's fail-closed (non-chat/unsupervised) record stands until the
+    // next create/recreate records one.
+    let acceptedSandboxId: string | null = null;
     // #224 — the create legs' one classification + observability point: the
     // leftover-workload-Pod class is warned (sandbox name + fixed class only,
     // never the gateway's text) and then mapped like any other error.
@@ -1193,30 +1201,43 @@ export function createAgentRuntime(deps: {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
     try {
-      await gateway.createAgentSandbox(req);
-      specApplied = true;
+      acceptedSandboxId = (await gateway.createAgentSandbox(req)).sandboxId;
     } catch (err) {
       if (errorCode(err) !== 'already_exists') {
         throw mapCreateError(err);
       }
       // already_exists: our composition was NOT what the gateway accepted —
       // leave the applied marker untouched; restartRequired stays true, the
-      // safe direction.
+      // safe direction. No accepted id: whatever sandbox exists is not ours.
     }
     // D5 stale-replay guard: a replayed create "success" for a sandbox
     // that was deleted out of band shows up as not_found right after.
     const after = await getSandboxOrNull(agent.sandboxName);
     if (after === null) {
       try {
-        await gateway.createAgentSandbox({ ...req, requestId: randomUUID() });
-        specApplied = true;
+        // #373 r4 — a fresh requestId cannot be replayed, so an ACCEPT here
+        // is attributable to the sandbox this operation created.
+        acceptedSandboxId = (await gateway.createAgentSandbox({ ...req, requestId: randomUUID() }))
+          .sandboxId;
       } catch (err) {
         if (errorCode(err) !== 'already_exists') {
           throw mapCreateError(err);
         }
+        // #373 r4 — the retry collided with a sandbox this operation did
+        // not create (e.g. a same-generation terminal-only replacement
+        // whose own create's outcome was uncertain while the first
+        // "success" above was a REPLAY of an older create). There is no
+        // accepted id for the sandbox that now exists: fail closed.
+        acceptedSandboxId = null;
       }
+    } else if (after.id !== acceptedSandboxId) {
+      // #373 r4 — the sandbox that exists is not the one this operation's
+      // create was accepted for (the replay returned another sandbox's id,
+      // or another actor created the replacement): its composition is
+      // unknown here and must not be claimed.
+      acceptedSandboxId = null;
     }
-    if (specApplied) {
+    if (acceptedSandboxId !== null) {
       // #373 — record what this create ACTUALLY composed, in the same
       // statement as the accepted create's runtime status (observed
       // `starting`): `chatComposed` true with a NULL phase when the chat
@@ -1228,12 +1249,14 @@ export function createAgentRuntime(deps: {
       // this record, never the live catalog, so a later admin edit (enabling
       // Chat) can never exec the host into a sandbox that was created
       // without it — the edit applies to the next create/recreate. Only a
-      // create the gateway ACCEPTED records a composition (`already_exists`
-      // above may be a foreign sandbox). A failed record fails the step and
-      // leaves the fail-closed pre-create marker in place (unknown/not-chat):
-      // under-claiming the new sandbox is the only safe direction — the old
-      // composition was already replaced, so supervision can never exec into
-      // this replacement until a later accepted create/recreate records one.
+      // create the gateway ACCEPTED for the sandbox that is observed to
+      // exist records a composition (`already_exists` and an id mismatch
+      // above leave the marker: the sandbox may be foreign). A failed record
+      // fails the step and leaves the fail-closed pre-create marker in place
+      // (unknown/not-chat): under-claiming the new sandbox is the only safe
+      // direction — the old composition was already replaced, so supervision
+      // can never exec into this replacement until a later accepted
+      // create/recreate records one.
       try {
         await runtimeStore.setComposition(agent.id, {
           chatComposed: session !== undefined,

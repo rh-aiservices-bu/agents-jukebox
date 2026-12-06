@@ -1253,13 +1253,15 @@ describe('reconciler loop (unit)', () => {
     // createProvider's collision retry), six read-class calls (two sandbox
     // reads, the rotation's two provider deletes, the cleanup's provider +
     // profile delete), the paginated listPlatformProfiles at one deadline
-    // per page up to its 100-page cap, the awaited ConfigMap GET, 17
+    // per page up to its 100-page cap, the awaited ConfigMap GET, 19
     // database statements priced by both the server statement timer and the
-    // client query timer, 14 pool checkouts, and the fixed slack.
+    // client query timer (the 15 step statements INCLUDING the two #373
+    // composition writes, plus finishClaim's four), 16 pool checkouts, and
+    // the fixed slack.
     expect(RECONCILE_STEP_CREATE_RPC_CALLS).toBe(7);
     expect(RECONCILE_STEP_READ_RPC_CALLS).toBe(6);
-    expect(RECONCILE_STEP_DB_STATEMENTS).toBe(17);
-    expect(RECONCILE_STEP_DB_CHECKOUTS).toBe(14);
+    expect(RECONCILE_STEP_DB_STATEMENTS).toBe(19);
+    expect(RECONCILE_STEP_DB_CHECKOUTS).toBe(16);
     expect(RECONCILE_STEP_ENVELOPE_MS).toBe(
       80_000 +
         80_000 +
@@ -1270,18 +1272,56 @@ describe('reconciler loop (unit)', () => {
         RECONCILE_STEP_DB_CHECKOUTS * 10_000 +
         RECONCILE_STEP_SLACK_MS,
     );
-    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_850_000);
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_950_000);
     // The next whole minute strictly above it: a supported step cannot
     // outlive this lease without any renewal, and the crash window is it.
-    expect(RECONCILE_LEASE_TTL_MS).toBe(2_880_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBe(3_000_000);
     expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_ENVELOPE_MS);
     // The derivation scales with the deployment's configured create bound.
     const raisedCreate = deriveReconcileLeaseTtlMs({
       ...RECONCILE_STEP_BOUNDS_FALLBACK,
       rpcCreateTimeoutMs: 240_000,
     });
-    expect(raisedCreate).toBe(4_380_000); // 7 × 240 000 replaces 7 × 30 000
+    expect(raisedCreate).toBe(4_440_000); // 7 × 240 000 replaces 7 × 30 000
     expect(raisedCreate).toBeGreaterThan(RECONCILE_LEASE_TTL_MS);
+  });
+
+  it('the priced statement/checkout totals enumerate every counted site', () => {
+    // #373 r4 — the derivation is only as honest as its enumeration: each
+    // entry names one awaited database statement on the supported worst-case
+    // step, and each statement checks out its own pool client. Adding a
+    // write to the path means adding it here and bumping
+    // RECONCILE_STEP_DB_* — the length assertion below makes a mismatched
+    // total (a bumped constant with an unlisted write, or the reverse)
+    // fail instead of silently underpricing the lease.
+    const stepStatements = [
+      'getAgentWithShares (recreate fresh row)',
+      'store.getConfig (create composition)',
+      'store.getConfig (applied-marker staleness re-read)',
+      'getHarness (catalog row)',
+      'listSharedProviders',
+      'resolveCeiling (cold load)',
+      'resolveCeiling (cold-load invalidate re-read)',
+      'listApprovedNetworkRules',
+      'getPolicyOverride',
+      'listCredentialProviders',
+      'channel key read',
+      'channel key upsert',
+      'runtimeStore.markCompositionUnknown (#373 pre-create marker)',
+      'runtimeStore.setComposition (#373 accepted-composition record)',
+      'store.markConfigApplied',
+    ];
+    const finishClaimStatements = [
+      'finishClaim BEGIN',
+      'finishClaim SELECT (row lock + intent re-read)',
+      'finishClaim UPDATE',
+      'finishClaim COMMIT',
+    ];
+    expect(stepStatements).toHaveLength(15);
+    expect(RECONCILE_STEP_DB_STATEMENTS).toBe(stepStatements.length + finishClaimStatements.length);
+    // finishClaim's four statements share its single connect(); every step
+    // statement waits on a checkout of its own.
+    expect(RECONCILE_STEP_DB_CHECKOUTS).toBe(stepStatements.length + 1);
   });
 
   it('the derived TTL exceeds the envelope at every supported config bound', () => {
@@ -1366,11 +1406,11 @@ describe('reconciler loop (unit)', () => {
     expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 45_500 })).toBe(
       base + (45_500 + 46_000) - (45_000 + 45_000),
     );
-    // The acceptance counterexample: 4 405 000 ms envelope → 4 440 000 ms,
+    // The acceptance counterexample: 4 905 000 ms envelope → 4 920 000 ms,
     // far above the superseded three-minute window.
     const counterexample = rows[2]?.bounds as ReconcileStepBounds;
-    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_405_000);
-    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(4_440_000);
+    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_905_000);
+    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(4_920_000);
   });
 
   it('the compiled fallback prices the loaders’ compiled defaults and delete maximum', () => {

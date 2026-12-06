@@ -132,18 +132,20 @@ export const RECONCILE_STEP_CREATE_RPC_CALLS = 7;
  *  `listPlatformProfiles` is priced per page below. */
 export const RECONCILE_STEP_READ_RPC_CALLS = 6;
 
-/** Awaited database statements on that step and its outcome write: 13 step
+/** Awaited database statements on that step and its outcome write: 15 step
  *  statements (the recreate's fresh-agent read, the two config reads, the
  *  harness/shared-provider/ceiling/approved-rule/override/credential reads,
- *  the channel key read + upsert and `markConfigApplied`; the ceiling read is
- *  counted twice — a cold load racing an admin invalidate re-reads once) plus
- *  `finishClaim`'s BEGIN/SELECT/UPDATE/COMMIT = 17. */
-export const RECONCILE_STEP_DB_STATEMENTS = 17;
+ *  the channel key read + upsert, the #373 composition writes — the
+ *  fail-closed `markCompositionUnknown` before the first create RPC and the
+ *  accepted `setComposition` after it — and `markConfigApplied`; the ceiling
+ *  read is counted twice — a cold load racing an admin invalidate re-reads
+ *  once) plus `finishClaim`'s BEGIN/SELECT/UPDATE/COMMIT = 19. */
+export const RECONCILE_STEP_DB_STATEMENTS = 19;
 
-/** Pool checkouts those statements wait on: one per step query (13) plus
+/** Pool checkouts those statements wait on: one per step query (15) plus
  *  `finishClaim`'s single `connect()` — its four statements share the held
- *  client = 14. */
-export const RECONCILE_STEP_DB_CHECKOUTS = 14;
+ *  client = 16. */
+export const RECONCILE_STEP_DB_CHECKOUTS = 16;
 
 /** The one awaited non-gateway call in `createSandbox`: the shared-env
  *  ConfigMap GET, bounded by the Kubernetes client's wall-clock deadline
@@ -167,10 +169,10 @@ export const RECONCILE_STEP_SLACK_MS = 60_000;
  *      rpcTimeoutMs                        reads/deletes + the profile list,
  *                                          one per-page deadline per page
  *  + RECONCILE_STEP_SHARED_ENV_READ_MS     the awaited ConfigMap GET
- *  + 17 × (dbStatementTimeoutMs +
+ *  + 19 × (dbStatementTimeoutMs +
  *          dbQueryTimeoutMs)               every awaited statement, both
  *                                          independent timers
- *  + 14 × dbConnectTimeoutMs               every pool checkout
+ *  + 16 × dbConnectTimeoutMs               every pool checkout
  *  + RECONCILE_STEP_SLACK_MS               unpriced dispatch/file/parsing
  *
  *  Every term is an actual deadline the step awaits (gateway/client.ts,
@@ -207,7 +209,7 @@ export const RECONCILE_STEP_DELETE_TIMEOUT_MAX_MS = 80_000;
  *  db/connection.ts). A loop built without the deployment values is therefore
  *  safe for the compiled configuration; any raised knob is safe only through
  *  the production wiring (index.ts), which is where the loader value enters
- *  the sum. 2 850 000 ms → a 2 880 000 ms (48 min) TTL. */
+ *  the sum. 2 950 000 ms → a 3 000 000 ms (50 min) TTL. */
 export const RECONCILE_STEP_BOUNDS_FALLBACK: ReconcileStepBounds = {
   deleteTimeoutMs: RECONCILE_STEP_DELETE_TIMEOUT_MAX_MS,
   rpcTimeoutMs: 15_000,

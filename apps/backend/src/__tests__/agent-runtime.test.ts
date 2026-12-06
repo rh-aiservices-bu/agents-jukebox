@@ -1573,7 +1573,9 @@ describe('session composition record and error code (#373)', () => {
 
   it('a create the gateway did not accept (already_exists) records no composition', async () => {
     const fake = makeRuntimeStore();
-    fake.states.set(AGENT_ID, lifecycleRow());
+    // Start from a chat row: the marker dropping it is the only reason the
+    // assertions below hold — a stale `true` must never survive.
+    fake.states.set(AGENT_ID, { ...lifecycleRow(), chatComposed: true, channelState: 'connected' });
     let calls = 0;
     const { runtime } = makeRuntimeDeps({
       runtimeStore: fake.store,
@@ -1596,6 +1598,83 @@ describe('session composition record and error code (#373)', () => {
     // The existing sandbox may not have our composition: never claim one.
     expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+  });
+
+  it('a replayed create followed by a colliding retry never claims the old composition', async () => {
+    // The acceptance interleaving: create #1 is a REPLAY of the previous
+    // chat create (naming a sandbox that is gone), the fresh-id retry then
+    // collides with a same-generation terminal-only replacement that became
+    // visible after the read. The retry's `already_exists` proves the
+    // operation created neither sandbox, so the old composition must not be
+    // re-stamped onto the replacement.
+    const fake = makeRuntimeStore();
+    fake.states.set(AGENT_ID, { ...lifecycleRow(), chatComposed: true, channelState: 'connected' });
+    let creates = 0;
+    const markConfigApplied = vi.fn(async () => undefined);
+    const { runtime } = makeRuntimeDeps({
+      runtimeStore: fake.store,
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+      markConfigApplied,
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          creates += 1;
+          if (creates === 1) {
+            return { sandboxId: 'sbx-old' };
+          }
+          throw new SdkError('already_exists', 'terminal-only replacement');
+        }),
+        getSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'old sandbox gone');
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
+    expect(creates).toBe(2);
+    const state = fake.states.get(AGENT_ID);
+    expect(state?.chatComposed).toBe(false);
+    expect(state?.channelState).toBeNull();
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: state?.chatComposed ?? true,
+        channelState: state?.channelState ?? null,
+      }),
+    ).toBe('unsupervised');
+    // The applied marker is skipped too: the existing sandbox did not run
+    // the config version this operation composed.
+    expect(markConfigApplied).not.toHaveBeenCalled();
+  });
+
+  it('an observed sandbox that is not the accepted create records no composition', async () => {
+    // The accepted create names sbx-new, but the name resolves to a
+    // different sandbox (a replay of another create, or an out-of-band
+    // replacement): the composition of sbx-other is unknown here.
+    const fake = makeRuntimeStore();
+    fake.states.set(AGENT_ID, { ...lifecycleRow(), chatComposed: true, channelState: 'connected' });
+    let reads = 0;
+    const markConfigApplied = vi.fn(async () => undefined);
+    const { runtime } = makeRuntimeDeps({
+      runtimeStore: fake.store,
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+      markConfigApplied,
+      gateway: {
+        createAgentSandbox: vi.fn(async () => ({ sandboxId: 'sbx-new' })),
+        getSandbox: vi.fn(async () => {
+          reads += 1;
+          if (reads === 1) {
+            throw new SdkError('not_found', 'no sandbox yet');
+          }
+          return sandbox({ id: 'sbx-other', phase: 'ready' });
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
+    const state = fake.states.get(AGENT_ID);
+    expect(state?.chatComposed).toBe(false);
+    expect(state?.channelState).toBeNull();
+    expect(markConfigApplied).not.toHaveBeenCalled();
   });
 
   it('a catalog edit applies to the replacement only; the original keeps its composition', async () => {
