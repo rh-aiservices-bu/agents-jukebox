@@ -18,9 +18,27 @@ import {
 
 const SESSION = 'console-session-1';
 const SESSION_TWO = 'console-session-2';
+const STREAM_TEXT = 'Streaming chat text arrives in several events.';
 
 function payload<T>(event: SessionEventDraft): T {
   return event.payload as T;
+}
+
+async function waitForMessages(
+  harness: TestHarness,
+  sessionId: string,
+  count: number,
+): Promise<SessionEventDraft[]> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const messages = harness.console
+      .eventFrames()
+      .filter((event) => event.sessionId === sessionId && event.type === 'message');
+    if (messages.length >= count) {
+      return messages;
+    }
+    await delay(25);
+  }
+  throw new Error(`timed out waiting for ${count} message events`);
 }
 
 function eventAt(events: SessionEventDraft[], index: number): SessionEventDraft {
@@ -29,6 +47,17 @@ function eventAt(events: SessionEventDraft[], index: number): SessionEventDraft 
     throw new Error(`missing event at index ${index}`);
   }
   return event;
+}
+
+async function waitUntil(check: () => boolean, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) {
+      return;
+    }
+    await delay(25);
+  }
+  throw new Error('timed out waiting for the condition');
 }
 
 async function createSession(harness: TestHarness, sessionId = SESSION): Promise<string> {
@@ -81,7 +110,7 @@ describe('session host (#352)', () => {
       expect(payload<{ text: string }>(eventAt(events, 3))).toMatchObject({
         role: 'agent',
         text: 'Hello!',
-        final: false,
+        final: true,
       });
       expect(payload<{ totalTokens: number }>(eventAt(events, 6))).toMatchObject({
         inputTokens: 3,
@@ -97,6 +126,183 @@ describe('session host (#352)', () => {
         (frame) => frame.type === 'command_ack' && frame.id === promptId,
       );
       expect(acks).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('streams a tool-free answer in several message events before the turn ends', async () => {
+    const harness = await startHost('stream');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'stream');
+      await waitForMessages(harness, SESSION, 2);
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('cancelled');
+
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      const messages = events.filter((event) => event.type === 'message');
+      expect(
+        messages.filter((event) => payload<{ final: boolean }>(event).final === false).length,
+      ).toBeGreaterThanOrEqual(2);
+      const finals = messages.filter((event) => payload<{ final: boolean }>(event).final);
+      expect(finals).toHaveLength(1);
+      const finalMessage = finals[0];
+      if (finalMessage === undefined) {
+        throw new Error('missing final message');
+      }
+      expect(messages.at(-1)).toBe(finalMessage);
+      for (const message of messages) {
+        expect(payload<{ role: string }>(message).role).toBe('agent');
+        expect(payload<{ messageId?: string }>(message).messageId).toBe('stream-1');
+      }
+      expect(messages.map((event) => payload<{ text: string }>(event).text).join('')).toBe(
+        STREAM_TEXT,
+      );
+
+      const finalIndex = events.indexOf(finalMessage);
+      const idleIndex = events.findIndex(
+        (event) => event.type === 'status' && payload<{ state: string }>(event).state === 'idle',
+      );
+      const endedIndex = events.indexOf(ended);
+      expect(finalIndex).toBeLessThan(idleIndex);
+      expect(finalIndex).toBeLessThan(endedIndex);
+      expect(events.slice(endedIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('finalizes the held tail before the harness exit lifecycle event', async () => {
+    const harness = await startHost('crash');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'crash');
+      // One cadence slice is out; the rest is still held when the harness dies.
+      await waitForMessages(harness, SESSION, 1);
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('harness_exited');
+
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      const messages = events.filter((event) => event.type === 'message');
+      expect(
+        messages.map((event) => (event.type === 'message' ? event.payload.text : '')).join(''),
+      ).toBe('text before crash');
+      const finals = messages.filter(
+        (event) => event.type === 'message' && event.payload.final === true,
+      );
+      expect(finals).toHaveLength(1);
+      const finalMessage = finals[0];
+      if (finalMessage === undefined) {
+        throw new Error('missing final message');
+      }
+      expect(messages.at(-1)).toBe(finalMessage);
+      const endedIndex = events.indexOf(ended);
+      expect(events.indexOf(finalMessage)).toBeLessThan(endedIndex);
+      expect(events.slice(endedIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('finalizes the held tail on a failed prompt and starts the next turn clean', async () => {
+    const harness = await startHost('fail');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'fail');
+      const error = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'status' &&
+          payload<{ detail?: string }>(event).detail === 'prompt_failed',
+      );
+      // A surviving cadence timer would fire inside this window.
+      await delay(400);
+      let events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      let errorIndex = events.indexOf(error);
+      expect(errorIndex).toBeGreaterThan(-1);
+      expect(events.slice(errorIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
+      const first = events.slice(0, errorIndex).filter((event) => event.type === 'message');
+      expect(
+        first.map((event) => (event.type === 'message' ? event.payload.text : '')).join(''),
+      ).toBe('partial answer');
+      const firstFinals = first.filter(
+        (event) => event.type === 'message' && event.payload.final === true,
+      );
+      expect(firstFinals).toHaveLength(1);
+      expect(first.at(-1)).toBe(firstFinals[0]);
+
+      await prompt(harness, SESSION, 'recover');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      errorIndex = events.indexOf(error);
+      const after = events.slice(errorIndex + 1).filter((event) => event.type === 'message');
+      expect(
+        after.map((event) => (event.type === 'message' ? event.payload.text : '')).join(''),
+      ).toBe('second answer');
+      const afterFinals = after.filter(
+        (event) => event.type === 'message' && event.payload.final === true,
+      );
+      expect(afterFinals).toHaveLength(1);
+      expect(after.at(-1)).toBe(afterFinals[0]);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('drops a chunk that arrives after the turn ended', async () => {
+    const harness = await startHost('late-chunk');
+    try {
+      await createSession(harness);
+      await prompt(harness, SESSION, 'late');
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      // The fake sends the late chunk before this tool marker, so observing it
+      // proves the chunk was ingested (and dropped).
+      await harness.console.waitForEvent(
+        (event) => event.sessionId === SESSION && event.type === 'tool',
+      );
+      await delay(300);
+      const events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
+      const messages = events.filter((event) => event.type === 'message');
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.type === 'message' ? messages[0].payload : undefined).toMatchObject({
+        role: 'agent',
+        text: 'answer',
+        final: true,
+        messageId: 'late-1',
+      });
+      const endedIndex = events.indexOf(ended);
+      expect(events.slice(endedIndex + 1).filter((event) => event.type === 'message')).toHaveLength(
+        0,
+      );
     } finally {
       await harness.stop();
     }
@@ -475,6 +681,130 @@ describe('session host (#352)', () => {
       const after = harness.console.eventFrames().map((event) => event.hostEventId);
       expect(after.slice(0, before.length)).toEqual(before);
       expect(after.slice(before.length, before.length * 2)).toEqual(before);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a console revoked frame is terminal for that session after a replay and keeps the channel', async () => {
+    const harness = await startHost('full');
+    try {
+      await createSession(harness, SESSION);
+      await prompt(harness, SESSION, 'one');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      await createSession(harness, SESSION_TWO);
+      await prompt(harness, SESSION_TWO, 'two');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const sessionTwoIds = harness.console
+        .eventFrames()
+        .filter((event) => event.sessionId === SESSION_TWO)
+        .map((event) => event.hostEventId);
+      expect(sessionTwoIds.length).toBeGreaterThan(0);
+
+      // Reconnect: the host replays both sessions' unacknowledged events.
+      harness.console.closeAll();
+      await harness.console.waitForConnection(2, 15_000);
+      const replayStart = harness.console.frames.length;
+      await waitUntil(() =>
+        harness.console.frames
+          .slice(replayStart)
+          .some((frame) => frame.type === 'event' && frame.event.sessionId === SESSION),
+      );
+      // The console answers the deleted session's replay with its terminal
+      // frame (the row is gone). The channel must stay the same connection.
+      harness.console.send({
+        type: 'revoked',
+        sessionId: SESSION,
+        reason: 'session_not_found',
+      });
+      await delay(100);
+      expect(harness.console.connectionCount).toBe(2);
+
+      // A command already in flight for the revoked session is acked, never
+      // executed, and emits nothing.
+      const beforeGhost = harness.console.eventFrames().length;
+      const ghostCommand = nextCommandId();
+      harness.console.sendCommand(ghostCommand, {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'ghost',
+      });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === ghostCommand,
+      );
+      await delay(100);
+      expect(harness.console.eventFrames()).toHaveLength(beforeGhost);
+
+      // The next reconnect replays the other session only: the revoked
+      // session's journal lines are gone, so there is no replay loop.
+      const beforeReconnect = harness.console.frames.length;
+      harness.console.closeAll();
+      await harness.console.waitForConnection(3, 15_000);
+      await waitUntil(
+        () =>
+          harness.console.frames
+            .slice(beforeReconnect)
+            .filter((frame) => frame.type === 'event' && frame.event.sessionId === SESSION_TWO)
+            .length === sessionTwoIds.length,
+      );
+      const replayed = harness.console.frames.slice(beforeReconnect);
+      expect(
+        replayed.filter((frame) => frame.type === 'event' && frame.event.sessionId === SESSION),
+      ).toEqual([]);
+      expect(
+        replayed
+          .flatMap((frame) => (frame.type === 'event' ? [frame.event.hostEventId] : []))
+          .filter((hostEventId) => sessionTwoIds.includes(hostEventId)),
+      ).toEqual(sessionTwoIds);
+      expect(harness.console.connectionCount).toBe(3);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a prompt queued before a revoke never executes after the session is dropped (#362 acceptance fix)', async () => {
+    const harness = await startHost('revoke-queue');
+    try {
+      await createSession(harness);
+      const firstPrompt = await prompt(harness, SESSION, 'first');
+      // The first turn reached the harness and is hanging there, so the
+      // second command is guaranteed to sit behind it in the session chain.
+      await waitUntil(() => {
+        try {
+          return readFileSync(join(harness.home, 'prompts.log'), 'utf8') === '1\n';
+        } catch {
+          return false;
+        }
+      });
+      const queuedPrompt = await prompt(harness, SESSION, 'queued');
+      await delay(50);
+      harness.console.send({ type: 'revoked', sessionId: SESSION, reason: 'session_deleted' });
+
+      // The revoke cancels the running turn; both commands are acked, but a
+      // second marker line would prove the queued prompt executed.
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === firstPrompt,
+      );
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === queuedPrompt,
+      );
+      await delay(300);
+      expect(readFileSync(join(harness.home, 'prompts.log'), 'utf8')).toBe('1\n');
+      expect(
+        harness.logs.lines.some(
+          (line) => line.code === 'command_dropped_revoked' && line.commandId === queuedPrompt,
+        ),
+      ).toBe(true);
     } finally {
       await harness.stop();
     }

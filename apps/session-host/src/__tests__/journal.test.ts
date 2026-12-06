@@ -60,6 +60,31 @@ describe('journal (#352)', () => {
     expect(reopened.hasCommand('cmd-1')).toBe(true);
   });
 
+  it('revokes only one session’s events and keeps the other session and command ids', () => {
+    const dir = tempDir();
+    const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot' });
+    const first = journal.appendEvent(draft('s1', journal.nextHostEventId()));
+    const second = journal.appendEvent(draft('s1', journal.nextHostEventId()));
+    const other = journal.appendEvent(draft('s2', journal.nextHostEventId()));
+    journal.appendCommand('cmd-1');
+
+    journal.revoke('s1');
+    expect(journal.pendingEvents('s1')).toEqual([]);
+    expect(journal.pendingEvents('s2').map((record) => record.hostEventId)).toEqual([
+      other.hostEventId,
+    ]);
+    expect(journal.hasCommand('cmd-1')).toBe(true);
+
+    // The rewrite is durable: a restart must not replay the revoked session.
+    const reopened = Journal.open({ dir, agentId: 'a1', bootId: 'other-boot' });
+    expect(reopened.pendingEvents('s1')).toEqual([]);
+    expect(reopened.pendingEvents('s2').map((record) => record.hostEventId)).toEqual([
+      other.hostEventId,
+    ]);
+    expect(reopened.hasCommand('cmd-1')).toBe(true);
+    expect(first.hostEventId).not.toBe(second.hostEventId);
+  });
+
   it('is a no-op for an ack whose hostEventId is no longer in the journal', () => {
     const dir = tempDir();
     const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot' });

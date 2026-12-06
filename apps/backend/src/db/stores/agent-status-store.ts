@@ -28,6 +28,8 @@ export interface AgentStatusDbRow {
   reported_at: Date | null;
   manifest_state: string | null;
   manifest_at: Date | null;
+  session_state: string | null;
+  session_kind: string | null;
   last_activity_at: Date | null;
   seen_at: Date | null;
 }
@@ -45,6 +47,8 @@ export interface AgentStatusRow {
   reportedAt: string | null;
   manifestState: string | null;
   manifestAt: string | null;
+  sessionState: string | null;
+  sessionKind: string | null;
   lastActivityAt: string | null;
   seenAt: string | null;
 }
@@ -60,6 +64,8 @@ function toRow(row: AgentStatusDbRow): AgentStatusRow {
     reportedAt: row.reported_at === null ? null : row.reported_at.toISOString(),
     manifestState: row.manifest_state,
     manifestAt: row.manifest_at === null ? null : row.manifest_at.toISOString(),
+    sessionState: row.session_state,
+    sessionKind: row.session_kind,
     lastActivityAt: row.last_activity_at === null ? null : row.last_activity_at.toISOString(),
     seenAt: row.seen_at === null ? null : row.seen_at.toISOString(),
   };
@@ -175,6 +181,71 @@ export async function clearManifestTier(db: Queryable, agentId: string): Promise
      WHERE agent_id = $1`,
     [agentId],
   );
+}
+
+/** The session tier's writer (#361, M24 24.3): the session host's `status`
+ *  events while its channel is connected. Column-scoped like the other two
+ *  tiers; the 12.5 stamp follows the same CASE guard keyed on
+ *  `session_state`. `session_kind` is the one derived kind (`permission` for
+ *  a held approval), never a message or a tool detail (invariant 9). A
+ *  vanished agent row returns `undefined` (the FK 23503), never throws. */
+export async function upsertSession(
+  db: Queryable,
+  agentId: string,
+  s: { state: string; kind: string | null },
+): Promise<AgentStatusRow | undefined> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return undefined;
+  }
+  let result: { rows: AgentStatusDbRow[] };
+  try {
+    result = await db.query<AgentStatusDbRow>(
+      `INSERT INTO agent_status (agent_id, session_state, session_kind, seen_at, last_activity_at)
+       VALUES ($1, $2, $3, now(), now())
+       ON CONFLICT (agent_id) DO UPDATE
+         SET session_state = EXCLUDED.session_state,
+             session_kind = EXCLUDED.session_kind,
+             seen_at = now(),
+             last_activity_at = CASE WHEN agent_status.session_state IS DISTINCT FROM EXCLUDED.session_state
+               THEN now() ELSE agent_status.last_activity_at END
+       RETURNING *`,
+      [agentId, s.state, s.kind],
+    );
+  } catch (err) {
+    if (isForeignKeyViolation(err)) {
+      return undefined;
+    }
+    throw err;
+  }
+  const row = result.rows[0];
+  return row === undefined ? undefined : toRow(row);
+}
+
+/** Empties the session tier only — the channel's close (its lifetime is the
+ *  connection). Keeps the reported and manifest tiers and last_activity_at: the OSC and
+ *  manifest tiers must survive as the fallback, and a close is not an
+ *  activity change. */
+export async function clearSessionTier(db: Queryable, agentId: string): Promise<void> {
+  if (!AGENT_ID_PATTERN.test(agentId)) {
+    return;
+  }
+  await db.query(
+    `UPDATE agent_status
+     SET session_state = NULL, session_kind = NULL, seen_at = now()
+     WHERE agent_id = $1`,
+    [agentId],
+  );
+}
+
+/** The console-start clear (#361): a killed process's tier must not outlive
+ *  it. One statement, count returned for the boot log. */
+export async function clearAllSessionTiers(db: Queryable): Promise<number> {
+  const result = await db.query(
+    `UPDATE agent_status
+     SET session_state = NULL, session_kind = NULL
+     WHERE session_state IS NOT NULL`,
+  );
+  return result.rowCount ?? 0;
 }
 
 /** The manifest tier's writer (#202 consumes; shipped column-scoped so

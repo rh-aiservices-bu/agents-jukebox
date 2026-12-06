@@ -716,10 +716,13 @@ export function registerNetworkRequestRoutes(
             }
             // Response computed locally — remaining chunks (fetched set minus
             // the decided one), no second RPC. `decided` carries the decided
-            // chunk as it read at decide time (an admin's approval of a
-            // ceiling-blocked host succeeds and merges the rule live — the note
-            // above says so; the decided row is gone from `requests`, so it
-            // cannot be inferred).
+            // chunk as it read at decide time — the chunk's `origin` included,
+            // so the UI can distinguish a live denial approval from an
+            // advisory one — and an admin's approval of a ceiling-blocked
+            // `denial` host succeeds and merges the rule live (the note above
+            // says so; the decided row is gone from `requests`, so it cannot
+            // be inferred); an `advisor` approval is recorded and does not
+            // open the host.
             const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
             const projected = projectRequests(remaining, ceiling);
             const response: NetworkRequestDecisionResponse = {
@@ -734,6 +737,7 @@ export function registerNetworkRequestRoutes(
                 ruleName: projectedChunk.ruleName,
                 blockedByPolicy: projectedChunk.blockedByPolicy,
                 blockedHosts: projectedChunk.blockedHosts,
+                origin: projectedChunk.origin,
               },
             };
             counts.invalidate(lookup.agent.id);
@@ -810,8 +814,10 @@ export function registerNetworkRequestRoutes(
         return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
       }
       // Reject writes nothing (no row, no config bump). `decided` carries
-      // the decided chunk as it read at decide time — the decided row is
-      // gone from `requests`, so it cannot be inferred.
+      // the decided chunk as it read at decide time, the chunk's `origin`
+      // included, so the UI can distinguish a live denial approval from an
+      // advisory one — the decided row is gone from `requests`, so it cannot
+      // be inferred.
       const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
       const projected = projectRequests(remaining, ceiling);
       const response: NetworkRequestDecisionResponse = {
@@ -826,6 +832,7 @@ export function registerNetworkRequestRoutes(
           ruleName: projectedChunk.ruleName,
           blockedByPolicy: projectedChunk.blockedByPolicy,
           blockedHosts: projectedChunk.blockedHosts,
+          origin: projectedChunk.origin,
         },
       };
       counts.invalidate(lookup.agent.id);

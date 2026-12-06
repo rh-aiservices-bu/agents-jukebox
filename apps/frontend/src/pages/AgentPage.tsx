@@ -14,6 +14,7 @@ import {
   type AgentDetail,
   type AgentPresence,
   type AgentStatus,
+  isChatDeclared,
 } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -38,6 +39,7 @@ import {
   Tooltip,
   Truncate,
 } from '@patternfly/react-core';
+import CommentIcon from '@patternfly/react-icons/dist/esm/icons/comment-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
 import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external-link-alt-icon';
@@ -46,16 +48,18 @@ import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
+import { Chat } from '../chat/Chat';
 import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
-import { PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
+import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
+import { listEnabledHarnesses } from '../lib/adminApi';
 import { getAgent } from '../lib/agentApi';
 import {
   useAgentPresenceNotifications,
@@ -94,6 +98,30 @@ const TERMINAL_EMPTY_STATE: Record<
   error: {
     titleText: 'The agent is in an error state',
     body: 'Stop and start it again; the terminal opens when it is running.',
+  },
+};
+
+// #361 (24.3) — the Chat tab's start prompt for every non-`running` status
+// (the running case renders #359's streamed view instead).
+const CHAT_EMPTY_STATE: Record<
+  Exclude<AgentStatus, 'running'>,
+  { titleText: string; body: string }
+> = {
+  off: {
+    titleText: 'The agent is not running',
+    body: 'Start the agent to chat with it.',
+  },
+  starting: {
+    titleText: 'The agent is starting',
+    body: 'Chat opens as soon as the agent is running.',
+  },
+  stopping: {
+    titleText: 'The agent is stopping',
+    body: 'Start it again once it is off to chat with it.',
+  },
+  error: {
+    titleText: 'The agent is in an error state',
+    body: 'Stop and start it again; chat opens when it is running.',
   },
 };
 
@@ -163,9 +191,21 @@ export function AgentPage() {
   const { addNotification } = useNotifications();
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
-  const [activeTab, setActiveTab] = useState<'terminal' | 'sharing' | 'configuration' | 'policy'>(
-    'terminal',
-  );
+  const [activeTab, setActiveTab] = useState<
+    'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
+  >('terminal');
+  // #361 — Chat tab visibility and default: only a positive catalog
+  // declaration shows it (the spec: an agent without chat behaves exactly as
+  // before; the enabled list omits disabled rows, and unknown is not a
+  // declaration). `tabTouched` stops the default from overriding a tab the
+  // user picked.
+  const [chatKnown, setChatKnown] = useState(false);
+  // The catalog answer gates the tab bar: rendering Terminal first and
+  // flipping would let a chat-capable agent be attached before capability is
+  // known (acceptance gate 1).
+  const [chatResolved, setChatResolved] = useState(false);
+  const [tabTouched, setTabTouched] = useState(false);
+  const chatVisible = chatKnown;
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   // #205 — the Terminal tab header shows the pane's OSC 0/2 title while
@@ -187,11 +227,73 @@ export function AgentPage() {
   // decision.
   const storeSummary = agents.find((a) => a.id === id);
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
+  const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
     if (liveStatus !== 'running') {
       setPaneTitle('');
     }
   }, [liveStatus]);
+
+  // #361 — fetch the enabled catalog once per harness key. Closed by default:
+  // a null key (loading/not-found view), a missing or disabled row (the
+  // enabled list omits it) and a failed fetch all leave the Chat tab hidden,
+  // so a previous harness's declaration can never leak onto the next agent.
+  useEffect(() => {
+    if (harnessKey === null) {
+      setChatResolved(false);
+      setChatKnown(false);
+      return;
+    }
+    let cancelled = false;
+    let settled = false;
+    setChatResolved(false);
+    setChatKnown(false);
+    const settle = (declared: boolean): void => {
+      if (cancelled || settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(fallback);
+      // Same batch as the tab bar's first paint: a chat-capable agent opens
+      // on Chat, never on Terminal-then-flip.
+      if (declared) {
+        setActiveTab('chat');
+      }
+      setChatKnown(declared);
+      setChatResolved(true);
+    };
+    // A hung catalog must not spinner-lock the tab area: settle to the
+    // before-#361 page (Terminal, no Chat) after a bounded wait.
+    const fallback = setTimeout(() => settle(false), 4_000);
+    void listEnabledHarnesses()
+      .then((rows) => {
+        const row = rows.find((r) => r.key === harnessKey);
+        settle(row !== undefined && isChatDeclared(row));
+      })
+      .catch(() => {
+        // A failed catalog fetch hides Chat (spec: terminal-only unchanged).
+        settle(false);
+      });
+    return () => {
+      cancelled = true;
+      clearTimeout(fallback);
+    };
+  }, [harnessKey]);
+
+  // The default tab (#361, 24.3): Chat once the catalog positively declares
+  // it, Terminal otherwise. Runs only until the user has picked a tab, and
+  // steps off a Chat tab that the next harness no longer offers.
+  useEffect(() => {
+    if (tabTouched) {
+      return;
+    }
+    if (chatKnown === true && activeTab === 'terminal') {
+      setActiveTab('chat');
+    }
+    if (chatKnown === false && activeTab === 'chat') {
+      setActiveTab('terminal');
+    }
+  }, [chatKnown, tabTouched, activeTab]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
@@ -203,6 +305,7 @@ export function AgentPage() {
     // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
     // turns out to be `shared`, which has no Sharing tab.
     setActiveTab('terminal');
+    setTabTouched(false);
     setIsEditOpen(false);
     setIsDeleteOpen(false);
     // #205 — a pane title minted for the previous agent must not survive
@@ -252,7 +355,7 @@ export function AgentPage() {
   // beyond the #183 cap) earns exactly one re-read of the detail, and a
   // `name`/`role` that drifted from the loaded detail earns one too. These
   // are primitives on purpose: every poll rebuilds `agents`, so an
-  // identity-keyed effect would refetch every 5 s (plan decision 6).
+  // identity-keyed effect would refetch every poll (plan decision 6).
   const storeLoaded = !storeLoading && storeError === undefined;
   const idMissing = storeLoaded && storeSummary === undefined;
   const storeName = storeSummary?.name;
@@ -372,6 +475,13 @@ export function AgentPage() {
             <Title headingLevel="h2">{agent.name}</Title>
             <Flex gap={{ default: 'gapSm' }}>
               <AgentStatusLabel status={status} />
+              {/* #361 — the page's agent-level presence, outside the selected
+                  conversation: a chat-declared agent's header follows the
+                  session tier on the same 500 ms poll as the cards. A
+                  terminal-only agent keeps its previous header. */}
+              {chatKnown && (
+                <AgentPresenceLabel presence={storeSummary?.presence ?? agent.presence} isCompact />
+              )}
               {/* #203 — the presence chip lives on the card list only; the
                   banner below (Terminal tab) is this page's surface. */}
               <Label variant="outline">{agent.harness}</Label>
@@ -436,15 +546,46 @@ export function AgentPage() {
         </Flex>
       </PageSection>
       <PageSection isFilled>
-        <Tabs
-          activeKey={activeTab}
-          onSelect={(_e, k) =>
-            setActiveTab(k as 'terminal' | 'sharing' | 'configuration' | 'policy')
-          }
-          aria-label="Agent sections"
-          mountOnEnter
-        >
-          {/* #205 — the pane's OSC 0/2 title while the tab body shows the
+        {chatResolved ? (
+          <Tabs
+            activeKey={activeTab}
+            onSelect={(_e, k) => {
+              setTabTouched(true);
+              setActiveTab(k as 'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy');
+            }}
+            aria-label="Agent sections"
+            mountOnEnter
+          >
+            {chatVisible && (
+              <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
+                {/* #361 (24.3) — the decided note at the switch: chat and
+                  terminal are separate harness processes; they share files
+                  and settings, not the conversation in progress. */}
+                <Alert
+                  variant="info"
+                  isInline
+                  isPlain
+                  title="Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress."
+                />
+                {status === 'running' ? (
+                  // Rendered only while selected: the Tabs block keeps mounted
+                  // children in the DOM across switches, and a hidden Chat
+                  // would hold a stream slot; unmounting closes its EventSource.
+                  activeTab === 'chat' && (
+                    <Chat agentId={agent.id} canDelete={agent.role === 'owner'} />
+                  )
+                ) : (
+                  <EmptyState
+                    titleText={CHAT_EMPTY_STATE[status].titleText}
+                    headingLevel="h3"
+                    icon={CommentIcon}
+                  >
+                    <EmptyStateBody>{CHAT_EMPTY_STATE[status].body}</EmptyStateBody>
+                  </EmptyState>
+                )}
+              </Tab>
+            )}
+            {/* #205 — the pane's OSC 0/2 title while the tab body shows the
               live terminal (`status === 'running'`; cleared by the effect
               above when the agent leaves running, so a stop or a same-id
               restart falls back to the static label), next to it once one
@@ -458,78 +599,88 @@ export function AgentPage() {
               header. `tabIndex={-1}` overrides the focusable span PF
               emits whenever it truncates — a focusable node must not sit
               inside an `aria-hidden` subtree. */}
-          <Tab
-            eventKey="terminal"
-            title={
-              <TabTitleText>
-                Terminal
-                {paneTitle !== '' && status === 'running' && (
-                  <span className="pf-v6-u-ml-sm" aria-hidden="true">
-                    <Truncate
-                      content={paneTitle}
-                      position="end"
-                      maxCharsDisplayed={40}
-                      tabIndex={-1}
-                    />
-                  </span>
-                )}
-              </TabTitleText>
-            }
-          >
-            {/* #203 — presence banner for blocked/error; msg as text children */}
-            <TerminalPresenceBanner presence={storeSummary?.presence} />
-            {status === 'running' ? (
-              <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
-                <Terminal
-                  key={agent.id}
-                  agentId={agent.id}
-                  label={agent.name}
-                  onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
-                />
-              </div>
-            ) : (
-              <EmptyState
-                titleText={TERMINAL_EMPTY_STATE[status].titleText}
-                headingLevel="h3"
-                icon={TerminalIcon}
-              >
-                <EmptyStateBody>{TERMINAL_EMPTY_STATE[status].body}</EmptyStateBody>
-              </EmptyState>
-            )}
-          </Tab>
-          {canManage && (
-            <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
-              {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
+            <Tab
+              eventKey="terminal"
+              title={
+                <TabTitleText>
+                  Terminal
+                  {paneTitle !== '' && status === 'running' && (
+                    <span className="pf-v6-u-ml-sm" aria-hidden="true">
+                      <Truncate
+                        content={paneTitle}
+                        position="end"
+                        maxCharsDisplayed={40}
+                        tabIndex={-1}
+                      />
+                    </span>
+                  )}
+                </TabTitleText>
+              }
+            >
+              {/* #203 — presence banner for blocked/error; msg as text children */}
+              <TerminalPresenceBanner presence={storeSummary?.presence} />
+              {status === 'running' ? (
+                <div className="aj-agent-terminal-pane pf-v6-u-pt-md">
+                  <Terminal
+                    key={agent.id}
+                    agentId={agent.id}
+                    label={agent.name}
+                    onTitleChange={(raw) => setPaneTitle(sanitizePaneTitle(raw))}
+                  />
+                </div>
+              ) : (
+                <EmptyState
+                  titleText={TERMINAL_EMPTY_STATE[status].titleText}
+                  headingLevel="h3"
+                  icon={TerminalIcon}
+                >
+                  <EmptyStateBody>{TERMINAL_EMPTY_STATE[status].body}</EmptyStateBody>
+                </EmptyState>
+              )}
+            </Tab>
+            {canManage && (
+              <Tab eventKey="sharing" title={<TabTitleText>Sharing</TabTitleText>}>
+                {/* `AgentSharingTab` re-seeds its own `savedGrants` baseline
                   whenever `agent.shares` changes server-side, and a *clean*
                   draft follows the new list too so Save cannot overwrite a
                   change made elsewhere (quality review L6, #137); an unsaved
                   draft is kept. It is NOT remounted here on a rename, because
                   a `key` remount would also discard an unsaved sharing draft
                   (review r2 N2). */}
-              <AgentSharingTab
-                agent={agent}
-                currentSub={user?.sub}
-                onSaved={(shares) => setView({ kind: 'ready', agent: { ...agent, shares } })}
-              />
-            </Tab>
-          )}
-          {/* The Configuration tab is not role-gated — shared users see it
+                <AgentSharingTab
+                  agent={agent}
+                  currentSub={user?.sub}
+                  onSaved={(shares) => setView({ kind: 'ready', agent: { ...agent, shares } })}
+                />
+              </Tab>
+            )}
+            {/* The Configuration tab is not role-gated — shared users see it
               read-only (ADR-011: the UI hides nothing the backend allows;
               the backend enforces every write). `mountOnEnter` keeps the
               config GET lazy; the per-agent reset above unmounts the tab
               on id change. */}
-          <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
-            <AgentConfigTab agent={agent} status={status} canManage={canManage} isAdmin={isAdmin} />
-          </Tab>
-          {/* #93 — the admin-only advanced policy panel. Session-gated
+            <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
+              <AgentConfigTab
+                agent={agent}
+                status={status}
+                canManage={canManage}
+                isAdmin={isAdmin}
+              />
+            </Tab>
+            {/* #93 — the admin-only advanced policy panel. Session-gated
               (presentation only); the backend re-decides on every call
               (invariant 8). */}
-          {isAdmin && (
-            <Tab eventKey="policy" title={<TabTitleText>Policy</TabTitleText>}>
-              <AgentPolicyPanel agentId={agent.id} />
-            </Tab>
-          )}
-        </Tabs>
+            {isAdmin && (
+              <Tab eventKey="policy" title={<TabTitleText>Policy</TabTitleText>}>
+                <AgentPolicyPanel agentId={agent.id} />
+              </Tab>
+            )}
+          </Tabs>
+        ) : (
+          <Bullseye>
+            <Spinner aria-label="Loading agent capabilities" />
+          </Bullseye>
+        )}
       </PageSection>
       {isEditOpen && (
         <EditAgentModal

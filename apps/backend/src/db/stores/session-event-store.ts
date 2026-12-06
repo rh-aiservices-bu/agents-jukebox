@@ -8,6 +8,7 @@ import type { SessionEvent, SessionEventDraft, SessionEventType } from '@agents-
 
 import type { Queryable, TransactionalDb } from '../connection.js';
 import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
+import { setSessionTitleIfEmpty } from './session-store.js';
 
 export class SessionNotFoundError extends Error {
   constructor(sessionId: string) {
@@ -16,10 +17,54 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+/** #362 — `requireActive` re-checked the state under the append's row lock
+ *  and the session was no longer `active` (retention or the host ended it
+ *  between the caller's read and the append). The caller answers 409. */
+export class SessionEndedError extends Error {
+  constructor(sessionId: string) {
+    super(`session has ended: ${sessionId}`);
+    this.name = 'SessionEndedError';
+  }
+}
+
+/** #362 — the host may replay unacknowledged events after a reconnect
+ *  (`apps/session-host/src/host.ts`), so the production append wrappers
+ *  re-check the retention marker under the same row lock. Content is gone;
+ *  the event is refused instead of repopulating a deleted session. Carries
+ *  the session id only — never a payload or title. */
+export class SessionContentDeletedError extends Error {
+  constructor(sessionId: string) {
+    super(`session content has been deleted: ${sessionId}`);
+    this.name = 'SessionContentDeletedError';
+  }
+}
+
 export interface AppendSessionEventResult {
   seq: number;
   /** True when `(session_id, host_event_id)` already existed. */
   duplicate: boolean;
+}
+
+/** #362 — append options. `requireActive` makes the `next_seq` bump succeed
+ *  only on an `active` session, so a user message can never commit after
+ *  retention ended and emptied the session (the expiry-vs-message race).
+ *  `requireContent` makes it succeed only while `content_deleted_at IS NULL`,
+ *  so a late host event (a replay after reconnect) can never repopulate a
+ *  content-deleted session. Both are opt-in HERE and default-on at the
+ *  production wrappers (`appendSessionEvent`, `appendSessionEventWithEffect`
+ *  and `appendSessionEventWithOutbox`); `appendSessionEventTo` itself stays
+ *  permissive because the permission store's own transactions call it and
+ *  content deletion removes their rows in the same transaction, so their
+ *  sweep never has a content-deleted candidate. */
+export interface AppendSessionOptions {
+  requireActive?: boolean;
+  requireContent?: boolean;
+}
+
+/** #362 — side writes that ride the same transaction as the new event row. */
+export interface SessionAppendEffects {
+  /** Write the session's title in the same transaction, only when empty. */
+  sessionTitle?: string;
 }
 
 interface SessionEventDbRow {
@@ -55,16 +100,42 @@ function toEvent(row: SessionEventDbRow): SessionEvent {
 export async function appendSessionEventTo(
   client: Queryable,
   draft: SessionEventDraft,
+  options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
+  const requireActive = options?.requireActive === true;
+  const requireContent = options?.requireContent === true;
+  const predicates = ['id = $1'];
+  if (requireActive) predicates.push("state = 'active'");
+  if (requireContent) predicates.push('content_deleted_at IS NULL');
   const bumped = await client.query<{ seq: string | number }>(
     `UPDATE sessions
         SET next_seq = next_seq + 1, last_event_at = now()
-      WHERE id = $1
+      WHERE ${predicates.join(' AND ')}
       RETURNING next_seq - 1 AS seq`,
     [draft.sessionId],
   );
   const assigned = bumped.rows[0];
   if (assigned === undefined) {
+    if (requireActive || requireContent) {
+      // The decision ladder: absent ⇒ not found; the message path's state
+      // guard fires before the retention guard, so a content-deleted session
+      // still answers 409 `session_ended`; otherwise the row left between the
+      // bump and this read.
+      const exists = await client.query<{ state: string; content_deleted_at: Date | null }>(
+        'SELECT state, content_deleted_at FROM sessions WHERE id = $1',
+        [draft.sessionId],
+      );
+      const current = exists.rows[0];
+      if (current === undefined) {
+        throw new SessionNotFoundError(draft.sessionId);
+      }
+      if (requireActive && current.state !== 'active') {
+        throw new SessionEndedError(draft.sessionId);
+      }
+      if (requireContent && current.content_deleted_at !== null) {
+        throw new SessionContentDeletedError(draft.sessionId);
+      }
+    }
     throw new SessionNotFoundError(draft.sessionId);
   }
   const inserted = await client.query<{ seq: string | number }>(
@@ -99,18 +170,24 @@ export async function appendSessionEventTo(
 /** The one transaction body. `afterInsert` runs only in the new-row branch,
  *  between the INSERT and the COMMIT — #355's prompt command and #356's
  *  permission row ride there so the event and its side row are atomic. The
- *  duplicate branch rolls the counter bump back and never calls it. */
+ *  duplicate branch rolls the counter bump back and never calls it.
+ *  `requireContent` defaults ON here (and in both other production
+ *  wrappers): a host replay after reconnect may not repopulate a
+ *  content-deleted session. The permission store's own transactions call
+ *  `appendSessionEventTo` directly and stay tolerant. */
 export async function appendSessionEventWithEffect(
   db: TransactionalDb,
   draft: SessionEventDraft,
   afterInsert?: (client: Queryable) => Promise<void>,
+  options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
+  const guarded: AppendSessionOptions = { requireContent: true, ...options };
   const client = await db.connect();
   let destroy = false;
   try {
     await client.query('BEGIN');
     try {
-      const appended = await appendSessionEventTo(client, draft);
+      const appended = await appendSessionEventTo(client, draft, guarded);
       if (!appended.duplicate) {
         await afterInsert?.(client);
         await client.query('COMMIT');
@@ -135,19 +212,33 @@ export async function appendSessionEvent(
   db: TransactionalDb,
   draft: SessionEventDraft,
 ): Promise<AppendSessionEventResult> {
-  return appendSessionEventWithEffect(db, draft);
+  return appendSessionEventWithEffect(db, draft, undefined, { requireContent: true });
 }
 
 /** #355 — the user message event and its prompt command commit in one
- *  transaction (exactly-once delivery starts at the durable write). */
+ *  transaction (exactly-once delivery starts at the durable write). #362's
+ *  title rides the same `afterInsert`, so a duplicate `hostEventId` (which
+ *  rolls the transaction back without running it) can never title a
+ *  session; the content guard is inherited from
+ *  `appendSessionEventWithEffect` (a late host replay is refused). */
 export async function appendSessionEventWithOutbox(
   db: TransactionalDb,
   draft: SessionEventDraft,
   outbox: EnqueueOutboxInput,
+  effects?: SessionAppendEffects,
+  options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
-  return appendSessionEventWithEffect(db, draft, async (client) => {
-    await enqueueOutbox(client, outbox);
-  });
+  return appendSessionEventWithEffect(
+    db,
+    draft,
+    async (client) => {
+      await enqueueOutbox(client, outbox);
+      if (effects?.sessionTitle !== undefined) {
+        await setSessionTitleIfEmpty(client, draft.sessionId, effects.sessionTitle);
+      }
+    },
+    options,
+  );
 }
 
 export async function listSessionEvents(

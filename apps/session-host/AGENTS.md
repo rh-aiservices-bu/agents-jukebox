@@ -35,7 +35,15 @@
   reads only the `openshell:resolve:env:` placeholder and sends it as the
   handshake bearer; never log an `authorization` value or any token.
 - The journal appends **before** a frame is sent and never drops an unacked
-  event: a full journal pauses the child's stdout instead.
+  event — the one exception is a console `revoked` frame (#362): the session
+  is terminal (the owner deleted its row, or a connect/replay found it
+  gone), so the host drops that session's journal events, forgets its state
+  and suppresses later events for that id. The channel stays open; every
+  other session is unaffected. A full journal pauses the child's stdout
+  instead.
+- A `revoked` frame is the only per-session terminal signal; the console also
+  sends it proactively when the owner deletes the session, so the host never
+  replays a deleted session after a reconnect (no 4413 reconnect loop).
 - Commands are at-least-once: the row id is recorded before execution and
   every executed command answers `command_ack`. A replayed id is acked, never
   re-executed.

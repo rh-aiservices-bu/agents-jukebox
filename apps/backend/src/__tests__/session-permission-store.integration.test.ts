@@ -19,6 +19,7 @@ import {
   createSession,
   decidePermissionRequest,
   deleteAgent,
+  deleteSessionContent,
   endSession,
   expireDuePermissionRequests,
   insertPermissionRequest,
@@ -406,6 +407,33 @@ describeWithDatabase('session permission store (integration, #356)', () => {
       await endSession(pool, sessionId);
       const expired = await expireDuePermissionRequests(pool, 100);
       expect(expired.map((item) => item.requestId)).toEqual([request.requestId]);
+    });
+  });
+
+  it('a content-deleted session leaves nothing for the sweep and writes nothing (#362 acceptance fix)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      const request = requestInput(sessionId, agentId, { timeoutS: 600 });
+      await insertPermissionRequest(pool, request);
+      await pool.query(
+        `UPDATE sessions
+            SET created_at = now() - interval '100 days',
+                last_event_at = now() - interval '100 days'
+          WHERE id = $1`,
+        [sessionId],
+      );
+      await deleteSessionContent(pool, sessionId, 90);
+      const rows = await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM session_permission_requests WHERE session_id = $1',
+        [sessionId],
+      );
+      expect(rows.rows[0]?.n).toBe(0);
+
+      // No candidate remains, so the sweep writes neither an `expired` event
+      // nor a deny command: content deletion and its permission rows committed
+      // together.
+      await expect(expireDuePermissionRequests(pool, 10)).resolves.toEqual([]);
+      expect(await listSessionEvents(pool, sessionId)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
     });
   });
 

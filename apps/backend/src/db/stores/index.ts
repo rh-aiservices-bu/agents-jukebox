@@ -21,14 +21,17 @@ export {
 } from './agent-credential-store.js';
 export {
   type AgentStatusRow,
+  clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
+  clearSessionTier,
   deleteForAgent,
   getAgentStatus,
   type PresenceReportInput,
   touchSeen,
   upsertManifest,
   upsertReported,
+  upsertSession,
 } from './agent-status-store.js';
 export {
   type AgentAccess,
@@ -129,17 +132,23 @@ export {
 } from './quotas-store.js';
 export {
   type AppendSessionEventResult,
+  type AppendSessionOptions,
   appendSessionEvent,
   appendSessionEventTo,
   appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   countSessionEvents,
   listSessionEvents,
+  type SessionAppendEffects,
+  SessionContentDeletedError,
+  SessionEndedError,
   SessionNotFoundError,
 } from './session-event-store.js';
 export {
+  type EnqueueOutboxForActiveSessionResult,
   type EnqueueOutboxInput,
   enqueueOutbox,
+  enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
   markOutboxDelivered,
   type OutboxRow,
@@ -160,11 +169,17 @@ export {
   bindHarnessSession,
   createSession,
   createSessionWithOutbox,
+  deleteSession,
   deleteSessionContent,
   endSession,
   getSessionForAgent,
+  listExpiredSessionIds,
   listSessionsForAgent,
+  SESSION_CONTENT_DELETE_CHUNK,
+  SESSION_RETENTION_LOCK_KEY,
   type SessionRow,
+  setSessionTitleIfEmpty,
+  tryAcquireSessionRetentionLock,
 } from './session-store.js';
 export {
   type CreateSharedProviderRowInput,

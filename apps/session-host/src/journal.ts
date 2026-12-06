@@ -167,6 +167,23 @@ export class Journal {
     this.rewrite(kept);
   }
 
+  /**
+   * #362 — the console revoked this session (the owner deleted it, or a
+   * connect/replay found its row gone). Drop every pending event for it so a
+   * reconnect can never replay it again; command ids stay (a replayed
+   * command is acked, never re-executed). A session with nothing pending is
+   * a no-op.
+   */
+  revoke(sessionId: string): void {
+    const kept = this.records.filter(
+      (record) => 'commandId' in record || record.sessionId !== sessionId,
+    );
+    if (kept.length === this.records.length) {
+      return;
+    }
+    this.rewrite(kept);
+  }
+
   /** Test seam: the records currently on disk. */
   recordsOnDisk(): readonly JournalRecord[] {
     return this.records;

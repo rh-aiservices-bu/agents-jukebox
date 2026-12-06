@@ -49,6 +49,12 @@ export interface SessionStreamDeps {
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
   bus: Pick<SessionBus, 'subscribe'>;
   revocation?: Pick<TermRevocation, 'registerStream'>;
+  /** #362 — the post-registration existence re-check. A delete can commit
+   *  after the route's lookup and before this stream reached `openStreams`;
+   *  the route's `closeSession` would then have missed it and the entry
+   *  would hold a heartbeat slot forever. Absent in fixtures that do not
+   *  exercise the race. */
+  sessionExists?: (agentId: string, sessionId: string) => Promise<boolean>;
   limits: SessionStreamLimits;
   log: Pick<FastifyBaseLogger, 'warn'>;
   /** Test seams only; production uses the module constants. */
@@ -71,6 +77,10 @@ export interface SessionStreams {
     input: OpenSessionStreamInput,
   ): Promise<{ ok: true } | { ok: false; status: 429; body: AgentErrorBody }>;
   closeAll(reason: 'shutdown'): void;
+  /** Owner delete (#362): close every open stream of ONE session with the
+   *  existing `revoked` frame and terminal FIN. Per-session by design — the
+   *  agent's other conversations stay open (never `closeAll`). */
+  closeSession(agentId: string, sessionId: string): void;
 }
 
 interface StreamEntry {
@@ -315,6 +325,35 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
         return { ok: true };
       }
 
+      // #362 — the route looked the session up before calling `open`, so a
+      // delete that committed in between found no entry for its
+      // `closeSession`. The entry is registered now; re-reading the row
+      // closes that window: a session already gone terminates here exactly
+      // like a revoke (frame + FIN + slot release), and a delete arriving
+      // after this read finds the entry in `openStreams`. A failed re-check
+      // fails closed: a transient read error is not proof of deletion, so no
+      // `revoked` frame, but the stream is released like a failed backlog
+      // (a kept entry could hold a deleted session's heartbeat slot until
+      // disconnect) and the client reconnects and re-checks.
+      if (deps.sessionExists !== undefined) {
+        let exists: boolean;
+        try {
+          exists = await deps.sessionExists(agentId, sessionId);
+        } catch (err) {
+          deps.log.warn(
+            { sessionId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session stream existence re-check failed',
+          );
+          destroy(entry);
+          return { ok: true };
+        }
+        if (entry.closed) return { ok: true };
+        if (!exists) {
+          close(entry, 'revoked');
+          return { ok: true };
+        }
+      }
+
       // Subscribe BEFORE the backlog: a live event that commits while the
       // backlog is read is buffered and flushed after it.
       entry.unsubscribe = deps.bus.subscribe(sessionId, (event) => {
@@ -359,6 +398,14 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
 
     closeAll(reason) {
       for (const entry of [...openStreams]) close(entry, reason);
+    },
+
+    closeSession(agentId, sessionId) {
+      for (const entry of [...openStreams]) {
+        if (entry.agentId === agentId && entry.sessionId === sessionId) {
+          close(entry, 'revoked');
+        }
+      }
     },
   };
 }

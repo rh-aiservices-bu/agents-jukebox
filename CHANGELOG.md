@@ -8,8 +8,123 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-06
+
+The Phase 5 session layer and chat interface: the in-sandbox session host
+with its dial-out channel, journal/replay and permission holds (M23), and
+the agent page's streamed chat with inline approvals, session list and
+history, and the session presence tier that follows the harness instead of
+the screen (M24).
+
 ### Added
 
+- feat(chat): session list, history switcher and content retention (#362,
+  M24) — the Chat view gains a session sidebar listing the agent's sessions
+  newest-first with an "Untitled session" fallback, an "Ended" label and the
+  last activity, plus a New session control; the selected session's id rides
+  the URL (`?session=<id>`, ids only), so selecting another switches the
+  conversation and a reload keeps it, while a link without the parameter
+  opens the newest session (an id that is not the agent's falls back to the
+  newest and rewrites the parameter; a valid id just outside the bounded
+  newest list is verified by id and kept).
+  An untitled session takes its title from its first accepted user message
+  (whitespace-collapsed, first 200 code points) in the same transaction, and
+  the sidebar refreshes once after that send so the title appears without a
+  reload. `sessions.retentionDays` (`SESSION_RETENTION_DAYS`, default 90,
+  `0` = keep everything) expires a session's conversation content hourly in
+  bounded batches: its events, queued commands and permission rows are
+  deleted in one transaction while the row and sequence counter stay and the
+  title is cleared; the delete re-checks the cutoff inside its transaction
+  (a message accepted after the candidate selection keeps the session fresh)
+  and excludes a failed id for the rest of the tick. The session lists as
+  ended with an empty history. One replica sweeps at a time; the log line
+  carries counts only. The list route blanks `title` for a non-owner
+  administrator (`title: ''`) and no admin content view exists (D1: admins
+  stay metadata-only). The agent's owner can delete a session
+  (`DELETE /api/agents/:id/sessions/:sid`, `204`): the row and its cascaded
+  content go, one `session.delete` audit line carries ids only, and open
+  streams for it get the `revoked` frame. The live stream re-checks the
+  session after it registers and releases its admission slot without a false
+  `revoked` frame if that read fails. The channel also sends the host a
+  per-session `revoked` frame, so it drops that session's unacknowledged
+  events and never replays them; a late event for a session whose row is
+  gone or whose content retention already deleted answers the same frame
+  (reason `session_not_found` / `session_deleted`) instead of closing the
+  channel, keeping the agent's other sessions live. A cancel re-checks the
+  session under its row lock with the outbox insert, so an expiry or owner
+  delete that wins the race answers `409 session_ended` / `404
+  session_not_found` and queues nothing. A session id is matched in its
+  stored form, so an upper-case spelling of a live session's id revokes that
+  same session with the canonical id in the host frame and the audit line.
+  Only the owner sees the Delete control, and a delete that completes after
+  another session was selected leaves the new selection's link alone. The
+  sidebar merges a stale list snapshot newest-first, so a new session's row
+  cannot vanish, two creates cannot flip order, and a deleted row cannot
+  come back.
+
+- chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
+  session host built from the final tree is pinned
+  (`images/ocbox/session-host.pin`,
+  `session-host:0.1.0-10@sha256:2198c7556292f12359e6d86c6431161778fa28d2d924694a18781b446cb867aa`)
+  and the default catalog row pins the rebuilt image
+  (`ocbox:1.19.3-15@sha256:0a7c6a0900d7e72a7bd8c3f60d32f9558728cea70f47798fe694b81f9a15f719`);
+  no behaviour beyond #438's streaming.
+- feat(presence): the session presence tier and the AgentPage Chat tab (#361,
+  M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
+  session channel writes it from stored `status` events (`blocked` +
+  `permission_requested` → kind `permission`), clears it on an
+  identity-checked close (a replaced socket never clears its successor) and
+  the console clears every row before `listen`; the resolver ranks it above
+  the OSC and manifest tiers and never ages it, so a long turn or a long
+  hold is not reported idle. The agent page gains a Chat tab (`Chat` from
+  #359) only for a harness whose enabled catalog row passes
+  `isChatDeclared`; it comes first and is the default tab for such an agent
+  (Terminal for every other), renders #359's view while the agent runs and a
+  status-matched start prompt otherwise, carries the decided note that chat
+  and terminal are separate processes sharing files but not the
+  conversation, and mounts the stream only while selected. The agent store
+  polls every 500 ms (was five seconds) so a status change is visible within
+  a second, and the session tier clears again if a write lands after its
+  channel has gone. The temporary `/agents/:id/chat` route is removed.
+  The OSC and manifest tiers keep their writers and stamps; the PG cases run in CI.
+
+- feat(chat): inline approvals in the conversation (#360, M24) —
+  `chat/ApprovalPrompt.tsx` renders a harness permission request with one
+  button per offered option (`allow_once`/`allow_session`/`deny`, no
+  fourth option or remember control), sends the choice once and waits for
+  the stream's `decided` event instead of rendering optimistically (a 409
+  shows the already-answered copy, a timeout renders as expired). Pending
+  network rules render in the same list
+  through the Configuration tab's own polled path (now
+  `lib/useNetworkRequests.ts`, shared with `NetworkRequestsList`): the
+  server-computed blocked/unsupported/unapprovable states gate Approve
+  exactly as on the tab, an admin-only ceiling is reflected from the
+  session flag; a pending API-origin proposal carries the Administration
+  advisory wording (upstream ai-openshell/openshell#6212); after a decision
+  one shared note distinguishes the two approvals — an advisor proposal is
+  approved and recorded but does not take effect (the proposed host stays
+  denied), while a denial draft on a ceiling-blocked host keeps the
+  Configuration tab's "rule is live now, the next apply closes it again"
+  advisory; and the empty-state copy never renders beside a pending
+  approval. `lib/sessionApi.ts` gains
+  `decidePermission`; the chat list takes the agent and session ids it
+  needs. A 409 `permission_already_decided` reconnects the event stream
+  from the last seq so the winner's `decided` event arrives, and a decided
+  request names the deciding user's username (subject fallback on
+  pre-existing events). Vitest only — live and both-theme rows belong to
+  the #363 gate.
+- feat(chat): the chat view streams a session and sends messages (#359, M24) —
+  `lib/sessionApi.ts` wraps the six session routes through `apiJson` with one
+  error mapper; `chat/useSessionStream.ts` follows the event stream from a
+  `seq` cursor (dedupe, `?after=` reconnect, 1 s→15 s backoff, five attempts,
+  manual reconnect) behind an injectable `EventSource` factory; the view folds
+  the seven shared event kinds into messages, in-place tool activity and an
+  approval placeholder (#360), renders agent Markdown through
+  `react-markdown`+`remark-gfm`+`rehype-sanitize` with raw HTML dropped and
+  safe links, and covers empty, connecting, waking and error states with a
+  keyboard- and screen-reader-usable composer. No message text enters browser
+  storage or the URL. Mounted only behind the temporary `/agents/:id/chat`
+  route until #361; Vitest only — browser rows are the verifier's.
 - docs(sessions): the M23 session layer is documented (#358, M23) — the
   architecture overview now carries the in-sandbox session host (ACP
   ownership, dial-out channel, journal and replay), the `sessions/` module
@@ -96,9 +211,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
   dispatcher; the session host's bearer is verified as `sha256` against
   `agent_channel_keys` (migration `021`) before the handshake, then hello
-  protocol 1, one live channel per agent (4414), foreign session/agent
-  (4413), 256 KiB frame and token-bucket caps (4411/4412), resume acks and
-  the at-least-once outbox flush. The `aj-channel-<agentId>` provider
+  protocol 1, one live channel per agent (4414), a foreign agent `hello`
+  (4413; a session this agent does not have answers a per-session `revoked`
+  frame, #362), 256 KiB frame and token-bucket caps (4411/4412), resume acks
+  and the at-least-once outbox flush. The `aj-channel-<agentId>` provider
   authorizes only the console host and port with `/agent-channel/**` for
   `SESSION_CHANNEL_BINARIES`, is minted on create, reused on start and
   rotated on recreate; only the hash is stored. The agent DELETE releases
@@ -307,6 +423,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   deployment known-limit note and `lessons.md` carry the split.
 
 ### Fixed
+
+- fix(session-host): stream assistant text as it arrives (#438, M24) — the
+  adapter coalesces ACP message chunks per console session and flushes at most
+  every 250 ms, holding back the trailing code point so every started message
+  ends with exactly one non-empty `final: true` slice; a tool call, a permission
+  ask, a message-id change and the turn end flush immediately, a failed prompt
+  or harness exit finalizes the held tail before its status/ended event, and a
+  chunk that arrives after the turn ended is dropped instead of reopening the
+  run; the 240 KiB payload bound still splits before the cap. The chat view now
+  shows a tool-free answer streaming in; no console, backend, shared or
+  frontend change.
 
 - fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
   `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
