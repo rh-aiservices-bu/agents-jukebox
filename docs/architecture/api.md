@@ -1103,6 +1103,30 @@ at the intent write); 429 `rate_limited` (10/60 s, #184; the
 only) and no live-runtime codes (a failed step is the projected `error`
 after the attempt bound).
 
+### `PUT /api/agents/:id/keep-running` (#374)
+
+Who: the agent's owner or an administrator (`loadAgentForUser(req, id,
+{ requireOwner: true })`; a shared user gets `403 agent_owner_required`, a
+stranger the usual `404 agent_not_found`). The owner's switch that suspends
+the idle stop for a bounded time (ADR-018 amendment 2026-12-06).
+
+Request JSON `KeepRunningRequest`: `{"minutes": <integer 0..10000>}` — `0`
+turns the switch off; a positive value is clamped to
+`quotas.maxKeepRunningMinutes`. A `0` cap forbids turning the switch on
+(`403 keep_running_forbidden`); `{"minutes": 0}` is always accepted.
+
+Success: 200 `KeepRunningResponse` — `{ keepRunningUntil: ISO | null,
+maxKeepRunningMinutes }`. The expiry is `now() + minutes` computed in the
+store's statement (one clock); an expired value behaves like `null` and is
+never nulled by a job. One `agent.keep-running` audit line
+(`{ agentId, minutes: <effective>, enabled }`) follows the commit. The
+switch is not a lifecycle intent: it does not wake the reconciler; the next
+idle sweep (≤ 30 s) reads it and moves the warning deadline.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403
+`agent_owner_required`; 404 `agent_not_found`; 400 `invalid_body` /
+`invalid_minutes`; 403 `keep_running_forbidden`; 500.
+
 ### `POST /api/agents/:id/recreate`
 
 Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
@@ -1868,7 +1892,7 @@ the admin surface.
 ### `GET /api/quotas` (#94, #143)
 
 Who: any session (the global gate only). The caller's own view of the
-per-user limits (#94/#143): the `quotas` singleton's three values plus the
+per-user limits (#94/#143/#374): the `quotas` singleton's six values plus the
 caller's own usage — one `listOwnedAgents` read, one `countKeptVolumes`
 read and one `lifecycleStates` projection (#372: the durable desired/
 observed state; a slot counts while the projection is `running`/`starting`
@@ -1878,7 +1902,10 @@ not release a physically running sandbox; see
 
 Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
 `maxAgentsPerUser`, `maxRunningAgentsPerUser`, `maxKeptVolumesPerUser`
-(`0 = no cap`), `ownedAgents` (rows the caller owns; shared agents never
+(`0 = no cap`), `idleStopMinutes` (chat; `0` disables),
+`idleStopTerminalMinutes` (terminal-only; `0` disables),
+`maxKeepRunningMinutes` (`0` forbids the owner switch), `ownedAgents` (rows
+the caller owns; shared agents never
 count), `runningAgents` (the caller's owned agents projected
 `running`/`starting`, plus any observed `running`/`starting` sandbox whose
 display is `error`) and `keptVolumes` (the caller's own
@@ -1893,16 +1920,20 @@ the reconciler's observation interval (ADR-018), not a separate poll.
 
 Who: administrator (`preHandler: app.requireAdmin`). Updates the `quotas`
 singleton (migration `009`, the `AGENT_MAX_PER_USER` supersession; migration
-`014` added `max_kept_volumes_per_user` — the env stays the seed/fallback
+`014` added `max_kept_volumes_per_user`; migration `028` added the idle
+periods and the keep-running cap — the env stays the seed/fallback
 while `updated_by IS NULL`, so an admin edit survives restarts and a later
 env change never clobbers it).
 
 Request JSON `UpdateQuotasRequest`: `maxAgentsPerUser`,
-`maxRunningAgentsPerUser` and/or `maxKeptVolumesPerUser`, each an integer
-0..10000 (`0 = no cap`; at least one field; unknown fields refused). A
-field-only PUT keeps the others (the partial-patch contract).
+`maxRunningAgentsPerUser`, `maxKeptVolumesPerUser`, `idleStopMinutes`,
+`idleStopTerminalMinutes` and/or `maxKeepRunningMinutes`, each an integer
+0..10000 (at least one field; unknown fields refused). The three period/cap
+fields are minutes: `0` disables the idle stop for that class, and a `0`
+keep-running cap forbids the switch. A field-only PUT keeps the others (the
+partial-patch contract).
 
-Success: 200 `QuotasSettings` (the three limits). The write stamps
+Success: 200 `QuotasSettings` (the six limits). The write stamps
 `updated_by` with the session's sub and moves `updated_at`; it takes effect
 immediately (the next create/start/keep-data delete reads the row — no
 restart, no `restartRequired`, which tracks `agent_config` writes only).
@@ -1910,7 +1941,9 @@ restart, no `restartRequired`, which tracks `agent_config` writes only).
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_max_agents_per_user` /
 `invalid_max_running_agents_per_user` /
-`invalid_max_kept_volumes_per_user`; 500.
+`invalid_max_kept_volumes_per_user` / `invalid_idle_stop_minutes` /
+`invalid_idle_stop_terminal_minutes` / `invalid_max_keep_running_minutes`;
+500.
 
 ### `GET /api/admin/kept-volumes` (#143)
 
@@ -2260,3 +2293,57 @@ projects like `stopping` and the resting one like `stopped`. `start` on
 a `suspended` sandbox calls `StartSandbox`, which discards the retained
 memory state — the console has no resume operation, and the alternative
 would have been a silent `error` with no gateway call.
+
+### Idle-stop projection (#374)
+
+Three additive, optional `AgentSummary` fields carry the idle rule
+(`StopReason` is a closed vocabulary):
+
+- `stopReason: 'idle' | null` — `'idle'` after a platform idle stop (any
+  user intent, a wake, a recreate or a delete clears it). The UI renders an
+  `off` agent with `'idle'` as **Sleeping** and the page copy
+  **"Sleeping — wakes on a message."**
+- `idleStopAt: ISO | null` — the warning deadline; present only while the
+  desired state is `running` (a stale deadline on a stopped row never rides
+  the wire) and recomputed by the sweep every 30 s.
+- `keepRunningUntil: ISO | null` — the owner switch's expiry; `null` = off.
+
+The detail, list and lifecycle responses carry them; create and the terminal
+ticket omit them (a fresh agent has no state row). A failed lifecycle read
+degrades a detail/list row to `status: 'error'` with no extras (200).
+
+#### The idle rule
+
+Idle stop is the reconciler's third path (ADR-018 amendment): every 30 s the
+loop evaluates the agents whose durable row is desired `running`, observed
+`running`, applied at the current generation and not at the attempt bound.
+The rule is on by default (chat 30 min, terminal-only 120 min — administrator
+settings; `0` disables a class). Web-only agents never stop.
+
+| Input | Source | Effect |
+|---|---|---|
+| class | one catalog read: chat when the row passes `isChatCatalogDeclared` and the channel is wired; terminal when it declares `terminal` and is not chat; else web | web = never |
+| period | `quotas.idleStopMinutes` (chat) / `idleStopTerminalMinutes` (terminal), shortened only by `agents.offering_idle_stop_minutes` | `min(admin, offering)`; an offering can never disable, extend or outlive policy |
+| idle evidence | chat: `agent_status.session_state = 'idle'`; terminal: the session tier first, else the reported tier, else the manifest tier — `idle` counts, `working`/`blocked` blocks, no aging; a null tier is not evidence | no evidence = no stop |
+| idle-since | `agent_status.last_activity_at`, max'd with the last terminal detach | a lower bound on the true idle age (late, never early) |
+| terminal attached | the in-process attachment registry (one console replica) | any socket = no stop |
+| pending permission | `session_permission_requests.state = 'requested'` | any = no stop |
+| queued prompt | `session_outbox` `kind = 'prompt'` with `delivered_at IS NULL` | any = no stop |
+| keep-running | `agents.keep_running_until > now()` | suppresses the stop until the expiry |
+| hold | `$HOME/.jukebox/idle-hold` in the sandbox, read by ONE bounded exec only when the deadline is due (`aj-hold`, 24 h cap; a missing/expired/unparsable value is no hold; a read failure defers) | suppresses the stop |
+
+The stop is the guarded system form of `setDesiredState`: under the `agents`
+row lock it re-checks the intent, the keep-running expiry, the queued
+prompt, the requested permission and the activity stamp, then writes
+`desired_state = 'stopped'`, `stop_reason = 'idle'`, clears `idle_stop_at`
+and zeroes the failure budget. Exactly one audit line follows a commit:
+`agent.stop` `{ agentId, status, reason: 'idle' }` with `actor: 'system'`
+(ADR-015 amendment). The normal lifecycle step stops the sandbox; the agent
+volume and session history are untouched, and the next message wakes the
+agent (#375).
+
+The warning deadline is `idleSince + period` while waiting, the keep-running
+expiry while the switch is on, the hold expiry while held, and `null`
+otherwise. The sweep cadence makes the wall-clock stop up to 30 s later than
+the deadline; the guard re-reads the activity stamp, so a warning that is up
+to 30 s stale cannot cause a stop during a just-started turn.

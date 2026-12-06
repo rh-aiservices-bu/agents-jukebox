@@ -20,6 +20,7 @@ import type {
   AgentSummary,
   Harness,
   HarnessCatalogEntry,
+  KeepRunningResponse,
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
@@ -72,6 +73,7 @@ import {
   callerFromRequest,
   HARNESS_DISABLED,
   INVALID_BODY,
+  KEEP_RUNNING_FORBIDDEN,
   KEPT_VOLUME_LIMIT_REACHED,
   type LoadAgentForUser,
   RATE_LIMIT_BODY,
@@ -109,6 +111,7 @@ import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
   parseDeleteData,
+  parseKeepRunningBody,
   parseListLimit,
   parseOwnerFilter,
   parseReplaceSharedProvidersBody,
@@ -393,8 +396,32 @@ function sendRuntimeError(
 // never a gateway call in the read path. Every call site passes the status it
 // already has (lifecycleStates for the list/cap, projectionOf for get/patch,
 // the intent writes' own projection for create/start/stop/recreate).
-function toAgentSummary(agent: Agent, role: AgentRole, status: AgentStatus): AgentSummary {
-  return { ...agent, status, role };
+// #374 — the idle-stop extras ride every projection-bearing response
+// (`stopReason`, the warning deadline and the keep-running expiry).
+type LifecycleExtras = Pick<
+  LifecycleState,
+  'desiredState' | 'stopReason' | 'idleStopAt' | 'keepRunningUntil'
+>;
+
+function toAgentSummary(
+  agent: Agent,
+  role: AgentRole,
+  status: AgentStatus,
+  extras?: LifecycleExtras,
+): AgentSummary {
+  return {
+    ...agent,
+    status,
+    role,
+    ...(extras === undefined
+      ? {}
+      : {
+          // A stale deadline on a stopped row can never ride the wire.
+          idleStopAt: extras.desiredState === 'running' ? extras.idleStopAt : null,
+          stopReason: extras.stopReason,
+          keepRunningUntil: extras.keepRunningUntil,
+        }),
+  };
 }
 
 function toAgentDetail(
@@ -402,23 +429,41 @@ function toAgentDetail(
   role: AgentRole,
   shares: AgentDetail['shares'],
   status: AgentStatus,
+  extras?: LifecycleExtras,
 ): AgentDetail {
-  return { ...toAgentSummary(agent, role, status), shares };
+  return { ...toAgentSummary(agent, role, status, extras), shares };
 }
 
-/** #372 — the durable projection for one agent; a failed read or a vanished
- *  row degrades to `error` and logs a warn — never a 5xx for a read that has
- *  an honest degraded answer (the `statusOfOrDegraded` shape). */
-async function projectionOfOrDegraded(
+/** #372/#374 — the durable projection plus the idle-stop extras for one
+ *  agent; a failed read or a vanished row degrades to `error` with no extras
+ *  and logs a warn — never a 5xx for a read that has an honest degraded
+ *  answer (the `statusOfOrDegraded` shape). */
+async function lifecycleOfOrDegraded(
   log: FastifyRequest['log'],
-  runtime: Pick<AgentRuntime, 'projectionOf'>,
+  runtime: Pick<AgentRuntime, 'lifecycleStateOf'>,
   agentId: string,
-): Promise<AgentStatus> {
+): Promise<{ status: AgentStatus; state: LifecycleExtras | undefined }> {
   try {
-    return (await runtime.projectionOf(agentId)) ?? 'error';
+    const state = await runtime.lifecycleStateOf(agentId);
+    return state === undefined
+      ? { status: 'error', state: undefined }
+      : { status: projectAgentStatus(state), state };
   } catch (err) {
-    log.warn({ agentId, err }, 'agent status: projection read failed; reporting error');
-    return 'error';
+    log.warn({ agentId, err }, 'agent status: lifecycle read failed; reporting error');
+    return { status: 'error', state: undefined };
+  }
+}
+
+/** #374 — the idle-stop extras for a lifecycle response: the intent's own
+ *  projection is the status; a failed extras read merely omits them. */
+async function lifecycleExtrasOf(
+  runtime: Pick<AgentRuntime, 'lifecycleStateOf'>,
+  agentId: string,
+): Promise<LifecycleExtras | undefined> {
+  try {
+    return await runtime.lifecycleStateOf(agentId);
+  } catch {
+    return undefined;
   }
 }
 
@@ -665,7 +710,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       agents: agents.map((agent) => {
         const status = statusOfAgent(agent);
         return {
-          ...toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole, status),
+          ...toAgentSummary(
+            agent,
+            agent.ownerSub === caller.sub ? 'owner' : otherRole,
+            status,
+            states?.get(agent.id),
+          ),
           ...(pendingCounts?.has(agent.id)
             ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
             : {}),
@@ -899,7 +949,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const status = await projectionOfOrDegraded(req.log, runtime, lookup.agent.id);
+      const { status, state: lifecycle } = await lifecycleOfOrDegraded(
+        req.log,
+        runtime,
+        lookup.agent.id,
+      );
       // #201 — one presence read for the detail view; a failed read omits
       // the field and keeps the 200 (the list route's degradation
       // pattern). The three-state wire contract: object = live presence,
@@ -945,7 +999,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           ? appPathFor(lookup.agent.id)
           : null;
       return reply.code(200).send({
-        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status),
+        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status, lifecycle),
         appPath: detailAppPath,
         ...(presence !== undefined ? { presence } : {}),
       });
@@ -1062,12 +1116,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (agent === undefined) {
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
-        const status = await projectionOfOrDegraded(req.log, runtime, agent.id);
+        const { status, state: lifecycle } = await lifecycleOfOrDegraded(
+          req.log,
+          runtime,
+          agent.id,
+        );
         auditWrite(req, AUDIT_EVENTS.agentUpdate, {
           agentId: agent.id,
           fields: Object.keys(v.value),
         });
-        return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
+        return reply
+          .code(200)
+          .send(toAgentDetail(agent, lookup.role, lookup.shares, status, lifecycle));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
           return reply.code(409).send(AGENT_NAME_TAKEN);
@@ -1745,7 +1805,17 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           return undefined;
         })) ?? lookup;
       auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
-      return reply.code(200).send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
+      return reply
+        .code(200)
+        .send(
+          toAgentDetail(
+            detail.agent,
+            lookup.role,
+            detail.shares,
+            status,
+            await lifecycleExtrasOf(runtime, req.params.id),
+          ),
+        );
     },
   );
 
@@ -1784,9 +1854,61 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           return undefined;
         })) ?? lookup;
       auditWrite(req, AUDIT_EVENTS.agentStop, { agentId: req.params.id, status });
-      return reply.code(200).send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
+      return reply
+        .code(200)
+        .send(
+          toAgentDetail(
+            detail.agent,
+            lookup.role,
+            detail.shares,
+            status,
+            await lifecycleExtrasOf(runtime, req.params.id),
+          ),
+        );
     },
   );
+
+  // 11b. Keep-running — owner / admin only (#374, D12). The owner switch
+  // that suspends the idle stop up to the admin cap: `minutes = 0` off, a
+  // positive value clamped to `quotas.maxKeepRunningMinutes`; a 0 cap
+  // forbids the switch outright (403). Shared users are refused by
+  // `requireOwner`; a stranger gets the usual 404. Registered only when the
+  // quotas dep is present (the #94 route convention; production always
+  // wires it).
+  if (quotas !== undefined) {
+    const quotasStore = quotas;
+    app.put<{ Params: { id: string }; Body: unknown }>(
+      '/api/agents/:id/keep-running',
+      { errorHandler: agentRouteErrorHandler },
+      async (req, reply) => {
+        const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+        if (!lookup.ok) {
+          return reply.code(lookup.status).send(lookup.body);
+        }
+        const v = parseKeepRunningBody(req.body);
+        if (!v.ok) {
+          return reply.code(400).send(v.body);
+        }
+        const quotasRow = await quotasStore.getQuotas();
+        const cap = quotasRow.maxKeepRunningMinutes;
+        if (v.value.minutes > 0 && cap === 0) {
+          return reply.code(403).send(KEEP_RUNNING_FORBIDDEN);
+        }
+        const effective = v.value.minutes > 0 ? Math.min(v.value.minutes, cap) : 0;
+        const keepRunningUntil = await runtime.requestKeepRunning(lookup.agent, effective);
+        if (keepRunningUntil === undefined) {
+          return reply.code(404).send(AGENT_NOT_FOUND);
+        }
+        auditWrite(req, AUDIT_EVENTS.agentKeepRunning, {
+          agentId: lookup.agent.id,
+          minutes: effective,
+          enabled: effective > 0,
+        });
+        const body: KeepRunningResponse = { keepRunningUntil, maxKeepRunningMinutes: cap };
+        return reply.code(200).send(body);
+      },
+    );
+  }
 
   // 12. Recreate — owner / admin / shared (Q4-A: requireOwner: false). The
   // route bumps the agent's generation atomically with the running intent
@@ -1850,7 +1972,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       });
       return reply
         .code(200)
-        .send(toAgentDetail(result.agent, lookup.role, lookup.shares, result.status));
+        .send(
+          toAgentDetail(
+            result.agent,
+            lookup.role,
+            lookup.shares,
+            result.status,
+            await lifecycleExtrasOf(runtime, req.params.id),
+          ),
+        );
     },
   );
 

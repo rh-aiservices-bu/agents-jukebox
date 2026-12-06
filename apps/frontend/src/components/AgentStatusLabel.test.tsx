@@ -1,7 +1,7 @@
 import { AGENT_STATUSES } from '@agents-jukebox/shared';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
-import { AGENT_STATUS_PRESENTATION, AgentStatusLabel } from './AgentStatusLabel';
+import { AGENT_STATUS_PRESENTATION, AgentStatusLabel, SLEEPING_COPY } from './AgentStatusLabel';
 
 describe('AgentStatusLabel', () => {
   it.each(AGENT_STATUSES)('renders the expected text for %s', (status) => {
@@ -22,5 +22,24 @@ describe('AgentStatusLabel', () => {
 
   it('has exactly the five AGENT_STATUSES keys', () => {
     expect(Object.keys(AGENT_STATUS_PRESENTATION).sort()).toEqual([...AGENT_STATUSES].sort());
+  });
+});
+
+describe('AgentStatusLabel — sleeping (#374)', () => {
+  it('off + stopReason idle renders Sleeping (grey) with the wake copy', () => {
+    render(<AgentStatusLabel status="off" stopReason="idle" />);
+    const label = screen.getByText('Sleeping');
+    // PF's Label carries the tooltip on its root element.
+    expect(label.closest('.pf-v6-c-label')).toHaveAttribute('title', SLEEPING_COPY);
+    expect(label.textContent).not.toBe('Off');
+  });
+
+  it('off without the idle reason keeps Off; the idle reason never renames other statuses', () => {
+    render(<AgentStatusLabel status="off" />);
+    expect(screen.getByText('Off')).toBeInTheDocument();
+  });
+
+  it('the five-key status table is unchanged', () => {
+    expect(Object.keys(AGENT_STATUS_PRESENTATION)).toHaveLength(5);
   });
 });

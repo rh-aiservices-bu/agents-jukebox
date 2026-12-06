@@ -218,3 +218,21 @@ events on the same routes). The actor is the sender, bound on the request by
 the auth gate; the wake's `LifecycleActor` names the same principal and the
 store persists nothing from it. Names, ids, counts, booleans and outcomes
 only — never the message text (invariant 3).
+
+## Amendment (2026-12-06, #374 — the system actor)
+
+A request-less, platform-initiated mutation writes one line shaped like every
+audit line, with the actor written explicitly: `auditSystem(log, event,
+fields)` emits `{ ...fields, actor: 'system', audit: true, event }`. `actor`
+is written last and is the only value; an event field named `actor` cannot
+shadow it. The actor literal is **`system`** (the #374 Spec's open question
+is closed here); the event's own fields carry the reason.
+
+The first and only emitter in this item is the idle stop's `agent.stop`
+`{ agentId, status, reason: 'idle' }`, written after the guarded intent
+commits, once per commit — the reconciler's observations, retries and failed
+guarded writes emit nothing (the #372 amendment stands for everything else).
+`agent.stop` therefore has the route's line and this documented non-route
+line, like `session.permission`; the route↔event coverage bijection is
+unchanged. Names, ids, codes and outcomes only (invariant 3); no conversation
+content (invariant 9).

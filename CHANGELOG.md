@@ -72,6 +72,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   keeps `agent_not_running`; the message route no longer returns it, and no
   `setup_incomplete` check ships in this milestone. Migration-free.
 
+- feat(lifecycle): idle stop (#374, M26) — agents now sleep when idle and
+  wake on a message. Every 30 s the reconciler sweeps the running agents and
+  stops one whose class period elapsed with no evidence of work: chat agents
+  (chat-declared harness with the channel wired) after 30 minutes, terminal
+  agents after 120 minutes — both administrator settings in Quotas, on by
+  default after upgrade, `0` disables a class, and a per-agent offering
+  default can only shorten the period. Web-only agents never stop. The stop
+  is a guarded system intent (re-checked under the agents row lock against
+  the keep-running switch, a queued prompt, a pending permission and the
+  activity stamp), writes exactly one `agent.stop` audit line with
+  `reason: 'idle'` and `actor: 'system'`, and leaves the agent volume and
+  session history untouched. The API projects `stopReason: 'idle'`,
+  `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a
+  message" and a "Sleeps at …" warning, and the owner can pause the stop with
+  a keep-running switch clamped to an administrator cap (`0` forbids it).
+  The ocbox image ships `aj-hold` (the agent-side hold file, 24 h cap; the
+  image pin and deploy ride #377). Migration 028 adds the nullable/durable
+  columns and the three admin defaults.
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host

@@ -133,6 +133,14 @@ export const AGENTS_LIST_MAX = 500;
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
+  // #374 — the idle-stop projection. All optional/additive so old fixtures
+  // and call sites compile: `stopReason` = `'idle'` after a platform idle
+  // stop (the UI word is "Sleeping"); `idleStopAt` = the warning deadline
+  // (only while the desired state is `running`); `keepRunningUntil` = the
+  // owner switch's expiry (absent = off).
+  stopReason?: 'idle' | null;
+  idleStopAt?: string | null;
+  keepRunningUntil?: string | null;
   // #111 — pending network requests badge count. Optional: absent = no
   // badge (the counts dep is not wired or the read failed).
   pendingNetworkRequests?: number;
@@ -162,6 +170,22 @@ export interface AgentListResponse {
 
 export interface AgentDetail extends AgentSummary {
   shares: AgentShare[];
+}
+
+// #374 — `PUT /api/agents/:id/keep-running` (owner/admin): `0` turns the
+// switch off; a positive value is clamped to `maxKeepRunningMinutes`.
+export interface KeepRunningRequest {
+  minutes: number;
+}
+
+export interface KeepRunningResponse {
+  keepRunningUntil: string | null; // ISO; null = off
+  maxKeepRunningMinutes: number; // 0 = forbidden (the write answers 403)
+}
+
+/** `PUT` — the owner keep-running switch. */
+export function agentKeepRunningPath(agentId: string): string {
+  return `/api/agents/${encodeURIComponent(agentId)}/keep-running`;
 }
 
 /** #143 — one PVC kept by `DELETE /api/agents/:id?deleteData=false`. No

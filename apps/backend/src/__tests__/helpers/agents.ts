@@ -950,6 +950,9 @@ export function lifecycleStateFor(
         attempts: 0,
         lastError: null,
         channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
       };
     case 'starting':
       return {
@@ -961,6 +964,9 @@ export function lifecycleStateFor(
         attempts: 0,
         lastError: null,
         channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
       };
     case 'stopping':
       return {
@@ -972,6 +978,9 @@ export function lifecycleStateFor(
         attempts: 0,
         lastError: null,
         channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
       };
     case 'error':
       return {
@@ -983,6 +992,9 @@ export function lifecycleStateFor(
         attempts: 0,
         lastError: null,
         channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
       };
     case 'off':
       return {
@@ -994,6 +1006,9 @@ export function lifecycleStateFor(
         attempts: 0,
         lastError: null,
         channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
       };
   }
 }
@@ -1057,6 +1072,13 @@ export function createFakeAgentRuntime(opts?: {
   // shape `mapError` (`runtime.ts`) produces for a real gateway error.
   failCause?: unknown;
   recreateAgent?: Agent;
+  // #374 — the idle reads and the keep-running switch.
+  idleClass?: 'chat' | 'terminal' | 'web';
+  idleClassThrows?: boolean;
+  readIdleHold?: Date;
+  readIdleHoldThrows?: boolean;
+  requestKeepRunningUndefined?: boolean;
+  keepRunningUntilIso?: string | null;
 }): AgentRuntime & {
   calls: Array<{
     op:
@@ -1075,13 +1097,19 @@ export function createFakeAgentRuntime(opts?: {
       | 'stop'
       | 'recreate'
       | 'remove'
-      | 'applyNetworkPolicy';
+      | 'applyNetworkPolicy'
+      | 'idleClass'
+      | 'readIdleHold'
+      | 'lifecycleStateOf'
+      | 'requestKeepRunning';
     agentId?: string;
     // #86 — the composed rules the PUT live apply pushed (so a test can
     // pin them, not only the call's occurrence).
     rules?: readonly NetworkPolicyRule[];
     // #372 — the state a DELETE's failure path restored.
     state?: LifecycleState;
+    // #374 — the keep-running write's effective minutes.
+    minutes?: number;
   }>;
   // #94 — late statusMap injection for the usage/count tests.
   setStatusMap(next: Map<string, SandboxSummary>): void;
@@ -1105,10 +1133,15 @@ export function createFakeAgentRuntime(opts?: {
       | 'stop'
       | 'recreate'
       | 'remove'
-      | 'applyNetworkPolicy';
+      | 'applyNetworkPolicy'
+      | 'idleClass'
+      | 'readIdleHold'
+      | 'lifecycleStateOf'
+      | 'requestKeepRunning';
     agentId?: string;
     rules?: readonly NetworkPolicyRule[];
     state?: LifecycleState;
+    minutes?: number;
   }> = [];
   // #94 — the CURRENT projection map, held locally so late injection works
   // even when the fake was built without opts.
@@ -1261,6 +1294,38 @@ export function createFakeAgentRuntime(opts?: {
     },
     async ensureSessionHost() {
       return true;
+    },
+    // #374 — the idle class / hold reads and the keep-running switch.
+    async idleClass() {
+      calls.push({ op: 'idleClass' });
+      if (opts?.idleClassThrows === true) {
+        throw new Error('fake idleClass failure');
+      }
+      return opts?.idleClass ?? 'chat';
+    },
+    async readIdleHold(agentId) {
+      calls.push({ op: 'readIdleHold', agentId });
+      if (opts?.readIdleHoldThrows === true) {
+        throw new Error('fake readIdleHold failure');
+      }
+      return opts?.readIdleHold;
+    },
+    async lifecycleStateOf(agentId) {
+      calls.push({ op: 'lifecycleStateOf', agentId });
+      if (opts?.projectionThrows === true) {
+        throw new Error('fake lifecycleStateOf failure');
+      }
+      return stateFor(agentId);
+    },
+    async requestKeepRunning(agent, minutes) {
+      calls.push({ op: 'requestKeepRunning', agentId: agent.id, minutes });
+      if (opts?.requestKeepRunningUndefined === true) {
+        return undefined;
+      }
+      if (minutes === 0) {
+        return null;
+      }
+      return opts?.keepRunningUntilIso ?? '2026-01-01T01:00:00.000Z';
     },
   };
   return runtime;

@@ -150,3 +150,213 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
     }
   });
 });
+
+// #374 — the guarded system stop (#374, M26 26.3; ADR-018 amendment). The
+// sweep's evidence is read-only; the intent's commit re-checks the volatile
+// conditions under the agents row lock, so one writer commits across
+// sweeps/replicas and a moved row writes nothing.
+describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
+  const IDLE_SINCE = new Date(Date.now() - 60_000);
+  const SYSTEM = { type: 'system', reason: 'idle' } as const;
+  const GUARD = { idleSince: IDLE_SINCE };
+
+  async function runningQuiet(pool: Pool, agentId: string): Promise<void> {
+    const store = bindAgentRuntimeStore(pool);
+    await store.setDesiredState(agentId, 'running', ACTOR);
+    await pool.query(
+      `UPDATE agent_runtime SET observed_state = 'running', applied_generation = 1,
+              attempts = 2, next_attempt_at = now()
+        WHERE agent_id = $1`,
+      [agentId],
+    );
+    await pool.query(
+      `INSERT INTO agent_status (agent_id, session_state, seen_at, last_activity_at)
+       VALUES ($1, 'idle', now(), $2)`,
+      [agentId, IDLE_SINCE],
+    );
+  }
+
+  async function sessionRow(pool: Pool, agentId: string): Promise<string> {
+    const sessionId = randomUUID();
+    await pool.query('INSERT INTO sessions (id, agent_id, created_by) VALUES ($1, $2, $3)', [
+      sessionId,
+      agentId,
+      'alice',
+    ]);
+    return sessionId;
+  }
+
+  it('commits with a quiet row: desired stopped, stop_reason idle, deadline cleared, budget reset', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      // A warning deadline the stop must clear.
+      await pool.query('UPDATE agent_runtime SET idle_stop_at = now() WHERE agent_id = $1', [
+        agentId,
+      ]);
+      const store = bindAgentRuntimeStore(pool);
+      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      expect(result?.committed).toBe(true);
+      expect(result?.stopReason).toBe('idle');
+      expect(result?.idleStopAt).toBeNull();
+      expect(await desiredState(pool, agentId)).toBe('stopped');
+      const row = await runtimeRow(pool, agentId);
+      expect(row?.stop_reason).toBe('idle');
+      expect(row?.idle_stop_at).toBeNull();
+      expect(row?.attempts).toBe(0);
+      expect(new Date(row?.next_attempt_at as string).getTime()).toBeLessThanOrEqual(Date.now());
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('aborts (committed false, nothing written) when the row moved', async () => {
+    for (const condition of [
+      'undelivered prompt',
+      'requested permission',
+      'newer activity',
+      'future keep-running',
+      'already stopped',
+    ] as const) {
+      const { s, pool, agentId } = await setup();
+      try {
+        await runningQuiet(pool, agentId);
+        if (condition === 'undelivered prompt') {
+          const sessionId = await sessionRow(pool, agentId);
+          await pool.query(
+            `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by)
+             VALUES ($1, $2, $3, 'prompt', '{}'::jsonb, 'alice')`,
+            [randomUUID(), agentId, sessionId],
+          );
+        } else if (condition === 'requested permission') {
+          const sessionId = await sessionRow(pool, agentId);
+          await pool.query(
+            `INSERT INTO session_permission_requests
+               (session_id, request_id, agent_id, options, expires_at)
+             VALUES ($1, 'r1', $2, '{allow_once}'::text[], now() + interval '5 minutes')`,
+            [sessionId, agentId],
+          );
+        } else if (condition === 'newer activity') {
+          await pool.query('UPDATE agent_status SET last_activity_at = $2 WHERE agent_id = $1', [
+            agentId,
+            new Date(),
+          ]);
+        } else if (condition === 'future keep-running') {
+          await pool.query(
+            "UPDATE agents SET keep_running_until = now() + interval '10 minutes' WHERE id = $1",
+            [agentId],
+          );
+        } else {
+          await pool.query("UPDATE agents SET desired_state = 'stopped' WHERE id = $1", [agentId]);
+        }
+        const store = bindAgentRuntimeStore(pool);
+        const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+        expect(result?.committed, condition).toBe(false);
+        if (condition !== 'already stopped') {
+          expect(await desiredState(pool, agentId), condition).toBe('running');
+        }
+        const row = await runtimeRow(pool, agentId);
+        expect(row?.stop_reason, condition).toBeNull();
+        expect(row?.idle_stop_at, condition).toBeNull();
+      } finally {
+        await s.drop();
+      }
+    }
+  });
+
+  it('a vanished row answers undefined', async () => {
+    const { s, pool } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await expect(
+        store.setDesiredState(randomUUID(), 'stopped', SYSTEM, GUARD),
+      ).resolves.toBeUndefined();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('two concurrent guarded writes commit exactly once', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const results = await Promise.all([
+        store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD),
+        store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD),
+      ]);
+      expect(results.filter((state) => state?.committed === true)).toHaveLength(1);
+      expect(results.filter((state) => state?.committed === false)).toHaveLength(1);
+      const count = await pool.query<{ n: string }>(
+        "SELECT count(*)::text AS n FROM agent_runtime WHERE agent_id = $1 AND stop_reason = 'idle'",
+        [agentId],
+      );
+      expect(count.rows[0]?.n).toBe('1');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('every user intent clears stop_reason; a wake and a recreate clear it too', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await runningQuiet(pool, agentId);
+      await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      const slept = await store.get(agentId);
+      expect(slept?.stopReason).toBe('idle');
+
+      await store.setDesiredState(agentId, 'stopped', ACTOR);
+      expect((await store.get(agentId))?.stopReason).toBeNull();
+
+      // A wake clears a fresh idle reason.
+      await runningQuiet(pool, agentId);
+      await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      expect((await store.get(agentId))?.stopReason).toBe('idle');
+      await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
+      expect((await store.get(agentId))?.stopReason).toBeNull();
+
+      // A recreate clears it as well.
+      await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      await store.requestRecreate(agentId, ACTOR);
+      expect((await store.get(agentId))?.stopReason).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('the upgrade seed inserts a NULL stop_reason', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.seed([{ agentId, observedState: 'off', desiredState: 'stopped' }]);
+      const row = await runtimeRow(pool, agentId);
+      expect(row?.stop_reason).toBeNull();
+      expect(row?.idle_stop_at).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('setKeepRunningUntil sets a future expiry, clears with 0, and a past value never blocks', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      const future = await store.setKeepRunningUntil(agentId, 60);
+      expect(future).not.toBeNull();
+      expect(new Date(future as string).getTime()).toBeGreaterThan(Date.now());
+      await expect(store.setKeepRunningUntil(agentId, 0)).resolves.toBeNull();
+      await expect(store.setKeepRunningUntil(randomUUID(), 60)).resolves.toBeUndefined();
+
+      await runningQuiet(pool, agentId);
+      await pool.query(
+        "UPDATE agents SET keep_running_until = now() - interval '1 minute' WHERE id = $1",
+        [agentId],
+      );
+      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      expect(result?.committed).toBe(true);
+    } finally {
+      await s.drop();
+    }
+  });
+});

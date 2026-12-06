@@ -21,6 +21,7 @@ import type {
   NetworkPolicyRule,
 } from '@agents-jukebox/shared';
 import {
+  agentSandboxName,
   channelUrlFor,
   isChatCatalogDeclared,
   isExposureDeclared,
@@ -203,6 +204,9 @@ export const DEFAULT_LIFECYCLE_STATE: LifecycleState = {
   attempts: 0,
   lastError: null,
   channelState: null,
+  stopReason: null,
+  idleStopAt: null,
+  keepRunningUntil: null,
 };
 
 /** #94/#372 — does this row occupy a running slot? A slot is occupied while
@@ -626,6 +630,16 @@ export interface AgentRuntime {
   // at create, so a later catalog edit must not start a host in a sandbox
   // that lacks it).
   chatCapable(agent: Agent): Promise<boolean>;
+  // #374 — the idle class: one catalog read, cached per sweep by the caller.
+  idleClass(harness: Harness): Promise<AgentIdleClass>;
+  // #374 — ONE bounded read of the agent-side hold; undefined = no hold.
+  readIdleHold(agentId: string): Promise<Date | undefined>;
+  // #374 — the whole durable state for the detail/list projection extras.
+  lifecycleStateOf(agentId: string): Promise<LifecycleState | undefined>;
+  // #374 — the owner keep-running switch's store write (the route calls
+  // this; the runtime never calls the gateway for it). undefined = no agent
+  // row.
+  requestKeepRunning(agent: Agent, minutes: number): Promise<string | null | undefined>;
   // #373 — ONE bounded ensure-running exec in a running sandbox (see the
   // implementation comment). true = exit 0, false = the sandbox is gone,
   // throws AgentRuntimeError on any other failure.
@@ -658,6 +672,19 @@ export interface AgentRuntime {
   // AgentRuntimeError('agent_runtime_failed') on a gateway failure.
   applyNetworkPolicy(agent: Agent, rules: readonly NetworkPolicyRule[]): Promise<void>;
 }
+
+// #374 — the idle class (D3): `chat`/`terminal` may stop, `web` never does.
+export type AgentIdleClass = 'chat' | 'terminal' | 'web';
+
+// #374 — the agent-side hold (`aj-hold` in the ocbox image). ONE fixed
+// literal: no catalog/agent/user value is ever interpolated (the
+// SESSION_HOST_START_SCRIPT discipline). The file is one epoch-seconds line;
+// the console reads it only when the deadline is due.
+const IDLE_HOLD_READ_SCRIPT = 'cat "$HOME/.jukebox/idle-hold" 2>/dev/null || true';
+const IDLE_HOLD_EXEC_TIMEOUT_MS = 5_000;
+/** A hand-written far-future file cannot hold: > 24 h ahead is no hold. */
+export const IDLE_HOLD_MAX_MS = 24 * 60 * 60 * 1000;
+const IDLE_HOLD_OUTPUT_MAX_BYTES = 32;
 
 // --- #354: session host start ------------------------------------------------
 
@@ -692,7 +719,14 @@ export function createAgentRuntime(deps: {
   // intent through these methods; the reconciler's lease lives beside it.
   runtimeStore: Pick<
     AgentRuntimeStore,
-    'get' | 'list' | 'setDesiredState' | 'ensureRunning' | 'requestRecreate' | 'discard' | 'restore'
+    | 'get'
+    | 'list'
+    | 'setDesiredState'
+    | 'setKeepRunningUntil'
+    | 'ensureRunning'
+    | 'requestRecreate'
+    | 'discard'
+    | 'restore'
   >;
   // #372 — the loop's wake signal, late-bound in index.ts (the #148
   // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
@@ -857,6 +891,78 @@ export function createAgentRuntime(deps: {
     }
     const row = await getHarness(agent.harness);
     return row !== undefined && isChatCatalogDeclared(row);
+  }
+
+  // #374 — the idle class (D3). A missing catalog row, an unknown interface
+  // list or a chat-declared row without the channel dep degrades to `web`
+  // (never stop). One catalog read per harness; the sweeper caches it.
+  async function idleClass(harness: Harness): Promise<AgentIdleClass> {
+    const row = await getHarness(harness);
+    if (row === undefined) {
+      return 'web';
+    }
+    if (channel !== undefined && isChatCatalogDeclared(row)) {
+      return 'chat';
+    }
+    return row.interfaces.includes('terminal') ? 'terminal' : 'web';
+  }
+
+  // #374 — ONE bounded read of the agent-side hold (`$HOME/.jukebox/idle-hold`,
+  // one epoch-seconds line, written by `aj-hold`). The caller reads only when
+  // the deadline is due. Exit != 0, empty, unparsable, past or more than
+  // IDLE_HOLD_MAX_MS ahead => no hold. A vanished sandbox => no hold; any
+  // other failure throws a mapped AgentRuntimeError (the sweep defers — the
+  // read fails closed for the stop). The value is never logged (invariant 9).
+  async function readIdleHold(agentId: string): Promise<Date | undefined> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IDLE_HOLD_EXEC_TIMEOUT_MS);
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let exitCode: number | null = null;
+    try {
+      for await (const event of gateway.execStream(
+        agentSandboxName(agentId),
+        ['sh', '-c', IDLE_HOLD_READ_SCRIPT],
+        { signal: controller.signal },
+      )) {
+        if ('type' in event) {
+          exitCode = event.exitCode;
+          continue;
+        }
+        if (event.stream !== 'stdout' || bytes >= IDLE_HOLD_OUTPUT_MAX_BYTES) {
+          continue;
+        }
+        const room = IDLE_HOLD_OUTPUT_MAX_BYTES - bytes;
+        const chunk = event.data.length > room ? event.data.subarray(0, room) : event.data;
+        chunks.push(chunk);
+        bytes += chunk.length;
+      }
+    } catch (err) {
+      if (errorCode(err) === 'not_found') {
+        return undefined;
+      }
+      throw mapError(err);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (exitCode !== 0) {
+      return undefined;
+    }
+    const text = Buffer.concat(chunks, bytes).toString('utf8').trim();
+    if (!/^[0-9]{1,12}$/.test(text)) {
+      return undefined;
+    }
+    const untilMs = Number.parseInt(text, 10) * 1000;
+    const now = Date.now();
+    if (untilMs <= now) {
+      return undefined;
+    }
+    if (untilMs - now > IDLE_HOLD_MAX_MS) {
+      // Code only — never the value or the file content.
+      warn(`idle stop: invalid hold for agent ${agentId} (idle_hold_invalid)`);
+      return undefined;
+    }
+    return new Date(untilMs);
   }
 
   // #372 — the reconciler's lease serializes lifecycle across replicas; no
@@ -1600,6 +1706,10 @@ export function createAgentRuntime(deps: {
     },
     lifecycleStates: (agentIds) => runtimeStore.list(agentIds),
     chatCapable,
+    idleClass,
+    readIdleHold,
+    lifecycleStateOf: (agentId) => runtimeStore.get(agentId),
+    requestKeepRunning: (agent, minutes) => runtimeStore.setKeepRunningUntil(agent.id, minutes),
     ensureSessionHost,
     requestStart,
     requestWake,

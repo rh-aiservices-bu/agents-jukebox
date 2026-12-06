@@ -139,6 +139,7 @@ interface Harness {
   }>;
   stats: { claims: number };
   events: string[];
+  readonly idleSweeps: number;
   renewCount(): number;
   control: {
     renewResult: (() => boolean) | undefined;
@@ -153,6 +154,8 @@ interface Harness {
     chatCapableError: unknown;
     ensureResult: 'ok' | 'failed' | 'absent';
     ensureError: unknown;
+    // #374 — the idle sweep's failure injection.
+    idleError: unknown;
   };
   due(agentId: string): void;
   setDesiredState(agentId: string, desired: 'running' | 'stopped'): void;
@@ -160,7 +163,11 @@ interface Harness {
   setChannel(agentId: string, connected: boolean): void;
   bumpGeneration(agentId: string): void;
   addAgent(agent: Agent): void;
-  newLoop(opts?: { channelGraceMs?: number; channelRecheckMs?: number }): ReconcileLoop;
+  newLoop(opts?: {
+    channelGraceMs?: number;
+    channelRecheckMs?: number;
+    idleIntervalMs?: number;
+  }): ReconcileLoop;
   setPhase(agentId: string, phase: SandboxSummary['phase'] | 'absent'): void;
   projectionOf(agentId: string): AgentStatus;
 }
@@ -188,6 +195,7 @@ function makeHarness(opts?: {
   const connected = new Set<string>();
   let renewCalls = 0;
   let chatCapableCalls = 0;
+  let idleSweeps = 0;
   const seedState = { marked: false };
   const control: Harness['control'] = {
     renewResult: undefined,
@@ -202,6 +210,7 @@ function makeHarness(opts?: {
     chatCapableError: undefined,
     ensureResult: 'ok',
     ensureError: undefined,
+    idleError: undefined,
   };
 
   const log: ReconcileLogger = {
@@ -224,6 +233,7 @@ function makeHarness(opts?: {
     seed: vi.fn(async (seedRows) => {
       seedCalls.push(seedRows);
       let inserted = 0;
+      events.push('seed');
       for (const seedRow of seedRows) {
         const agent = agents.get(seedRow.agentId);
         if (agent === undefined || rows.has(seedRow.agentId)) {
@@ -333,6 +343,7 @@ function makeHarness(opts?: {
       stats.claims += 1;
       const holder = claimOpts.holder;
       const ttlMs = claimOpts.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
+      events.push('claim');
       const now = Date.now();
       const claimed: ClaimedRuntime[] = [];
       for (const [agentId, row] of rows) {
@@ -421,6 +432,7 @@ function makeHarness(opts?: {
   const buildLoop = (loopOpts?: {
     channelGraceMs?: number;
     channelRecheckMs?: number;
+    idleIntervalMs?: number;
   }): ReconcileLoop =>
     createReconcileLoop({
       db,
@@ -430,6 +442,19 @@ function makeHarness(opts?: {
       channels: {
         connectedSince: (agentId: string) => (connected.has(agentId) ? Date.now() : undefined),
       },
+      idle: {
+        sweep: async () => {
+          idleSweeps += 1;
+          events.push('idle');
+          if (control.idleError !== undefined) {
+            throw control.idleError;
+          }
+          return { candidates: 0, stopped: 0, waiting: 0, held: 0, cleared: 0, failed: 0 };
+        },
+      },
+      ...(loopOpts?.idleIntervalMs !== undefined
+        ? { idleIntervalMs: loopOpts.idleIntervalMs }
+        : {}),
       log,
       lease,
       holder: 'test-holder',
@@ -458,6 +483,9 @@ function makeHarness(opts?: {
     finishCalls,
     stats,
     events,
+    get idleSweeps() {
+      return idleSweeps;
+    },
     renewCount: () => renewCalls,
     control,
     newLoop: buildLoop,
@@ -1208,7 +1236,7 @@ describe('reconciler loop (unit)', () => {
     // One renew when the claimed row is picked up, one immediately before
     // the destructive step; an instant step settles before a heartbeat fires.
     expect(harness.renewCount()).toBe(2);
-    expect(harness.events).toEqual(['renew', 'renew', 'step:start']);
+    expect(harness.events).toEqual(['seed', 'idle', 'claim', 'renew', 'renew', 'step:start']);
   });
 
   it('the heartbeat renews a step that outlives the TTL and stops when it settles', async () => {
@@ -1608,5 +1636,43 @@ describe('reconciler loop (unit)', () => {
     expect(
       harness.logs.some((line) => line.includes('reconciler: started (holder test-holder')),
     ).toBe(true);
+  });
+});
+
+// #374 — the idle sweep is the loop's third path: gated by its own cadence,
+// run after the upgrade seed and BEFORE the claim, and never able to fail a
+// tick.
+describe('idle sweep cadence (#374)', () => {
+  const A = 'a0000000-0000-4000-8000-000000000001';
+
+  it('sweeps after the seed and before the first claim', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    await harness.loop.tickOnce();
+    expect(harness.idleSweeps).toBe(1);
+    expect(harness.events.slice(0, 3)).toEqual(['seed', 'idle', 'claim']);
+  });
+
+  it('honours the cadence; a 0 interval sweeps on every tick', async () => {
+    const spaced = makeHarness();
+    const spacedLoop = spaced.newLoop({ idleIntervalMs: 60_000 });
+    await spacedLoop.tickOnce();
+    await spacedLoop.tickOnce();
+    expect(spaced.idleSweeps).toBe(1);
+
+    const every = makeHarness();
+    const everyLoop = every.newLoop({ idleIntervalMs: 0 });
+    await everyLoop.tickOnce();
+    await everyLoop.tickOnce();
+    expect(every.idleSweeps).toBe(2);
+  });
+
+  it('a sweep throw is logged with a code and the claim still runs', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    harness.control.idleError = new AgentRuntimeError('agent_runtime_failed');
+    await harness.loop.tickOnce();
+    expect(
+      harness.logs.some((line) => line.includes('idle sweep failed (agent_runtime_failed)')),
+    ).toBe(true);
+    expect(harness.stats.claims).toBeGreaterThan(0);
   });
 });

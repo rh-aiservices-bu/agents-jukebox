@@ -233,6 +233,9 @@ describe('countActiveAgents (running cap)', () => {
     attempts: 0,
     lastError: null,
     channelState: null,
+    stopReason: null,
+    idleStopAt: null,
+    keepRunningUntil: null,
     ...over,
   });
 
@@ -592,6 +595,9 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     attempts: 0,
     lastError: null,
     channelState: null,
+    stopReason: null,
+    idleStopAt: null,
+    keepRunningUntil: null,
   });
   const store: AgentRuntimeStore = {
     async get(agentId) {
@@ -618,9 +624,21 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         desiredState: desired,
         attempts: 0,
         lastError: null,
+        stopReason: desired === 'stopped' && actor.type === 'system' ? 'idle' : null,
+        idleStopAt: null,
       };
       states.set(agentId, next);
-      return next;
+      return { ...next, committed: true };
+    },
+    async setKeepRunningUntil(agentId, minutes) {
+      const current = states.get(agentId) ?? baseline(agentId);
+      const next: LifecycleState = {
+        ...current,
+        keepRunningUntil:
+          minutes > 0 ? new Date(Date.now() + minutes * 60_000).toISOString() : null,
+      };
+      states.set(agentId, next);
+      return next.keepRunningUntil;
     },
     async ensureRunning(agentId, _actor, opts2) {
       const current = states.get(agentId);
@@ -2051,6 +2069,9 @@ describe('intent methods (#372)', () => {
             attempts: 0,
             lastError: null,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),
@@ -2105,6 +2126,9 @@ describe('intent methods (#372)', () => {
             attempts: 8,
             lastError: 'agent_runtime_failed',
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),
@@ -2160,6 +2184,9 @@ describe('intent methods (#372)', () => {
             attempts: 0,
             lastError: null,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),
@@ -2189,6 +2216,9 @@ describe('intent methods (#372)', () => {
             attempts: 0,
             lastError: null,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),

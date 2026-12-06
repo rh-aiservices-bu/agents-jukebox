@@ -682,6 +682,41 @@ candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
 
+### Idle stop (#374)
+
+Idle stop is **DB-backed, not a chart value** (ADR-018 amendment
+2026-12-06): the periods and the keep-running cap live in the `quotas`
+singleton (migration `028`), editable in Administration → Quotas, so a
+deployment cannot pin them and an administrator changes them without a
+restart.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `idleStopMinutes` | `30` | idle stop for chat agents, minutes; `0` disables the class |
+| `idleStopTerminalMinutes` | `120` | idle stop for terminal-only agents, minutes; `0` disables the class |
+| `maxKeepRunningMinutes` | `480` | the most an owner can suspend the idle stop; `0` forbids the switch |
+
+**On by default after upgrade**: an agent idle longer than its class period
+stops on the first sweeps, and its volume and session history remain. The
+rule is the reconciler's third path (a 30 s compiled cadence, no cron, no
+second scheduler); web-only agents never stop, and a missing catalog row, an
+unknown interface list or a chat-declared row without the channel wire
+degrades to web. Only an administrator's `0` disables a class.
+
+The agent-side hold ships in the **ocbox** image: `aj-hold [<n><s|m|h|d>]`
+writes `$HOME/.jukebox/idle-hold` (one epoch-seconds expiry, capped at 24 h)
+and `aj-hold release` removes it; the console reads it with one fixed-literal,
+5 s-bounded exec only when the deadline is due, and a read failure defers the
+stop. The image chain is **ocbox build → `DEFAULT_HARNESS_CATALOG.ocbox` pin →
+console image** — no session-host change, and `images/ocbox/session-host.pin`
+does not move.
+
+A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
+and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
+is in-process: the console runs one replica, so an attachment on another
+replica would be invisible (the DB guard is the only cross-replica safety) —
+a documented residual, ADR-018.
+
 ### Session channel bound (#353)
 
 `SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's

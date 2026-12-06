@@ -40,6 +40,25 @@ export interface LifecycleState {
   attempts: number;
   lastError: string | null;
   channelState: string | null;
+  /** #374 — `'idle'` after a platform idle stop; NULL for a user stop/start
+   *  (closed vocabulary, written by the intent path only). */
+  stopReason: 'idle' | null;
+  /** #374 — the projected stop deadline (ISO) while running; NULL otherwise. */
+  idleStopAt: string | null;
+  /** #374 — the owner switch's expiry (ISO); NULL/expired = off. */
+  keepRunningUntil: string | null;
+}
+
+/** #374 — the guarded system stop's volatile re-check (D7). */
+export interface IdleStopGuard {
+  /** The sweep's idle-since stamp: `agent_status.last_activity_at` must
+   *  still be at or before it, i.e. no state-word change since the read. */
+  idleSince: Date;
+}
+
+export interface DesiredStateResult extends LifecycleState {
+  /** false = a guarded system stop found the row moved and wrote nothing. */
+  committed: boolean;
 }
 
 export interface AgentRuntimeStore {
@@ -51,7 +70,12 @@ export interface AgentRuntimeStore {
     agentId: string,
     desired: LifecycleDesiredState,
     actor: LifecycleActor,
-  ): Promise<LifecycleState | undefined>;
+    guard?: IdleStopGuard,
+  ): Promise<DesiredStateResult | undefined>;
+  /** #374 — the owner keep-running switch: 0 clears; > 0 sets
+   *  `now() + minutes`. undefined = no agent row. The route clamps the
+   *  minutes against the admin cap before calling. */
+  setKeepRunningUntil(agentId: string, minutes: number): Promise<string | null | undefined>;
   /** #375 — the message wake. Writes `desired_state = 'running'` only when
    *  the intent is not already current (`desired_state <> 'running'`, a
    *  missing runtime row, or an exhausted failure budget), so a burst of
@@ -90,6 +114,9 @@ interface LifecycleRow {
   attempts: number;
   last_error: string | null;
   channel_state: string | null;
+  stop_reason: string | null;
+  idle_stop_at: Date | null;
+  keep_running_until: Date | null;
 }
 
 function toLifecycleState(row: LifecycleRow): LifecycleState {
@@ -102,6 +129,11 @@ function toLifecycleState(row: LifecycleRow): LifecycleState {
     attempts: row.attempts,
     lastError: row.last_error,
     channelState: row.channel_state,
+    // #374 — a closed vocabulary: a future word degrades to null rather
+    // than reaching the wire.
+    stopReason: row.stop_reason === 'idle' ? 'idle' : null,
+    idleStopAt: row.idle_stop_at === null ? null : row.idle_stop_at.toISOString(),
+    keepRunningUntil: row.keep_running_until === null ? null : row.keep_running_until.toISOString(),
   };
 }
 
@@ -113,7 +145,10 @@ const LIFECYCLE_SELECT = `
          ar.applied_generation,
          COALESCE(ar.attempts, 0) AS attempts,
          ar.last_error,
-         ar.channel_state
+         ar.channel_state,
+         ar.stop_reason,
+         ar.idle_stop_at,
+         a.keep_running_until
     FROM agents a
     LEFT JOIN agent_runtime ar ON ar.agent_id = a.id`;
 
@@ -168,29 +203,86 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       );
     },
 
-    // The signature takes the actor for #374/#375's reuse (ADR-015 system
-    // actors); #372 persists nothing from it — the route audits the intent.
-    // Lock order: the agents row first, then the runtime upsert. The
-    // single-statement CTE this replaced locked the runtime row before the
-    // agents row, which deadlocked a concurrent requestRecreate (agents →
-    // runtime) on the same agent.
-    async setDesiredState(agentId, desired, _actor) {
+    // The intent write (#372; #374's guarded system stop). Lock order: the
+    // agents row first, then the runtime upsert. The single-statement CTE
+    // this replaced locked the runtime row before the agents row, which
+    // deadlocked a concurrent requestRecreate (agents → runtime) on the same
+    // agent. A guarded call (only a system stop) re-checks the volatile
+    // conditions under the agents lock and writes nothing when the row
+    // moved: one commit across sweeps/replicas (ADR-018 amendment #374).
+    async setDesiredState(agentId, desired, actor, guard) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return undefined;
       }
+      const guarded = desired === 'stopped' && actor.type === 'system' && guard !== undefined;
+      const stopReason =
+        actor.type === 'system' && desired === 'stopped' && actor.reason === 'idle' ? 'idle' : null;
       const client = await db.connect();
       let destroy = false;
       try {
         await client.query('BEGIN');
         try {
-          const locked = await client.query<{ generation: number }>(
-            'SELECT generation FROM agents WHERE id = $1 FOR UPDATE',
-            [agentId],
-          );
-          const agent = locked.rows[0];
-          if (agent === undefined) {
-            await client.query('ROLLBACK');
-            return undefined;
+          let generation: number;
+          if (guarded) {
+            const checked = await client.query<{
+              generation: number;
+              desired_state: string;
+              keep_running: boolean;
+              has_prompt: boolean;
+              has_permission: boolean;
+              quiet: boolean;
+            }>(
+              `SELECT a.generation, a.desired_state,
+                      (a.keep_running_until IS NOT NULL AND a.keep_running_until > now())
+                        AS keep_running,
+                      EXISTS (SELECT 1 FROM session_outbox o
+                               WHERE o.agent_id = a.id AND o.delivered_at IS NULL
+                                 AND o.kind = 'prompt') AS has_prompt,
+                      EXISTS (SELECT 1 FROM session_permission_requests p
+                               WHERE p.agent_id = a.id AND p.state = 'requested')
+                        AS has_permission,
+                      EXISTS (SELECT 1 FROM agent_status s
+                               WHERE s.agent_id = a.id AND s.last_activity_at <= $2::timestamptz)
+                        AS quiet
+                 FROM agents a
+                WHERE a.id = $1
+                  FOR UPDATE OF a`,
+              [agentId, guard.idleSince],
+            );
+            const row = checked.rows[0];
+            if (row === undefined) {
+              await client.query('ROLLBACK');
+              return undefined;
+            }
+            if (
+              row.desired_state !== 'running' ||
+              row.keep_running ||
+              row.has_prompt ||
+              row.has_permission ||
+              !row.quiet
+            ) {
+              await client.query('ROLLBACK');
+              const current = await client.query<LifecycleRow>(
+                `${LIFECYCLE_SELECT} WHERE a.id = $1`,
+                [agentId],
+              );
+              const stale = current.rows[0];
+              return stale === undefined
+                ? undefined
+                : { ...toLifecycleState(stale), committed: false };
+            }
+            generation = row.generation;
+          } else {
+            const locked = await client.query<{ generation: number }>(
+              'SELECT generation FROM agents WHERE id = $1 FOR UPDATE',
+              [agentId],
+            );
+            const agent = locked.rows[0];
+            if (agent === undefined) {
+              await client.query('ROLLBACK');
+              return undefined;
+            }
+            generation = agent.generation;
           }
           const upserted = await client.query<{
             observed_state: string;
@@ -198,22 +290,42 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             attempts: number;
             last_error: string | null;
             channel_state: string | null;
+            stop_reason: string | null;
+            idle_stop_at: Date | null;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
                SET next_attempt_at = now(), attempts = 0, last_error = NULL,
                    channel_state = NULL, updated_at = now()
-             RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
-            [agentId, agent.generation],
+             RETURNING observed_state, applied_generation, attempts, last_error, channel_state,
+                       stop_reason, idle_stop_at`,
+            [agentId, generation],
           );
-          const updated = await client.query<{ generation: number }>(
-            'UPDATE agents SET desired_state = $2 WHERE id = $1 RETURNING generation',
+          const updated = await client.query<{
+            generation: number;
+            keep_running_until: Date | null;
+          }>(
+            `UPDATE agents SET desired_state = $2 WHERE id = $1
+             RETURNING generation, keep_running_until`,
             [agentId, desired],
+          );
+          // #374 — the closed stop_reason vocabulary: 'idle' only from the
+          // guarded system stop; every user intent clears it. The warning
+          // deadline is always cleared (the sweep republishes it).
+          const runtimeState = await client.query<{
+            stop_reason: string | null;
+            idle_stop_at: Date | null;
+          }>(
+            `UPDATE agent_runtime SET stop_reason = $2, idle_stop_at = NULL
+              WHERE agent_id = $1
+              RETURNING stop_reason, idle_stop_at`,
+            [agentId, stopReason],
           );
           const runtime = upserted.rows[0];
           const row = updated.rows[0];
-          if (runtime === undefined || row === undefined) {
+          const markers = runtimeState.rows[0];
+          if (runtime === undefined || row === undefined || markers === undefined) {
             await client.query('ROLLBACK');
             return undefined;
           }
@@ -227,6 +339,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             attempts: runtime.attempts,
             lastError: runtime.last_error,
             channelState: runtime.channel_state,
+            stopReason: markers.stop_reason === 'idle' ? 'idle' : null,
+            idleStopAt: markers.idle_stop_at === null ? null : markers.idle_stop_at.toISOString(),
+            keepRunningUntil:
+              row.keep_running_until === null ? null : row.keep_running_until.toISOString(),
+            committed: true,
           };
         } catch (err) {
           try {
@@ -239,6 +356,29 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       } finally {
         client.release(destroy ? true : undefined);
       }
+    },
+
+    // #374 — the owner keep-running switch. Clamped in SQL so the route and
+    // the store share the clock (`now() + make_interval`); 0 clears. The
+    // date is semantic (an expired value is off), so it serializes as ISO.
+    async setKeepRunningUntil(agentId, minutes) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return undefined;
+      }
+      const result = await db.query<{ keep_running_until: Date | null }>(
+        `UPDATE agents
+            SET keep_running_until = CASE WHEN $2::int > 0
+                  THEN now() + make_interval(mins => $2::int) ELSE NULL END,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING keep_running_until`,
+        [agentId, minutes],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        return undefined;
+      }
+      return row.keep_running_until === null ? null : row.keep_running_until.toISOString();
     },
 
     async ensureRunning(agentId, _actor, opts) {
@@ -257,6 +397,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                     COALESCE(ar.attempts, 0) AS attempts,
                     ar.last_error,
                     ar.channel_state,
+                    ar.stop_reason,
+                    ar.idle_stop_at,
+                    a.keep_running_until,
                     (ar.agent_id IS NOT NULL) AS has_runtime
                FROM agents a
                LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
@@ -281,7 +424,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           }
           // The same upsert/update as setDesiredState, under the already-held
           // agents lock: insert a baseline row or reset the budget, then set
-          // the intent.
+          // the intent. #374 — a wake clears the sleeping markers (a
+          // user-visible wake is never still "Sleeping").
           const upserted = await client.query<{
             observed_state: string;
             applied_generation: number | null;
@@ -293,7 +437,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
                SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                   channel_state = NULL, updated_at = now()
+                   channel_state = NULL, stop_reason = NULL, idle_stop_at = NULL,
+                   updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
             [agentId, current.generation],
           );
@@ -315,6 +460,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             attempts: runtime.attempts,
             lastError: runtime.last_error,
             channelState: runtime.channel_state,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil:
+              current.keep_running_until === null ? null : current.keep_running_until.toISOString(),
           };
         } catch (err) {
           try {
@@ -353,14 +502,16 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                VALUES ($1, 'off', $2, now(), now())
                ON CONFLICT (agent_id) DO UPDATE
                  SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                     channel_state = NULL, updated_at = now()
+                     channel_state = NULL, stop_reason = NULL, idle_stop_at = NULL,
+                     updated_at = now()
                RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
-                         channel_state
+                         channel_state, stop_reason, idle_stop_at
              )
              UPDATE agents a SET desired_state = 'running'
                FROM upsert u WHERE a.id = u.agent_id
              RETURNING a.id AS agent_id, a.desired_state, a.generation, u.observed_state,
-                       u.applied_generation, u.attempts, u.last_error, u.channel_state`,
+                       u.applied_generation, u.attempts, u.last_error, u.channel_state,
+                       u.stop_reason, u.idle_stop_at, a.keep_running_until`,
             [agentId, bumped.generation - 1],
           );
           const row = result.rows[0];
@@ -391,10 +542,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
         `WITH del AS (
            DELETE FROM agent_runtime WHERE agent_id = $1
            RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
-                     channel_state
+                     channel_state, stop_reason, idle_stop_at
          )
          SELECT a.id AS agent_id, a.desired_state, a.generation, d.observed_state,
-                d.applied_generation, d.attempts, d.last_error, d.channel_state
+                d.applied_generation, d.attempts, d.last_error, d.channel_state,
+                d.stop_reason, d.idle_stop_at, a.keep_running_until
            FROM del d JOIN agents a ON a.id = d.agent_id`,
         [agentId],
       );
@@ -425,7 +577,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           }
           // The channel phase is deliberately not restored: the sandbox was
           // removed, so the row starts as NULL ("evaluate on the next running
-          // observation"), never as its pre-delete phase.
+          // observation"), never as its pre-delete phase. #374 — the insert
+          // omits `stop_reason`/`idle_stop_at` too: a failed delete restores
+          // `off` and drops the idle reason (the sandbox is gone).
           await client.query(
             `INSERT INTO agent_runtime
                (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)

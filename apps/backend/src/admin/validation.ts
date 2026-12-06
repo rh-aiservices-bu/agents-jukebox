@@ -76,11 +76,15 @@ const CREATE_KEYS = [
 // `key` is immutable: it lives in the PUT path, never in the body.
 const UPDATE_KEYS = CREATE_KEYS.filter((key) => key !== 'key');
 
-// #94/#143 — the quotas PUT body's keys (all optional, at least one required).
+// #94/#143/#374 — the quotas PUT body's keys (all optional, at least one
+// required). The three minutes fields: 0 disables (periods) / forbids (cap).
 const QUOTA_UPDATE_KEYS = [
   'maxAgentsPerUser',
   'maxRunningAgentsPerUser',
   'maxKeptVolumesPerUser',
+  'idleStopMinutes',
+  'idleStopTerminalMinutes',
+  'maxKeepRunningMinutes',
 ] as const;
 // #92 r1 L5 — a legal PVC claim name is a DNS-1123 subdomain (the same
 // grammar `driver-config.ts` asserts at compose time): dot-separated labels
@@ -761,6 +765,33 @@ export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequ
       );
     }
     patch.maxKeptVolumesPerUser = body.maxKeptVolumesPerUser;
+  }
+  if (body.idleStopMinutes !== undefined) {
+    if (!isValidQuotaValue(body.idleStopMinutes)) {
+      return fail(
+        'invalid_idle_stop_minutes',
+        `idleStopMinutes must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = disabled)`,
+      );
+    }
+    patch.idleStopMinutes = body.idleStopMinutes;
+  }
+  if (body.idleStopTerminalMinutes !== undefined) {
+    if (!isValidQuotaValue(body.idleStopTerminalMinutes)) {
+      return fail(
+        'invalid_idle_stop_terminal_minutes',
+        `idleStopTerminalMinutes must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = disabled)`,
+      );
+    }
+    patch.idleStopTerminalMinutes = body.idleStopTerminalMinutes;
+  }
+  if (body.maxKeepRunningMinutes !== undefined) {
+    if (!isValidQuotaValue(body.maxKeepRunningMinutes)) {
+      return fail(
+        'invalid_max_keep_running_minutes',
+        `maxKeepRunningMinutes must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = forbidden)`,
+      );
+    }
+    patch.maxKeepRunningMinutes = body.maxKeepRunningMinutes;
   }
   if (Object.keys(patch).length === 0) {
     return fail('invalid_body', 'request body must set at least one field');

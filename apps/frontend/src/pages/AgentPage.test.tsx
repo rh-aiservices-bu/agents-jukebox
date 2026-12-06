@@ -11,6 +11,7 @@ import {
   AGENT_SHARED,
   authenticatedApi,
   ME_ADMIN,
+  makeAgent,
   makeHarnessEntry,
   makeNetworkRequest,
   makePresence,
@@ -1150,5 +1151,58 @@ describe('AgentPage — #113 Open app', () => {
     fireEvent.mouseEnter(link);
     const tooltip = await screen.findByRole('tooltip');
     expect(tooltip).toHaveTextContent('Start the agent to open its app.');
+  });
+});
+
+// #374 — the idle-stop copy: "Sleeping — wakes on a message" after a platform
+// stop, and the warning deadline before it.
+describe('AgentPage — idle stop (#374)', () => {
+  it('an idle-stopped agent shows Sleeping and the wake copy', async () => {
+    const sleeping = makeAgent({ stopReason: 'idle' });
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${sleeping.id}`]: { status: 200, body: sleeping },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${sleeping.id}` });
+    expect(await screen.findByText('Sleeping')).toBeInTheDocument();
+    expect(screen.getByText('Sleeping — wakes on a message.')).toBeInTheDocument();
+  });
+
+  it('off without the idle reason shows Off and no sleeping copy', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByText('Off')).toBeInTheDocument();
+    expect(screen.queryByText('Sleeping — wakes on a message.')).not.toBeInTheDocument();
+  });
+
+  it('a running agent with a future idleStopAt shows the warning with a time', async () => {
+    const running = makeAgent({
+      status: 'running',
+      idleStopAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+    });
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${running.id}`]: { status: 200, body: running },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${running.id}` });
+    expect(await screen.findByText(/Sleeps at .+ unless it gets a message\./)).toBeInTheDocument();
+  });
+
+  it('no warning without an idleStopAt', async () => {
+    const running = makeAgent({ status: 'running' });
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${running.id}`]: { status: 200, body: running },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${running.id}` });
+    expect(await screen.findByText('Running')).toBeInTheDocument();
+    expect(screen.queryByText(/Sleeps at /)).not.toBeInTheDocument();
   });
 });

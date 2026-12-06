@@ -28,13 +28,15 @@
 // on the console app instance maps to exactly one event or an exemption.
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 
-/** One member per auditable unsafe route — 30 today; `ROUTE_EVENTS` in
+/** One member per auditable unsafe route — 31 today; `ROUTE_EVENTS` in
  *  `__tests__/audit-coverage.test.ts` maps each to exactly one route and the
- *  test asserts the sets are equal in both directions. `session.permission`
- *  has a DOCUMENTED non-route emitter beside its route: the permission
- *  timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
- *  binding). The sweeper is not a route, so the route↔event bijection is
- *  unchanged. */
+ *  test asserts the sets are equal in both directions. TWO members have
+ *  DOCUMENTED non-route emitters beside their routes: `session.permission`
+ *  (the permission timeout sweeper writes one line per expiry,
+ *  `option: 'expired'`) and `agent.stop` (#374's idle stop writes one
+ *  `reason: 'idle'` line with `actor: 'system'` per committed guarded stop,
+ *  via `auditSystem`). Neither emitter is a route, so the route↔event
+ *  bijection is unchanged. */
 export const AUDIT_EVENTS = {
   harnessCreate: 'harness.create',
   harnessUpdate: 'harness.update',
@@ -53,6 +55,7 @@ export const AUDIT_EVENTS = {
   agentShares: 'agent.shares',
   agentStart: 'agent.start',
   agentStop: 'agent.stop',
+  agentKeepRunning: 'agent.keep-running',
   agentRecreate: 'agent.recreate',
   agentSharedProviders: 'agent.shared-providers',
   credentialCreate: 'credential.create',
@@ -85,6 +88,20 @@ export function auditLog(
   fields: Record<string, AuditValue> = {},
 ): void {
   log.info({ ...fields, audit: true, event }, 'audit');
+}
+
+/** The system-actor form (#374, ADR-015 amendment 2026-12-06): a
+ *  request-less, platform-initiated commit. `actor` is written LAST and is
+ *  always the literal `system`, so no event field can shadow it; the event's
+ *  own fields carry the reason (`agent.stop` + `reason: 'idle'`). First and
+ *  only emitter: the idle stop's committed `agent.stop`, never a retry or an
+ *  observation. */
+export function auditSystem(
+  log: AuditLog,
+  event: AuditEvent,
+  fields: Record<string, AuditValue> = {},
+): void {
+  log.info({ ...fields, actor: 'system', audit: true, event }, 'audit');
 }
 
 /** The ONE audit emitter (#194). The actor is not passed here: it lives on

@@ -960,3 +960,26 @@ describe('Agents owner filter (#195)', () => {
     expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
   });
 });
+
+// #374 — the card's status label follows the idle-stop projection.
+describe('Agents page — sleeping (#374)', () => {
+  it('an idle-stopped agent card reads Sleeping, a plain off reads Off', async () => {
+    const sleeping = {
+      ...toSummary(AGENT_OWNED),
+      status: 'off' as const,
+      stopReason: 'idle' as const,
+    };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [sleeping], total: 1, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    expect(screen.getByText('Sleeping')).toBeInTheDocument();
+    expect(screen.queryByText('Off')).not.toBeInTheDocument();
+  });
+});

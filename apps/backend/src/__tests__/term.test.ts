@@ -20,6 +20,7 @@ import type { AgentWithShares } from '../db/index.js';
 import type { GatewayClient, TermSessionControl, TermStreamEvent } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import { createShutdownHandler } from '../shutdown.js';
+import { createTermAttachments } from '../term/attachments.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -3035,5 +3036,30 @@ describe('term connection caps (#184)', () => {
     );
     expect(fake.attachCalls.length).toBe(1);
     wsA.close();
+  });
+});
+
+// #374 — the one in-process attachment registry (shared by the term routes'
+// per-agent cap and the reconciler's idle evidence).
+describe('term attachments registry (#374)', () => {
+  it('counts attaches, floors detaches at 0 and stamps the last detach', () => {
+    const registry = createTermAttachments();
+    expect(registry.count('agent-x')).toBe(0);
+    expect(registry.lastDetachedAt('agent-x')).toBeUndefined();
+    registry.attach('agent-x');
+    registry.attach('agent-x');
+    expect(registry.count('agent-x')).toBe(2);
+    registry.detach('agent-x');
+    expect(registry.count('agent-x')).toBe(1);
+    const first = registry.lastDetachedAt('agent-x');
+    expect(first).toBeInstanceOf(Date);
+    registry.detach('agent-x');
+    registry.detach('agent-x');
+    expect(registry.count('agent-x')).toBe(0);
+    const second = registry.lastDetachedAt('agent-x');
+    expect(second?.getTime()).toBeGreaterThanOrEqual(first?.getTime() ?? 0);
+    // A stray detach never goes negative and still stamps.
+    registry.detach('agent-x');
+    expect(registry.count('agent-x')).toBe(0);
   });
 });

@@ -69,6 +69,9 @@ describe('GET /api/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
       ownedAgents: 0,
       runningAgents: 0,
       keptVolumes: 0,
@@ -143,6 +146,9 @@ describe('GET /api/quotas', () => {
       attempts: RECONCILE_MAX_ATTEMPTS,
       lastError: SESSION_CHANNEL_UNAVAILABLE,
       channelState: 'unavailable',
+      stopReason: null,
+      idleStopAt: null,
+      keepRunningUntil: null,
     });
     ctx.runtime.setLifecycleStates(states);
 
@@ -152,6 +158,9 @@ describe('GET /api/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
       ownedAgents: 5,
       // running + starting + the channel-down running sandbox; off/error do
       // not count, shared is not owned.
@@ -300,6 +309,9 @@ describe('PUT /api/admin/quotas', () => {
       maxAgentsPerUser: 8,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
     });
     expect(ctx.quotas.row).toMatchObject({
       maxAgentsPerUser: 8,
@@ -326,6 +338,9 @@ describe('PUT /api/admin/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 3,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
     });
     // A field-only PUT keeps the other two (the partial-patch contract).
     expect(ctx.quotas.row).toMatchObject({
@@ -336,6 +351,97 @@ describe('PUT /api/admin/quotas', () => {
     expect(ctx.quotas.updates).toEqual([
       { input: { maxKeptVolumesPerUser: 3 }, updatedBy: TEST_ADMIN.sub },
     ]);
+  });
+
+  it('accepts the three idle settings, keeps the others and names the submitted fields', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app, quotas } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/quotas',
+        payload: { idleStopMinutes: 0, idleStopTerminalMinutes: 45, maxKeepRunningMinutes: 120 },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({
+        maxAgentsPerUser: 5,
+        maxRunningAgentsPerUser: 0,
+        maxKeptVolumesPerUser: 5,
+        idleStopMinutes: 0,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+      expect(quotas.row).toMatchObject({
+        idleStopMinutes: 0,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = lines.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        event: 'quotas.update',
+        fields: ['idleStopMinutes', 'idleStopTerminalMinutes', 'maxKeepRunningMinutes'],
+      });
+
+      // A later partial patch keeps the rest.
+      const partial = await withSession(
+        app,
+        TEST_ADMIN,
+      )({ method: 'PUT', url: '/api/admin/quotas', payload: { idleStopMinutes: 15 } });
+      expect(partial.statusCode).toBe(200);
+      expect(partial.json()).toMatchObject({
+        idleStopMinutes: 15,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    [{ idleStopMinutes: -1 }, 'invalid_idle_stop_minutes'],
+    [{ idleStopTerminalMinutes: 1.5 }, 'invalid_idle_stop_terminal_minutes'],
+    [{ maxKeepRunningMinutes: 10_001 }, 'invalid_max_keep_running_minutes'],
+  ] as const)('rejects %j with %s (and no audit line)', async (payload, code) => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({ method: 'PUT', url: '/api/admin/quotas', payload });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: { code, message: expect.any(String) } });
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(lines.filter((line) => line.msg === 'audit')).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('an authenticated non-admin gets 403', async () => {

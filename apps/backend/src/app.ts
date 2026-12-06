@@ -69,12 +69,13 @@ import {
   type SessionStreams,
 } from './sessions/index.js';
 import { registerStatic } from './static.js';
+import { createTermAttachments, type TermAttachments } from './term/attachments.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
-  term?: { gateway: GatewayClient; config: BackendConfig };
+  term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
   // #78/#79/#80/#139 — agent API; absent = no /api/agents routes. `limits`
   // and `runtime` are required (not optional within the block) so a
   // forgotten wiring is a compile error, not a silently uncapped/sandbox-
@@ -480,6 +481,10 @@ export async function registerRoutes(
     registerTermRoutes(app, {
       ...options.term,
       app,
+      // #374 — the one process-wide attachment registry: index.ts passes the
+      // instance it also gives the reconciler's idle sweep; a DB-free app
+      // gets its own (nothing else reads it).
+      attachments: options.term.attachments ?? createTermAttachments(),
       tickets: options.auth?.tickets,
       // The /term/:agentId upgrade needs a store lookup and a status
       // projection; absent when no agent API is wired. #198 — the bootstrap's
