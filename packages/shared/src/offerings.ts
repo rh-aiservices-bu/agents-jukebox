@@ -269,6 +269,30 @@ export interface OfferingProvenance extends OfferingIdentity {
   skillRevisions: OfferingSkillRevision[];
 }
 
+/**
+ * The runtime an agent pins from its offering (#366): the image is on the
+ * provenance; these are the resources the sandbox is created with and the
+ * interface declaration the console publishes (a `web` interface carries the
+ * exposed service and port — owner decision 2026-12-03).
+ */
+export interface AgentOfferingRuntime {
+  cpu: string;
+  memory: string;
+  volumeSize: string;
+  interface: OfferingInterfaceDeclaration;
+}
+
+/**
+ * What an agent records about the release it was created from (#366). Read on
+ * every start/recreate, so a catalog row that moved on can never change the
+ * sandbox's image — and a recorded row with no offering is an agent created
+ * the old way, whose runtime still comes from the catalog.
+ */
+export interface AgentOfferingRelease extends OfferingProvenance {
+  runtime: AgentOfferingRuntime;
+  policyBaseline: OfferingOpenShellPolicy;
+}
+
 export type OfferingSetupState = 'pending' | 'action-required' | 'failed';
 
 /** One connection that still needs action; status only, never a value. */
@@ -464,5 +488,24 @@ export function offeringProvenance(
       revision: skill.source.revision,
       directory: skill.source.directory,
     })),
+  };
+}
+
+/** Build the full recorded release of a validated offering (#366). The
+ *  baseline is recorded as declared; the create path re-checks it against the
+ *  platform composer before every sandbox create. */
+export function agentOfferingRelease(
+  offering: Offering,
+  source: OfferingRecordedSource,
+): AgentOfferingRelease {
+  return {
+    ...offeringProvenance(offering, source),
+    runtime: {
+      cpu: offering.runtime.cpu,
+      memory: offering.runtime.memory,
+      volumeSize: offering.runtime.volumeSize,
+      interface: offering.runtime.interface,
+    },
+    policyBaseline: offering.openshell.policy,
   };
 }

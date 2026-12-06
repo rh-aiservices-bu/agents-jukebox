@@ -12,6 +12,7 @@ import {
 } from '@agents-jukebox/shared';
 
 import {
+  DEFAULT_APPROVED_OFFERING_REGISTRIES,
   DEFAULT_OFFERING_CACHE_ENTRIES,
   DEFAULT_OFFERING_CACHE_MAX_BYTES,
   DEFAULT_OFFERING_FETCH_TIMEOUT_MS,
@@ -25,6 +26,11 @@ import {
   type OfferingSourceConfig,
   type OfferingsConfig,
 } from './offerings/types.js';
+
+/** #366 — an approved registry is a registry/repository prefix: `host[:port]`
+ *  plus optional path segments (the shipped default names the console's own
+ *  image project, not merely its host). */
+export const OFFERING_REGISTRY_PATTERN = /^[a-z0-9.-]+(?::[0-9]{1,5})?(?:\/[a-z0-9._-]+)*$/;
 
 // Provider names only, never values (invariant 3). Empty entries are
 // rejected by the pattern; '' as a stored per-harness value means opt-out.
@@ -594,10 +600,40 @@ export function loadOfferingsConfig(env: Record<string, string | undefined>): Of
     );
   }
 
+  // #366 — the approved image registries. Absent = the shipped default (the
+  // registry/repository the console's own harness images come from); an
+  // explicit empty array is a valid lockdown (every offering image refused),
+  // never a silent fallback to the default.
+  const approvedRaw = optionalConfigJson(env, 'OFFERING_APPROVED_REGISTRIES');
+  let approvedRegistries: readonly string[] = DEFAULT_APPROVED_OFFERING_REGISTRIES;
+  if (approvedRaw !== undefined) {
+    if (!Array.isArray(approvedRaw)) {
+      throw new Error('OFFERING_APPROVED_REGISTRIES must be a JSON array');
+    }
+    const registries: string[] = [];
+    for (const [index, entry] of approvedRaw.entries()) {
+      if (typeof entry !== 'string') {
+        throw new Error(`OFFERING_APPROVED_REGISTRIES[${index}] must be a string`);
+      }
+      const registry = entry.trim().replace(/\/+$/, '').toLowerCase();
+      if (!OFFERING_REGISTRY_PATTERN.test(registry)) {
+        throw new Error(
+          `OFFERING_APPROVED_REGISTRIES[${index}] must be a registry/repository prefix`,
+        );
+      }
+      if (registries.includes(registry)) {
+        throw new Error(`OFFERING_APPROVED_REGISTRIES[${index}] duplicates ${registry}`);
+      }
+      registries.push(registry);
+    }
+    approvedRegistries = registries;
+  }
+
   return {
     sources,
     discovery,
     tokenPath,
+    approvedRegistries,
     fetchTimeoutMs,
     maxDocumentBytes,
     cacheEntries,

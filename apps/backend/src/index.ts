@@ -218,6 +218,10 @@ async function run(): Promise<void> {
     warn: (message) => runtimeWarn(message),
     // #113 — the same instance `createApp` hands to the proxy.
     appExposure,
+    // #366 — the offering image registry allow-list (platform setting).
+    ...(config.offerings !== undefined
+      ? { approvedRegistries: config.offerings.approvedRegistries }
+      : {}),
     // #353 — the channel credential: same bound key store the endpoint
     // verifies against; the public origin is the provider's endpoint host.
     // #354 — the permission timeout rides `JUKEBOX_PERMISSION_TIMEOUT_S`

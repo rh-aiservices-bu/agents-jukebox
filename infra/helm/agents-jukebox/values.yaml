@@ -374,6 +374,17 @@ offerings:
     secretName: ""
     secretKey: source-token
     mountPath: /etc/agents-jukebox-offerings
+  # #366 — the registry/repository prefixes an offering's digest-pinned runtime
+  # image must extend (owner decision 2026-12-03). Three states:
+  #   - a list  = the allow-list; this file ships the explicit shipped default
+  #               so the rendered env is auditable;
+  #   - null    = the key is omitted from the render and the backend applies
+  #               its compiled default (that same shipped registry);
+  #   - []      = a deliberate lockdown: every offering image is refused.
+  # The digest pin is the supply-chain guarantee (invariant 5), never the
+  # registry alone; an operator mirror is added to the list.
+  approvedRegistries:
+    - quay.io/rh-aiservices-bu/agents-jukebox-images
   # Bounds of the one outbound fetch and of the pinned-document cache. The
   # backend fails loud outside these ranges, and values.schema.json rejects
   # them before render. `cacheMaxBytes` is the real memory bound: an entry

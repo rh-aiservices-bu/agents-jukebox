@@ -105,6 +105,11 @@ export function createOfferings(config: OfferingsConfig, deps: OfferingFetchDeps
 // The pieces #367/#366 also consume directly: the typed error and its codes,
 // the reference guards, the resolution input types and the schema loader
 // (a startup self-check).
+export {
+  assertOfferingHarnessEnabled,
+  validateOfferingImage,
+  validateOfferingRuntime,
+} from './accept.js';
 export type { OfferingFetchDeps, OfferingTransport } from './fetch.js';
 export { createOfferingFetcher } from './fetch.js';
 export { loadOfferingSchemas } from './schemas.js';
@@ -126,7 +131,12 @@ export type {
   SupportedOfferingRequirements,
   UnsupportedOfferingRequirement,
 } from './types.js';
-export { DEFAULT_OFFERINGS_CONFIG, OfferingError, offeringInvalid } from './types.js';
+export {
+  DEFAULT_APPROVED_OFFERING_REGISTRIES,
+  DEFAULT_OFFERINGS_CONFIG,
+  OfferingError,
+  offeringInvalid,
+} from './types.js';
 export {
   unsupportedOfferingRequirements,
   validateCatalogDocument,

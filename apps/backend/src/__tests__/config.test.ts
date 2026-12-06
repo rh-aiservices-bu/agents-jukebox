@@ -511,6 +511,7 @@ describe('#365 offerings settings', () => {
       sources: [],
       discovery: undefined,
       tokenPath: undefined,
+      approvedRegistries: ['quay.io/rh-aiservices-bu/agents-jukebox-images'],
       fetchTimeoutMs: 10_000,
       maxDocumentBytes: 262_144,
       cacheEntries: 64,
@@ -550,6 +551,7 @@ describe('#365 offerings settings', () => {
         path: 'examples/catalog.yaml',
       },
       tokenPath: '/etc/offerings/default-token',
+      approvedRegistries: ['quay.io/rh-aiservices-bu/agents-jukebox-images'],
       fetchTimeoutMs: 5000,
       maxDocumentBytes: 4096,
       cacheEntries: 8,
@@ -590,5 +592,37 @@ describe('#365 offerings settings', () => {
     await expect(loadWith({ OFFERING_SOURCES: 'not json' })).rejects.toThrow(
       'OFFERING_SOURCES is not valid JSON',
     );
+  });
+
+  // #366 — the approved offering image registries (owner decision
+  // 2026-12-03). Absent = the shipped registry; an explicit empty array is a
+  // lockdown, never a silent fallback to the default.
+  it('parses the approved registries and accepts an explicit empty list', async () => {
+    const custom = await loadWith({
+      OFFERING_APPROVED_REGISTRIES: JSON.stringify(['Quay.io/mirror/', 'registry.example:5000']),
+    });
+    expect(custom.offerings?.approvedRegistries).toEqual([
+      'quay.io/mirror',
+      'registry.example:5000',
+    ]);
+    const locked = await loadWith({ OFFERING_APPROVED_REGISTRIES: '[]' });
+    expect(locked.offerings?.approvedRegistries).toEqual([]);
+  });
+
+  it('refuses a non-array, a non-string, an invalid prefix and a duplicate registry', async () => {
+    await expect(
+      loadWith({ OFFERING_APPROVED_REGISTRIES: JSON.stringify('quay.io') }),
+    ).rejects.toThrow('must be a JSON array');
+    await expect(loadWith({ OFFERING_APPROVED_REGISTRIES: JSON.stringify([42]) })).rejects.toThrow(
+      'must be a string',
+    );
+    await expect(
+      loadWith({ OFFERING_APPROVED_REGISTRIES: JSON.stringify(['quay.io/repo:latest']) }),
+    ).rejects.toThrow('must be a registry/repository prefix');
+    await expect(
+      loadWith({
+        OFFERING_APPROVED_REGISTRIES: JSON.stringify(['quay.io', 'QUAY.IO']),
+      }),
+    ).rejects.toThrow('duplicates');
   });
 });

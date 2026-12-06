@@ -2,7 +2,12 @@
 // the proxy-path decision map, the cache/ownership rules and the ensure
 // adoption matrix. No HTTP, no real gateway: the gateway surface is a pair
 // of spies, exactly the facade shape the instance consumes.
-import type { Agent, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentOfferingRelease,
+  Harness,
+  HarnessCatalogEntry,
+} from '@agents-jukebox/shared';
 import { agentSandboxName, parseImagePin } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import { CreateSandboxRequestSchema, SandboxSpecSchema } from '@ai-openshell/sdk/raw';
@@ -37,6 +42,35 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
     updatedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
   };
+}
+
+/** #366 — an agent created from an offering: its recorded `web` pair is the
+ *  exposure authority and the harness catalog is never consulted for it. */
+function offeringAgent(web?: { serviceName: string; port: number }): Agent {
+  const iface =
+    web === undefined
+      ? { primary: 'terminal' as const, supported: ['terminal' as const] }
+      : {
+          primary: 'web' as const,
+          supported: ['web' as const],
+          web: { serviceName: web.serviceName, port: web.port },
+        };
+  const offering: AgentOfferingRelease = {
+    id: 'example-offering',
+    version: '1.0.0',
+    source: { source: 'unverified', sha256: 'a'.repeat(64) },
+    image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0@sha256:${'b'.repeat(64)}`,
+    imageDigest: `sha256:${'b'.repeat(64)}`,
+    skillRevisions: [],
+    runtime: { cpu: '1', memory: '2Gi', volumeSize: '5Gi', interface: iface },
+    policyBaseline: {
+      version: 1,
+      filesystem: { readOnly: [], readWrite: ['/sandbox'] },
+      landlock: { compatibility: 'hard_requirement' },
+      networkPolicies: {},
+    },
+  };
+  return makeAgent({ offering });
 }
 
 function makeRow(over: Partial<HarnessCatalogEntry> = {}): HarnessCatalogEntry {
@@ -106,12 +140,15 @@ function makeExposure(opts?: {
   }) => Promise<ServiceEndpointView>;
   cacheMs?: number;
   now?: () => number;
+  /** #366 — replace the catalog read (a throwing fn proves the offering branch
+   *  never consults it). */
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
 }) {
   const row = 'row' in (opts ?? {}) ? opts?.row : makeRow();
   const listServices = vi.fn(opts?.listServices ?? (async () => [endpoint()]));
   const exposeService = vi.fn(opts?.exposeService ?? (async () => endpoint()));
   const warn = vi.fn();
-  const getHarness = vi.fn(async (_harness: Harness) => row);
+  const getHarness = vi.fn(opts?.getHarness ?? (async (_harness: Harness) => row));
   const exposure = createAppExposure({
     gateway: { listServices, exposeService },
     getHarness,
@@ -347,6 +384,34 @@ describe('decide', () => {
     // ccbox re-resolved (its decision was dropped); qcbox kept its cache.
     expect(listServices).toHaveBeenCalledTimes(3);
   });
+
+  // #366 — the recorded offering is the exposure authority; the harness
+  // catalog must not even be READ for such an agent (a throwing read proves
+  // the offering branch is what answers).
+  it('an offering agent decides from its recorded web interface without a catalog read', async () => {
+    const { exposure, getHarness, listServices } = makeExposure({
+      getHarness: async () => {
+        throw new Error('the catalog must not be read for an offering agent');
+      },
+      listServices: async () => [endpoint({ name: 'app', targetPort: 8080 })],
+    });
+    expect(
+      await exposure.decide(offeringAgent({ serviceName: 'app', port: 8080 }), async () =>
+        runningState(),
+      ),
+    ).toEqual({ kind: 'endpoint', endpoint: endpoint({ name: 'app', targetPort: 8080 }) });
+    expect(getHarness).not.toHaveBeenCalled();
+    expect(listServices).toHaveBeenCalledTimes(1);
+  });
+
+  it('an offering without a web interface is none even when the catalog row declares one', async () => {
+    const { exposure, getHarness, listServices } = makeExposure(); // the row declares web
+    expect(await exposure.decide(offeringAgent(), async () => runningState())).toEqual({
+      kind: 'none',
+    });
+    expect(getHarness).not.toHaveBeenCalled();
+    expect(listServices).not.toHaveBeenCalled();
+  });
 });
 
 describe('ensure', () => {
@@ -433,6 +498,31 @@ describe('ensure', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]?.[0])).toContain('rpc');
     expect(String(warn.mock.calls[0]?.[0])).not.toContain('GATEWAY SECRET TEXT');
+  });
+
+  // #366 — the offering pair, not the catalog pair, is exposed; no catalog
+  // read happens for an offering agent.
+  it('an offering agent exposes its recorded pair without a catalog read', async () => {
+    const { exposure, exposeService, getHarness } = makeExposure({
+      getHarness: async () => {
+        throw new Error('the catalog must not be read for an offering agent');
+      },
+      listServices: async () => [],
+    });
+    await exposure.ensure(offeringAgent({ serviceName: 'app', port: 8080 }));
+    expect(getHarness).not.toHaveBeenCalled();
+    expect(exposeService).toHaveBeenCalledTimes(1);
+    expect(exposeService).toHaveBeenCalledWith(
+      expect.objectContaining({ sandbox: SANDBOX, name: 'app', targetPort: 8080 }),
+    );
+  });
+
+  it('an offering without a web interface makes no RPC even when the catalog declares one', async () => {
+    const { exposure, listServices, exposeService, getHarness } = makeExposure();
+    expect(await exposure.ensure(offeringAgent())).toBeUndefined();
+    expect(getHarness).not.toHaveBeenCalled();
+    expect(listServices).not.toHaveBeenCalled();
+    expect(exposeService).not.toHaveBeenCalled();
   });
 });
 

@@ -157,6 +157,7 @@ export function createMemoryAgentStore(opts?: {
       sharedVolumeName: input.sharedVolumeName,
       generation: 1,
       sandboxName,
+      ...(input.offering !== undefined ? { offering: input.offering } : {}),
       createdAt,
       updatedAt: createdAt,
     };

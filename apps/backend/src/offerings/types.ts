@@ -33,6 +33,12 @@ export interface OfferingsConfig {
   discovery?: OfferingDiscoveryConfig;
   /** Default token PATH for sources that carry none of their own. */
   tokenPath?: string;
+  /** #366 — the approved image registry/repository prefixes an offering's
+   *  digest-pinned image must extend (the image starts with `<prefix>/`).
+   *  Operator setting (owner decision 2026-12-03); the shipped default is the
+   *  project the console's own harness images come from. An empty list
+   *  refuses every offering image (fail-closed), never all images. */
+  approvedRegistries: readonly string[];
   fetchTimeoutMs: number;
   maxDocumentBytes: number;
   cacheEntries: number;
@@ -51,9 +57,19 @@ export const DEFAULT_OFFERING_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 export const MIN_OFFERING_CACHE_MAX_BYTES = 64 * 1024;
 export const MAX_OFFERING_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
+/** The shipped approved image registry (#366, owner decision 2026-12-03): the
+ *  registry `DEFAULT_HARNESS_CATALOG`'s pins come from. Operators may add a
+ *  mirror by setting `OFFERING_APPROVED_REGISTRIES`; the digest pin stays the
+ *  supply-chain guarantee (invariant 5), the registry is the operator's
+ *  choice. */
+export const DEFAULT_APPROVED_OFFERING_REGISTRIES: readonly string[] = [
+  'quay.io/rh-aiservices-bu/agents-jukebox-images',
+];
+
 /** Compiled defaults for test and legacy literal `BackendConfig` objects. */
 export const DEFAULT_OFFERINGS_CONFIG: OfferingsConfig = {
   sources: [],
+  approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
   fetchTimeoutMs: DEFAULT_OFFERING_FETCH_TIMEOUT_MS,
   maxDocumentBytes: DEFAULT_OFFERING_MAX_DOCUMENT_BYTES,
   cacheEntries: DEFAULT_OFFERING_CACHE_ENTRIES,

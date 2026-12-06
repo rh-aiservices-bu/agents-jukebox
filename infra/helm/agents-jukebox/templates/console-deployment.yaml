@@ -228,6 +228,16 @@ spec:
             - name: OFFERING_SOURCES
               value: {{ toJson $offerings.sources | quote }}
             {{- end }}
+            # #366 — the approved image registries for an offering's runtime
+            # pin. A list (including []) renders; an explicit [] is the
+            # lockdown that refuses every offering image. An explicit null or
+            # an omitted key renders nothing, so the backend's compiled
+            # default (the shipped registry) applies — never a silent
+            # fallback from a value the operator set.
+            {{- if not (kindIs "invalid" $offerings.approvedRegistries) }}
+            - name: OFFERING_APPROVED_REGISTRIES
+              value: {{ toJson $offerings.approvedRegistries | quote }}
+            {{- end }}
             {{- $discovery := $offerings.discovery | default dict }}
             {{- if and $discovery.repository $discovery.path }}
             - name: OFFERING_DISCOVERY

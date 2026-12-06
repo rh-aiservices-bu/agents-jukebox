@@ -2,7 +2,10 @@
 // backend agent store/API and the frontend; dates are ISO-8601 strings.
 // The string lists mirror the CHECK constraints in
 // apps/backend/src/db/migrations/004-agents.sql — change both together.
+
+import { type HarnessCatalogEntry, isExposureDeclared } from './harness-catalog.js';
 import type { Harness } from './index.js';
+import type { AgentOfferingRelease } from './offerings.js';
 
 export const STORAGE_MODES = ['private', 'shared'] as const;
 export type StorageMode = (typeof STORAGE_MODES)[number];
@@ -67,8 +70,50 @@ export interface Agent {
   // The gateway sandbox name (#80, ADR-010 amendment), <= 19 chars — a
   // generated DB column (migration 005), never written by the app.
   sandboxName: string;
+  // #366 — the offering release this agent was created from, if any. Absent
+  // = an agent created the old way: its image/resources still come from the
+  // harness catalog. Present = the recorded image and resources are the
+  // runtime on every create/recreate; the catalog never substitutes.
+  offering?: AgentOfferingRelease;
   createdAt: string; // ISO
   updatedAt: string; // ISO
+}
+
+/** #366 — the service pair an agent publishes through the proxied-app
+ *  surface. A recorded offering's `web` interface wins; an offering that
+ *  declares no web interface is never exposed through the harness catalog's
+ *  pair (owner decision 2026-12-03). An agent created the old way keeps the
+ *  catalog row's declaration unchanged. */
+export interface AgentExposure {
+  serviceName: string;
+  targetPort: number;
+}
+
+export function agentExposure(
+  agent: Pick<Agent, 'offering'>,
+  catalogRow: Pick<HarnessCatalogEntry, 'exposedPort' | 'serviceName'> | undefined,
+): AgentExposure | undefined {
+  // The optional chain is deliberate: a corrupted stored release must degrade
+  // to "no exposure" (the run-time composer answers the typed refusal), never
+  // throw from a read path.
+  const web = agent.offering?.runtime?.interface?.web;
+  if (web !== undefined) {
+    return { serviceName: web.serviceName, targetPort: web.port };
+  }
+  if (agent.offering !== undefined) {
+    return undefined;
+  }
+  if (
+    catalogRow === undefined ||
+    catalogRow.exposedPort === null ||
+    catalogRow.exposedPort === undefined ||
+    catalogRow.serviceName === null ||
+    catalogRow.serviceName === undefined ||
+    !isExposureDeclared(catalogRow)
+  ) {
+    return undefined;
+  }
+  return { serviceName: catalogRow.serviceName, targetPort: catalogRow.exposedPort };
 }
 
 // #80: `agent-` + the first 13 hex digits of the uuid (no hyphens) = 19

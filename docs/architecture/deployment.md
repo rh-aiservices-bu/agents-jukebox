@@ -685,12 +685,31 @@ rule-to-refusal checklist).
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `offerings.sources` | `OFFERING_SOURCES` | `[]` | Approved source repositories as JSON `[{"repository":"https://github.com/<owner>/<repo>","tokenPath":"/mounted/file"}]`; `tokenPath` is optional. Only `https://github.com/<owner>/<repo>` is accepted; the backend canonicalises it (lower-case host/path, no `.git`, slash, port, query, credentials) and refuses any other host at boot. An empty list means every reference answers `source_not_approved`; a directly supplied document still validates. |
+| `offerings.approvedRegistries` | `OFFERING_APPROVED_REGISTRIES` | `["quay.io/rh-aiservices-bu/agents-jukebox-images"]` | #366 — the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (the image starts with `<prefix>/`). Entries are trimmed, lower-cased and must be a bare prefix (no tag); an invalid shape or a duplicate fails at boot. Three states: a list is the allow-list; omitting the key (or `null`) renders no env and the backend applies the compiled default, that same shipped registry; an explicit `[]` is a deliberate lockdown (every offering image refused `offering_unsupported`), never a fallback to the default. The digest pin is invariant 5's supply-chain guarantee; the list is the operator's registry choice (a mirror is legitimate). |
 | `offerings.discovery.repository` / `.path` | `OFFERING_DISCOVERY` | unset | The trusted discovery location (repository + repository-relative catalogue path), published as configuration. M25 reads no catalogue (owner decision 2026-12-03); both keys must be set for the env entry to render. |
 | `offerings.sourceToken.secretName` / `.secretKey` / `.mountPath` | `OFFERING_SOURCE_TOKEN_PATH` | unset | The optional private-source token. An existing Secret in the release namespace is mounted read-only at `mountPath`, and the backend env carries the **file PATH only** (the `console.auth.clientSecret` pattern; invariant 3). The token is read per fetch, registered with the credential log scrubber for the request's lifetime and never logged. A source entry's own `tokenPath` overrides the deployment-wide path. |
 | `offerings.fetchTimeoutMs` | `OFFERING_FETCH_TIMEOUT_MS` | `10000` | Wall-clock bound of one fetch; a timeout is `offering_source_unavailable` (retryable). Accepted 1000-120000; the backend fails loud outside it. |
 | `offerings.maxDocumentBytes` | `OFFERING_MAX_DOCUMENT_BYTES` | `262144` | Size cap applied before parsing a supplied document and to a fetched response (streamed and declared `content-length`). A larger document is `offering_invalid` with rule `document_too_large`. Accepted 1024-4194304 (the `kube/request.ts` 4 MiB ceiling); the backend fails loud outside it. |
 | `offerings.cacheEntries` | `OFFERING_CACHE_ENTRIES` | `64` | Bound of the in-memory cache keyed by repository, commit and path. A pinned commit is immutable, so entries never expire; the least recently used is evicted past the bound. Accepted 1-1024. |
 | `offerings.cacheMaxBytes` | `OFFERING_CACHE_MAX_BYTES` | `8388608` (8 MiB) | The total retained document bytes — the cache's real memory bound; the coldest entries are evicted when either this or `cacheEntries` is exceeded, and a single document larger than the budget is served but never retained. Accepted 65536-67108864; the backend fails loud outside it. |
+
+**Recorded release and pinned runtime (#366).** An agent created from an
+offering records that release on its row (`025-agent-offering.sql`): the
+offering id and version, the verified (`{repository, revision, path}`) or
+unverified (`{source: "unverified", sha256}`) source, the exact image pin,
+CPU/memory and the volume size, the interface declaration, the declared
+policy baseline and the skill revisions. Every start and recreate creates
+the sandbox with the recorded image and resources, so a catalog row that
+later moved on never substitutes another release; the recorded image must
+still be digest-pinned and on `offerings.approvedRegistries`, and the
+recorded baseline is re-checked against the platform composer — it may keep
+every mandatory grant, add no write path, keep
+`landlock.compatibility: hard_requirement` and carry no network policies,
+or the create is refused `offering_unsupported`. Upgrading an existing
+agent to a newer offering release is not supported in this surface (the
+contract forbids silently substituting a release). Migration `025` is
+additive: an agent created the old way carries seven NULLs and composes
+exactly as before.
 
 Fetch behaviour: one HTTPS GET to `raw.githubusercontent.com` (the fixed raw
 host mapped from an approved `github.com` repository — the caller never names

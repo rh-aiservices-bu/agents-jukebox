@@ -23,11 +23,7 @@ import type {
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
-import {
-  isChatCatalogDeclared,
-  isConsoleChannelHost,
-  isExposureDeclared,
-} from '@agents-jukebox/shared';
+import { agentExposure, isChatCatalogDeclared, isConsoleChannelHost } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import { appPath as appPathFor } from '../apps/prefix.js';
@@ -615,13 +611,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return true;
     }
     if (snapshot.exists) return false; // proceed
-    // Size derivation mirrors the create path: the per-harness catalog
-    // row's admin-validated volume_size, falling back to
-    // AGENT_VOLUME_SIZE inside provision (volumes.ts). The `enabled`
-    // flag is deliberately ignored — the runtime read for existing
-    // agents ignores it too.
-    let size: string | undefined;
-    if (harnessStore !== undefined) {
+    // Size derivation mirrors the create path: #366 — an offering agent's
+    // recorded runtime volume size wins (the release pins it); otherwise the
+    // per-harness catalog row's admin-validated volume_size, falling back to
+    // AGENT_VOLUME_SIZE inside provision (volumes.ts). The `enabled` flag is
+    // deliberately ignored — the runtime read for existing agents ignores it
+    // too.
+    let size: string | undefined = agent.offering?.runtime.volumeSize;
+    if (size === undefined && harnessStore !== undefined) {
       size = (await harnessStore.getHarness(agent.harness))?.volumeSize ?? undefined;
     }
     req.log.warn(
@@ -1019,15 +1016,17 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
       }
       // #113 — the "Open app" path is SERVER-owned: one catalog read here
-      // (the detail route only) feeds the shared `isExposureDeclared`
-      // predicate, and `null` means this harness declares no web UI. The
-      // other five `toAgentDetail` sites (create, PATCH, start, stop,
-      // recreate) deliberately omit the field: the SPA reads `view.agent`
-      // from this route, never from a lifecycle response. `appPath` is
-      // decoration: a failed catalog read omits the button (null), never the
-      // page — this route also carries the terminal/share/lifecycle controls.
+      // (the detail route only) feeds the exposure decision, and `null` means
+      // no web UI. #366 — an offering agent's recorded interface is the
+      // authority, so it needs no catalog read; an old-way agent keeps the
+      // catalog row's declaration. The other five `toAgentDetail` sites
+      // (create, PATCH, start, stop, recreate) deliberately omit the field:
+      // the SPA reads `view.agent` from this route, never from a lifecycle
+      // response. `appPath` is decoration: a failed catalog read omits the
+      // button (null), never the page — this route also carries the
+      // terminal/share/lifecycle controls.
       let catalogRow: HarnessCatalogEntry | undefined;
-      if (harnessStore !== undefined) {
+      if (harnessStore !== undefined && lookup.agent.offering === undefined) {
         try {
           catalogRow = await harnessStore.getHarness(lookup.agent.harness);
         } catch (err) {
@@ -1038,9 +1037,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
       }
       const detailAppPath =
-        catalogRow !== undefined && isExposureDeclared(catalogRow)
-          ? appPathFor(lookup.agent.id)
-          : null;
+        agentExposure(lookup.agent, catalogRow) !== undefined ? appPathFor(lookup.agent.id) : null;
       return reply.code(200).send({
         ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status),
         appPath: detailAppPath,

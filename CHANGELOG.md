@@ -37,6 +37,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   adds no console egress restriction. No route yet: the module is the surface
   #366/#367 call.
 
+- feat(offerings): record release provenance and pin the runtime (#366, M25) —
+  an agent created from an offering records that release on its row (migration
+  `025-agent-offering.sql`: identity, version, verified or unverified source,
+  the digest-pinned image, CPU/memory and volume size, the interface, the
+  declared policy baseline and the skill revisions) and every start and
+  recreate creates its sandbox with the RECORDED image and resources, so a
+  harness catalog row that later moved on never substitutes another release.
+  The offered image must stay a registry-qualified digest pin on
+  `offerings.approvedRegistries` (default the shipped registry), and the
+  offering's policy baseline is a checked declaration, never a replacement:
+  it must keep every mandatory grant of the platform composer, add no
+  read-write path, keep `landlock.compatibility: hard_requirement` and carry
+  no network policies, or the create is refused `offering_unsupported`. A
+  `web` offering's exposed service and port come from its recorded interface
+  (proxy and app link included). Agents created the old way carry seven NULLs
+  and compose byte-identically to before.
+
 - feat(auth): delegated bearer authentication (#364, M25) — a trusted
   client (the realm's `record-store-artie` test client; #370's reference
   client is the first real one) may call a fixed, reviewed route list

@@ -7,6 +7,7 @@
 import type {
   Agent,
   AgentConfig,
+  AgentOfferingRelease,
   ApprovedNetworkRule,
   Harness,
   HarnessCatalogEntry,
@@ -31,6 +32,7 @@ import {
   createAgentRuntime,
   loadAgentRuntimeConfig,
   projectAgentStatus,
+  resolveAgentRuntime,
 } from '../agents/runtime.js';
 import type { HarnessRuntimeConfig } from '../config.js';
 import {
@@ -43,7 +45,10 @@ import {
   type AgentCreateRequest,
   MUTATING_ABORT_MESSAGE,
   type SandboxSummary,
+  SERVICE_AUTHORIZATION_STRIP,
 } from '../gateway/client.js';
+import { assertOfferingHarnessEnabled, validateOfferingImage } from '../offerings/accept.js';
+import { DEFAULT_APPROVED_OFFERING_REGISTRIES, OfferingError } from '../offerings/types.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import type { ChannelKeyStore } from '../sessions/index.js';
@@ -77,6 +82,43 @@ function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
     memory: '4Gi',
   };
   return { ccbox: entry, ocbox: entry, qcbox: entry, cxbox: entry, ompbox: entry };
+}
+
+/** #366 — the recorded release of a test offering. Its image is on the
+ *  shipped approved registry and differs from the catalog fixture on purpose:
+ *  a catalog row that moved on must never change an offering agent's runtime. */
+const RECORDED_OFFERING_IMAGE = `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'e'.repeat(64)}`;
+
+function offeringRelease(overrides: Partial<AgentOfferingRelease> = {}): AgentOfferingRelease {
+  const platform = composeAgentPolicy({});
+  return {
+    id: 'example-offering',
+    version: '1.0.0',
+    source: {
+      repository: 'https://github.com/rh-aiservices-bu/record-store',
+      revision: 'f'.repeat(40),
+      path: 'offerings/example.yaml',
+    },
+    image: RECORDED_OFFERING_IMAGE,
+    imageDigest: `sha256:${'e'.repeat(64)}`,
+    skillRevisions: [],
+    runtime: {
+      cpu: '1',
+      memory: '2Gi',
+      volumeSize: '5Gi',
+      interface: { primary: 'terminal', supported: ['terminal'] },
+    },
+    policyBaseline: {
+      version: 1,
+      filesystem: {
+        readOnly: [...platform.filesystem.readOnly],
+        readWrite: [...platform.filesystem.readWrite],
+      },
+      landlock: { compatibility: 'hard_requirement' },
+      networkPolicies: {},
+    },
+    ...overrides,
+  };
 }
 
 /** #90 — a catalog row shaped like the boot seed's (pin metadata parsed from
@@ -425,6 +467,269 @@ describe('composeAgentCreateRequest', () => {
     });
     expect(req.spec.providers).toEqual(['m8-ocbox-opencode-maas', `aj-channel-${AGENT_ID}`]);
     expect(req.spec.command).toEqual([]);
+  });
+});
+
+// #366 — the recorded release is the runtime on every create and recreate.
+// The offering acceptance checks and the strict baseline live beside it.
+describe('offering-pinned runtime (#366)', () => {
+  it('an agent with a recorded release composes that image and those resources', () => {
+    const agent = makeAgent({ offering: offeringRelease() });
+    const catalog = makeCatalogRow('ccbox', {
+      image: `quay.io/example/ccbox:9.9.9@sha256:${'1'.repeat(64)}`,
+      cpu: '8',
+      memory: '16Gi',
+    });
+    const runtime = resolveAgentRuntime({
+      agent,
+      catalog,
+      defaults: harnessCatalogFixture(),
+      approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+    });
+    expect(runtime).toEqual({ image: RECORDED_OFFERING_IMAGE, cpu: '1', memory: '2Gi' });
+    const req = composeAgentCreateRequest({
+      agent,
+      workspace: 'default',
+      runtime,
+      environment: {},
+      providers: [],
+      networkPolicy: [],
+      requestId: 'req-offering',
+    });
+    expect(req.spec.template.image).toBe(RECORDED_OFFERING_IMAGE);
+    expect(req.spec.template.resources).toEqual({ limits: { cpu: '1', memory: '2Gi' } });
+  });
+
+  it('an agent created the old way resolves the catalog row exactly as before', () => {
+    const agent = makeAgent();
+    const catalog = makeCatalogRow('ccbox', {
+      image: `quay.io/example/ccbox:3.0.0@sha256:${'2'.repeat(64)}`,
+      cpu: '4',
+      memory: '8Gi',
+    });
+    expect(
+      resolveAgentRuntime({
+        agent,
+        catalog,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).toEqual({ image: catalog.image, cpu: '4', memory: '8Gi' });
+    expect(
+      resolveAgentRuntime({
+        agent,
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).toEqual(harnessCatalogFixture().ccbox);
+  });
+
+  it('recreate keeps the recorded image after the catalog row moved on', async () => {
+    const recorded = offeringRelease();
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {}),
+        createAgentSandbox: vi.fn(async () => ({ sandboxId: 'sbx-2' })),
+      },
+      getHarness: vi.fn(async () =>
+        makeCatalogRow('ccbox', {
+          image: `quay.io/example/ccbox:9.9.9@sha256:${'1'.repeat(64)}`,
+          cpu: '8',
+          memory: '16Gi',
+        }),
+      ),
+      // Production `bumpGeneration` is `UPDATE … RETURNING *`, so the bumped
+      // row keeps the recorded release; mirror that here.
+      bumpGeneration: vi.fn(async (id: string) =>
+        makeAgent({ id, generation: 2, offering: recorded }),
+      ),
+    });
+    await runtime.recreate(makeAgent({ offering: recorded }));
+    const req = gatewayCall(gateway);
+    expect(req.spec.template.image).toBe(recorded.image);
+    expect(req.spec.template.resources).toEqual({ limits: { cpu: '1', memory: '2Gi' } });
+  });
+
+  it('a recorded web interface drives the create service exposure, not the catalog pair', async () => {
+    const recorded = offeringRelease({
+      runtime: {
+        cpu: '1',
+        memory: '2Gi',
+        volumeSize: '5Gi',
+        interface: {
+          primary: 'web',
+          supported: ['web', 'terminal'],
+          web: { serviceName: 'app', port: 8080 },
+        },
+      },
+    });
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {}),
+        createAgentSandbox: vi.fn(async () => ({ sandboxId: 'sbx-2' })),
+      },
+      // The catalog declares a DIFFERENT exposure; the offering must win.
+      getHarness: vi.fn(async () =>
+        makeCatalogRow('ccbox', { exposedPort: 3000, serviceName: 'web-ui' }),
+      ),
+      bumpGeneration: vi.fn(async (id: string) =>
+        makeAgent({ id, generation: 2, offering: recorded }),
+      ),
+    });
+    await runtime.recreate(makeAgent({ offering: recorded }));
+    expect(gatewayCall(gateway).serviceExposures).toEqual([
+      { service: 'app', targetPort: 8080, authorizationMode: SERVICE_AUTHORIZATION_STRIP },
+    ]);
+  });
+
+  it('a corrupted recorded runtime refuses with the typed offering error, never an untyped 500', async () => {
+    const corrupted = offeringRelease({
+      runtime: { cpu: 'lots' } as unknown as AgentOfferingRelease['runtime'],
+    });
+    expect(() =>
+      resolveAgentRuntime({
+        agent: makeAgent({ offering: corrupted }),
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).toThrow(OfferingError);
+
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {}),
+      },
+      bumpGeneration: vi.fn(async (id: string) =>
+        makeAgent({ id, generation: 2, offering: corrupted }),
+      ),
+    });
+    await expect(runtime.recreate(makeAgent({ offering: corrupted }))).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('a corrupted recorded baseline refuses with the typed offering error', () => {
+    const corrupted = offeringRelease({
+      policyBaseline: { version: 1 } as unknown as AgentOfferingRelease['policyBaseline'],
+    });
+    try {
+      resolveAgentRuntime({
+        agent: makeAgent({ offering: corrupted }),
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      });
+      throw new Error('expected the corrupted baseline to be refused');
+    } catch (err) {
+      expect(err).toBeInstanceOf(OfferingError);
+      expect((err as OfferingError).requirement).toBe('openshell.policy');
+    }
+  });
+
+  it('a recorded release from an unapproved registry refuses the recreate', async () => {
+    const recorded = offeringRelease({
+      image: `quay.io/not-approved/ccbox:1.0.0@sha256:${'3'.repeat(64)}`,
+      imageDigest: `sha256:${'3'.repeat(64)}`,
+    });
+    expect(() =>
+      resolveAgentRuntime({
+        agent: makeAgent({ offering: recorded }),
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).toThrow(OfferingError);
+
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        deleteAndWait: vi.fn(async () => {}),
+      },
+      bumpGeneration: vi.fn(async (id: string) =>
+        makeAgent({ id, generation: 2, offering: recorded }),
+      ),
+    });
+    await expect(runtime.recreate(makeAgent({ offering: recorded }))).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('a recorded baseline that dropped a platform grant refuses the create', () => {
+    const baseline = offeringRelease().policyBaseline;
+    const dropped = offeringRelease({
+      policyBaseline: {
+        ...baseline,
+        filesystem: {
+          readOnly: baseline.filesystem.readOnly.filter((path) => path !== '/etc'),
+          readWrite: [...baseline.filesystem.readWrite],
+        },
+      },
+    });
+    expect(() =>
+      resolveAgentRuntime({
+        agent: makeAgent({ offering: dropped }),
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).toThrow(OfferingError);
+  });
+
+  it('a shared offering agent must keep the shared-mount grant in its baseline', () => {
+    const agent = makeAgent({ sharedVolumeName: 'team-a', offering: offeringRelease() });
+    expect(() =>
+      resolveAgentRuntime({
+        agent,
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).toThrow(OfferingError);
+    const withMount = makeAgent({
+      sharedVolumeName: 'team-a',
+      offering: (() => {
+        const recorded = offeringRelease();
+        recorded.policyBaseline.filesystem.readWrite.push('/sandbox/shared/team-a');
+        return recorded;
+      })(),
+    });
+    expect(() =>
+      resolveAgentRuntime({
+        agent: withMount,
+        catalog: undefined,
+        defaults: harnessCatalogFixture(),
+        approvedRegistries: DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      }),
+    ).not.toThrow();
+  });
+
+  it('the acceptance checks refuse a tag without a digest, an unapproved registry and a disabled harness', () => {
+    expect(() =>
+      validateOfferingImage(
+        'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0',
+        DEFAULT_APPROVED_OFFERING_REGISTRIES,
+      ),
+    ).toThrow(OfferingError);
+    expect(() => validateOfferingImage(RECORDED_OFFERING_IMAGE, ['quay.io/other'])).toThrow(
+      OfferingError,
+    );
+    expect(() =>
+      validateOfferingImage(RECORDED_OFFERING_IMAGE, DEFAULT_APPROVED_OFFERING_REGISTRIES),
+    ).not.toThrow();
+    expect(() => assertOfferingHarnessEnabled(undefined)).toThrow(OfferingError);
+    expect(() => assertOfferingHarnessEnabled({ enabled: false })).toThrow(OfferingError);
+    expect(() => assertOfferingHarnessEnabled({ enabled: true })).not.toThrow();
+    try {
+      assertOfferingHarnessEnabled({ enabled: false });
+    } catch (err) {
+      expect((err as OfferingError).requirement).toBe('runtime.harness');
+    }
   });
 });
 

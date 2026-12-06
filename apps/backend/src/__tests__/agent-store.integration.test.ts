@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { agentSandboxName } from '@agents-jukebox/shared';
+import { type AgentOfferingRelease, agentSandboxName } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -54,6 +54,43 @@ function newAgent(overrides: Partial<CreateAgentInput> = {}): CreateAgentInput {
     volumeName: `agent-${id}`,
     sharedVolumeName: null,
     ...overrides,
+  };
+}
+
+/** #366 — one recorded release in the unverified-source form (a supplied
+ *  document with its SHA-256), a web interface and one skill revision. */
+function newOffering(): AgentOfferingRelease {
+  return {
+    id: 'example-offering',
+    version: '1.0.0',
+    source: { source: 'unverified', sha256: 'a'.repeat(64) },
+    image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+    imageDigest: `sha256:${'b'.repeat(64)}`,
+    skillRevisions: [
+      {
+        id: 'example-skill',
+        version: '0.1.0',
+        repository: 'https://github.com/rh-aiservices-bu/record-store',
+        revision: 'c'.repeat(40),
+        directory: 'skills/example-skill',
+      },
+    ],
+    runtime: {
+      cpu: '1',
+      memory: '2Gi',
+      volumeSize: '5Gi',
+      interface: {
+        primary: 'web',
+        supported: ['web', 'terminal'],
+        web: { serviceName: 'app', port: 8080 },
+      },
+    },
+    policyBaseline: {
+      version: 1,
+      filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+      landlock: { compatibility: 'hard_requirement' },
+      networkPolicies: {},
+    },
   };
 }
 
@@ -329,6 +366,50 @@ describeWithDatabase('agent store (integration)', () => {
 
       const fetched = await getAgent(pool, created.id);
       expect(fetched).toEqual(created);
+    });
+  });
+
+  // #366 — the recorded offering release round-trips through every read path,
+  // an old-way agent carries no `offering` key, and migration 025's CHECK
+  // refuses a half-filled row.
+  describe('recorded offering release (#366, migration 025)', () => {
+    it('round-trips the seven recorded fields and leaves old-way agents unchanged', async () => {
+      await withAgentsDb(async (pool) => {
+        const offering = newOffering();
+        const created = await createAgent(pool, newAgent({ offering }));
+        expect(created.offering).toEqual(offering);
+        expect(created.offering?.imageDigest).toBe(offering.imageDigest);
+
+        const fetched = await getAgent(pool, created.id);
+        expect(fetched?.offering).toEqual(offering);
+        const withShares = await getAgentWithShares(pool, created.id);
+        expect(withShares?.agent.offering).toEqual(offering);
+
+        const oldWay = await createAgent(pool, newAgent({ name: 'old-way' }));
+        expect('offering' in oldWay).toBe(false);
+        expect((await getAgent(pool, oldWay.id))?.offering).toBeUndefined();
+      });
+    });
+
+    it('migration 025 re-runs cleanly and the CHECK refuses a half-filled row', async () => {
+      await withAgentsDb(async (pool) => {
+        const sql = readFileSync(join(MIGRATIONS_DIR, '025-agent-offering.sql'), 'utf8');
+        await expect(pool.query(sql)).resolves.toBeDefined();
+        await expect(pool.query(sql)).resolves.toBeDefined();
+
+        const id = randomUUID();
+        await expect(
+          pool.query(
+            `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name,
+                                 shared_volume_name, offering_id)
+             VALUES ($1, 'half-filled', '', 'alice', 'ccbox', 'private', $2, NULL, 'example-offering')`,
+            [id, `agent-${id}`],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+      });
     });
   });
 

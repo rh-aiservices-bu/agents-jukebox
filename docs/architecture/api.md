@@ -83,6 +83,24 @@ Every `Agent` (and so every `AgentSummary`/`AgentDetail`) carries
 routable-name cap, ADR-010 #80 amendment), a generated DB column, never
 written by the app.
 
+An agent created from an offering (#366, M25) also carries `offering`, the
+release recorded at creation: `{ id, version, source, image, imageDigest,
+skillRevisions, runtime, policyBaseline }`. `source` is either a verified
+`{ repository, revision, path }` at a full commit or the marker
+`{ source: "unverified", sha256 }` for a document supplied directly;
+`runtime` is `{ cpu, memory, volumeSize, interface }`; `policyBaseline` is
+the declared, checked OpenShell baseline. The field is absent for an agent
+created the old way, whose image and resources still come from the harness
+catalog. When present, every start and recreate creates the sandbox with
+the RECORDED image and resources — a catalog row that later changed never
+substitutes another release — the recorded image must still be a
+digest-pinned reference on an approved registry
+(`offerings.approvedRegistries`), and the recorded baseline is re-checked
+against the platform composer so a dropped mandatory grant refuses the
+create instead of weakening the policy. Upgrading an existing agent to a
+newer release is not part of this surface; a `web` offering's exposed
+service and port come from its recorded interface.
+
 ## Roles
 
 Every by-id route resolves the caller's role on the agent before doing

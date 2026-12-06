@@ -118,6 +118,15 @@
             }
           }
         },
+        "approvedRegistries": {
+          "type": "array",
+          "description": "OFFERING_APPROVED_REGISTRIES: the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (#366). Default is the project the console's own harness images come from; add an operator mirror here. An empty array refuses every offering image (fail-closed).",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)*$"
+          },
+          "uniqueItems": true
+        },
         "fetchTimeoutMs": {
           "type": "integer",
           "minimum": 1000,

@@ -3,6 +3,7 @@ import { Writable } from 'node:stream';
 import {
   AGENTS_LIST_MAX,
   type Agent,
+  type AgentOfferingRelease,
   HARNESS_BINARIES,
   SHARED_PROVIDERS_MAX,
 } from '@agents-jukebox/shared';
@@ -9052,6 +9053,30 @@ describe('#180 start/recreate PVC self-heal', () => {
   /** The seeded agent A's own claim name (agentVolumeName shape). */
   const AGENT_CLAIM = 'agent-a0000000-0000-4000-8000-000000000001';
 
+  /** #366 — a recorded offering release with its own volume size. */
+  function offeringFixture(volumeSize = '7Gi'): AgentOfferingRelease {
+    return {
+      id: 'example-offering',
+      version: '1.0.0',
+      source: { source: 'unverified', sha256: 'a'.repeat(64) },
+      image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      skillRevisions: [],
+      runtime: {
+        cpu: '1',
+        memory: '2Gi',
+        volumeSize,
+        interface: { primary: 'terminal', supported: ['terminal'] },
+      },
+      policyBaseline: {
+        version: 1,
+        filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+        landlock: { compatibility: 'hard_requirement' },
+        networkPolicies: {},
+      },
+    };
+  }
+
   async function setup(opts?: {
     missingAgentPvc?: boolean;
     failGetPvc?: boolean;
@@ -9117,6 +9142,43 @@ describe('#180 start/recreate PVC self-heal', () => {
         { agentId: agentA.id, volumeName: AGENT_CLAIM, size: '20Gi' },
       ]);
       expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #366 — the recorded release pins the volume size; the catalog row is the
+  // fallback for an agent created the old way only.
+  it('happy: an offering agent heals with the RECORDED volume size, not the catalog row', async () => {
+    const { app, store, volumes, runtime } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: '20Gi',
+    });
+    const id = 'c0000000-0000-4000-8000-000000000003';
+    const agent = await store.createAgent({
+      id,
+      name: 'offering-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${id}`,
+      sharedVolumeName: null,
+      offering: offeringFixture('7Gi'),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/start`,
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.provisionCalls).toEqual([
+        { agentId: agent.id, volumeName: `agent-${id}`, size: '7Gi' },
+      ]);
+      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agent.id)).toBe(true);
     } finally {
       await app.close();
     }

@@ -1,8 +1,14 @@
 import {
   AGENT_ID_PATTERN,
   type Agent,
+  type AgentOfferingRelease,
+  type AgentOfferingRuntime,
   type AgentShare,
   type Harness,
+  type OfferingOpenShellPolicy,
+  type OfferingRecordedSource,
+  type OfferingSkillRevision,
+  offeringImageDigest,
   type PrincipalType,
   type StorageMode,
 } from '@agents-jukebox/shared';
@@ -20,6 +26,15 @@ interface AgentRow {
   shared_volume_name: string | null;
   generation: number;
   sandbox_name: string;
+  // #366 — the recorded offering release; all seven are null together or set
+  // together (migration 025's CHECK), so a partial row is a bug, never data.
+  offering_id: string | null;
+  offering_version: string | null;
+  offering_source: OfferingRecordedSource | null;
+  image_pin: string | null;
+  runtime_resources: AgentOfferingRuntime | null;
+  policy_baseline: OfferingOpenShellPolicy | null;
+  skill_revisions: OfferingSkillRevision[] | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -47,7 +62,38 @@ interface AgentWithSharesRow extends AgentRow {
   shares: AgentShareAggRow[];
 }
 
+// #366 — the recorded release, or undefined for an agent created the old way.
+// A partial row cannot exist under migration 025's CHECK; if it somehow does
+// (a truncated restore, a hand edit), fail loud: falling back to the catalog
+// would silently substitute a different image for the recorded release.
+function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
+  if (row.offering_id === null) {
+    return undefined;
+  }
+  if (
+    row.offering_version === null ||
+    row.offering_source === null ||
+    row.image_pin === null ||
+    row.runtime_resources === null ||
+    row.policy_baseline === null ||
+    row.skill_revisions === null
+  ) {
+    throw new Error('agent row carries a partial offering release');
+  }
+  return {
+    id: row.offering_id,
+    version: row.offering_version,
+    source: row.offering_source,
+    image: row.image_pin,
+    imageDigest: offeringImageDigest(row.image_pin),
+    skillRevisions: row.skill_revisions,
+    runtime: row.runtime_resources,
+    policyBaseline: row.policy_baseline,
+  };
+}
+
 function toAgent(row: AgentRow): Agent {
+  const offering = toAgentOffering(row);
   return {
     id: row.id,
     name: row.name,
@@ -60,6 +106,7 @@ function toAgent(row: AgentRow): Agent {
     sharedVolumeName: row.shared_volume_name,
     generation: row.generation,
     sandboxName: row.sandbox_name,
+    ...(offering !== undefined ? { offering } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -106,6 +153,10 @@ export interface CreateAgentInput {
   storageMode: StorageMode;
   volumeName: string;
   sharedVolumeName: string | null;
+  // #366 — the offering release this agent is created from (#367's route
+  // passes it after resolution). Absent = an agent created the old way; the
+  // INSERT then writes seven NULLs and every composed value stays as before.
+  offering?: AgentOfferingRelease;
 }
 
 export interface AgentPatch {
@@ -176,11 +227,14 @@ function isConstraintViolation(err: unknown, code: string, constraint: string): 
 }
 
 export async function createAgent(db: Queryable, input: CreateAgentInput): Promise<Agent> {
+  const offering = input.offering;
   let result: { rows: AgentRow[] };
   try {
     result = await db.query<AgentRow>(
-      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name,
+                           offering_id, offering_version, offering_source, image_pin, runtime_resources,
+                           policy_baseline, skill_revisions)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        RETURNING *`,
       [
         input.id,
@@ -191,6 +245,13 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
         input.storageMode,
         input.volumeName,
         input.sharedVolumeName,
+        offering?.id ?? null,
+        offering?.version ?? null,
+        offering === undefined ? null : JSON.stringify(offering.source),
+        offering?.image ?? null,
+        offering === undefined ? null : JSON.stringify(offering.runtime),
+        offering === undefined ? null : JSON.stringify(offering.policyBaseline),
+        offering === undefined ? null : JSON.stringify(offering.skillRevisions),
       ],
     );
   } catch (err) {

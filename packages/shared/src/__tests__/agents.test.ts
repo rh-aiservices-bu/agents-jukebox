@@ -5,12 +5,15 @@ import {
   AGENT_ID_PATTERN,
   AGENT_SANDBOX_NAME_PATTERN,
   AGENT_STATUSES,
+  type Agent,
+  agentExposure,
   agentSandboxName,
   isFullGroupPath,
   PRINCIPAL_TYPES,
   SANDBOX_NAME_MAX_LENGTH,
   STORAGE_MODES,
 } from '../agents.js';
+import type { AgentOfferingRelease } from '../offerings.js';
 
 describe('AGENT_ID_PATTERN', () => {
   it('accepts a randomUUID() output', () => {
@@ -96,5 +99,54 @@ describe('isFullGroupPath (#196)', () => {
 
   it('rejects an empty string', () => {
     expect(isFullGroupPath('')).toBe(false);
+  });
+});
+
+// #366 — the exposure pair an agent publishes: a recorded offering's `web`
+// interface wins over the catalog, and an offering that declares no web
+// interface never inherits the catalog row's pair (owner decision 2026-12-03).
+describe('agentExposure (#366)', () => {
+  function agentWith(
+    web: { serviceName: string; port: number } | undefined,
+  ): Pick<Agent, 'offering'> {
+    const iface =
+      web === undefined
+        ? { primary: 'terminal' as const, supported: ['terminal' as const] }
+        : {
+            primary: 'web' as const,
+            supported: ['web' as const],
+            web: { serviceName: web.serviceName, port: web.port },
+          };
+    return {
+      offering: {
+        runtime: {
+          cpu: '1',
+          memory: '1Gi',
+          volumeSize: '1Gi',
+          interface: iface,
+        },
+      } as unknown as AgentOfferingRelease,
+    };
+  }
+
+  const catalogRow = { exposedPort: 3000, serviceName: 'web-ui' };
+
+  it('a recorded web interface wins over the catalog row', () => {
+    expect(agentExposure(agentWith({ serviceName: 'app', port: 8080 }), catalogRow)).toEqual({
+      serviceName: 'app',
+      targetPort: 8080,
+    });
+  });
+
+  it('a recorded non-web interface never inherits the catalog row', () => {
+    expect(agentExposure(agentWith(undefined), catalogRow)).toBeUndefined();
+  });
+
+  it('an old-way agent keeps the catalog row declaration and its degraded cases', () => {
+    expect(agentExposure({}, catalogRow)).toEqual({ serviceName: 'web-ui', targetPort: 3000 });
+    expect(agentExposure({}, undefined)).toBeUndefined();
+    expect(agentExposure({}, { exposedPort: null, serviceName: 'web-ui' })).toBeUndefined();
+    expect(agentExposure({}, { exposedPort: 3000, serviceName: null })).toBeUndefined();
+    expect(agentExposure({}, { exposedPort: 3000, serviceName: 'Bad Name' })).toBeUndefined();
   });
 });
