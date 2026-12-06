@@ -66,6 +66,7 @@ describe('listSharedProviders', () => {
         harness: 'ccbox',
         hosts: ['maas.example.com'],
         envVar: 'ANTHROPIC_AUTH_TOKEN',
+        platformEnvConflicts: ['ccbox'],
         createdBy: 'admin-sub',
         createdAt: '2026-01-01T00:00:00.000Z',
       },

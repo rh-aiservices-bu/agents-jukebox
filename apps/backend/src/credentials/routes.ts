@@ -17,9 +17,9 @@ import { randomUUID } from 'node:crypto';
 
 import {
   type AgentCredential,
-  HARNESS_CONSUMED_ENV,
   type Harness,
   type HarnessCatalogEntry,
+  isChatCatalogDeclared,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
@@ -41,10 +41,14 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
-import { effectivePlatformEnv } from './platform-env.js';
 import { credentialProviderName, regenerateCredentialProfile } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
+import {
+  type AttachedSharedProvider,
+  type TakenEnvVarSource,
+  takenEnvVars,
+} from './taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
 
@@ -104,6 +108,14 @@ export interface CredentialRouteDeps {
   // composition (DB-free test apps). Production wires it from the
   // shared-env ConfigMap read at boot.
   endpointPathFor?: (harness: Harness) => string;
+  // #342 (M30 30.3) — the attached shared providers' env-var NAMES for the
+  // guard (one entry per name; a provider may return several). Optional
+  // like `endpointPathFor`: absent = no shared-provider source, so DB-free
+  // test apps keep their behavior. Production wires a LIVE-AWARE
+  // derivation in app.ts: the registry row's recorded `envVar` unioned
+  // with the keys its live instance injects (instance → type → profile),
+  // read only in the second pass; no attached provider = no gateway read.
+  listSharedProviderEnvVars?: (agentId: string) => Promise<readonly AttachedSharedProvider[]>;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -148,24 +160,36 @@ const CREDENTIAL_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
   'credential_env_check_unavailable',
   "the platform provider's environment variables could not be read; retry",
 );
-// #334/#394 — only the env-var name and, for a provider collision, the
-// platform provider name (both non-secret) are echoed; the value never
-// reaches this path (the guard precedes registerSecret). ONE code
-// (`credential_env_var_conflict`), two source-specific sentences; a
-// harness-consumed name wins when a live profile also declares it, because
-// "pick a name the harness does not consume" is the actionable remedy.
-// Kept as a named function, not the `CREDENTIAL_ENV_VAR_CONFLICT`
-// constant, which agents/access.ts exports with the different fixed 502
-// remedy sentence.
-type EnvVarConflictSource =
-  | { readonly kind: 'harness'; readonly harness: Harness }
-  | { readonly kind: 'provider'; readonly providerName: string };
+// #334/#394/#343 — only env-var names, credential names and the platform
+// provider name (all non-secret) are echoed; the value never reaches this
+// path (the guard precedes registerSecret). ONE code
+// (`credential_env_var_conflict`), one sentence per source; a
+// harness-consumed name wins over a live profile that also declares it,
+// because "pick a name the harness does not consume" is the actionable
+// remedy. Kept as a named function, not the
+// `CREDENTIAL_ENV_VAR_CONFLICT` constant, which agents/access.ts exports
+// with the different fixed 502 remedy sentence.
+type EnvVarConflictSource = TakenEnvVarSource;
 
 function credentialEnvVarConflict(envVar: string, source: EnvVarConflictSource): AgentErrorBody {
-  const message =
-    source.kind === 'harness'
-      ? `${envVar} is consumed by the ${source.harness} harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name`
-      : `${envVar} is already provided by the platform provider ${source.providerName}; choose a different environment variable name`;
+  let message: string;
+  switch (source.kind) {
+    case 'harness':
+      message = `${envVar} is consumed by the ${source.harness} harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name`;
+      break;
+    case 'platform-provider':
+      message = `${envVar} is already provided by the platform provider ${source.providerName}; choose a different environment variable name`;
+      break;
+    case 'shared-provider':
+      message = `${envVar} is already provided by the shared provider ${source.providerName}; choose a different environment variable name`;
+      break;
+    case 'channel':
+      message = `${envVar} is reserved by the console for this agent's session channel; choose a different environment variable name`;
+      break;
+    case 'credential':
+      message = `${envVar} is already used by the agent credential ${source.credentialName}; choose a different environment variable name`;
+      break;
+  }
   return agentError('credential_env_var_conflict', message);
 }
 // #177 — the refused body is built inline per refusal (the message names
@@ -202,6 +226,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     credentialMaxPerAgent,
     platformProviders,
     endpointPathFor,
+    listSharedProviderEnvVars,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
   // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
@@ -324,22 +349,51 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
                 ),
               );
           }
-          // #334 — a relayed credential whose env var the agent harness's
-          // platform provider already supplies can never attach (the
-          // gateway refuses the sandbox create with a duplicate-env
-          // error). Reject before randomUUID()/registerSecret(): nothing is
-          // written and no secret is registered. The committed profile
-          // table is the authority; the live profile read is additive. An
-          // empty LAUNCH_PROVIDER_<HARNESS> means no platform provider is
-          // attached: skip the check and the read. Fail closed: an
-          // unreadable profile rejects the create (typed, retryable),
-          // never accepts. The #394 harness-consumed row rides the same
-          // union and ordering: it needs no live data but stays behind the
-          // same fail-closed read, so an unreadable profile list is still a
-          // 502, never a 400.
+          // #343 (M30 30.2) — a relayed credential whose env var is already
+          // taken on this agent can never attach (the gateway refuses the
+          // sandbox create with a duplicate-env error). Two lookups over the
+          // one `takenEnvVars` composition, each before
+          // randomUUID()/registerSecret(): nothing is written and no secret
+          // is registered on a refusal.
+          // 1. Relayed-row source only, with no gateway and no registry
+          //    read: a variable held by an existing relayed credential is
+          //    refused first, naming that row — a pre-existing row is never
+          //    masked by a committed platform/harness key or a shared
+          //    provider.
+          // 2. On a miss, the live sources (each fail-closed, inside the
+          //    lock, before randomUUID()/registerSecret()): the #334
+          //    platform check keeps its live profile read when a platform
+          //    provider is attached, and the #342 attached shared providers
+          //    are read LIVE-AWARE (the registry row's recorded envVar
+          //    unioned with the keys its live instance injects) so a key
+          //    the row does not name cannot slip past. The final source
+          //    comes from the same helper with the live profiles, the
+          //    live-aware shared providers and the channel reservation —
+          //    committed table ∪ live profile, the harness sentence winning
+          //    inside it, and the channel name refused last (validation's
+          //    JUKEBOX_ prefix already answers it at the boundary; defence
+          //    in depth). No platform provider and no attached provider →
+          //    neither read touches the gateway.
+          // The row set and the catalog row are read once and reused; the
+          // catalog row also feeds the profile template below.
           const platformProviderName = platformProviders[lookup.agent.harness];
+          const harnessRow = await getHarness?.(lookup.agent.harness);
+          const channelReserved = harnessRow !== undefined && isChatCatalogDeclared(harnessRow);
+          const existingCredentials = await store.list(req.params.id);
+          const rowTaken = takenEnvVars({
+            harness: lookup.agent.harness,
+            platformProviderName: '',
+            liveProfiles: [],
+            existingCredentials,
+            channelReserved: false,
+            sharedProviders: [],
+          });
+          const rowConflict = rowTaken.get(fields.envVar);
+          if (rowConflict !== undefined) {
+            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, rowConflict));
+          }
+          let liveProfiles: ProfileLive[] = [];
           if (platformProviderName !== '') {
-            let liveProfiles: ProfileLive[];
             try {
               liveProfiles = await gateway.listPlatformProfiles();
             } catch (err) {
@@ -349,19 +403,34 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               );
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
-            const platformEnv = effectivePlatformEnv({
-              harness: lookup.agent.harness,
-              providerName: platformProviderName,
-              liveProfiles,
-            });
-            if (platformEnv.has(fields.envVar)) {
-              const source: EnvVarConflictSource = HARNESS_CONSUMED_ENV[
-                lookup.agent.harness
-              ].includes(fields.envVar)
-                ? { kind: 'harness', harness: lookup.agent.harness }
-                : { kind: 'provider', providerName: platformProviderName };
-              return reply.code(400).send(credentialEnvVarConflict(fields.envVar, source));
-            }
+          }
+          // #342 r3 — the attached shared providers' complete key sets,
+          // read in this second pass only (a registry read tells whether
+          // anything is attached; the instance→profile resolution runs only
+          // when it is). A read failure fails closed like the platform read.
+          let sharedProviders: readonly AttachedSharedProvider[] = [];
+          try {
+            sharedProviders = (await listSharedProviderEnvVars?.(req.params.id)) ?? [];
+          } catch (err) {
+            req.log.error(
+              { agentId: req.params.id, err },
+              'agent credential: shared provider env-var read failed',
+            );
+            return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
+          }
+          // The relayed rows were judged above; the final lookup carries the
+          // live platform, the live-aware shared providers and the channel.
+          const taken = takenEnvVars({
+            harness: lookup.agent.harness,
+            platformProviderName,
+            liveProfiles,
+            existingCredentials: [],
+            channelReserved,
+            sharedProviders,
+          });
+          const conflict = taken.get(fields.envVar);
+          if (conflict !== undefined) {
+            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
           }
           // Row-before-gateway ordering is deliberate: a row without a provider
           // is recoverable by DELETE; a provider without a row would be an
@@ -412,7 +481,6 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             // #90 (9.4): a stored catalog profile template is the base; the
             // request's env var and hosts still drive the credential entry and
             // the endpoint list (applyProfileTemplate).
-            const harnessRow = await getHarness?.(lookup.agent.harness);
             const regenerated = regenerateCredentialProfile({
               harness: lookup.agent.harness,
               providerName,
@@ -455,8 +523,10 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               await compensate(store, gateway, req, req.params.id, providerName, credentialId);
               return reply.code(502).send(CREDENTIAL_PROVIDER_FAILED);
             }
-            // Always bumps (#85 § Design 4) — restartRequired becomes true.
-            await bumpConfigVersion(req.params.id);
+            // #443 — the line precedes the bump so a post-commit bump
+            // failure cannot pre-empt it (the #275 shape): the row and the
+            // provider are committed above, and the pending signal still
+            // fails the request as today.
             auditWrite(req, AUDIT_EVENTS.credentialCreate, {
               agentId: req.params.id,
               credentialName: fields.name,
@@ -464,6 +534,8 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               envVar: fields.envVar,
               hostCount: fields.hosts.length,
             });
+            // Always bumps (#85 § Design 4) — restartRequired becomes true.
+            await bumpConfigVersion(req.params.id);
             return reply.code(201).send(row);
           } finally {
             release();
@@ -539,12 +611,15 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             // either way; answer 404 with the same body.
             return reply.code(404).send(CREDENTIAL_NOT_FOUND);
           }
-          await bumpConfigVersion(req.params.id);
+          // #443 — the line precedes the bump so a post-commit bump failure
+          // cannot pre-empt it (the #275 shape): the row is deleted above,
+          // and the pending signal still fails the request as today.
           auditWrite(req, AUDIT_EVENTS.credentialDelete, {
             agentId: req.params.id,
             credentialName: existing.name,
             providerName,
           });
+          await bumpConfigVersion(req.params.id);
           return reply.code(204).send();
         });
       } catch (err) {

@@ -253,7 +253,9 @@ export function registerSharedRegistryRoutes(
   //    an ENDPOINT of that profile AT PORT 443 (the composer emits 443 for
   //    `shared-provider` rules — a host only reachable on 8443 would
   //    register green and never be reachable) and the env var must be one
-  //    of the profile's credential envVars. #208 — this path's profile read
+  //    of the profile's credential envVars (the row records the SELECTED
+  //    name; the guards read the instance's stored names). #208 — this
+  //    path's profile read
   //    is deliberately LIVE (not the available listing's 30 s cache): a
   //    profile imported a moment ago must be registrable at once; a
   //    successful registration drops the cache window so the modal's next
@@ -293,6 +295,10 @@ export function registerSharedRegistryRoutes(
           },
         } as const);
       }
+      // The registry row records the SELECTED env-var name; a profile may
+      // declare several (the guards read the instance's stored credential
+      // names at attach/create, so a multi-credential profile is still
+      // checked in full). The selection must be one of them.
       const profileEnvVars = new Set(
         profile.credentials.flatMap((credential) => [...credential.envVars]),
       );

@@ -508,9 +508,9 @@ credentials' `aj-*` platform profiles; sandbox templates no longer exist (#80, A
 ## Audit logging
 
 Every audited route writes exactly one structured `audit` line after its
-commit — on the success path, or on a committed-then-502 path below
-(ADR-015, #194). A post-commit failure that pre-empts the line is a bug
-(#275), not a sanctioned exception:
+commit — on the success path, or on a committed-then-error path (502 or
+500, below; ADR-015, #194, #275). A post-commit failure that pre-empts the
+line is a bug (#275), not a sanctioned exception:
 `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`. The
 actor rides the auth gate's child-logger binding (§ Console authentication
 below): every line a
@@ -526,7 +526,15 @@ still holds the rule; `applied` names the outcome), `agent.config` with
 `agent.recreate` with `outcome: 'create-failed'` and the committed
 `generation`. The recreate line is emitted only when the generation bump
 committed, so a failed delete, a lock-wait expiry, an ownership conflict or
-a vanished row emits nothing.
+a vanished row emits nothing. Two post-commit steps that could pre-empt a
+line are ordered or guarded so they cannot (#275): the config PUT's
+applied branch (the re-read and stamp) and its final response read run
+inside one guard that emits `agent.config` with the committed host count
+before rethrowing (the answer stays today's 500), while the pending
+`config_version` bump keeps its log-and-continue and cannot lose the line;
+and the shared-providers PUT
+writes `agent.shared-providers` immediately after the committed replace,
+before the `config_version` bump whose failure is likewise an unchanged 500.
 
 | Event | Route | Target fields |
 |---|---|---|

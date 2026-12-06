@@ -1544,11 +1544,15 @@ committed table `HARNESS_PLATFORM_ENV`
 `infra/openshell/profiles/*.yaml` and pinned by
 `profiles-consistency.test.ts`; the live profile that matches the
 configured provider name (`LAUNCH_PROVIDER_<HARNESS>`) contributes its
-declared env vars additively. The create performs one paginated
-platform-profile list before the row insert; an unreadable list fails
-closed (`502 credential_env_check_unavailable`, retry, nothing written),
-and an empty `LAUNCH_PROVIDER_<HARNESS>` disables both the check and the
-read (no platform provider is attached).
+declared env vars additively. The create first refuses a variable already
+held by an existing relayed credential, naming that credential and
+without any gateway call; otherwise, when a platform provider is attached,
+it performs one paginated platform-profile list before the row insert and
+refuses a collision with the committed table or the matching live profile.
+An unreadable list fails closed (`502 credential_env_check_unavailable`,
+retry, nothing written), and an empty `LAUNCH_PROVIDER_<HARNESS>`
+disables both the platform check and the read (no platform provider is
+attached).
 
 Harness-consumed names (#394): the same guard has a second source that is
 harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in
@@ -1556,27 +1560,71 @@ the same module. For ccbox it is `ANTHROPIC_API_KEY`, which Claude Code
 presents as `x-api-key` and which overrides the platform provider's bearer
 `ANTHROPIC_AUTH_TOKEN`; the create refuses it with the same `400
 credential_env_var_conflict` and a message naming the harness behaviour,
-under the same ordering (after the profile read, before any row, secret
-registration or provider write) and the same fail-closed read. It is
+inside the platform check (after the fail-closed live read, before any
+row, secret registration or provider write). It is
 deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
 before this guard is not auto-detected at runtime: its turn fails with the
 model provider's `403 ... Credential is not authorized for this request
 endpoint`, and the remedy is delete + recreate with a name the harness does
-not consume — there is no typed runtime path for that row. Shared
-providers remain #342.
+not consume — there is no typed runtime path for that row.
 
-Residual: the console cannot read a live provider instance's credential
-env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
-platform provider created before a committed profile rename keeps
-injecting the old name (see
-`infra/dev-install/providers.md` § 4b). A collision that still reaches
+Shared providers (#342): an admin-registered shared provider also
+attaches its own env-var NAME at the sandbox create, so the same
+collision class exists outside the relay. The attachment is refused
+before anything is stored: `PUT /api/agents/:id/shared-providers`
+answers `400 shared_provider_env_var_conflict` when a candidate's
+`envVar` is already taken on the agent — the agent harness's committed
+platform/consumed keys, any extra key the live configured platform
+provider instance injects (read from its profile: `listProviders` +
+`listPlatformProfiles`, name → type → profile), the session channel's
+reserved variable, an existing relayed credential's variable, or another
+candidate in the same set — naming the provider, the variable and the
+non-secret source. The registry row records the SELECTED `envVar` and a
+multi-credential profile is legal; the attach judges the UNION of the
+recorded key and the live
+instance's keys — the instance's STORED credential names (the gateway
+keeps the key names and redacts the values; the console reads the names
+only, never a value) plus its current profile's declared keys — never a
+substitution, so a profile edited after
+registration cannot drop the recorded key even when the old instance
+keeps injecting it; an unresolved instance contributes the recorded key
+only. An EMPTY replace (pure detach) has no candidate to check and
+performs no gateway read, so it succeeds during a gateway outage. The
+live read fails closed: `502 shared_provider_env_check_unavailable`,
+retry, nothing
+written. The credential create's second pass reads the same live-aware
+shared-provider key sets (registry row key ∪ live instance keys; a failed
+read fails closed with `502 credential_env_check_unavailable`), so a
+credential can never take a variable the attached instance already
+injects. The whole validate→replace→audit→bump span holds the per-agent
+lock, so two replace-sets cannot interleave their DELETE-then-INSERT
+transactions and leave two colliding providers (the credential create
+joins the same lock); a lock wait past `AGENT_LOCK_WAIT_TIMEOUT_MS`
+answers `409 agent_busy` with nothing written.
+Registration is not refused: the admin list and the registration
+response carry a computed `platformEnvConflicts` (the harnesses whose
+committed tables contain the variable), and the registration modal shows
+the warning inline. A provider registered for, say, ccbox's
+`ANTHROPIC_AUTH_TOKEN` is therefore legal metadata — it simply cannot be
+attached to a ccbox agent. A pre-existing colliding attachment is not
+migrated: its next create/recreate answers the runtime's `502
+credential_env_var_conflict` with the delete-and-recreate remedy below.
+
+Residual: the standalone #334 credential guard is profile-based and does
+not read a live provider instance's stored credential names, so a platform
+provider created before a committed profile rename keeps injecting the old
+name (see `infra/dev-install/providers.md` § 4b). The #342 shared-provider
+guards do read them (`listProviders` returns the stored key names with the
+values redacted; the console never reads a value). A collision that still
+reaches
 the sandbox create — that residual, or a pre-existing row — answers
 `502 credential_env_var_conflict` on start/recreate with a fixed
 delete-and-recreate remedy, never the opaque `agent_runtime_failed`; the
 gateway's own text stays in the request log. Re-create the platform
 provider (§ 4b) when it lags a profile rename, then delete and re-create
 the relayed credential with a different env-var name. Shared providers
-are out of this guard's scope (#342).
+are covered by the attachment guard above (#342); a pre-existing
+colliding attachment reaches the same runtime 502.
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the

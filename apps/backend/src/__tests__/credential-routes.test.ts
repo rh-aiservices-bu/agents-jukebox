@@ -7,10 +7,16 @@
 // (invariant 3).
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent, Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  Harness,
+  HarnessCatalogEntry,
+  HarnessProfileTemplate,
+} from '@agents-jukebox/shared';
+import { isChatCatalogDeclared, SESSION_CHANNEL_TOKEN_ENV } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
@@ -22,6 +28,7 @@ import {
   regenerateCredentialProfile,
 } from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
+import { takenEnvVars } from '../credentials/taken-env-vars.js';
 import {
   NetworkAccessPreset,
   NetworkEnforcementMode,
@@ -51,6 +58,10 @@ import {
 } from './helpers/credentials.js';
 import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import {
+  createMemorySharedRegistryStore,
+  type MemorySharedRegistryStore,
+} from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -64,6 +75,38 @@ const VALID_BODY = {
   hosts: ['maas.example.com'],
   value: SENTINEL_VALUE,
 };
+
+/** #343 — one distinct env var per credential name (a second credential may
+ *  no longer reuse a variable taken on the same agent). */
+function envVarFor(name: string): string {
+  return `CRED_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+/** #342 r3 — one live platform profile carrying `envVars`: the live-aware
+ *  shared-provider read resolves provider instance → `type` → this profile. */
+function liveProfile(id: string, envVars: string[]): ProfileLive {
+  return {
+    id,
+    displayName: id,
+    description: '',
+    category: ProviderProfileCategory.INFERENCE,
+    credentials: envVars.map((envVar) => ({
+      name: envVar,
+      description: '',
+      envVars: [envVar],
+      required: true,
+      authStyle: 'bearer',
+      headerName: 'authorization',
+      queryParam: '',
+      pathTemplate: '',
+    })),
+    endpoints: [],
+    binaries: [],
+    inferenceCapable: false,
+    discovery: { credentials: [] },
+    resourceVersion: 1n,
+  };
+}
 
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
@@ -127,6 +170,9 @@ async function setup(opts?: {
   // #334 — the configured platform provider per harness; absent = the
   // routes' DEFAULT_PROVIDERS default (a stock deployment).
   platformProviders?: Record<Harness, string>;
+  // #342 — the shared registry the attached-shared-provider guard source
+  // reads; absent = no shared-provider source (existing tests unchanged).
+  sharedRegistry?: MemorySharedRegistryStore;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -160,6 +206,7 @@ async function setup(opts?: {
         endpointPathFor: opts?.endpointPathFor,
       },
       harnessStore,
+      sharedRegistry: opts?.sharedRegistry,
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
@@ -509,7 +556,7 @@ describe('POST duplicate name', () => {
     )({
       method: 'POST',
       url: credUrl(ctx.agentA),
-      payload: { ...VALID_BODY, envVar: 'OPENAI_API_KEY' },
+      payload: { ...VALID_BODY, envVar: 'SECONDARY_API_KEY' },
     });
     expect(second.statusCode).toBe(409);
     expectErrorBody(second.json(), 'credential_name_taken');
@@ -566,7 +613,8 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
       expect(guarded.gateway.imports).toEqual([]);
       expect(guarded.gateway.creates).toEqual([]);
-      // The one optional read is the only gateway call a refusal makes.
+      // The one optional read is the only gateway call a refusal makes; its
+      // failure is the fail-closed 502 (pinned by the test below).
       expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
       const config = await guarded.store.getConfig(guarded.agentA.id);
       expect(config.configVersion).toBe(0);
@@ -604,6 +652,33 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       await guarded.app.close();
     }
   });
+
+  it.each(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'])(
+    'a failed profile read answers the fail-closed 502 before the platform/harness refusal (%s)',
+    async (envVar) => {
+      // The #334 order: when a platform provider is attached, the live read
+      // runs before the committed table is judged, so an unreadable list is
+      // a typed 502 for a statically-taken name too — never an accept.
+      const failed = await setup({ gateway: { failListPlatformProfiles: true } });
+      try {
+        const res = await withSession(
+          failed.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(failed.agentA),
+          payload: { ...VALID_BODY, envVar },
+        });
+        expect(res.statusCode).toBe(502);
+        expectErrorBody(res.json(), 'credential_env_check_unavailable');
+        expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+        expect(await failed.credStore.list(failed.agentA.id)).toEqual([]);
+        expect(failed.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+      } finally {
+        await failed.app.close();
+      }
+    },
+  );
 
   it('JUKEBOX_CHANNEL_TOKEN -> 400 even with no platform provider and no gateway call', async () => {
     const guarded = await setup({
@@ -745,6 +820,9 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       const message = res.json().error.message as string;
       expect(message).toContain('CUSTOM_PLATFORM_KEY');
       expect(message).toContain(DEFAULT_PROVIDERS.ccbox);
+      // The name misses the committed table, so pass 1 misses and the live
+      // read runs; the live-only key is refused after it.
+      expect(unioned.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
       expect(await unioned.credStore.list(unioned.agentA.id)).toEqual([]);
     } finally {
       await unioned.app.close();
@@ -835,6 +913,495 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       'createProvider',
     ]);
     expect(ctx.gateway.creates[0]?.credentials).toEqual({ MY_MAAS_KEY: SENTINEL_VALUE });
+  });
+});
+
+describe('POST taken env vars (#343, M30 30.2)', () => {
+  it('a second credential with the same env var -> 400 naming the first credential, nothing written', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(first.statusCode).toBe(201);
+    const createsBefore = ctx.gateway.creates.length;
+    const callsAfterFirst = ctx.gateway.calls.length;
+
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, name: 'second-key', value: 'sk-second-sentinel-0a1b2c' },
+    });
+    expect(second.statusCode).toBe(400);
+    expectErrorBody(second.json(), 'credential_env_var_conflict');
+    expect(second.json().error.message).toBe(
+      'OPENAI_API_KEY is already used by the agent credential my-key; choose a different environment variable name',
+    );
+    const body = JSON.stringify(second.json());
+    expect(body).not.toContain(SENTINEL_VALUE);
+    expect(body).not.toContain('sk-second-sentinel-0a1b2c');
+    const rows = await ctx.credStore.list(ctx.agentA.id);
+    expect(rows.map((row) => row.name)).toEqual(['my-key']);
+    expect(ctx.gateway.creates).toHaveLength(createsBefore);
+    // #343 r1 — the existing row is committed data: refused in pass 1, with
+    // no gateway call of any kind (the live read is never reached).
+    expect(ctx.gateway.calls).toHaveLength(callsAfterFirst);
+  });
+
+  it('a taken variable is refused without a profile read even when that read would fail', async () => {
+    // The live read fails closed on every call: if the duplicate guard
+    // consulted it, this request would answer 502 instead of the typed 400.
+    const guarded = await setup({ gateway: { failListPlatformProfiles: true } });
+    try {
+      const seededId = randomUUID();
+      await guarded.credStore.insert({
+        id: seededId,
+        agentId: guarded.agentA.id,
+        name: 'existing-key',
+        providerName: credentialProviderName(seededId),
+        hosts: ['maas.example.com'],
+        envVar: 'OPENAI_API_KEY',
+      });
+      const res = await withSession(
+        guarded.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(guarded.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'OPENAI_API_KEY is already used by the agent credential existing-key; choose a different environment variable name',
+      );
+      // Pass 1 refused on the existing row: the fail-closed live read is
+      // never attempted and nothing is written.
+      expect(guarded.gateway.calls).toEqual([]);
+      expect(guarded.gateway.creates).toEqual([]);
+      expect(guarded.gateway.imports).toEqual([]);
+      const rows = await guarded.credStore.list(guarded.agentA.id);
+      expect(rows.map((row) => row.name)).toEqual(['existing-key']);
+      const config = await guarded.store.getConfig(guarded.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await guarded.app.close();
+    }
+  });
+
+  it('a pre-existing row on a committed platform/harness key is refused naming the credential, no gateway call', async () => {
+    const overlapped = await setup();
+    try {
+      for (const [name, envVar] of [
+        ['legacy-auth-token', 'ANTHROPIC_AUTH_TOKEN'],
+        ['legacy-api-key', 'ANTHROPIC_API_KEY'],
+      ] as const) {
+        const seededId = randomUUID();
+        await overlapped.credStore.insert({
+          id: seededId,
+          agentId: overlapped.agentA.id,
+          name,
+          providerName: credentialProviderName(seededId),
+          hosts: ['maas.example.com'],
+          envVar,
+        });
+      }
+      for (const [credentialName, envVar, requestName] of [
+        ['legacy-auth-token', 'ANTHROPIC_AUTH_TOKEN', 'new-auth-token'],
+        ['legacy-api-key', 'ANTHROPIC_API_KEY', 'new-api-key'],
+      ] as const) {
+        const res = await withSession(
+          overlapped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(overlapped.agentA),
+          payload: { ...VALID_BODY, name: requestName, envVar },
+        });
+        expect(res.statusCode).toBe(400);
+        expectErrorBody(res.json(), 'credential_env_var_conflict');
+        // The row source wins over the committed platform/harness entry:
+        // the refusal names the existing credential, never the provider.
+        expect(res.json().error.message).toBe(
+          `${envVar} is already used by the agent credential ${credentialName}; choose a different environment variable name`,
+        );
+      }
+      // Row sources are judged before any gateway read.
+      expect(overlapped.gateway.calls).toEqual([]);
+      expect(
+        (await overlapped.credStore.list(overlapped.agentA.id)).map((row) => row.name),
+      ).toEqual(['legacy-auth-token', 'legacy-api-key']);
+    } finally {
+      await overlapped.app.close();
+    }
+  });
+
+  it('with no platform provider the credential source refuses with no profile read', async () => {
+    const detached = await setup({
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      const first = await withSession(
+        detached.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(detached.agentA),
+        payload: { ...VALID_BODY, envVar: 'CUSTOM_KEY' },
+      });
+      expect(first.statusCode).toBe(201);
+
+      const second = await withSession(
+        detached.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(detached.agentA),
+        payload: { ...VALID_BODY, name: 'second-key', envVar: 'CUSTOM_KEY' },
+      });
+      expect(second.statusCode).toBe(400);
+      expectErrorBody(second.json(), 'credential_env_var_conflict');
+      expect(second.json().error.message).toBe(
+        'CUSTOM_KEY is already used by the agent credential my-key; choose a different environment variable name',
+      );
+      expect(detached.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+      ]);
+      expect(await detached.credStore.list(detached.agentA.id)).toHaveLength(1);
+    } finally {
+      await detached.app.close();
+    }
+  });
+
+  it('a chat-declared harness keeps the existing reserved_env_var refusal for the channel token', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, envVar: 'JUKEBOX_CHANNEL_TOKEN' },
+    });
+    expect(res.statusCode).toBe(400);
+    // The validation-time `JUKEBOX_` prefix already refuses the name before
+    // the create guard runs; the channel source is defence in depth.
+    expectErrorBody(res.json(), 'reserved_env_var');
+    expect(ctx.gateway.calls).toEqual([]);
+    expect(await ctx.credStore.list(ctx.agentA.id)).toEqual([]);
+  });
+
+  it('deleting the first credential frees the variable (the taken set is live rows only)', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(first.statusCode).toBe(201);
+    const deleted = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${first.json().id}`,
+    });
+    expect(deleted.statusCode).toBe(204);
+
+    const again = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(again.statusCode).toBe(201);
+    expect(again.json().envVar).toBe('OPENAI_API_KEY');
+  });
+
+  // #342 r3 — the shared-provider source is LIVE-AWARE and runs only in
+  // the second pass: an attached provider's recorded key is judged after
+  // the instance→profile read (no platform provider attached here, so the
+  // derivation's read is the only gateway work).
+  it('an attached shared provider makes its recorded env var taken in the second pass', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const shared = await setup({
+      sharedRegistry: registry,
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'shared-maas',
+        displayName: 'Shared MaaS',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SHARED_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(shared.agentA.id, ['shared-maas']);
+      const res = await withSession(
+        shared.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(shared.agentA),
+        payload: { ...VALID_BODY, envVar: 'SHARED_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'SHARED_KEY is already provided by the shared provider shared-maas; choose a different environment variable name',
+      );
+      // The live-aware read ran (the instance resolves to no profile here,
+      // so the recorded key is the whole set); nothing was written.
+      expect(shared.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+      expect(await shared.credStore.list(shared.agentA.id)).toEqual([]);
+      expect(shared.gateway.creates).toEqual([]);
+    } finally {
+      await shared.app.close();
+    }
+  });
+
+  // #342 r3 — an instance may inject keys its registry row does not name:
+  // the second pass resolves the live instance/profile and refuses the
+  // live-only key, naming the shared provider.
+  it('refuses a live-only shared-provider key read in the second pass', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const liveAware = await setup({
+      sharedRegistry: registry,
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'multi-live',
+        displayName: 'Multi live',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(liveAware.agentA.id, ['multi-live']);
+      liveAware.gateway.providers.push({
+        name: 'multi-live',
+        type: 'multi-live-profile',
+        credentialKeys: ['SAFE_KEY'],
+      });
+      liveAware.gateway.liveProfiles.push(
+        liveProfile('multi-live-profile', ['SAFE_KEY', 'LIVE_ONLY_KEY']),
+      );
+      const res = await withSession(
+        liveAware.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(liveAware.agentA),
+        payload: { ...VALID_BODY, envVar: 'LIVE_ONLY_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'LIVE_ONLY_KEY is already provided by the shared provider multi-live; choose a different environment variable name',
+      );
+      // The refusal came from the second pass's live read.
+      expect(liveAware.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+      expect(await liveAware.credStore.list(liveAware.agentA.id)).toEqual([]);
+      expect(liveAware.gateway.creates).toEqual([]);
+    } finally {
+      await liveAware.app.close();
+    }
+  });
+
+  // #342 r4 — the instance's STORED credential names are authoritative: a
+  // key the current profile no longer declares but the instance still
+  // stores is refused in the second pass (the facade projects the gateway's
+  // credential key names; values are redacted and never read here).
+  it('#342 r4 refuses a stored credential key the current profile no longer declares', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const stored = await setup({
+      sharedRegistry: registry,
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'stored-drift',
+        displayName: 'Stored drift',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(stored.agentA.id, ['stored-drift']);
+      stored.gateway.providers.push({
+        name: 'stored-drift',
+        type: 'stored-drift-profile',
+        credentialKeys: ['SAFE_KEY', 'STORED_ONLY_KEY'],
+      });
+      stored.gateway.liveProfiles.push(liveProfile('stored-drift-profile', ['SAFE_KEY']));
+      const res = await withSession(
+        stored.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(stored.agentA),
+        payload: { ...VALID_BODY, envVar: 'STORED_ONLY_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'STORED_ONLY_KEY is already provided by the shared provider stored-drift; choose a different environment variable name',
+      );
+      expect(stored.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+      expect(await stored.credStore.list(stored.agentA.id)).toEqual([]);
+      expect(stored.gateway.creates).toEqual([]);
+    } finally {
+      await stored.app.close();
+    }
+  });
+
+  it('a failed live shared-provider read answers 502 and writes nothing', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const failed = await setup({
+      sharedRegistry: registry,
+      gateway: { failListProviders: true },
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'shared-maas',
+        displayName: 'Shared MaaS',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SHARED_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(failed.agentA.id, ['shared-maas']);
+      const res = await withSession(
+        failed.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failed.agentA),
+        payload: { ...VALID_BODY, envVar: 'SHARED_KEY' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_env_check_unavailable');
+      expect(res.json().error.message).toBe(
+        "the platform provider's environment variables could not be read; retry",
+      );
+      // Fail closed: no row, no provider, no secret relay.
+      expect(await failed.credStore.list(failed.agentA.id)).toEqual([]);
+      expect(failed.gateway.creates).toEqual([]);
+      expect(failed.gateway.imports).toEqual([]);
+      // No platform provider attached; the shared read is what failed.
+      expect(failed.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+    } finally {
+      await failed.app.close();
+    }
+  });
+});
+
+describe('takenEnvVars (#343, M30 30.2)', () => {
+  const base = {
+    harness: 'ccbox' as const,
+    platformProviderName: 'platform-ccbox',
+    liveProfiles: [] as ProfileLive[],
+    sharedProviders: [{ providerName: 'shared-maas', envVar: 'SHARED_KEY' }],
+    existingCredentials: [
+      { name: 'first-key', envVar: 'ANTHROPIC_AUTH_TOKEN' },
+      { name: 'my-key', envVar: 'MY_KEY' },
+      { name: 'channel-key', envVar: SESSION_CHANNEL_TOKEN_ENV },
+    ],
+    channelReserved: true,
+  };
+
+  it('composes all sources with credential > shared-provider > harness > platform-provider > channel', () => {
+    const taken = takenEnvVars(base);
+    expect(taken.get('MY_KEY')).toEqual({ kind: 'credential', credentialName: 'my-key' });
+    // A pre-existing row is never masked by a committed platform key: the
+    // refusal names the existing credential.
+    expect(taken.get('ANTHROPIC_AUTH_TOKEN')).toEqual({
+      kind: 'credential',
+      credentialName: 'first-key',
+    });
+    // ... a row also wins over the channel reservation.
+    expect(taken.get(SESSION_CHANNEL_TOKEN_ENV)).toEqual({
+      kind: 'credential',
+      credentialName: 'channel-key',
+    });
+    // The harness-consumed name keeps its harness sentence over the
+    // platform-provider source.
+    expect(taken.get('ANTHROPIC_API_KEY')).toEqual({ kind: 'harness', harness: 'ccbox' });
+    expect(taken.get('SHARED_KEY')).toEqual({
+      kind: 'shared-provider',
+      providerName: 'shared-maas',
+    });
+  });
+
+  it('places shared providers between the platform sources and the rows', () => {
+    const taken = takenEnvVars({
+      ...base,
+      existingCredentials: [{ name: 'row-key', envVar: 'SHARED_KEY' }],
+      sharedProviders: [
+        { providerName: 'shared-maas', envVar: 'SHARED_KEY' },
+        { providerName: 'shared-platform', envVar: 'ANTHROPIC_API_KEY' },
+      ],
+    });
+    // A row wins over a shared provider declaring the same variable.
+    expect(taken.get('SHARED_KEY')).toEqual({ kind: 'credential', credentialName: 'row-key' });
+    // A shared provider wins over the platform/harness source.
+    expect(taken.get('ANTHROPIC_API_KEY')).toEqual({
+      kind: 'shared-provider',
+      providerName: 'shared-platform',
+    });
+  });
+
+  it('reserves the channel token only when the catalog row declares chat', () => {
+    const chatRow: Pick<HarnessCatalogEntry, 'interfaces' | 'sessionCommand'> = {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    };
+    const terminalRow: Pick<HarnessCatalogEntry, 'interfaces' | 'sessionCommand'> = {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+    };
+    const withoutRows = { ...base, existingCredentials: [] };
+    expect(
+      takenEnvVars({
+        ...withoutRows,
+        channelReserved: isChatCatalogDeclared(chatRow),
+      }).get(SESSION_CHANNEL_TOKEN_ENV),
+    ).toEqual({ kind: 'channel' });
+    expect(
+      takenEnvVars({
+        ...withoutRows,
+        channelReserved: isChatCatalogDeclared(terminalRow),
+      }).has(SESSION_CHANNEL_TOKEN_ENV),
+    ).toBe(false);
   });
 });
 
@@ -1103,6 +1670,132 @@ describe('audit lines (#194)', () => {
       });
       expect(res.statusCode).toBe(502);
       expect(auditLines(text())).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #443 — a committed create whose post-commit bump fails keeps its line
+  // (the #275 shape) and answers today's unchanged 500.
+  it('a create whose bump fails after the commit emits one credential.create line and keeps the 500', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA, credStore, gateway, store } = await setup({
+      logger: true,
+      logStream: stream,
+    });
+    vi.spyOn(store, 'bumpConfigVersion').mockRejectedValueOnce(new Error('db down'));
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The row and the provider committed before the bump failed.
+      expect(await credStore.list(agentA.id)).toHaveLength(1);
+      expect(gateway.creates).toHaveLength(1);
+      const audit = auditLines(text());
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'credential.create',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+        envVar: 'OPENAI_API_KEY',
+        hostCount: 1,
+      });
+      expect(audit[0]?.providerName).toEqual(expect.stringMatching(/^aj-/));
+      expect(JSON.stringify(audit)).not.toContain(SENTINEL_VALUE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #443 — a committed delete whose post-commit bump fails keeps its line.
+  it('a delete whose bump fails after the commit emits one credential.delete line and keeps the 500', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA, credStore, store } = await setup({
+      logger: true,
+      logStream: stream,
+    });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const row = created.json() as { id: string };
+      const providerName = (await credStore.listProviderNames(agentA.id))[0];
+      vi.spyOn(store, 'bumpConfigVersion').mockRejectedValueOnce(new Error('db down'));
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The row is gone: the delete committed before the bump failed.
+      expect(await credStore.list(agentA.id)).toHaveLength(0);
+      const audit = auditLines(text());
+      expect(audit).toHaveLength(2);
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'credential.delete',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+        providerName,
+      });
+      expect(JSON.stringify(audit)).not.toContain(SENTINEL_VALUE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #443 — the 404 for an already-deleted row writes nothing, so it emits
+  // no line.
+  it('a delete of an already-deleted row answers 404 and emits no credential.delete line', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA } = await setup({ logger: true, logStream: stream });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const row = created.json() as { id: string };
+      const first = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(first.statusCode).toBe(204);
+      const linesAfterFirst = auditLines(text()).length;
+      const second = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(second.statusCode).toBe(404);
+      expectErrorBody(second.json(), 'credential_not_found');
+      expect(auditLines(text())).toHaveLength(linesAfterFirst);
     } finally {
       await app.close();
     }
@@ -1457,7 +2150,7 @@ describe('GET needsReEntry marker (#191)', () => {
     )({
       method: 'POST',
       url: credUrl(ctx.agentA),
-      payload: { ...VALID_BODY, name },
+      payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
     });
     expect(res.statusCode).toBe(201);
     return res.json();
@@ -1761,7 +2454,7 @@ describe('per-agent credential cap (#184)', () => {
         )({
           method: 'POST',
           url: credUrl(capped.agentA),
-          payload: { ...VALID_BODY, name },
+          payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
         });
         expect(seeded.statusCode).toBe(201);
       }
@@ -1772,7 +2465,7 @@ describe('per-agent credential cap (#184)', () => {
       )({
         method: 'POST',
         url: credUrl(capped.agentA),
-        payload: { ...VALID_BODY, name: 'boundary' },
+        payload: { ...VALID_BODY, name: 'boundary', envVar: envVarFor('boundary') },
       });
       expect(boundary.statusCode).toBe(201);
       expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(CAP);
@@ -1791,7 +2484,7 @@ describe('per-agent credential cap (#184)', () => {
         )({
           method: 'POST',
           url: credUrl(capped.agentA),
-          payload: { ...VALID_BODY, name },
+          payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
         });
         expect(seeded.statusCode).toBe(201);
       }
@@ -1801,7 +2494,7 @@ describe('per-agent credential cap (#184)', () => {
       )({
         method: 'POST',
         url: credUrl(capped.agentA),
-        payload: { ...VALID_BODY, name: 'over' },
+        payload: { ...VALID_BODY, name: 'over', envVar: envVarFor('over') },
       });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'credential_limit_reached');
@@ -1825,7 +2518,7 @@ describe('per-agent credential cap (#184)', () => {
         )({
           method: 'POST',
           url: credUrl(uncapped.agentA),
-          payload: { ...VALID_BODY, name },
+          payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
         });
         expect(res.statusCode).toBe(201);
       }

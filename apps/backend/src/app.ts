@@ -42,7 +42,7 @@ import {
 } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
-import { deriveCredentialHosts } from './credentials/store.js';
+import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import {
@@ -132,6 +132,7 @@ export interface CreateAppOptions {
         | 'detachSandboxProvider'
         | 'importPlatformProfiles'
         | 'listPlatformProfiles'
+        | 'listProviders'
         | 'createProvider'
         | 'deleteProvider'
         | 'deleteProviderProfile'
@@ -367,6 +368,47 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 }
 
 /**
+ * #342 r1/r3/r4 — the live env-var NAMES each named gateway provider
+ * INSTANCE injects: resolve the instance by name, its profile by the
+ * instance's `type`, and union the instance's STORED credential key names
+ * (`listProviders`'s `credentialKeys`; OpenShell 0.1.11 keeps the key
+ * names and redacts the values) with every credential env var the live
+ * profile declares (additive: the stored names stay authoritative against
+ * profile drift). A name the live state cannot resolve is omitted (callers
+ * fall back to their registry row's recorded `envVar`). Names only
+ * (invariant 3). One `listProviders` + `listPlatformProfiles` pair per
+ * call; callers gate it (no attached provider / empty candidate list = no
+ * read).
+ */
+async function readLiveProviderEnvVars(
+  gateway: Pick<GatewayClient, 'listProviders' | 'listPlatformProfiles'>,
+  providerNames: readonly string[],
+): Promise<Array<{ providerName: string; envVars: string[] }>> {
+  const [instances, profiles] = await Promise.all([
+    gateway.listProviders(),
+    gateway.listPlatformProfiles(),
+  ]);
+  const instanceByName = new Map(instances.map((instance) => [instance.name, instance]));
+  const profileByType = new Map(profiles.map((profile) => [profile.id, profile]));
+  return providerNames.flatMap((providerName) => {
+    const instance = instanceByName.get(providerName);
+    if (instance === undefined) {
+      return [];
+    }
+    const profile = profileByType.get(instance.type);
+    const envVars = [
+      ...new Set([
+        // #342 r4 — the stored key names are authoritative: a profile edit
+        // must not drop a key the instance still injects.
+        ...instance.credentialKeys,
+        ...(profile?.credentials ?? []).flatMap((credential) => [...credential.envVars]),
+      ]),
+    ];
+    return envVars.length === 0 ? [] : [{ providerName, envVars }];
+  });
+}
+
+/**
  * #105 — the module-registration tail of `createApp`, so production and the
  * auth-gate enumeration app share one function (the enumeration app calls
  * `createApp`). MUST be called AFTER `app.register(rateLimit, …)`: the
@@ -503,6 +545,28 @@ export async function registerRoutes(
       options.agents.credentials === undefined
         ? undefined
         : deriveCredentialHosts(options.agents.credentials.store);
+    // #342 — the credential env-var NAMES for the shared-provider attachment
+    // guard, through the ONE derivation (credentials/store.ts) so the guard
+    // reads the store the relay routes write.
+    const listCredentialEnvVars =
+      options.agents.credentials === undefined
+        ? undefined
+        : deriveCredentialEnvVars(options.agents.credentials.store);
+    // #342 r1 — the shared-provider attachment guard's LIVE env-var read:
+    // a provider INSTANCE injects every credential env var of the profile
+    // its `type` names (it was created from that profile), not just the one
+    // recorded in a registry row. Name→type→profile, like the registration
+    // route's projection; a name the live state cannot resolve is omitted,
+    // so the guard falls back to the registry row's `envVar` (candidates) or
+    // to the committed tables alone (the platform provider). Names only
+    // (invariant 3). One `listProviders` + one `listPlatformProfiles` per
+    // attach that needs them; a failure rejects and the route fails closed.
+    const credentialGateway = options.agents.credentials?.gateway;
+    const providerEnvVars =
+      credentialGateway === undefined
+        ? undefined
+        : (providerNames: readonly string[]) =>
+            readLiveProviderEnvVars(credentialGateway, providerNames);
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
@@ -529,6 +593,14 @@ export async function registerRoutes(
       // #177 — the credential hosts' producer (the report's source
       // 'credential'); absent when the credential block is not wired.
       listCredentialHosts,
+      // #342 — the attachment guard's credential and platform sources
+      // (names only). `DEFAULT_PROVIDERS` is the stock config.providers
+      // default (#334's credential block uses the same fallback).
+      listCredentialEnvVars,
+      platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
+      // #342 r1 — the live per-instance env-var read (custom platform keys,
+      // multi-key instances); absent when the credential block is not wired.
+      providerEnvVars,
       // #224 — the delete sequence's provider-name load (#176 consumes it);
       // absent = no read (pre-#224 behavior).
       listCredentialProviderNames: options.agents.listCredentialProviderNames,
@@ -625,6 +697,36 @@ export async function registerRoutes(
     if (credentials === undefined) {
       return;
     }
+    // #342 r3 — the credential create's attached-shared-provider source is
+    // LIVE-AWARE: for each attached provider, the registry row's recorded
+    // `envVar` UNIONED with the keys its live instance injects (instance →
+    // type → profile, the same read as the attach guard's
+    // `providerEnvVars`), because an instance may hold keys the row does
+    // not name. The create calls it only in its second pass; no attached
+    // provider → no gateway read (the registry read still tells us), and an
+    // unresolved instance contributes the recorded key only. Names only
+    // (invariant 3).
+    const sharedRegistryStore = agents.sharedRegistry;
+    const credentialGateway = credentials.gateway;
+    const listSharedProviderEnvVars =
+      sharedRegistryStore === undefined
+        ? undefined
+        : async (agentId: string) => {
+            const rows = await sharedRegistryStore.listAttachedSharedProviders(agentId);
+            if (rows.length === 0) {
+              return [];
+            }
+            const live = await readLiveProviderEnvVars(
+              credentialGateway,
+              rows.map((row) => row.providerName),
+            );
+            const liveByName = new Map(live.map((entry) => [entry.providerName, entry.envVars]));
+            return rows.flatMap((row) =>
+              [...new Set([row.envVar, ...(liveByName.get(row.providerName) ?? [])])].map(
+                (envVar) => ({ providerName: row.providerName, envVar }),
+              ),
+            );
+          };
     registerCredentialRoutes(app, {
       store: credentials.store,
       gateway: credentials.gateway,
@@ -650,6 +752,9 @@ export async function registerRoutes(
       // #302 — the relayed-credential endpoint path (ccbox `/maas/v1/**`
       // on a proxy-enabled deployment, `/v1/**` otherwise).
       endpointPathFor: credentials.endpointPathFor,
+      // #342 — the agent's attached shared providers (name + env-var NAME),
+      // the create guard's shared-provider source.
+      listSharedProviderEnvVars,
     });
   }
 

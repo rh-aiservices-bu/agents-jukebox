@@ -435,6 +435,59 @@ the screen (M24).
   shows a tool-free answer streaming in; no console, backend, shared or
   frontend change.
 
+- fix(shared-providers): a provider whose env var collides with an agent's
+  platform env is refused at attachment (#342, M30) — `PUT
+  /api/agents/:id/shared-providers` answers `400
+  shared_provider_env_var_conflict`, naming the provider, the variable and
+  the non-secret source (the agent harness's committed platform or
+  harness-consumed key or an extra key the live configured platform
+  provider instance injects, the session channel's reserved variable, an
+  existing relayed credential, or another candidate in the same set),
+  before the budget guard and the write, so nothing is stored. Each
+  candidate is judged on the union of its recorded `envVar` and every key
+  its live instance injects — its stored credential names
+  (`listProviders` projects the gateway's credential key names; values are
+  redacted by the gateway and never read) plus its current profile's
+  declared keys, name → type → profile — never a substitution, so a
+  drifted profile cannot drop the recorded key and a second live key
+  cannot slip past; an
+  unresolvable instance contributes the recorded key, an empty replace
+  performs no gateway read (pure detach, no 502 on an outage), and a
+  failed live read fails closed (`502
+  shared_provider_env_check_unavailable`). The registry records the
+  selected variable; a multi-credential profile is legal because both
+  guards read the stored names. The
+  validate→replace→audit→bump span now holds the per-agent lock (a lock
+  wait answers `409 agent_busy`), so two replace-sets cannot interleave
+  their DELETE-then-INSERT transactions and leave two colliding providers;
+  the credential create serializes against it too. Registration stays a
+  warning: the admin list, the registration response and the modal carry
+  `platformEnvConflicts`, the harnesses whose committed
+  `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` tables contain the
+  variable, and the modal shows it inline. The credential create guard
+  gains the attached shared providers as a live-aware source (registry
+  row key ∪ live instance keys, read in its second pass; a failed read
+  fails closed). A pre-existing
+  colliding attachment keeps the runtime's actionable `502
+  credential_env_var_conflict`; no schema, runtime-composition or chart
+  change.
+
+- fix(audit): credential create and delete emit their audit line before the
+  `config_version` bump (#443, M30) — both routes commit their row write and
+  then bump; the line now follows the commit and precedes the bump, so a
+  failed bump keeps today's 500 without losing the line for a committed
+  write (the #275 shape). Answers, event names/fields and the coverage
+  totals are unchanged.
+
+- fix(audit): the two committed-then-500 paths keep their audit line (#275,
+  M30) — the config PUT's applied re-read/stamp and its final response read
+  now emit the committed host count exactly once when either throws (the
+  pending `config_version` bump keeps its log-and-continue and cannot lose
+  the line), and the shared-providers PUT's line is written immediately
+  after the committed replace, before its bump. Both answers are unchanged
+  (the route error handler's 500), and the event vocabulary and coverage
+  totals do not move.
+
 - fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
   `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
   'ask' }`; without it OpenCode auto-approves every tool call, so no
@@ -514,6 +567,18 @@ the screen (M24).
   opaque `agent_runtime_failed`; the SPA's lifecycle and credential error
   maps show the backend copy and the credential form no longer suggests
   `ANTHROPIC_AUTH_TOKEN`. Shared providers are #342.
+- fix(credentials): refuse a relayed credential whose env var is already
+  taken on the agent (#343, M30). `POST /api/agents/:id/credentials` now
+  composes one set of taken env-var names — the harness's platform/consumed
+  variables, the session channel's reserved variable for a chat-declared
+  harness, and every relayed credential's variable — and answers the typed
+  `400 credential_env_var_conflict` for a second credential that reuses a
+  name, naming the variable and the existing credential (never a value),
+  before any row, secret registration or provider write. The #334
+  platform-provider check keeps its copy, fail-closed profile read and
+  empty-`LAUNCH_PROVIDER_<HARNESS>` skip; the set is live rows only, so
+  deleting the first credential frees the name. No new route, no schema or
+  frontend change.
 
 ## [0.6.0] — 2026-12-02
 

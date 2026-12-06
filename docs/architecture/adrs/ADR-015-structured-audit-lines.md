@@ -38,8 +38,9 @@ is the event vocabulary and the actor, not a new store.
 
 - **One line per audited route, after its commit.** Every audited route
   writes its `audit` line after the commit, on its success path or on its
-  committed-then-502 path (Amendment below). A post-commit failure that
-  pre-empts the line is a bug (#275), not a sanctioned exception.
+  committed-then-error path (502 or 500; see the Amendments below). A
+  post-commit failure that pre-empts the line is a bug (#275), not a
+  sanctioned exception.
   `apps/backend/src/audit.ts`
   owns the vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe
   `/api` route minus the two exemptions. `auditWrite(req, event, fields)` emits
@@ -148,3 +149,25 @@ unchanged. The coverage contract widens from "unsafe `/api` routes" to
 (`__tests__/audit-coverage.test.ts`; the maas proxy is a separate Fastify
 instance and is not part of that table): 25 mapped + 2 route exemptions +
 4 transport rows = 31 unsafe routes.
+
+## Amendment (2026-12-06, #275 — committed-then-500 paths audit)
+
+The two remaining agent routes that could commit and then fail before their
+line now audit after the commit, whatever the answer:
+
+- `PUT /api/agents/:id/config`: the applied branch's re-read and stamp and
+  the final response read run inside one guard; a throw emits `agent.config`
+  with the committed host count and rethrows (today's 500). The pending
+  `config_version` bump keeps its log-and-continue and cannot lose the line.
+- `PUT /api/agents/:id/shared-providers`: the line is written immediately
+  after the committed replace, before the `config_version` bump, so a failed
+  bump still audits before the unchanged 500.
+
+The rule is therefore "one line after the commit, whatever the HTTP status".
+The two credential routes follow it the same way (#443): `POST
+/api/agents/:id/credentials` and `DELETE /api/agents/:id/credentials/:credId`
+emit `credential.create` / `credential.delete` after their committed row
+write and before the `config_version` bump, so a failed bump still audits
+before the unchanged 500.
+Names, ids, counts and outcomes only (invariant 3); the vocabulary and the
+coverage totals do not move.

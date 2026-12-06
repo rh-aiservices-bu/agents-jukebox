@@ -79,6 +79,17 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   checks it).** A profile `env_vars` rename does not migrate an existing
   provider's injected name; recovery is delete + re-create
   (`providers.md` §4b).
+- **`ListProviders` keeps the stored credential KEY NAMES (0.1.11,
+  #342).** The returned `Provider.credentials` map is keyed by the stored
+  env-var name: the gateway keeps the keys, clears the credential handles
+  and redacts every value
+  (`@ai-openshell/sdk@0.1.11/dist/gen/datamodel_pb.d.ts:216-272`, the
+  `map<string, string> credentials` field; upstream v0.1.11
+  `crates/openshell-server/src/grpc/provider.rs` preserves the key names
+  while redacting values). The console therefore enumerates an instance's
+  injected names without ever reading a value: `listProviders` in
+  `apps/backend/src/gateway/client.ts` projects
+  `Object.keys(provider.credentials)` as `credentialKeys` (invariant 3).
 - **Any mount under `/sandbox` replaces the default workspace PVC** for
   that sandbox (S4). Caller PVC mounts require `allow_driver_config=true`
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the

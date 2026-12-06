@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Agent,
+  AgentConfig,
   AgentDetail,
   AgentListResponse,
   AgentPresence,
@@ -17,6 +18,7 @@ import type {
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
+  Harness,
   HarnessCatalogEntry,
   SharedVolumeSummary,
   TermTicketResponse,
@@ -31,6 +33,7 @@ import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/in
 import { appPath as appPathFor } from '../apps/prefix.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
+import { type TakenEnvVarSource, takenEnvVars } from '../credentials/taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
@@ -163,6 +166,31 @@ export interface AgentRouteDeps {
   // Production always wires it (app.ts derives it through
   // `deriveCredentialHosts`).
   listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #342 (M30 30.3) — the agent's relayed credentials (name + env-var NAME
+  // only): the shared-provider attachment guard refuses a candidate whose
+  // variable an existing credential already uses. Optional like
+  // `sharedRegistry`: absent = no credential source (the DB-free test apps
+  // keep compiling); production wires it from the credential store through
+  // `deriveCredentialEnvVars` (app.ts).
+  listCredentialEnvVars?: (agentId: string) => Promise<readonly { name: string; envVar: string }[]>;
+  // #342 — the configured platform provider per harness (`config.providers`;
+  // the stock values live in `config.ts` DEFAULT_PROVIDERS). Optional:
+  // absent = no platform source in the attachment guard. app.ts always
+  // passes `options.agents.credentials?.platformProviders ??
+  // DEFAULT_PROVIDERS`, so every deployment (and every createApp test app)
+  // keeps the committed platform/harness tables as the authority.
+  platformProviders?: Record<Harness, string>;
+  // #342 r1 — every env-var NAME each named gateway provider INSTANCE
+  // injects (instance name → its profile `type` → that live profile's
+  // credential envVars): a custom platform provider can supply keys outside
+  // the committed tables, and a multi-key instance injects all its
+  // profile's keys, not just the registry row's one. Optional: absent = the
+  // committed tables plus each row's `envVar` (DB-free test apps keep
+  // compiling); production wires it from the credential gateway (app.ts).
+  // A rejected promise fails the attachment closed (502, nothing written).
+  providerEnvVars?: (
+    providerNames: readonly string[],
+  ) => Promise<readonly { providerName: string; envVars: readonly string[] }[]>;
   // #94 — the DB quotas singleton. Present = the create cap reads
   // `max_agents_per_user` from it and the start route enforces
   // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
@@ -230,6 +258,59 @@ const CREDENTIAL_RULE_L4_ONLY: AgentErrorBody = agentError(
   'credential_rule_l4_only',
   'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
 );
+
+// #342 (M30 30.3) — a shared provider whose env var is already taken on the
+// agent can never attach: its variable enters the sandbox env beside the
+// platform provider's / the harness's / the channel's / a relayed
+// credential's, and the gateway refuses the create with a duplicate-env
+// error. ONE code, one sentence per non-secret source (invariant 3: names
+// only). The incoming set replaces every attachment, so a duplicate inside
+// it is judged pairwise (`candidate`) instead of through `takenEnvVars`.
+const SHARED_PROVIDER_ENV_VAR_CONFLICT_CODE = 'shared_provider_env_var_conflict';
+
+// #342 r1 — the live instance/profile read the attachment guard needs could
+// not be read. Fail closed: nothing is written; the user retries. Fixed copy
+// (the credential route's #334 mirror); never the gateway text (invariant 3).
+const SHARED_PROVIDER_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
+  'shared_provider_env_check_unavailable',
+  "the platform provider's environment variables could not be read; retry",
+);
+
+type SharedProviderEnvConflict =
+  | TakenEnvVarSource
+  | { readonly kind: 'candidate'; readonly otherProviderName: string };
+
+function sharedProviderEnvVarConflict(
+  providerName: string,
+  envVar: string,
+  source: SharedProviderEnvConflict,
+): AgentErrorBody {
+  let taken: string;
+  switch (source.kind) {
+    case 'harness':
+      taken = `the ${source.harness} harness consumes for its own auth`;
+      break;
+    case 'platform-provider':
+      taken = `the platform provider ${source.providerName} already supplies`;
+      break;
+    case 'shared-provider':
+      taken = `the shared provider ${source.providerName} already supplies`;
+      break;
+    case 'channel':
+      taken = "the console reserves for the agent's session channel";
+      break;
+    case 'credential':
+      taken = `the agent credential ${source.credentialName} already uses`;
+      break;
+    case 'candidate':
+      taken = `the shared provider ${source.otherProviderName} in the same set already supplies`;
+      break;
+  }
+  return agentError(
+    SHARED_PROVIDER_ENV_VAR_CONFLICT_CODE,
+    `the shared provider ${providerName} sets ${envVar}, which ${taken}; choose a different environment variable name`,
+  );
+}
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
 // body (never the gateway's own message, R7). A non-runtime error is
@@ -447,6 +528,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     quotas,
     sharedRegistry,
     listCredentialHosts,
+    listCredentialEnvVars,
+    platformProviders,
+    providerEnvVars,
     listCredentialProviderNames,
     credentials,
     presencePollMs,
@@ -1264,88 +1348,105 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             });
             return sendRuntimeError(req, reply, outcome.error);
           }
-          if (outcome.kind === 'applied') {
-            // Success: stamp the config applied ONLY when the write left
-            // nothing pending. #179 fix round 1 (boundary M3): the gate
-            // re-reads the config row IMMEDIATELY before the stamp (#171's
-            // re-check-before-write pattern, network-requests.ts) — the
-            // replaceConfig snapshot above predates the live apply and the
-            // drift loop (which add up to two extra apply RPCs to this
-            // span). The re-read is the cheap first-line guard; #169's
-            // conditional write closes the residual window: the stamp is a
-            // compare-and-set on the version this request wrote
-            // (replaceConfig's RETURNING), so a `config_version` bump
-            // landing between the re-read and the stamp is refused —
-            // nothing written, no compensating bump, `restartRequired`
-            // stays true. The lockless bumper that makes the window real is
-            // `PUT /api/agents/:id/shared-providers` (no withAgentLock; the
-            // credential routes join the lock, #235); withAgentLock is
-            // per-process (agent-lock.ts:106, the chart ships one replica),
-            // so the CAS — not the lock — keeps the marker honest. Locking
-            // that route is out of scope here.
-            const freshConfig = await store.getConfig(req.params.id);
-            if (freshConfig.restartRequired === false) {
-              const outcome = await store.markConfigApplied(
-                fresh.agent.id,
-                fresh.agent.generation,
-                config.configVersion,
-              );
-              if (outcome !== undefined && !outcome.applied) {
-                req.log.warn(
-                  { agentId: req.params.id, composedVersion: config.configVersion },
-                  'agent config PUT: applied marker skipped — the config version moved after the re-read; restartRequired stays true',
+          // #275 — exactly one `agent.config` line for the committed write,
+          // never before it: the applied branch's re-read/stamp and the
+          // response read run inside this one guard (the pending bump keeps
+          // its own log-and-continue and cannot throw). A throw in the guard
+          // emits the line with the committed host count already in hand
+          // (`replaceConfig`'s RETURNING) and rethrows — the caller's answer
+          // stays today's 500 — while the success path emits after the
+          // guard, so no path can write the line twice.
+          let current: AgentConfig;
+          try {
+            if (outcome.kind === 'applied') {
+              // Success: stamp the config applied ONLY when the write left
+              // nothing pending. #179 fix round 1 (boundary M3): the gate
+              // re-reads the config row IMMEDIATELY before the stamp (#171's
+              // re-check-before-write pattern, network-requests.ts) — the
+              // replaceConfig snapshot above predates the live apply and the
+              // drift loop (which add up to two extra apply RPCs to this
+              // span). The re-read is the cheap first-line guard; #169's
+              // conditional write closes the residual window: the stamp is a
+              // compare-and-set on the version this request wrote
+              // (replaceConfig's RETURNING), so a `config_version` bump
+              // landing between the re-read and the stamp is refused —
+              // nothing written, no compensating bump, `restartRequired`
+              // stays true. The bumper that made the window real —
+              // `PUT /api/agents/:id/shared-providers` — now joins this
+              // lock (#342 r1); withAgentLock is per-process
+              // (agent-lock.ts:106, the chart ships one replica), so the
+              // CAS — not the lock — keeps the marker honest against any
+              // out-of-process or future lockless bumper.
+              const freshConfig = await store.getConfig(req.params.id);
+              if (freshConfig.restartRequired === false) {
+                const outcome = await store.markConfigApplied(
+                  fresh.agent.id,
+                  fresh.agent.generation,
+                  config.configVersion,
                 );
+                if (outcome !== undefined && !outcome.applied) {
+                  req.log.warn(
+                    { agentId: req.params.id, composedVersion: config.configVersion },
+                    'agent config PUT: applied marker skipped — the config version moved after the re-read; restartRequired stays true',
+                  );
+                }
+              }
+            } else {
+              // The live apply did not happen (off/starting/stopping/error).
+              // Order-insensitive hosts compare (the store canonicalizes to the
+              // same sorted array): when the hosts did not change the stored row
+              // already matches the sandbox's create-time policy and nothing is
+              // pending. When they DID change, the honest pending signal must
+              // fire: a stopped sandbox is RESUMED by `start()` via
+              // `startSandbox`, NOT recreated, so it keeps its create-time
+              // policy until a recreate — and `projectAgentStatus` maps phase
+              // `stopped` to `'off'`, the same bucket as an absent sandbox (for
+              // which the next start's `createSandbox` DOES compose the new
+              // hosts and clears the flag via `markConfigApplied`, so the bump
+              // is harmless there). A fresh row's first write is excluded (its
+              // insert leg is version 1 over applied 0 — already pending).
+              // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
+              // without this a stopped sandbox would run old rules behind
+              // `restartRequired: false` — a silent drift.
+              // Sets, not arrays: a duplicated input would otherwise report a
+              // change the store's de-dup will not record (the parser already
+              // de-duplicates, so this mirrors its canonical shape). Both
+              // sides are already normalized (lowercase) by the parser.
+              const beforeSet = new Set(before.allowedHosts);
+              const nextSet = new Set(v.value.allowedHosts);
+              const hostsChanged =
+                beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
+              if (hostsChanged && before.updatedAt !== null) {
+                if (outcome.status === 'error') {
+                  // The degraded-projection (gateway unreachable) and errored
+                  // cases keep their own warning: the sandbox state is unknown.
+                  req.log.warn(
+                    { agentId: req.params.id },
+                    'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
+                  );
+                } else {
+                  req.log.warn(
+                    { agentId: req.params.id, status: outcome.status },
+                    'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
+                  );
+                }
+                await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+                  req.log.error(
+                    { agentId: req.params.id, err: bumpErr },
+                    'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
+                  );
+                });
               }
             }
-          } else {
-            // The live apply did not happen (off/starting/stopping/error).
-            // Order-insensitive hosts compare (the store canonicalizes to the
-            // same sorted array): when the hosts did not change the stored row
-            // already matches the sandbox's create-time policy and nothing is
-            // pending. When they DID change, the honest pending signal must
-            // fire: a stopped sandbox is RESUMED by `start()` via
-            // `startSandbox`, NOT recreated, so it keeps its create-time
-            // policy until a recreate — and `projectAgentStatus` maps phase
-            // `stopped` to `'off'`, the same bucket as an absent sandbox (for
-            // which the next start's `createSandbox` DOES compose the new
-            // hosts and clears the flag via `markConfigApplied`, so the bump
-            // is harmless there). A fresh row's first write is excluded (its
-            // insert leg is version 1 over applied 0 — already pending).
-            // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
-            // without this a stopped sandbox would run old rules behind
-            // `restartRequired: false` — a silent drift.
-            // Sets, not arrays: a duplicated input would otherwise report a
-            // change the store's de-dup will not record (the parser already
-            // de-duplicates, so this mirrors its canonical shape). Both
-            // sides are already normalized (lowercase) by the parser.
-            const beforeSet = new Set(before.allowedHosts);
-            const nextSet = new Set(v.value.allowedHosts);
-            const hostsChanged =
-              beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
-            if (hostsChanged && before.updatedAt !== null) {
-              if (outcome.status === 'error') {
-                // The degraded-projection (gateway unreachable) and errored
-                // cases keep their own warning: the sandbox state is unknown.
-                req.log.warn(
-                  { agentId: req.params.id },
-                  'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
-                );
-              } else {
-                req.log.warn(
-                  { agentId: req.params.id, status: outcome.status },
-                  'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
-                );
-              }
-              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
-                req.log.error(
-                  { agentId: req.params.id, err: bumpErr },
-                  'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
-                );
-              });
-            }
+            // Step 4/5 — not running (or the apply succeeded): the shipped body.
+            current = await store.getConfig(req.params.id);
+          } catch (err) {
+            auditWrite(req, AUDIT_EVENTS.agentConfig, {
+              agentId: req.params.id,
+              allowedHosts: config.allowedHosts.length,
+            });
+            throw err;
           }
-          // Step 4/5 — not running (or the apply succeeded): the shipped body.
-          const current = await store.getConfig(req.params.id);
           auditWrite(req, AUDIT_EVENTS.agentConfig, {
             agentId: req.params.id,
             allowedHosts: current.allowedHosts.length,
@@ -1931,7 +2032,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
 
   // 16. Replace one agent's shared providers — owner / admin only
   //     (`requireOwner: true`); authorization precedes validation (the
-  //     PUT-config discipline). The replace-set write is one transaction;
+  //     PUT-config discipline). The validate→replace→audit→bump span holds
+  //     the per-agent lock (the config PUT shape), so two replace-sets
+  //     cannot interleave their transactions; a lock-wait timeout answers
+  //     409 `agent_busy`. A credential create on the same agent serializes
+  //     against it too (#235). The replace-set write is one transaction;
   //     the config version ALWAYS bumps after a successful write (the
   //     #172 discipline: a provider reference is a launch-composition
   //     input — providers attach at create/recreate, never live, exactly
@@ -1953,79 +2058,200 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!v.ok) {
         return reply.code(400).send(v.body);
       }
-      const registered = await sharedRegistry.getSharedProvidersByNames(v.value.providerNames);
-      const registeredNames = new Set(registered.map((row) => row.providerName));
-      if (v.value.providerNames.some((name) => !registeredNames.has(name))) {
-        return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
-      }
-      // D5 — harness compatibility: every name must be harness-compatible
-      // (NULL = any harness) BEFORE the budget guard runs.
-      const mismatched = registered.some(
-        (row) => row.harness !== null && row.harness !== lookup.agent.harness,
-      );
-      if (mismatched) {
-        return reply.code(400).send(SHARED_PROVIDER_HARNESS_MISMATCH);
-      }
-      // #92 r1 M5 — the rule-budget guard (the #171 seam): the candidate
-      // hosts enter the composed allowlist at the next recreate, so the
-      // ceiling-blind projection must count them BEFORE the write — an
-      // owner attaching a large catalogue could otherwise push the real
-      // composition past MAX_RULES and brick every start/recreate with a
-      // sanitized 502. 409, a distinct code (`quota_exceeded` stays
-      // PVC-ResourceQuota-only); the stored set is unchanged.
-      const agentConfig = await store.getConfig(lookup.agent.id);
-      // #354 — one candidate list feeds both the console-host refusal and
-      // the budget guard.
-      const candidateHosts = registered.flatMap((row) => row.hosts);
-      if (
-        sessionChannel !== undefined &&
-        candidateHosts.some((h) => isConsoleChannelHost(h, sessionChannel.publicOrigin))
-      ) {
-        return reply.code(400).send(CONSOLE_HOST_RESERVED);
-      }
-      // #354 — the budget projection counts the platform rule too: read the
-      // chat declaration once for the guard below.
-      const harnessRow =
-        harnessStore === undefined
-          ? undefined
-          : await harnessStore.getHarness(lookup.agent.harness);
-      if (
-        !withinRuleBudget({
-          harness: lookup.agent.harness,
-          agentHosts: agentConfig.allowedHosts,
-          approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
-          sharedHosts: candidateHosts,
-          sessionChannel:
-            sessionChannel === undefined
-              ? undefined
-              : {
-                  publicOrigin: sessionChannel.publicOrigin,
-                  chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
-                },
-        })
-      ) {
-        return reply.code(409).send(SHARED_PROVIDER_RULE_BUDGET_EXCEEDED);
-      }
+      // #342 r1 — the whole validate→replace→audit→bump span holds the
+      // per-agent lock (the config PUT shape): two replace-sets that each
+      // look collision-free against the PRE-write state must not both pass
+      // the guard and then interleave their DELETE-then-INSERT transactions
+      // (each deletes zero rows, both insert, and the agent ends up with two
+      // colliding providers). The credential create joins the same lock
+      // (#235), so its row/shared-provider guard and this write serialize
+      // too. Authorization ran above; the in-lock re-check is an existence
+      // liveness check, NOT an auth re-run (the #179 discipline).
       try {
-        await sharedRegistry.replaceAgentSharedProviders(lookup.agent.id, v.value.providerNames);
+        return await withAgentLock(lookup.agent.id, lockWaitMs, async () => {
+          if ((await store.getAgentWithShares(lookup.agent.id)) === undefined) {
+            return reply.code(404).send(AGENT_NOT_FOUND);
+          }
+          const registered = await sharedRegistry.getSharedProvidersByNames(v.value.providerNames);
+          const registeredNames = new Set(registered.map((row) => row.providerName));
+          if (v.value.providerNames.some((name) => !registeredNames.has(name))) {
+            return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+          }
+          // D5 — harness compatibility: every name must be harness-compatible
+          // (NULL = any harness) BEFORE the budget guard runs.
+          const mismatched = registered.some(
+            (row) => row.harness !== null && row.harness !== lookup.agent.harness,
+          );
+          if (mismatched) {
+            return reply.code(400).send(SHARED_PROVIDER_HARNESS_MISMATCH);
+          }
+          // #342 (M30 30.3) — env-var collision at ATTACHMENT, where the
+          // agent's harness is known. A candidate whose env var is already
+          // taken on the agent (the harness/platform tables plus the live
+          // platform instance's keys, the session channel, a relayed
+          // credential) can never attach: the gateway would refuse the next
+          // sandbox create with a duplicate-env error surfaced as an opaque
+          // 502. The check runs before the budget guard and the write;
+          // nothing is stored and `config_version` is not bumped on a
+          // refusal. A candidate is judged on the UNION of its registry
+          // row's `envVar` and every env var its live instance injects —
+          // never a substitution: a drifted profile must not drop the
+          // recorded key, and a multi-key profile must not slip a second
+          // key; an unresolved live instance leaves the recorded key only.
+          // The candidate set replaces every attachment, so the current
+          // attachments are not a source — a duplicate INSIDE the incoming
+          // set is (`candidate`).
+          const harnessRow =
+            harnessStore === undefined
+              ? undefined
+              : await harnessStore.getHarness(lookup.agent.harness);
+          const platformProviderName = platformProviders?.[lookup.agent.harness] ?? '';
+          // r1 — the live read: the platform instance's extra keys and each
+          // candidate's live key set. One `providerEnvVars` call; a failure
+          // fails closed (502, nothing written), like the credential
+          // create's #334 profile read. r2 — an EMPTY replace has no
+          // candidate to check: it performs no gateway read at all (it is a
+          // pure detach and must answer 200 even while the gateway is
+          // down), and the platform source cannot matter without one.
+          const liveEnvByProvider = new Map<string, readonly string[]>();
+          if (providerEnvVars !== undefined && registered.length > 0) {
+            const liveRequested = [
+              ...(platformProviderName === '' ? [] : [platformProviderName]),
+              ...registered.map((row) => row.providerName),
+            ];
+            try {
+              for (const live of await providerEnvVars(liveRequested)) {
+                liveEnvByProvider.set(live.providerName, live.envVars);
+              }
+            } catch (err) {
+              req.log.error(
+                { agentId: lookup.agent.id, err },
+                'shared provider attach: live env-var read failed',
+              );
+              return reply.code(502).send(SHARED_PROVIDER_ENV_CHECK_UNAVAILABLE);
+            }
+          }
+          const existingCredentials = (await listCredentialEnvVars?.(lookup.agent.id)) ?? [];
+          const taken = new Map(
+            takenEnvVars({
+              harness: lookup.agent.harness,
+              platformProviderName,
+              liveProfiles: [],
+              existingCredentials,
+              channelReserved: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+              sharedProviders: [],
+            }),
+          );
+          // The live platform instance's keys beyond the committed tables
+          // are the same source; a committed/harness sentence already in the
+          // map wins (it is the actionable remedy), so only new names land
+          // as the platform-provider source.
+          for (const envVar of liveEnvByProvider.get(platformProviderName) ?? []) {
+            if (!taken.has(envVar)) {
+              taken.set(envVar, {
+                kind: 'platform-provider',
+                providerName: platformProviderName,
+              });
+            }
+          }
+          const candidateProviderByEnvVar = new Map<string, string>();
+          for (const row of registered) {
+            const live = liveEnvByProvider.get(row.providerName) ?? [];
+            // r2 — the UNION, never a substitution: an instance created
+            // from an older profile may still inject the recorded key after
+            // a profile edit, and a resolved newer profile must not mask
+            // that. Unresolved live state leaves the recorded key only.
+            const candidateEnvVars = new Set<string>([row.envVar, ...live]);
+            for (const envVar of candidateEnvVars) {
+              const conflict = taken.get(envVar);
+              if (conflict !== undefined) {
+                return reply
+                  .code(400)
+                  .send(sharedProviderEnvVarConflict(row.providerName, envVar, conflict));
+              }
+              const otherProviderName = candidateProviderByEnvVar.get(envVar);
+              if (otherProviderName !== undefined) {
+                return reply.code(400).send(
+                  sharedProviderEnvVarConflict(row.providerName, envVar, {
+                    kind: 'candidate',
+                    otherProviderName,
+                  }),
+                );
+              }
+              candidateProviderByEnvVar.set(envVar, row.providerName);
+            }
+          }
+          // #92 r1 M5 — the rule-budget guard (the #171 seam): the candidate
+          // hosts enter the composed allowlist at the next recreate, so the
+          // ceiling-blind projection must count them BEFORE the write — an
+          // owner attaching a large catalogue could otherwise push the real
+          // composition past MAX_RULES and brick every start/recreate with a
+          // sanitized 502. 409, a distinct code (`quota_exceeded` stays
+          // PVC-ResourceQuota-only); the stored set is unchanged.
+          const agentConfig = await store.getConfig(lookup.agent.id);
+          // #354 — one candidate list feeds both the console-host refusal and
+          // the budget guard.
+          const candidateHosts = registered.flatMap((row) => row.hosts);
+          if (
+            sessionChannel !== undefined &&
+            candidateHosts.some((h) => isConsoleChannelHost(h, sessionChannel.publicOrigin))
+          ) {
+            return reply.code(400).send(CONSOLE_HOST_RESERVED);
+          }
+          // #354 — the chat declaration read above also feeds the budget
+          // projection (the platform console-channel rule).
+          if (
+            !withinRuleBudget({
+              harness: lookup.agent.harness,
+              agentHosts: agentConfig.allowedHosts,
+              approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
+              sharedHosts: candidateHosts,
+              sessionChannel:
+                sessionChannel === undefined
+                  ? undefined
+                  : {
+                      publicOrigin: sessionChannel.publicOrigin,
+                      chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+                    },
+            })
+          ) {
+            return reply.code(409).send(SHARED_PROVIDER_RULE_BUDGET_EXCEEDED);
+          }
+          try {
+            await sharedRegistry.replaceAgentSharedProviders(
+              lookup.agent.id,
+              v.value.providerNames,
+            );
+          } catch (err) {
+            // The RESTRICT-FK race: a provider deleted between the validation
+            // above and this write — the same 400 as the pre-check (D5).
+            if (err instanceof SharedProviderMissingError) {
+              return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+            }
+            throw err;
+          }
+          // #275 — the line follows the commit and precedes every remaining
+          // step: the bump below can fail (the caller's 500 is unchanged),
+          // but the committed replace is already recorded. Count only, never
+          // the names (invariant 3). Exactly once: the refusal paths above
+          // return before this line.
+          auditWrite(req, AUDIT_EVENTS.agentSharedProviders, {
+            agentId: lookup.agent.id,
+            count: v.value.providerNames.length,
+          });
+          // ALWAYS bump (the #172 discipline): `restartRequired` becomes true
+          // (derived config_version > applied_config_version); a fresh row's
+          // insert leg lands at v1 over applied 0 — already pending, no
+          // double-count (the PUT-config comment above).
+          await store.bumpConfigVersion(lookup.agent.id);
+          return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
+        });
       } catch (err) {
-        // The RESTRICT-FK race: a provider deleted between the validation
-        // above and this write — the same 400 as the pre-check (D5).
-        if (err instanceof SharedProviderMissingError) {
-          return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
+        if (err instanceof AgentLockWaitTimeoutError) {
+          return reply.code(409).send(AGENT_BUSY);
         }
         throw err;
       }
-      // ALWAYS bump (the #172 discipline): `restartRequired` becomes true
-      // (derived config_version > applied_config_version); a fresh row's
-      // insert leg lands at v1 over applied 0 — already pending, no
-      // double-count (the PUT-config comment above).
-      await store.bumpConfigVersion(lookup.agent.id);
-      auditWrite(req, AUDIT_EVENTS.agentSharedProviders, {
-        agentId: lookup.agent.id,
-        count: v.value.providerNames.length,
-      });
-      return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
     },
   );
 

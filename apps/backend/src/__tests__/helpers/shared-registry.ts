@@ -13,6 +13,7 @@ import type {
   SharedVolumeSummary,
   SharedVolumeWithUsage,
 } from '@agents-jukebox/shared';
+import { platformEnvConflicts } from '@agents-jukebox/shared';
 import type { SharedRegistryStore } from '../../admin/store.js';
 import type { CreateSharedProviderRowInput, CreateSharedVolumeRowInput } from '../../db/index.js';
 import { SharedProviderMissingError, SharedRegistryConflictError } from '../../db/index.js';
@@ -43,6 +44,7 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
       harness: row.harness,
       hosts: row.hosts,
       envVar: row.envVar,
+      platformEnvConflicts: platformEnvConflicts(row.envVar),
     };
   }
 
@@ -77,6 +79,7 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
         harness: input.harness === null ? null : (input.harness as Harness),
         hosts: [...input.hosts],
         envVar: input.envVar,
+        platformEnvConflicts: platformEnvConflicts(input.envVar),
         createdBy: input.createdBy,
         createdAt: nextTimestamp(),
       };

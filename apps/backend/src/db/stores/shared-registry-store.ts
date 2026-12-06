@@ -16,7 +16,7 @@ import type {
   SharedVolumeSummary,
   SharedVolumeWithUsage,
 } from '@agents-jukebox/shared';
-import { SHARED_REGISTRY_LIST_MAX } from '@agents-jukebox/shared';
+import { platformEnvConflicts, SHARED_REGISTRY_LIST_MAX } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../connection.js';
 
@@ -91,6 +91,9 @@ function toSharedProvider(row: SharedProviderRow): SharedProvider {
     harness: row.harness === null ? null : (row.harness as Harness),
     hosts: row.hosts,
     envVar: row.env_var,
+    // #342 — computed, never a column: the registration warning and the
+    // attachment guard share the one pure table lookup.
+    platformEnvConflicts: platformEnvConflicts(row.env_var),
     createdBy: row.created_by,
     createdAt: row.created_at.toISOString(),
   };
@@ -113,6 +116,7 @@ function toSummary(row: SharedProviderRow): SharedProviderSummary {
     harness: row.harness === null ? null : (row.harness as Harness),
     hosts: row.hosts,
     envVar: row.env_var,
+    platformEnvConflicts: platformEnvConflicts(row.env_var),
   };
 }
 
