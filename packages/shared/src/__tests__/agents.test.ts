@@ -129,6 +129,21 @@ describe('agentExposure (#366)', () => {
     };
   }
 
+  /** The same recorded release with a hand-corrupted `web` value (the
+   *  migration-025 CHECK only guards column presence, not the JSON shape). */
+  function corruptedWeb(web: unknown): Pick<Agent, 'offering'> {
+    return {
+      offering: {
+        runtime: {
+          cpu: '1',
+          memory: '1Gi',
+          volumeSize: '1Gi',
+          interface: { primary: 'web', supported: ['web'], web },
+        },
+      } as unknown as AgentOfferingRelease,
+    };
+  }
+
   const catalogRow = { exposedPort: 3000, serviceName: 'web-ui' };
 
   it('a recorded web interface wins over the catalog row', () => {
@@ -140,6 +155,18 @@ describe('agentExposure (#366)', () => {
 
   it('a recorded non-web interface never inherits the catalog row', () => {
     expect(agentExposure(agentWith(undefined), catalogRow)).toBeUndefined();
+  });
+
+  // The read path must not throw on a corrupted stored release: `web: null`
+  // and a `web` missing its required strings degrade to "no exposure".
+  it('a null or structurally broken recorded web pair is no exposure, never a throw', () => {
+    expect(() => agentExposure(corruptedWeb(null), catalogRow)).not.toThrow();
+    expect(agentExposure(corruptedWeb(null), catalogRow)).toBeUndefined();
+    expect(agentExposure(corruptedWeb({ port: 8080 }), catalogRow)).toBeUndefined();
+    expect(agentExposure(corruptedWeb({ serviceName: 'app' }), catalogRow)).toBeUndefined();
+    expect(
+      agentExposure(corruptedWeb({ serviceName: 42, port: 8080 }), catalogRow),
+    ).toBeUndefined();
   });
 
   it('an old-way agent keeps the catalog row declaration and its degraded cases', () => {

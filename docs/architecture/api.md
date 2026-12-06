@@ -1125,7 +1125,8 @@ failure — including the agent PVC's existence lookup failing, which is
 fail-closed: the sandbox is never admitted against unknown storage);
 502 `volume_provision_failed` (the agent PVC was missing — a create cut
 between the row commit and the provision, #180 — and the re-provision
-attempt failed; the PVC is re-provisioned from the per-harness catalog
+attempt failed; the PVC is re-provisioned from the recorded offering
+release's `volumeSize` when present (#366), else the per-harness catalog
 `volume_size`, `AGENT_VOLUME_SIZE` fallback); 507
 `storage_quota_exceeded` (the namespace storage `ResourceQuota` refused
 the re-provision); 429
@@ -1178,9 +1179,9 @@ charged against the agent OWNER's running quota exactly like a start
 (#94 review ruling; a recreate of a stopped agent is not a cap bypass).
 
 Like start, recreate first self-heals a missing agent PVC (the #180
-create-cut heal: re-provision from the catalog `volume_size`, row kept,
-shared claim never re-provisioned — see start's Errors for the 500/502/507
-shapes).
+create-cut heal: re-provision from the recorded offering `volumeSize`
+(#366) or the catalog `volume_size`, row kept, shared claim never
+re-provisioned — see start's Errors for the 500/502/507 shapes).
 
 The create leg classifies the same gateway refusal, so a recreate whose
 fresh sandbox is refused answers the same `502 credential_rule_l4_only`
@@ -1731,10 +1732,12 @@ for `tag`/`digest` means "derive from the new pin"; without `image`, a
 Success: 200 the updated row (`updatedAt` moves; `updatedBy` is stamped to
 the administrator's `sub`, #194).
 
-A catalog edit applies to the agent's NEXT create or recreate: a running
-sandbox keeps its image/resources until it is recreated, and the edit does
-not flip `restartRequired` (that flag tracks `agent_config` writes, not the
-catalog). `defaultCommand` is the exception: it is read when a tmux session
+A catalog edit applies to the NEXT create or recreate of an agent
+**created the old way**: a running sandbox keeps its image/resources until
+it is recreated, and the edit does not flip `restartRequired` (that flag
+tracks `agent_config` writes, not the catalog). An agent created from an
+offering (#366) keeps its recorded release instead — the catalog edit never
+moves its image, resources or volume size. `defaultCommand` is the exception: it is read when a tmux session
 is bootstrapped, so it applies to the agent's next FRESH terminal (after a
 Stop/Start, a recreate, or a tmux server death); a terminal that is already
 open keeps the command it is running. The `/sandbox` volume is untouched
@@ -2171,7 +2174,9 @@ Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
 
 Not part of the `/api` contract: the console reverse-proxies the agent's
 exposed harness web UI (a catalog row declaring `exposedPort` +
-`serviceName`). Every method (`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
+`serviceName`, or a recorded offering interface declaring `web` — #366; the
+recorded pair wins for an offering agent). Every method
+(`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
 forwarded; `/apps/<id>` answers a `308` to `/apps/<id>/` preserving the raw
 query. The session cookie is required (a document navigation — GET/HEAD with
 `Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —

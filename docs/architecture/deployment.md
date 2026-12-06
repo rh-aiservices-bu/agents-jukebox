@@ -423,10 +423,12 @@ Requirements and consequences:
 
 ## Exposed app services (#113)
 
-A harness whose catalog row carries both `exposedPort` and `serviceName`
-gets that port exposed through the gateway (`ExposeService`, `STRIP`
-authorization) at create/recreate (inline `serviceExposures`, re-adopted on
-start) and served to the browser under the **console origin** at
+A harness whose catalog row carries both `exposedPort` and `serviceName` —
+or an offering agent whose recorded interface declares `web` (the recorded
+pair wins, #366) — gets that port exposed through the gateway
+(`ExposeService`, `STRIP` authorization) at create/recreate (inline
+`serviceExposures`, re-adopted on start) and served to the browser under the
+**console origin** at
 `/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
 agent authorization matrix (owner / shared / admin; a stranger gets the
 indistinguishable 404). The admin sets the pair in the harness catalog; the
@@ -559,7 +561,7 @@ breach node etiquette (see S9 §1).
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
-| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed. A running or kept volume keeps the size it was created with. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed — except that an agent created from an offering uses its recorded release's `volumeSize` first (#366), on both the create and the start-time re-provision. A running or kept volume keeps the size it was created with. |
 | `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
@@ -1697,7 +1699,8 @@ colliding attachment reaches the same runtime 502.
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
-harness catalog and the shared-env ConfigMap, at the moment the sandbox
+harness catalog — or, for an agent created from an offering, its recorded
+release (#366) — and the shared-env ConfigMap, at the moment the sandbox
 is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
 from a baked template. The catalog rows are seeded INSERT-ONLY at boot
 (never clobbering an admin edit), so a release that bumps
@@ -1707,7 +1710,9 @@ delete the row and restart to re-seed); the pod log warns once per
 divergent key at boot. A harness-catalog image pin bump therefore needs
 the admin PUT above (a rollout alone does not apply it — the insert-only
 seed never updates an existing row), and it only affects *new* or
-*recreated* sandboxes. A shared-env change (the optional MaaS inference
+*recreated* sandboxes of agents created the old way: an agent created from
+an offering composes its recorded release (#366), so a catalog pin bump
+never moves it. A shared-env change (the optional MaaS inference
 keys `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` — #70 — and
 `JUKEBOX_ANTHROPIC_BASE_URL` — #230; `overview.md` § Inference wiring;
 filled in by dev-install's `cluster.sh step_console` from

@@ -93,14 +93,21 @@ export function agentExposure(
   agent: Pick<Agent, 'offering'>,
   catalogRow: Pick<HarnessCatalogEntry, 'exposedPort' | 'serviceName'> | undefined,
 ): AgentExposure | undefined {
-  // The optional chain is deliberate: a corrupted stored release must degrade
-  // to "no exposure" (the run-time composer answers the typed refusal), never
-  // throw from a read path.
-  const web = agent.offering?.runtime?.interface?.web;
-  if (web !== undefined) {
-    return { serviceName: web.serviceName, targetPort: web.port };
-  }
   if (agent.offering !== undefined) {
+    // A corrupted stored release must degrade to "no exposure" on read paths,
+    // never throw: the recorded pair is used only when it is structurally
+    // sound (the composer answers the typed refusal on create/recreate). The
+    // optional chains and the `web !== null` guard cover a hand-edited row
+    // (`runtime`/`interface`/`web` may be JSON null).
+    const web = agent.offering.runtime?.interface?.web;
+    if (
+      web !== null &&
+      typeof web === 'object' &&
+      typeof web.serviceName === 'string' &&
+      typeof web.port === 'number'
+    ) {
+      return { serviceName: web.serviceName, targetPort: web.port };
+    }
     return undefined;
   }
   if (

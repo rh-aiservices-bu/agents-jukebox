@@ -46,15 +46,21 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
 
 /** #366 — an agent created from an offering: its recorded `web` pair is the
  *  exposure authority and the harness catalog is never consulted for it. */
-function offeringAgent(web?: { serviceName: string; port: number }): Agent {
+function offeringAgent(web?: { serviceName: string; port: number } | null): Agent {
   const iface =
     web === undefined
       ? { primary: 'terminal' as const, supported: ['terminal' as const] }
-      : {
-          primary: 'web' as const,
-          supported: ['web' as const],
-          web: { serviceName: web.serviceName, port: web.port },
-        };
+      : web === null
+        ? ({
+            primary: 'web',
+            supported: ['web'],
+            web: null,
+          } as unknown as AgentOfferingRelease['runtime']['interface'])
+        : {
+            primary: 'web' as const,
+            supported: ['web' as const],
+            web: { serviceName: web.serviceName, port: web.port },
+          };
   const offering: AgentOfferingRelease = {
     id: 'example-offering',
     version: '1.0.0',
@@ -402,6 +408,15 @@ describe('decide', () => {
     ).toEqual({ kind: 'endpoint', endpoint: endpoint({ name: 'app', targetPort: 8080 }) });
     expect(getHarness).not.toHaveBeenCalled();
     expect(listServices).toHaveBeenCalledTimes(1);
+  });
+
+  it('a corrupted recorded web pair (null) is none, never a read-path throw', async () => {
+    const { exposure, getHarness, listServices } = makeExposure();
+    expect(await exposure.decide(offeringAgent(null), async () => runningState())).toEqual({
+      kind: 'none',
+    });
+    expect(getHarness).not.toHaveBeenCalled();
+    expect(listServices).not.toHaveBeenCalled();
   });
 
   it('an offering without a web interface is none even when the catalog row declares one', async () => {

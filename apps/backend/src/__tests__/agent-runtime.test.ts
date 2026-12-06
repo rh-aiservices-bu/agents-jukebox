@@ -47,7 +47,11 @@ import {
   type SandboxSummary,
   SERVICE_AUTHORIZATION_STRIP,
 } from '../gateway/client.js';
-import { assertOfferingHarnessEnabled, validateOfferingImage } from '../offerings/accept.js';
+import {
+  assertOfferingHarnessEnabled,
+  validateOfferingImage,
+  validateOfferingRuntime,
+} from '../offerings/accept.js';
 import { DEFAULT_APPROVED_OFFERING_REGISTRIES, OfferingError } from '../offerings/types.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
@@ -611,6 +615,27 @@ describe('offering-pinned runtime (#366)', () => {
       code: 'agent_runtime_failed',
     });
     expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
+  });
+
+  it('the runtime validator refuses a null or incomplete recorded web pair', () => {
+    const base = offeringRelease().runtime;
+    const corrupted = (web: unknown): AgentOfferingRelease['runtime'] =>
+      ({
+        ...base,
+        interface: { primary: 'web', supported: ['web'], web },
+      }) as unknown as AgentOfferingRelease['runtime'];
+    for (const web of [null, { port: 8080 }, { serviceName: 'app' }]) {
+      expect(() => validateOfferingRuntime(corrupted(web))).toThrow(OfferingError);
+      try {
+        validateOfferingRuntime(corrupted(web));
+      } catch (err) {
+        expect((err as OfferingError).requirement).toBe('runtime.interface');
+      }
+    }
+    expect(() => validateOfferingRuntime(base)).not.toThrow();
+    expect(() =>
+      validateOfferingRuntime(corrupted({ serviceName: 'app', port: 8080 })),
+    ).not.toThrow();
   });
 
   it('a corrupted recorded baseline refuses with the typed offering error', () => {

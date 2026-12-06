@@ -412,7 +412,11 @@ longer the runtime shape source — it is the seed and the fallback:
   notes for a pin bump must name the PUT. A catalog edit applies to the
   agent's next create or recreate (a running sandbox keeps its image and
   resources) and does not flip `restartRequired`, which tracks
-  `agent_config` writes.
+  `agent_config` writes. **2026-12-06 (#366):** that sentence now covers
+  agents created the old way only — an agent created from an offering
+  composes its recorded release (`025-agent-offering.sql`: identity,
+  source, image pin, resources and baseline) on every create/recreate, so a
+  catalog edit never moves it; ADR-017 records the amendment.
 - `agents/runtime.ts` reads image/resources from the row via a required
   `getHarness` dep and falls back to `config.harnessCatalog` when the row is
   missing — the catalog is a curation layer, never a blocker. The read
