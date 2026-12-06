@@ -129,6 +129,7 @@ export {
 } from './policy-override-store.js';
 export {
   getProvisionRequest,
+  holdsProvisionAttempt,
   insertProvisionRequestIfAbsent,
   markProvisionRequestFailed,
   type ProvisionRequestRow,

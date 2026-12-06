@@ -52,6 +52,7 @@ import {
   getAgent,
   getAgentStatus,
   getProvisionRequest,
+  holdsProvisionAttempt,
   insertProvisionRequestIfAbsent,
   loadDatabaseConfig,
   markProvisionRequestFailed,
@@ -127,6 +128,8 @@ async function run(): Promise<void> {
       takeOverStaleProvisionRequest(db, ownerSub, idempotencyKey, staleBefore, holder),
     rollbackClaim: (ownerSub: string, idempotencyKey: string, holder: string) =>
       rollbackProvisionClaim(db, ownerSub, idempotencyKey, holder),
+    holdsAttempt: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      holdsProvisionAttempt(db, ownerSub, idempotencyKey, holder),
     recordIntendedAgent: (
       ownerSub: string,
       idempotencyKey: string,

@@ -94,6 +94,8 @@ export interface ProvisionRequestStore {
   /** CAS rollback claim (#367 r6): deletes the row iff this attempt still
    *  holds it. ONLY a true result may be followed by agent/PVC deletion. */
   rollbackClaim(ownerSub: string, idempotencyKey: string, holder: string): Promise<boolean>;
+  /** Fencing check for every mutating step after the claim (#367 r7). */
+  holdsAttempt(ownerSub: string, idempotencyKey: string, holder: string): Promise<boolean>;
 }
 
 export type ProvisionRequestState = 'pending' | 'created' | 'failed';
@@ -609,6 +611,7 @@ async function finishProvisioning(
   deps: ProvisionDeps,
   agent: Agent,
   offering: Offering,
+  guard?: () => Promise<void>,
 ): Promise<AgentSetupResponse> {
   const providerNames: string[] = [];
   for (const connection of offering.configuration.connections) {
@@ -622,6 +625,7 @@ async function finishProvisioning(
   const uniqueProviders = [...new Set(providerNames)];
   let attachFailure: AgentSetupResponse['missing'][number] | undefined;
   try {
+    await guard?.();
     await deps.attachSharedProviders(agent.id, uniqueProviders);
     await deps.recordAttachFailure(agent.id, null);
   } catch (err) {
@@ -646,10 +650,14 @@ async function finishProvisioning(
   }
   const hosts = [...new Set(offering.configuration.defaults.allowedHosts)];
   await deps.recordAllowedHosts(agent.id, hosts);
+  // Re-derived deterministically from the recorded host list (#367 r7): the
+  // ceiling-refused marker survives a failed host write.
+  const refused = hosts.filter((host) => !deps.ceilingAllows(host));
+  await deps.recordPendingOpenings(agent.id, refused);
   let hostsFailure: AgentSetupResponse['missing'][number] | undefined;
-  let refused: string[] = [];
   try {
-    refused = await applyAllowedHosts(deps, agent.id, hosts);
+    await guard?.();
+    await applyAllowedHosts(deps, agent.id, hosts);
     await deps.recordHostsError(agent.id, null);
   } catch (err) {
     // Partial failure (#367 r6): keep and publish the agent; the same key
@@ -658,7 +666,6 @@ async function finishProvisioning(
     await deps.recordHostsError(agent.id, code);
     hostsFailure = { kind: 'hosts', name: 'hosts', code };
   }
-  await deps.recordPendingOpenings(agent.id, refused);
   const computed = await setupForAgent(deps, agent, offering.configuration.connections);
   let setup = withProvisioningEntries(computed, refused);
   if (attachFailure !== undefined) {
@@ -677,8 +684,10 @@ async function startProvision(
   deps: ProvisionDeps,
   agent: Agent,
   setup: AgentSetupResponse,
+  guard?: () => Promise<void>,
 ): Promise<{ setup: AgentSetupResponse; outcome: ProvisionOutcome; refusal?: AgentErrorBody }> {
   try {
+    await guard?.();
     await deps.start(agent);
     await deps.clearStartError(agent.id);
     return { setup, outcome: 'provisioned' };
@@ -710,6 +719,17 @@ function offeringInputOf(request: FromOfferingRequest): OfferingInput {
 function staleBefore(deps: ProvisionDeps): Date {
   const leaseMs = deps.provisionLeaseMs ?? 3 * (deps.provisionPollMs ?? 7000);
   return new Date(Date.now() - leaseMs);
+}
+
+async function assertHolder(
+  deps: ProvisionDeps,
+  ownerSub: string,
+  idempotencyKey: string,
+  holder: string,
+): Promise<void> {
+  if (!(await deps.requests.holdsAttempt(ownerSub, idempotencyKey, holder))) {
+    throw new ProvisionInProgressError();
+  }
 }
 
 async function heartbeat(
@@ -790,7 +810,9 @@ async function providerNamesFor(
 async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<ProvisionResult> {
   let current = agent;
   const resumedPartial =
-    current.offeringAttachFailure !== undefined || current.offeringStartError !== undefined;
+    current.offeringAttachFailure !== undefined ||
+    current.offeringStartError !== undefined ||
+    current.offeringHostsError !== undefined;
   const connections = current.offering?.connections ?? [];
   if (current.offeringAttachFailure !== undefined) {
     const names = await providerNamesFor(deps, connections);
@@ -806,8 +828,11 @@ async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<Provisi
     }
   }
   if (current.offeringHostsError !== undefined) {
+    const recorded = current.offeringAllowedHosts ?? [];
+    const refused = recorded.filter((host) => !deps.ceilingAllows(host));
+    await deps.recordPendingOpenings(current.id, refused);
     try {
-      await applyAllowedHosts(deps, current.id, current.offeringAllowedHosts ?? []);
+      await applyAllowedHosts(deps, current.id, recorded);
       await deps.recordHostsError(current.id, null);
     } catch {
       // Keep the recorded failure; it is published below.
@@ -958,6 +983,7 @@ export async function executeProvision(
 
   // Keep the lease alive across long steps (a 60 s PVC bind, a gateway call).
   const stopHeartbeat = startHeartbeat(deps, ownerSub, request.idempotencyKey, attempt);
+  const guard = () => assertHolder(deps, ownerSub, request.idempotencyKey, attempt);
   try {
     // Refusals before an agent exists mark the row failed (fenced).
     let resolved: ResolvedOffering;
@@ -1036,6 +1062,7 @@ export async function executeProvision(
     try {
       // Ensure the PVC on the resume path too. An already-Existing claim is
       // success; every other volume error is mapped to the shipped 507/502.
+      await guard();
       try {
         await deps.provisionVolume({
           agentId: agent.id,
@@ -1049,12 +1076,12 @@ export async function executeProvision(
           throw err;
         }
       }
-      const setupBase = await finishProvisioning(deps, agent, resolved.offering);
+      const setupBase = await finishProvisioning(deps, agent, resolved.offering, guard);
       let setup = setupBase;
       let outcome: ProvisionOutcome = 'provisioned';
       let refusal: AgentErrorBody | undefined;
       if (setupBase.ready) {
-        const started = await startProvision(deps, agent, setupBase);
+        const started = await startProvision(deps, agent, setupBase, guard);
         setup = started.setup;
         outcome = started.outcome;
         refusal = started.refusal;
@@ -1090,7 +1117,12 @@ export async function executeProvision(
         const claimed = await deps.requests
           .rollbackClaim(ownerSub, request.idempotencyKey, attempt)
           .catch(() => false);
-        if (claimed) {
+        const stillHolder = claimed
+          ? await deps.requests
+              .holdsAttempt(ownerSub, request.idempotencyKey, attempt)
+              .catch(() => false)
+          : false;
+        if (stillHolder) {
           await deps.store.deleteAgent(agent.id, ownerSub).catch(() => undefined);
           await deps.removeVolume(agent.volumeName).catch(() => undefined);
         }

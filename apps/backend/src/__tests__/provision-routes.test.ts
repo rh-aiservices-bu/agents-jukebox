@@ -149,13 +149,21 @@ function memoryRequests(): ProvisionRequestStore {
       return false;
     },
     async rollbackClaim(ownerSub, idempotencyKey, holder) {
-      const k = key(ownerSub, idempotencyKey);
-      const row = rows.get(k);
+      const row = rows.get(key(ownerSub, idempotencyKey));
       if (row !== undefined && row.holder === holder && row.state === 'pending') {
-        rows.delete(k);
+        row.state = 'failed';
+        row.updatedAt = new Date().toISOString();
         return true;
       }
       return false;
+    },
+    async holdsAttempt(ownerSub, idempotencyKey, holder) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      return (
+        row !== undefined &&
+        row.holder === holder &&
+        (row.state === 'pending' || row.state === 'failed')
+      );
     },
     async takeOverStale(ownerSub, idempotencyKey, staleBefore, holder) {
       const row = rows.get(key(ownerSub, idempotencyKey));
@@ -637,6 +645,9 @@ describe('#367 provisioning and setup', () => {
       async rollbackClaim() {
         return true;
       },
+      async holdsAttempt() {
+        return true;
+      },
       async recordIntendedAgent() {
         return true;
       },
@@ -704,6 +715,9 @@ describe('#367 provisioning and setup', () => {
         return false;
       },
       async rollbackClaim() {
+        return true;
+      },
+      async holdsAttempt() {
         return true;
       },
       async recordIntendedAgent() {
@@ -805,6 +819,9 @@ describe('#367 provisioning and setup', () => {
         return false;
       },
       async rollbackClaim() {
+        return true;
+      },
+      async holdsAttempt() {
         return true;
       },
       async recordIntendedAgent() {
@@ -1145,6 +1162,9 @@ describe('#367 provisioning and setup', () => {
       async rollbackClaim() {
         return true;
       },
+      async holdsAttempt() {
+        return true;
+      },
       async recordIntendedAgent() {
         return true;
       },
@@ -1221,6 +1241,9 @@ describe('#367 provisioning and setup', () => {
         return false;
       },
       async rollbackClaim() {
+        return true;
+      },
+      async holdsAttempt() {
         return true;
       },
       async recordIntendedAgent() {
@@ -1444,6 +1467,7 @@ describe('#367 provisioning and setup', () => {
       takeOverStale: (owner, key, before, holder) =>
         ctx.requests.takeOverStale(owner, key, before, holder),
       rollbackClaim: (owner, key, holder) => ctx.requests.rollbackClaim(owner, key, holder),
+      holdsAttempt: (owner, key, holder) => ctx.requests.holdsAttempt(owner, key, holder),
       recordIntendedAgent: (owner, key, agentId, holder) =>
         ctx.requests.recordIntendedAgent(owner, key, agentId, holder),
     };
@@ -1572,10 +1596,10 @@ describe('#367 provisioning and setup', () => {
       expect(takeover.statusCode).toBe(200);
       releaseGate.resolve();
       const winner = await winnerP;
-      expect(winner.statusCode).toBe(200);
-      expect((winner.json() as { agent: { id: string } }).agent.id).toBe(
-        (takeover.json() as { agent: { id: string } }).agent.id,
-      );
+      // The stalled attempt loses the fencing check and aborts without
+      // touching the takeover's agent.
+      expect(winner.statusCode).toBe(409);
+      expect(winner.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
       const takeoverId = (takeover.json() as { agent: { id: string } }).agent.id;
       expect(ctx.registry.agentSharedProviders.get(takeoverId)?.sort()).toEqual([
@@ -1828,6 +1852,7 @@ describe('#367 provisioning and setup', () => {
       runtime: ctx.runtime,
       registry: ctx.registry,
       requests: ledger,
+      networkGlobalAllow: ['trusted.example'],
       lines: [],
     });
     try {
@@ -1843,7 +1868,10 @@ describe('#367 provisioning and setup', () => {
         setup: { ready: boolean; missing: Array<{ kind: string; code?: string }> };
       };
       expect(payload.setup.missing).toEqual(
-        expect.arrayContaining([expect.objectContaining({ kind: 'hosts' })]),
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'hosts' }),
+          expect.objectContaining({ kind: 'network-opening', host: 'allowed.example' }),
+        ]),
       );
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
       const retry = await app.inject({
@@ -1853,9 +1881,21 @@ describe('#367 provisioning and setup', () => {
         payload: body('paul-agent', 'idem-key-0027'),
       });
       expect(retry.statusCode).toBe(200);
-      expect((retry.json() as { setup: { ready: boolean } }).setup.ready).toBe(true);
+      const retrySetup = (
+        retry.json() as {
+          setup: { ready: boolean; missing: Array<{ kind: string; host?: string }> };
+        }
+      ).setup;
+      expect(retrySetup.ready).toBe(true);
+      expect(retrySetup.missing).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'network-opening', host: 'allowed.example' }),
+        ]),
+      );
       const config = await ctx.store.getConfig(payload.agent.id);
-      expect(config.allowedHosts).toContain('allowed.example');
+      expect(config.allowedHosts).not.toContain('allowed.example');
+      // The resumed host write completed the setup: the agent starts.
+      expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -1915,6 +1955,129 @@ describe('#367 provisioning and setup', () => {
         ready: false,
         missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the ledger hash survives cleanup: a different body during rollback is 409', async () => {
+    const base = createFakeAgentVolumes({
+      failProvision: true,
+      failProvisionCode: 'create_failed',
+    });
+    const started = deferred();
+    const release = deferred();
+    const volumes = {
+      ...base,
+      async remove(volumeName: string) {
+        started.resolve();
+        await release.promise;
+        return base.remove(volumeName);
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      lines: [],
+    });
+    try {
+      const firstP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0028'),
+      });
+      await started.promise;
+      const conflicting = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('other-name', 'idem-key-0028'),
+      });
+      expect(conflicting.statusCode).toBe(409);
+      expect(conflicting.json()).toMatchObject({ error: { code: 'idempotency_conflict' } });
+      release.resolve();
+      expect((await firstP).statusCode).toBe(502);
+      // The row was kept (failed): the same key retries and creates fresh.
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0028'),
+      });
+      expect([201, 502]).toContain(retry.statusCode);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a delayed success after a takeover mutates nothing (holder checked per step)', async () => {
+    const base = createFakeAgentVolumes();
+    const entered = deferred();
+    const releaseGate = deferred();
+    let blocked = false;
+    const gated = {
+      ...base,
+      async provision(input: { agentId: string; volumeName: string; size?: string }) {
+        if (!blocked) {
+          blocked = true;
+          entered.resolve();
+          await releaseGate.promise;
+        }
+        return base.provision(input);
+      },
+    };
+    let attachCalls = 0;
+    const registry = {
+      ...ctx.registry,
+      async replaceAgentSharedProviders(agentId: string, names: readonly string[]) {
+        attachCalls += 1;
+        return ctx.registry.replaceAgentSharedProviders(agentId, names);
+      },
+    };
+    const ledger = memoryRequests();
+    const stranded = { ...ledger, touch: async () => undefined };
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: gated,
+      runtime,
+      registry,
+      requests: stranded,
+      provisionPollMs: 50,
+      provisionLeaseMs: 150,
+      provisionHeartbeatMs: 50,
+      lines: [],
+    });
+    try {
+      const loserP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0029'),
+      });
+      await entered.promise;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const winner = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0029'),
+      });
+      expect(winner.statusCode).toBe(200);
+      releaseGate.resolve();
+      const loser = await loserP;
+      expect(loser.statusCode).toBe(409);
+      expect(loser.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      // The stalled attempt aborted at its next holder check: only the
+      // winner attached and started.
+      expect(attachCalls).toBe(1);
+      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
     } finally {
       await app.close();
     }

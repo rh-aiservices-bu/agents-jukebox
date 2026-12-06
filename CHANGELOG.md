@@ -35,8 +35,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `agent_name_taken`; a post-commit provider attach or runtime start failure
   keeps the agent published with names-only `provider`/`binding` or `start`
   setup entries and the same key resumes that step (including a `hosts`
-  entry for a failed host write), a rollback is claimed by a holder CAS
-  before any delete (a lost lease never removes a takeover's agent), adoption
+  entry for a failed host write; its resumed write starts the agent and keeps
+  the re-derived `network-opening` marker), every mutating step re-verifies
+  the attempt holder, a rollback is claimed by a holder CAS that keeps the
+  row/hash before any delete (a lost lease never removes a takeover's agent;
+  a different body on the same key still conflicts during cleanup), adoption
   uses the row's recorded intended agent id rather than a name lookup, and a
   running-cap or credential-auto-start failure keeps `created` with a `start`
   setup entry; the winner publishes the agent id together with

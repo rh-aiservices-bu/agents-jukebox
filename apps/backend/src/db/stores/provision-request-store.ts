@@ -175,10 +175,12 @@ export async function takeOverStaleProvisionRequest(
   return (result.rowCount ?? 0) > 0;
 }
 
-/** Claim the rollback of an owned pending row (#367 r6): deletes the ledger
- *  row in one CAS on the holder. ONLY a true result may be followed by
- *  deleting the agent/PVC — a takeover changes the holder, so the losing
- *  attempt's claim is false and it must not delete anything. */
+/** Claim the rollback of an owned pending row (#367 r7): CAS it to `failed`
+ *  WITHOUT deleting it, so the owner/key/hash stay durable for the whole
+ *  cleanup (a different body on the same key still answers
+ *  `idempotency_conflict`). ONLY a true result may be followed by deleting
+ *  the agent/PVC, and only while `holdsProvisionAttempt` still sees this
+ *  holder — a takeover changes it. */
 export async function rollbackProvisionClaim(
   db: Queryable,
   ownerSub: string,
@@ -186,8 +188,25 @@ export async function rollbackProvisionClaim(
   holder: string,
 ): Promise<boolean> {
   const result = await db.query(
-    `DELETE FROM provision_requests
+    `UPDATE provision_requests SET state = 'failed', updated_at = now()
       WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $3 AND state = 'pending'`,
+    [ownerSub, idempotencyKey, holder],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/** True while this attempt still owns the row (pending or its own rollback
+ *  failed state). Checked before every mutating step (#367 r7). */
+export async function holdsProvisionAttempt(
+  db: Queryable,
+  ownerSub: string,
+  idempotencyKey: string,
+  holder: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1 FROM provision_requests
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $3
+        AND state IN ('pending', 'failed')`,
     [ownerSub, idempotencyKey, holder],
   );
   return (result.rowCount ?? 0) > 0;

@@ -322,11 +322,17 @@ running-cap refusal keeps the row `created` with the same `start` entry. A
 host-write failure keeps the agent published with a `hosts` setup entry and
 the same key resumes the host write from the recorded host list. Adoption
 uses the ledger row's recorded `intended_agent_id`, never a name lookup, so a
-cross-key same-name request always answers 409 `agent_name_taken`. A failure
+cross-key same-name request always answers 409 `agent_name_taken`. Before every mutating step after the claim (PVC ensure, provider
+replace/config bump, host write, start) the attempt re-verifies its holder
+CAS; an attempt that lost the lease aborts with no side effects. A failure
 that must roll back (volume/agent write) first CLAIMS the rollback with a
-holder CAS that deletes its own pending ledger row; only a successful claim
-deletes the agent/PVC this attempt created, so a stalled attempt that lost
-the lease can never remove a takeover's agent. The credential-save route
+holder CAS that marks its own row `failed` (keeping the owner/key/hash, so a
+different body on the same key still answers `idempotency_conflict` through
+the whole cleanup); only a successful claim followed by a still-held holder
+check deletes the agent/PVC this attempt created. A resumed host write that
+completes the setup starts the agent cap-aware (the `network-opening` marker
+is re-derived from the recorded host list, so a failed first write does not
+lose it). The credential-save route
 rechecks an offering agent's setup
 and starts it cap-aware when the last required credential made it complete
 (the credential response is unchanged).

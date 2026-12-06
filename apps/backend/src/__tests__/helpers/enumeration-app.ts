@@ -132,6 +132,7 @@ export async function createEnumerationApp(deps?: {
           touch: async () => undefined,
           takeOverStale: async () => false,
           rollbackClaim: async () => true,
+          holdsAttempt: async () => true,
           recordIntendedAgent: async () => true,
         },
       },
