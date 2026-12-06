@@ -335,22 +335,42 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           }
           // #343 (M30 30.2) — a relayed credential whose env var is already
           // taken on this agent can never attach (the gateway refuses the
-          // sandbox create with a duplicate-env error). One composed set:
-          // the existing relayed credentials' variables, the session
-          // channel's reserved variable for a chat-declared harness, and
-          // the platform provider's set (#334/#394). Reject before
-          // randomUUID()/registerSecret(): nothing is written and no secret
-          // is registered. The committed profile table is the authority;
-          // the live profile read is additive and fail-closed: when a
-          // platform provider is attached, an unreadable profile list is a
-          // typed 502, never an accept. An empty
-          // LAUNCH_PROVIDER_<HARNESS> means no platform provider is
-          // attached: skip the read (the set still carries the existing
-          // credentials). The catalog row is read once here and reused for
-          // the profile template below.
+          // sandbox create with a duplicate-env error). Two passes over the
+          // same composed set: the existing relayed credentials' variables,
+          // the session channel's reserved variable for a chat-declared
+          // harness, and the platform provider's set (#334/#394). Every
+          // refusal precedes randomUUID()/registerSecret(): nothing is
+          // written and no secret is registered.
+          // Pass 1 judges the committed profile table only
+          // (liveProfiles: []): a statically-taken variable is refused here
+          // with NO gateway call — an unreadable live profile can never mask
+          // a certain static refusal, and the #334 table stays the
+          // authority. Pass 2 runs only when pass 1 misses AND a platform
+          // provider is attached: it reads the live profile list once
+          // (additive, fail-closed — an unreadable list is a typed 502,
+          // never an accept) and refuses a variable only the live profile
+          // adds. An empty LAUNCH_PROVIDER_<HARNESS> means no platform
+          // provider is attached: pass 2 is skipped (pass 1 still carries
+          // the existing credentials and the channel). The row set is read
+          // once so both passes judge the same rows; the catalog row is
+          // read once here and reused for the profile template below.
           const platformProviderName = platformProviders[lookup.agent.harness];
-          let liveProfiles: ProfileLive[] = [];
+          const harnessRow = await getHarness?.(lookup.agent.harness);
+          const channelReserved = harnessRow !== undefined && isChatCatalogDeclared(harnessRow);
+          const existingCredentials = await store.list(req.params.id);
+          const staticTaken = takenEnvVars({
+            harness: lookup.agent.harness,
+            platformProviderName,
+            liveProfiles: [],
+            existingCredentials,
+            channelReserved,
+          });
+          let conflict = staticTaken.get(fields.envVar);
+          if (conflict !== undefined) {
+            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
+          }
           if (platformProviderName !== '') {
+            let liveProfiles: ProfileLive[];
             try {
               liveProfiles = await gateway.listPlatformProfiles();
             } catch (err) {
@@ -360,18 +380,18 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               );
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
-          }
-          const harnessRow = await getHarness?.(lookup.agent.harness);
-          const taken = takenEnvVars({
-            harness: lookup.agent.harness,
-            platformProviderName,
-            liveProfiles,
-            existingCredentials: await store.list(req.params.id),
-            channelReserved: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
-          });
-          const conflict = taken.get(fields.envVar);
-          if (conflict !== undefined) {
-            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
+            // The requested variable already missed pass 1, so any conflict
+            // found here is a live-only extra.
+            conflict = takenEnvVars({
+              harness: lookup.agent.harness,
+              platformProviderName,
+              liveProfiles,
+              existingCredentials,
+              channelReserved,
+            }).get(fields.envVar);
+            if (conflict !== undefined) {
+              return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
+            }
           }
           // Row-before-gateway ordering is deliberate: a row without a provider
           // is recoverable by DELETE; a provider without a row would be an

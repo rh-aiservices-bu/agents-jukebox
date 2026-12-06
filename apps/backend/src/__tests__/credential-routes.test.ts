@@ -579,8 +579,9 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
       expect(guarded.gateway.imports).toEqual([]);
       expect(guarded.gateway.creates).toEqual([]);
-      // The one optional read is the only gateway call a refusal makes.
-      expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+      // #343 r1 — the committed table is judged first, so the refusal needs
+      // no live profile read: no gateway call at all.
+      expect(guarded.gateway.calls).toEqual([]);
       const config = await guarded.store.getConfig(guarded.agentA.id);
       expect(config.configVersion).toBe(0);
     } finally {
@@ -610,7 +611,9 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
       expect(guarded.gateway.imports).toEqual([]);
       expect(guarded.gateway.creates).toEqual([]);
-      expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+      // #343 r1 — the harness-consumed row is committed data too: refused in
+      // pass 1, so the live read is never made.
+      expect(guarded.gateway.calls).toEqual([]);
       const config = await guarded.store.getConfig(guarded.agentA.id);
       expect(config.configVersion).toBe(0);
     } finally {
@@ -758,6 +761,9 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       const message = res.json().error.message as string;
       expect(message).toContain('CUSTOM_PLATFORM_KEY');
       expect(message).toContain(DEFAULT_PROVIDERS.ccbox);
+      // The name misses the committed table, so pass 1 misses and the live
+      // read runs; the live-only key is refused after it.
+      expect(unioned.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
       expect(await unioned.credStore.list(unioned.agentA.id)).toEqual([]);
     } finally {
       await unioned.app.close();
@@ -863,6 +869,7 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
     });
     expect(first.statusCode).toBe(201);
     const createsBefore = ctx.gateway.creates.length;
+    const callsAfterFirst = ctx.gateway.calls.length;
 
     const second = await withSession(
       ctx.app,
@@ -883,9 +890,50 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
     const rows = await ctx.credStore.list(ctx.agentA.id);
     expect(rows.map((row) => row.name)).toEqual(['my-key']);
     expect(ctx.gateway.creates).toHaveLength(createsBefore);
-    // The live platform read is the one optional call a refusal still makes;
-    // nothing is imported or created.
-    expect(ctx.gateway.calls.at(-1)?.op).toBe('listPlatformProfiles');
+    // #343 r1 — the existing row is committed data: refused in pass 1, with
+    // no gateway call of any kind (the live read is never reached).
+    expect(ctx.gateway.calls).toHaveLength(callsAfterFirst);
+  });
+
+  it('a taken variable is refused without a profile read even when that read would fail', async () => {
+    // The live read fails closed on every call: if the duplicate guard
+    // consulted it, this request would answer 502 instead of the typed 400.
+    const guarded = await setup({ gateway: { failListPlatformProfiles: true } });
+    try {
+      const seededId = randomUUID();
+      await guarded.credStore.insert({
+        id: seededId,
+        agentId: guarded.agentA.id,
+        name: 'existing-key',
+        providerName: credentialProviderName(seededId),
+        hosts: ['maas.example.com'],
+        envVar: 'OPENAI_API_KEY',
+      });
+      const res = await withSession(
+        guarded.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(guarded.agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'OPENAI_API_KEY is already used by the agent credential existing-key; choose a different environment variable name',
+      );
+      // Pass 1 refused on the existing row: the fail-closed live read is
+      // never attempted and nothing is written.
+      expect(guarded.gateway.calls).toEqual([]);
+      expect(guarded.gateway.creates).toEqual([]);
+      expect(guarded.gateway.imports).toEqual([]);
+      const rows = await guarded.credStore.list(guarded.agentA.id);
+      expect(rows.map((row) => row.name)).toEqual(['existing-key']);
+      const config = await guarded.store.getConfig(guarded.agentA.id);
+      expect(config.configVersion).toBe(0);
+    } finally {
+      await guarded.app.close();
+    }
   });
 
   it('with no platform provider the credential source refuses with no profile read', async () => {

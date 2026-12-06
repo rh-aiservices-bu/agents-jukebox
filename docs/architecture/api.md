@@ -1205,12 +1205,15 @@ and again at every recreate when providers attach (a pre-existing row the
 ceiling no longer admits attaches without its provider, with a warn
 (#177)).
 
-The create reads the platform profiles once, inside the per-agent lock,
-after the ceiling and hosts refusals and before `randomUUID`,
-`registerSecret` and the row insert; a refused request writes nothing and
-registers no secret. A profile-read failure fails closed
-(`502 credential_env_check_unavailable`, retry) — never a silently
-unvetted 201.
+The create checks the composed taken set twice: a variable taken by the
+committed table, the channel or an existing credential is refused without
+any gateway read; only when that static pass misses does the create read
+the platform profiles once (still inside the per-agent lock, after the
+ceiling and hosts refusals, and before `randomUUID`, `registerSecret` and
+the row insert) and refuse a variable only the live profile adds. A
+refused request writes nothing and registers no secret. A profile-read
+failure fails closed (`502 credential_env_check_unavailable`, retry) —
+never a silently unvetted 201.
 
 The create holds the agent's lifecycle/config lock for its whole span —
 the same per-agent lock the lifecycle routes and the runtime use — and
@@ -1255,8 +1258,9 @@ config operation holds the per-agent lock past
 `AGENT_LOCK_WAIT_TIMEOUT_MS`; the queued create is CANCELLED, never
 deferred, and writes nothing — #176). Order at create: the admin
 ceiling check FIRST (fail-closed, nothing written), then the hosts
-refusal, then the platform-env collision check (one profile read;
-fail-closed), then the counted insert (count checked inside the same
+refusal, then the platform-env collision check (static pass first, no
+gateway call; a live profile read only when it misses, fail-closed), then
+the counted insert (count checked inside the same
 transaction that inserts the row), and only then the gateway calls —
 ADR-012's row-before-gateway ordering holds; 502
 `credential_provider_failed` (the profile import or
