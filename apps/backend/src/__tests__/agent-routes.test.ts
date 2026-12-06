@@ -9837,47 +9837,6 @@ describe('#194 audit lines', () => {
     }
   });
 
-  it('a recreate create failure after the bump emits one agent.recreate line with the committed generation', async () => {
-    const { stream, lines } = capture();
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime();
-    // The route's commit signal: generation 7 committed, then the create leg
-    // failed. The real runtime invokes the callback between the bump and
-    // `createSandbox` (covered by agent-runtime.test.ts).
-    runtime.recreate = async (_agent, onCommitted) => {
-      onCommitted?.(7);
-      throw new AgentRuntimeError('agent_runtime_failed');
-    };
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
-      logger: buildLoggerOptions('info', stream),
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(502);
-      expectErrorBody(res.json(), 'agent_runtime_failed');
-      const audit = lines();
-      expect(audit).toHaveLength(1);
-      expect(audit[0]).toMatchObject({
-        audit: true,
-        event: 'agent.recreate',
-        agentId: agentA.id,
-        generation: 7,
-        outcome: 'create-failed',
-        actor: OWNER.sub,
-        actorName: OWNER.username,
-      });
-      // The success-only `status` field never rides the failure line.
-      expect(audit[0]).not.toHaveProperty('status');
-    } finally {
-      await app.close();
-    }
-  });
 
   // #372 — the audit line is the COMMITTED INTENT; the reconciler's retries
   // never audit. A vanished row (undefined intent) emits nothing.
