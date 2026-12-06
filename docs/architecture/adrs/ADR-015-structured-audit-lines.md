@@ -196,3 +196,25 @@ bound, with its code in the server log (`last_error`), never in the body.
 The event vocabulary and the coverage bijection are unchanged (the same three
 events on the same three routes; a success line each). Names, ids, counts and
 outcomes only — never gateway text (invariant 3).
+
+## Amendment (2026-12-06, #375 — the message wake rides the message line)
+
+`POST /api/agents/:id/sessions/:sid/messages` can commit two facts in one
+request — the user event + queued prompt, and (for a wakeable agent under the
+running cap) the `desired_state = 'running'` intent — and it still writes
+**one** line: `session.message` `{ agentId, sessionId, textBytes }`, plus
+`woke: true` when this message committed the wake intent.
+
+- A message to a `running` or `starting` agent (no wake) has no `woke`.
+- A cap-refused message (the event + undelivered prompt commit, no wake) has
+  no `woke`.
+- A failed wake path — a failed PVC heal or a failed intent write (the
+  message is still durable and queued, `202 starting`) — has no `woke`: the
+  intent was never committed.
+
+There is deliberately **no** second `agent.start` line: that event stays the
+start route's alone, and its route↔event bijection is unchanged (the same
+events on the same routes). The actor is the sender, bound on the request by
+the auth gate; the wake's `LifecycleActor` names the same principal and the
+store persists nothing from it. Names, ids, counts, booleans and outcomes
+only — never the message text (invariant 3).

@@ -7,6 +7,8 @@ import {
   ADMIN_METADATA_ONLY_MESSAGE,
   OWNER_REQUIRED_MESSAGE,
   SESSION_ENDED_MESSAGE,
+  WAKE_FAILED_MESSAGE,
+  WAKE_TIMEOUT_MESSAGE,
 } from '../lib/sessionApi';
 import { type StubReply, stubApi } from '../test/api';
 import {
@@ -14,6 +16,7 @@ import {
   fakeStreams,
   messageEvent,
   permissionEvent,
+  statusEvent,
   toolEvent,
 } from '../test/stream';
 import { Chat } from './Chat';
@@ -56,6 +59,7 @@ function handlers(over: Record<string, StubReply> = {}): Record<string, StubRepl
     [`POST ${MESSAGES_PATH}`]: { status: 202, body: { sessionId: SESSION_ID, seq: 2 } },
     [`POST ${CANCEL_PATH}`]: { status: 202, body: { sessionId: SESSION_ID } },
     [`POST ${START_PATH}`]: { status: 200, body: {} },
+    [`GET ${NETWORK_REQUESTS_PATH}`]: { status: 200, body: EMPTY_REQUESTS },
     [`POST ${SESSIONS_PATH}`]: { status: 201, body: SESSION },
     ...over,
   };
@@ -127,6 +131,13 @@ async function openStream(streams: FakeStreams): Promise<void> {
 async function flushMicrotasks(): Promise<void> {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(0);
+  });
+}
+
+/** Flushes promises on the real clock (the cases that do not mock timers). */
+async function drainPromises(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
   });
 }
 
@@ -299,31 +310,341 @@ describe('Chat', () => {
     expect(screen.getByRole('button', { name: 'Cancel the running turn' })).toBeEnabled();
   });
 
-  it('shows the waking notice on agent_not_running and keeps the draft', async () => {
+  // #375 — the message wake state machine. Every case disables wake-on-open
+  // so the message path is isolated from the mount-time start.
+  it('a 202 starting shows the waking notice until the first agent event', async () => {
     const mock = stubApi(
       handlers({
         [`POST ${MESSAGES_PATH}`]: {
-          status: 409,
-          body: { error: { code: 'agent_not_running', message: 'agent is not running' } },
+          status: 202,
+          body: { sessionId: SESSION_ID, seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
         },
       }),
     );
     const streams = fakeStreams();
-    renderSession(streams);
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
     await openStream(streams);
     const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
-
-    fireEvent.change(textarea, { target: { value: 'Still there?' } });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
     fireEvent.keyDown(textarea, { key: 'Enter' });
 
-    await screen.findByRole('button', { name: 'Start the agent' });
-    expect(screen.getByText('Start the agent, then send your message again.')).toBeInTheDocument();
-    expect(textarea).toHaveValue('Still there?');
+    expect(await screen.findByText('Waking the agent…')).toBeInTheDocument();
+    // Consumed: the text is committed, never re-sent.
+    expect(textarea).toHaveValue('');
+    expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(0);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Start the agent' }));
-    await screen.findByText('The agent is starting. Send your message again when it is running.');
-    expect(mock.mock.calls.some(([input]) => String(input) === START_PATH)).toBe(true);
-    expect(screen.queryByRole('button', { name: 'Start the agent' })).toBeNull();
+    act(() => streams.current()?.emit(statusEvent({ seq: 3, state: 'working' })));
+    await waitFor(() => expect(screen.queryByText('Waking the agent…')).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('a 202 running shows no waking notice', async () => {
+    stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 202,
+          body: { sessionId: SESSION_ID, seq: 2, agentStatus: 'running' },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="running"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Hello' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(textarea).toHaveValue(''));
+    expect(screen.queryByText('Waking the agent…')).toBeNull();
+  });
+
+  it('the wake timeout becomes a retryable error whose Retry starts, never re-sends', async () => {
+    vi.useFakeTimers();
+    const mock = stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 202,
+          body: { sessionId: SESSION_ID, seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    const { unmount } = renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await flushMicrotasks();
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await flushMicrotasks();
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getByText(WAKE_TIMEOUT_MESSAGE)).toBeInTheDocument();
+    const messagesPosts = (): number =>
+      mock.mock.calls.filter(([input]) => String(input) === MESSAGES_PATH).length;
+    expect(messagesPosts()).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await flushMicrotasks();
+    expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(1);
+    expect(messagesPosts()).toBe(1);
+    // The retry re-arms the same wait.
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    unmount();
+    expect(clearSpy).toHaveBeenCalled();
+  });
+
+  it('a new projected error ends the wake; an unchanged pre-existing error does not', async () => {
+    stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 202,
+          body: { sessionId: SESSION_ID, seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    const sending = (
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="starting"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />
+    );
+    const { rerender } = renderChat(sending);
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText('Waking the agent…')).toBeInTheDocument();
+
+    rerender(
+      chatTree(
+        <Chat
+          agentId={AGENT_ID}
+          sessionId={SESSION_ID}
+          agentStatus="error"
+          wakeOnOpen={false}
+          streamFactory={streams.factory}
+        />,
+      ),
+    );
+    expect(await screen.findByText(WAKE_FAILED_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+
+  it('a wake from an errored projection keeps waking on the unchanged word', async () => {
+    stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 202,
+          body: { sessionId: SESSION_ID, seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    const { rerender } = renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="error"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText('Waking the agent…')).toBeInTheDocument();
+
+    rerender(
+      chatTree(
+        <Chat
+          agentId={AGENT_ID}
+          sessionId={SESSION_ID}
+          agentStatus="error"
+          wakeOnOpen={false}
+          streamFactory={streams.factory}
+        />,
+      ),
+    );
+    expect(screen.queryByText(WAKE_FAILED_MESSAGE)).toBeNull();
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+  });
+
+  it('a cap 409 keeps the committed message, clears the draft and retries a start', async () => {
+    const limitCopy = 'The maximum number of running agents has been reached (1).';
+    const mock = stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 409,
+          body: { error: { code: 'running_limit_reached', message: limitCopy } },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Capped message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    expect(await screen.findByText(limitCopy)).toBeInTheDocument();
+    // The text is committed: the draft is cleared and the transcript keeps it.
+    expect(textarea).toHaveValue('');
+    act(() =>
+      streams
+        .current()
+        ?.emit(messageEvent({ seq: 2, role: 'user', text: 'Capped message', final: true })),
+    );
+    expect(await screen.findByText('Capped message')).toBeInTheDocument();
+    // Never re-sent: Retry starts the agent.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() =>
+      expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(1),
+    );
+    expect(mock.mock.calls.filter(([input]) => String(input) === MESSAGES_PATH)).toHaveLength(1);
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+  });
+
+  // #375 — wake on open: one start per Chat mount when the status at open is
+  // off/error; never on a later transition, never for a metadata-only admin.
+  it('wakes once when opened on a stopped agent and not again on a transition', async () => {
+    const mock = stubApi(handlers());
+    const streams = fakeStreams();
+    const startCalls = (): number =>
+      mock.mock.calls.filter(([input]) => String(input) === START_PATH).length;
+    const { rerender } = renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        streamFactory={streams.factory}
+      />,
+    );
+    await waitFor(() => expect(startCalls()).toBe(1));
+
+    for (const status of ['starting', 'running'] as const) {
+      rerender(
+        chatTree(
+          <Chat
+            agentId={AGENT_ID}
+            sessionId={SESSION_ID}
+            agentStatus={status}
+            streamFactory={streams.factory}
+          />,
+        ),
+      );
+    }
+    await drainPromises();
+    expect(startCalls()).toBe(1);
+  });
+
+  it('does not wake on open for stopping, running or a metadata-only admin', async () => {
+    for (const props of [
+      { agentStatus: 'stopping' as const, wakeOnOpen: true },
+      { agentStatus: 'running' as const, wakeOnOpen: true },
+      { agentStatus: 'off' as const, wakeOnOpen: false },
+    ]) {
+      const mock = stubApi(handlers());
+      const streams = fakeStreams();
+      const { unmount } = renderChat(
+        <Chat
+          agentId={AGENT_ID}
+          sessionId={SESSION_ID}
+          agentStatus={props.agentStatus}
+          wakeOnOpen={props.wakeOnOpen}
+          streamFactory={streams.factory}
+        />,
+      );
+      await drainPromises();
+      expect(
+        mock.mock.calls.filter(([input]) => String(input) === START_PATH),
+        `${props.agentStatus} wakeOnOpen=${String(props.wakeOnOpen)}`,
+      ).toHaveLength(0);
+      unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a refused open wake shows the mapped copy and Retry starts again', async () => {
+    const capCopy = 'The maximum number of running agents has been reached (1).';
+    const mock = stubApi(
+      handlers({
+        [`POST ${START_PATH}`]: {
+          status: 409,
+          body: { error: { code: 'running_limit_reached', message: capCopy } },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        streamFactory={streams.factory}
+      />,
+    );
+    expect(await screen.findByText(capCopy)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() =>
+      expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(2),
+    );
+  });
+
+  it('the retired agent_not_running copy is gone', async () => {
+    stubApi(handlers());
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="running"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await openStream(streams);
+    expect(screen.queryByText('Start the agent, then send your message again.')).toBeNull();
   });
 
   it('shows the mapped error and retries the backlog GET', async () => {

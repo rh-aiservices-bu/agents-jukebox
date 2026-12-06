@@ -18,11 +18,13 @@ import {
 } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { describe, expect, it } from 'vitest';
-
+import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
+import type { LifecycleState } from '../db/index.js';
 import { buildLoggerOptions } from '../logging.js';
 import { type ChannelRegistry, createSessionBus, type SessionBus } from '../sessions/index.js';
 import {
+  agentLifecycleStates,
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
@@ -41,6 +43,7 @@ import {
   withSession,
 } from './helpers/auth.js';
 import { deferred } from './helpers/deferred.js';
+import { createMemoryQuotasStore, type MemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySessions, type MemorySessions } from './helpers/sessions.js';
 
 interface CapturedLogs {
@@ -107,6 +110,8 @@ function createFakeRegistry(): {
 interface RouteFixture {
   app: FastifyInstance;
   memory: MemorySessions;
+  /** The fake `AgentRuntime` (call recording + late lifecycle injection). */
+  runtime: ReturnType<typeof createFakeAgentRuntime>;
   live: Set<string>;
   sent: Array<{ agentId: string; frame: SessionFrame }>;
   publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }>;
@@ -119,7 +124,13 @@ interface RouteFixture {
 
 async function createRouteFixture(opts?: {
   statusOf?: AgentStatus;
-  statusOfThrows?: boolean;
+  lifecycleStates?: Map<string, LifecycleState>;
+  projectionThrows?: boolean;
+  wakeTimeoutS?: number;
+  quotas?: MemoryQuotasStore;
+  /** #375 — the #180 heal's store (a fake that can answer exists:false or
+   *  throw); defaults to the healthy fake. */
+  volumes?: AgentVolumes;
 }): Promise<RouteFixture> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -147,21 +158,25 @@ async function createRouteFixture(opts?: {
   };
   const fake = createFakeRegistry();
   const logs = captureLogger();
+  const runtime = createFakeAgentRuntime({
+    statusOf: opts?.statusOf ?? 'running',
+    ...(opts?.lifecycleStates === undefined ? {} : { lifecycleStates: opts.lifecycleStates }),
+    ...(opts?.projectionThrows === undefined ? {} : { projectionThrows: opts.projectionThrows }),
+  });
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: {
       store,
-      volumes: createFakeAgentVolumes(),
+      volumes: opts?.volumes ?? createFakeAgentVolumes(),
       limits: NO_AGENT_LIMIT,
-      runtime: createFakeAgentRuntime({
-        statusOf: opts?.statusOf ?? 'running',
-        statusOfThrows: opts?.statusOfThrows,
-      }),
+      runtime,
+      ...(opts?.quotas === undefined ? {} : { quotas: opts.quotas }),
     },
     sessions: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: 300,
+      ...(opts?.wakeTimeoutS === undefined ? {} : { wakeTimeoutS: opts.wakeTimeoutS }),
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       bus,
@@ -179,6 +194,7 @@ async function createRouteFixture(opts?: {
   return {
     app,
     memory,
+    runtime,
     live: fake.live,
     sent: fake.sent,
     publishes,
@@ -653,7 +669,7 @@ describe('#355 session API authorization', () => {
         payload: { text: sentinel },
       });
       expect(res.statusCode).toBe(202);
-      expect(res.json()).toEqual({ sessionId, seq: 1 });
+      expect(res.json()).toEqual({ sessionId, seq: 1, agentStatus: 'running' });
 
       const events = f.memory.eventsBySession.get(sessionId) ?? [];
       expect(events).toHaveLength(1);
@@ -699,6 +715,8 @@ describe('#355 session API authorization', () => {
         sessionId,
         textBytes: Buffer.byteLength(sentinel, 'utf8'),
       });
+      // #375 — a message to a running agent commits no lifecycle intent.
+      expect(audits[0]?.woke).toBeUndefined();
       expect(f.logs.text()).not.toContain(sentinel);
     } finally {
       await f.app.close();
@@ -884,40 +902,293 @@ describe('#355 session API authorization', () => {
     }
   });
 
-  it('not running: 409 agent_not_running writes nothing; a failed status read is 502', async () => {
-    const stopped = await createRouteFixture({ statusOf: 'off' });
+  it('a stopped agent wakes: 202 starting, event + undelivered prompt, one wake, one audit (#375)', async () => {
+    const f = await createRouteFixture({ statusOf: 'off', wakeTimeoutS: 60 });
     try {
-      const owner = withSession(stopped.app, OWNER);
-      const created = await owner({ method: 'POST', url: sessionsUrl(stopped.agentA.id) });
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      f.timing.responseSeen = false;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'wake-on-message' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toEqual({
+        sessionId,
+        seq: 1,
+        agentStatus: 'starting',
+        wakeTimeoutMs: 60_000,
+      });
+      expect(f.memory.eventsBySession.get(sessionId)).toHaveLength(1);
+      const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.deliveredAt).toBeNull();
+      expect(f.sent).toHaveLength(0); // no live channel
+      const wakes = f.runtime.calls.filter((call) => call.op === 'requestWake');
+      expect(wakes).toHaveLength(1);
+      expect(f.runtime.calls.some((call) => call.op === 'requestStart')).toBe(false);
+      const published = f.publishes.filter((entry) => entry.sessionId === sessionId);
+      expect(published).toHaveLength(1);
+      expect(published[0]?.beforeResponse).toBe(true);
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      // #375 — the wake rides the one message line: the marker, the sender
+      // as actor (the gate's binding), and no second lifecycle event.
+      expect(audits[0]).toMatchObject({
+        agentId: f.agentA.id,
+        sessionId,
+        textBytes: Buffer.byteLength('wake-on-message', 'utf8'),
+        woke: true,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      expect(
+        f.logs.lines().filter((line) => line.msg === 'audit' && line.event === 'agent.start'),
+      ).toHaveLength(0);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a wake heals a missing agent PVC before the intent (#375/#180)', async () => {
+    const volumes = createFakeAgentVolumes({ missingAgentPvc: true });
+    const f = await createRouteFixture({ statusOf: 'off', volumes });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
       const sessionId = (created.json() as { id: string }).id;
       const res = await owner({
         method: 'POST',
-        url: sessionUrl(stopped.agentA.id, sessionId, '/messages'),
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'heal me' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(volumes.provisionCalls).toEqual([
+        { agentId: f.agentA.id, volumeName: f.agentA.volumeName },
+      ]);
+      expect(f.runtime.calls.filter((call) => call.op === 'requestWake')).toHaveLength(1);
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ woke: true });
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a failed PVC heal does not wake: 202 starting, no intent, no marker (#375/#180)', async () => {
+    const volumes = createFakeAgentVolumes({ failGetPvc: true });
+    const f = await createRouteFixture({ statusOf: 'off', volumes });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'no storage' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({ sessionId, seq: 1, agentStatus: 'starting' });
+      expect(f.runtime.calls.some((call) => call.op === 'requestWake')).toBe(false);
+      const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.deliveredAt).toBeNull();
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.woke).toBeUndefined();
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a starting agent accepts without a second wake (#375)', async () => {
+    const f = await createRouteFixture({ statusOf: 'off' });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      f.runtime.setLifecycleStates(agentLifecycleStates([{ agent: f.agentA, status: 'starting' }]));
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'still starting' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({
+        sessionId,
+        seq: 1,
+        agentStatus: 'starting',
+        wakeTimeoutMs: 300_000,
+      });
+      expect(f.runtime.calls.some((call) => call.op === 'requestWake')).toBe(false);
+      expect(f.runtime.calls.some((call) => call.op === 'lifecycleStates')).toBe(false);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('over the running cap: 409 keeps the message undelivered, writes no wake, audits (#375)', async () => {
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const f = await createRouteFixture({ lifecycleStates: new Map(), quotas });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      // agentA is off; agentB (a different owner) does not count. A second
+      // OWNER agent is running and occupies the one slot.
+      f.runtime.setLifecycleStates(
+        agentLifecycleStates([
+          { agent: f.agentA, status: 'off' },
+          { agent: f.agentC, status: 'running' },
+        ]),
+      );
+      f.live.add(f.agentA.id);
+      f.timing.responseSeen = false;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'capped message' },
+      });
+      expect(res.statusCode).toBe(409);
+      expectError(res.json(), 'running_limit_reached');
+      // The message is kept: event + prompt row, delivered_at NULL.
+      expect(f.memory.eventsBySession.get(sessionId)).toHaveLength(1);
+      const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.deliveredAt).toBeNull();
+      // Refused, never flushed even though the channel is live.
+      expect(f.sent).toHaveLength(0);
+      expect(f.runtime.calls.some((call) => call.op === 'requestWake')).toBe(false);
+      const published = f.publishes.filter((entry) => entry.sessionId === sessionId);
+      expect(published).toHaveLength(1);
+      expect(published[0]?.beforeResponse).toBe(true);
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({
+        agentId: f.agentA.id,
+        sessionId,
+        textBytes: Buffer.byteLength('capped message', 'utf8'),
+      });
+      // #375 — the refusal wrote no wake: the line carries no marker.
+      expect(audits[0]?.woke).toBeUndefined();
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a burst across one transition wakes once and keeps three prompts in order (#375)', async () => {
+    const f = await createRouteFixture({ statusOf: 'off' });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const first = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'one' },
+      });
+      expect(first.statusCode).toBe(202);
+      // The wake's intent landed; the durable projection reports starting.
+      f.runtime.setLifecycleStates(agentLifecycleStates([{ agent: f.agentA, status: 'starting' }]));
+      for (const text of ['two', 'three']) {
+        expect(
+          (
+            await owner({
+              method: 'POST',
+              url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+              payload: { text },
+            })
+          ).statusCode,
+        ).toBe(202);
+      }
+      expect(f.runtime.calls.filter((call) => call.op === 'requestWake')).toHaveLength(1);
+      const events = f.memory.eventsBySession.get(sessionId) ?? [];
+      expect(events.map((event) => event.seq)).toEqual([1, 2, 3]);
+      const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');
+      expect(prompts.map((row) => (row.payload.kind === 'prompt' ? row.payload.text : ''))).toEqual(
+        ['one', 'two', 'three'],
+      );
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('message rate limit: 30 accepted, the 31st is 429 and writes nothing (#375)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      for (let i = 0; i < 30; i += 1) {
+        expect(
+          (
+            await owner({
+              method: 'POST',
+              url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+              payload: { text: `m${i}` },
+            })
+          ).statusCode,
+        ).toBe(202);
+      }
+      const limited = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'refused' },
+      });
+      expect(limited.statusCode).toBe(429);
+      expectError(limited.json(), 'rate_limited');
+      expect(f.memory.eventsBySession.get(sessionId)).toHaveLength(30);
+      expect(f.memory.outbox.filter((row) => row.kind === 'prompt')).toHaveLength(30);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a projection read failure is 500 internal and writes nothing (#375)', async () => {
+    const f = await createRouteFixture({ projectionThrows: true });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
         payload: { text: 'never' },
+      });
+      expect(res.statusCode).toBe(500);
+      expectError(res.json(), 'internal');
+      expect(f.memory.eventsBySession.get(sessionId)).toEqual([]);
+      expect(f.memory.outbox.filter((row) => row.kind === 'prompt')).toHaveLength(0);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('cancel on a stopped agent stays 409 agent_not_running and writes nothing (#375)', async () => {
+    const f = await createRouteFixture({ statusOf: 'off' });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/cancel'),
       });
       expect(res.statusCode).toBe(409);
       expectError(res.json(), 'agent_not_running');
-      expect(stopped.memory.eventsBySession.get(sessionId)).toEqual([]);
-      expect(stopped.memory.outbox.filter((row) => row.kind === 'prompt')).toHaveLength(0);
+      expect(f.memory.outbox.filter((row) => row.kind === 'cancel')).toHaveLength(0);
     } finally {
-      await stopped.app.close();
-    }
-
-    const failing = await createRouteFixture({ statusOfThrows: true });
-    try {
-      const owner = withSession(failing.app, OWNER);
-      const created = await owner({ method: 'POST', url: sessionsUrl(failing.agentA.id) });
-      const sessionId = (created.json() as { id: string }).id;
-      const res = await owner({
-        method: 'POST',
-        url: sessionUrl(failing.agentA.id, sessionId, '/messages'),
-        payload: { text: 'never' },
-      });
-      expect(res.statusCode).toBe(502);
-      expectError(res.json(), 'agent_runtime_failed');
-      expect(failing.memory.eventsBySession.get(sessionId)).toEqual([]);
-    } finally {
-      await failing.app.close();
+      await f.app.close();
     }
   });
 
@@ -1445,7 +1716,7 @@ describe('#355 session API authorization', () => {
         payload: { text: 'canonical message' },
       });
       expect(res.statusCode).toBe(202);
-      expect(res.json()).toMatchObject({ sessionId, seq: 1 });
+      expect(res.json()).toMatchObject({ sessionId, seq: 1, agentStatus: 'running' });
       // The event, the store row and the bus key all use the stored spelling,
       // so a stream opened on the canonical id receives the message.
       expect(f.publishes).toHaveLength(1);

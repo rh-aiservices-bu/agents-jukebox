@@ -28,14 +28,18 @@ import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   ADMIN_METADATA_ONLY,
+  type AgentCaller,
+  type AgentErrorBody,
   callerFromRequest,
   INVALID_BODY,
   type LoadAgentForUser,
   RATE_LIMIT_BODY,
   routeErrorHandlerFor,
 } from '../agents/access.js';
+import type { PvcHealOutcome } from '../agents/pvc-heal.js';
 import { parseListLimit } from '../agents/validation.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
+import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
 import type { SessionBus } from './bus.js';
 import {
   createPermissionDecision,
@@ -60,7 +64,17 @@ import type { SessionStreams } from './stream.js';
 export interface SessionRouteDeps {
   loadAgentForUser: LoadAgentForUser;
   adminGroup: string | undefined;
-  statusOf(agent: Agent): Promise<AgentStatus>;
+  /** #375 — the durable projection (runtime.projectionOf). */
+  projectionOf(agentId: string): Promise<AgentStatus | undefined>;
+  /** #375 — the wake intent (runtime.requestWake). */
+  wakeAgent(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  /** #375 — the start route's #180 PVC self-heal (healAgentPvc), bound in
+   *  app.ts with the agent volumes + catalog reader. */
+  healAgentPvc?: (agent: Agent) => Promise<PvcHealOutcome>;
+  /** #375 — the owner's running cap, bound in app.ts when quotas exist. */
+  checkWakeCap?: (agent: Agent, caller: AgentCaller) => Promise<AgentErrorBody | undefined>;
+  /** #375 — SESSION_WAKE_TIMEOUT_S × 1000. */
+  wakeTimeoutMs: number;
   api: SessionApiStores;
   bus: SessionBus;
   channels: Pick<ChannelRegistry, 'has' | 'send'>;
@@ -92,7 +106,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     stores: deps.api,
     bus: deps.bus,
     channels: deps.channels,
-    statusOf: deps.statusOf,
+    projectionOf: deps.projectionOf,
+    wakeAgent: deps.wakeAgent,
+    ...(deps.healAgentPvc === undefined ? {} : { healAgentPvc: deps.healAgentPvc }),
+    ...(deps.checkWakeCap === undefined ? {} : { checkWakeCap: deps.checkWakeCap }),
+    wakeTimeoutMs: deps.wakeTimeoutMs,
     log: app.log,
   });
   const permissions = createPermissionDecision({
@@ -246,7 +264,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     },
   );
 
-  // 5. Send a user message — owner/shared only; 202 `{ sessionId, seq }`.
+  // 5. Send a user message — owner/shared only; wakes a stopped agent.
+  //    202 `{ sessionId, seq, agentStatus, wakeTimeoutMs? }`; the cap
+  //    refusal keeps the message (event + undelivered prompt committed).
   app.post<{ Params: { id: string; sid: string }; Body: unknown }>(
     '/api/agents/:id/sessions/:sid/messages',
     {
@@ -269,21 +289,38 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (sessionId === undefined) {
         return reply.code(404).send(SESSION_NOT_FOUND);
       }
+      const caller = callerFromRequest(req, deps.adminGroup);
       const result = await service.message({
         agent: lookup.agent,
         sessionId,
         text: parsed.value.text,
         author: { sub: req.user.sub, name: req.user.username },
+        caller,
       });
+      // #375 — one line for the whole message: `woke` marks the lifecycle
+      // intent this message committed, so the wake never needs its own
+      // `agent.start` event. The actor is the sender, bound by the gate.
+      const auditMessage = (textBytes: number, woke = false): void =>
+        auditWrite(req, AUDIT_EVENTS.sessionMessage, {
+          agentId: lookup.agent.id,
+          sessionId,
+          textBytes,
+          ...(woke ? { woke: true } : {}),
+        });
       if (!result.ok) {
+        // D4 — the cap refusal still committed the event + prompt.
+        if (result.committed !== undefined) auditMessage(result.committed.textBytes);
         return reply.code(result.status).send(result.body);
       }
-      auditWrite(req, AUDIT_EVENTS.sessionMessage, {
-        agentId: lookup.agent.id,
+      auditMessage(result.value.textBytes, result.value.woke === true);
+      return reply.code(202).send({
         sessionId,
-        textBytes: result.value.textBytes,
+        seq: result.value.seq,
+        agentStatus: result.value.agentStatus,
+        ...(result.value.wakeTimeoutMs !== undefined
+          ? { wakeTimeoutMs: result.value.wakeTimeoutMs }
+          : {}),
       });
-      return reply.code(202).send({ sessionId, seq: result.value.seq });
     },
   );
 

@@ -11,7 +11,7 @@
  * No message text enters storage, the URL, or a log; agent output is
  * untrusted and rendered as sanitised Markdown (`Message`).
  */
-import type { SessionStatusEvent, SessionSummary } from '@agents-jukebox/shared';
+import type { AgentStatus, SessionStatusEvent, SessionSummary } from '@agents-jukebox/shared';
 import {
   Alert,
   Button,
@@ -39,6 +39,8 @@ import {
   listSessions,
   mapSessionError,
   sendMessage,
+  WAKE_FAILED_MESSAGE,
+  WAKE_TIMEOUT_MESSAGE,
 } from '../lib/sessionApi';
 import './chat.css';
 import { Composer } from './Composer';
@@ -49,7 +51,7 @@ import {
   type SessionStreamState,
   useSessionStream,
 } from './useSessionStream';
-import { foldSessionEvents } from './viewModel';
+import { foldSessionEvents, hasAgentEventAfter } from './viewModel';
 
 type AgentState = SessionStatusEvent['payload']['state'];
 
@@ -76,28 +78,35 @@ const STREAM_STATE_PRESENTATION: Record<
   error: { color: 'red', text: 'Disconnected' },
 };
 
-// The waking state (#375 brings the real behaviour): a message refused with
-// `agent_not_running` offers Start, then asks for the message again.
-function WakingNotice({
-  starting,
-  onStart,
+// #375 — the message wake: waiting for the agent's first event.
+function WakeNotice(): ReactElement {
+  return (
+    <Alert variant="info" isInline title="Waking the agent…">
+      Your message is saved; it is delivered as soon as the agent is ready.
+    </Alert>
+  );
+}
+
+function WakeError({
+  message,
+  onRetry,
+  retrying,
 }: {
-  starting: boolean;
-  onStart: () => void;
+  message: string;
+  onRetry: () => void;
+  retrying: boolean;
 }): ReactElement {
   return (
     <Alert
-      variant="warning"
+      variant="danger"
       isInline
-      title="The agent is not running"
+      title={message}
       actionLinks={
-        <Button variant="primary" isDisabled={starting} onClick={onStart}>
-          Start the agent
+        <Button variant="primary" isDisabled={retrying} onClick={onRetry}>
+          Retry
         </Button>
       }
-    >
-      Start the agent, then send your message again.
-    </Alert>
+    />
   );
 }
 
@@ -105,6 +114,13 @@ export interface ChatProps {
   agentId: string;
   /** Absent = no session yet: the empty state with the start control. */
   sessionId?: string;
+  /** The page's live projected status (#375). Default `running` = inert
+   *  (mount-only tests and pre-#375 call sites); AgentPage always passes the
+   *  live status. */
+  agentStatus?: AgentStatus;
+  /** #375 — wake on open (default true). AgentPage passes false for a
+   *  metadata-only administrator, who never reads or writes this chat. */
+  wakeOnOpen?: boolean;
   /** Test seam, forwarded to the stream hook. */
   streamFactory?: SessionStreamFactory;
   /** Owner-only session Delete control (#362). Defaults off: the backend is
@@ -142,6 +158,8 @@ function newestFirst(sessions: readonly SessionSummary[]): SessionSummary[] {
 interface ConversationViewProps {
   agentId: string;
   sessionId: string;
+  /** #375 — the page's live projected status (the waking state's error leg). */
+  agentStatus: AgentStatus;
   streamFactory?: SessionStreamFactory;
   /** The list says this session has ended (its content may have expired). */
   ended?: boolean;
@@ -152,6 +170,7 @@ interface ConversationViewProps {
 function ConversationView({
   agentId,
   sessionId,
+  agentStatus,
   streamFactory,
   ended,
   onMessageAccepted,
@@ -162,9 +181,22 @@ function ConversationView({
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [waking, setWaking] = useState(false);
-  const [starting, setStarting] = useState(false);
-  const [started, setStarted] = useState(false);
+  interface WakeState {
+    phase: 'waking' | 'error';
+    /** The user event's seq (the wake's baseline); undefined when the
+     *  original response was a cap refusal (Retry uses the last seen seq). */
+    acceptedSeq?: number;
+    /** The agent status when this attempt started: an unchanged `error` is
+     *  not a new failure (the reconciler has not observed the start yet). */
+    preStatus?: AgentStatus;
+    /** Epoch ms; absent = no server-supplied bound (no timer). */
+    deadline?: number;
+    timeoutMs?: number;
+    error?: string;
+  }
+  const [wake, setWake] = useState<WakeState | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const lastWakeTimeoutRef = useRef<number | undefined>(undefined);
   const [endedLocally, setEndedLocally] = useState(false);
 
   const send = async (): Promise<void> => {
@@ -173,16 +205,35 @@ function ConversationView({
     }
     setSending(true);
     setActionError(null);
-    setStarted(false);
     try {
-      await sendMessage(agentId, sessionId, draft);
+      const accepted = await sendMessage(agentId, sessionId, draft);
       setDraft('');
-      setWaking(false);
       onMessageAccepted?.(sessionId);
+      if (accepted.agentStatus === 'starting') {
+        if (accepted.wakeTimeoutMs !== undefined) {
+          lastWakeTimeoutRef.current = accepted.wakeTimeoutMs;
+        }
+        setWake({
+          phase: 'waking',
+          acceptedSeq: accepted.seq,
+          preStatus: agentStatus,
+          ...(accepted.wakeTimeoutMs !== undefined
+            ? {
+                deadline: Date.now() + accepted.wakeTimeoutMs,
+                timeoutMs: accepted.wakeTimeoutMs,
+              }
+            : {}),
+        });
+      } else {
+        setWake(null);
+      }
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'agent_not_running') {
-        // Keep the draft: the user sends it again once the agent runs.
-        setWaking(true);
+      if (err instanceof ApiError && err.code === 'running_limit_reached') {
+        // D4 — the event + prompt were committed; the text is in the
+        // transcript, so clear the draft and retry the WAKE, never the send.
+        setDraft('');
+        onMessageAccepted?.(sessionId);
+        setWake({ phase: 'error', error: err.message });
       } else {
         setActionError(mapSessionError(err));
         if (err instanceof ApiError && err.code === 'session_ended') {
@@ -210,16 +261,66 @@ function ConversationView({
     }
   };
 
-  const startAgentNow = async (): Promise<void> => {
-    setStarting(true);
+  // #375 — the first agent-origin event ends the wake.
+  useEffect(() => {
+    if (wake?.phase !== 'waking' || wake.acceptedSeq === undefined) return;
+    if (hasAgentEventAfter(stream.events, wake.acceptedSeq)) setWake(null);
+  }, [stream.events, wake]);
+
+  // #375 — the projected agent error ends the wake as a retryable failure,
+  // unless the status was already `error` when the attempt started (a wake
+  // from an errored row keeps that word until the reconcile step lands; the
+  // timeout covers a wake that never leaves it). The functional update keeps
+  // `acceptedSeq`/`timeoutMs`, so Retry re-arms the same attempt instead of
+  // falling back to the newest seq.
+  useEffect(() => {
+    if (wake?.phase !== 'waking' || agentStatus !== 'error') return;
+    if (wake.preStatus === 'error') return;
+    setWake((current) =>
+      current?.phase === 'waking'
+        ? { ...current, phase: 'error', error: WAKE_FAILED_MESSAGE }
+        : current,
+    );
+  }, [agentStatus, wake?.phase, wake?.preStatus]);
+
+  // #375 — the deploy-time bound; keyed to the attempt, cleared on change.
+  useEffect(() => {
+    if (wake?.phase !== 'waking' || wake.deadline === undefined) return;
+    const remaining = wake.deadline - Date.now();
+    if (remaining <= 0) {
+      setWake((current) =>
+        current?.phase === 'waking'
+          ? { ...current, phase: 'error', error: WAKE_TIMEOUT_MESSAGE }
+          : current,
+      );
+      return;
+    }
+    const timer = setTimeout(() => {
+      setWake((current) =>
+        current?.phase === 'waking' && current.deadline === wake.deadline
+          ? { ...current, phase: 'error', error: WAKE_TIMEOUT_MESSAGE }
+          : current,
+      );
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [wake]);
+
+  const retryWake = async (): Promise<void> => {
+    setRetrying(true);
     try {
-      await startAgent(agentId);
-      setWaking(false);
-      setStarted(true);
+      await startAgent(agentId); // the message is already queued; retry = start
+      const timeoutMs = wake?.timeoutMs ?? lastWakeTimeoutRef.current;
+      setWake({
+        phase: 'waking',
+        // The cap path has no seq: baseline at the newest event we have now.
+        acceptedSeq: wake?.acceptedSeq ?? stream.events.at(-1)?.seq ?? 0,
+        preStatus: agentStatus,
+        ...(timeoutMs !== undefined ? { deadline: Date.now() + timeoutMs, timeoutMs } : {}),
+      });
     } catch (err) {
-      setActionError(mapLifecycleError(err));
+      setWake({ phase: 'error', error: mapLifecycleError(err) });
     } finally {
-      setStarting(false);
+      setRetrying(false);
     }
   };
 
@@ -291,15 +392,18 @@ function ConversationView({
           />
           <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
             {actionError !== null ? <Alert variant="danger" isInline title={actionError} /> : null}
-            {waking ? (
-              <WakingNotice starting={starting} onStart={() => void startAgentNow()} />
-            ) : null}
-            {started ? (
-              <Alert
-                variant="info"
-                isInline
-                title="The agent is starting. Send your message again when it is running."
-              />
+            {wake !== null ? (
+              wake.phase === 'waking' ? (
+                <WakeNotice />
+              ) : (
+                <WakeError
+                  message={wake.error ?? WAKE_FAILED_MESSAGE}
+                  onRetry={() => void retryWake()}
+                  retrying={retrying}
+                />
+              )
+            ) : agentStatus === 'starting' ? (
+              <Alert variant="info" isInline title="Starting the agent…" />
             ) : null}
             {view.sessionEnded || ended === true || endedLocally ? (
               <Alert variant="info" isInline title="This session has ended." />
@@ -333,12 +437,21 @@ interface CreatedSession {
 export function Chat({
   agentId,
   sessionId,
+  agentStatus = 'running',
+  wakeOnOpen = true,
   streamFactory,
   canDelete = false,
 }: ChatProps): ReactElement {
   const [created, setCreated] = useState<CreatedSession | undefined>(undefined);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  // #375 — the wake-on-open state: the mapped failure (Retry re-calls start)
+  // and the in-flight flag that disables the control.
+  const [wakeError, setWakeError] = useState<string | null>(null);
+  const [wakingOpen, setWakingOpen] = useState(false);
+  // The agent whose mount-time wake already fired: the guard that makes D9 a
+  // once-per-Chat-mount decision instead of a status watcher.
+  const wakeAttemptedRef = useRef<string | undefined>(undefined);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | undefined>(undefined);
@@ -474,6 +587,21 @@ export function Chat({
   // session per page load is enough to show the backend-written title.
   const titledRef = useRef(new Set<string>());
 
+  // #375 — wake on open uses the existing start route: the same committed
+  // intent, cap check and audit as any other start. The failure copy is the
+  // lifecycle mapper's; Retry calls this again.
+  const wake = async (): Promise<void> => {
+    setWakeError(null);
+    setWakingOpen(true);
+    try {
+      await startAgent(agentId);
+    } catch (err) {
+      setWakeError(mapLifecycleError(err));
+    } finally {
+      setWakingOpen(false);
+    }
+  };
+
   // Reset the per-agent state when the id changes (the AgentPage reset-block
   // pattern). The tagged values keep a stale pair out of the render that
   // precedes this effect, and bumping the request counters drops every
@@ -498,6 +626,10 @@ export function Chat({
     setListLoading(true);
     setDeletingId(undefined);
     setDeleteError(null);
+    // #375 — the wake error is per-agent copy; the attempt guard is NOT
+    // reset here (its agent-id key is the guard, and resetting it would let
+    // StrictMode's double-invoked effects call `/start` twice).
+    setWakeError(null);
     localSessionsRef.current = [];
     deletedIdsRef.current.clear();
     pendingDeleteCountsRef.current.clear();
@@ -506,6 +638,18 @@ export function Chat({
     chosenRef.current = restored !== undefined;
     titledRef.current.clear();
     probedRestoredIdsRef.current.clear();
+  }, [agentId]);
+
+  // #375 — wake on open (D9). A mount-time decision: the status AT OPEN
+  // decides, and a later transition must never wake (that would undo #374's
+  // idle stop with the chat open).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mount-time decision — the status AT OPEN decides; agentStatus is read once per mount.
+  useEffect(() => {
+    if (!wakeOnOpen) return;
+    if (wakeAttemptedRef.current === agentId) return;
+    if (agentStatus !== 'off' && agentStatus !== 'error') return;
+    wakeAttemptedRef.current = agentId;
+    void wake();
   }, [agentId]);
 
   // The session list, newest first (the route's order). The URL's id is the
@@ -820,6 +964,9 @@ export function Chat({
         onDelete={(id) => void removeSession(id)}
       />
       <div className="aj-chat-main">
+        {wakeError !== null ? (
+          <WakeError message={wakeError} onRetry={() => void wake()} retrying={wakingOpen} />
+        ) : null}
         {activeSessionId === undefined ? (
           <div className="aj-chat">
             <Title headingLevel="h2">Chat</Title>
@@ -833,6 +980,9 @@ export function Chat({
                 </EmptyStateActions>
               </EmptyStateFooter>
             </EmptyState>
+            {wakingOpen || agentStatus === 'starting' ? (
+              <Alert variant="info" isInline title="Starting the agent…" />
+            ) : null}
             {createError !== null ? <Alert variant="danger" isInline title={createError} /> : null}
           </div>
         ) : (
@@ -840,6 +990,7 @@ export function Chat({
             key={activeSessionId}
             agentId={agentId}
             sessionId={activeSessionId}
+            agentStatus={agentStatus}
             streamFactory={streamFactory}
             ended={activeEnded}
             onMessageAccepted={acceptMessage}

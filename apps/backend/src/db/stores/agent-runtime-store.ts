@@ -11,12 +11,12 @@
 // session-host supervision phase; `stop_reason` remains reserved (#374).
 //
 // Lock order — one order everywhere so concurrent intents cannot deadlock:
-// the `agents` row FIRST, then its `agent_runtime` row. `setDesiredState`
-// and `requestRecreate` take `FOR UPDATE` on the parent, the seed takes it
-// in id order, and `restore` takes a `FOR KEY SHARE` (the same share lock
-// its insert's FK check needs, taken before the child row exists). The
-// reconciler never closes a cycle: `finishClaim` locks only the runtime row
-// while reading `agents` under MVCC, and claims take runtime rows with
+// the `agents` row FIRST, then its `agent_runtime` row. `setDesiredState`,
+// `ensureRunning` and `requestRecreate` take `FOR UPDATE` on the parent, the
+// seed takes it in id order, and `restore` takes a `FOR KEY SHARE` (the same
+// share lock its insert's FK check needs, taken before the child row exists).
+// The reconciler never closes a cycle: `finishClaim` locks only the runtime
+// row while reading `agents` under MVCC, and claims take runtime rows with
 // SKIP LOCKED.
 import { AGENT_ID_PATTERN, type Agent, type AgentStatus } from '@agents-jukebox/shared';
 
@@ -51,6 +51,20 @@ export interface AgentRuntimeStore {
     agentId: string,
     desired: LifecycleDesiredState,
     actor: LifecycleActor,
+  ): Promise<LifecycleState | undefined>;
+  /** #375 — the message wake. Writes `desired_state = 'running'` only when
+   *  the intent is not already current (`desired_state <> 'running'`, a
+   *  missing runtime row, or an exhausted failure budget), so a burst of
+   *  messages writes/reset-attempts at most once. One transaction; the
+   *  `agents` row is locked first (the module's lock order). `attemptBound`
+   *  is passed by the lifecycle layer (`RECONCILE_MAX_ATTEMPTS`) so this
+   *  store never imports the runtime. Returns the joined state; undefined =
+   *  no agent row. `actor` is the #372 reuse contract (#374's audit), unused
+   *  here. */
+  ensureRunning(
+    agentId: string,
+    actor: LifecycleActor,
+    opts: { attemptBound: number },
   ): Promise<LifecycleState | undefined>;
   requestRecreate(
     agentId: string,
@@ -210,6 +224,94 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             observedState: runtime.observed_state as AgentStatus,
             appliedGeneration: runtime.applied_generation,
             generation: row.generation,
+            attempts: runtime.attempts,
+            lastError: runtime.last_error,
+            channelState: runtime.channel_state,
+          };
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            destroy = true;
+          }
+          throw err;
+        }
+      } finally {
+        client.release(destroy ? true : undefined);
+      }
+    },
+
+    async ensureRunning(agentId, _actor, opts) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return undefined;
+      }
+      const client = await db.connect();
+      let destroy = false;
+      try {
+        await client.query('BEGIN');
+        try {
+          const locked = await client.query<LifecycleRow & { has_runtime: boolean }>(
+            `SELECT a.id AS agent_id, a.desired_state, a.generation,
+                    COALESCE(ar.observed_state, 'off') AS observed_state,
+                    ar.applied_generation,
+                    COALESCE(ar.attempts, 0) AS attempts,
+                    ar.last_error,
+                    ar.channel_state,
+                    (ar.agent_id IS NOT NULL) AS has_runtime
+               FROM agents a
+               LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
+              WHERE a.id = $1
+                FOR UPDATE OF a`,
+            [agentId],
+          );
+          const current = locked.rows[0];
+          if (current === undefined) {
+            await client.query('ROLLBACK');
+            return undefined;
+          }
+          // The intent is current and the budget is not exhausted: no write,
+          // no reset. This is the burst guard.
+          if (
+            current.desired_state === 'running' &&
+            current.has_runtime &&
+            current.attempts < opts.attemptBound
+          ) {
+            await client.query('ROLLBACK');
+            return toLifecycleState(current);
+          }
+          // The same upsert/update as setDesiredState, under the already-held
+          // agents lock: insert a baseline row or reset the budget, then set
+          // the intent.
+          const upserted = await client.query<{
+            observed_state: string;
+            applied_generation: number | null;
+            attempts: number;
+            last_error: string | null;
+            channel_state: string | null;
+          }>(
+            `${INTENT_UPSERT_HEAD}
+             VALUES ($1, 'off', $2, now(), now())
+             ON CONFLICT (agent_id) DO UPDATE
+               SET next_attempt_at = now(), attempts = 0, last_error = NULL,
+                   channel_state = NULL, updated_at = now()
+             RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
+            [agentId, current.generation],
+          );
+          await client.query("UPDATE agents SET desired_state = 'running' WHERE id = $1", [
+            agentId,
+          ]);
+          const runtime = upserted.rows[0];
+          if (runtime === undefined) {
+            await client.query('ROLLBACK');
+            return undefined;
+          }
+          await client.query('COMMIT');
+          return {
+            agentId,
+            desiredState: 'running',
+            observedState: runtime.observed_state as AgentStatus,
+            appliedGeneration: runtime.applied_generation,
+            generation: current.generation,
             attempts: runtime.attempts,
             lastError: runtime.last_error,
             channelState: runtime.channel_state,

@@ -659,6 +659,12 @@ database rows.
 | --- | --- | --- | --- |
 | `sessions.permissionTimeoutSeconds` | `SESSION_PERMISSION_TIMEOUT_S` | `300` | How long a pending session permission request may stay unanswered before the console's sweeper expires it (`expired` event + `deny` command + one `session.permission` audit line). Positive integer; the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`), and `values.schema.json` rejects `< 1` before render. Nil-safe chart key: a release predating it renders nothing and the compiled-in default (300) applies. Two consumers from the one loaded value: the console's row `expires_at` + sweep cadence (`clamp(timeout/4, 1 s, 30 s)`), and the sandbox's `JUKEBOX_PERMISSION_TIMEOUT_S` (#354's runtime composition) for the host's own backstop at **setting + 30 s**. Both sides deny; whichever fires first wins and the other is a no-op. Deploy-time only — no per-agent, per-session or per-request override. |
 
+### `sessions.wakeTimeoutSeconds` (#375)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.wakeTimeoutSeconds` | `SESSION_WAKE_TIMEOUT_S` | `300` | How long the chat shows the waking state after a message to a stopped agent before reporting the failure (#375). Served to the client in the message 202; the stored message is never expired or dropped. Positive integer; the backend fails loud at boot on `0`/non-integers (`positiveIntEnv`) and `values.schema.json` rejects `< 1`. Nil-safe chart key: a release predating it renders nothing and the compiled default (300) applies. |
+
 ### `sessions.retentionDays` (#362)
 
 | Value | Env var | Default | Notes |

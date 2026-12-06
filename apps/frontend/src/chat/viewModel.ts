@@ -239,3 +239,14 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
 
   return { items, agentState, turnRunning, sessionEnded };
 }
+
+/** #375 — true when an agent-origin event arrived after `afterSeq` (the
+ *  accepted user message's seq). Any event kind except a user-role `message`
+ *  counts, so the host's `status` (including #450's
+ *  `session_not_loaded` error), `lifecycle`, `tool`, `permission`, `usage`
+ *  or agent `message` ends the waking state. */
+export function hasAgentEventAfter(events: readonly SessionEvent[], afterSeq: number): boolean {
+  return events.some(
+    (event) => event.seq > afterSeq && !(event.type === 'message' && event.payload.role === 'user'),
+  );
+}

@@ -11,7 +11,10 @@
 // types and sizes are the allowed metadata.
 //
 // Like term.ts this module stands alone: no import from the package barrel
-// (harness-catalog.ts:74-76 states the rule) and no runtime cycle.
+// (harness-catalog.ts:74-76 states the rule) and no runtime cycle. The one
+// type-only import below is erased and mirrors `term.ts`'s type imports.
+
+import type { AgentStatus } from './agents.js';
 
 export const SESSION_EVENT_TYPES = [
   'message',
@@ -563,6 +566,15 @@ export interface SessionMessageRequest {
 export interface SessionAcceptedResponse {
   sessionId: string;
   seq: number;
+  /** #375 — the agent status the message route acted on: `running` when it
+   *  did not wake, `starting` when it wrote (or found in flight) the wake
+   *  intent. Additive; a pre-#375 server omits it. */
+  agentStatus?: AgentStatus;
+  /** #375 — the deploy-time wake wait in milliseconds
+   *  (`SESSION_WAKE_TIMEOUT_S`); present only with `agentStatus:
+   *  'starting'`. The client shows the waking state for at most this long;
+   *  the server never expires the stored message. */
+  wakeTimeoutMs?: number;
 }
 export interface SessionActionResponse {
   sessionId: string;

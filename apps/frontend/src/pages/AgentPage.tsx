@@ -39,7 +39,6 @@ import {
   Tooltip,
   Truncate,
 } from '@patternfly/react-core';
-import CommentIcon from '@patternfly/react-icons/dist/esm/icons/comment-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
 import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external-link-alt-icon';
@@ -98,30 +97,6 @@ const TERMINAL_EMPTY_STATE: Record<
   error: {
     titleText: 'The agent is in an error state',
     body: 'Stop and start it again; the terminal opens when it is running.',
-  },
-};
-
-// #361 (24.3) — the Chat tab's start prompt for every non-`running` status
-// (the running case renders #359's streamed view instead).
-const CHAT_EMPTY_STATE: Record<
-  Exclude<AgentStatus, 'running'>,
-  { titleText: string; body: string }
-> = {
-  off: {
-    titleText: 'The agent is not running',
-    body: 'Start the agent to chat with it.',
-  },
-  starting: {
-    titleText: 'The agent is starting',
-    body: 'Chat opens as soon as the agent is running.',
-  },
-  stopping: {
-    titleText: 'The agent is stopping',
-    body: 'Start it again once it is off to chat with it.',
-  },
-  error: {
-    titleText: 'The agent is in an error state',
-    body: 'Stop and start it again; chat opens when it is running.',
   },
 };
 
@@ -567,21 +542,21 @@ export function AgentPage() {
                   isPlain
                   title="Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress."
                 />
-                {status === 'running' ? (
-                  // Rendered only while selected: the Tabs block keeps mounted
-                  // children in the DOM across switches, and a hidden Chat
-                  // would hold a stream slot; unmounting closes its EventSource.
-                  activeTab === 'chat' && (
-                    <Chat agentId={agent.id} canDelete={agent.role === 'owner'} />
-                  )
-                ) : (
-                  <EmptyState
-                    titleText={CHAT_EMPTY_STATE[status].titleText}
-                    headingLevel="h3"
-                    icon={CommentIcon}
-                  >
-                    <EmptyStateBody>{CHAT_EMPTY_STATE[status].body}</EmptyStateBody>
-                  </EmptyState>
+                {/*
+                  #375 — the Chat tab opens for every status: a stopped
+                  agent's chat is woken by opening it (one start intent) and
+                  a message. Rendered only while selected: the Tabs block
+                  keeps mounted children in the DOM across switches, and a
+                  hidden Chat would hold a stream slot; unmounting closes
+                  its EventSource. A metadata-only administrator never wakes.
+                */}
+                {activeTab === 'chat' && (
+                  <Chat
+                    agentId={agent.id}
+                    agentStatus={status}
+                    wakeOnOpen={agent.role !== 'admin'}
+                    canDelete={agent.role === 'owner'}
+                  />
                 )}
               </Tab>
             )}

@@ -190,6 +190,38 @@ export class AgentVolumeError extends Error {
   }
 }
 
+// #79: AgentVolumeError carries a code + optional HTTP status; never log the
+// raw Kubernetes response body (CWE-209), only these fields.
+export function agentVolumeErrorCode(err: unknown): AgentVolumeErrorCode | undefined {
+  return err instanceof AgentVolumeError ? err.code : undefined;
+}
+
+export function agentVolumeErrorStatus(err: unknown): number | undefined {
+  return err instanceof AgentVolumeError ? err.httpStatus : undefined;
+}
+
+// #79 round-1 quality/conformance M2: the code/status helpers are undefined
+// for anything that is not an `AgentVolumeError` (socket timeout,
+// ECONNREFUSED/ENOTFOUND, an unreadable SA token/namespace file,
+// `agentVolumeName` throwing). `AgentVolumeError.message` already excludes
+// the Kubernetes response body by construction (CWE-209), so logging
+// `message`/`name` for the non-`AgentVolumeError` case leaks nothing and
+// restores diagnosability — never log the raw `err` object, which could carry
+// request internals.
+//
+// #79 round-2 quality L3: `AgentVolumeError.message` is just as safe (no raw
+// body, ever) and for `bind_timeout` now carries the last transient GET
+// status/error seen during the Bound wait — without this, an all-transient
+// timeout logged only `code: 'bind_timeout'` with no cause at all, since
+// `httpStatus` is unset for that code. Include the message for every
+// `AgentVolumeError` rather than special-casing one code.
+export function agentVolumeErrorDiagnostic(err: unknown): string | undefined {
+  if (err instanceof AgentVolumeError) {
+    return err.message;
+  }
+  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+}
+
 export interface AgentVolumes {
   /** #94: `size` overrides the global `AGENT_VOLUME_SIZE` (a harness catalog
    *  row's admin-validated `volume_size`); absent = `config.size`. */

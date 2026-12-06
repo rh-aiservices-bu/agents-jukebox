@@ -1034,6 +1034,11 @@ export function createFakeAgentRuntime(opts?: {
   requestStartUndefined?: boolean;
   requestStopUndefined?: boolean;
   requestRecreateUndefined?: boolean;
+  // #375 — the message wake: an undefined return (the row vanished), a
+  // projected status, or a thrown AgentRuntimeError.
+  requestWakeUndefined?: boolean;
+  wakeStatus?: AgentStatus;
+  wakeThrows?: AgentRuntimeErrorCode;
   // #372 — the fake's `observe` answer (the reconciler's read).
   observeStatus?: AgentStatus;
   observeThrows?: boolean;
@@ -1061,6 +1066,7 @@ export function createFakeAgentRuntime(opts?: {
       | 'projectionOf'
       | 'lifecycleStates'
       | 'requestStart'
+      | 'requestWake'
       | 'requestStop'
       | 'requestRecreate'
       | 'discardLifecycleState'
@@ -1090,6 +1096,7 @@ export function createFakeAgentRuntime(opts?: {
       | 'projectionOf'
       | 'lifecycleStates'
       | 'requestStart'
+      | 'requestWake'
       | 'requestStop'
       | 'requestRecreate'
       | 'discardLifecycleState'
@@ -1174,6 +1181,16 @@ export function createFakeAgentRuntime(opts?: {
         return undefined;
       }
       return opts?.startStatus ?? 'starting';
+    },
+    async requestWake(agent) {
+      calls.push({ op: 'requestWake', agentId: agent.id });
+      if (opts?.wakeThrows !== undefined) {
+        throw new AgentRuntimeError(opts.wakeThrows, opts.failCause);
+      }
+      if (opts?.requestWakeUndefined) {
+        return undefined;
+      }
+      return opts?.wakeStatus ?? 'starting';
     },
     async requestStop(agent) {
       calls.push({ op: 'requestStop', agentId: agent.id });

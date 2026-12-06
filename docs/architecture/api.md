@@ -457,7 +457,7 @@ when the page is empty — pass it back as `after` to continue.
 | `POST /api/agents/:id/sessions` | Create; queues `session_new` | owner/shared | `201 SessionSummary` |
 | `GET /api/agents/:id/sessions/:sid/events?after=<seq>&limit=` | Stored events after a sequence | owner/shared | `200 { events, nextSeq }` |
 | `GET /api/agents/:id/sessions/:sid/stream` | Server-sent events, live | owner/shared | `200 text/event-stream` |
-| `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues `prompt` | owner/shared | `202 { sessionId, seq }` |
+| `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues prompt, wakes a stopped agent | owner/shared | `202 { sessionId, seq, agentStatus, wakeTimeoutMs? }`; `409 running_limit_reached` keeps the message |
 | `POST /api/agents/:id/sessions/:sid/cancel` | Queues `cancel` | owner/shared | `202 { sessionId }` |
 | `DELETE /api/agents/:id/sessions/:sid` | Deletes the session row and its content | owner (shared 403, non-owner admin 403) | `204` |
 | `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `{ decision }`; decides a pending approval | owner/shared | `200 { requestId, option, seq }` |
@@ -500,20 +500,45 @@ owner/shared callers see it in the list, a non-owner administrator sees
 
 Message (`POST …/messages`): `{ text }` must be a non-empty string of at
 most 32768 UTF-8 bytes (`400 invalid_message`). The session must be
-`active` (`409 session_ended`) and the agent must be `running`
-(`409 agent_not_running`, nothing stored; a failed status read is
-`502 agent_runtime_failed`). The user event (`role: 'user'`, `final:
-true`, `author: { sub, name }`, `hostEventId: console:<uuid>`) and the
-prompt outbox command commit in one transaction. A live channel is
-flushed immediately; a channel-down prompt stays queued and is replayed
-after the next `hello`, the host de-duplicating by command id, so it is
-delivered exactly once. `delivered_at` flips only on the host's
-`command_ack`, never on write-to-socket. The stored event is published
-on the in-process bus before the `202` reaches the caller.
+`active` (`409 session_ended`). The agent's **durable projection** decides:
+`running` and `starting` accept the message without a cap read; `off`,
+`error` and `stopping` are wakeable. For a wakeable agent the AGENT OWNER's
+running cap is checked before the append (`running`/`starting` occupy a
+slot, `error` does not). Over the cap: the user event and its `prompt`
+outbox row still commit (the row's `delivered_at IS NULL` is the durable
+"undelivered" mark) and the route answers `409 running_limit_reached` with
+the message kept; no wake is written. Under the cap: the event and prompt
+commit, then the route writes `desired_state = 'running'` through the
+idempotent wake (`ensureRunning`: a burst of messages writes one intent) and
+signals the reconciler. Before the intent the route runs the same #180 PVC
+self-heal as start/recreate (once the cap has allowed the wake, so a refusal
+stays zero-volume); a failed heal writes no intent, leaves the message queued
+and answers `202 starting` like a failed intent write — the UI's retry hits
+the start route. The 202 is `{ sessionId, seq, agentStatus,
+wakeTimeoutMs? }`: `agentStatus` is `running` when the message did not wake,
+`starting` when it woke (or found a start in flight); `wakeTimeoutMs`
+(`SESSION_WAKE_TIMEOUT_S`, default 300 s) is present only with `starting` and
+is the client's waking-state bound — the server never expires the stored
+message. The user event (`role: 'user'`, `final: true`, `author: { sub,
+name }`, `hostEventId: console:<uuid>`) and the prompt outbox command commit
+in one transaction. A live channel is flushed immediately; a channel-down
+prompt stays queued and is replayed after the next `hello`, the host
+de-duplicating by command id, so it is delivered exactly once. `delivered_at`
+flips only on the host's `command_ack`, never on write-to-socket. The stored
+event is published on the in-process bus before the `202` reaches the caller,
+and the cap refusal's commit is published and audited too (one
+`session.message` line with `{agentId, sessionId, textBytes}`; a message
+whose wake committed the intent carries `woke: true` on that same line —
+ADR-015 amendment 2026-12-06 — instead of a second `agent.start` event).
+A projection read failure is `500 internal` and writes nothing. There is no
+`agent_not_running` on this route: a stopped agent is woken, and a delivered
+prompt that arrives before the host loaded the session is #450's known race
+(not this route's verdict).
 
-Cancel (`POST …/cancel`): the same `404`/`409` legs as message
-(`409 session_ended`, `409 agent_not_running`, `502
-agent_runtime_failed`); queues one `cancel` command. The state re-check and
+Cancel (`POST …/cancel`): the same `404`/`409` legs (`409 session_ended`;
+`409 agent_not_running` when the agent's durable projection is not
+`running`; a projection read failure is `500`); queues one `cancel`
+command. The state re-check and
 the outbox insert share one transaction under the session row lock, so an
 expiry tick or the owner's DELETE that commits while the request is in
 flight answers the family's `409 session_ended` / `404 session_not_found`
@@ -1002,6 +1027,9 @@ state (create when absent; `startSandbox` when stopped or suspended, see
 [§ Status projection](#status-projection-80-372); already running → no-op),
 retrying with backoff. The fast-transition wait is **0 ms** — the intent
 write signals the loop and the SPA's 500 ms poll renders the transition.
+The Chat tab also uses this route to wake a stopped agent when it is
+opened (#375, the 2026-12-03 Decided bullet): one call per open, the same
+cap and audit; creating a session or loading the list does not wake.
 
 Request body: none (empty JSON object).
 
@@ -2207,7 +2235,10 @@ converged/transitional rows every ~5 s / ~2 s, so a listed status is at most
 roughly one poll + batch latency old; lifecycle mutations write the intent
 immediately and signal the loop (0 ms wait, ADR-018). A failed projection
 read degrades the list to `error` per agent (200); an enforced read (the
-running cap, `GET /api/quotas`) fails 500.
+running cap, `GET /api/quotas`) fails 500. A message's 202 `agentStatus` is
+the status the route acted on; the projection remains the read-path truth,
+so a message to a projection that is up to one observation interval stale is
+stored and queued and the wake either no-ops or retries it.
 
 The observed phase bucket is the gateway mapping below (`observedStateOf`,
 `agents/runtime.ts`) — the same five words, one sandbox read:

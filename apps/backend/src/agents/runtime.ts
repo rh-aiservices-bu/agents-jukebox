@@ -633,6 +633,10 @@ export interface AgentRuntime {
   // #372 — intents: written by the routes, signalled to the reconciler. The
   // routes never call the gateway; 0 ms is the only wait (ADR-018 D5).
   requestStart(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  // #375 — the message wake: idempotent running intent (see
+  // AgentRuntimeStore.ensureRunning). Returns the durable projection;
+  // undefined = the agent row vanished.
+  requestWake(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
   requestStop(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
   requestRecreate(
     agent: Agent,
@@ -688,7 +692,7 @@ export function createAgentRuntime(deps: {
   // intent through these methods; the reconciler's lease lives beside it.
   runtimeStore: Pick<
     AgentRuntimeStore,
-    'get' | 'list' | 'setDesiredState' | 'requestRecreate' | 'discard' | 'restore'
+    'get' | 'list' | 'setDesiredState' | 'ensureRunning' | 'requestRecreate' | 'discard' | 'restore'
   >;
   // #372 — the loop's wake signal, late-bound in index.ts (the #148
   // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
@@ -1537,6 +1541,24 @@ export function createAgentRuntime(deps: {
     return projectAgentStatus(state);
   }
 
+  // #375 — the message wake. Unlike requestStart this never resets an
+  // already-current intent (the store's guard): a burst of messages wakes
+  // once. `notify()` is unconditional so a message that lands while the
+  // loop is mid-tick still reschedules it.
+  async function requestWake(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<AgentStatus | undefined> {
+    const state = await runtimeStore.ensureRunning(agent.id, actor, {
+      attemptBound: RECONCILE_MAX_ATTEMPTS,
+    });
+    if (state === undefined) {
+      return undefined;
+    }
+    notify();
+    return projectAgentStatus(state);
+  }
+
   async function requestStop(
     agent: Agent,
     actor: LifecycleActor,
@@ -1580,6 +1602,7 @@ export function createAgentRuntime(deps: {
     chatCapable,
     ensureSessionHost,
     requestStart,
+    requestWake,
     requestStop,
     requestRecreate,
     discardLifecycleState: (agentId) => runtimeStore.discard(agentId),

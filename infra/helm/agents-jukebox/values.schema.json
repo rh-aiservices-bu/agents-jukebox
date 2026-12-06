@@ -46,6 +46,11 @@
           "minimum": 1,
           "description": "SESSION_PERMISSION_TIMEOUT_S (#356): how long a pending session permission request may stay unanswered before the console expires it and the sandbox backstop denies (setting + 30 s). The backend loader rejects 0 and non-integers at boot; the chart schema rejects < 1 before render."
         },
+        "wakeTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "SESSION_WAKE_TIMEOUT_S (#375): how long the chat shows the waking state after a message to a stopped agent before reporting the failure. Served to the client in the message 202; the stored message is never expired. The backend loader rejects 0 and non-integers at boot; the chart schema rejects < 1 before render. Nil-safe: a release predating it renders nothing (backend default 300)."
+        },
         "retentionDays": {
           "type": "integer",
           "minimum": 0,

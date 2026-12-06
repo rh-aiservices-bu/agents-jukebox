@@ -240,3 +240,28 @@ operation toward the intent, and records the outcome with backoff.
 - `apps/backend/src/reconciler/` (`lease.ts`, `steps.ts`, `loop.ts`),
   `apps/backend/src/db/stores/agent-runtime-store.ts`,
   migration `026-agent-runtime.sql`.
+
+## Amendment (2026-12-06, #375 — wake on message)
+
+A user message is a running intent. Its route (`sessions/service.ts`), not an
+`agents/` route, is the second intent writer ADR-018 anticipated ("routes and
+the idle-stop rule"): after the user event and its `prompt` outbox row commit,
+the service calls `runtime.requestWake` → `agentRuntimeStore.ensureRunning`,
+which writes `desired_state = 'running'` **only** when the intent is not
+current (or the runtime row is missing, or `attempts` reached
+`RECONCILE_MAX_ATTEMPTS`). One burst of messages therefore writes one intent
+and resets the failure budget at most once; an explicit Start/Retry keeps
+`setDesiredState`'s unconditional reset. The check runs in one transaction on
+the locked `agents` row (the module's lock order), so concurrent messages
+cannot reset twice.
+
+The wake decision reads the durable projection, not the gateway. The
+agent-owner running cap is checked before the append for a wakeable agent;
+over it the event + prompt still commit — the outbox row with
+`delivered_at IS NULL` is the durable "undelivered" mark — and the route
+answers 409 `running_limit_reached` without a wake. The 202 is
+`{ sessionId, seq, agentStatus, wakeTimeoutMs? }`; `wakeTimeoutMs` is
+`SESSION_WAKE_TIMEOUT_S` (deploy-time, default 300 s), served to the client
+that renders the waking state; the server never expires the stored message.
+The reconciler is unchanged: the wake only calls the existing `notify` signal.
+No migration, route or command kind is added.

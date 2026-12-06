@@ -573,6 +573,8 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
   store: AgentRuntimeStore;
   states: Map<string, LifecycleState>;
   writes: Array<{ agentId: string; desired: 'running' | 'stopped'; actor: LifecycleActor }>;
+  /** #375 — every `ensureRunning` call with its write decision. */
+  wakes: Array<{ agentId: string; wrote: boolean }>;
 } {
   const states = opts?.states ?? new Map<string, LifecycleState>();
   const writes: Array<{
@@ -580,6 +582,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     desired: 'running' | 'stopped';
     actor: LifecycleActor;
   }> = [];
+  const wakes: Array<{ agentId: string; wrote: boolean }> = [];
   const baseline = (agentId: string): LifecycleState => ({
     agentId,
     desiredState: 'stopped',
@@ -619,6 +622,27 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       states.set(agentId, next);
       return next;
     },
+    async ensureRunning(agentId, _actor, opts2) {
+      const current = states.get(agentId);
+      if (
+        current !== undefined &&
+        current.desiredState === 'running' &&
+        current.attempts < opts2.attemptBound
+      ) {
+        wakes.push({ agentId, wrote: false });
+        return current;
+      }
+      wakes.push({ agentId, wrote: true });
+      const next: LifecycleState = {
+        ...(current ?? baseline(agentId)),
+        desiredState: 'running',
+        attempts: 0,
+        lastError: null,
+        channelState: null,
+      };
+      states.set(agentId, next);
+      return next;
+    },
     async requestRecreate(agentId, actor) {
       writes.push({ agentId, desired: 'running', actor });
       const prior = states.get(agentId) ?? baseline(agentId);
@@ -646,7 +670,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       return 0;
     },
   };
-  return { store, states, writes };
+  return { store, states, writes, wakes };
 }
 
 function makeRuntimeDeps(opts?: {
@@ -2044,6 +2068,69 @@ describe('intent methods (#372)', () => {
     fake.store.setDesiredState = vi.fn(async () => undefined);
     expect(await runtime.requestStart(makeAgent(), { type: 'user', sub: 'x' })).toBeUndefined();
     expect(await runtime.requestStop(makeAgent(), { type: 'user', sub: 'x' })).toBeUndefined();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  // #375 — the message wake: the store's idempotent intent, one signal.
+  it('requestWake writes the running intent once per burst and signals each call', async () => {
+    const fake = makeRuntimeStore();
+    const notify = vi.fn();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
+    const actor = { type: 'user' as const, sub: 'owner-sub' };
+    expect(await runtime.requestWake(makeAgent(), actor)).toBe('starting');
+    expect(await runtime.requestWake(makeAgent(), actor)).toBe('starting');
+    // One intent write (the second is the store's current-intent no-op) and
+    // one signal per call: the loop must be woken even mid-tick.
+    expect(fake.wakes).toEqual([
+      { agentId: AGENT_ID, wrote: true },
+      { agentId: AGENT_ID, wrote: false },
+    ]);
+    expect(fake.states.get(AGENT_ID)?.desiredState).toBe('running');
+    expect(fake.states.get(AGENT_ID)?.attempts).toBe(0);
+    expect(fake.writes).toEqual([]);
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it('requestWake resets an exhausted budget once, then is a no-op', async () => {
+    const fake = makeRuntimeStore({
+      states: new Map([
+        [
+          AGENT_ID,
+          {
+            agentId: AGENT_ID,
+            desiredState: 'running',
+            observedState: 'error',
+            appliedGeneration: 1,
+            generation: 1,
+            attempts: 8,
+            lastError: 'agent_runtime_failed',
+            channelState: null,
+          },
+        ],
+      ]),
+    });
+    const notify = vi.fn();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
+    const actor = { type: 'user' as const, sub: 'owner-sub' };
+    // The observation is still the errored sandbox: the projection keeps
+    // `error` until the reconciler observes the start (the message route
+    // answers `starting` from its own path regardless).
+    expect(await runtime.requestWake(makeAgent(), actor)).toBe('error');
+    expect(fake.states.get(AGENT_ID)?.attempts).toBe(0);
+    expect(fake.states.get(AGENT_ID)?.lastError).toBeNull();
+    expect(await runtime.requestWake(makeAgent(), actor)).toBe('error');
+    expect(fake.wakes).toEqual([
+      { agentId: AGENT_ID, wrote: true },
+      { agentId: AGENT_ID, wrote: false },
+    ]);
+  });
+
+  it('a vanished row makes requestWake undefined and never signals', async () => {
+    const fake = makeRuntimeStore();
+    const notify = vi.fn();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
+    fake.store.ensureRunning = vi.fn(async () => undefined);
+    expect(await runtime.requestWake(makeAgent(), { type: 'user', sub: 'x' })).toBeUndefined();
     expect(notify).not.toHaveBeenCalled();
   });
 

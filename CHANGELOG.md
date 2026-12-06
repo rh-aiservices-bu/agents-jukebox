@@ -56,6 +56,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   durable phase lives in `agent_runtime.channel_state` (reserved by #372; no
   migration), so a restarted or second replica resumes the same schedule.
 
+- feat(chat): wake a stopped agent from a message or by opening its chat
+  (#375, M26) — a message to an agent whose durable projection is `off`,
+  `error` or `stopping` is stored with its `prompt` outbox row, the running
+  intent is written through an idempotent wake (one intent per burst), and the
+  route answers `202 { sessionId, seq, agentStatus: 'starting',
+  wakeTimeoutMs }`; delivery rides the existing outbox flush when the channel
+  connects. The agent-owner running cap is checked first: over it the message
+  is kept and queued (undelivered), the answer is `409 running_limit_reached`,
+  and nothing is woken. Opening the Chat tab on a stopped agent calls the
+  existing start route once, without a new endpoint. The chat shows the waking
+  state until the first agent event, the projected error, or the deploy-time
+  wait (`SESSION_WAKE_TIMEOUT_S`, new chart key, default 300 s), with a Retry
+  that starts the agent rather than re-sending the queued message. Cancel
+  keeps `agent_not_running`; the message route no longer returns it, and no
+  `setup_incomplete` check ships in this milestone. Migration-free.
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host

@@ -35,6 +35,7 @@ import {
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
   SESSION_MAX_STREAMS_PER_USER_DEFAULT,
   SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+  SESSION_WAKE_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import {
   bindCredentialStore,
@@ -466,6 +467,9 @@ async function run(): Promise<void> {
       // runtime composes the same value into the sandbox as
       // JUKEBOX_PERMISSION_TIMEOUT_S for the host backstop (setting + 30 s).
       permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+      // #375 — the deploy-time wake wait projected into the message 202
+      // (the client's waking-state bound). Not enforced server-side.
+      wakeTimeoutS: config.sessionWakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT,
       frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
       streamLimits: {
         maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,

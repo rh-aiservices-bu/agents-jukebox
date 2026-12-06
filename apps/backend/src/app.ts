@@ -29,6 +29,8 @@ import {
   registerAgentRoutes,
   registerNetworkRequestRoutes,
 } from './agents/index.js';
+import { healAgentPvc } from './agents/pvc-heal.js';
+import { checkRunningCap } from './agents/running-cap.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
@@ -39,6 +41,7 @@ import {
   DEFAULT_PROVIDERS,
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
   SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+  SESSION_WAKE_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
@@ -204,6 +207,9 @@ export interface CreateAppOptions {
     streamHeartbeatMs?: number;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
+    /** #375 — the deploy-time wake wait in seconds; absent = the compiled
+     *  300 (optional so the DB-free session blocks stay unchanged). */
+    wakeTimeoutS?: number;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -674,7 +680,25 @@ export async function registerRoutes(
       registerSessionRoutes(app, {
         loadAgentForUser,
         adminGroup,
-        statusOf: (agent) => runtime.statusOf(agent),
+        projectionOf: (agentId) => runtime.projectionOf(agentId),
+        wakeAgent: (agent, actor) => runtime.requestWake(agent, actor),
+        // #375 (security review) — the start/recreate routes' #180 PVC heal,
+        // reused before the wake intent (same volumes + catalog reader).
+        healAgentPvc: (agent) =>
+          healAgentPvc(agent, {
+            volumes,
+            ...(harnessStore === undefined
+              ? {}
+              : { getHarness: (h) => harnessStore.getHarness(h) }),
+            log: app.log,
+          }),
+        ...(quotas === undefined
+          ? {}
+          : {
+              checkWakeCap: (agent, caller) =>
+                checkRunningCap({ agent, caller, quotas, store, runtime }),
+            }),
+        wakeTimeoutMs: (options.sessions.wakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT) * 1000,
         api: options.sessions.api,
         bus: sessionBus,
         channels: channelRegistry,

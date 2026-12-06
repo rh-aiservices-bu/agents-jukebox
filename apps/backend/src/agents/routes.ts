@@ -65,7 +65,6 @@ import {
   AGENT_RUNTIME_FAILED_ON_DELETE,
   AGENT_RUNTIME_TIMEOUT,
   AGENT_RUNTIME_TIMEOUT_ON_DELETE,
-  type AgentCaller,
   type AgentErrorBody,
   agentError,
   CONSOLE_HOST_RESERVED,
@@ -76,7 +75,6 @@ import {
   KEPT_VOLUME_LIMIT_REACHED,
   type LoadAgentForUser,
   RATE_LIMIT_BODY,
-  RUNNING_LIMIT_REACHED,
   routeErrorHandlerFor,
   SANDBOX_NAME_CONFLICT,
   SHARED_PROVIDER_HARNESS_MISMATCH,
@@ -98,13 +96,13 @@ import { registerKeptVolumeRoutes } from './kept-volume-routes.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { resolvePresence } from './presence/resolve.js';
+import { healAgentPvc } from './pvc-heal.js';
 import { type ComposedPolicy, createRecompose } from './recompose.js';
+import { checkRunningCap } from './running-cap.js';
 import {
   type AgentRuntime,
   AgentRuntimeError,
-  countActiveAgents,
   DEFAULT_LIFECYCLE_STATE,
-  occupiesRunningSlot,
   projectAgentStatus,
 } from './runtime.js';
 import type { AgentStore } from './store.js';
@@ -122,7 +120,9 @@ import {
   AgentVolumeError,
   type AgentVolumes,
   agentVolumeName,
-  type PvcSnapshot,
+  agentVolumeErrorCode as codeOf,
+  agentVolumeErrorDiagnostic as diagnosticOf,
+  agentVolumeErrorStatus as statusOf,
 } from './volumes.js';
 export interface AgentRouteDeps {
   store: AgentStore;
@@ -389,38 +389,6 @@ function sendRuntimeError(
   throw err;
 }
 
-// #79: AgentVolumeError carries a code + optional HTTP status; never log
-// the raw Kubernetes response body (CWE-209), only these two fields.
-function codeOf(err: unknown): string | undefined {
-  return err instanceof AgentVolumeError ? err.code : undefined;
-}
-
-function statusOf(err: unknown): number | undefined {
-  return err instanceof AgentVolumeError ? err.httpStatus : undefined;
-}
-
-// #79 round-1 quality/conformance M2: `codeOf`/`statusOf` are undefined
-// for anything that is not an `AgentVolumeError` (socket timeout,
-// ECONNREFUSED/ENOTFOUND, an unreadable SA token/namespace file,
-// `agentVolumeName` throwing). `AgentVolumeError.message` already
-// excludes the Kubernetes response body by construction (CWE-209), so
-// logging `message`/`name` for the non-`AgentVolumeError` case leaks
-// nothing and restores diagnosability — never log the raw `err` object,
-// which could carry request internals.
-//
-// #79 round-2 quality L3: `AgentVolumeError.message` is just as safe
-// (no raw body, ever) and for `bind_timeout` now carries the last
-// transient GET status/error seen during the Bound wait — without this,
-// an all-transient timeout logged only `code: 'bind_timeout'` with no
-// cause at all, since `httpStatus` is unset for that code. Include the
-// message for every `AgentVolumeError` rather than special-casing one code.
-function diagnosticOf(err: unknown): string | undefined {
-  if (err instanceof AgentVolumeError) {
-    return err.message;
-  }
-  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-}
-
 // #80/#372: status is the durable projection (ADR-018) — desired vs observed,
 // never a gateway call in the read path. Every call site passes the status it
 // already has (lifecycleStates for the list/cap, projectionOf for get/patch,
@@ -469,52 +437,8 @@ async function readSharedProviders(
   return { attached, available };
 }
 
-// #94/#372 — the max-running cap on start/recreate, checked BEFORE the intent
-// write against the AGENT OWNER's durable projection (`agent.ownerSub`), never
-// the caller's: a shared user's or another admin's start consumes the owner's
-// slots (ADR-010 #139 amendment's ownership rule, the L6 hand-off). The admin
-// exemption therefore covers only an admin's OWN agents — the rule is about
-// the admin's capabilities, not about bypassing another user's quota.
-//
-// One `lifecycleStates` read — no gateway call, no 3 s cache: a DB failure
-// propagates to `agentRouteErrorHandler` (500), fail-closed, never a silent
-// uncapped start. Advisory strength is unchanged (count-then-write without a
-// row lock), documented in ADR-018; a slot is occupied while the sandbox is
-// projected running/starting or observed running/starting — a display
-// `error` (the attempt bound, #373's `session_channel_unavailable`) never
-// releases the physical slot.
-//
-// An agent whose sandbox already occupies a slot is let through: its start
-// is the reconciler's converged no-op and occupies no NEW slot (api.md:
-// already running → no-op success). The same pass-through applies when the
-// observed sandbox is running/starting but the projection reads `error`:
-// without it, the display error would count the agent against its own slot
-// and a cap-1 owner could not re-start or recreate the very agent that
-// needs the remedy.
-async function checkRunningCap(input: {
-  agent: Agent;
-  caller: AgentCaller;
-  quotas: Pick<QuotasStore, 'getQuotas'>;
-  store: Pick<AgentStore, 'listOwnedAgents'>;
-  runtime: Pick<AgentRuntime, 'lifecycleStates'>;
-}): Promise<AgentErrorBody | undefined> {
-  const { maxRunningAgentsPerUser } = await input.quotas.getQuotas();
-  if (maxRunningAgentsPerUser <= 0) {
-    return undefined;
-  }
-  if (input.caller.admin && input.agent.ownerSub === input.caller.sub) {
-    return undefined;
-  }
-  const owned = await input.store.listOwnedAgents(input.agent.ownerSub);
-  const states = await input.runtime.lifecycleStates(owned.map((agent) => agent.id));
-  if (occupiesRunningSlot(states.get(input.agent.id) ?? DEFAULT_LIFECYCLE_STATE)) {
-    return undefined;
-  }
-  if (countActiveAgents(owned, states) >= maxRunningAgentsPerUser) {
-    return RUNNING_LIMIT_REACHED(maxRunningAgentsPerUser);
-  }
-  return undefined;
-}
+// #94/#372 — the max-running cap lives in `running-cap.ts` now: the start and
+// recreate routes and #375's message wake share the one check.
 
 const agent500 = routeErrorHandlerFor('agent', INVALID_BODY);
 
@@ -604,8 +528,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // #180 — the create-path cut healed: a rollout that killed the pod
   // between the agent row commit (the create route above) and the PVC
   // provision left a row whose claim can never bind. The next
-  // start/recreate re-provisions the agent's OWN claim before touching
-  // the runtime. The shared claim (sharedVolumeName) is NEVER
+  // start/recreate (and, since #375, the message wake) re-provisions the
+  // agent's OWN claim before touching the runtime. The shared claim
+  // (sharedVolumeName) is NEVER
   // re-provisioned here — creating a PVC under a shared registry name
   // would be a #214/#92-registry violation; its absence still fails
   // gateway admission as today. NOT wrapped in withAgentLock: lifecycle
@@ -623,81 +548,33 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // returned: a Fastify Reply is thenable and `await` unwraps it to
   // undefined (verified), which would make the caller's reply-check dead
   // code and let a failed lookup fall through to the runtime call.
+  // The engine is `healAgentPvc` (pvc-heal.ts), shared with the #375
+  // message wake; this closure owns only the HTTP mapping.
   async function ensureAgentPvc(
     req: FastifyRequest,
     reply: FastifyReply,
     agent: Agent,
   ): Promise<boolean> {
-    let snapshot: PvcSnapshot;
-    try {
-      snapshot = await volumes.getPvc(agent.volumeName);
-    } catch (err) {
-      // Fail-closed, the #214 create-path shape: a lookup whose outcome
-      // is unknown must never admit a sandbox against missing storage.
-      req.log.error(
-        { agentId: agent.id, pvc: agent.volumeName, err },
-        'agent start: agent PVC lookup failed',
-      );
-      reply.code(500).send(agentError('internal', 'internal error'));
+    const outcome = await healAgentPvc(agent, {
+      volumes,
+      ...(harnessStore === undefined
+        ? {}
+        : { getHarness: (h: Harness) => harnessStore.getHarness(h) }),
+      log: req.log,
+    });
+    if (outcome.ok) return false; // proceed
+    if (outcome.status === 507) {
+      reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
       return true;
     }
-    if (snapshot.exists) return false; // proceed
-    // Size derivation mirrors the create path: the per-harness catalog
-    // row's admin-validated volume_size, falling back to
-    // AGENT_VOLUME_SIZE inside provision (volumes.ts). The `enabled`
-    // flag is deliberately ignored — the runtime read for existing
-    // agents ignores it too.
-    let size: string | undefined;
-    if (harnessStore !== undefined) {
-      size = (await harnessStore.getHarness(agent.harness))?.volumeSize ?? undefined;
-    }
-    req.log.warn(
-      {
-        agentId: agent.id,
-        volumeName: agent.volumeName,
-        size: size ?? 'AGENT_VOLUME_SIZE fallback',
-      },
-      'agent PVC missing; re-provisioning on start',
-    );
-    try {
-      await volumes.provision({ agentId: agent.id, volumeName: agent.volumeName, size });
-    } catch (err) {
-      // 409 create_failed = the API server answered the name already
-      // exists — the claim exists (a racer healed it); proceed (the
-      // create path's 409-rollback-skip comment for the meaning).
-      if (
-        err instanceof AgentVolumeError &&
-        err.code === 'create_failed' &&
-        err.httpStatus === 409
-      ) {
-        return false; // healed by a racer — proceed
-      }
-      const quota = err instanceof AgentVolumeError && err.code === 'quota_exceeded';
-      req.log[quota ? 'warn' : 'error'](
-        {
-          agentId: agent.id,
-          volumeName: agent.volumeName,
-          code: codeOf(err),
-          httpStatus: statusOf(err),
-          diagnostic: diagnosticOf(err),
-        },
-        'agent PVC re-provision failed',
-      );
-      // NO row rollback and NO remove() rollback: the row predates this
-      // request (unlike the create path, nothing here was created by
-      // it), and a timed-out provision that actually succeeded
-      // server-side must not be deleted. A failed re-provision leaves
-      // the agent startable-retryable.
-      if (quota) {
-        reply.code(507).send(STORAGE_QUOTA_EXCEEDED);
-        return true;
-      }
+    if (outcome.status === 502) {
       reply
         .code(502)
         .send(agentError('volume_provision_failed', 'the agent volume could not be provisioned'));
       return true;
     }
-    return false; // provisioned (or already existed) — proceed
+    reply.code(500).send(agentError('internal', 'internal error'));
+    return true;
   }
   // 1. List — one `lifecycleStates()` read projects every agent's status
   // from the durable desired/observed state (#372, ADR-018); a failed

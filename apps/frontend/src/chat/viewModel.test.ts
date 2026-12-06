@@ -7,7 +7,12 @@ import {
   statusEvent,
   toolEvent,
 } from '../test/stream';
-import { type ChatMessageItem, type ChatToolItem, foldSessionEvents } from './viewModel';
+import {
+  type ChatMessageItem,
+  type ChatToolItem,
+  foldSessionEvents,
+  hasAgentEventAfter,
+} from './viewModel';
 
 describe('foldSessionEvents', () => {
   it('merges consecutive agent chunks into one final message', () => {
@@ -185,5 +190,35 @@ describe('foldSessionEvents', () => {
     expect(view.agentState).toBeUndefined();
     expect(view.turnRunning).toBe(false);
     expect(view.sessionEnded).toBe(false);
+  });
+});
+
+// #375 — the waking state's end condition: any agent-origin event after the
+// accepted user message's seq. A user-role message is the console's own
+// echo, never evidence the agent woke.
+describe('hasAgentEventAfter', () => {
+  it('ignores user messages and older events, counts every agent event', () => {
+    const events = [
+      messageEvent({ seq: 1, role: 'user', text: 'Hello', final: true }),
+      statusEvent({ seq: 2, state: 'working' }),
+      messageEvent({ seq: 3, role: 'agent', text: 'Hi', final: true }),
+    ];
+    expect(hasAgentEventAfter(events, 1)).toBe(true);
+    expect(hasAgentEventAfter(events, 2)).toBe(true);
+    expect(hasAgentEventAfter(events, 3)).toBe(false);
+    expect(hasAgentEventAfter(events, 0)).toBe(true);
+  });
+
+  it('a later user message alone does not end the wake', () => {
+    const events = [
+      messageEvent({ seq: 1, role: 'user', text: 'one', final: true }),
+      messageEvent({ seq: 2, role: 'user', text: 'two', final: true }),
+    ];
+    expect(hasAgentEventAfter(events, 1)).toBe(false);
+  });
+
+  it('a status event (including #450 session_not_loaded) ends the wake', () => {
+    const events = [statusEvent({ seq: 2, state: 'error' })];
+    expect(hasAgentEventAfter(events, 1)).toBe(true);
   });
 });
