@@ -545,6 +545,17 @@ describe('session channel endpoint', () => {
     // The refused event was never acked, and the live ack came after it in
     // the same frame queue, so this is not a timing guess.
     expect(messages.some((message) => message.hostEventId === 'host-late-1')).toBe(false);
+    // #362 — a purged session is terminal like a deleted one: the per-session
+    // `revoked` frame drops the host's unacknowledged journal lines, so the
+    // replay cannot loop on every reconnect.
+    const revoked = messages.find(
+      (message) => message.type === 'revoked' && message.sessionId === deleted.id,
+    );
+    expect(revoked).toMatchObject({
+      type: 'revoked',
+      sessionId: deleted.id,
+      reason: 'session_deleted',
+    });
     expect(socket.readyState).toBe(1);
     expect(fixture.events).toEqual([{ sessionId: live.id, seq: 1 }]);
     expect(fixture.published.map((event) => event.sessionId)).toEqual([live.id]);

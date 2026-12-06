@@ -15,7 +15,7 @@ import {
   listSessionEvents,
 } from '../db/stores/session-event-store.js';
 import {
-  enqueueOutbox,
+  enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
   markOutboxDelivered,
 } from '../db/stores/session-outbox-store.js';
@@ -88,7 +88,7 @@ export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
     appendEvent: (draft, outbox, effects, options) =>
       appendSessionEventWithOutbox(db, draft, outbox, effects, options),
     listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),
-    enqueueOutbox: (input) => enqueueOutbox(db, input),
+    enqueueOutboxForActiveSession: (input) => enqueueOutboxForActiveSession(db, input),
     remove: (agentId, sessionId) => deleteSession(db, agentId, sessionId),
   };
 }

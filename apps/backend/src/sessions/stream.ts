@@ -49,6 +49,12 @@ export interface SessionStreamDeps {
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
   bus: Pick<SessionBus, 'subscribe'>;
   revocation?: Pick<TermRevocation, 'registerStream'>;
+  /** #362 — the post-registration existence re-check. A delete can commit
+   *  after the route's lookup and before this stream reached `openStreams`;
+   *  the route's `closeSession` would then have missed it and the entry
+   *  would hold a heartbeat slot forever. Absent in fixtures that do not
+   *  exercise the race. */
+  sessionExists?: (agentId: string, sessionId: string) => Promise<boolean>;
   limits: SessionStreamLimits;
   log: Pick<FastifyBaseLogger, 'warn'>;
   /** Test seams only; production uses the module constants. */
@@ -317,6 +323,31 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       if (reply.raw.destroyed || reply.raw.writableEnded) {
         teardown(entry);
         return { ok: true };
+      }
+
+      // #362 — the route looked the session up before calling `open`, so a
+      // delete that committed in between found no entry for its
+      // `closeSession`. The entry is registered now; re-reading the row
+      // closes that window: a session already gone terminates here exactly
+      // like a revoke (frame + FIN + slot release), and a delete arriving
+      // after this read finds the entry in `openStreams`. A failed re-check
+      // keeps the stream: the caller was just authorized and the delete
+      // path remains the authority for a later commit.
+      if (deps.sessionExists !== undefined) {
+        let exists = true;
+        try {
+          exists = await deps.sessionExists(agentId, sessionId);
+        } catch (err) {
+          deps.log.warn(
+            { sessionId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session stream existence re-check failed',
+          );
+        }
+        if (entry.closed) return { ok: true };
+        if (!exists) {
+          close(entry, 'revoked');
+          return { ok: true };
+        }
       }
 
       // Subscribe BEFORE the backlog: a live event that commits while the

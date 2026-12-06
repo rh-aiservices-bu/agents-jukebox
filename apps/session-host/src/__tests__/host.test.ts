@@ -772,6 +772,44 @@ describe('session host (#352)', () => {
     }
   });
 
+  it('a prompt queued before a revoke never executes after the session is dropped (#362 acceptance fix)', async () => {
+    const harness = await startHost('revoke-queue');
+    try {
+      await createSession(harness);
+      const firstPrompt = await prompt(harness, SESSION, 'first');
+      // The first turn reached the harness and is hanging there, so the
+      // second command is guaranteed to sit behind it in the session chain.
+      await waitUntil(() => {
+        try {
+          return readFileSync(join(harness.home, 'prompts.log'), 'utf8') === '1\n';
+        } catch {
+          return false;
+        }
+      });
+      const queuedPrompt = await prompt(harness, SESSION, 'queued');
+      await delay(50);
+      harness.console.send({ type: 'revoked', sessionId: SESSION, reason: 'session_deleted' });
+
+      // The revoke cancels the running turn; both commands are acked, but a
+      // second marker line would prove the queued prompt executed.
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === firstPrompt,
+      );
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === queuedPrompt,
+      );
+      await delay(300);
+      expect(readFileSync(join(harness.home, 'prompts.log'), 'utf8')).toBe('1\n');
+      expect(
+        harness.logs.lines.some(
+          (line) => line.code === 'command_dropped_revoked' && line.commandId === queuedPrompt,
+        ),
+      ).toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('replays a killed host journal but does not re-execute a replayed command id', async () => {
     const consoleOne = await FakeConsole.start();
     const home = mkdtempSync(join(tmpdir(), 'jukebox-restart-'));

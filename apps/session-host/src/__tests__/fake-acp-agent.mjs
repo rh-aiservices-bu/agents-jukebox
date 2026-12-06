@@ -3,6 +3,7 @@
 // dependencies: newline-delimited JSON-RPC 2.0 on stdio, one scenario per
 // invocation. It emits notifications and server→client requests so the real
 // AcpClient and adapter are exercised end to end.
+import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const scenario = process.argv[2] ?? 'full';
@@ -99,6 +100,15 @@ async function onPrompt(message) {
         chunk(sessionId, 'agent', 'stream-1', text);
       }
       await sleep(700);
+      return undefined;
+    }
+    case 'revoke-queue': {
+      // #362 — one marker per prompt that actually reached the harness. The
+      // first hangs until the console revokes; a prompt queued behind it
+      // must never produce a second line.
+      promptCount += 1;
+      appendFileSync(join(process.cwd(), 'prompts.log'), `${promptCount}\n`);
+      pendingPrompt = message;
       return undefined;
     }
     case 'crash': {

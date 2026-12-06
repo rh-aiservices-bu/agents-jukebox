@@ -145,8 +145,10 @@ export {
   SessionNotFoundError,
 } from './session-event-store.js';
 export {
+  type EnqueueOutboxForActiveSessionResult,
   type EnqueueOutboxInput,
   enqueueOutbox,
+  enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
   markOutboxDelivered,
   type OutboxRow,

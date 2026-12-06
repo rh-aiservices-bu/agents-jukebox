@@ -303,8 +303,25 @@ export class SessionHost {
     this.channel.send({ type: 'command_ack', id });
   }
 
+  /** #362 — a revoked session is terminal: a command that was already queued
+   *  behind an earlier turn must not start new work after the console deleted
+   *  or purged the session. The command is still acked by `onCommand`'s
+   *  finally (delivery happened); nothing is sent or journaled. */
+  private droppedByRevoke(sessionId: string, commandId?: string): boolean {
+    if (!this.revokedSessions.has(sessionId)) {
+      return false;
+    }
+    this.log({
+      level: 'info',
+      code: 'command_dropped_revoked',
+      sessionId,
+      ...(commandId === undefined ? {} : { commandId }),
+    });
+    return true;
+  }
+
   private async runCommand(command: SessionCommand, commandId: string): Promise<void> {
-    if (this.revokedSessions.has(command.sessionId)) {
+    if (this.droppedByRevoke(command.sessionId, commandId)) {
       // A command that was already in flight when the console revoked the
       // session: ack it (the caller's finally) and never execute it.
       return;
@@ -314,7 +331,7 @@ export class SessionHost {
         await this.runSessionNew(command.sessionId, commandId);
         return;
       case 'session_load':
-        await this.runSessionLoad(command.sessionId, command.harnessSessionId);
+        await this.runSessionLoad(command.sessionId, command.harnessSessionId, commandId);
         return;
       case 'prompt':
         await this.enqueuePrompt(command.sessionId, command, commandId);
@@ -361,6 +378,9 @@ export class SessionHost {
   }
 
   private async runSessionNew(sessionId: string, commandId: string): Promise<void> {
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
     const state = this.sessionState(sessionId);
     if (state.harnessSessionId !== null) {
       this.emit(
@@ -372,6 +392,9 @@ export class SessionHost {
       return;
     }
     const acp = await this.ensureAcp(sessionId);
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
     const result = await acp.request('session/new', { cwd: this.options.home, mcpServers: [] });
     const harnessSessionId = stringField(result, 'sessionId');
     if (harnessSessionId === undefined) {
@@ -382,9 +405,19 @@ export class SessionHost {
     this.emit(this.event(sessionId, 'lifecycle', { state: 'started', harnessSessionId }));
   }
 
-  private async runSessionLoad(sessionId: string, harnessSessionId: string): Promise<void> {
+  private async runSessionLoad(
+    sessionId: string,
+    harnessSessionId: string,
+    commandId?: string,
+  ): Promise<void> {
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
     const state = this.sessionState(sessionId);
     const acp = await this.ensureAcp(sessionId);
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
     this.bindHarness(state, harnessSessionId);
     this.suppressed.add(harnessSessionId);
     try {
@@ -424,9 +457,18 @@ export class SessionHost {
     harnessSessionId: string | undefined,
     commandId: string,
   ): Promise<void> {
+    if (this.droppedByRevoke(state.sessionId, commandId)) {
+      return;
+    }
     const acp = await this.ensureAcp(state.sessionId);
+    if (this.droppedByRevoke(state.sessionId, commandId)) {
+      return;
+    }
     if (state.harnessSessionId === null && harnessSessionId !== undefined) {
-      await this.runSessionLoad(state.sessionId, harnessSessionId);
+      await this.runSessionLoad(state.sessionId, harnessSessionId, commandId);
+    }
+    if (this.droppedByRevoke(state.sessionId, commandId)) {
+      return;
     }
     if (state.harnessSessionId === null) {
       this.emitStatus(state.sessionId, 'error', 'session_not_loaded', commandId);

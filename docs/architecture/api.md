@@ -429,18 +429,20 @@ Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 
 The session layer's console half (ADR-016 § D7): eight routes under
 `/api/agents/:id` — the REST surface for sessions, stored events and the
-live event stream. Every route resolves
-the agent through `loadAgentForUser(req, id, { requireOwner: false })`
-first (invariant 8), so the access matrix is the agent one: owner,
+live event stream. Every route resolves the agent through
+`loadAgentForUser` first (invariant 8): the seven list/read/create/write
+routes with `{ requireOwner: false }`, the delete with
+`{ requireOwner: true }`. The access matrix is the agent one: owner,
 shared user and shared group may list, read content, create and write;
 an administrator who is **not** the owner sees metadata only (the list
 and each `SessionSummary`, with `title: ''`) and every content or write
-route answers `403 admin_metadata_only`. An admin who owns the agent is `role:
-'owner'` and follows the owner column. A stranger, an unknown or
-malformed agent id and an unauthenticated call are the gate's own `404
-agent_not_found` / `401 unauthenticated`; after the gate, a malformed,
-unknown or another agent's session id is one `404 session_not_found`
-body — never "exists but not yours".
+route answers `403 admin_metadata_only`; the delete is owner-only (a
+shared principal gets `403 agent_owner_required`). An admin who owns the
+agent is `role: 'owner'` and follows the owner column. A stranger, an
+unknown or malformed agent id and an unauthenticated call are the gate's
+own `404 agent_not_found` / `401 unauthenticated`; after the gate, a
+malformed, unknown or another agent's session id is one `404
+session_not_found` body — never "exists but not yours".
 
 `SessionSummary` is `{ id, agentId, title, state: 'active' | 'ended',
 createdBy, createdAt, lastEventAt, lastSeq }`. `lastSeq` is the highest
@@ -510,7 +512,13 @@ on the in-process bus before the `202` reaches the caller.
 
 Cancel (`POST …/cancel`): the same `404`/`409` legs as message
 (`409 session_ended`, `409 agent_not_running`, `502
-agent_runtime_failed`); queues one `cancel` command.
+agent_runtime_failed`); queues one `cancel` command. The state re-check and
+the outbox insert share one transaction under the session row lock, so an
+expiry tick or the owner's DELETE that commits while the request is in
+flight answers the family's `409 session_ended` / `404 session_not_found`
+and queues nothing — a cancel can neither recreate a queued command after
+expiry (the retained row keeps the FK satisfied) nor turn an owner delete
+into a 500.
 
 Delete (`DELETE …/sessions/:sid`): owner-only and unconditional — the
 owner may delete any of the agent's sessions, any state, including one
@@ -533,19 +541,31 @@ session's unacknowledged journal events and never replays them — no
 reconnect/replay loop, and the agent's other sessions stay live. A host
 event for a session whose row is gone (a delete that raced a channel-down
 host) is answered with the same per-session `revoked` frame (`reason:
-'session_not_found'`), never stored or acked; only a `hello` naming another
-agent closes `4413`. A message whose append races the delete answers the
-family's `404 session_not_found` (the append's row lock matches no row).
+'session_not_found'`), never stored or acked; a host event for a session
+whose content retention already deleted (the row and `next_seq` stay) is
+answered the per-session `revoked` frame (`reason: 'session_deleted'`), so
+the host drops its unacknowledged journal lines instead of replaying them on
+every reconnect. Only a `hello` naming another agent closes `4413`. An SSE
+stream whose lookup saw the row but whose registration loses the race to the
+delete is closed with the same final `revoked` frame: `open` re-checks the
+row after registering, and `closeSession` catches every commit after that.
+A message whose append races the delete answers the family's `404
+session_not_found` (the append's row lock matches no row).
 No `cancel` command is queued: the outbox rows cascade.
 
-**Chat load behaviour.** The chat has no session id in the URL and does not
-persist a selection: a load opens the newest *created* session. A reload
-while a turn runs in an older selected session therefore opens the newest
-one instead; the earlier turn stays selectable in the sidebar and its stored
-history is intact. The sidebar merges a list snapshot taken before a
-create/delete with the local state, so an overlapping request can neither
-hide a just-created row nor resurrect a deleted one. This is the documented
-newest/no-persistence decision, not a resume guarantee.
+**Chat load behaviour.** The chat keeps the selected session in the agent
+page's query string as `?session=<id>` — ids only, never a title or message
+text. Selecting a row (or creating a session) rewrites the parameter with
+`replace`; deleting the active session removes it; a mount reads it back, so
+a reload keeps the conversation being read. A link without the parameter
+opens the newest *created* session, and an id that is not one of this agent's
+sessions (deleted elsewhere, another agent's link) falls back to the newest
+and rewrites the parameter. The sidebar merges a list snapshot taken before a
+create/delete with the local state newest-first by `createdAt`, so an
+overlapping request can neither hide a just-created row, reorder two creates,
+nor resurrect a deleted one. The stream resume itself is
+`useSessionStream`'s stored-backlog + `Last-Event-ID` path, not a URL
+guarantee about a turn already running elsewhere.
 
 Permission decision (`POST …/permissions/:requestId`): the body
 `{ decision }` is required and is one of `allow_once`, `allow_session` or

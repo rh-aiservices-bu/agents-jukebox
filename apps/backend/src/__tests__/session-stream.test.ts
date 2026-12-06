@@ -633,6 +633,38 @@ describe('#355 session stream', () => {
     }
   });
 
+  it('a delete committed between the route lookup and stream registration is closed by the re-check (#362 acceptance fix)', async () => {
+    const f = await createStreamFixture({ streamLimits: { maxPerAgent: 1, maxPerUser: 8 } });
+    try {
+      const session = await createSession(f.memory, f.agentA.id);
+      const original = f.memory.api.get.bind(f.memory.api);
+      let calls = 0;
+      f.memory.api.get = async (agentId, sessionId) => {
+        calls += 1;
+        if (calls === 2) {
+          // The owner DELETE committed after the route's lookup and before
+          // this stream registered: `closeSession` already ran and missed it.
+          f.memory.rows.delete(session.id);
+          return undefined;
+        }
+        return original(agentId, sessionId);
+      };
+      const conn = await openSse(streamUrl(f.base, f.agentA.id, session.id), f.cookieFor(OWNER));
+      await conn.waitFor((frames) => frames.some((frame) => /^event: revoked$/m.test(frame)));
+      const frame = conn.frames.find((candidate) => /^event: revoked$/m.test(candidate));
+      expect(frame).toContain(`"sessionId":"${session.id}"`);
+      expect(frame).toContain('"reason":"revoked"');
+      await conn.ended;
+
+      // The leaked entry would still hold the only per-agent slot (429).
+      const other = await createSession(f.memory, f.agentA.id);
+      const reopened = await openSse(streamUrl(f.base, f.agentA.id, other.id), f.cookieFor(OWNER));
+      reopened.close();
+    } finally {
+      await f.close();
+    }
+  });
+
   it('shutdown closes every open stream with reason shutdown and lets app.close() resolve', async () => {
     const f = await createStreamFixture();
     try {
@@ -833,6 +865,35 @@ describe('#355 session stream teardown bounds (unit)', () => {
     await expect(streams.open(openInput(fakeReply(rawC)))).resolves.toEqual({ ok: true });
     streams.closeAll('shutdown');
     expect(rawC.writableEnded).toBe(true);
+  });
+
+  it('a session that vanished before registration is closed by the existence re-check (#362 acceptance fix)', async () => {
+    let first = true;
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus: createSessionBus(),
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+      sessionExists: async () => {
+        if (first) {
+          first = false;
+          return false;
+        }
+        return true;
+      },
+    });
+    const raw = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(raw)))).resolves.toEqual({ ok: true });
+    expect(raw.writableEnded).toBe(true);
+    const frames = raw.write.mock.calls.map(([frame]) => frame).join('\n');
+    expect(frames).toContain('event: revoked');
+    expect(frames).toContain('"reason":"revoked"');
+
+    // maxPerAgent is 1: a leaked entry would answer 429 here.
+    const reopened = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(reopened)))).resolves.toEqual({ ok: true });
+    expect(reopened.writableEnded).toBe(false);
+    streams.closeAll('shutdown');
   });
 
   it('a hijack failure destroys the reply and releases the admission slot', async () => {

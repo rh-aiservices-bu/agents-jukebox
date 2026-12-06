@@ -1,6 +1,7 @@
 import type { NetworkRequestsResponse, SessionSummary } from '@agents-jukebox/shared';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { StrictMode } from 'react';
+import { type ReactElement, StrictMode } from 'react';
+import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ADMIN_METADATA_ONLY_MESSAGE,
@@ -84,7 +85,38 @@ function deferred<T>(): Deferred<T> {
 }
 
 function renderSession(streams: FakeStreams) {
-  return render(<Chat agentId={AGENT_ID} sessionId={SESSION_ID} streamFactory={streams.factory} />);
+  return renderChat(
+    <Chat agentId={AGENT_ID} sessionId={SESSION_ID} streamFactory={streams.factory} />,
+  );
+}
+
+function ChatLocationProbe(): ReactElement {
+  const location = useLocation();
+  return (
+    <output data-testid="chat-location">
+      {location.pathname}
+      {location.search}
+    </output>
+  );
+}
+
+/** `Chat` keeps the selected session in the URL, so every render needs a
+ *  router; `route` seeds a reload/deep link. */
+function chatTree(ui: ReactElement, route = `/agents/${AGENT_ID}`): ReactElement {
+  return (
+    <MemoryRouter initialEntries={[route]}>
+      {ui}
+      <ChatLocationProbe />
+    </MemoryRouter>
+  );
+}
+
+function renderChat(ui: ReactElement, route?: string) {
+  return render(chatTree(ui, route));
+}
+
+function chatLocation(): string {
+  return screen.getByTestId('chat-location').textContent ?? '';
 }
 
 async function openStream(streams: FakeStreams): Promise<void> {
@@ -108,7 +140,7 @@ describe('Chat', () => {
   it('creates a session from the empty state and then streams it', async () => {
     const mock = stubApi(handlers());
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
     expect(screen.getByText('Start a conversation')).toBeInTheDocument();
     expect(screen.getByText('Create a session to talk to this agent.')).toBeInTheDocument();
@@ -118,6 +150,8 @@ describe('Chat', () => {
     await openStream(streams);
     expect(screen.getByRole('heading', { name: 'Conversation' })).toBeInTheDocument();
     expect(mock).toHaveBeenCalledWith(SESSIONS_PATH, expect.objectContaining({ method: 'POST' }));
+    // #362 — the created session is the URL's selection (a reload keeps it).
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=${SESSION_ID}`));
   });
 
   it('shows the connecting skeleton until the backlog answers', async () => {
@@ -496,13 +530,13 @@ describe('Chat', () => {
       handlers({ 'POST /api/agents/b/sessions': { status: 201, body: summaryB } }),
     );
     const streams = fakeStreams();
-    const { rerender } = render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    const { rerender } = renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
     await openStream(streams);
     expect(screen.getByRole('heading', { name: 'Conversation' })).toBeInTheDocument();
 
-    rerender(<Chat agentId="b" streamFactory={streams.factory} />);
+    rerender(chatTree(<Chat agentId="b" streamFactory={streams.factory} />));
     expect(screen.getByText('Start a conversation')).toBeInTheDocument();
     // The old conversation unmounted (its stream closed) and B never paired
     // its agent id with A's session id.
@@ -544,11 +578,11 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    const { rerender } = render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    const { rerender } = renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
-    rerender(<Chat agentId="b" streamFactory={streams.factory} />);
-    rerender(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    rerender(chatTree(<Chat agentId="b" streamFactory={streams.factory} />));
+    rerender(chatTree(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />));
     fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
 
     await act(async () => {
@@ -614,7 +648,7 @@ describe('Chat', () => {
   it('opens exactly one stream under StrictMode', async () => {
     stubApi(handlers());
     const streams = fakeStreams();
-    render(
+    renderChat(
       <StrictMode>
         <Chat agentId={AGENT_ID} sessionId={SESSION_ID} streamFactory={streams.factory} />
       </StrictMode>,
@@ -636,12 +670,15 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
     expect(await screen.findByText('Newest topic')).toBeInTheDocument();
     expect(screen.getByText('Older topic')).toBeInTheDocument();
     await waitFor(() => expect(streams.current()).toBeDefined());
     expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`);
+    // #362 — the auto-opened selection is the URL's, so the next reload
+    // returns to this conversation.
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`));
     expect(
       mock.mock.calls.some(([input]) => String(input) === `${SESSIONS_PATH}/s2/events?limit=500`),
     ).toBe(true);
@@ -667,7 +704,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
 
     fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
@@ -677,6 +714,64 @@ describe('Chat', () => {
     expect(
       mock.mock.calls.some(([input]) => String(input) === `${SESSIONS_PATH}/s1/events?limit=500`),
     ).toBe(true);
+    // #362 — the chosen session id (and only the id) is now in the URL.
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`));
+  });
+
+  it('a reload restores the selected session from the URL instead of the newest (#362 acceptance fix)', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+
+    // The URL selection is used before (and instead of) the newest row; a
+    // reload therefore keeps the conversation the user was reading.
+    await waitFor(() => expect(streams.current()).toBeDefined());
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
+    expect(
+      mock.mock.calls.some(([input]) => String(input) === `${SESSIONS_PATH}/s1/events?limit=500`),
+    ).toBe(true);
+    expect(streams.sources).toHaveLength(1);
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
+  });
+
+  it('a URL session id that this agent does not have falls back to the newest (#362 acceptance fix)', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=ghost`,
+    );
+
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    // The dead id is replaced (ids only), so the next reload is not broken.
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`));
   });
 
   it('new session is created, selected and its title refreshes after the first send', async () => {
@@ -713,7 +808,7 @@ describe('Chat', () => {
       return base(input, init);
     });
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
 
     fireEvent.click(screen.getByRole('button', { name: 'New session' }));
@@ -759,7 +854,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
     await openStream(streams);
 
     expect(await screen.findByText('This session has ended.')).toBeInTheDocument();
@@ -828,7 +923,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
     // New is available during the initial load; the create commits while the
     // first list GET is still parked on its pre-create snapshot.
@@ -852,6 +947,73 @@ describe('Chat', () => {
     expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sNew/stream`);
   });
 
+  it('two creates that land before one list snapshot stay newest-first (#362 acceptance fix)', async () => {
+    const existing: SessionSummary = {
+      ...SESSION,
+      id: 's1',
+      title: 'Existing topic',
+      createdAt: '2026-12-05T00:00:00.000Z',
+    };
+    const first: SessionSummary = {
+      ...SESSION,
+      id: 'sFirst',
+      title: 'First topic',
+      createdAt: '2026-12-05T00:00:01.000Z',
+    };
+    const second: SessionSummary = {
+      ...SESSION,
+      id: 'sSecond',
+      title: 'Second topic',
+      createdAt: '2026-12-05T00:00:02.000Z',
+    };
+    const list = deferred<Response>();
+    let posts = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          return list.promise;
+        }
+        if (method === 'POST' && path === SESSIONS_PATH) {
+          posts += 1;
+          return Promise.resolve(jsonResponse(201, posts === 1 ? first : second));
+        }
+        if (method === 'GET' && path.endsWith('/events?limit=500')) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sFirst/stream`));
+    fireEvent.click(screen.getByRole('button', { name: 'New session' }));
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sSecond/stream`));
+
+    await act(async () => {
+      list.resolve(jsonResponse(200, { sessions: [existing] }));
+    });
+
+    // Both created rows survive the stale snapshot in creation order: the
+    // second create is newest and stays selected.
+    expect(screen.getAllByText(/topic$/).map((element) => element.textContent)).toEqual([
+      'Second topic',
+      'First topic',
+      'Existing topic',
+    ]);
+    const current = screen
+      .getAllByRole('button')
+      .find((button) => button.getAttribute('aria-current') === 'page');
+    expect(current?.textContent).toContain('Second topic');
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sSecond/stream`);
+  });
+
   it('renders the Delete action only for the agent owner (#362)', async () => {
     const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
     stubApi(
@@ -864,12 +1026,12 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    const { rerender } = render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    const { rerender } = renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
     // Shared users and non-owner admins get no control the backend refuses.
     expect(screen.queryByRole('button', { name: 'Delete session Existing topic' })).toBeNull();
 
-    rerender(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    rerender(chatTree(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />));
     expect(
       screen.getByRole('button', { name: 'Delete session Existing topic' }),
     ).toBeInTheDocument();
@@ -888,7 +1050,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
     act(() => streams.current()?.open());
 
@@ -931,7 +1093,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
     act(() => streams.current()?.open());
 
@@ -969,7 +1131,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
@@ -977,6 +1139,8 @@ describe('Chat', () => {
 
     await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
     expect(screen.queryByText('Only the agent owner can do this.')).toBeNull();
+    // The deleted session must not stay the URL's selection.
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}`));
   });
 
   it('a refused DELETE keeps the row and shows the mapped copy', async () => {
@@ -995,7 +1159,7 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
@@ -1031,7 +1195,7 @@ describe('Chat', () => {
       return base(input, init);
     });
     const streams = fakeStreams();
-    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
     expect(await screen.findByText('list failed')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));

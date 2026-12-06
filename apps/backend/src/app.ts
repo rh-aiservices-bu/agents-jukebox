@@ -401,23 +401,29 @@ export async function registerRoutes(
   // (#353's channel publishes into it) and the live-channel registry the
   // message route flushes through. The stream set exists only when the
   // agent API can authorize callers; both test seams are optional.
+  const sessionApi = options?.sessions?.api;
+  const sessionsOptions = options?.sessions;
   const sessionBus: SessionBus | undefined =
-    options?.sessions?.api === undefined ? undefined : (options.sessions.bus ?? createSessionBus());
+    sessionApi === undefined ? undefined : (sessionsOptions?.bus ?? createSessionBus());
   const channelRegistry: ChannelRegistry | undefined =
-    options?.sessions === undefined
+    sessionsOptions === undefined
       ? undefined
-      : (options.sessions.registry ?? createChannelRegistry());
+      : (sessionsOptions.registry ?? createChannelRegistry());
   const sessionStreams: SessionStreams | undefined =
-    options?.agents !== undefined && options.sessions?.api !== undefined && sessionBus !== undefined
+    options?.agents !== undefined && sessionApi !== undefined && sessionBus !== undefined
       ? createSessionStreams({
-          listEvents: options.sessions.api.listEvents,
+          listEvents: sessionApi.listEvents,
+          // #362 — the route's lookup and the stream registration are not
+          // atomic; the re-check closes the delete-in-between window.
+          sessionExists: async (agentId, sessionId) =>
+            (await sessionApi.get(agentId, sessionId)) !== undefined,
           bus: sessionBus,
           revocation,
-          limits: options.sessions.streamLimits ?? {
+          limits: sessionsOptions?.streamLimits ?? {
             maxPerAgent: SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
             maxPerUser: SESSION_MAX_STREAMS_PER_USER_DEFAULT,
           },
-          heartbeatMs: options.sessions.streamHeartbeatMs,
+          heartbeatMs: sessionsOptions?.streamHeartbeatMs,
           log: app.log,
         })
       : undefined;

@@ -13,8 +13,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - feat(chat): session list, history switcher and content retention (#362,
   M24) — the Chat view gains a session sidebar listing the agent's sessions
   newest-first with an "Untitled session" fallback, an "Ended" label and the
-  last activity, plus a New session control; a page without a session id
-  opens the newest session, and selecting another switches the conversation.
+  last activity, plus a New session control; the selected session's id rides
+  the URL (`?session=<id>`, ids only), so selecting another switches the
+  conversation and a reload keeps it, while a link without the parameter
+  opens the newest session (an id that is not the agent's falls back to the
+  newest and rewrites the parameter).
   An untitled session takes its title from its first accepted user message
   (whitespace-collapsed, first 200 code points) in the same transaction, and
   the sidebar refreshes once after that send so the title appears without a
@@ -34,11 +37,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   streams for it get the `revoked` frame. The channel also sends the host a
   per-session `revoked` frame, so it drops that session's unacknowledged
   events and never replays them; a late event for a session whose row is
-  gone answers the same frame instead of closing the channel, keeping the
-  agent's other sessions live. Only the owner sees the Delete control. The
-  sidebar merges a stale list
-  snapshot so a new session's row cannot vanish and a deleted row cannot
-  come back.
+  gone or whose content retention already deleted answers the same frame
+  (reason `session_not_found` / `session_deleted`) instead of closing the
+  channel, keeping the agent's other sessions live. A cancel re-checks the
+  session under its row lock with the outbox insert, so an expiry or owner
+  delete that wins the race answers `409 session_ended` / `404
+  session_not_found` and queues nothing. Only the owner sees the Delete
+  control. The sidebar merges a stale list
+  snapshot newest-first, so a new session's row cannot vanish, two creates
+  cannot flip order, and a deleted row cannot come back.
 
 - chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
   session host built from milestone `45b6cf2f` is pinned

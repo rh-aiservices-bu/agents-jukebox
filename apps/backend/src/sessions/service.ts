@@ -35,7 +35,10 @@ import {
   SessionEndedError,
   SessionNotFoundError,
 } from '../db/stores/session-event-store.js';
-import type { EnqueueOutboxInput, OutboxRow } from '../db/stores/session-outbox-store.js';
+import type {
+  EnqueueOutboxForActiveSessionResult,
+  EnqueueOutboxInput,
+} from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { SessionBus } from './bus.js';
 import type { ChannelRegistry } from './registry.js';
@@ -179,7 +182,13 @@ export interface SessionApiStores {
     options?: AppendSessionOptions,
   ): Promise<AppendSessionEventResult>;
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
-  enqueueOutbox(input: EnqueueOutboxInput): Promise<OutboxRow>;
+  /** #362 — the cancel path's guarded write: the session state re-check and
+   *  the insert share one transaction under the session row lock, so an
+   *  expiry/owner delete that commits first answers ended/not_found and
+   *  never leaves a queued command behind. */
+  enqueueOutboxForActiveSession(
+    input: EnqueueOutboxInput,
+  ): Promise<EnqueueOutboxForActiveSessionResult>;
   /** Owner delete (#362): true when the agent-scoped row was deleted. */
   remove(agentId: string, sessionId: string): Promise<boolean>;
 }
@@ -403,8 +412,20 @@ export function createSessionService(deps: {
         payload: { kind: 'cancel', sessionId: input.sessionId },
         createdBy: input.createdBy,
       } satisfies EnqueueOutboxInput;
-      const row = await stores.enqueueOutbox(outbox);
-      flushCommand(input.agent.id, row);
+      // #362 — the state above is the fast path only: an expiry tick or the
+      // owner's DELETE can commit while the status read is in flight. The
+      // guarded write re-checks `state`/`content_deleted_at` under the
+      // session row lock and inserts in the same transaction, so the cancel
+      // can neither recreate a queued command after expiry nor 500 on the
+      // outbox FK after a delete: it answers the family's 409/404 and writes
+      // nothing.
+      const queued = await stores.enqueueOutboxForActiveSession(outbox);
+      if (!queued.ok) {
+        return queued.reason === 'not_found'
+          ? failure(404, SESSION_NOT_FOUND)
+          : failure(409, SESSION_ENDED);
+      }
+      flushCommand(input.agent.id, queued.row);
       return { ok: true, value: { sessionId: input.sessionId } };
     },
 

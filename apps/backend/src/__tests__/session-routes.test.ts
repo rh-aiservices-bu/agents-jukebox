@@ -1009,6 +1009,69 @@ describe('#355 session API authorization', () => {
     }
   });
 
+  it('a cancel racing expiry answers 409 session_ended and queues nothing (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextOutbox(release.promise);
+      const pending = owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/cancel'),
+      });
+      // The route's read and status check already passed; the guarded write
+      // is parked at the point where the SQL re-checks the row under its lock.
+      await f.memory.outboxStarted;
+      const row = f.memory.rows.get(sessionId);
+      if (row !== undefined) {
+        row.state = 'ended';
+        row.contentDeletedAt = new Date().toISOString();
+      }
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(409);
+      expectError(res.json(), 'session_ended');
+      // No queued command survives the expiry and no audit line is written
+      // for the refused cancel.
+      expect(f.memory.outbox.filter((row) => row.kind === 'cancel')).toEqual([]);
+      expect(
+        f.logs.lines().filter((line) => line.msg === 'audit' && line.event === 'session.cancel'),
+      ).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a cancel racing the owner delete answers 404 session_not_found, not 500 (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextOutbox(release.promise);
+      const pending = owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/cancel'),
+      });
+      await f.memory.outboxStarted;
+      // The owner's DELETE commits while the cancel is parked: the guarded
+      // insert finds no row instead of failing the outbox FK with a 500.
+      await expect(f.memory.api.remove(f.agentA.id, sessionId)).resolves.toBe(true);
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(404);
+      expectError(res.json(), 'session_not_found');
+      expect(f.memory.outbox.filter((row) => row.kind === 'cancel')).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
   it('message validation: empty/non-string/missing/oversized 400, the exact bound passes', async () => {
     const f = await createRouteFixture();
     try {

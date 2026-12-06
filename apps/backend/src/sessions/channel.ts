@@ -8,9 +8,10 @@
 // The handler owns one frame pipeline per channel: hello (5 s) → resume acks
 // + outbox flush → events (stored, acked) / command_ack. A second valid
 // channel replaces the first (4414). A foreign agent `hello` closes 4413; an
-// event for a session this agent does not have (deleted, or another agent's)
-// answers a per-session `revoked` frame and is never stored, acked or
-// published — the channel stays open for the agent's other sessions (#362).
+// event for a session this agent does not have (deleted, another agent's) or
+// whose content retention already deleted answers a per-session `revoked`
+// frame and is never stored, acked or published — the channel stays open for
+// the agent's other sessions (#362).
 // Frames above the protocol cap close 4411; the token bucket closes 4412.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -355,17 +356,25 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     };
 
     // #362 — a session whose row is gone (owner delete, or an id that never
-    // belonged to this agent) is terminal per session: tell the host to drop
-    // its unacknowledged events instead of closing the whole channel, so a
-    // delete that raced a disconnect cannot turn into a reconnect/replay
-    // loop and the agent's other sessions stay live. Nothing is stored,
-    // acked or published; ids only (invariant 9).
+    // belonged to this agent) or whose content retention already deleted is
+    // terminal per session: tell the host to drop its unacknowledged events
+    // instead of closing the whole channel, so a delete/expiry that raced a
+    // disconnect cannot turn into a reconnect/replay loop and the agent's
+    // other sessions stay live. Nothing is stored, acked or published; ids
+    // only (invariant 9).
+    const revokeSession = (
+      sessionId: string,
+      reason: 'session_deleted' | 'session_not_found',
+      log: { code: string; message: string },
+    ): void => {
+      send(ws, { type: 'revoked', sessionId, reason });
+      deps.log.warn({ agentId, sessionId, code: log.code }, log.message);
+    };
     const revokeMissing = (sessionId: string): void => {
-      send(ws, { type: 'revoked', sessionId, reason: 'session_not_found' });
-      deps.log.warn(
-        { agentId, sessionId, code: 'session_not_found' },
-        'session event refused: session not found',
-      );
+      revokeSession(sessionId, 'session_not_found', {
+        code: 'session_not_found',
+        message: 'session event refused: session not found',
+      });
     };
 
     const onEvent = async (draft: SessionEventDraft): Promise<void> => {
@@ -384,14 +393,17 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       } catch (err) {
         if (err instanceof SessionContentDeletedError) {
           // #362 — a late host event (a replay after reconnect) for a session
-          // whose content retention deleted. Nothing is stored, acked or
-          // published, and the channel stays open for every other session
-          // (an uncaught throw would close it 1011). Ids only: never the
-          // payload (invariant 9).
-          deps.log.warn(
-            { agentId, sessionId: draft.sessionId, code: 'content_deleted' },
-            'session event refused: content deleted',
-          );
+          // whose content retention deleted. The row and its next_seq stay
+          // (that is what keeps a stale resume cursor safe), so the per-session
+          // `revoked` frame is what makes the host drop its unacknowledged
+          // journal lines: without it one event per reconnect would replay
+          // forever. Nothing is stored, acked or published, and the channel
+          // stays open for every other session. Ids only: never the payload
+          // (invariant 9).
+          revokeSession(draft.sessionId, 'session_deleted', {
+            code: 'content_deleted',
+            message: 'session event refused: content deleted',
+          });
           return;
         }
         if (err instanceof SessionNotFoundError) {

@@ -15,6 +15,7 @@ import {
   deleteSession,
   deleteSessionContent,
   enqueueOutbox,
+  enqueueOutboxForActiveSession,
   expireDuePermissionRequests,
   getSessionForAgent,
   insertPermissionRequest,
@@ -606,6 +607,43 @@ describeWithDatabase('session stores (integration, #351)', () => {
 
       await pool.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
       expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+    });
+  });
+
+  it('enqueueOutboxForActiveSession writes only for an active row and refuses ended/content-deleted/absent sessions (#362 acceptance fix)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      const input = {
+        agentId,
+        sessionId,
+        kind: 'cancel' as const,
+        payload: { kind: 'cancel' as const, sessionId },
+        createdBy: 'alice',
+      };
+      const queued = await enqueueOutboxForActiveSession(pool, input);
+      expect(queued.ok).toBe(true);
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.kind)).toEqual([
+        'cancel',
+      ]);
+
+      // Retention commits first: the row stays (FK intact) but is terminal.
+      await pool.query(
+        "UPDATE sessions SET state = 'ended', content_deleted_at = now() WHERE id = $1",
+        [sessionId],
+      );
+      await expect(enqueueOutboxForActiveSession(pool, input)).resolves.toEqual({
+        ok: false,
+        reason: 'ended',
+      });
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.kind)).toEqual([
+        'cancel',
+      ]);
+
+      // The owner DELETE commits first: no row to attach the command to.
+      await expect(deleteSession(pool, agentId, sessionId)).resolves.toBe(true);
+      await expect(enqueueOutboxForActiveSession(pool, input)).resolves.toEqual({
+        ok: false,
+        reason: 'not_found',
+      });
     });
   });
 

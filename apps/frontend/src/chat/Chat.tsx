@@ -5,9 +5,11 @@
  * (stream, draft, notices) resets when the session changes (#362 reuses
  * this). `ConversationView` streams a session, folds the events into
  * messages/tool/permission items, sends and cancels turns, and renders the
- * empty, connecting, waking and error states. No message text enters storage,
- * the URL, or a log; agent output is untrusted and rendered as sanitised
- * Markdown (`Message`).
+ * empty, connecting, waking and error states. The selected session's id
+ * rides the agent page's query string (`?session=<id>`), so a reload keeps
+ * the conversation; ids only — no title or message text ever enters the URL.
+ * No message text enters storage, the URL, or a log; agent output is
+ * untrusted and rendered as sanitised Markdown (`Message`).
  */
 import type { SessionStatusEvent, SessionSummary } from '@agents-jukebox/shared';
 import {
@@ -26,6 +28,7 @@ import {
   Title,
 } from '@patternfly/react-core';
 import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 import {
@@ -106,6 +109,26 @@ export interface ChatProps {
   /** Owner-only session Delete control (#362). Defaults off: the backend is
    *  the gate, the UI never offers an action the caller cannot perform. */
   canDelete?: boolean;
+}
+
+/** #362 — the selected session rides the URL as an id only. A reload (or a
+ *  tab switch that unmounts this component) restores the conversation; a
+ *  link without the parameter falls back to the newest session. */
+const SESSION_QUERY_PARAM = 'session';
+/** Ids only: the value becomes an API path segment, so anything outside this
+ *  shape is ignored instead of being echoed to the session API. */
+const SESSION_QUERY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The API's newest-first order, applied to the local create/merge paths so
+ *  two creates that resolve before one list snapshot keep it too. `createdAt`
+ *  is the creation time; the id is the deterministic tie-break. */
+function newestFirst(sessions: readonly SessionSummary[]): SessionSummary[] {
+  return [...sessions].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) {
+      return a.createdAt < b.createdAt ? 1 : -1;
+    }
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+  });
 }
 
 interface ConversationViewProps {
@@ -314,9 +337,57 @@ export function Chat({
   // Bumped by Retry and by the first accepted message; a plain refresh keeps
   // the rendered list (no skeleton flash).
   const [listVersion, setListVersion] = useState(0);
+  // #362 — the selected session id in the URL is the persistence layer for
+  // "which session": a reload (or a Chat-tab remount) restores it. The refs
+  // keep the URL writer and the list effect independent of the location
+  // object, so writing a selection never refetches the list.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
+  const rawSessionParam = searchParams.get(SESSION_QUERY_PARAM);
+  const restoredSessionId =
+    rawSessionParam !== null && SESSION_QUERY_PATTERN.test(rawSessionParam)
+      ? rawSessionParam
+      : undefined;
+  const restoredSessionIdRef = useRef(restoredSessionId);
+  restoredSessionIdRef.current = restoredSessionId;
+  // #362 — a navigation to another agent can carry the previous agent's
+  // `?session=` (the search string survives a link or a remount): that id is
+  // not a deep link for the new agent. A parameter that changed together
+  // with the agent id is a real deep link and is restored.
+  const previousRenderAgentRef = useRef(agentId);
+  const previousRenderParamRef = useRef(restoredSessionId);
+  const carriedSessionParamRef = useRef(false);
+  carriedSessionParamRef.current =
+    previousRenderAgentRef.current !== agentId &&
+    restoredSessionId !== undefined &&
+    restoredSessionId === previousRenderParamRef.current;
+  previousRenderAgentRef.current = agentId;
+  previousRenderParamRef.current = restoredSessionId;
+  const writeSessionParamRef = useRef<(id: string | undefined) => void>(() => undefined);
+  writeSessionParamRef.current = (id) => {
+    const current = searchParamsRef.current;
+    const raw = current.get(SESSION_QUERY_PARAM);
+    if (id === undefined ? raw === null : raw === id) {
+      return;
+    }
+    const next = new URLSearchParams(current);
+    if (id === undefined) {
+      next.delete(SESSION_QUERY_PARAM);
+    } else {
+      next.set(SESSION_QUERY_PARAM, id);
+    }
+    setSearchParamsRef.current(next, { replace: true });
+  };
   // The session the user chose from the list, tagged with its agent (the
-  // `created` shape and the same cross-agent guard).
-  const [selected, setSelected] = useState<CreatedSession | undefined>(undefined);
+  // `created` shape and the same cross-agent guard). A URL id is the initial
+  // choice; the list confirms it and falls back to the newest when it is
+  // gone (see the list effect).
+  const [selected, setSelected] = useState<CreatedSession | undefined>(() =>
+    restoredSessionId === undefined ? undefined : { agentId, sessionId: restoredSessionId },
+  );
   // #362 — the delete path: which row's DELETE is in flight and its mapped
   // failure copy (rendered above the sidebar, never replacing the row).
   const [deletingId, setDeletingId] = useState<string | undefined>(undefined);
@@ -343,7 +414,12 @@ export function Chat({
   // The newest session is auto-opened once, and only while the user has not
   // chosen a session themselves.
   const autoSelectedRef = useRef(false);
-  const chosenRef = useRef(false);
+  const chosenRef = useRef(restoredSessionId !== undefined);
+  // #362 — the URL-restored selection awaiting the list's confirmation: an
+  // id that is not one of this agent's sessions falls back to the newest.
+  const restoredRef = useRef<CreatedSession | undefined>(
+    restoredSessionId === undefined ? undefined : { agentId, sessionId: restoredSessionId },
+  );
   // Sessions already refreshed after a successful send: one list refresh per
   // session per page load is enough to show the backend-written title.
   const titledRef = useRef(new Set<string>());
@@ -357,7 +433,13 @@ export function Chat({
     createRequestRef.current += 1;
     listRequestRef.current += 1;
     setCreated(undefined);
-    setSelected(undefined);
+    const carried = carriedSessionParamRef.current;
+    const restored = carried ? undefined : restoredSessionIdRef.current;
+    if (carried) {
+      writeSessionParamRef.current(undefined);
+    }
+    setSelected(restored === undefined ? undefined : { agentId, sessionId: restored });
+    restoredRef.current = restored === undefined ? undefined : { agentId, sessionId: restored };
     setCreating(false);
     setCreateError(null);
     setSessions([]);
@@ -369,14 +451,16 @@ export function Chat({
     deletedIdsRef.current.clear();
     deleteRequestRef.current += 1;
     autoSelectedRef.current = false;
-    chosenRef.current = false;
+    chosenRef.current = restored !== undefined;
     titledRef.current.clear();
   }, [agentId]);
 
-  // The session list, newest first (the route's order). A page without a
-  // session id opens the newest session once, so a reload lands on the same
-  // conversation; a create/select that starts before the list answers wins
-  // (`chosenRef`). A malformed body is a mapped list error, never a crash.
+  // The session list, newest first (the route's order). The URL's id is the
+  // initial selection (a reload keeps that conversation); a page without one
+  // opens the newest session once. A create/select that starts before the
+  // list answers wins (`chosenRef`), and a URL id that the list does not
+  // contain falls back to the newest. A malformed body is a mapped list
+  // error, never a crash.
   // biome-ignore lint/correctness/useExhaustiveDependencies: listVersion is the refresh trigger — the body never reads it; Retry and the first accepted message bump it.
   useEffect(() => {
     const forAgent = agentId;
@@ -400,13 +484,34 @@ export function Chat({
           .filter(
             (summary) => !serverIds.has(summary.id) && !deletedIdsRef.current.has(summary.id),
           );
-        const merged = [
+        const merged = newestFirst([
           ...missing,
           ...data.sessions.filter((session) => !deletedIdsRef.current.has(session.id)),
-        ];
+        ]);
         setSessions(merged);
         setListLoading(false);
         setListError(undefined);
+        const restored = restoredRef.current;
+        if (
+          restored !== undefined &&
+          restored.agentId === forAgent &&
+          !merged.some((session) => session.id === restored.sessionId)
+        ) {
+          // The URL id is not one of this agent's sessions (deleted
+          // elsewhere, another agent's link, or gone with expired content):
+          // fall back to the newest, as a load without an id does.
+          restoredRef.current = undefined;
+          const replacement = merged[0];
+          chosenRef.current = replacement !== undefined;
+          autoSelectedRef.current = true;
+          setSelected(
+            replacement === undefined
+              ? undefined
+              : { agentId: forAgent, sessionId: replacement.id },
+          );
+          writeSessionParamRef.current(replacement?.id);
+          return;
+        }
         const newest = merged[0];
         if (
           sessionId === undefined &&
@@ -416,6 +521,7 @@ export function Chat({
         ) {
           autoSelectedRef.current = true;
           setSelected({ agentId: forAgent, sessionId: newest.id });
+          writeSessionParamRef.current(newest.id);
         }
       } catch (err) {
         if (!isCurrent()) return;
@@ -436,8 +542,10 @@ export function Chat({
 
   const select = (id: string): void => {
     chosenRef.current = true;
+    restoredRef.current = undefined;
     setCreated(undefined);
     setSelected({ agentId, sessionId: id });
+    writeSessionParamRef.current(id);
   };
 
   const acceptMessage = (sessionIdFromView: string): void => {
@@ -459,13 +567,18 @@ export function Chat({
       if (createRequestRef.current === request && agentIdRef.current === forAgent) {
         setCreated({ agentId: forAgent, sessionId: summary.id });
         setSelected(undefined);
+        restoredRef.current = undefined;
         // Show the new session in the sidebar immediately (the list refresh
         // after the first send replaces this with the server's copy). The
         // stamp is the list request in flight at this moment: a snapshot
         // that started before it is merged with, not allowed to hide, this
-        // row (see the list effect).
-        localSessionsRef.current.push({ summary, listRequest: listRequestRef.current });
-        setSessions((previous) => [summary, ...previous.filter((s) => s.id !== summary.id)]);
+        // row (see the list effect). The local list is kept newest-first, so
+        // two creates that land before one snapshot never flip the order.
+        localSessionsRef.current.unshift({ summary, listRequest: listRequestRef.current });
+        setSessions((previous) =>
+          newestFirst([summary, ...previous.filter((session) => session.id !== summary.id)]),
+        );
+        writeSessionParamRef.current(summary.id);
       }
     } catch (err) {
       if (createRequestRef.current === request && agentIdRef.current === forAgent) {
@@ -514,6 +627,10 @@ export function Chat({
       setSelected((current) =>
         current?.agentId === forAgent && current.sessionId === id ? undefined : current,
       );
+      // The URL must not keep pointing at a row this page just deleted.
+      if (activeSessionId === id) {
+        writeSessionParamRef.current(undefined);
+      }
     }
     if (deleteRequestRef.current === request) {
       setDeletingId(undefined);

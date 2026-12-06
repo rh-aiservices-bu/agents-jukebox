@@ -67,6 +67,11 @@ export interface MemorySessions {
   deferNextAppend(wait: Promise<void>): void;
   /** Resolves when a deferred `appendEvent` reaches its gate. */
   appendStarted: Promise<void>;
+  /** The next guarded outbox write waits for this before its state re-check
+   *  (the cancel-vs-expiry/delete race tests). */
+  deferNextOutbox(wait: Promise<void>): void;
+  /** Resolves when a deferred guarded outbox write reaches its gate. */
+  outboxStarted: Promise<void>;
   /** The next `listEvents` waits for this before it returns (race tests). */
   deferNextListEvents(wait: Promise<void>): void;
   /** Resolves when the first backlog read begins. */
@@ -81,10 +86,13 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   const permissionRows = new Map<string, PermissionRequestRow>();
   let appendGate: Promise<void> | undefined;
   let listGate: Promise<void> | undefined;
+  let outboxGate: Promise<void> | undefined;
   const started = deferred<void>();
   let startedResolved = false;
   const appendStarted = deferred<void>();
   let appendStartedResolved = false;
+  const outboxStarted = deferred<void>();
+  let outboxStartedResolved = false;
 
   function buildOutbox(input: EnqueueOutboxInput): OutboxRow {
     const id = input.id ?? randomUUID();
@@ -381,10 +389,29 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     async listEvents(sessionId, afterSeq, limit) {
       return listEvents(sessionId, afterSeq, limit);
     },
-    async enqueueOutbox(input) {
-      const row = buildOutbox(input);
-      outbox.push(row);
-      return row;
+    async enqueueOutboxForActiveSession(input) {
+      const gate = outboxGate;
+      outboxGate = undefined;
+      if (gate !== undefined) {
+        if (!outboxStartedResolved) {
+          outboxStartedResolved = true;
+          outboxStarted.resolve();
+        }
+        await gate;
+      }
+      // The SQL transaction's `FOR UPDATE` re-read: the row the route's
+      // pre-check saw may have ended (retention) or been removed (owner
+      // DELETE) while the write was parked.
+      const row = rows.get(input.sessionId);
+      if (row === undefined || row.agentId !== input.agentId) {
+        return { ok: false, reason: 'not_found' as const };
+      }
+      if (row.state !== 'active' || row.contentDeletedAt !== null) {
+        return { ok: false, reason: 'ended' as const };
+      }
+      const outboxRow = buildOutbox(input);
+      outbox.push(outboxRow);
+      return { ok: true as const, row: outboxRow };
     },
     async remove(agentId, sessionId) {
       const row = rows.get(sessionId);
@@ -419,6 +446,10 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       appendGate = wait;
     },
     appendStarted: appendStarted.promise,
+    deferNextOutbox(wait) {
+      outboxGate = wait;
+    },
+    outboxStarted: outboxStarted.promise,
     deferNextListEvents(wait) {
       listGate = wait;
     },
