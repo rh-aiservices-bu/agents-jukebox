@@ -87,7 +87,8 @@ export interface SessionEventStore {
 }
 
 export interface SessionOutboxStore {
-  listUndelivered(agentId: string, limit: number): Promise<OutboxRow[]>;
+  /** Oldest first; `after` is the previous page's last row id (keyset). */
+  listUndelivered(agentId: string, limit: number, after?: string): Promise<OutboxRow[]>;
   markDelivered(agentId: string, id: string): Promise<boolean>;
 }
 
@@ -322,23 +323,37 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     // #375 — the ordered outbox drain. The socket registered before this ran
     // is replay-pending: the registry refuses command sends and records a
     // nudge instead, so a prompt committed mid-drain cannot overtake the
-    // backlog. Each pass re-lists oldest-first and skips ids already sent (a
-    // row stays undelivered until its `command_ack`); the nudge loop closes
-    // the commit-after-the-last-read window. Only when no nudge is pending
-    // does the channel turn ready — that check and `markReady` run without an
-    // await between them, so a send either lands in this drain or starts
-    // after it.
+    // backlog. The walk is keyset-paged over the durable outbox: a full page
+    // requests the rows after its last id, so a backlog larger than one page
+    // is fully sent before the socket may turn ready. Ids already sent are
+    // skipped (a row stays undelivered until its `command_ack`). A nudge
+    // restarts the walk from the oldest row, so a commit that landed behind
+    // the cursor or after the last read is still delivered in order. Only
+    // when no nudge is pending does the channel turn ready — that check and
+    // `markReady` run without an await between them, so a send either lands
+    // in this drain or starts after it.
     const drainOutbox = async (): Promise<void> => {
       const sent = new Set<string>();
       for (;;) {
-        const pending = await deps.outboxStore.listUndelivered(agentId, OUTBOX_FLUSH_LIMIT);
-        for (const row of pending) {
-          if (sent.has(row.id)) {
-            continue;
+        let after: string | undefined;
+        for (;;) {
+          const pending = await deps.outboxStore.listUndelivered(
+            agentId,
+            OUTBOX_FLUSH_LIMIT,
+            after,
+          );
+          for (const row of pending) {
+            if (sent.has(row.id)) {
+              continue;
+            }
+            sent.add(row.id);
+            send(ws, { type: 'command', id: row.id, command: row.payload });
+            state.commands += 1;
           }
-          sent.add(row.id);
-          send(ws, { type: 'command', id: row.id, command: row.payload });
-          state.commands += 1;
+          if (pending.length < OUTBOX_FLUSH_LIMIT) {
+            break;
+          }
+          after = pending.at(-1)?.id;
         }
         if (!registry.takeQueued(agentId, ws)) {
           break;

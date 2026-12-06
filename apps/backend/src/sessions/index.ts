@@ -71,7 +71,7 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
         appendSessionEventWithEffect(db, draft, (client) => insertPermissionRequest(client, input)),
     },
     outboxStore: {
-      listUndelivered: (agentId, limit) => listUndeliveredOutbox(db, agentId, limit),
+      listUndelivered: (agentId, limit, after) => listUndeliveredOutbox(db, agentId, limit, after),
       markDelivered: (agentId, id) => markOutboxDelivered(db, id, agentId),
     },
   };

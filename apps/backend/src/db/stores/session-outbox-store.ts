@@ -131,18 +131,29 @@ export async function enqueueOutboxForActiveSession(
   }
 }
 
-/** Oldest first; the channel replays this list after every `hello`. */
+/** Oldest first; the channel replays this list after every `hello`, one page
+ *  at a time. `after` is the id of the previous page's last row: the keyset
+ *  resolves that row's own `(created_at, id)` in SQL, so the boundary is
+ *  exact (a `timestamptz` outlives the millisecond precision a JS `Date`
+ *  keeps) and matches the `ORDER BY` tiebreak. A cursor row that vanished
+ *  mid-walk (owner delete, retention) restarts from the oldest row — the
+ *  channel skips what it already sent. */
 export async function listUndeliveredOutbox(
   db: Queryable,
   agentId: string,
   limit: number,
+  after?: string,
 ): Promise<OutboxRow[]> {
   const result = await db.query<OutboxDbRow>(
-    `SELECT ${OUTBOX_COLUMNS} FROM session_outbox
-      WHERE agent_id = $1 AND delivered_at IS NULL
-      ORDER BY created_at, id
+    `SELECT o.id, o.agent_id, o.session_id, o.kind, o.payload, o.created_by,
+            o.created_at, o.delivered_at
+       FROM session_outbox o
+       LEFT JOIN session_outbox c ON c.id = $3
+      WHERE o.agent_id = $1 AND o.delivered_at IS NULL
+        AND (c.id IS NULL OR (o.created_at, o.id) > (c.created_at, c.id))
+      ORDER BY o.created_at, o.id
       LIMIT $2`,
-    [agentId, limit],
+    [agentId, limit, after ?? null],
   );
   return result.rows.map(toOutbox);
 }

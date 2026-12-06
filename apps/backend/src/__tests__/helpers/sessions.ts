@@ -62,7 +62,8 @@ export interface MemorySessions {
   outbox: OutboxRow[];
   /** Flips `delivered_at` at most once; true only for the flipping call. */
   markDelivered(agentId: string, id: string): boolean;
-  listUndelivered(agentId: string): OutboxRow[];
+  /** Oldest first, keyset-paged: `after` is the previous page's last id. */
+  listUndelivered(agentId: string, after?: string): OutboxRow[];
   /** The next `appendEvent` waits for this before it writes (race tests). */
   deferNextAppend(wait: Promise<void>): void;
   /** Resolves when a deferred `appendEvent` reaches its gate. */
@@ -355,11 +356,17 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     },
   };
 
+  // The SQL read is `ORDER BY created_at, id` over the whole table with a
+  // keyset cursor; the double's insertion order is that order.
+  const listPending = (agentId: string, after?: string): OutboxRow[] => {
+    const ordered = outbox.filter((row) => row.agentId === agentId);
+    const start = after === undefined ? 0 : ordered.findIndex((row) => row.id === after) + 1;
+    return ordered.slice(start).filter((row) => row.deliveredAt === null);
+  };
+
   const outboxStore: SessionOutboxStore = {
-    async listUndelivered(agentId, limit) {
-      return outbox
-        .filter((row) => row.agentId === agentId && row.deliveredAt === null)
-        .slice(0, limit);
+    async listUndelivered(agentId, limit, after) {
+      return listPending(agentId, after).slice(0, limit);
     },
     async markDelivered(agentId, id) {
       return markDelivered(agentId, id);
@@ -439,8 +446,8 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     eventsBySession,
     outbox,
     markDelivered,
-    listUndelivered(agentId) {
-      return outbox.filter((row) => row.agentId === agentId && row.deliveredAt === null);
+    listUndelivered(agentId, after) {
+      return listPending(agentId, after);
     },
     deferNextAppend(wait) {
       appendGate = wait;
