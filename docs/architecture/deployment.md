@@ -1562,11 +1562,9 @@ provider instance injects (read from its profile: `listProviders` +
 `listPlatformProfiles`, name → type → profile), the session channel's
 reserved variable, an existing relayed credential's variable, or another
 candidate in the same set — naming the provider, the variable and the
-non-secret source. Registration refuses a profile declaring more than one
-DISTINCT credential env var (400 `invalid_shared_provider`, the names
-listed; split the profile or register a single-credential one), so the
-registry row's one recorded `envVar` is the instance's complete key set.
-The attach still judges the UNION of the recorded key and the live
+non-secret source. The registry row records the SELECTED `envVar` and a
+multi-credential profile is legal; the attach judges the UNION of the
+recorded key and the live
 instance's keys — the instance's STORED credential names (the gateway
 keeps the key names and redacts the values; the console reads the names
 only, never a value) plus its current profile's declared keys — never a

@@ -249,14 +249,13 @@ export function registerSharedRegistryRoutes(
   //    instance. A profile exists but no instance carries the name → 400
   //    (the admin's input names nothing the gateway grants); an instance
   //    exists but its type matches no live profile → 409 (the profile was
-  //    deleted/renamed under a live instance); a profile declaring more than
-  //    one distinct credential env var → 400 `invalid_shared_provider`
-  //    (#342 r2: the row records ONE name, the instance injects them all);
-  //    every declared host must be
+  //    deleted/renamed under a live instance); every declared host must be
   //    an ENDPOINT of that profile AT PORT 443 (the composer emits 443 for
   //    `shared-provider` rules — a host only reachable on 8443 would
   //    register green and never be reachable) and the env var must be one
-  //    of the profile's credential envVars. #208 — this path's profile read
+  //    of the profile's credential envVars (the row records the SELECTED
+  //    name; the guards read the instance's stored names). #208 — this
+  //    path's profile read
   //    is deliberately LIVE (not the available listing's 30 s cache): a
   //    profile imported a moment ago must be registrable at once; a
   //    successful registration drops the cache window so the modal's next
@@ -283,24 +282,6 @@ export function registerSharedRegistryRoutes(
       if (profile === undefined) {
         return reply.code(409).send(SHARED_PROVIDER_UNKNOWN);
       }
-      // #342 r2 — the registry row records ONE env-var NAME, but a provider
-      // instance injects every credential env var of the profile it was
-      // created from. A multi-credential profile would therefore attach keys
-      // the row does not name (and the credential guard could not see), so
-      // registration refuses it: the admin registers a provider from a
-      // single-credential profile, or splits the profile. Names only
-      // (invariant 3); sorted so the message is deterministic.
-      const profileEnvVars = [
-        ...new Set(profile.credentials.flatMap((credential) => [...credential.envVars])),
-      ].sort();
-      if (profileEnvVars.length > 1) {
-        return reply.code(400).send({
-          error: {
-            code: 'invalid_shared_provider',
-            message: `the registry records one credential variable per shared provider; this profile declares several (${profileEnvVars.join(', ')}); register a provider from a single-credential profile or split the profile`,
-          },
-        } as const);
-      }
       const endpointHosts = new Set(
         profile.endpoints
           .filter((endpoint) => endpoint.port === 443)
@@ -314,7 +295,14 @@ export function registerSharedRegistryRoutes(
           },
         } as const);
       }
-      if (!profileEnvVars.includes(parsed.value.envVar)) {
+      // The registry row records the SELECTED env-var name; a profile may
+      // declare several (the guards read the instance's stored credential
+      // names at attach/create, so a multi-credential profile is still
+      // checked in full). The selection must be one of them.
+      const profileEnvVars = new Set(
+        profile.credentials.flatMap((credential) => [...credential.envVars]),
+      );
+      if (!profileEnvVars.has(parsed.value.envVar)) {
         return reply.code(400).send({
           error: {
             code: 'invalid_shared_provider',

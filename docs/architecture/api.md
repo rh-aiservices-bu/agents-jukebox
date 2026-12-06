@@ -1394,9 +1394,9 @@ the live key set is the instance's STORED credential names (the gateway's
 `ListProviders` keeps the keys and redacts the values — the console reads
 the names only, never a value) unioned with the keys its current profile
 declares; an unresolved instance contributes the recorded key only.
-Registration refuses multi-credential profiles (see the admin POST), so
-the recorded
-key is normally the instance's complete set. An EMPTY replace (pure
+The registry row records the SELECTED `envVar`; a multi-credential
+profile is legal, because the live key set above is what the check sees.
+An EMPTY replace (pure
 detach) has no candidate to check and performs no gateway read at all, so
 it succeeds during a gateway outage. The live read is one
 `listProviders`/`listPlatformProfiles` pair; a failed read fails closed
@@ -1896,13 +1896,8 @@ instance with this name must exist (400 `invalid_shared_provider` —
 the registry key is the provider instance name, not the profile id, so
 a renamed instance such as `--name github --type github-https`
 registers as `github`); the instance's `type` must match a live
-platform profile (409 `shared_provider_unknown`); a profile declaring
-more than one DISTINCT credential env var is refused (400
-`invalid_shared_provider`, the message listing the names — the registry
-row records ONE variable while the instance injects them all, so the
-admin registers a provider from a single-credential profile or splits
-the profile, #342 r2); every declared host must be an endpoint host of
-that profile on port 443 and `envVar` must
+platform profile (409 `shared_provider_unknown`); every declared host
+must be an endpoint host of that profile on port 443 and `envVar` must
 be one of its credential env vars (400 `invalid_shared_provider`) — an
 admin can only publish exposure the gateway actually grants.
 `createdBy` records the caller's Keycloak sub;
@@ -1912,14 +1907,13 @@ log lines carry the provider name only (invariant 3). The response's
 in `packages/shared/src/harness-credentials.ts`, #342): a non-empty list
 is a WARNING that agents of those harnesses cannot attach the provider —
 registration is never refused for it (the attachment is what is refused,
-see `PUT /api/agents/:id/shared-providers`). The row records the ONE
-selected `envVar`; because a multi-credential profile cannot be
-registered, that name is the instance's complete key set. The attachment
-guard still unions the recorded key with the live instance's keys — its
-STORED credential names (the gateway keeps the key names and redacts the
-values; the console never reads a value) plus the current profile's
-declared keys — so a profile edited after registration (a drifted
-instance may keep injecting the old key) is checked in full.
+see `PUT /api/agents/:id/shared-providers`). The row records the SELECTED
+`envVar`; a profile may declare several. Both collision guards read the
+instance's STORED credential names (the gateway keeps the key names and
+redacts the values; the console never reads a value) plus the current
+profile's declared keys, so a multi-credential profile — and a profile
+edited after registration, where a drifted instance may keep injecting
+the old key — is checked in full.
 
 Registration validates the profile's endpoints only; it cannot see the
 gateway's L4/L7 credential admission, so a registered provider can
@@ -1933,8 +1927,7 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_shared_provider` (the parser's bounds); 400
 `invalid_shared_provider` (no provider instance with this name exists
 on the gateway); 409 `shared_provider_unknown` (the instance's type has
-no matching platform profile); 400 `invalid_shared_provider` (the
-profile declares more than one distinct credential env var, a host
+no matching platform profile); 400 `invalid_shared_provider` (a host
 that is not an endpoint host of the profile on port 443, or an env var
 its credentials do not carry); 409 `shared_provider_exists` (either
 unique constraint — provider name or display name); 500.

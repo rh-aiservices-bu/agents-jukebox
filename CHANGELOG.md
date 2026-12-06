@@ -327,11 +327,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   unresolvable instance contributes the recorded key, an empty replace
   performs no gateway read (pure detach, no 502 on an outage), and a
   failed live read fails closed (`502
-  shared_provider_env_check_unavailable`). Registration refuses a profile
-  that declares more than one distinct credential env var (400
-  `invalid_shared_provider`, the names listed; split it or register a
-  single-credential profile), so a row's one recorded variable is the
-  instance's complete key set. The
+  shared_provider_env_check_unavailable`). The registry records the
+  selected variable; a multi-credential profile is legal because both
+  guards read the stored names. The
   validate→replace→audit→bump span now holds the per-agent lock (a lock
   wait answers `409 agent_busy`), so two replace-sets cannot interleave
   their DELETE-then-INSERT transactions and leave two colliding providers;
