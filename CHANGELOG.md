@@ -308,6 +308,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(audit): credential create and delete emit their audit line before the
+  `config_version` bump (#443, M30) — both routes commit their row write and
+  then bump; the line now follows the commit and precedes the bump, so a
+  failed bump keeps today's 500 without losing the line for a committed
+  write (the #275 shape). Answers, event names/fields and the coverage
+  totals are unchanged.
+
 - fix(audit): the two committed-then-500 paths keep their audit line (#275,
   M30) — the config PUT's applied re-read/stamp and its final response read
   now emit the committed host count exactly once when either throws (the

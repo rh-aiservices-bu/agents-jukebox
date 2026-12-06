@@ -16,7 +16,7 @@ import type {
 import { isChatCatalogDeclared, SESSION_CHANNEL_TOKEN_ENV } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentStore } from '../agents/store.js';
 import type { AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
@@ -1344,6 +1344,132 @@ describe('audit lines (#194)', () => {
       });
       expect(res.statusCode).toBe(502);
       expect(auditLines(text())).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #443 — a committed create whose post-commit bump fails keeps its line
+  // (the #275 shape) and answers today's unchanged 500.
+  it('a create whose bump fails after the commit emits one credential.create line and keeps the 500', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA, credStore, gateway, store } = await setup({
+      logger: true,
+      logStream: stream,
+    });
+    vi.spyOn(store, 'bumpConfigVersion').mockRejectedValueOnce(new Error('db down'));
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The row and the provider committed before the bump failed.
+      expect(await credStore.list(agentA.id)).toHaveLength(1);
+      expect(gateway.creates).toHaveLength(1);
+      const audit = auditLines(text());
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'credential.create',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+        envVar: 'OPENAI_API_KEY',
+        hostCount: 1,
+      });
+      expect(audit[0]?.providerName).toEqual(expect.stringMatching(/^aj-/));
+      expect(JSON.stringify(audit)).not.toContain(SENTINEL_VALUE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #443 — a committed delete whose post-commit bump fails keeps its line.
+  it('a delete whose bump fails after the commit emits one credential.delete line and keeps the 500', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA, credStore, store } = await setup({
+      logger: true,
+      logStream: stream,
+    });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const row = created.json() as { id: string };
+      const providerName = (await credStore.listProviderNames(agentA.id))[0];
+      vi.spyOn(store, 'bumpConfigVersion').mockRejectedValueOnce(new Error('db down'));
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The row is gone: the delete committed before the bump failed.
+      expect(await credStore.list(agentA.id)).toHaveLength(0);
+      const audit = auditLines(text());
+      expect(audit).toHaveLength(2);
+      expect(audit[1]).toMatchObject({
+        audit: true,
+        event: 'credential.delete',
+        agentId: agentA.id,
+        credentialName: 'my-key',
+        providerName,
+      });
+      expect(JSON.stringify(audit)).not.toContain(SENTINEL_VALUE);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #443 — the 404 for an already-deleted row writes nothing, so it emits
+  // no line.
+  it('a delete of an already-deleted row answers 404 and emits no credential.delete line', async () => {
+    const { stream, text } = captureStream();
+    const { app, agentA } = await setup({ logger: true, logStream: stream });
+    try {
+      const created = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(agentA),
+        payload: VALID_BODY,
+      });
+      expect(created.statusCode).toBe(201);
+      const row = created.json() as { id: string };
+      const first = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(first.statusCode).toBe(204);
+      const linesAfterFirst = auditLines(text()).length;
+      const second = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `${credUrl(agentA)}/${row.id}`,
+      });
+      expect(second.statusCode).toBe(404);
+      expectErrorBody(second.json(), 'credential_not_found');
+      expect(auditLines(text())).toHaveLength(linesAfterFirst);
     } finally {
       await app.close();
     }

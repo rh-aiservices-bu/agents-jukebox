@@ -484,8 +484,10 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               await compensate(store, gateway, req, req.params.id, providerName, credentialId);
               return reply.code(502).send(CREDENTIAL_PROVIDER_FAILED);
             }
-            // Always bumps (#85 § Design 4) — restartRequired becomes true.
-            await bumpConfigVersion(req.params.id);
+            // #443 — the line precedes the bump so a post-commit bump
+            // failure cannot pre-empt it (the #275 shape): the row and the
+            // provider are committed above, and the pending signal still
+            // fails the request as today.
             auditWrite(req, AUDIT_EVENTS.credentialCreate, {
               agentId: req.params.id,
               credentialName: fields.name,
@@ -493,6 +495,8 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               envVar: fields.envVar,
               hostCount: fields.hosts.length,
             });
+            // Always bumps (#85 § Design 4) — restartRequired becomes true.
+            await bumpConfigVersion(req.params.id);
             return reply.code(201).send(row);
           } finally {
             release();
@@ -568,12 +572,15 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             // either way; answer 404 with the same body.
             return reply.code(404).send(CREDENTIAL_NOT_FOUND);
           }
-          await bumpConfigVersion(req.params.id);
+          // #443 — the line precedes the bump so a post-commit bump failure
+          // cannot pre-empt it (the #275 shape): the row is deleted above,
+          // and the pending signal still fails the request as today.
           auditWrite(req, AUDIT_EVENTS.credentialDelete, {
             agentId: req.params.id,
             credentialName: existing.name,
             providerName,
           });
+          await bumpConfigVersion(req.params.id);
           return reply.code(204).send();
         });
       } catch (err) {
