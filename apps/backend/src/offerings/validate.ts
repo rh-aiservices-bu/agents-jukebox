@@ -24,9 +24,9 @@ import {
   type OfferingRule,
 } from '@agents-jukebox/shared';
 import type { AnySchemaObject } from 'ajv/dist/2020.js';
-import { parse } from 'yaml';
+import { parseDocument as parseYamlDoc } from 'yaml';
 
-import { loadOfferingSchemas } from './schemas.js';
+import { createOfferingValidatorAjv, loadOfferingSchemas } from './schemas.js';
 import {
   OfferingError,
   type OfferingValidationOptions,
@@ -74,7 +74,6 @@ function asArray(value: unknown): unknown[] | undefined {
 
 interface PatternGroupState {
   hasQuantifier: boolean;
-  hasAlternation: boolean;
 }
 
 interface RepeatRange {
@@ -83,7 +82,8 @@ interface RepeatRange {
 }
 
 /** The `{m,n}` range of a repeat at the start of `source`, or undefined when
- *  it is not a repeat (`{` is a literal in JS). Infinity for `{m,}`. */
+ *  it is not a repeat (`{` is a literal in JS). Infinity for `{m,}`; the
+ *  caller refuses it because it exceeds the repeat bound. */
 function repeatingRange(source: string): RepeatRange | undefined {
   const match = /^\{(\d+)(?:,(\d*))?\}/.exec(source);
   if (match === null) {
@@ -98,20 +98,20 @@ function repeatingRange(source: string): RepeatRange | undefined {
 /**
  * The number of independent choice points a `pattern` contributes, or
  * undefined when it is outside the safe subset: at most 256 characters, no
+ * alternation (an unescaped `|` — even unquantified, `^(a|a)…` is 2^n), no
  * lookarounds, atomic groups or named groups, no backreferences, no repeat
- * bound over 1000, and no group that contains a quantifier or an alternation
- * and is itself quantified (`(a+)+`, `(a|aa)+`). `?`, `*` and `+` count one
- * choice point; `{m,n}` counts n-m; an exact `{m}` counts none. Plain
- * anchors, literals, character classes and single quantifiers are allowed, so
- * the contract's `^https://` passes. A full RE2 engine is not a dependency
- * M25 takes.
+ * bound over 1000 (so `{m,}` is refused), and no quantified group that
+ * contains a quantifier (`(a+)+`). `?`, `*` and `+` count one choice point;
+ * `{m,n}` counts n-m; an exact `{m}` counts none. Plain anchors, literals,
+ * character classes and single quantifiers are allowed, so the contract's
+ * `^https://` passes. A full RE2 engine is not a dependency M25 takes.
  */
 export function inputPatternChoicePoints(pattern: string): number | undefined {
   if (pattern.length === 0 || pattern.length > MAX_INPUT_PATTERN_LENGTH) {
     return undefined;
   }
   let choicePoints = 0;
-  const root: PatternGroupState = { hasQuantifier: false, hasAlternation: false };
+  const root: PatternGroupState = { hasQuantifier: false };
   const stack: PatternGroupState[] = [root];
   let inClass = false;
   for (let index = 0; index < pattern.length; index += 1) {
@@ -143,7 +143,7 @@ export function inputPatternChoicePoints(pattern: string): number | undefined {
       if (prefix.startsWith('?') && prefix !== '?:') {
         return undefined;
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false });
+      stack.push({ hasQuantifier: false });
       if (prefix === '?:') {
         index += 1;
       }
@@ -156,10 +156,9 @@ export function inputPatternChoicePoints(pattern: string): number | undefined {
       }
       const parent = stack[stack.length - 1] ?? root;
       parent.hasQuantifier = parent.hasQuantifier || group.hasQuantifier;
-      parent.hasAlternation = parent.hasAlternation || group.hasAlternation;
       const quantified = pattern.charAt(index + 1);
       if (quantified === '*' || quantified === '+' || quantified === '?') {
-        if (group.hasQuantifier || group.hasAlternation) {
+        if (group.hasQuantifier) {
           return undefined;
         }
       } else if (quantified === '{') {
@@ -168,7 +167,7 @@ export function inputPatternChoicePoints(pattern: string): number | undefined {
           if (range.max > MAX_INPUT_QUANTIFIER_BOUND) {
             return undefined;
           }
-          if (group.hasQuantifier || group.hasAlternation) {
+          if (group.hasQuantifier) {
             return undefined;
           }
         }
@@ -176,8 +175,10 @@ export function inputPatternChoicePoints(pattern: string): number | undefined {
       continue;
     }
     if (char === '|') {
-      top.hasAlternation = true;
-      continue;
+      // Alternation is outside the subset: each unquantified branch is still
+      // an independent choice point, so `^(a|a)…` is 2^n even without a group
+      // quantifier.
+      return undefined;
     }
     if (char === '*' || char === '+' || char === '?') {
       top.hasQuantifier = true;
@@ -191,8 +192,7 @@ export function inputPatternChoicePoints(pattern: string): number | undefined {
           return undefined;
         }
         top.hasQuantifier = true;
-        choicePoints +=
-          range.max === Number.POSITIVE_INFINITY ? 1 : Math.max(0, range.max - range.min);
+        choicePoints += Math.max(0, range.max - range.min);
         const match = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(index));
         if (match !== null) {
           index += match[0].length - 1;
@@ -209,6 +209,32 @@ export function isSafeInputPattern(pattern: string): boolean {
   return points !== undefined && points <= MAX_INPUT_PATTERN_CHOICE_POINTS;
 }
 
+/**
+ * Strict, silent YAML parsing: ANY parse error or warning (an unknown tag is a
+ * warning) becomes one fixed refusal. The library's diagnostic text can quote
+ * the document — an unknown tag's warning includes the offending line — so it
+ * must never be printed or returned (invariant 3). `schema: 'core'` loads no
+ * custom tags; `maxAliasCount` bounds an anchor bomb during `toJS()`.
+ */
+function parseYamlDocument(text: string, label: string): unknown {
+  try {
+    const document = parseYamlDoc(text, {
+      schema: 'core',
+      strict: true,
+      logLevel: 'silent',
+    });
+    if (document.errors.length > 0 || document.warnings.length > 0) {
+      throw offeringInvalid(['yaml'], `${label} uses unsupported YAML constructs`);
+    }
+    return document.toJS({ maxAliasCount: MAX_YAML_ALIASES });
+  } catch (error) {
+    if (error instanceof OfferingError) {
+      throw error;
+    }
+    throw offeringInvalid(['yaml'], `${label} is not valid YAML`);
+  }
+}
+
 function parseDocument(text: unknown, maxBytes: number, label: string): JsonRecord {
   if (typeof text !== 'string') {
     throw offeringInvalid(['schema'], `${label} must be text`);
@@ -216,14 +242,7 @@ function parseDocument(text: unknown, maxBytes: number, label: string): JsonReco
   if (Buffer.byteLength(text, 'utf8') > maxBytes) {
     throw offeringInvalid(['document_too_large'], `${label} exceeds the size limit`);
   }
-  let parsed: unknown;
-  try {
-    // `schema: 'core'` loads no custom tags; `maxAliasCount` stops an anchor
-    // bomb from expanding during parse. Duplicate keys throw by default.
-    parsed = parse(text, { schema: 'core', maxAliasCount: MAX_YAML_ALIASES });
-  } catch {
-    throw offeringInvalid(['yaml'], `${label} is not valid YAML`);
-  }
+  const parsed = parseYamlDocument(text, label);
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw offeringInvalid(['schema'], `${label} must be a mapping`);
   }
@@ -396,7 +415,10 @@ function inputSchemaRules(inputSchema: OfferingInputSchema): OfferingRule[] {
   }
 
   const rules: OfferingRule[] = [];
-  const { ajv } = loadOfferingSchemas();
+  // A throwaway instance: the embedded schemas are new objects every request,
+  // and compiling them on the shared schema Ajv would grow its identity-keyed
+  // compile cache without bound (round-3 gate finding).
+  const ajv = createOfferingValidatorAjv();
   // The vendored schema checks the restricted subset structurally; compiling
   // the embedded schema additionally catches an invalid `pattern` expression
   // (validate.py: Draft202012Validator.check_schema).

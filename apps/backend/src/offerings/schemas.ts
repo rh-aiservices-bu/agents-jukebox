@@ -49,19 +49,20 @@ export function offeringSchemaDirectory(): URL {
 
 let loaded: OfferingSchemaSet | undefined;
 
-/** Compile the four schemas once per process; fail loud if any is unusable. */
-export function loadOfferingSchemas(): OfferingSchemaSet {
-  if (loaded !== undefined) {
-    return loaded;
-  }
-  // One instance so the provisioning schemas' `urn:record-store:agent` ref
-  // resolves to the vendored agent schema by `$id`. `strict` keeps a typo in
-  // a future refresh from passing silently; `addSchema` validates every
-  // schema against draft 2020-12 by default. `strictTypes`/`strictRequired`
-  // are off because the vendored v0.2 agent schema uses `contains` inside an
-  // `if` without repeating `type: "array"`, and `required: ["web"]` in a
-  // `then` without a matching `properties` — both warnings about a schema we
-  // must not edit.
+/**
+ * One fresh Ajv for a single validation's embedded task-input schemas.
+ * Ajv's compile cache is keyed by schema object identity, and a document's
+ * `configuration.inputSchema` is a new object on every request; compiling
+ * those on the shared schema instance would grow its cache without bound.
+ * The per-validation instance is discarded when the validation ends.
+ *
+ * `strict` keeps a typo in a future schema refresh from passing silently;
+ * `strictTypes`/`strictRequired` are off because the vendored v0.2 agent
+ * schema uses `contains` inside an `if` without repeating `type: "array"`,
+ * and `required: ["web"]` in a `then` without a matching `properties` — both
+ * warnings about a schema we must not edit.
+ */
+export function createOfferingValidatorAjv(): Ajv2020 {
   const ajv = new Ajv2020({
     allErrors: true,
     strict: true,
@@ -69,6 +70,18 @@ export function loadOfferingSchemas(): OfferingSchemaSet {
     strictRequired: false,
   });
   addFormats(ajv);
+  return ajv;
+}
+
+/** Compile the four schemas once per process; fail loud if any is unusable. */
+export function loadOfferingSchemas(): OfferingSchemaSet {
+  if (loaded !== undefined) {
+    return loaded;
+  }
+  // One instance so the provisioning schemas' `urn:record-store:agent` ref
+  // resolves to the vendored agent schema by `$id`; `addSchema` validates
+  // every schema against draft 2020-12 by default.
+  const ajv = createOfferingValidatorAjv();
 
   const directory = offeringSchemaDirectory();
   for (const name of Object.keys(OFFERING_SCHEMA_FILES) as OfferingSchemaName[]) {

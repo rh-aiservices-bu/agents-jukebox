@@ -703,9 +703,9 @@ fetches run at once — a fifth is `offering_source_unavailable` (retryable).
 Upstream status text and response bodies never reach an error body or a log
 line. A task-input `pattern` inside a supplied document is run against its
 declared default, so the validator accepts only a backtracking-free subset
-(no lookarounds, backreferences, named/atomic groups, repeat bounds over
-1000, or a quantified group that contains a quantifier or an alternation),
-bounds the pattern's independent choice points at 16 (`?`/`*`/`+` count one,
+(no alternation, lookarounds, backreferences, named/atomic groups, repeat
+bounds over 1000, or a quantified group that contains a quantifier), bounds
+the pattern's independent choice points at 16 (`?`/`*`/`+` count one,
 `{m,n}` counts n-m), caps a pattern-matched default at 256 characters (2048
 without a pattern), and caps the summed `2^choicePoints × length` matching
 work at 1,000,000 per document. Anything outside that is refused as

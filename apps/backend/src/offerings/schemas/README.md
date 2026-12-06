@@ -61,7 +61,7 @@ console-side check.
 | `openshell.policy.networkPolicies` empty | `network_policies` (schema `maxProperties: 0`) |
 | Policy paths absolute, no `..` segment, no duplicates, ≤256 total, `readWrite` without `/` | `policy_path`, `policy_path_count`, `policy_path_duplicate` (per-list shape and cap also in the schema) |
 | `inputSchema` is a valid restricted JSON Schema | `input_schema` (compiled with ajv; the schema also enforces the subset structurally) |
-| A task-input `pattern`/`items.pattern` stays in the safe regex subset; no `patternProperties`; only the `uri` format | `unsafe_pattern` — checked before any compile or match; pattern ≤256 chars, ≤16 choice points (`?`/`*`/`+` = 1, `{m,n}` = n-m, exact `{m}` = 0), repeat bounds ≤1000, no lookarounds/backreferences/named or atomic groups, no quantified group containing a quantifier or alternation. A pattern with any choice point may only be matched against a ≤256-char default (otherwise ≤2048, ≤32 array items) and the summed `2^choicePoints × length` work is ≤1,000,000; exceeding either is `input_schema_default`. |
+| A task-input `pattern`/`items.pattern` stays in the safe regex subset; no `patternProperties`; only the `uri` format | `unsafe_pattern` — checked before any compile or match; pattern ≤256 chars, no alternation (any unescaped pipe character), ≤16 choice points (`?`/`*`/`+` = 1, `{m,n}` = n-m, exact `{m}` = 0), repeat bounds ≤1000, no lookarounds/backreferences/named or atomic groups, no quantified group containing a quantifier. A pattern with any choice point may only be matched against a ≤256-char default (otherwise ≤2048, ≤32 array items) and the summed `2^choicePoints × length` work is ≤1,000,000; exceeding either is `input_schema_default`. |
 | `inputSchema.required` ⊆ `properties` | `input_schema_required` |
 | Each declared default validates against its property schema | `input_schema_default` |
 | Unique skill ids | `skill_id_duplicate` (schema `uniqueItems` compares whole skill objects) |
@@ -76,9 +76,13 @@ parses a transport):
 | Rule | Enforcement |
 | --- | --- |
 | Document over the configured byte cap | `document_too_large` |
-| Safe YAML only (core schema, bounded aliases) | `yaml` |
+| Safe YAML only (core schema, bounded aliases, `strict`/`logLevel: silent`; any error or warning — an unknown tag is a warning — is refused without printing or returning its text) | `yaml` |
 | 40-character lowercase commit pin, never a branch or tag | `revision_pin` |
 | Repository-relative path without `..` or a leading slash | `source_path` |
+
+Embedded task-input schemas compile on a fresh Ajv per validation, so the
+shared schema instance's identity-keyed compile cache stays constant across
+requests (a 20-validation test asserts it).
 
 ## Fixtures
 

@@ -18,8 +18,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   compiled at boot and paired with the contract's cross-field rules, so a
   branch or tag pin, an escaping path, an unknown `apiVersion`, an example
   catalogue, duplicate ids, a broken task-input schema (including a `pattern`
-  outside a backtracking-free, choice-point-bounded subset, refused before it
-  is compiled or run),
+  outside a backtracking-free, alternation-free, choice-point-bounded subset,
+  refused before it is compiled or run; an unknown YAML tag is refused
+  silently, without its text reaching a log or a response; embedded schemas
+  compile on a per-document validator so the shared cache cannot grow),
   a dropped organization `bindingRef` or a policy baseline outside the
   contract is refused with named rules rather than trusted. A reference is
   fetched only from the approved source list (`offerings.sources`), only over

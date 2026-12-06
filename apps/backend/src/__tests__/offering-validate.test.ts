@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 
 import type { Offering, OfferingCatalog, OfferingRule } from '@agents-jukebox/shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parse, stringify } from 'yaml';
 
 import { loadOfferingSchemas } from '../offerings/schemas.js';
@@ -351,9 +351,30 @@ describe('task-input regex safety', () => {
       '[',
       `^${'a?'.repeat(17)}b$`,
       `^${'a?'.repeat(125)}b$`,
+      '^(a|a)',
+      '^(a|a)'.repeat(25),
+      '^(a|a)'.repeat(42),
+      'a{1,}',
       'x'.repeat(257),
     ]) {
       expect(isSafeInputPattern(pattern), pattern).toBe(false);
+    }
+  });
+
+  it("refuses the reviewer's alternation chains with a long default", () => {
+    for (const repetitions of [25, 42]) {
+      const pattern = '^(a|a)'.repeat(repetitions);
+      expect(isSafeInputPattern(pattern)).toBe(false);
+      const text = mutateOffering(offeringText(EXAMPLES[0]), (offering) => {
+        offering.configuration.inputSchema.properties.x = {
+          type: 'string',
+          pattern,
+          default: `${'a'.repeat(2047)}!`,
+        };
+      });
+      const error = refusal(() => validateOfferingDocument(text, { maxBytes: MAX_BYTES }));
+      expect(error.code).toBe('offering_invalid');
+      expect(error.rules).toEqual(['unsafe_pattern']);
     }
   });
 
@@ -435,6 +456,37 @@ describe('safe parsing bounds', () => {
     expectRules(() => validateOfferingDocument(bomb, { maxBytes: MAX_BYTES }), ['yaml']);
   });
 
+  it('refuses an unknown YAML tag silently and without document text', () => {
+    const sentinel = 'leaked-tag-sentinel';
+    const text = `${offeringText(EXAMPLES[0])}\nx: !!unknown ${sentinel}\n`;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const error = refusal(() => validateOfferingDocument(text, { maxBytes: MAX_BYTES }));
+      expect(error.code).toBe('offering_invalid');
+      expect(error.rules).toEqual(['yaml']);
+      expect(error.message).toBe('offering document uses unsupported YAML constructs');
+      expect(error.message).not.toContain('!!unknown');
+      expect(error.message).not.toContain(sentinel);
+      // The library's tag warning quotes the document; none of it may be
+      // printed (invariant 3) or returned.
+      expect(warn).not.toHaveBeenCalled();
+      for (const call of stderr.mock.calls) {
+        const rendered = call.map((part) => String(part)).join(' ');
+        expect(rendered).not.toContain('!!unknown');
+        expect(rendered).not.toContain(sentinel);
+      }
+    } finally {
+      warn.mockRestore();
+      stderr.mockRestore();
+    }
+  });
+
+  it('refuses a duplicate key (strict YAML)', () => {
+    const text = `${offeringText(EXAMPLES[0])}\nmetadata:\n  id: paul\n`;
+    expectRules(() => validateOfferingDocument(text, { maxBytes: MAX_BYTES }), ['yaml']);
+  });
+
   it('refuses a document that is not a mapping', () => {
     expectRules(
       () => validateOfferingDocument('- just\n- a list\n', { maxBytes: MAX_BYTES }),
@@ -493,6 +545,18 @@ describe('vendored schemas', () => {
       'provisioning-request',
       'provisioning-response',
     ]);
+  });
+
+  it('does not grow the shared schema validator across repeated validations', () => {
+    const { ajv } = loadOfferingSchemas();
+    // Ajv does not type its compile cache; reading the internal Map proves the
+    // per-document embedded schemas compile on a throwaway instance.
+    const compileCache = (ajv as unknown as { _cache: Map<unknown, unknown> })._cache;
+    const before = compileCache.size;
+    for (let index = 0; index < 20; index += 1) {
+      validateOfferingDocument(offeringText(EXAMPLES[0]), { maxBytes: MAX_BYTES });
+    }
+    expect(compileCache.size).toBe(before);
   });
 
   it('validates the Record Store provisioning request and response examples', () => {
