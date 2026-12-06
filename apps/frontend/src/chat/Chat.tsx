@@ -413,6 +413,12 @@ export function Chat({
   const localSessionsRef = useRef<Array<{ summary: SessionSummary; listRequest: number }>>([]);
   // #362 — ids this page deleted: a stale snapshot must never resurrect one.
   const deletedIdsRef = useRef(new Set<string>());
+  // #362 — ids whose DELETE is in flight. The server can commit the deletion
+  // before the response reaches this page, so a list refresh may already show
+  // the row gone (and its probe would 404) while the DELETE is still pending.
+  // The in-flight delete owns its session: no probe, fallback or newest-session
+  // auto-open may move the view; the DELETE response settles it.
+  const pendingDeleteIdsRef = useRef(new Set<string>());
   // The delete request identity (the create/list guard family): only the
   // newest delete may write the spinner and the error copy.
   const deleteRequestRef = useRef(0);
@@ -479,6 +485,7 @@ export function Chat({
     setDeleteError(null);
     localSessionsRef.current = [];
     deletedIdsRef.current.clear();
+    pendingDeleteIdsRef.current.clear();
     deleteRequestRef.current += 1;
     autoSelectedRef.current = false;
     chosenRef.current = restored !== undefined;
@@ -513,7 +520,10 @@ export function Chat({
         const missing = keptLocal
           .map((entry) => entry.summary)
           .filter(
-            (summary) => !serverIds.has(summary.id) && !deletedIdsRef.current.has(summary.id),
+            (summary) =>
+              !serverIds.has(summary.id) &&
+              !deletedIdsRef.current.has(summary.id) &&
+              !pendingDeleteIdsRef.current.has(summary.id),
           );
         const merged = newestFirst([
           ...missing,
@@ -524,6 +534,19 @@ export function Chat({
         setListLoading(false);
         setListError(undefined);
         const restored = restoredRef.current;
+        // #362 — a delete in flight owns its session. The server may commit
+        // the deletion before the DELETE response lands, so this snapshot's
+        // absence of the row is not a reason to probe or fall back: the
+        // DELETE response settles the view (success → empty state, failure →
+        // unchanged). No newest-session auto-open under a pending delete
+        // either.
+        const pendingActiveId = activeSessionIdRef.current;
+        if (
+          (restored !== undefined && pendingDeleteIdsRef.current.has(restored.sessionId)) ||
+          (pendingActiveId !== undefined && pendingDeleteIdsRef.current.has(pendingActiveId))
+        ) {
+          return;
+        }
         if (
           restored !== undefined &&
           restored.agentId === forAgent &&
@@ -559,15 +582,17 @@ export function Chat({
           }
           probedRestoredIdsRef.current.add(restored.sessionId);
           // The 404 is definitive regardless of the list generation that
-          // started the probe: a newer refresh (a send's title refresh, a
-          // Retry) discards this request, never the answer. A user selection
-          // made meanwhile clears `restoredRef`, and a URL that no longer
-          // names this id is no longer waiting for it.
+          // started the probe, and an overlapping probe's 200 does not
+          // suppress it: that 200 clears `restoredRef`, but the URL is the
+          // page's statement of which session it is waiting for (a user
+          // select/create rewrites it). A delete that already owns the id or
+          // is in flight settles the row instead. The later definitive answer
+          // is the current truth.
           if (
             agentIdRef.current !== forAgent ||
-            restoredRef.current?.agentId !== forAgent ||
-            restoredRef.current.sessionId !== restored.sessionId ||
-            restoredSessionIdRef.current !== restored.sessionId
+            restoredSessionIdRef.current !== restored.sessionId ||
+            deletedIdsRef.current.has(restored.sessionId) ||
+            pendingDeleteIdsRef.current.has(restored.sessionId)
           ) {
             return;
           }
@@ -680,6 +705,11 @@ export function Chat({
   const removeSession = async (id: string): Promise<void> => {
     const forAgent = agentId;
     const request = ++deleteRequestRef.current;
+    // The confirmed intent claims the id before the await: the server can
+    // commit the deletion before this response lands, and a list refresh that
+    // reads the committed state must not probe, fall back or auto-open under
+    // the in-flight DELETE.
+    pendingDeleteIdsRef.current.add(id);
     setDeletingId(id);
     setDeleteError(null);
     let gone = true;
@@ -694,6 +724,10 @@ export function Chat({
       }
     }
     if (agentIdRef.current !== forAgent) return;
+    // The response settles the claim: success moves the id to the permanent
+    // `deletedIdsRef`; a failure releases it with the selection and the URL
+    // untouched, so a later refresh can probe again.
+    pendingDeleteIdsRef.current.delete(id);
     if (gone) {
       deletedIdsRef.current.add(id);
       const remaining = sessionsRef.current.filter((session) => session.id !== id);
