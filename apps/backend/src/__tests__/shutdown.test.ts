@@ -136,6 +136,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app,
+        reconciler: { stop: vi.fn() },
         presenceCollector: { stop: vi.fn() },
         permissionSweeper: { stop: vi.fn() },
         retentionSweeper: { stop: vi.fn() },
@@ -173,6 +174,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app,
+        reconciler: { stop: vi.fn() },
         presenceCollector: { stop: vi.fn() },
         permissionSweeper: { stop: vi.fn() },
         retentionSweeper: { stop: vi.fn() },
@@ -222,6 +224,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app,
+        reconciler: { stop: vi.fn() },
         presenceCollector: { stop: vi.fn() },
         permissionSweeper: { stop: vi.fn() },
         retentionSweeper: { stop: vi.fn() },
@@ -244,6 +247,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app,
+        reconciler: { stop: vi.fn() },
         presenceCollector: { stop: vi.fn() },
         permissionSweeper: { stop: vi.fn() },
         retentionSweeper: { stop: vi.fn() },
@@ -280,6 +284,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app,
+        reconciler: { stop: vi.fn() },
         presenceCollector: { stop: vi.fn() },
         permissionSweeper: { stop: vi.fn() },
         retentionSweeper: { stop: vi.fn() },
@@ -305,6 +310,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app,
+        reconciler: { stop: vi.fn() },
         presenceCollector: { stop: vi.fn() },
         permissionSweeper: { stop: vi.fn() },
         retentionSweeper: { stop: vi.fn() },
@@ -325,6 +331,7 @@ describe('createShutdownHandler', () => {
     const app = await makeApp();
     try {
       const order: string[] = [];
+      const reconcilerStopSpy = vi.fn(() => order.push('reconciler-stop'));
       const stopSpy = vi.fn(() => order.push('stop'));
       const sweepStopSpy = vi.fn(() => order.push('sweep-stop'));
       const retentionStopSpy = vi.fn(() => order.push('retention-stop'));
@@ -339,6 +346,7 @@ describe('createShutdownHandler', () => {
       const exitSpy = vi.fn();
       const onShutdown = createShutdownHandler({
         app: appWithSpy,
+        reconciler: { stop: reconcilerStopSpy },
         presenceCollector: { stop: stopSpy },
         permissionSweeper: { stop: sweepStopSpy },
         retentionSweeper: { stop: retentionStopSpy },
@@ -346,10 +354,12 @@ describe('createShutdownHandler', () => {
         exit: exitSpy,
       });
       await onShutdown('SIGTERM');
+      expect(reconcilerStopSpy).toHaveBeenCalledTimes(1);
       expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(sweepStopSpy).toHaveBeenCalledTimes(1);
       expect(retentionStopSpy).toHaveBeenCalledTimes(1);
-      expect(order).toEqual(['stop', 'sweep-stop', 'retention-stop', 'close']);
+      // #372 — the reconciler stops FIRST: no new claim/step during the drain.
+      expect(order).toEqual(['reconciler-stop', 'stop', 'sweep-stop', 'retention-stop', 'close']);
       expect(exitSpy).toHaveBeenCalledWith(0);
     } finally {
       await app.close();

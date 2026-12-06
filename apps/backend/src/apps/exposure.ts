@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
 import { isExposureDeclared } from '@agents-jukebox/shared';
-import { AGENT_LABEL_KEY, projectAgentStatus } from '../agents/runtime.js';
+import { AGENT_LABEL_KEY, observedStateOf } from '../agents/runtime.js';
 import {
   errorCode,
   type GatewayClient,
@@ -73,7 +73,7 @@ export function readSandboxState(
     onForeign?.(sandbox.name);
     return { kind: 'unknown' };
   }
-  if (projectAgentStatus(sandbox, agent.id) !== 'running') {
+  if (observedStateOf(sandbox, agent.id) !== 'running') {
     return { kind: 'not_running' };
   }
   return { kind: 'running', sandbox };

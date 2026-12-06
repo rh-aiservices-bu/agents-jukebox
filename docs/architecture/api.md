@@ -150,13 +150,14 @@ yet: the reported tier resolves a stale volatile state to `null`,
 never to a stale object, and the manifest tier's projection does not
 set the field; the UI handles it defensively).
 
+The `status` of every item is the durable projection (#372, ADR-018):
+one `lifecycleStates` read over the page's agent ids — desired vs observed,
+no gateway call in the read path (see [§ Status projection](#status-projection-80-372)).
+
 Errors: 401 (gate); 400 `invalid_limit`; 400 `invalid_owner` (admin
 only, before any store read); 500 `internal`. The
-200-never-fails degradation is unchanged: a failed status projection
-answers 200 — with the last-known statuses when the cache holds one
-(a warm refresh failure, ≤ 3 s stale nominally, stale for the whole
-outage otherwise) and every agent `error` when no cached map exists
-(a cold failure).
+200-never-fails degradation is unchanged: a failed projection read
+answers 200 with every agent `error` (and one warn), never a 5xx.
 
 ### `POST /api/agents`
 
@@ -809,16 +810,15 @@ request waited for the lock, #179); 403 `agent_owner_required`; 400
 `invalid_body` / `invalid_host` / `invalid_env_name` /
 `reserved_env_name` / `invalid_env_value` / `secret_value_rejected`
 (rejection bodies and log lines name keys or indexes only, never
-values — ADR-012); 409 `agent_busy` (another lifecycle/config operation
-held this agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the request's
-queued work is CANCELLED, not deferred — the config write never runs
-after the 409, and a retry starts fresh — #179); 502
+values — ADR-012); 409 `agent_busy` (another config/delete/credential
+operation held this agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the
+request's queued work is CANCELLED, not deferred — the config write never
+runs after the 409, and a retry starts fresh — #179; lifecycle no longer
+contends this lock since #372); 502
 `agent_runtime_failed` — a compose failure (pre-commit: nothing is
 stored, applied or audited) or a failed live apply (the stored write
-stands and the 502 audits `outcome: 'live-apply-failed'`); the live apply
-renders through `sendRuntimeError`, whose shared `mapError` mapping also
-defines 409 `agent_busy` and 504 `agent_runtime_timeout` for the
-lifecycle RPCs; 500.
+stands and the 502 audits `outcome: 'live-apply-failed'`; the live apply
+renders through `sendRuntimeError`); 500.
 
 ### `DELETE /api/agents/:id?deleteData=true|false`
 
@@ -870,7 +870,12 @@ response. A successful delete removes the row (#224).
 
 The sandbox is removed first, via `agents/runtime.ts`'s `remove`,
 before the row or the volume is touched (D10, #80): a failure or
-timeout here leaves the agent row and its volume untouched. Once the
+timeout here leaves the agent row and its volume untouched. Inside the
+same synchronous, locked span the agent's `agent_runtime` row is cleared
+after `runtime.remove` succeeds (so the reconciler stops touching the
+agent) and restored — observed `off`, failure budget kept — if a later
+delete step fails (#372, ADR-018); delete semantics are otherwise
+unchanged and no desired-state write happens. Once the
 row is gone, the agent's attached `/term/:agentId` sockets are
 re-decided and any still open are closed with `4403`
 `TERM_CLOSE_REVOKED` before the response (#150,
@@ -904,9 +909,9 @@ delete waited for the lock, #179); 403
 maximum kept volumes; nothing was touched: the sandbox, the credentials,
 the PVC and the agent row are unchanged; only a `deleteData=false` delete
 is refused); 409
-`agent_busy` (another lifecycle/config operation held this agent's
-lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the delete's queued work is
-CANCELLED, not deferred — a 409 means the delete did not happen and it
+`agent_busy` (another config/credential/approval operation held this
+agent's lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; the delete's queued work
+is CANCELLED, not deferred — a 409 means the delete did not happen and it
 will not run later; a retry starts fresh — #179); 409
 `sandbox_name_conflict` (the sandbox's labels do not match this agent —
 `remove()`'s label guard: an out-of-band sandbox reused the name; the
@@ -990,63 +995,33 @@ still listed); 500.
 
 Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
 
-Starts the agent's sandbox from the state machine keyed by its observed
-gateway phase (absent → create; stopped or suspended → `startSandbox`,
-see [§ Status projection](#status-projection-80) for the suspended
-phase; already running → no-op success; `error`/conflict → mapped per the
-table below).
+Writes the desired state (`desired_state = 'running'`) and answers with the
+durable projection (#372, ADR-018). The route never calls the gateway: the
+reconciler observes the sandbox and runs the one step toward the desired
+state (create when absent; `startSandbox` when stopped or suspended, see
+[§ Status projection](#status-projection-80-372); already running → no-op),
+retrying with backoff. The fast-transition wait is **0 ms** — the intent
+write signals the loop and the SPA's 500 ms poll renders the transition.
 
 Request body: none (empty JSON object).
 
-Success: 202 `AgentDetail` with the projected post-action `status`. The
-202 body's `updatedAt` is the best-effort attempt stamp written before
-the post-lock re-read. The same stamp applies to `stop` (success and
-failure) and to a failed `recreate` (a successful recreate moves the
-column via the generation bump); a refusal before the runtime — the
-running-cap 409, the PVC 5xx — and start's row-gone 404 do not stamp.
-The column is not an activity signal: a rename moves it too (#224).
+Success: 200 `AgentDetail` with the projected `status` (`starting` when the
+sandbox is not yet running at the generation; the observed word otherwise).
+The body's `updatedAt` is the best-effort attempt stamp written after the
+intent write. The same stamp applies to `stop` (success path only — there
+is no synchronous attempt left to fail); a refusal before the intent — the
+running-cap 409, the PVC 5xx — and the row-gone 404 do not stamp. The
+column is not an activity signal: a rename moves it too (#224).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
-agent, stranger, or the row vanished between the lookup and the start —
-including a concurrent lifecycle operation that committed while the
-start waited for the per-agent lock, #179); 409
-`running_limit_reached` (#94 — the agent OWNER's running count
-(`running`/`starting`, a ≤ 3 s cached projection, or the last-known map
-for the whole outage) has reached `max_running_agents_per_user`; a
+agent, stranger, or the row vanished at the intent write); 409
+`running_limit_reached` (#94/#372 — the agent OWNER's durable running count
+(`running`/`starting`) has reached `max_running_agents_per_user`; a
 shared user's or another admin's start consumes the owner's slots, and
 the exemption covers only an admin's OWN agents; a start of an agent
-already `running`/`starting` is the runtime's no-op and is allowed
-through; advisory-strength under concurrent starts — the count is a
-cached projection, not a row lock); 409
-`agent_busy` (a conflicting transition is in flight at the gateway, or
-an admitted-but-unresolved requestId recurred after the bump-once
-retry — ADR-009 amendment, or a bounded requestId-less operation
-(recreate, updateNetworkPolicy) whose deadline expired with the
-outcome unknown — #181, or a create that met a workload Pod the
-sandbox controller had not yet reaped from a previous sandbox — #224
-(transient: a retry after the reap converges and the console never
-deletes the Pod), or another lifecycle/config operation held this
-agent's per-agent lock past `AGENT_LOCK_WAIT_TIMEOUT_MS`; in the
-lock-wait case the queued start is CANCELLED, not deferred, and a retry
-starts fresh — #179); 409
-`sandbox_name_conflict`; 502
-`agent_runtime_failed`; 502 `credential_rule_l4_only` (the gateway
-refused the create because a credentialed host in the composed policy
-sits in an L4-only rule — a shared provider's declared host is also
-credentialed and the gateway has not been configured to inspect it;
-the attach itself succeeds — the refusal is at this create leg; enable
-L7 inspection or set `allow_uninspected_credentials` for the host's
-rule, see
-[§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212));
-502 `credential_env_var_conflict` (a relayed credential's env var is also
-supplied by the agent harness's platform provider — a pre-existing row, or
-a provider that lags a committed profile rename; the fixed copy tells the
-user to delete and recreate the credential with a different variable name,
-and the gateway's own text stays in the request log — see
-[§ Credential env-var collision guard (#334)](deployment.md#credential-env-var-collision-guard-334));
-504 `agent_runtime_timeout`; 500
-`agent_env_invalid` (the shared/derived env failed composition — the
-message never embeds the gateway's own cause text, CWE-209); 500
+already `running`/`starting` occupies no new slot and is allowed through;
+advisory-strength under concurrent starts — the count is a projection, not
+a row lock); 500
 `internal` (the route's generic catch-all for any unexpected handler
 failure — including the agent PVC's existence lookup failing, which is
 fail-closed: the sandbox is never admitted against unknown storage);
@@ -1067,66 +1042,77 @@ startable-retryable; a 409 `create_failed` from the API server means a
 concurrent start healed the PVC first and the request proceeds. The
 shared claim (`sharedVolumeName`) is never re-provisioned here.
 
+A runtime step that keeps failing is not a route error: the projection
+turns `error` after the attempt bound (8 consecutive failures), the code
+stays in the server log (`last_error`), and the next intent or the hourly
+retry recovers. The pre-#372 live codes (`agent_busy`,
+`agent_runtime_*`, `sandbox_name_conflict`, `credential_rule_l4_only`,
+`credential_env_var_conflict`, `agent_env_invalid`) can no longer be
+produced by this route.
+
 ### `POST /api/agents/:id/stop`
 
 Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
 
-Stops the agent's sandbox (`stopSandbox`) if it is running; a no-op
-success if already stopped or absent.
+Writes the desired state (`desired_state = 'stopped'`) and answers with the
+durable projection (#372, ADR-018). The reconciler calls `stopSandbox` when
+the sandbox is running; already stopped or absent is a converged no-op. The
+route never calls the gateway; the fast-transition wait is 0 ms.
 
 Request body: none (empty JSON object).
 
-Success: 202 `AgentDetail` with the projected post-action `status`.
+Success: 200 `AgentDetail` with the projected `status` (`stopping` while a
+running sandbox has not yet stopped; the observed word otherwise). The
+attempt stamp applies on success (as on `start`).
 
-Errors: same set as `start` above — including the `agent_busy` lock-wait
-cause (stop acquires the same per-agent lock; #179) and the 429
-`rate_limited` bucket (10/60 s, #184; the `x-ratelimit-*` headers as on
-`start`) — EXCEPT the PVC-heal codes (502 `volume_provision_failed`,
-507 `storage_quota_exceeded`): stop never provisions (the #180 self-heal
-runs on start and recreate only).
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (the row vanished
+at the intent write); 429 `rate_limited` (10/60 s, #184; the
+`x-ratelimit-*` headers as on `start`); 500 `internal`. No PVC-heal codes
+(stop never provisions — the #180 self-heal runs on start and recreate
+only) and no live-runtime codes (a failed step is the projected `error`
+after the attempt bound).
 
 ### `POST /api/agents/:id/recreate`
 
 Who: owner, shared or admin. `loadAgentForUser(req, id, { requireOwner: false })`.
 
-Bumps `generation`, deletes the existing sandbox (waiting up to
-`agentRuntime.deleteTimeoutMs`), then creates a fresh one at the bumped
+Commits one transaction that bumps `generation` and sets
+`desired_state = 'running'` (with a baseline row one generation behind when
+none exists), then answers the bumped row (#372, ADR-018 D6). The
+reconciler deletes the existing sandbox (waiting up to
+`agentRuntime.deleteTimeoutMs`) and creates a fresh one at the bumped
 generation — never the reverse order. Used when a startup-only setting
 changed and a stop/start cannot pick it up.
 
 Request body: none (empty JSON object).
 
-Success: 202 `AgentDetail` with `generation` incremented and the
-projected post-action `status`.
+Success: 200 `AgentDetail` with `generation` incremented and the projected
+`status` (`starting` — the replace is pending or in flight).
 
-Errors: same set as `start` above — **including `409
-running_limit_reached`**: recreate ends in a sandbox create, so it is
-charged against the agent OWNER's running quota exactly like a start
-(#94 review ruling; a recreate of a stopped agent is not a cap bypass).
+Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (the row vanished
+at the intent write); **409 `running_limit_reached`**: a recreate ends in a
+sandbox create, so it is charged against the agent OWNER's running quota
+exactly like a start (#94 review ruling; a recreate of a stopped agent is
+not a cap bypass; the already-`running`/`starting` short-circuit keeps the
+legitimate running-agent recreate passing — it occupies no new slot — and
+the check runs before the intent, so a refused recreate leaves the sandbox
+untouched); 429 `rate_limited` (10/60 s, #184; the `x-ratelimit-*` headers
+as on `start`); 500 `internal`.
 
 Like start, recreate first self-heals a missing agent PVC (the #180
 create-cut heal: re-provision from the catalog `volume_size`, row kept,
 shared claim never re-provisioned — see start's Errors for the 500/502/507
 shapes).
 
-The create leg classifies the same gateway refusal, so a recreate whose
-fresh sandbox is refused answers the same `502 credential_rule_l4_only`
-or `502 credential_env_var_conflict`
-(see start's Errors and
-[§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)).
-
-The already-`running`/`starting` short-circuit keeps the legitimate
-running-agent recreate ("restart to apply") passing — it occupies no new
-slot — and the check runs before the delete, so a refused recreate
-leaves the sandbox untouched. Plus 404 `agent_not_found` if the agent
-row was deleted out-of-band between resolution and the runtime call —
-including while the recreate waited for the per-agent lock (#179); the
-`agent_busy` lock-wait cause applies here too (recreate acquires the
-same per-agent lock), and as with start/DELETE/config-PUT the 409'd
-queued work is CANCELLED, not deferred — the recreate never runs after
-the 409, and a retry starts fresh (#179). Recreate is also rate-limited
-(429 `rate_limited`, 10/60 s, #184; the `x-ratelimit-*` headers as on
-`start`).
+The reconciler's create leg classifies the same gateway refusals
+(`credential_rule_l4_only`, `credential_env_var_conflict`); they are no
+longer route errors — the route has already answered 200 with `starting`,
+and a persistent refusal surfaces as the projected `error` after the
+attempt bound, with the code in the server log
+(see
+[§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)
+and
+[§ Credential env-var collision guard (#334)](deployment.md#credential-env-var-collision-guard-334)).
 
 ### `POST /api/agents/:id/term/ticket`
 
@@ -1326,12 +1312,12 @@ gateway read when no platform provider is attached. A profile-read failure
 fails closed (`502 credential_env_check_unavailable`, retry) — never a
 silently unvetted 201.
 
-The create holds the agent's lifecycle/config lock for its whole span —
-the same per-agent lock the lifecycle routes and the runtime use — and
-re-checks inside it that the row still exists (a liveness check, not an
-auth re-run). A create queued past `AGENT_LOCK_WAIT_TIMEOUT_MS` answers
-`409 agent_busy`, its queued work is cancelled, and it writes nothing
-(#176).
+The create holds the agent's config lock for its whole span — the same
+per-agent lock the config PUT and DELETE use (lifecycle no longer takes it
+since #372) — and re-checks inside it that the row still exists (a
+liveness check, not an auth re-run). A create queued past
+`AGENT_LOCK_WAIT_TIMEOUT_MS` answers `409 agent_busy`, its queued work is
+cancelled, and it writes nothing (#176).
 
 Success: 201 `AgentCredential` (`{ id, name, envVar, hosts,
 createdAt }` — no `value`, no `providerName`, and no `needsReEntry`: the
@@ -1365,8 +1351,8 @@ or gateway call — fail-closed, never a silently unvetted 201); 409
 `credential_name_taken` (the per-agent
 label unique); 409 `credential_limit_reached` (the per-agent count cap,
 `CREDENTIAL_MAX_PER_AGENT`, default 20, 0 = off — #184; the caller
-resolves it by deleting a credential); 409 `agent_busy` (a lifecycle or
-config operation holds the per-agent lock past
+resolves it by deleting a credential); 409 `agent_busy` (a config,
+delete or credential operation holds the per-agent lock past
 `AGENT_LOCK_WAIT_TIMEOUT_MS`; the queued create is CANCELLED, never
 deferred, and writes nothing — #176). Order at create: the admin
 ceiling check FIRST (fail-closed, nothing written), then the hosts
@@ -1412,9 +1398,10 @@ A detach that reaches its RPC deadline answers the same 502
 agent DELETE path is unaffected: it removes the sandbox before releasing the
 providers, so it passes no sandbox name and never detaches.
 
-The delete joins the agent's per-agent lifecycle/config lock (#235):
-the lock is acquired after the authorization lookup and before the row
-is read, so the read can only see a credential whose create completed —
+The delete joins the agent's per-agent config lock (#235; lifecycle no
+longer takes it, #372): the lock is acquired after the authorization
+lookup and before the row is read, so the read can only see a credential
+whose create completed —
 a DELETE can no longer land between a concurrent credential POST's row
 insert and its provider create. A delete queued past
 `AGENT_LOCK_WAIT_TIMEOUT_MS` answers `409 agent_busy` (its queued
@@ -1851,9 +1838,9 @@ the admin surface.
 Who: any session (the global gate only). The caller's own view of the
 per-user limits (#94/#143): the `quotas` singleton's three values plus the
 caller's own usage — one `listOwnedAgents` read, one `countKeptVolumes`
-read and one `statusMap()` projection (a ≤ 3 s cache; see
-[Status projection](#status-projection-80); `running`/`starting` count as
-running; the ADR-010 #80 rule: status is never stored).
+read and one `lifecycleStates` projection (#372: the durable desired/
+observed state; `running`/`starting` count as running; see
+[Status projection](#status-projection-80-372)). No gateway call, no cache.
 
 Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
 `maxAgentsPerUser`, `maxRunningAgentsPerUser`, `maxKeptVolumesPerUser`
@@ -1863,16 +1850,9 @@ count), `runningAgents` (the caller's owned agents projected
 `agent_kept_volumes` rows — a live count of the kept bound's usage, the
 `deleteData=false` deletes included).
 
-Errors: 401; 500 (a failed quotas read, or a status sweep with no
-cached map — a cold failure is fail-loud: an unknown usage number would
-be misleading). A WARM refresh failure (a cached map exists) answers 200
-with the last-known projection, so `runningAgents` may be under-reported
-for up to the sweep's duration. There is no server-side poll: the next
-request — on page load, the Agents page's 30 s read (skipped while the
-tab is hidden) or right after a lifecycle transition, plus the owned-count
-change itself (#189) — sweeps fresh as soon as the gateway recovers; until
-then the served `runningAgents` can stay stale (#183's single-flight
-cache).
+Errors: 401; 500 (a failed quotas or projection read — fail-loud: an
+unknown usage number would be misleading). The projection's freshness is
+the reconciler's observation interval (ADR-018), not a separate poll.
 
 ### `PUT /api/admin/quotas` (#94, #143)
 
@@ -2172,20 +2152,41 @@ replacement or an agent deletion de-authorizes it (#150). Full
 protocol (frames, close codes, the frontend's retry rule):
 [`overview.md`](overview.md#terminal-frame-protocol).
 
-## Status projection (#80)
+## Status projection (#80, #372)
 
-`status` on every `AgentSummary`/`AgentDetail` is projected live from
-the gateway (`projectAgentStatus`, `agents/runtime.ts`); it is never a
-stored column. The detail path reads the sandbox live on every request.
-The list path rides the #183 single-flight cache: the kind-selector
-sweep runs at most once per 3 s TTL (shared by the list, the running
-cap, `GET /api/quotas` and the presence collector), so a listed
-agent's status may be up to 3 s old; every lifecycle mutation
-(start/stop/recreate/remove) invalidates the cache immediately, and a
-WARM refresh failure (a cached map exists) serves the last-known map
-with one warning instead of failing.
+`status` on every `AgentSummary`/`AgentDetail` is the **durable projection**
+(#372, ADR-018 § Projection): desired state (`agents.desired_state`) vs the
+last observed sandbox phase and the generation the sandbox was applied at
+(`agent_runtime`). It is never a live gateway call in the read path: the
+detail route reads the row (`projectionOf`), the list/quotas/running-cap read
+one `lifecycleStates` query for their page.
 
-| Gateway-observed sandbox | `status` |
+| Durable state | `status` |
+|---|---|
+| attempts ≥ 8 (the failure budget) | `error` |
+| desired running, observed `error` | `error` |
+| desired running, observed `running`, applied = current generation (or NULL) | `running` |
+| desired running, anything else (off, starting, stopping, a stale generation) | `starting` |
+| desired stopped, observed `off` or `error` | the observed word |
+| desired stopped, observed `running`, `starting` or `stopping` | `stopping` |
+
+`starting` therefore covers a pending recreate (applied generation behind)
+as well as "the user asked for running and the sandbox is not there yet";
+`stopping` is the reverse. A stop of an already-stopped sandbox answers
+`stopping` for at most one reconcile tick (the stale no-op, ADR-018 D5).
+`last_error` never rides the wire.
+
+Freshness: the reconciler observes due rows every ~3 s poll and re-observes
+converged/transitional rows every ~5 s / ~2 s, so a listed status is at most
+roughly one poll + batch latency old; lifecycle mutations write the intent
+immediately and signal the loop (0 ms wait, ADR-018). A failed projection
+read degrades the list to `error` per agent (200); an enforced read (the
+running cap, `GET /api/quotas`) fails 500.
+
+The observed phase bucket is the gateway mapping below (`observedStateOf`,
+`agents/runtime.ts`) — the same five words, one sandbox read:
+
+| Gateway-observed sandbox | observed state |
 |---|---|
 | no sandbox (never created, or removed) | `off` |
 | exists, labels don't match this agent's id | `error` |
@@ -2194,7 +2195,7 @@ with one warning instead of failing.
 | exists, phase `ready` | `running` |
 | exists, phase `stopping`, `deleting` or `suspending` | `stopping` |
 | exists, any other phase (e.g. `failed`) | `error` |
-| the status read itself throws | `error` |
+| the status read itself throws | the row keeps its last observed state |
 
 `suspending`/`suspended` are OpenShell 0.1.10 phases (#265): a sandbox
 suspended out of band is frozen, not failed, so the in-flight phase

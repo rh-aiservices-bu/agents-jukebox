@@ -106,16 +106,22 @@ consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
 plus a purge of expired rows on every mint bounds the table — single use
 holds across replicas and under concurrency, so ticket statelessness is no
 longer a reason for one replica. What remains per pod: (1) `#179`'s
-per-agent lifecycle/config locks (`agents/agent-lock.ts`) — no DB-level
-lock guard is built; (2) the live-revocation registry
+per-agent config/delete locks and the credential/approval locks
+(`agents/agent-lock.ts`) — no DB-level lock guard is built for those;
+during a rollout the reconciler's DB lease (#372, ADR-018) is cross-pod
+but the config writes are not, so two pods can still race a config PUT;
+(2) the live-revocation registry
 (`term/revocation.ts`) — a share replacement closes only the sockets
 registered on the pod that served it; (3) the per-agent/per-user socket
 caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
-the effective cap. The chart pins no pod update strategy, so
+the effective cap. Lifecycle is **no longer** a per-pod fact: start/stop/
+recreate write the desired state and a PostgreSQL-leased reconciler
+converges the sandbox, so #271 still holds for the other three facts, not
+for lifecycle. The chart pins no pod update strategy, so
 Kubernetes' default RollingUpdate briefly runs old and new pods side by
-side during a rollout — inside that window the locks, the registry and
-the caps are per pod. Scaling out (or a long-lived two-pod window) needs
-those three shared, not the ticket store.
+side during a rollout — inside that window the config locks, the
+registry and the caps are per pod. Scaling out (or a long-lived two-pod
+window) needs those three shared, not the ticket store.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -620,7 +626,7 @@ out-of-range value at boot — the schema just fails the deploy earlier.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the presence collector stops, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
+| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the reconciler stops **first** (no new claim/step starts; an in-flight step is cut at pool close, its lease expires and the next pod/boot retries — idempotent by design, #372/ADR-018), then the presence collector, the permission and retention sweeps, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
 
 The chart's console container adds `lifecycle.preStop` (`sleep 5` — the
 OpenShift Route/Service stops sending new connections to the pod before

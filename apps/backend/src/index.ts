@@ -43,6 +43,7 @@ import {
 } from './credentials/index.js';
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
+  bindAgentRuntimeStore,
   clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
@@ -68,6 +69,7 @@ import {
   createNetworkCeilingProvider,
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
+import { createReconciler, RECONCILE_POLL_MS } from './reconciler/index.js';
 import {
   bindSessionApiStores,
   bindSessionPermissionStore,
@@ -183,6 +185,13 @@ async function run(): Promise<void> {
     warn: (message) => runtimeWarn(message),
     cacheMs: config.appProxy?.endpointCacheMs ?? 30_000,
   });
+  // #372 — the intent/runtime-row store: the routes write through the
+  // runtime's intent methods; the reconciler claims/seeds through the same
+  // bound store.
+  const agentRuntimeStore = bindAgentRuntimeStore(db);
+  // #372 — the reconciler's wake signal, same late-binding shape as
+  // `runtimeWarn`: the runtime is built before the loop exists.
+  let reconcilerSignal = (): void => {};
   // #201 (review r1) — ONE runtime instance shared by the agents block
   // and the presence collector's statusMap (no duplicated label-selector
   // literal, no double sweep). Hoisted above the collector so both
@@ -210,9 +219,11 @@ async function run(): Promise<void> {
     listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
     getHarness: (harness) => harnessStore.getHarness(harness),
     deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
-    // #179 — the same loaded value the agents block passes to
-    // registerAgentRoutes (one lock configuration per process).
-    lockWaitMs: agentLockConfig.lockWaitMs,
+    // #372 — the intent writes and the runtime row; the reconciler shares
+    // the same bound store.
+    runtimeStore: agentRuntimeStore,
+    // #372 — the loop's wake signal (repointed after the loop is built).
+    notify: () => reconcilerSignal(),
     // #148 — dereference the late-bound sink per call, never a captured
     // function: the repoint after `createApp` must take effect.
     warn: (message) => runtimeWarn(message),
@@ -478,6 +489,23 @@ async function run(): Promise<void> {
   // #148 — the app exists now, so the runtime's warnings go through the pino
   // logger and its #87 credential scrubber for the rest of the process.
   runtimeWarn = (message) => app.log.warn(message);
+  // #372 — the reconciler: one loop, leases in PostgreSQL. `start()`
+  // schedules the first tick, whose seed reads one gateway sweep before any
+  // row can be claimed; the signal is late-bound into the runtime above so a
+  // route's intent write wakes the loop without a dependency cycle.
+  const reconciler = createReconciler({
+    db,
+    agentStore,
+    runtimeStore: agentRuntimeStore,
+    runtime: agentRuntime,
+    log: {
+      info: (message, fields) => app.log.info(fields ?? {}, message),
+      warn: (message, fields) => app.log.warn(fields ?? {}, message),
+    },
+    pollMs: RECONCILE_POLL_MS,
+  });
+  reconciler.start();
+  reconcilerSignal = () => reconciler.signal();
   // #356 — the permission timeout sweep starts beside the presence collector
   // (after the logger exists, before the listener): an unanswered request is
   // expired to `deny` at the deploy setting, one `session.permission` audit
@@ -512,6 +540,7 @@ async function run(): Promise<void> {
   // app.close().
   const onShutdown = createShutdownHandler({
     app,
+    reconciler,
     presenceCollector,
     permissionSweeper,
     retentionSweeper,

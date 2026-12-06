@@ -106,8 +106,10 @@ export async function deleteKeptVolume(pvcName: string): Promise<void> {
   await apiFetch(keptVolumePath(pvcName), { method: 'DELETE' });
 }
 
-// #80 — agent runtime lifecycle. All three answer 202 with the projected
-// post-action `AgentDetail` (D12); the body is always `{}` (no payload).
+// #80/#372 — agent runtime lifecycle. All three write the intent and answer
+// 200 with the durable projected `AgentDetail` (ADR-018: the route never
+// waits for the gateway — the store's 500 ms poll picks up the transition);
+// the body is always `{}` (no payload).
 export function startAgent(id: string): Promise<AgentDetail> {
   return apiJson<AgentDetail>(
     `/api/agents/${encodeURIComponent(id)}/start`,

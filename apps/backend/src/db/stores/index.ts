@@ -20,6 +20,13 @@ export {
   listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
+  type AgentRuntimeStore,
+  bindAgentRuntimeStore,
+  type LifecycleActor,
+  type LifecycleDesiredState,
+  type LifecycleState,
+} from './agent-runtime-store.js';
+export {
   type AgentStatusRow,
   clearAllSessionTiers,
   clearManifestTier,

@@ -41,6 +41,7 @@ import {
   AgentNotFoundError,
   AgentOwnerUnknownError,
   AgentSandboxNameTakenError,
+  type LifecycleState,
   SharedProviderMissingError,
   SharedVolumeRegistryMissingError,
 } from '../db/index.js';
@@ -97,11 +98,12 @@ import { registerKeptVolumeRoutes } from './kept-volume-routes.js';
 import type { AgentLimits } from './limits.js';
 import type { PendingNetworkRequestCounts } from './network-request-counts.js';
 import { resolvePresence } from './presence/resolve.js';
-import { type ComposedPolicy, createRecompose, statusOfOrDegraded } from './recompose.js';
+import { type ComposedPolicy, createRecompose } from './recompose.js';
 import {
   type AgentRuntime,
   AgentRuntimeError,
   countActiveAgents,
+  DEFAULT_LIFECYCLE_STATE,
   projectAgentStatus,
 } from './runtime.js';
 import type { AgentStore } from './store.js';
@@ -412,10 +414,10 @@ function diagnosticOf(err: unknown): string | undefined {
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
 }
 
-// #80: status is projected live from the gateway (D3), never stored —
-// every call site passes the status it already has (statusMap for the
-// list route, statusOf for get/patch, the runtime's own return value for
-// create/start/stop/recreate).
+// #80/#372: status is the durable projection (ADR-018) — desired vs observed,
+// never a gateway call in the read path. Every call site passes the status it
+// already has (lifecycleStates for the list/cap, projectionOf for get/patch,
+// the intent writes' own projection for create/start/stop/recreate).
 function toAgentSummary(agent: Agent, role: AgentRole, status: AgentStatus): AgentSummary {
   return { ...agent, status, role };
 }
@@ -427,6 +429,22 @@ function toAgentDetail(
   status: AgentStatus,
 ): AgentDetail {
   return { ...toAgentSummary(agent, role, status), shares };
+}
+
+/** #372 — the durable projection for one agent; a failed read or a vanished
+ *  row degrades to `error` and logs a warn — never a 5xx for a read that has
+ *  an honest degraded answer (the `statusOfOrDegraded` shape). */
+async function projectionOfOrDegraded(
+  log: FastifyRequest['log'],
+  runtime: Pick<AgentRuntime, 'projectionOf'>,
+  agentId: string,
+): Promise<AgentStatus> {
+  try {
+    return (await runtime.projectionOf(agentId)) ?? 'error';
+  } catch (err) {
+    log.warn({ agentId, err }, 'agent status: projection read failed; reporting error');
+    return 'error';
+  }
 }
 
 /** #92 — the one `{ attached, available }` read pair the GET and PUT
@@ -444,33 +462,28 @@ async function readSharedProviders(
   return { attached, available };
 }
 
-// #94 — the max-running cap on start (spec 2026-11-03 design). The count is
-// the AGENT OWNER's projected count (`agent.ownerSub`), never the caller's:
-// a shared user's or another admin's start consumes the owner's slots
-// (ADR-010 #139 amendment's ownership rule, the L6 hand-off). The admin
+// #94/#372 — the max-running cap on start/recreate, checked BEFORE the intent
+// write against the AGENT OWNER's durable projection (`agent.ownerSub`), never
+// the caller's: a shared user's or another admin's start consumes the owner's
+// slots (ADR-010 #139 amendment's ownership rule, the L6 hand-off). The admin
 // exemption therefore covers only an admin's OWN agents — the rule is about
 // the admin's capabilities, not about bypassing another user's quota.
 //
-// Deliberately no try/catch: a failed quota read propagates to
-// `agentRouteErrorHandler` (500) — fail-closed, never a silent uncapped
-// start (the runtime.ts philosophy); a status sweep failure is
-// fail-loud only COLD (no cached map — 500), while a warm failure
-// serves the last-known map (≤ 3 s old in normal operation, stale for
-// the whole outage) — #183's single-flight cache.
-// Unlike the count cap this cannot be row-locked (the count is a cached
-// gateway projection, last-known for a whole outage), so it is
-// advisory-strength under concurrent starts — the TOCTOU class already
-// noted on the delete/replace routes.
+// One `lifecycleStates` read — no gateway call, no 3 s cache: a DB failure
+// propagates to `agentRouteErrorHandler` (500), fail-closed, never a silent
+// uncapped start. Advisory strength is unchanged (count-then-write without a
+// row lock), documented in ADR-018; `running`/`starting` occupy a slot,
+// `error` does not.
 //
 // An agent already projecting `running`/`starting` is let through: its start
-// is the runtime's idempotent no-op and occupies no NEW slot (api.md: already
-// running → no-op success).
+// is the reconciler's converged no-op and occupies no NEW slot (api.md:
+// already running → no-op success).
 async function checkRunningCap(input: {
   agent: Agent;
   caller: AgentCaller;
   quotas: Pick<QuotasStore, 'getQuotas'>;
   store: Pick<AgentStore, 'listOwnedAgents'>;
-  runtime: Pick<AgentRuntime, 'statusMap'>;
+  runtime: Pick<AgentRuntime, 'lifecycleStates'>;
 }): Promise<AgentErrorBody | undefined> {
   const { maxRunningAgentsPerUser } = await input.quotas.getQuotas();
   if (maxRunningAgentsPerUser <= 0) {
@@ -480,15 +493,12 @@ async function checkRunningCap(input: {
     return undefined;
   }
   const owned = await input.store.listOwnedAgents(input.agent.ownerSub);
-  const statusMap = await input.runtime.statusMap();
-  const ownStatus = projectAgentStatus(
-    statusMap.get(input.agent.sandboxName) ?? null,
-    input.agent.id,
-  );
+  const states = await input.runtime.lifecycleStates(owned.map((agent) => agent.id));
+  const ownStatus = projectAgentStatus(states.get(input.agent.id) ?? DEFAULT_LIFECYCLE_STATE);
   if (ownStatus === 'running' || ownStatus === 'starting') {
     return undefined;
   }
-  if (countActiveAgents(owned, statusMap) >= maxRunningAgentsPerUser) {
+  if (countActiveAgents(owned, states) >= maxRunningAgentsPerUser) {
     return RUNNING_LIMIT_REACHED(maxRunningAgentsPerUser);
   }
   return undefined;
@@ -586,10 +596,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
   // the runtime. The shared claim (sharedVolumeName) is NEVER
   // re-provisioned here — creating a PVC under a shared registry name
   // would be a #214/#92-registry violation; its absence still fails
-  // gateway admission as today. MUST NOT wrap withAgentLock: the
-  // primitive is non-reentrant (agent-lock.ts) and runtime.start/
-  // recreate acquire it internally — a route-level lock here
-  // self-deadlocks.
+  // gateway admission as today. NOT wrapped in withAgentLock: lifecycle
+  // routes acquire nothing since #372 (the reconciler's PostgreSQL lease
+  // serializes the steps, agent-lock.ts) — only configuration writes and the
+  // synchronous delete take the per-process lock, in their own route
+  // closures. Locking here would
+  // serialize this heal against them and protect nothing: the
+  // concurrent-DELETE window noted at the start route is the accepted
+  // residual, and the non-reentrant primitive (agent-lock.ts) would
+  // deadlock any future caller that already holds the key.
   //
   // Returns TRUE when it has already replied (the caller must return
   // immediately), FALSE to proceed. The reply object itself is NOT
@@ -672,14 +687,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     }
     return false; // provisioned (or already existed) — proceed
   }
-  // 1. List — one `statusMap()` call projects every agent's status (D3);
-  // a failed projection degrades every agent to `error` rather than
-  // failing the list (the route still answers 200). #111: the pending
+  // 1. List — one `lifecycleStates()` read projects every agent's status
+  // from the durable desired/observed state (#372, ADR-018); a failed
+  // projection degrades every agent to `error` rather than failing the
+  // list (the route still answers 200). #111: the pending
   // network-request counts ride the same list (one `countsFor(agents)`
   // sweep, never rejects — no try/catch); an agent without a map entry
-  // (the dep absent, or the sweep's read failed) gets NO
-  // `pendingNetworkRequests` field → no badge (the statusOfOrDegraded
-  // degradation philosophy above). #183: the response is the
+  // (the dep absent, or the read failed) gets NO
+  // `pendingNetworkRequests` field → no badge (the degraded-projection
+  // philosophy above). #183: the response is the
   // `{ agents, total, truncated }` envelope behind the AGENTS_LIST_MAX
   // cap; visibility semantics unchanged.
   app.get('/api/agents', { errorHandler: agentRouteErrorHandler }, async (req, reply) => {
@@ -714,15 +730,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       agents = await store.listAgentsByOwner(ownerSub, lv.value);
       total = await store.countAgentsByOwner(ownerSub);
     }
-    let statusMap: Awaited<ReturnType<AgentRuntime['statusMap']>> | undefined;
+    let states: Map<string, LifecycleState> | undefined;
     try {
-      statusMap = await runtime.statusMap();
+      states = await runtime.lifecycleStates(agents.map((agent) => agent.id));
     } catch (err) {
       req.log.warn(
         { err },
         'agent list: status projection failed; reporting error for every agent',
       );
     }
+    const statusOfAgent = (agent: Agent): AgentStatus =>
+      states === undefined
+        ? 'error'
+        : projectAgentStatus(states.get(agent.id) ?? DEFAULT_LIFECYCLE_STATE);
     const pendingCounts =
       pendingNetworkRequestCounts === undefined
         ? undefined
@@ -730,7 +750,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
     // #201 — one presence read for all listed agents, in ONE try/catch:
     // a failed read omits the field everywhere and keeps the 200 (the
-    // statusMap degradation pattern above). `presencePollMs` absent OR 0
+    // degraded-projection pattern above). `presencePollMs` absent OR 0
     // = the presence layer is not wired / polling off ⇒ the field stays
     // absent (review r1 MED: 0 is documented "off", not "poll always").
     let presenceById: Map<string, AgentPresence | null> | undefined;
@@ -740,10 +760,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         const volatileMs = 3 * presencePollMs;
         const entries = await Promise.all(
           agents.map(async (agent) => {
-            const status =
-              statusMap === undefined
-                ? ('error' as const)
-                : projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+            const status = statusOfAgent(agent);
             return [
               agent.id,
               resolvePresence(await store.getAgentStatus(agent.id), status, now, volatileMs),
@@ -757,10 +774,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     }
     return reply.code(200).send({
       agents: agents.map((agent) => {
-        const status =
-          statusMap === undefined
-            ? 'error'
-            : projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+        const status = statusOfAgent(agent);
         return {
           ...toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole, status),
           ...(pendingCounts?.has(agent.id)
@@ -996,7 +1010,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const status = await statusOfOrDegraded(req.log, runtime, lookup.agent);
+      const status = await projectionOfOrDegraded(req.log, runtime, lookup.agent.id);
       // #201 — one presence read for the detail view; a failed read omits
       // the field and keeps the 200 (the list route's degradation
       // pattern). The three-state wire contract: object = live presence,
@@ -1159,7 +1173,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         if (agent === undefined) {
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
-        const status = await statusOfOrDegraded(req.log, runtime, agent);
+        const status = await projectionOfOrDegraded(req.log, runtime, agent.id);
         auditWrite(req, AUDIT_EVENTS.agentUpdate, {
           agentId: agent.id,
           fields: Object.keys(v.value),
@@ -1479,12 +1493,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(400).send(v.body);
       }
       // #179 — the whole remove→credential-teardown→volume→row→revocation
-      // span holds the per-agent lock, so it cannot interleave a
-      // start/recreate/config PUT on the same agent. Authorization already
-      // ran above (ADR-011 order preserved); the in-lock re-check below is
-      // an existence liveness check, NOT an auth re-run (a mid-request
-      // ownership change is refused by the owner-scoped row write itself,
-      // #133).
+      // span holds the per-agent lock, so it cannot interleave a config PUT
+      // or a credential/approval operation on the same agent. Lifecycle no
+      // longer takes it (#372): the reconciler's lease is the lifecycle
+      // serialization, and a DELETE vs an already-claimed step is the
+      // ADR-018 residual (the discard narrows the window). Authorization
+      // already ran above (ADR-011 order preserved); the in-lock re-check
+      // below is an existence liveness check, NOT an auth re-run (a
+      // mid-request ownership change is refused by the owner-scoped row
+      // write itself, #133).
       try {
         return await withAgentLock(req.params.id, lockWaitMs, async () => {
           // Mandatory in-lock re-check (#179) — unchanged.
@@ -1531,160 +1548,191 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // the DB-failure convention.
           const credentialProviderNames =
             (await listCredentialProviderNames?.(req.params.id)) ?? [];
-          // D10: the sandbox is removed before the volume step — a sandbox
-          // still referencing the volume would otherwise race the PVC
-          // delete.
+          // #372 — from the sandbox removal through the 204 the agent's
+          // runtime row is cleared (after `remove` succeeds) so the
+          // reconciler stops touching the agent; a later step's failure
+          // restores it (observed `off`, desired as before). The refusals
+          // above run before the remove and need no restore.
+          let priorLifecycle: LifecycleState | undefined;
+          let lifecycleDiscarded = false;
+          let deleteCompleted = false;
           try {
-            await runtime.remove(lookup.agent);
-          } catch (err) {
-            // #224 — the attempt reached the runtime; stamp, then answer the
-            // fixed body (now including the DELETE-scoped 409).
-            await stampUpdatedAt(req, req.params.id);
-            return sendRuntimeError(req, reply, err, true);
-          }
-          // #176 — release every relayed credential's gateway state BEFORE the
-          // volume and the row: the row step cascades `agent_credentials`
-          // (006-agent-config.sql:31), so a provider left now would be an
-          // orphan holding the user's secret, invisible to the console
-          // (invariants 3/6, ADR-012). #236 bounds the loop with the
-          // request's one deadline: a row is ADMITTED only while the
-          // remaining budget funds both of its gateway calls (provider →
-          // profile via #235's helper, each `allowMissing` so a retry
-          // converges) and still leaves the volume step its own reserve.
-          // A refusal makes NEITHER call, keeps the row, the volume and
-          // every credential row (already-released rows are no-ops on
-          // retry), and answers the same fixed 502 — fail-closed, never a
-          // mid-RPC cancel (requestId/outcome semantics). Released for BOTH
-          // `deleteData` values: a credential is not storage. The refusal
-          // logs ids and codes only (invariant 3): `providerName` is a
-          // non-secret identifier.
-          if (credentials !== undefined) {
-            for (const providerName of credentialProviderNames) {
-              const remainingMs = deleteDeadlineMs - now();
-              if (!canFundCredentialTeardown(remainingMs, deleteBudget.callBoundMs)) {
-                await stampUpdatedAt(req, req.params.id);
-                req.log.warn(
-                  {
-                    agentId: req.params.id,
-                    providerName,
-                    reason: 'budget_exhausted',
-                    budgetMs: deleteBudget.totalMs,
-                    remainingMs,
-                  },
-                  'agent delete failed: the credential teardown ran out of the request budget',
-                );
-                return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
-              }
-              const failures = await teardownCredentialProvider(credentials.gateway, providerName);
-              if (failures.length > 0) {
-                await stampUpdatedAt(req, req.params.id);
-                for (const failure of failures) {
-                  req.log.error(
+            // D10: the sandbox is removed before the volume step — a sandbox
+            // still referencing the volume would otherwise race the PVC
+            // delete.
+            try {
+              await runtime.remove(lookup.agent);
+            } catch (err) {
+              // #224 — the attempt reached the runtime; stamp, then answer the
+              // fixed body (now including the DELETE-scoped 409).
+              await stampUpdatedAt(req, req.params.id);
+              return sendRuntimeError(req, reply, err, true);
+            }
+            // #372 — clear the lifecycle row so the next reconcile tick no
+            // longer schedules this agent. The prior state comes from the
+            // discard's own RETURNING; absent = no restore needed.
+            priorLifecycle = await runtime.discardLifecycleState(req.params.id);
+            lifecycleDiscarded = priorLifecycle !== undefined;
+            // #176 — release every relayed credential's gateway state BEFORE the
+            // volume and the row: the row step cascades `agent_credentials`
+            // (006-agent-config.sql:31), so a provider left now would be an
+            // orphan holding the user's secret, invisible to the console
+            // (invariants 3/6, ADR-012). #236 bounds the loop with the
+            // request's one deadline: a row is ADMITTED only while the
+            // remaining budget funds both of its gateway calls (provider →
+            // profile via #235's helper, each `allowMissing` so a retry
+            // converges) and still leaves the volume step its own reserve.
+            // A refusal makes NEITHER call, keeps the row, the volume and
+            // every credential row (already-released rows are no-ops on
+            // retry), and answers the same fixed 502 — fail-closed, never a
+            // mid-RPC cancel (requestId/outcome semantics). Released for BOTH
+            // `deleteData` values: a credential is not storage. The refusal
+            // logs ids and codes only (invariant 3): `providerName` is a
+            // non-secret identifier.
+            if (credentials !== undefined) {
+              for (const providerName of credentialProviderNames) {
+                const remainingMs = deleteDeadlineMs - now();
+                if (!canFundCredentialTeardown(remainingMs, deleteBudget.callBoundMs)) {
+                  await stampUpdatedAt(req, req.params.id);
+                  req.log.warn(
                     {
                       agentId: req.params.id,
                       providerName,
-                      step: failure.step,
-                      code: failure.code,
+                      reason: 'budget_exhausted',
+                      budgetMs: deleteBudget.totalMs,
+                      remainingMs,
                     },
-                    AGENT_DELETE_TEARDOWN_MESSAGES[failure.step],
+                    'agent delete failed: the credential teardown ran out of the request budget',
                   );
+                  return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
                 }
-                return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
+                const failures = await teardownCredentialProvider(
+                  credentials.gateway,
+                  providerName,
+                );
+                if (failures.length > 0) {
+                  await stampUpdatedAt(req, req.params.id);
+                  for (const failure of failures) {
+                    req.log.error(
+                      {
+                        agentId: req.params.id,
+                        providerName,
+                        step: failure.step,
+                        code: failure.code,
+                      },
+                      AGENT_DELETE_TEARDOWN_MESSAGES[failure.step],
+                    );
+                  }
+                  return reply.code(502).send(CREDENTIAL_TEARDOWN_FAILED);
+                }
+              }
+              if (credentialProviderNames.length > 0) {
+                req.log.info(
+                  {
+                    agentId: req.params.id,
+                    credentialProviders: credentialProviderNames.length,
+                  },
+                  'agent delete: credential providers released',
+                );
               }
             }
-            if (credentialProviderNames.length > 0) {
-              req.log.info(
-                {
-                  agentId: req.params.id,
-                  credentialProviders: credentialProviderNames.length,
-                },
-                'agent delete: credential providers released',
-              );
-            }
-          }
-          const volumeName = lookup.agent.volumeName;
-          // #92: a registered shared PVC is NEVER deleted or relabeled here —
-          // it is other agents' storage too; only the agent's own `volume_name`
-          // is touched (ADR-010 delete lifecycle). Pinned by a test in
-          // agent-routes.test.ts.
-          try {
-            if (v.value) {
-              await volumes.remove(volumeName);
-            } else {
-              await volumes.orphan(volumeName);
-              req.log.info(
-                { agentId: req.params.id, volumeName },
-                'agent deleted with deleteData=false: volume kept and labeled orphaned',
-              );
-            }
-          } catch (err) {
-            await stampUpdatedAt(req, req.params.id);
-            req.log.error(
-              {
-                agentId: req.params.id,
-                volumeName,
-                code: codeOf(err),
-                httpStatus: statusOf(err),
-                diagnostic: diagnosticOf(err),
-              },
-              'agent volume delete failed',
-            );
-            return reply
-              .code(502)
-              .send(
-                agentError(
-                  'volume_delete_failed',
-                  'the agent volume could not be released; the agent was not deleted',
-                ),
-              );
-          }
-          // #143 — K8s-first: the PVC is already orphan-labelled; record it
-          // before the row delete. A ledger failure is a 500 with the agent
-          // row intact and the PATCH idempotent, so a retried delete
-          // converges (ON CONFLICT DO NOTHING). `store.deleteAgent` never
-          // touches the ledger (no FK).
-          if (!v.value) {
+            const volumeName = lookup.agent.volumeName;
+            // #92: a registered shared PVC is NEVER deleted or relabeled here —
+            // it is other agents' storage too; only the agent's own `volume_name`
+            // is touched (ADR-010 delete lifecycle). Pinned by a test in
+            // agent-routes.test.ts.
             try {
-              await store.recordKeptVolume({
-                pvcName: volumeName,
-                ownerSub: lookup.agent.ownerSub,
-                agentId: lookup.agent.id,
-                agentName: lookup.agent.name,
-              });
+              if (v.value) {
+                await volumes.remove(volumeName);
+              } else {
+                await volumes.orphan(volumeName);
+                req.log.info(
+                  { agentId: req.params.id, volumeName },
+                  'agent deleted with deleteData=false: volume kept and labeled orphaned',
+                );
+              }
             } catch (err) {
               await stampUpdatedAt(req, req.params.id);
               req.log.error(
-                { agentId: req.params.id, pvcName: volumeName, code: codeOf(err) },
-                'agent delete failed: the kept-volume ledger row could not be written',
+                {
+                  agentId: req.params.id,
+                  volumeName,
+                  code: codeOf(err),
+                  httpStatus: statusOf(err),
+                  diagnostic: diagnosticOf(err),
+                },
+                'agent volume delete failed',
               );
-              throw err; // → agentRouteErrorHandler: 500 `internal`, no leak
+              return reply
+                .code(502)
+                .send(
+                  agentError(
+                    'volume_delete_failed',
+                    'the agent volume could not be released; the agent was not deleted',
+                  ),
+                );
+            }
+            // #143 — K8s-first: the PVC is already orphan-labelled; record it
+            // before the row delete. A ledger failure is a 500 with the agent
+            // row intact and the PATCH idempotent, so a retried delete
+            // converges (ON CONFLICT DO NOTHING). `store.deleteAgent` never
+            // touches the ledger (no FK).
+            if (!v.value) {
+              try {
+                await store.recordKeptVolume({
+                  pvcName: volumeName,
+                  ownerSub: lookup.agent.ownerSub,
+                  agentId: lookup.agent.id,
+                  agentName: lookup.agent.name,
+                });
+              } catch (err) {
+                await stampUpdatedAt(req, req.params.id);
+                req.log.error(
+                  { agentId: req.params.id, pvcName: volumeName, code: codeOf(err) },
+                  'agent delete failed: the kept-volume ledger row could not be written',
+                );
+                throw err; // → agentRouteErrorHandler: 500 `internal`, no leak
+              }
+            }
+            // #133 — the row DELETE is owner-scoped: the pre-lock row's ownerSub
+            // rides the WHERE, so a row whose ownership changed after the
+            // authorization read (or vanished) answers the same 404.
+            const deleted = await store.deleteAgent(req.params.id, lookup.agent.ownerSub);
+            if (!deleted) {
+              return reply.code(404).send(AGENT_NOT_FOUND);
+            }
+            // #183 — the row is gone; drop the agent's pending-network-request
+            // count entry so no later sweep resurrects a count for a deleted
+            // agent (mirrors the two decide handlers' invalidate calls).
+            pendingNetworkRequestCounts?.invalidate(req.params.id);
+            // #150 — the row is gone, so `decideAgentAccess` refuses every
+            // principal: closing before the response means every attached socket
+            // of this agent is cut inside the request (never throws; a failed
+            // re-check logs one warn and leaves them — overview.md § Terminal
+            // frame protocol).
+            await revocation?.redecide(req.params.id);
+            // #224/#176 — the names themselves were released above; the count
+            // still proves the provider-name load ran for this delete.
+            auditWrite(req, AUDIT_EVENTS.agentDelete, {
+              agentId: req.params.id,
+              deleteData: v.value,
+              credentialProviders: credentialProviderNames.length,
+            });
+            deleteCompleted = true; // set just before the 204: only a
+            // fully-committed delete keeps the runtime row discarded.
+            return reply.code(204).send();
+          } finally {
+            if (lifecycleDiscarded && !deleteCompleted) {
+              try {
+                await runtime.restoreLifecycleState(priorLifecycle as LifecycleState);
+              } catch (err) {
+                req.log.warn(
+                  { agentId: req.params.id, err },
+                  'agent delete: lifecycle state restore failed',
+                );
+              }
             }
           }
-          // #133 — the row DELETE is owner-scoped: the pre-lock row's ownerSub
-          // rides the WHERE, so a row whose ownership changed after the
-          // authorization read (or vanished) answers the same 404.
-          const deleted = await store.deleteAgent(req.params.id, lookup.agent.ownerSub);
-          if (!deleted) {
-            return reply.code(404).send(AGENT_NOT_FOUND);
-          }
-          // #183 — the row is gone; drop the agent's pending-network-request
-          // count entry so no later sweep resurrects a count for a deleted
-          // agent (mirrors the two decide handlers' invalidate calls).
-          pendingNetworkRequestCounts?.invalidate(req.params.id);
-          // #150 — the row is gone, so `decideAgentAccess` refuses every
-          // principal: closing before the response means every attached socket
-          // of this agent is cut inside the request (never throws; a failed
-          // re-check logs one warn and leaves them — overview.md § Terminal
-          // frame protocol).
-          await revocation?.redecide(req.params.id);
-          // #224/#176 — the names themselves were released above; the count
-          // still proves the provider-name load ran for this delete.
-          auditWrite(req, AUDIT_EVENTS.agentDelete, {
-            agentId: req.params.id,
-            deleteData: v.value,
-            credentialProviders: credentialProviderNames.length,
-          });
-          return reply.code(204).send();
         });
       } catch (err) {
         if (err instanceof AgentLockWaitTimeoutError) {
@@ -1753,10 +1801,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      // #94 — the max-running cap, checked against the AGENT OWNER's quota
-      // before either start path (stopped → startSandbox, absent → create)
-      // touches the gateway. `checkRunningCap` throws on a failed read/sweep
-      // (→ 500 via the handler): fail-closed, never an uncapped start.
+      // #94/#372 — the max-running cap, checked against the AGENT OWNER's
+      // durable projection before the intent write (the route never calls
+      // the gateway). `checkRunningCap` throws on a failed read (→ 500 via
+      // the handler): fail-closed, never an uncapped start.
       if (quotas !== undefined) {
         const refusal = await checkRunningCap({
           agent: lookup.agent,
@@ -1774,51 +1822,41 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
       }
       // #180 — heal a create cut between the row commit and the PVC
-      // provision BEFORE the runtime call (after the cap block: a capped
-      // refusal must stay zero-volume). The ensure runs OUTSIDE the
-      // per-agent lock (the primitive is non-reentrant; runtime.* acquires
-      // it), so a concurrent DELETE can remove the volume between the
-      // ensure's getPvc and its provision POST: the result is one orphan
-      // attachable PVC with no agent row — it counts against the storage
-      // quota and no sweep op exists to reclaim it. Accepted residual, the
-      // same class the create path accepted (review-180-boundary-r1).
+      // provision BEFORE the intent write (after the cap block: a capped
+      // refusal must stay zero-volume). The ensure runs outside any lock, so
+      // a concurrent DELETE can remove the volume between the ensure's
+      // getPvc and its provision POST: the result is one orphan attachable
+      // PVC with no agent row — it counts against the storage quota and no
+      // sweep op exists to reclaim it. Accepted residual, the same class the
+      // create path accepted (review-180-boundary-r1).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
       if (replied) return; // the ensure already answered (500/502/507)
-      try {
-        const status = await runtime.start(lookup.agent);
-        // #224 — stamp the attempt BEFORE the post-lock re-read so the 202
-        // body carries the new `updatedAt`.
-        await stampUpdatedAt(req, req.params.id);
-        // #179 fix round 1 (boundary L4): the pre-lock row may be a
-        // generation (or share list) behind what the lock just operated
-        // on — answer the body from a post-lock re-read, falling back to
-        // the pre-lock row only if the read fails (a failed read must not
-        // fail an already-successful start).
-        const detail =
-          (await store.getAgentWithShares(req.params.id).catch((err) => {
-            req.log.warn(
-              { agentId: req.params.id, err },
-              'agent start: post-lock re-read failed; answering from the pre-lock row',
-            );
-            return undefined;
-          })) ?? lookup;
-        auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
-        return reply
-          .code(202)
-          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
-      } catch (err) {
-        // #179 — the runtime's in-lock re-check can 404 a start whose
-        // pre-lock auth read predates a concurrent DELETE (the same
-        // mapping recreate's route already had).
-        if (err instanceof AgentNotFoundError) {
-          return reply.code(404).send(AGENT_NOT_FOUND); // no stamp — row gone
-        }
-        // #224 — a failed attempt moves `updatedAt` too. The pre-runtime
-        // refusals (cap 409, PVC 5xx) return before this try and are NOT
-        // stamped (nothing entered the lifecycle).
-        await stampUpdatedAt(req, req.params.id);
-        return sendRuntimeError(req, reply, err);
+      // #372 — write the intent and answer with the durable projection; the
+      // reconciler converges the sandbox (ADR-018, bound: 0 ms). A row that
+      // vanished between the auth read and the intent write answers 404.
+      const status = await runtime.requestStart(lookup.agent, {
+        type: 'user',
+        sub: req.user.sub,
+      });
+      if (status === undefined) {
+        return reply.code(404).send(AGENT_NOT_FOUND);
       }
+      // #224 — the attempt stamp, on the success path only now (there is no
+      // synchronous attempt left to fail).
+      await stampUpdatedAt(req, req.params.id);
+      // #179 fix round 1 (boundary L4): answer the body from a post-write
+      // re-read (a concurrent recreate may have bumped the generation),
+      // falling back to the pre-write row only if the read fails.
+      const detail =
+        (await store.getAgentWithShares(req.params.id).catch((err) => {
+          req.log.warn(
+            { agentId: req.params.id, err },
+            'agent start: post-write re-read failed; answering from the pre-write row',
+          );
+          return undefined;
+        })) ?? lookup;
+      auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
+      return reply.code(200).send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
     },
   );
 
@@ -1835,41 +1873,41 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      try {
-        const status = await runtime.stop(lookup.agent);
-        // #224 — the attempt stamp, as start above.
-        await stampUpdatedAt(req, req.params.id);
-        // #179 fix round 1 (boundary L4): a post-lock re-read, as start
-        // above (the pre-lock row may trail the generation the lock saw).
-        const detail =
-          (await store.getAgentWithShares(req.params.id).catch((err) => {
-            req.log.warn(
-              { agentId: req.params.id, err },
-              'agent stop: post-lock re-read failed; answering from the pre-lock row',
-            );
-            return undefined;
-          })) ?? lookup;
-        auditWrite(req, AUDIT_EVENTS.agentStop, { agentId: req.params.id, status });
-        return reply
-          .code(202)
-          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
-      } catch (err) {
-        // #224 — a failed attempt stamps too (stop has no row-gone 404: the
-        // runtime's re-check is soft, `runtime.ts` `stop`).
-        await stampUpdatedAt(req, req.params.id);
-        return sendRuntimeError(req, reply, err);
+      // #372 — write the intent (desired stopped) and answer with the
+      // durable projection; the reconciler stops the sandbox.
+      const status = await runtime.requestStop(lookup.agent, {
+        type: 'user',
+        sub: req.user.sub,
+      });
+      if (status === undefined) {
+        return reply.code(404).send(AGENT_NOT_FOUND);
       }
+      // #224 — the attempt stamp, as start above.
+      await stampUpdatedAt(req, req.params.id);
+      // #179 fix round 1 (boundary L4): a post-write re-read, as start above
+      // (the pre-write row may trail the generation).
+      const detail =
+        (await store.getAgentWithShares(req.params.id).catch((err) => {
+          req.log.warn(
+            { agentId: req.params.id, err },
+            'agent stop: post-write re-read failed; answering from the pre-write row',
+          );
+          return undefined;
+        })) ?? lookup;
+      auditWrite(req, AUDIT_EVENTS.agentStop, { agentId: req.params.id, status });
+      return reply.code(200).send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
     },
   );
 
-  // 12. Recreate — owner / admin / shared (Q4-A: requireOwner: false). Bumps
-  // the agent's generation (the sandbox name is stable, Q1-B; the
-  // generation only changes the create requestId) — `AgentNotFoundError`
-  // can surface here if the row was deleted concurrently. #94 (review r1
-  // M2): recreate ends in `createSandbox` just like start, so the same
-  // running-cap check guards it — without it a stopped agent's recreate is
-  // a cap bypass (start refuses, recreate 202s and runs). The
-  // already-`running`/`starting` short-circuit inside `checkRunningCap`
+  // 12. Recreate — owner / admin / shared (Q4-A: requireOwner: false). The
+  // route bumps the agent's generation atomically with the running intent
+  // (the sandbox name is stable, Q1-B; the generation only changes the
+  // create requestId) and the reconciler runs the delete-then-create step
+  // (#372, ADR-018 D6); a row deleted concurrently answers 404 at the
+  // intent write. #94 (review r1 M2): a recreate ends in a sandbox create
+  // just like start, so the same running-cap check guards it — without it a
+  // stopped agent's recreate is a cap bypass (start refuses, recreate runs).
+  // The already-`running`/`starting` short-circuit inside `checkRunningCap`
   // keeps the legitimate running-agent recreate (the "restart to apply"
   // flow) unchanged: it occupies no new slot.
   app.post<{ Params: { id: string } }>(
@@ -1904,32 +1942,26 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // start site's comment carries the shared out-of-lock race note).
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
       if (replied) return; // the ensure already answered
-      // #263 — the recreate's commit signal; only a committed generation may
-      // audit a create failure (ADR-015 amendment 2026-11-27).
-      let committedGeneration: number | undefined;
-      try {
-        const { agent, status } = await runtime.recreate(lookup.agent, (generation) => {
-          committedGeneration = generation;
-        });
-        auditWrite(req, AUDIT_EVENTS.agentRecreate, { agentId: req.params.id, status });
-        return reply.code(202).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
-      } catch (err) {
-        if (err instanceof AgentNotFoundError) {
-          return reply.code(404).send(AGENT_NOT_FOUND);
-        }
-        // #224 — a failed recreate stamps; the SUCCESS path needs none (the
-        // generation bump's UPDATE already moved `updated_at`, and the 202
-        // body is the bumped row).
-        await stampUpdatedAt(req, req.params.id);
-        if (committedGeneration !== undefined) {
-          auditWrite(req, AUDIT_EVENTS.agentRecreate, {
-            agentId: req.params.id,
-            generation: committedGeneration,
-            outcome: 'create-failed',
-          });
-        }
-        return sendRuntimeError(req, reply, err);
+      // #372 — the generation bump commits atomically with
+      // `desired_state='running'` and a baseline one generation behind, so
+      // the reconciler's step is a delete-then-create at the bumped
+      // generation (ADR-018 D6). One audit line for the committed intent;
+      // the reconciler emits none.
+      const result = await runtime.requestRecreate(lookup.agent, {
+        type: 'user',
+        sub: req.user.sub,
+      });
+      if (result === undefined) {
+        return reply.code(404).send(AGENT_NOT_FOUND);
       }
+      auditWrite(req, AUDIT_EVENTS.agentRecreate, {
+        agentId: req.params.id,
+        generation: result.agent.generation,
+        status: result.status,
+      });
+      return reply
+        .code(200)
+        .send(toAgentDetail(result.agent, lookup.role, lookup.shares, result.status));
     },
   );
 

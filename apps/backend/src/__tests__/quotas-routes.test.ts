@@ -6,13 +6,12 @@
 // `{ error: { code, message } }` shape.
 
 import { Writable } from 'node:stream';
-import { agentSandboxName } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
-import type { SandboxSummary } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
+  agentLifecycleStates,
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
@@ -75,9 +74,9 @@ describe('GET /api/quotas', () => {
     });
   });
 
-  // Review r1 M3: the usage projection with data — ownership (not
-  // visibility) drives ownedAgents, and only running/starting count as
-  // running (the ADR-010 #80 status model).
+  // Review r1 M3 / #372: the usage projection with data — ownership (not
+  // visibility) drives ownedAgents, and the durable projection's
+  // running/starting count as running (the ADR-018 status model).
   it('usage counts only OWNED rows, and only running/starting as running', async () => {
     const store = ctx.store;
     // Distinct 13-hex sandbox prefixes (a shared prefix collides on
@@ -122,33 +121,14 @@ describe('GET /api/quotas', () => {
       TEST_ADMIN.sub,
     );
 
-    const phases: Array<[string, SandboxSummary['phase']]> = [
-      [runId, 'ready'],
-      [startId, 'starting'],
-      [stopId, 'stopped'],
-      [errId, 'error'],
-      [sharedId, 'ready'],
-    ];
-    ctx.runtime.setStatusMap(
-      new Map(
-        phases.map(([id, phase], i) => {
-          const sandboxName = agentSandboxName(id);
-          return [
-            sandboxName,
-            {
-              id: `sbx-${i}`,
-              name: sandboxName,
-              workspace: 'default',
-              phase,
-              labels: { 'agents-jukebox.io/agent': id, 'agents-jukebox.io/kind': 'agent' },
-              resourceVersion: '1',
-              serviceUrls: {},
-              restartCount: 0,
-            },
-          ];
-        }),
-      ),
-    );
+    const states = agentLifecycleStates([
+      { agent: { id: runId, generation: 1 }, status: 'running' },
+      { agent: { id: startId, generation: 1 }, status: 'starting' },
+      { agent: { id: stopId, generation: 1 }, status: 'off' },
+      { agent: { id: errId, generation: 1 }, status: 'error' },
+      { agent: { id: sharedId, generation: 1 }, status: 'running' },
+    ]);
+    ctx.runtime.setLifecycleStates(states);
 
     const res = await withSession(ctx.app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
     expect(res.statusCode).toBe(200);
@@ -157,9 +137,30 @@ describe('GET /api/quotas', () => {
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
       ownedAgents: 4,
-      runningAgents: 2, // ready + starting; stopped and failed do not count
+      runningAgents: 2, // running + starting; off/error do not count, shared is not owned
       keptVolumes: 0,
     });
+  });
+
+  it('a failed durable projection read -> 500, never an invented usage number', async () => {
+    const runtime = createFakeAgentRuntime({ lifecycleStatesThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas: ctx.quotas,
+      },
+    });
+    try {
+      const res = await withSession(app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+    } finally {
+      await app.close();
+    }
   });
 
   it('keptVolumes is the caller OWN ledger count (#143)', async () => {

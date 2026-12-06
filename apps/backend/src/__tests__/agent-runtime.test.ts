@@ -7,6 +7,7 @@
 import type {
   Agent,
   AgentConfig,
+  AgentStatus,
   ApprovedNetworkRule,
   Harness,
   HarnessCatalogEntry,
@@ -20,7 +21,7 @@ import {
 } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it, type Mock, vi } from 'vitest';
-import { loadAgentLockConfig, withAgentLock } from '../agents/agent-lock.js';
+import { loadAgentLockConfig } from '../agents/agent-lock.js';
 import type { AgentRuntime, AgentRuntimeGateway } from '../agents/runtime.js';
 import {
   AgentRuntimeError,
@@ -30,11 +31,15 @@ import {
   composeAgentEnvironment,
   createAgentRuntime,
   loadAgentRuntimeConfig,
+  observedStateOf,
   projectAgentStatus,
 } from '../agents/runtime.js';
 import type { HarnessRuntimeConfig } from '../config.js';
 import {
   AgentNotFoundError,
+  type AgentRuntimeStore,
+  type LifecycleActor,
+  type LifecycleState,
   type MarkConfigAppliedResult,
   type PolicyOverrideRow,
 } from '../db/index.js';
@@ -125,21 +130,18 @@ function sandbox(overrides: Partial<SandboxSummary> = {}): SandboxSummary {
   };
 }
 
-describe('projectAgentStatus', () => {
+describe('observedStateOf', () => {
   it('null sandbox -> off', () => {
-    expect(projectAgentStatus(null, AGENT_ID)).toBe('off');
+    expect(observedStateOf(null, AGENT_ID)).toBe('off');
   });
 
   it('a label mismatch -> error regardless of phase', () => {
     expect(
-      projectAgentStatus(
-        sandbox({ labels: { 'agents-jukebox.io/agent': 'someone-else' } }),
-        AGENT_ID,
-      ),
+      observedStateOf(sandbox({ labels: { 'agents-jukebox.io/agent': 'someone-else' } }), AGENT_ID),
     ).toBe('error');
   });
 
-  const cases: Array<[SandboxSummary['phase'], ReturnType<typeof projectAgentStatus>]> = [
+  const cases: Array<[SandboxSummary['phase'], AgentStatus]> = [
     ['stopped', 'off'],
     ['completed', 'off'],
     ['provisioning', 'starting'],
@@ -154,7 +156,61 @@ describe('projectAgentStatus', () => {
     ['unspecified', 'error'],
   ];
   it.each(cases)('phase %s -> %s', (phase, expected) => {
-    expect(projectAgentStatus(sandbox({ phase }), AGENT_ID)).toBe(expected);
+    expect(observedStateOf(sandbox({ phase }), AGENT_ID)).toBe(expected);
+  });
+});
+
+// #372 — the durable projection table (ADR-018): desired × observed ×
+// applied generation × attempts; five output words, unchanged meaning.
+describe('projectAgentStatus (durable projection)', () => {
+  const base = {
+    desiredState: 'running' as const,
+    observedState: 'off' as const,
+    appliedGeneration: 1,
+    generation: 1,
+    attempts: 0,
+  };
+
+  it('desired running, observed running at the generation -> running', () => {
+    expect(projectAgentStatus({ ...base, observedState: 'running' })).toBe('running');
+    expect(projectAgentStatus({ ...base, observedState: 'running', appliedGeneration: null })).toBe(
+      'running',
+    );
+  });
+
+  it('desired running, observed running at a stale generation -> starting', () => {
+    expect(projectAgentStatus({ ...base, observedState: 'running', appliedGeneration: 0 })).toBe(
+      'starting',
+    );
+  });
+
+  it('desired running, every not-yet-running observed state -> starting', () => {
+    for (const observedState of ['off', 'starting', 'stopping'] as const) {
+      expect(projectAgentStatus({ ...base, observedState })).toBe('starting');
+    }
+  });
+
+  it('desired running, observed error -> error', () => {
+    expect(projectAgentStatus({ ...base, observedState: 'error' })).toBe('error');
+  });
+
+  it('the attempt bound projects error whatever the states are', () => {
+    expect(
+      projectAgentStatus({
+        ...base,
+        observedState: 'running',
+        attempts: 8,
+      }),
+    ).toBe('error');
+  });
+
+  it('desired stopped: off and error keep their word, the rest -> stopping', () => {
+    const stopped = { ...base, desiredState: 'stopped' as const };
+    expect(projectAgentStatus({ ...stopped, observedState: 'off' })).toBe('off');
+    expect(projectAgentStatus({ ...stopped, observedState: 'error' })).toBe('error');
+    expect(projectAgentStatus({ ...stopped, observedState: 'running' })).toBe('stopping');
+    expect(projectAgentStatus({ ...stopped, observedState: 'starting' })).toBe('stopping');
+    expect(projectAgentStatus({ ...stopped, observedState: 'stopping' })).toBe('stopping');
   });
 });
 
@@ -462,9 +518,91 @@ function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntime
   };
 }
 
+/** #372 — a memory `AgentRuntimeStore` (the intent/runtime-row seam). The
+ *  production store's SQL is covered by reconciler.integration.test.ts; this
+ *  fake pins the runtime's intent semantics: write + signal + projection. */
+function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
+  store: AgentRuntimeStore;
+  states: Map<string, LifecycleState>;
+  writes: Array<{ agentId: string; desired: 'running' | 'stopped'; actor: LifecycleActor }>;
+} {
+  const states = opts?.states ?? new Map<string, LifecycleState>();
+  const writes: Array<{
+    agentId: string;
+    desired: 'running' | 'stopped';
+    actor: LifecycleActor;
+  }> = [];
+  const baseline = (agentId: string): LifecycleState => ({
+    agentId,
+    desiredState: 'stopped',
+    observedState: 'off',
+    appliedGeneration: 1,
+    generation: 1,
+    attempts: 0,
+    lastError: null,
+  });
+  const store: AgentRuntimeStore = {
+    async get(agentId) {
+      return states.get(agentId);
+    },
+    async list(agentIds) {
+      const out = new Map<string, LifecycleState>();
+      for (const agentId of agentIds) {
+        const state = states.get(agentId);
+        if (state !== undefined) {
+          out.set(agentId, state);
+        }
+      }
+      return out;
+    },
+    async count() {
+      return states.size;
+    },
+    async setDesiredState(agentId, desired, actor) {
+      writes.push({ agentId, desired, actor });
+      const next: LifecycleState = {
+        ...(states.get(agentId) ?? baseline(agentId)),
+        desiredState: desired,
+        attempts: 0,
+        lastError: null,
+      };
+      states.set(agentId, next);
+      return next;
+    },
+    async requestRecreate(agentId, actor) {
+      writes.push({ agentId, desired: 'running', actor });
+      const prior = states.get(agentId) ?? baseline(agentId);
+      const generation = prior.generation + 1;
+      const next: LifecycleState = {
+        ...prior,
+        desiredState: 'running',
+        generation,
+        appliedGeneration: generation - 1,
+        attempts: 0,
+        lastError: null,
+      };
+      states.set(agentId, next);
+      return { agent: makeAgent({ id: agentId, generation }), state: next };
+    },
+    async discard(agentId) {
+      const prior = states.get(agentId);
+      states.delete(agentId);
+      return prior;
+    },
+    async restore(state) {
+      states.set(state.agentId, state);
+    },
+    async seed() {
+      return 0;
+    },
+  };
+  return { store, states, writes };
+}
+
 function makeRuntimeDeps(opts?: {
   gateway?: Partial<AgentRuntimeGateway>;
-  bumpGeneration?: (id: string) => Promise<Agent | undefined>;
+  runtimeStore?: AgentRuntimeStore;
+  notify?: () => void;
   readSharedEnv?: () => Promise<Record<string, string>>;
   // #177 — rows carry the declared hosts (the attach filter reads them);
   listCredentialProviders?: (
@@ -494,13 +632,9 @@ function makeRuntimeDeps(opts?: {
   // #93: the stored policy override row (raw YAML); default `undefined` =
   // no override (the composer's default policy path).
   getPolicyOverride?: (agentId: string) => Promise<PolicyOverrideRow | undefined>;
-  // #179: the in-lock row re-check source; default resolves the fixture
-  // agent — override (or throw) to simulate a concurrent delete. Also
-  // returned so tests can flip it mid-test (the deferred T2/T5 cases).
+  // #179/#372: the step's fresh-row re-check source; default resolves the
+  // fixture agent — override (or throw) to simulate a concurrent delete.
   getAgentWithShares?: (id: string) => Promise<{ agent: Agent; shares: never[] } | undefined>;
-  // #179: the lock's bounded wait; default 5s keeps contention tests fast
-  // while no test relies on a longer queue.
-  lockWaitMs?: number;
   // #183 — the statusMap cache's TTL; default (absent) = the compiled-in
   // 3000, so the pre-#183 call-count expectations inside the TTL keep
   // passing unchanged only where they never called statusMap twice.
@@ -519,8 +653,8 @@ function makeRuntimeDeps(opts?: {
   };
 }) {
   const gateway = makeGateway(opts?.gateway);
-  const bumpGeneration =
-    opts?.bumpGeneration ?? vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+  const runtimeStore = opts?.runtimeStore ?? makeRuntimeStore().store;
+  const notify = opts?.notify ?? vi.fn();
   const readSharedEnv = opts?.readSharedEnv ?? vi.fn(async () => ({}));
   const getConfig =
     opts?.getConfig ??
@@ -567,13 +701,14 @@ function makeRuntimeDeps(opts?: {
   const runtime = createAgentRuntime({
     gateway,
     store: {
-      bumpGeneration,
       getConfig,
       markConfigApplied,
       listApprovedNetworkRules,
       getPolicyOverride: opts?.getPolicyOverride ?? vi.fn(async (_agentId: string) => undefined),
       getAgentWithShares,
     },
+    runtimeStore,
+    notify,
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
@@ -588,7 +723,6 @@ function makeRuntimeDeps(opts?: {
       : {}),
     ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
-    lockWaitMs: opts?.lockWaitMs ?? 5_000,
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
     ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
     ...(opts?.appExposure !== undefined ? { appExposure: opts.appExposure } : {}),
@@ -607,9 +741,9 @@ function makeRuntimeDeps(opts?: {
       lastAgent = agent;
       return runtime.stop(agent);
     },
-    recreate: async (agent, onCommitted) => {
+    recreate: async (agent) => {
       lastAgent = agent;
-      return runtime.recreate(agent, onCommitted);
+      return runtime.recreate(agent);
     },
     remove: async (agent) => {
       lastAgent = agent;
@@ -623,7 +757,8 @@ function makeRuntimeDeps(opts?: {
   return {
     runtime: tracked,
     gateway,
-    bumpGeneration,
+    runtimeStore,
+    notify,
     readSharedEnv,
     getConfig,
     markConfigApplied,
@@ -1630,12 +1765,16 @@ describe('stop', () => {
 });
 
 describe('recreate', () => {
-  it('orders delete -> bump -> create on one shared call log', async () => {
+  // #372 — the generation was already bumped by the route's
+  // `requestRecreate`; the step re-reads the fresh row and its create folds
+  // the bumped generation (byte-identical to the pre-#372 requestId).
+  const freshBumped = vi.fn(async (id: string) => ({
+    agent: makeAgent({ id, generation: 2 }),
+    shares: [],
+  }));
+
+  it('orders delete -> create at the fresh (bumped) generation, one shared log', async () => {
     const calls: string[] = [];
-    const bumpGeneration = vi.fn(async (id: string) => {
-      calls.push('bump');
-      return makeAgent({ id, generation: 2 });
-    });
     const { runtime } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
@@ -1647,181 +1786,76 @@ describe('recreate', () => {
           return { sandboxId: 'sbx-2' };
         }),
       },
-      bumpGeneration,
+      getAgentWithShares: freshBumped,
     });
     const result = await runtime.recreate(makeAgent());
-    expect(calls).toEqual(['delete', 'bump', 'create']);
+    expect(calls).toEqual(['delete', 'create']);
     expect(result.agent.generation).toBe(2);
     expect(result.status).toBe('starting');
   });
 
-  // #263 — the routes' commit signal: the callback fires exactly once, after
-  // a successful bump and before the create, and never on a pre-bump throw
-  // (otherwise the committed-then-502 audit line would fire for a refusal).
-  it('onCommitted fires once with the bumped generation, between the bump and the create', async () => {
-    const calls: string[] = [];
-    const bumpGeneration = vi.fn(async (id: string) => {
-      calls.push('bump');
-      return makeAgent({ id, generation: 7 });
-    });
-    const { runtime } = makeRuntimeDeps({
+  it('the create requestId folds the bumped generation (ADR-009 identity)', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
-        deleteAndWait: vi.fn(async () => {
-          calls.push('delete');
-        }),
-        createAgentSandbox: vi.fn(async () => {
-          calls.push('create');
-          return { sandboxId: 'sbx-2' };
-        }),
       },
-      bumpGeneration,
+      getAgentWithShares: freshBumped,
     });
-    const onCommitted = vi.fn((_generation: number) => calls.push('committed'));
-    const result = await runtime.recreate(makeAgent(), onCommitted);
-    // The argument is `bumped.generation` (7), not `agent.generation + 1`.
-    expect(calls).toEqual(['delete', 'bump', 'committed', 'create']);
-    expect(onCommitted).toHaveBeenCalledTimes(1);
-    expect(onCommitted).toHaveBeenCalledWith(7);
-    expect(result.agent.generation).toBe(7);
+    await runtime.recreate(makeAgent());
+    expect(gatewayCall(gateway).requestId).toBe(
+      agentRequestId({ workspace: 'default', agentId: AGENT_ID, generation: 2, op: 'create' }),
+    );
   });
 
-  it('a create failure after the bump fires onCommitted once', async () => {
-    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
-    const { runtime } = makeRuntimeDeps({
-      gateway: {
-        createAgentSandbox: vi.fn(async () => {
-          throw new SdkError('rpc', 'boom');
-        }),
-      },
-      bumpGeneration,
-    });
-    const onCommitted = vi.fn();
-    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
-      code: 'agent_runtime_failed',
-    });
-    expect(onCommitted).toHaveBeenCalledTimes(1);
-    expect(onCommitted).toHaveBeenCalledWith(2);
-  });
-
-  it('no onCommitted when the in-lock row re-check finds the row gone', async () => {
+  it('the fresh-row re-check runs FIRST: a gone row -> AgentNotFoundError, no gateway write', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       getAgentWithShares: vi.fn(async () => undefined),
     });
-    const onCommitted = vi.fn();
-    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toBeInstanceOf(
-      AgentNotFoundError,
-    );
-    expect(onCommitted).not.toHaveBeenCalled();
+    await expect(runtime.recreate(makeAgent())).rejects.toBeInstanceOf(AgentNotFoundError);
+    expect(gateway.deleteAndWait).not.toHaveBeenCalled();
     expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
   });
 
-  it('no onCommitted when the bump finds no row', async () => {
-    const bumpGeneration = vi.fn(async () => undefined);
-    const { runtime } = makeRuntimeDeps({ bumpGeneration });
-    const onCommitted = vi.fn();
-    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toBeInstanceOf(
-      AgentNotFoundError,
-    );
-    expect(onCommitted).not.toHaveBeenCalled();
-  });
-
-  it('no onCommitted on an ownership conflict', async () => {
+  it('an ownership conflict -> sandbox_name_conflict, no delete', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ labels: { 'agents-jukebox.io/agent': 'other' } })),
       },
+      getAgentWithShares: freshBumped,
     });
-    const onCommitted = vi.fn();
-    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
       code: 'sandbox_name_conflict',
     });
-    expect(onCommitted).not.toHaveBeenCalled();
     expect(gateway.deleteAndWait).not.toHaveBeenCalled();
   });
 
-  it('no onCommitted on a delete timeout', async () => {
-    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
-    const { runtime } = makeRuntimeDeps({
+  it('a delete timeout -> agent_runtime_timeout, no create', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
         deleteAndWait: vi.fn(async () => {
           throw new Error("timed out waiting for sandbox 'x' to delete");
         }),
       },
-      bumpGeneration,
-    });
-    const onCommitted = vi.fn();
-    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
-      code: 'agent_runtime_timeout',
-    });
-    expect(onCommitted).not.toHaveBeenCalled();
-    expect(bumpGeneration).not.toHaveBeenCalled();
-  });
-
-  it('no onCommitted when the lock wait expires', async () => {
-    let releaseGate = (): void => {};
-    const gate = new Promise<void>((resolve) => {
-      releaseGate = resolve;
-    });
-    const order: string[] = [];
-    const { runtime } = makeRuntimeDeps({
-      lockWaitMs: 5,
-      gateway: {
-        getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
-        startSandbox: vi.fn(async () => {
-          order.push('holder-start');
-          await gate;
-        }),
-      },
-    });
-    const holder = runtime.start(makeAgent());
-    await vi.waitFor(() => expect(order).toContain('holder-start'));
-    const onCommitted = vi.fn();
-    await expect(runtime.recreate(makeAgent(), onCommitted)).rejects.toMatchObject({
-      code: 'agent_busy',
-    });
-    releaseGate();
-    await holder;
-    expect(onCommitted).not.toHaveBeenCalled();
-    // The timed-out recreate never ran: its in-lock read never happened.
-    expect(order).toEqual(['holder-start']);
-  });
-
-  it('a delete timeout -> agent_runtime_timeout with no bump', async () => {
-    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
-    const { runtime } = makeRuntimeDeps({
-      gateway: {
-        deleteAndWait: vi.fn(async () => {
-          throw new Error("timed out waiting for sandbox 'x' to delete");
-        }),
-      },
-      bumpGeneration,
+      getAgentWithShares: freshBumped,
     });
     await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
       code: 'agent_runtime_timeout',
     });
-    expect(bumpGeneration).not.toHaveBeenCalled();
+    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
   });
 
-  it('a create failure after the bump -> agent_runtime_failed, generation stays bumped', async () => {
-    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+  it('a create failure after the delete -> agent_runtime_failed (the generation stays bumped)', async () => {
     const { runtime } = makeRuntimeDeps({
       gateway: {
         createAgentSandbox: vi.fn(async () => {
           throw new SdkError('rpc', 'boom');
         }),
       },
-      bumpGeneration,
+      getAgentWithShares: freshBumped,
     });
     await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
       code: 'agent_runtime_failed',
     });
-    expect(bumpGeneration).toHaveBeenCalledTimes(1);
-  });
-
-  it('an unknown agent at the bump step -> AgentNotFoundError', async () => {
-    const { runtime } = makeRuntimeDeps({ bumpGeneration: vi.fn(async () => undefined) });
-    await expect(runtime.recreate(makeAgent())).rejects.toBeInstanceOf(AgentNotFoundError);
   });
 
   it('recreate marks applied with the bumped generation (#88)', async () => {
@@ -1829,12 +1863,141 @@ describe('recreate', () => {
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
       },
-      bumpGeneration: vi.fn(async (id: string) => makeAgent({ id, generation: 2 })),
+      getAgentWithShares: freshBumped,
     });
     const result = await runtime.recreate(makeAgent());
     expect(result.status).toBe('starting');
     expect(markConfigApplied).toHaveBeenCalledTimes(1);
     expect(markConfigApplied).toHaveBeenCalledWith(AGENT_ID, 2, 0);
+  });
+});
+
+// #372 — the intent seam the routes use: write the desired state, signal
+// the loop, return the durable projection. No gateway call, no wait
+// (ADR-018 D5).
+describe('intent methods (#372)', () => {
+  it('requestStart writes running, signals the loop and projects starting', async () => {
+    const fake = makeRuntimeStore();
+    const notify = vi.fn();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
+    const status = await runtime.requestStart(makeAgent(), { type: 'user', sub: 'owner-sub' });
+    expect(status).toBe('starting');
+    expect(fake.writes).toEqual([
+      { agentId: AGENT_ID, desired: 'running', actor: { type: 'user', sub: 'owner-sub' } },
+    ]);
+    expect(fake.states.get(AGENT_ID)?.desiredState).toBe('running');
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('requestStop over a running observation projects stopping', async () => {
+    const fake = makeRuntimeStore({
+      states: new Map([
+        [
+          AGENT_ID,
+          {
+            agentId: AGENT_ID,
+            desiredState: 'running',
+            observedState: 'running',
+            appliedGeneration: 1,
+            generation: 1,
+            attempts: 0,
+            lastError: null,
+          },
+        ],
+      ]),
+    });
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store });
+    const status = await runtime.requestStop(makeAgent(), { type: 'system', reason: 'test' });
+    expect(status).toBe('stopping');
+    expect(fake.states.get(AGENT_ID)?.desiredState).toBe('stopped');
+  });
+
+  it('a vanished row makes both intent writes undefined and never signals', async () => {
+    const fake = makeRuntimeStore();
+    const notify = vi.fn();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
+    fake.store.setDesiredState = vi.fn(async () => undefined);
+    expect(await runtime.requestStart(makeAgent(), { type: 'user', sub: 'x' })).toBeUndefined();
+    expect(await runtime.requestStop(makeAgent(), { type: 'user', sub: 'x' })).toBeUndefined();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('requestRecreate returns the bumped row and projects starting (applied < generation)', async () => {
+    const fake = makeRuntimeStore();
+    const notify = vi.fn();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
+    const result = await runtime.requestRecreate(makeAgent(), { type: 'user', sub: 'owner-sub' });
+    expect(result?.agent.generation).toBe(2);
+    expect(result?.status).toBe('starting');
+    expect(fake.states.get(AGENT_ID)?.appliedGeneration).toBe(1);
+    expect(fake.states.get(AGENT_ID)?.desiredState).toBe('running');
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it('projectionOf / lifecycleStates read the durable rows; a missing row is undefined/absent', async () => {
+    const fake = makeRuntimeStore({
+      states: new Map([
+        [
+          AGENT_ID,
+          {
+            agentId: AGENT_ID,
+            desiredState: 'running',
+            observedState: 'running',
+            appliedGeneration: 1,
+            generation: 1,
+            attempts: 0,
+            lastError: null,
+          },
+        ],
+      ]),
+    });
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store });
+    expect(await runtime.projectionOf(AGENT_ID)).toBe('running');
+    expect(await runtime.projectionOf('b0000000-0000-4000-8000-000000000002')).toBeUndefined();
+    const states = await runtime.lifecycleStates([
+      AGENT_ID,
+      'b0000000-0000-4000-8000-000000000002',
+    ]);
+    expect(states.get(AGENT_ID)?.desiredState).toBe('running');
+    expect(states.has('b0000000-0000-4000-8000-000000000002')).toBe(false);
+  });
+
+  it('statusOf and observe read the live observed phase, not the projection', async () => {
+    const fake = makeRuntimeStore({
+      states: new Map([
+        [
+          AGENT_ID,
+          {
+            agentId: AGENT_ID,
+            desiredState: 'stopped',
+            observedState: 'running',
+            appliedGeneration: 1,
+            generation: 1,
+            attempts: 0,
+            lastError: null,
+          },
+        ],
+      ]),
+    });
+    const { runtime } = makeRuntimeDeps({
+      runtimeStore: fake.store,
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'stopping' })) },
+    });
+    expect(await runtime.statusOf(makeAgent())).toBe('stopping');
+    expect(await runtime.observe(makeAgent())).toBe('stopping');
+    // The durable projection says the running sandbox is stopping (desired stopped).
+    expect(await runtime.projectionOf(AGENT_ID)).toBe('stopping');
+  });
+
+  it('discard/restore pass straight through to the runtime row', async () => {
+    const fake = makeRuntimeStore();
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store });
+    await runtime.requestStart(makeAgent(), { type: 'user', sub: 'x' });
+    const prior = await runtime.discardLifecycleState(AGENT_ID);
+    expect(prior?.agentId).toBe(AGENT_ID);
+    expect(fake.states.has(AGENT_ID)).toBe(false);
+    await runtime.restoreLifecycleState(prior as LifecycleState);
+    expect(fake.states.get(AGENT_ID)?.desiredState).toBe('running');
   });
 });
 
@@ -2232,9 +2395,8 @@ describe('credentialed L4-only classification (#212)', () => {
     expect(err.message).not.toContain('agent-allow');
   });
 
-  it('a recreate whose post-bump create is refused -> the same code and status', async () => {
+  it('a recreate whose create is refused -> the same code and status', async () => {
     const deleteAndWait = vi.fn(async () => {});
-    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
     const { runtime } = makeRuntimeDeps({
       gateway: {
         createAgentSandbox: vi.fn(async () => {
@@ -2242,14 +2404,17 @@ describe('credentialed L4-only classification (#212)', () => {
         }),
         deleteAndWait,
       },
-      bumpGeneration,
+      // #372 — the route already bumped the generation; the step re-reads it.
+      getAgentWithShares: vi.fn(async (id: string) => ({
+        agent: makeAgent({ id, generation: 2 }),
+        shares: [],
+      })),
     });
     await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
       code: 'credential_rule_l4_only',
       httpStatus: 502,
     });
     expect(deleteAndWait).toHaveBeenCalledTimes(1);
-    expect(bumpGeneration).toHaveBeenCalledTimes(1);
   });
 
   it('startSandbox throwing the same text on the stopped->start path stays agent_runtime_failed 502', async () => {
@@ -2309,9 +2474,8 @@ describe('platform env collision classification (#334)', () => {
     expect(err.message).not.toContain('m8-ccbox-claude-maas');
   });
 
-  it('a recreate whose post-bump create is refused -> the same code and status', async () => {
+  it('a recreate whose create is refused -> the same code and status', async () => {
     const deleteAndWait = vi.fn(async () => {});
-    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
     const { runtime } = makeRuntimeDeps({
       gateway: {
         createAgentSandbox: vi.fn(async () => {
@@ -2319,14 +2483,17 @@ describe('platform env collision classification (#334)', () => {
         }),
         deleteAndWait,
       },
-      bumpGeneration,
+      // #372 — the route already bumped the generation; the step re-reads it.
+      getAgentWithShares: vi.fn(async (id: string) => ({
+        agent: makeAgent({ id, generation: 2 }),
+        shares: [],
+      })),
     });
     await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
       code: 'credential_env_var_conflict',
       httpStatus: 502,
     });
     expect(deleteAndWait).toHaveBeenCalledTimes(1);
-    expect(bumpGeneration).toHaveBeenCalledTimes(1);
   });
 
   it('stop with the same text stays agent_runtime_failed 502', async () => {
@@ -2888,199 +3055,10 @@ describe('network policy at create — admin ceiling (#91)', () => {
 // bounded wait answers agent_busy instead of queueing forever. The D5
 // stale-replay retry and markConfigApplied share the caller's locked
 // scope by construction (createSandbox only runs inside the lock).
-describe('per-agent lifecycle serialization (#179)', () => {
-  /** A manual promise (the deferred pattern) for interleaving control. */
-  function deferred<T = void>(): {
-    promise: Promise<T>;
-    resolve: (v: T) => void;
-    reject: (e: unknown) => void;
-  } {
-    let resolve!: (v: T) => void;
-    let reject!: (e: unknown) => void;
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { promise, resolve, reject };
-  }
-
-  // T1 (spec case 1): concurrent recreate + start serialize — start's
-  // first gateway read happens strictly after recreate's create, and the
-  // second op observes the post-state.
-  it('concurrent recreate + start serialize with zero gateway interleaving', async () => {
-    const order: string[] = [];
-    const recreateDone = deferred();
-    let recreated = false;
-    const { runtime } = makeRuntimeDeps({
-      gateway: {
-        getSandbox: vi.fn(async () => {
-          order.push(recreated ? 'start-read' : 'recreate-read');
-          return recreated ? sandbox({ phase: 'stopped' }) : sandbox({ phase: 'ready' });
-        }),
-        deleteAndWait: vi.fn(async () => {
-          order.push('delete');
-          await recreateDone.promise;
-          recreated = true;
-        }),
-        createAgentSandbox: vi.fn(async () => {
-          order.push('create');
-          return { sandboxId: 'sbx-2' };
-        }),
-        startSandbox: vi.fn(async () => {
-          order.push('start');
-        }),
-      },
-    });
-    const recreateCall = runtime.recreate(makeAgent());
-    const startCall = runtime.start(makeAgent());
-    // Let recreate reach its deleteAndWait gate before resolving it.
-    await vi.waitFor(() => expect(order).toContain('delete'));
-    recreateDone.resolve();
-    const [, startStatus] = await Promise.all([recreateCall, startCall]);
-    expect(startStatus).toBe('starting');
-    // start's first gateway read strictly follows recreate's create.
-    expect(order.indexOf('start-read')).toBeGreaterThan(order.indexOf('create'));
-  });
-
-  // T2 (spec case 2): the DELETE route's locked span (remove is a
-  // holder-callee — the ROUTE holds the lock) vs a start that queues
-  // behind it: the start re-reads the row in-lock and refuses instead of
-  // creating the orphan sandbox.
-  it('a start queued behind a DELETE span re-reads the row in-lock and refuses (orphan kill)', async () => {
-    const removeDone = deferred();
-    let rowGone = false;
-    const { runtime, gateway, getAgentWithShares } = makeRuntimeDeps({
-      gateway: {
-        getSandbox: vi.fn(async () => {
-          if (rowGone) {
-            throw new SdkError('not_found', 'no sandbox');
-          }
-          return sandbox({ phase: 'ready' });
-        }),
-        deleteAndWait: vi.fn(async () => {
-          await removeDone.promise;
-          rowGone = true;
-        }),
-      },
-    });
-    (getAgentWithShares as ReturnType<typeof vi.fn>).mockImplementation(async () =>
-      rowGone ? undefined : { agent: makeAgent(), shares: [] },
-    );
-    // The DELETE route's shape: loadAgentForUser ran before this point;
-    // the lock wraps remove → volume → deleteAgent.
-    const deleteSpan = withAgentLock(AGENT_ID, 10_000, () => runtime.remove(makeAgent()));
-    const startCall = runtime.start(makeAgent());
-    removeDone.resolve();
-    await deleteSpan;
-    await expect(startCall).rejects.toBeInstanceOf(AgentNotFoundError);
-    expect(gateway.createAgentSandbox).not.toHaveBeenCalled();
-  });
-  // T3 (spec case 3): a lock-wait timeout -> agent_busy to op 2; the
-  // holder completes (no deadlock). With cancel-on-timeout (fix round 1)
-  // op 2's queued fn is CANCELLED — the zombie tail no longer runs, so
-  // the read it would have pushed never lands: exactly one read, from
-  // the holder.
-  it('lock-wait timeout -> agent_busy; the holder completes and the timed-out op is cancelled', async () => {
-    const gate = deferred();
-    let holderDone = false;
-    const order: string[] = [];
-    const { runtime } = makeRuntimeDeps({
-      lockWaitMs: 5,
-      gateway: {
-        getSandbox: vi.fn(async () => {
-          order.push('read');
-          return sandbox({ phase: 'stopped' });
-        }),
-        startSandbox: vi.fn(async () => {
-          await gate.promise;
-          order.push('holder-start');
-          holderDone = true;
-        }),
-      },
-    });
-    const holder = runtime.start(makeAgent());
-    await vi.waitFor(() => expect(order).toContain('read'));
-    // The second start queues behind the holder's lock and times out.
-    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
-    gate.resolve();
-    await holder;
-    expect(holderDone).toBe(true);
-    // The cancelled op's fn never ran: its read never happens (the
-    // cancel-on-timeout contract, agent-lock.ts).
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    expect(order).toEqual(['read', 'holder-start']);
-  });
-
-  // T4 (spec case 4): two concurrent starts on an absent sandbox — the
-  // lock serializes them so exactly ONE createAgentSandbox + ONE
-  // markConfigApplied run, and the second start's read happens strictly
-  // after the first's marker step (the D5 staleness re-read + stamp are
-  // the first start's last store writes).
-  it('two concurrent starts on an absent sandbox create once and stamp once', async () => {
-    let created = false;
-    const order: string[] = [];
-    const { runtime, gateway, markConfigApplied, getConfig } = makeRuntimeDeps({
-      gateway: {
-        getSandbox: vi.fn(async () => {
-          order.push('read');
-          if (!created) {
-            throw new SdkError('not_found', 'no sandbox');
-          }
-          return sandbox({ phase: 'stopped' });
-        }),
-        createAgentSandbox: vi.fn(async () => {
-          order.push('create');
-          created = true;
-          return { sandboxId: 'sbx-1' };
-        }),
-        startSandbox: vi.fn(async () => {
-          order.push('start');
-        }),
-      },
-    });
-    // Pin the marker-vs-second-read order: mark the D5 staleness re-read
-    // (the marker gate's own getConfig) in the order stream.
-    let configReads = 0;
-    (getConfig as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-      configReads += 1;
-      // createSandbox's FIRST getConfig composes the env; the SECOND is
-      // the D5 staleness re-read that gates markConfigApplied.
-      if (configReads >= 2) {
-        order.push('marker-gate-read');
-      }
-      return {
-        allowedHosts: [],
-        env: {},
-        configVersion: 0,
-        appliedGeneration: 0,
-        restartRequired: false,
-        updatedAt: null,
-      };
-    });
-    const [first, second] = await Promise.all([
-      runtime.start(makeAgent()),
-      runtime.start(makeAgent()),
-    ]);
-    expect(first).toBe('starting');
-    expect(second).toBe('starting');
-    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
-    expect(markConfigApplied).toHaveBeenCalledTimes(1);
-    // The first start reads (absent), creates once; the second start's
-    // read happens strictly after that create and finds a sandbox (the
-    // D5 confirm-read), so it takes the startSandbox path — no second
-    // create, no second marker.
-    expect(order.indexOf('create')).toBeLessThan(order.indexOf('start'));
-    expect(order.filter((entry) => entry === 'create')).toHaveLength(1);
-    expect(order[order.length - 1]).toBe('start');
-    // The comment-only claims now pinned: the marker's gate read (the D5
-    // staleness re-read) happens BEFORE the second start's read, and the
-    // marker itself ran exactly once (asserted above).
-    expect(order).toContain('marker-gate-read');
-    expect(order.indexOf('marker-gate-read')).toBeLessThan(order.lastIndexOf('read'));
-  });
-
+// #179/#372 — the step re-checks (the deleted-row guard) and the config
+// loader. Lifecycle serialization moved to the reconciler's PostgreSQL lease
+// (ADR-018); start/stop/recreate no longer take the in-process lock.
+describe('lifecycle step re-checks (#179)', () => {
   // T5: recreate after a completed remove — the hard re-check fires
   // BEFORE deleteAndWait/createAgentSandbox (route maps to 404).
   it('recreate after a completed remove -> AgentNotFoundError before any gateway write', async () => {
@@ -3191,7 +3169,7 @@ describe('#113 exposure lifecycle wiring', () => {
         order.push('forget');
       }),
     };
-    const { runtime, gateway, bumpGeneration } = makeRuntimeDeps({
+    const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ phase: 'stopped' })),
         deleteAndWait: vi.fn(async () => {
@@ -3200,11 +3178,15 @@ describe('#113 exposure lifecycle wiring', () => {
       },
       getHarness: vi.fn(async () => exposureRow()),
       appExposure: seam,
+      getAgentWithShares: vi.fn(async (id: string) => ({
+        agent: makeAgent({ id, generation: 2 }),
+        shares: [],
+      })),
     });
 
     const result = await runtime.recreate(makeAgent());
     expect(result.status).toBe('starting');
-    expect(bumpGeneration).toHaveBeenCalledWith(AGENT_ID);
+    expect(result.agent.generation).toBe(2);
     expect(order[0]).toBe('forget');
     expect(order).toContain('delete');
     expect(gatewayCall(gateway).serviceExposures).toEqual([

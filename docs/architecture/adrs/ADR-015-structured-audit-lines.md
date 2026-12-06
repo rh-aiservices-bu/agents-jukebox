@@ -171,3 +171,28 @@ write and before the `config_version` bump, so a failed bump still audits
 before the unchanged 500.
 Names, ids, counts and outcomes only (invariant 3); the vocabulary and the
 coverage totals do not move.
+
+## Amendment (2026-12-06, #372 — lifecycle intents)
+
+The lifecycle routes audit the **committed intent**, once, after the intent
+write and before the answer:
+
+- `agent.start` / `agent.stop`: `{ agentId, status }` — the durable projected
+  status (`starting` / `stopping`, or the converged word).
+- `agent.recreate`: `{ agentId, generation, status }` — the bumped generation
+  the route committed atomically with `desired_state = 'running'`.
+
+The reconciler emits **no** audit lines: its retries and its observations are
+not commits, and a line per retry would turn the trail into an attempt log.
+The route writes nothing when the intent write finds no row (404) or when a
+cap/PVC refusal happens before the write.
+
+The `outcome: 'create-failed'` variant of `agent.recreate` (amendment
+2026-11-27) is **retired**: the create leg runs in the reconciler now, after
+the route has answered, so there is no committed-then-502 route path left to
+label — a failed step is visible as the projected `error` after the attempt
+bound, with its code in the server log (`last_error`), never in the body.
+
+The event vocabulary and the coverage bijection are unchanged (the same three
+events on the same three routes; a success line each). Names, ids, counts and
+outcomes only — never gateway text (invariant 3).

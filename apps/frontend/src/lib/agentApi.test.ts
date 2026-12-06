@@ -103,7 +103,7 @@ describe('agentApi', () => {
     ['recreateAgent', recreateAgent, 'recreate'],
   ] as const)('%s POSTs /api/agents/<id>/%s with an empty body', async (_label, fn, segment) => {
     const detail = { id: 'a1', status: 'starting' };
-    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(202, detail));
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(200, detail));
     vi.stubGlobal('fetch', mock);
     const result = await fn('agent-1');
     const [url, init] = mock.mock.calls[0] as [string, RequestInit];

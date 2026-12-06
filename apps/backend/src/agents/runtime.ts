@@ -32,6 +32,12 @@ import {
 import type { AppExposure } from '../apps/exposure.js';
 import { type HarnessRuntimeConfig, SESSION_PERMISSION_TIMEOUT_S_DEFAULT } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
+import type {
+  AgentRuntimeStore,
+  LifecycleActor,
+  LifecycleDesiredState,
+  LifecycleState,
+} from '../db/stores/agent-runtime-store.js';
 import {
   AGENT_HOME_MOUNT_PATH,
   composeAgentDriverConfig,
@@ -62,7 +68,6 @@ import {
   parsePolicyOverrideYaml,
 } from '../policy/override.js';
 import { type ChannelKeyStore, ensureChannelCredential } from '../sessions/index.js';
-import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -112,7 +117,9 @@ export function loadAgentRuntimeConfig(
 
 // --- D3: status projection --------------------------------------------------
 
-export function projectAgentStatus(
+/** The observed sandbox phase bucket (#372, ADR-018): the same five words as
+ *  `AgentStatus`, straight from one sandbox read. No intent, no generation. */
+export function observedStateOf(
   sandbox: Pick<SandboxSummary, 'phase' | 'labels'> | null,
   agentId: string,
 ): AgentStatus {
@@ -144,17 +151,70 @@ export function projectAgentStatus(
   }
 }
 
-/** #94 — the max-running cap's count: one projection per agent, `running` and
- *  `starting` occupy a slot (`off`/`stopping`/`error` do not — the status
- *  model, api.md § Status projection). Pure so the start route and the
- *  `GET /api/quotas` usage share one definition. */
+/** #372 — the consecutive failed steps an agent may accumulate before its
+ *  projection is `error` and retries drop to once an hour (ADR-018 § Bound;
+ *  the gateway admits 1000 request ids per caller per 24 h, #145). Shared by
+ *  the loop and the projection so the two never drift. */
+export const RECONCILE_MAX_ATTEMPTS = 8;
+
+export interface AgentStatusProjectionInput {
+  desiredState: LifecycleDesiredState;
+  observedState: AgentStatus;
+  appliedGeneration: number | null;
+  generation: number;
+  attempts: number;
+}
+
+/** The durable projection (#372, ADR-018 § Projection): desired vs observed,
+ *  five output words with unchanged meaning. `error` covers the attempt bound
+ *  and an errored sandbox; `starting` covers a pending recreate (applied
+ *  generation behind) and every desired-running-not-yet-running case;
+ *  `stopping` is the reverse. No gateway call, no `last_error` on the wire. */
+export function projectAgentStatus(input: AgentStatusProjectionInput): AgentStatus {
+  if (input.attempts >= RECONCILE_MAX_ATTEMPTS) {
+    return 'error';
+  }
+  if (input.desiredState === 'running') {
+    if (input.observedState === 'error') {
+      return 'error';
+    }
+    if (
+      input.observedState === 'running' &&
+      (input.appliedGeneration === null || input.appliedGeneration >= input.generation)
+    ) {
+      return 'running';
+    }
+    return 'starting'; // off | starting | stopping | a stale generation
+  }
+  return input.observedState === 'off' || input.observedState === 'error'
+    ? input.observedState
+    : 'stopping'; // running | starting | stopping
+}
+
+/** A synthetic `stopped`/`off` state for an agent with no `agent_runtime`
+ *  row (a fresh create, or a row this process has not read): projects
+ *  `off`, so it occupies no running slot and answers `off` on every read. */
+export const DEFAULT_LIFECYCLE_STATE: LifecycleState = {
+  agentId: '',
+  desiredState: 'stopped',
+  observedState: 'off',
+  appliedGeneration: null,
+  generation: 0,
+  attempts: 0,
+  lastError: null,
+};
+
+/** #94 — the max-running cap's count: one durable projection per agent,
+ *  `running` and `starting` occupy a slot (`off`/`stopping`/`error` do not —
+ *  the status model, api.md § Status projection). Pure so the start/recreate
+ *  routes and the `GET /api/quotas` usage share one definition. */
 export function countActiveAgents(
   agents: readonly Agent[],
-  statusMap: Map<string, SandboxSummary>,
+  states: ReadonlyMap<string, LifecycleState>,
 ): number {
   let active = 0;
   for (const agent of agents) {
-    const status = projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
+    const status = projectAgentStatus(states.get(agent.id) ?? DEFAULT_LIFECYCLE_STATE);
     if (status === 'running' || status === 'starting') {
       active += 1;
     }
@@ -525,17 +585,33 @@ export type AgentRuntimeGateway = Pick<
 >;
 
 export interface AgentRuntime {
-  statusOf(agent: Agent): Promise<AgentStatus>;
-  statusMap(): Promise<Map<string, SandboxSummary>>;
+  // reads (existing meanings)
+  statusOf(agent: Agent): Promise<AgentStatus>; // live observed phase
+  statusMap(): Promise<Map<string, SandboxSummary>>; // cached sweep (apps proxy/presence)
+  // #372 — one live getSandbox → the observed phase bucket (the loop's read).
+  observe(agent: Agent): Promise<AgentStatus>;
+  // #372 — the durable projection for one agent; undefined = no agent row.
+  projectionOf(agentId: string): Promise<AgentStatus | undefined>;
+  // #372 — the durable projection inputs for the list/cap/quotas read path.
+  lifecycleStates(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
+  // #372 — intents: written by the routes, signalled to the reconciler. The
+  // routes never call the gateway; 0 ms is the only wait (ADR-018 D5).
+  requestStart(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  requestStop(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  requestRecreate(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<{ agent: Agent; status: AgentStatus } | undefined>;
+  // #372 — DELETE clears the runtime row after the sandbox is removed and
+  // restores it if a later delete step fails.
+  discardLifecycleState(agentId: string): Promise<LifecycleState | undefined>;
+  restoreLifecycleState(state: LifecycleState): Promise<void>;
+  // #372 — the steps: called by the reconciler, never by a route. No
+  // in-process lock: the PostgreSQL lease is the cross-replica serialization;
+  // the fresh-row read is the deleted-row guard.
   start(agent: Agent): Promise<AgentStatus>;
   stop(agent: Agent): Promise<AgentStatus>;
-  // #263 — the route's commit signal: invoked with the bumped generation
-  // after the bump commits and before `createSandbox`. A pre-bump throw
-  // (missing row, ownership, delete timeout, lock expiry) never calls it.
-  recreate(
-    agent: Agent,
-    onCommitted?: (generation: number) => void,
-  ): Promise<{ agent: Agent; status: AgentStatus }>;
+  recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
   remove(agent: Agent): Promise<void>;
   // #86 — live-applies the composed network policy to the running sandbox
   // (S11 Q2: additions and removals apply live). Throws
@@ -576,14 +652,22 @@ export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
   store: Pick<
     AgentStore,
-    | 'bumpGeneration'
     | 'getConfig'
     | 'markConfigApplied'
     | 'listApprovedNetworkRules'
     | 'getPolicyOverride'
-    // #179 — the mandatory in-lock row re-check (start/stop/recreate).
+    // #179/#372 — the step's fresh-row re-check (the deleted-row guard).
     | 'getAgentWithShares'
   >;
+  // #372 — the intent/runtime-row seam (ADR-018): the routes write the
+  // intent through these methods; the reconciler's lease lives beside it.
+  runtimeStore: Pick<
+    AgentRuntimeStore,
+    'get' | 'list' | 'setDesiredState' | 'requestRecreate' | 'discard' | 'restore'
+  >;
+  // #372 — the loop's wake signal, late-bound in index.ts (the #148
+  // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
+  notify: () => void;
   config: {
     workspace: string;
     harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
@@ -627,10 +711,6 @@ export function createAgentRuntime(deps: {
   // wiring is a compile error, not a silently stale image.
   getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   deleteTimeoutMs: number;
-  // #179 — the per-agent lock's bounded wait (`AGENT_LOCK_WAIT_TIMEOUT_MS`,
-  // loadAgentLockConfig). Required like `deleteTimeoutMs`: a forgotten
-  // wiring is a compile error, not an unbounded queue.
-  lockWaitMs: number;
   // #183 — the statusMap cache's TTL, test-injectable like
   // network-request-counts.ts's ttlMs. Optional with the compiled-in
   // 3000 default; production never passes it (index.ts unchanged).
@@ -654,9 +734,9 @@ export function createAgentRuntime(deps: {
   warn?: (message: string) => void;
   // #113 — the ONE exposure instance (index.ts builds it and passes the same
   // object to the proxy). The runtime only warms/adopts after a successful
-  // start/recreate (after the per-agent lock, best-effort) and forgets the
-  // cached decision on stop/delete/recreate. Optional so DB-free tests and
-  // every existing `createAgentRuntime` call site stay unchanged.
+  // start/recreate step (best-effort) and forgets the cached decision on
+  // stop/delete/recreate. Optional so DB-free tests and every existing
+  // `createAgentRuntime` call site stay unchanged.
   appExposure?: Pick<AppExposure, 'ensure' | 'forget'>;
 }): AgentRuntime {
   const {
@@ -669,7 +749,8 @@ export function createAgentRuntime(deps: {
     listSharedProviders,
     getHarness,
     deleteTimeoutMs,
-    lockWaitMs,
+    runtimeStore,
+    notify,
     statusMapCacheMs,
     channel,
     // Dereference `console.warn` per call, never capture it: a test that
@@ -678,18 +759,6 @@ export function createAgentRuntime(deps: {
     warn = (message: string): void => console.warn(message),
     appExposure,
   } = deps;
-
-  // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
-  // shipped 409 `agent_busy` (mapError's first branch and sendRuntimeError
-  // already render it); every other error passes through untouched.
-  function withLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
-    return withAgentLock(agentId, lockWaitMs, fn).catch((err) => {
-      if (err instanceof AgentLockWaitTimeoutError) {
-        throw new AgentRuntimeError('agent_busy', err);
-      }
-      throw err;
-    });
-  }
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -773,8 +842,10 @@ export function createAgentRuntime(deps: {
     }
   }
 
-  // #179 — the caller always holds the per-agent lock (start and recreate
-  // are the only call sites, both wrapped in `withLock`); no lock inside.
+  // #372 — the reconciler's lease serializes lifecycle across replicas; no
+  // in-process lock here. The caller is the reconciler's `start`/`recreate`
+  // step (a route never calls this): the conditional `markConfigApplied`
+  // write below is the honest-marker guard, not a lock.
   async function createSandbox(agent: Agent): Promise<AgentStatus> {
     // The config read stays OUTSIDE the composition try: a database failure
     // is a 500 from the generic handler, never a misleading
@@ -1033,13 +1104,14 @@ export function createAgentRuntime(deps: {
       ...(serviceExposure !== undefined ? { serviceExposure } : {}),
       ...(session !== undefined ? { session } : {}),
     });
-    // Recreate deletes, bumps the generation, then calls
-    // createSandbox(bumped) — the recreate path therefore reads the CURRENT
-    // config version and marks it applied here, in one place; start on an
-    // absent sandbox does the same. Nothing outside createSandbox may write
-    // the applied marker. #179: createSandbox runs only inside the per-agent
-    // lock (agent-lock.ts), so the D5 stale-replay retry below and this
-    // marker write share the caller's locked scope — no separate lock here.
+    // Recreate deletes the old sandbox then calls createSandbox(fresh) — the
+    // generation was bumped by the route's intent write before the step — so
+    // the recreate path reads the CURRENT config version and marks it applied
+    // here, in one place; start on an absent sandbox does the same. Nothing
+    // outside createSandbox may write the applied marker. #372: the
+    // reconciler's PostgreSQL lease serializes lifecycle, so the D5
+    // stale-replay retry below and this marker write share the step's scope —
+    // no in-process lock here.
     let specApplied = false;
     // #224 — the create legs' one classification + observability point: the
     // leftover-workload-Pod class is warned (sandbox name + fixed class only,
@@ -1093,10 +1165,10 @@ export function createAgentRuntime(deps: {
       // TOCTOU guard: the env above was composed from the config version
       // read at the top of this function. The re-read below narrows the
       // window; the conditional write (issue #169) closes it — the marker
-      // stamps only the version this create composed. The per-agent lock is
-      // per-process, so a lockless bumper (PUT /api/agents/:id/shared-
-      // providers) can still land inside the window; the refused stamp, not
-      // the lock, is what keeps the marker honest there.
+      // stamps only the version this create composed. The config PUT's
+      // per-agent lock is per-process, so a lockless bumper (PUT
+      // /api/agents/:id/shared-providers) can still land inside the window;
+      // the refused stamp, not the lock, is what keeps the marker honest.
       try {
         const current = await store.getConfig(agent.id);
         if (current.configVersion !== agentConfig.configVersion) {
@@ -1153,148 +1225,133 @@ export function createAgentRuntime(deps: {
     return 'starting';
   }
 
-  // #179 — the whole body runs inside the per-agent lock; the FIRST
-  // statement inside is the mandatory in-lock row re-check: the
-  // loadAgentForUser read at the route may predate a concurrent DELETE's
-  // commit, and creating a sandbox for a row that is (about to be) gone is
-  // the orphan-sandbox hole the lock exists to close. Operate on
-  // `fresh.agent` — it carries the current generation for the requestId and
-  // the applied marker.
+  // #372 — called by the reconciler; no in-process lock — the DB lease is
+  // the cross-replica serialization. The fresh-row read is the deleted-row
+  // guard: creating a sandbox for a row that is (about to be) gone is the
+  // orphan direction. Operate on `fresh.agent` — it carries the current
+  // generation for the requestId and the applied marker.
   async function start(agent: Agent): Promise<AgentStatus> {
-    return withLock(agent.id, async () => {
-      const fresh = await store.getAgentWithShares(agent.id);
-      if (fresh === undefined) {
-        throw new AgentNotFoundError();
-      }
-      const sandbox = await getSandboxOrNull(agent.sandboxName);
-      if (sandbox === null) {
-        return createSandbox(fresh.agent);
-      }
-      assertOwnedByAgent(sandbox, fresh.agent.id);
-      switch (sandbox.phase) {
-        case 'stopped':
-        case 'completed':
-        case 'error':
-        case 'unknown':
-        case 'unspecified':
-        // 0.1.10 phase: StartSandbox on a suspended sandbox discards its
-        // retained memory state (openshell_pb `SUSPENDED`); the console has
-        // no resume operation, so start is the recovery from an out-of-band
-        // suspend instead of a silent no-op `error`.
-        case 'suspended': {
-          const requestId = agentRequestId({
-            workspace: config.workspace,
-            agentId: fresh.agent.id,
-            generation: fresh.agent.generation,
-            op: 'start',
-            sandboxId: sandbox.id,
-            resourceVersion: sandbox.resourceVersion,
-          });
-          try {
-            await gateway.startSandbox(agent.sandboxName, requestId);
-          } catch (err) {
-            throw mapError(err);
-          }
-          // #354 — idempotent, fire-and-forget: whatever path woke the
-          // sandbox, a chat-declared harness gets its host start attempted.
-          void maybeStartSessionHost(fresh.agent);
-          return 'starting';
+    const fresh = await store.getAgentWithShares(agent.id);
+    if (fresh === undefined) {
+      throw new AgentNotFoundError();
+    }
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox === null) {
+      return createSandbox(fresh.agent);
+    }
+    assertOwnedByAgent(sandbox, fresh.agent.id);
+    switch (sandbox.phase) {
+      case 'stopped':
+      case 'completed':
+      case 'error':
+      case 'unknown':
+      case 'unspecified':
+      // 0.1.10 phase: StartSandbox on a suspended sandbox discards its
+      // retained memory state (openshell_pb `SUSPENDED`); the console has
+      // no resume operation, so start is the recovery from an out-of-band
+      // suspend instead of a silent no-op `error`.
+      case 'suspended': {
+        const requestId = agentRequestId({
+          workspace: config.workspace,
+          agentId: fresh.agent.id,
+          generation: fresh.agent.generation,
+          op: 'start',
+          sandboxId: sandbox.id,
+          resourceVersion: sandbox.resourceVersion,
+        });
+        try {
+          await gateway.startSandbox(agent.sandboxName, requestId);
+        } catch (err) {
+          throw mapError(err);
         }
-        case 'provisioning':
-        case 'starting':
-          void maybeStartSessionHost(fresh.agent);
-          return 'starting';
-        case 'ready':
-          // A second start adds no second host (tmux `has-session`).
-          void maybeStartSessionHost(fresh.agent);
-          return 'running';
-        case 'stopping':
-        case 'deleting':
-        // 0.1.10 phase: suspension in flight — a transition, so retry later.
-        case 'suspending':
-          throw new AgentRuntimeError('agent_busy');
-        default:
-          return 'error';
+        // #354 — idempotent, fire-and-forget: whatever path woke the
+        // sandbox, a chat-declared harness gets its host start attempted.
+        void maybeStartSessionHost(fresh.agent);
+        return 'starting';
       }
-    });
+      case 'provisioning':
+      case 'starting':
+        void maybeStartSessionHost(fresh.agent);
+        return 'starting';
+      case 'ready':
+        // A second start adds no second host (tmux `has-session`).
+        void maybeStartSessionHost(fresh.agent);
+        return 'running';
+      case 'stopping':
+      case 'deleting':
+      // 0.1.10 phase: suspension in flight — a transition, so retry later.
+      case 'suspending':
+        throw new AgentRuntimeError('agent_busy');
+      default:
+        return 'error';
+    }
   }
 
-  // #179 — locked like start, but the re-check is SOFT: a row that
-  // vanished mid-wait does NOT 404 — stop is idempotent (the phase
-  // machine no-ops on a gone sandbox) and the operator flow "stop the
-  // leftover sandbox of a deleted agent" (pre-#179 orphans) keeps
+  // #372 — called by the reconciler (no lock, the lease serializes). The
+  // fresh-row re-check is SOFT: a row that vanished mid-step does NOT 404 —
+  // stop is idempotent (the phase machine no-ops on a gone sandbox) and the
+  // operator flow "stop the leftover sandbox of a deleted agent" keeps
   // working. `row` feeds assertOwnedByAgent/requestId.
   async function stop(agent: Agent): Promise<AgentStatus> {
-    return withLock(agent.id, async () => {
-      const fresh = await store.getAgentWithShares(agent.id);
-      const row = fresh?.agent ?? agent;
-      const sandbox = await getSandboxOrNull(row.sandboxName);
-      if (sandbox === null) {
+    const fresh = await store.getAgentWithShares(agent.id);
+    const row = fresh?.agent ?? agent;
+    const sandbox = await getSandboxOrNull(row.sandboxName);
+    if (sandbox === null) {
+      return 'off';
+    }
+    assertOwnedByAgent(sandbox, row.id);
+    switch (sandbox.phase) {
+      case 'stopped':
+      case 'completed':
         return 'off';
-      }
-      assertOwnedByAgent(sandbox, row.id);
-      switch (sandbox.phase) {
-        case 'stopped':
-        case 'completed':
-          return 'off';
-        case 'stopping':
-        case 'deleting':
-          return 'stopping';
-        default: {
-          const requestId = agentRequestId({
-            workspace: config.workspace,
-            agentId: row.id,
-            generation: row.generation,
-            op: 'stop',
-            sandboxId: sandbox.id,
-            resourceVersion: sandbox.resourceVersion,
-          });
-          try {
-            await gateway.stopSandbox(row.sandboxName, requestId);
-          } catch (err) {
-            throw mapError(err);
-          }
-          return 'stopping';
+      case 'stopping':
+      case 'deleting':
+        return 'stopping';
+      default: {
+        const requestId = agentRequestId({
+          workspace: config.workspace,
+          agentId: row.id,
+          generation: row.generation,
+          op: 'stop',
+          sandboxId: sandbox.id,
+          resourceVersion: sandbox.resourceVersion,
+        });
+        try {
+          await gateway.stopSandbox(row.sandboxName, requestId);
+        } catch (err) {
+          throw mapError(err);
         }
+        return 'stopping';
       }
-    });
+    }
   }
 
-  // #179 — locked; the HARD re-check runs FIRST, before deleteAndWait
-  // (deleting a sandbox whose row is gone is the orphan direction), and
-  // the bump's own undefined → AgentNotFoundError stays as the second net.
-  async function recreate(
-    agent: Agent,
-    onCommitted?: (generation: number) => void,
-  ): Promise<{ agent: Agent; status: AgentStatus }> {
-    return withLock(agent.id, async () => {
-      const fresh = await store.getAgentWithShares(agent.id);
-      if (fresh === undefined) {
-        throw new AgentNotFoundError();
-      }
-      // #113 — the exposure (serviceName/host) can change with a recreate:
-      // drop the cached decision BEFORE the old generation goes away, so
-      // the proxy cannot serve the previous host from a stale hit.
-      appExposure?.forget(agent.id);
-      const sandbox = await getSandboxOrNull(agent.sandboxName);
-      if (sandbox !== null) {
-        assertOwnedByAgent(sandbox, agent.id);
-      }
-      try {
-        await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
-      } catch (err) {
-        // A delete timeout leaves the generation untouched (D6) — thrown
-        // before the bump below.
-        throw mapError(err);
-      }
-      const bumped = await store.bumpGeneration(agent.id);
-      if (bumped === undefined) {
-        throw new AgentNotFoundError();
-      }
-      onCommitted?.(bumped.generation);
-      const status = await createSandbox(bumped);
-      return { agent: bumped, status };
-    });
+  // #372 — called by the reconciler (no lock, the lease serializes). The
+  // HARD fresh-row re-check runs FIRST, before deleteAndWait (deleting a
+  // sandbox whose row is gone is the orphan direction). The generation was
+  // already bumped by the route's `requestRecreate` BEFORE this step, so the
+  // create requestId folds the bumped generation — byte-identical to the
+  // pre-#372 id (ADR-009).
+  async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
+    const fresh = await store.getAgentWithShares(agent.id);
+    if (fresh === undefined) {
+      throw new AgentNotFoundError();
+    }
+    // #113 — the exposure (serviceName/host) can change with a recreate:
+    // drop the cached decision BEFORE the old generation goes away, so the
+    // proxy cannot serve the previous host from a stale hit.
+    appExposure?.forget(agent.id);
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox !== null) {
+      assertOwnedByAgent(sandbox, agent.id);
+    }
+    try {
+      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+    } catch (err) {
+      throw mapError(err);
+    }
+    const status = await createSandbox(fresh.agent);
+    return { agent: fresh.agent, status };
   }
 
   // #179 — caller must hold the per-agent lock (`withAgentLock`, see
@@ -1456,6 +1513,50 @@ export function createAgentRuntime(deps: {
     });
   }
 
+  async function observe(agent: Agent): Promise<AgentStatus> {
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    return observedStateOf(sandbox, agent.id);
+  }
+
+  // #372 — every intent write signals the loop, so a stale no-op converges
+  // in one gateway read and the UI's poll picks it up (ADR-018 D5: the route
+  // waits 0 ms and never calls the gateway).
+  async function requestStart(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<AgentStatus | undefined> {
+    const state = await runtimeStore.setDesiredState(agent.id, 'running', actor);
+    if (state === undefined) {
+      return undefined;
+    }
+    notify();
+    return projectAgentStatus(state);
+  }
+
+  async function requestStop(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<AgentStatus | undefined> {
+    const state = await runtimeStore.setDesiredState(agent.id, 'stopped', actor);
+    if (state === undefined) {
+      return undefined;
+    }
+    notify();
+    return projectAgentStatus(state);
+  }
+
+  async function requestRecreate(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<{ agent: Agent; status: AgentStatus } | undefined> {
+    const result = await runtimeStore.requestRecreate(agent.id, actor);
+    if (result === undefined) {
+      return undefined;
+    }
+    notify();
+    return { agent: result.agent, status: projectAgentStatus(result.state) };
+  }
+
   return {
     async statusOf(agent) {
       // #80 round-1 fix: no longer swallows the error here (it used to
@@ -1463,19 +1564,27 @@ export function createAgentRuntime(deps: {
       // (the get/PATCH routes) logs a `warn` and degrades to `error`
       // itself, the same pattern `statusMap`'s caller already uses
       // (`routes.ts` list route).
-      const sandbox = await getSandboxOrNull(agent.sandboxName);
-      return projectAgentStatus(sandbox, agent.id);
+      return observe(agent);
     },
+    observe,
     statusMap: () => cachedStatusMap(),
+    async projectionOf(agentId) {
+      const state = await runtimeStore.get(agentId);
+      return state === undefined ? undefined : projectAgentStatus(state);
+    },
+    lifecycleStates: (agentIds) => runtimeStore.list(agentIds),
+    requestStart,
+    requestStop,
+    requestRecreate,
+    discardLifecycleState: (agentId) => runtimeStore.discard(agentId),
+    restoreLifecycleState: (state) => runtimeStore.restore(state),
     // #183 — every wrapper invalidates in a `finally` (boundary r1 LOW):
     // `start` can throw after the gateway created the sandbox and
-    // `recreate` after deleteAndWait+bumpGeneration — the map must expire
-    // on the failure path too, not only on success. Invalidate is cheap
-    // and idempotent (over-invalidating costs one extra sweep at worst).
+    // `recreate` after deleteAndWait — the map must expire on the failure
+    // path too, not only on success. Invalidate is cheap and idempotent
+    // (over-invalidating costs one extra sweep at worst).
     start: async (agent) => {
       try {
-        // `start` resolves only after the per-agent lock is released, so the
-        // exposure warm-up never runs inside the critical section.
         const status = await start(agent);
         warmExposure(agent, status);
         return status;
@@ -1493,9 +1602,9 @@ export function createAgentRuntime(deps: {
         appExposure?.forget(agent.id);
       }
     },
-    recreate: async (agent, onCommitted) => {
+    recreate: async (agent) => {
       try {
-        const result = await recreate(agent, onCommitted);
+        const result = await recreate(agent);
         warmExposure(result.agent, result.status);
         return result;
       } finally {

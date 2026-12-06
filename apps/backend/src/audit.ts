@@ -10,11 +10,13 @@
 // before the committed operation's final return — on the success path, or on
 // a committed-then-502 path whose live half failed (`network.revoke` names
 // it in `applied`; `agent.config` in `outcome: 'live-apply-failed'`;
-// `agent.recreate` in `outcome: 'create-failed'` — ADR-015 amendment
-// 2026-11-27, #263). A refusal that committed nothing emits nothing; never
-// inside a compensating-rollback branch. Reserved keys (`audit`, `event`) are
-// written last so a malformed field can never forge them; never pass
-// `actor`/`actorName`/`admin` in `fields` (they would shadow the binding).
+// `agent.recreate`'s `create-failed` variant is retired — the route audits
+// its committed intent and the create leg runs in the reconciler, ADR-015
+// amendment 2026-12-06, #372). A refusal that committed nothing emits
+// nothing; never inside a compensating-rollback branch. Reserved keys
+// (`audit`, `event`) are written last so a malformed field can never forge
+// them; never pass `actor`/`actorName`/`admin` in `fields` (they would
+// shadow the binding).
 // The two exempt unsafe routes are
 // `POST /api/auth/logout` and `POST /api/agents/:id/term/ticket`. The THIRD
 // exemption class is #113's transport pass-through (`POST|PUT|PATCH|DELETE

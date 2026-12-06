@@ -55,7 +55,7 @@ function handlers(over: Record<string, StubReply> = {}): Record<string, StubRepl
     [`GET ${EVENTS_PATH}`]: { status: 200, body: { events: [], nextSeq: 0 } },
     [`POST ${MESSAGES_PATH}`]: { status: 202, body: { sessionId: SESSION_ID, seq: 2 } },
     [`POST ${CANCEL_PATH}`]: { status: 202, body: { sessionId: SESSION_ID } },
-    [`POST ${START_PATH}`]: { status: 202, body: {} },
+    [`POST ${START_PATH}`]: { status: 200, body: {} },
     [`POST ${SESSIONS_PATH}`]: { status: 201, body: SESSION },
     ...over,
   };

@@ -1,0 +1,34 @@
+// The reconciler's wiring surface (#372, M26 26.1). `index.ts` builds one
+// instance per process; the loop's signal is late-bound into
+// `createAgentRuntime`'s `notify` so a route's intent write wakes it without
+// a dependency cycle (routes → runtime → loop).
+import type { AgentRuntime } from '../agents/runtime.js';
+import type { AgentStore } from '../agents/store.js';
+import type { TransactionalDb } from '../db/connection.js';
+import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
+import { createReconcileLoop, type ReconcileLogger, type ReconcileLoop } from './loop.js';
+
+export type { ReconcileLogger } from './loop.js';
+export { RECONCILE_POLL_MS } from './loop.js';
+
+export type Reconciler = ReconcileLoop;
+
+export interface ReconcilerDeps {
+  db: TransactionalDb;
+  agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
+  runtimeStore: AgentRuntimeStore;
+  runtime: Pick<AgentRuntime, 'observe' | 'statusMap' | 'start' | 'stop' | 'recreate'>;
+  log: ReconcileLogger;
+  pollMs?: number;
+}
+
+export function createReconciler(deps: ReconcilerDeps): Reconciler {
+  return createReconcileLoop({
+    db: deps.db,
+    agentStore: deps.agentStore,
+    runtimeStore: deps.runtimeStore,
+    runtime: deps.runtime,
+    log: deps.log,
+    ...(deps.pollMs !== undefined ? { pollMs: deps.pollMs } : {}),
+  });
+}

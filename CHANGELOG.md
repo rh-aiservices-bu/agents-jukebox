@@ -8,6 +8,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Changed
+
+- feat(lifecycle): declarative desired state and a PostgreSQL-leased
+  reconciler (#372, M26) — start/stop/recreate now write the agent's desired
+  state (`agents.desired_state`) and answer `200` with the durable projection
+  (`starting`/`stopping`/`error` from desired vs observed); one console loop
+  claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a 180 s
+  time lease, observes the sandbox and runs one existing gateway step toward
+  the intent, retrying with an 8-attempt bound (an exponential 2 s → 128 s
+  across attempts 1–7, then hourly) and a code-only `last_error`. The first
+  tick seeds existing agents from one gateway sweep, so an upgrade neither
+  starts nor stops anything. Delete
+  stays synchronous and clears/restores the runtime row inside its locked
+  span; configuration writes keep the per-agent lock. The gateway request-id
+  recipes are unchanged (ADR-009), and the lifecycle routes audit their one
+  committed intent while the reconciler emits nothing (ADR-018, ADR-015
+  amendment).
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host

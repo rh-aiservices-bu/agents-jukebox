@@ -1,0 +1,171 @@
+# ADR-018 — Declarative agent lifecycle: a desired-state column, a PostgreSQL-leased reconciler
+
+Status: decided (2026-12-06, M26) · implements #372 · builds on ADR-009
+(gateway request ids), ADR-011 (authorization) and ADR-015 (structured audit
+lines) · spec: issue #372 (Spec 2026-12-03 + decisions + Audit 2026-12-06)
+
+## Context
+
+Lifecycle was imperative: the start/stop/recreate routes took the per-agent
+in-process lock, called the gateway inside the request, and answered with the
+gateway's outcome. That model has three costs the milestone must remove:
+
+1. **One replica only.** `agents/agent-lock.ts` is a per-process mutex, so a
+   second console replica could run the same agent operation twice (issue
+   #271 lists it among the per-pod facts).
+2. **Committed-but-failed changes.** A route that has already written state and
+   then fails its live call leaves the two out of step until a retry.
+3. **Nobody in flight.** Idle stop (#374) and wake-on-message (#375) need
+   lifecycle to advance with no HTTP request at all.
+
+The [target architecture](target-architecture.md) § Lifecycle and the phase-5
+plan (item 26.1) ask for a desired-state model: routes write what the user
+wants and return; a reconciler observes the sandbox, runs one existing runtime
+operation toward the intent, and records the outcome with backoff.
+
+## Options
+
+1. **Keep the imperative routes, add a background retry.** Rejected: the
+   routes still wait for the gateway, so the request latency and the
+   committed-then-failed window stay, and a retry loop without a durable claim
+   would still double-act across replicas.
+2. **Desired state + a reconciler with PostgreSQL leases (chosen).** The
+   intent is a column (`agents.desired_state`), the observed state and the
+   lease live in one `agent_runtime` row per started/intended agent, and the
+   loops claim due rows with `FOR UPDATE SKIP LOCKED`. The routes answer from
+   the durable projection and signal the loop.
+3. **An advisory-lock leader election for the loop.** Rejected for this item:
+   it serializes whole ticks, so one slow step (a delete, up to 80 s) would
+   block every other agent; the per-row `SKIP LOCKED` claim keeps the loop's
+   concurrency. A leader is still needed for other per-pod facts (#271) but
+   not for lifecycle.
+4. **The route waits ≤500 ms for the loop's first observation.** Rejected —
+   see the 0 ms bound below.
+
+## Decision
+
+1. **State model.** `agents.desired_state text NOT NULL DEFAULT 'stopped'
+   CHECK (desired_state IN ('running','stopped'))` is the user's intent; only
+   routes (and later the idle-stop rule) write it, always through
+   `setDesiredState(agentId, desired, actor)` — one statement that inserts a
+   baseline `agent_runtime` row or resets the existing one's failure budget.
+   `agent_runtime` holds one row per started/intended agent:
+   `observed_state` (the coarse sandbox phase bucket — `off | starting |
+   running | stopping | error`, the same five words as `AgentStatus`),
+   `applied_generation`, the lease (`lease_holder`/`lease_expires_at`),
+   `attempts`/`next_attempt_at`/`last_error`, and the reserved
+   `channel_state`/`stop_reason` columns for #373/#374. No shared-type change:
+   the projection still answers with the five shipped words.
+2. **Observed state is the phase bucket.** One `getSandbox` read maps to
+   `off`/`starting`/`running`/`stopping`/`error` (`observedStateOf`); the
+   generation comparison (applied vs the agent's current generation) is the
+   second axis. Storing a finer phase would duplicate the gateway's state
+   machine; storing the projection would lose the ability to re-derive.
+3. **One loop, leases in PostgreSQL.** Each console replica runs one loop.
+   Every poll (3 s, or immediately on a route's signal) claims up to 20 due
+   rows with `FOR UPDATE SKIP LOCKED` + a 180 s time lease, runs one step per
+   row in a 4-worker pool, and records the outcome only if the lease is still
+   its own (holder-checked `finishClaim`). Renew is also the fencing check
+   before a mutating step. An expired lease is claimable by any loop: a
+   crashed or slow worker strands an agent for at most one TTL. The claim
+   parks `next_attempt_at` at the lease expiry (a crashed worker's row is
+   due again there); `finishClaim` re-locks the row and re-reads the intent
+   in one transaction: only an unchanged intent (desired state, generation
+   and attempt budget) takes the step's attempts/`last_error`/next due time,
+   while a route write landing mid-step has already reset the budget and set
+   the row due now — the finish keeps that reset. The observed state is
+   recorded either way; the applied-generation marker only when the intent
+   matched, because it belongs to the step that ran for that intent.
+   One console replica still runs today (#271's config-lock, revocation and
+   socket-cap facts are untouched); the leases are what make item 28.2's
+   multi-replica lifecycle safe.
+4. **Converged rows are re-observed.** The loop claims every due row, not
+   only "desired ≠ observed" rows: a converged row is re-observed on a 5 s
+   interval so an out-of-band sandbox death still surfaces with the list's
+   freshness. The action decision stays "one step toward the desired state";
+   nothing acts on a converged row.
+5. **The routes answer 200 immediately; the fast-transition wait is 0 ms.**
+   The answer is computed from durable state; waiting cannot improve accuracy
+   and would couple HTTP latency to loop scheduling. The intent write signals
+   the loop, so a stale no-op (a stop of an already-stopped sandbox) answers
+   `stopping` for at most one tick and the UI's 500 ms poll picks it up. The
+   rejected alternative (≤500 ms wait for the loop's first observation) is
+   recorded here as the bound the owner left to the blueprint.
+6. **Attempts and backoff.** 8 consecutive failed steps per agent: attempts
+   1–7 back off exponentially 2 s, 4 s, 8 s, 16 s, 32 s, 64 s, 128 s; the
+   8th failure sets `next_attempt_at = now + 1 h` and the projection is
+   `error`. A successful observation/step resets the
+   budget; a new intent resets it. `last_error` carries a code only —
+   `AgentRuntimeErrorCode` | `agent_not_found` | `unexpected_error` — never
+   gateway text (invariant 3). An observation failure (a gateway outage)
+   consumes no attempt: the read retries in 10 s with the last observed
+   state. This bounds the loop well inside the gateway's 1000 request ids per
+   caller per 24 h admission ceiling (issue #145, ADR-009 amendment).
+7. **Recreate = an atomic generation bump + intent, then a replace step.**
+   The route commits `generation = generation + 1` and
+   `desired_state = 'running'` in one transaction and inserts a baseline
+   `applied_generation = generation - 1` when no row exists, so the step is a
+   delete-then-create at the bumped generation. `agentRequestId` and the
+   facade's create path are untouched: the step's create folds the fresh
+   row's bumped generation — byte-identical to the pre-#372 request id. The
+   route audits the committed intent; the step never audits.
+8. **Delete stays synchronous and locked.** Inside the existing per-agent
+   lock, after `runtime.remove` succeeds, the route clears the agent's
+   `agent_runtime` row (`DELETE … RETURNING` gives the prior state) so the
+   loop stops touching the agent; if a later delete step fails, a `finally`
+   restores it (observed `off`, the failure budget kept, due now). Delete
+   writes no desired state.
+9. **Configuration writes keep the in-process lock.** Only lifecycle moved.
+   The lock still covers DELETE, the config PUT, the credential create and
+   the approval key space (`agent-lock.ts`).
+10. **The upgrade seed runs in the loop's first tick.** No SQL can know a
+    sandbox phase, so the first tick (when `agent_runtime` is empty and agents
+    exist) reads one `statusMap` sweep and writes `observed = desired = the
+    current phase`, `applied_generation = generation`. Nothing is started or
+    stopped: the next tick's action is `converged` or `pending`. A failed
+    sweep blocks claims and retries next tick. The seed's statement only
+    updates the rows it inserted, so a user intent that won the race is never
+    clobbered.
+11. **Audit.** One line per committed intent, written by the route after the
+    intent write: `agent.start`/`agent.stop` `{agentId, status}`;
+    `agent.recreate` `{agentId, generation, status}`. The reconciler emits no
+    audit lines (retries are not commits). `agent.recreate`'s
+    `outcome: 'create-failed'` variant is retired (ADR-015 amendment
+    2026-12-06).
+
+## Consequences
+
+- **Running cap.** Counted from the durable projection (one `lifecycleStates`
+  read, no gateway call), checked before the intent write; 409 immediate.
+  Advisory strength is unchanged (count-then-write without a row lock): a
+  concurrent start can still overshoot by one.
+- **Residuals.** (a) A config PUT and a reconcile step can still overlap —
+  the config lock is per-process and the step does not take it; the
+  conditional `markConfigApplied` write keeps the applied marker honest.
+  (b) A DELETE can race a step that was already claimed: the discard narrows
+  the window, and the leftover is the orphan-sandbox class the RollingUpdate
+  residual in `agent-lock.ts` already documents. (c) Observed freshness is the
+  loop's interval: the list can show a state up to the poll + batch latency
+  old (converged rows every 5 s). (d) A projection read failure degrades the
+  list to `error` per agent (200) but fails enforced reads (a start's cap, the
+  quotas route) with 500 — fail-closed.
+- **No env knob, no chart change.** The loop constants are compiled and
+  injectable in deps for tests (the `statusMapCacheMs` shape).
+- **The status words keep their meaning.** `starting` covers a pending
+  recreate and every desired-running-not-yet-running case; `stopping` is the
+  reverse; `error` covers the attempt bound and an errored/mismatched
+  sandbox. `last_error` is never on the wire.
+
+## References
+
+- Issue #372 — spec, the 2026-12-03 decisions and the 2026-12-06 audit.
+- ADR-009 — request ids and the replay/bump-once contract (unchanged).
+- ADR-010 — the agent volume and filesystem policy (unchanged create path).
+- ADR-011 — authorization (invariants 4/8; no new route).
+- ADR-015 — structured audit lines (the 2026-12-06 amendment).
+- `docs/architecture/api.md` § Status projection, § start/stop/recreate/delete.
+- `docs/project/plans/phase-5.md` (item 26.1), `docs/project/lessons.md`
+  § OpenShell gateway behaviour (the admission ceiling).
+- `apps/backend/src/reconciler/` (`lease.ts`, `steps.ts`, `loop.ts`),
+  `apps/backend/src/db/stores/agent-runtime-store.ts`,
+  migration `026-agent-runtime.sql`.
