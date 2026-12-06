@@ -120,6 +120,13 @@ const SESSION_QUERY_PARAM = 'session';
  *  shape is ignored instead of being echoed to the session API. */
 const SESSION_QUERY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
+/** The backend's stored form: a session id is a UUID accepted in any case and
+ *  read back lower-case (`canonicalSessionId` in
+ *  `apps/backend/src/sessions/service.ts`). A link may carry another spelling,
+ *  so the id that drives the selection is this canonical form; anything that
+ *  is not a UUID today is used verbatim. */
+const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** The API's newest-first order, applied to the local create/merge paths so
  *  two creates that resolve before one list snapshot keep it too. `createdAt`
  *  is the creation time; the id is the deterministic tie-break. */
@@ -348,9 +355,15 @@ export function Chat({
   const setSearchParamsRef = useRef(setSearchParams);
   setSearchParamsRef.current = setSearchParams;
   const rawSessionParam = searchParams.get(SESSION_QUERY_PARAM);
+  // One canonical id for every selection comparison: the URL spelling must
+  // never decide whether a sidebar row is "the selected session". The
+  // parameter itself is not rewritten on load; a later select/delete writes
+  // the canonical form.
   const restoredSessionId =
     rawSessionParam !== null && SESSION_QUERY_PATTERN.test(rawSessionParam)
-      ? rawSessionParam
+      ? SESSION_UUID_PATTERN.test(rawSessionParam)
+        ? rawSessionParam.toLowerCase()
+        : rawSessionParam
       : undefined;
   const restoredSessionIdRef = useRef(restoredSessionId);
   restoredSessionIdRef.current = restoredSessionId;
@@ -412,6 +425,11 @@ export function Chat({
   const createRequestRef = useRef(0);
   // The list request identity (the same guard family as the create one).
   const listRequestRef = useRef(0);
+  // #362 — the live list snapshot (`sessions` mirrored in a ref): a definitive
+  // deep-link 404 can land after a newer refresh superseded the request that
+  // started its probe, and the fallback must open the newest session of the
+  // list on screen, not of that abandoned response.
+  const sessionsRef = useRef<SessionSummary[]>([]);
   // The newest session is auto-opened once, and only while the user has not
   // chosen a session themselves.
   const autoSelectedRef = useRef(false);
@@ -454,6 +472,7 @@ export function Chat({
     setCreating(false);
     setCreateError(null);
     setSessions([]);
+    sessionsRef.current = [];
     setListError(undefined);
     setListLoading(true);
     setDeletingId(undefined);
@@ -501,6 +520,7 @@ export function Chat({
           ...data.sessions.filter((session) => !deletedIdsRef.current.has(session.id)),
         ]);
         setSessions(merged);
+        sessionsRef.current = merged;
         setListLoading(false);
         setListError(undefined);
         const restored = restoredRef.current;
@@ -514,29 +534,49 @@ export function Chat({
           }
           // The list is bounded (newest 500), so absence is not proof the
           // session is gone: the id-scoped events route can still read an
-          // older one. Probe the id once; only the family's
-          // `session_not_found` falls back to the newest — a transient error
-          // must not overwrite a valid link.
-          probedRestoredIdsRef.current.add(restored.sessionId);
+          // older one. Probe the id once per definitive answer; only the
+          // family's `session_not_found` falls back to the newest — a
+          // transient error must not overwrite a valid link.
           try {
             await listEvents(forAgent, restored.sessionId, undefined, 1);
-            // The id is valid: keep it selected and leave the URL alone. A
-            // user selection made while the probe ran wins.
-            if (isCurrent() && restoredRef.current?.sessionId === restored.sessionId) {
+            // 200 is definitive: the session exists outside the list. Keep it
+            // selected and leave the URL alone; a user selection made while
+            // the probe ran wins.
+            probedRestoredIdsRef.current.add(restored.sessionId);
+            if (
+              restoredRef.current?.agentId === forAgent &&
+              restoredRef.current.sessionId === restored.sessionId
+            ) {
               restoredRef.current = undefined;
             }
             return;
           } catch (err) {
-            if (!isCurrent() || restoredRef.current?.sessionId !== restored.sessionId) return;
             if (!(err instanceof ApiError && err.code === 'session_not_found')) {
+              // Not a definitive answer: the id stays eligible for the next
+              // refresh.
               return;
             }
           }
+          probedRestoredIdsRef.current.add(restored.sessionId);
+          // The 404 is definitive regardless of the list generation that
+          // started the probe: a newer refresh (a send's title refresh, a
+          // Retry) discards this request, never the answer. A user selection
+          // made meanwhile clears `restoredRef`, and a URL that no longer
+          // names this id is no longer waiting for it.
+          if (
+            agentIdRef.current !== forAgent ||
+            restoredRef.current?.agentId !== forAgent ||
+            restoredRef.current.sessionId !== restored.sessionId ||
+            restoredSessionIdRef.current !== restored.sessionId
+          ) {
+            return;
+          }
           // The URL id is not one of this agent's sessions (deleted
           // elsewhere, another agent's link, or gone with expired content):
-          // fall back to the newest, as a load without an id does.
+          // fall back to the newest of the live list, as a load without an id
+          // does.
           restoredRef.current = undefined;
-          const replacement = merged[0];
+          const replacement = sessionsRef.current[0];
           chosenRef.current = replacement !== undefined;
           autoSelectedRef.current = true;
           setSelected(
@@ -611,9 +651,12 @@ export function Chat({
         // row (see the list effect). The local list is kept newest-first, so
         // two creates that land before one snapshot never flip the order.
         localSessionsRef.current.unshift({ summary, listRequest: listRequestRef.current });
-        setSessions((previous) =>
-          newestFirst([summary, ...previous.filter((session) => session.id !== summary.id)]),
-        );
+        const nextSessions = newestFirst([
+          summary,
+          ...sessionsRef.current.filter((session) => session.id !== summary.id),
+        ]);
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
         writeSessionParamRef.current(summary.id);
       }
     } catch (err) {
@@ -653,7 +696,9 @@ export function Chat({
     if (agentIdRef.current !== forAgent) return;
     if (gone) {
       deletedIdsRef.current.add(id);
-      setSessions((previous) => previous.filter((session) => session.id !== id));
+      const remaining = sessionsRef.current.filter((session) => session.id !== id);
+      sessionsRef.current = remaining;
+      setSessions(remaining);
       localSessionsRef.current = localSessionsRef.current.filter(
         (entry) => entry.summary.id !== id,
       );
@@ -667,6 +712,15 @@ export function Chat({
       // only if it still points there: the user may have selected another
       // session while the DELETE was in flight.
       if (activeSessionIdRef.current === id) {
+        // Deleting the active session ends in the empty state, even if a
+        // stale list refresh (a send's title refresh) lands afterwards: the
+        // settled choice blocks the newest-session auto-open, and a pending
+        // URL confirmation no longer names a row this page deleted.
+        if (restoredRef.current?.agentId === forAgent && restoredRef.current.sessionId === id) {
+          restoredRef.current = undefined;
+        }
+        chosenRef.current = true;
+        autoSelectedRef.current = true;
         writeSessionParamRef.current(undefined);
       }
     }

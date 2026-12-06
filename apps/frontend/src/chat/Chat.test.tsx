@@ -840,6 +840,112 @@ describe('Chat', () => {
     expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
   });
 
+  it('a definitive probe 404 applies after a newer list refresh (#362 acceptance fix)', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const fresh: SessionSummary = {
+      ...SESSION,
+      id: 's3',
+      title: 'Fresh topic',
+      createdAt: '2026-11-01T00:00:00.000Z',
+    };
+    let listCalls = 0;
+    const probe = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=1`) {
+          return probe.promise;
+        }
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          listCalls += 1;
+          return Promise.resolve(
+            jsonResponse(200, {
+              sessions: listCalls === 1 ? [newest] : [newest, fresh],
+            }),
+          );
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'POST' && path === `${SESSIONS_PATH}/s1/messages`) {
+          return Promise.resolve(jsonResponse(202, { sessionId: 's1', seq: 2 }));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+
+    // The first accepted message starts a newer list request while the probe
+    // for the restored id is still pending. Its snapshot supersedes the probe
+    // (it is a different request generation) and lacks the restored id too.
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'still here' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText('Fresh topic')).toBeInTheDocument();
+    expect(listCalls).toBe(2);
+
+    // The 404 is definitive whatever list generation started the probe: the
+    // newest session is opened and the URL rewritten.
+    await act(async () => {
+      probe.resolve(
+        jsonResponse(404, { error: { code: 'session_not_found', message: 'session not found' } }),
+      );
+    });
+
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`));
+  });
+
+  it('an upper-case URL session id selects its canonical row and DELETE clears it (#362 acceptance fix)', async () => {
+    const sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const existing: SessionSummary = { ...SESSION, id: sessionId, title: 'Restored topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [existing] } },
+        [`GET ${SESSIONS_PATH}/${sessionId}/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`DELETE ${SESSIONS_PATH}/${sessionId}`]: { status: 204 },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=${sessionId.toUpperCase()}`,
+    );
+
+    // The URL spelling never decides: the selection, its backlog and its
+    // stream use the canonical lower-case id the sidebar rows carry.
+    await waitFor(() =>
+      expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/${sessionId}/stream`),
+    );
+    // The link is not rewritten merely for being loaded with another spelling.
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=${sessionId.toUpperCase()}`);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Restored topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    // Deleting that row ends the selection and the URL: the raw spelling must
+    // not hide the deleted session behind an equality miss.
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}`));
+    expect(streams.sources.every((source) => source.closed)).toBe(true);
+  });
+
   it('new session is created, selected and its title refreshes after the first send', async () => {
     const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
     const created: SessionSummary = { ...SESSION, id: 'sNew', title: '' };
@@ -1232,6 +1338,94 @@ describe('Chat', () => {
       staleList.resolve(jsonResponse(200, { sessions: [existing] }));
     });
     expect(screen.queryByText('Existing topic')).toBeNull();
+  });
+
+  it('deleting the restored active session beats a stale list refresh (#362 acceptance fix)', async () => {
+    const restored: SessionSummary = {
+      ...SESSION,
+      id: 's1',
+      title: 'Restored topic',
+      createdAt: '2026-12-05T00:00:02.000Z',
+    };
+    const other: SessionSummary = {
+      ...SESSION,
+      id: 's2',
+      title: 'Other topic',
+      createdAt: '2026-12-05T00:00:01.000Z',
+    };
+    const elsewhere: SessionSummary = {
+      ...SESSION,
+      id: 's3',
+      title: 'Elsewhere topic',
+      createdAt: '2026-12-05T00:00:00.000Z',
+    };
+    let listCalls = 0;
+    const staleList = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return Promise.resolve(jsonResponse(200, { sessions: [restored, other] }));
+          }
+          return staleList.promise;
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=1`) {
+          // The stale refresh used to probe after the delete; the family's
+          // 404 then re-opened the newest session against the empty state.
+          return Promise.resolve(
+            jsonResponse(404, {
+              error: { code: 'session_not_found', message: 'session not found' },
+            }),
+          );
+        }
+        if (method === 'POST' && path === `${SESSIONS_PATH}/s1/messages`) {
+          return Promise.resolve(jsonResponse(202, { sessionId: 's1', seq: 2 }));
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s1`) {
+          return Promise.resolve(jsonResponse(204, undefined));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+
+    // The first accepted message starts a list refresh; hold that snapshot.
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'title me' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(listCalls).toBe(2));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Restored topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByText('Restored topic')).toBeNull());
+    expect(screen.getByText('Start a conversation')).toBeInTheDocument();
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}`));
+
+    // The held snapshot lands after the delete (it also carries a session
+    // created elsewhere): the rows update, but the deleted active session
+    // stays ended — no session auto-opens and the URL is not rewritten.
+    await act(async () => {
+      staleList.resolve(jsonResponse(200, { sessions: [restored, other, elsewhere] }));
+    });
+    expect(await screen.findByText('Elsewhere topic')).toBeInTheDocument();
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}`);
+    expect(screen.getByText('Start a conversation')).toBeInTheDocument();
+    expect(streams.sources.map((source) => source.url)).toEqual([`${SESSIONS_PATH}/s1/stream`]);
   });
 
   it('a DELETE 404 session_not_found removes the row (it is already gone)', async () => {
