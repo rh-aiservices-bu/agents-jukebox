@@ -51,6 +51,12 @@ milestones as they were when reviewed.
 | R6 | F8 | **One strong seat, on the standard profile, and measure.** With R1 the reviewers are GPT, so a strong seat writing with Opus is still reviewed by another vendor; the proposal under F8 to move it to a non-Claude model is void. The pilot records the wait on the strong seat; a second one is added if the queue justifies it |
 | R7 | F9 | **Item 22.6 (#350) is done from the workstation, now**, outside the orchestra. The Apps stay installed on this repository only |
 
+Added by the owner on 2026-12-06:
+
+| # | Finding | Decision |
+|---|---|---|
+| R8 | F1, F5, F8 | **The repository is profile-agnostic and profiles are not committed.** A seat's model profile is mounted read-only by the platform as the main configuration of its harness; skills, agent definitions and the agent profile name role aliases only. This replaces the model names in R1 and R6 ("Claude Opus", "GPT reviewers", "standard profile" now read "the paid profile") and voids the second bullet of F5: #404 creates no tracked profile, and `.omp/profiles` stays ignored. The implementer moved from the `slow` role to `task`, so the writer and the acceptance gate no longer share an alias; the cross-vendor question of F8 becomes a property the paid profile must have, not a model chosen here. Detail: [`phase-5.md`](phase-5.md) § Model profiles |
+
 The owner then answered the spec questions marked *Proposal* and
 *Owner* in the table further down. Each answer is a decision comment on
 its issue:
