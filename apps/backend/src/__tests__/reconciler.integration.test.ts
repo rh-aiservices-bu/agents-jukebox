@@ -27,6 +27,7 @@ import {
   type ClaimedRuntime,
   claimDueAgents,
   finishClaim,
+  readPreExecState,
   renewLease,
 } from '../reconciler/lease.js';
 import {
@@ -896,6 +897,32 @@ describeWithDatabase('reconciler (integration, #372)', () => {
     }
   });
 
+  it('#373: the composition markers bracket an accepted create (fail-closed, atomic status)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      // The accepted create's record writes the durable composition in the
+      // same statement as the runtime status of that create.
+      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      let after = await row(pool, agentId);
+      expect(after?.chat_composed).toBe(true);
+      expect(after?.channel_state).toBeNull();
+      expect(after?.observed_state).toBe('starting');
+
+      // The pre-create marker clears both the composition and the phase, so
+      // a replacement whose record did not commit can never inherit chat.
+      await runtimeStore.markCompositionUnknown(agentId);
+      after = await row(pool, agentId);
+      expect(after?.chat_composed).toBe(false);
+      expect(after?.channel_state).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('#373: a stale finish cannot erase a detected intent reset (phase, budget, generation)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
@@ -1042,6 +1069,14 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const reset = await runtimeStore.setDesiredState(agentId, 'running', actor);
       expect(reset?.chatComposed).toBe(true);
       expect(reset?.channelState).toBeNull();
+
+      // The pre-exec re-read sees the moved intent: the bump of
+      // `intent_version` and the reset phase are what the loop compares
+      // against its claim before it may dispatch an ensure.
+      const snapshot = await readPreExecState(pool, agentId, 'same-state-holder');
+      expect(snapshot?.intentVersion).toBeGreaterThan(claim.intentVersion);
+      expect(snapshot?.channelState).toBeNull();
+      expect(await readPreExecState(pool, agentId, 'stale-holder')).toBeUndefined();
 
       expect(
         await finishClaim(pool, agentId, 'same-state-holder', intent, {
@@ -1258,6 +1293,43 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const terminal = await runtimeStore.setDesiredState(agentId, 'running', actor);
       expect(terminal?.chatComposed).toBe(false);
       expect(terminal?.channelState).toBe('none');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('#373: a wake that WRITES on a composed row preserves it and resets a non-NULL phase', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      const actor = { type: 'user' as const, sub: 'alice' };
+
+      // An idle-stopped, chat-composed sandbox left in the recheck phase: the
+      // next wake takes the WRITE path (`wrote: true`), unlike the no-op wake
+      // in the test above that found a current running intent.
+      await runtimeStore.setDesiredState(agentId, 'stopped', actor);
+      await runtimeStore.setComposition(agentId, {
+        chatComposed: true,
+        channelState: 'disconnected',
+      });
+      let after = await row(pool, agentId);
+      expect(after?.chat_composed).toBe(true);
+      expect(after?.channel_state).toBe('disconnected');
+
+      const wake = await runtimeStore.ensureRunning(agentId, actor, { attemptBound: 8 });
+      expect(wake?.wrote).toBe(true);
+      expect(wake?.state.chatComposed).toBe(true);
+      expect(wake?.state.channelState).toBeNull();
+      after = await row(pool, agentId);
+      // The upsert rewrote the phase to the composed-absence waiting value
+      // (NULL: a fresh grace, then ensure) and left the durable composition
+      // untouched.
+      expect(after?.chat_composed).toBe(true);
+      expect(after?.channel_state).toBeNull();
+      expect(after?.attempts).toBe(0);
+      expect(after?.last_error).toBeNull();
     } finally {
       await s.drop();
     }

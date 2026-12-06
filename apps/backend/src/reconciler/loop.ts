@@ -12,13 +12,19 @@
 // lifecycle step: only a `converged` row observed `running` is eligible. The
 // create/recreate step records the sandbox's DURABLE composition in
 // `agent_runtime.chat_composed` (true = chat env/provider composed, false =
-// terminal-only or unknown); supervision never reads the live catalog, so a
-// later admin edit applies to the NEXT create/recreate. The lifecycle
-// intents reset the resettable phase (`channel_state`) only, never this
-// flag, so Start on an existing chat sandbox resumes supervision. A live
-// channel is proof (nothing is exec'd) and is re-sampled after the pre-exec
-// lease renewal, so a hello that lands during that await suppresses the exec
-// and its attempt charge. An absence on a composed sandbox — a fresh
+// terminal-only or unknown); it brackets its gateway call with a fail-closed
+// pre-create marker and the accepted record, so a replacement whose record
+// did not commit reads false and is never exec'd. Supervision never reads the
+// live catalog, so a later admin edit applies to the NEXT create/recreate.
+// The lifecycle intents reset the resettable phase (`channel_state`) only,
+// never this flag, so Start on an existing chat sandbox resumes supervision.
+// A live channel is proof (nothing is exec'd) and is re-sampled after the
+// pre-exec lease renewal, so a hello that lands during that await suppresses
+// the exec and its attempt charge. The same pre-exec re-check re-reads the
+// intent marker and phase: a same-state Start that committed during the
+// renewal reset the phase and bumped `intent_version`, so the claimed ensure
+// is requeued without an exec or an attempt charge and the Start gets its
+// fresh grace on the next claim. An absence on a composed sandbox — a fresh
 // create/recreate (NULL phase), an intent reset (NULL), a dropped channel
 // (`connected`) or an unknown value — first spends one 20 s grace
 // (absorbing the host's own reconnect backoff and covering a fresh create),
@@ -52,6 +58,7 @@ import {
   finishClaim,
   RECONCILE_BATCH,
   RECONCILE_LEASE_TTL_MS,
+  readPreExecState,
   renewLease,
 } from './lease.js';
 import { runStep, type StepOutcome, selectAction, selectSessionHostAction } from './steps.js';
@@ -89,6 +96,10 @@ export interface LeaseFns {
   claim: typeof claimDueAgents;
   renew: typeof renewLease;
   finish: typeof finishClaim;
+  /** #373 — the pre-exec intent/phase re-read. Defaults to the real
+   *  function; a test that fakes `renew` over its own row map fakes this
+   *  too (the loop's pre-exec check must see that map). */
+  snapshot?: typeof readPreExecState;
 }
 
 export interface ReconcileLoopDeps {
@@ -211,6 +222,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     renew: renewLease,
     finish: finishClaim,
   };
+  const snapshot = lease.snapshot ?? readPreExecState;
 
   let timer: NodeJS.Timeout | undefined;
   let stopped = true;
@@ -486,9 +498,46 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       );
       return;
     }
-    // Re-sample AFTER the renewal await: the host may have completed its
-    // hello while the PostgreSQL round-trip was in flight. A connected
-    // channel is proof — skip the exec and charge no attempt.
+    // Re-read the claim's intent AFTER the renewal await: a route intent that
+    // committed in that window — in particular a same-state Start, which only
+    // bumps `intent_version` and resets the phase — makes this `ensure`
+    // stale. Dispatching it would apply the OLD intent's "ensure now" to the
+    // reset and bypass the fresh grace the Start is entitled to. Finish
+    // instead: the finish's intent guard keeps that reset (phase, budget,
+    // due time), and the next claim re-decides from SQL.
+    const current = await snapshot(deps.db, agent.id, holder);
+    if (current === undefined) {
+      deps.log.warn(
+        `reconciler: lease lost for ${agent.id} before session host; outcome discarded`,
+      );
+      return;
+    }
+    if (
+      current.intentVersion !== intent.intentVersion ||
+      current.channelState !== row.channelState ||
+      current.desiredState !== intent.desiredState ||
+      current.generation !== intent.generation
+    ) {
+      deps.log.info(`reconciler: session host ensure requeued for ${agent.id} (intent_moved)`);
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        // No applied-generation marker from a stale outcome: if the moved
+        // intent was a recreate, the fresh generation names a sandbox this
+        // observation never saw. NULL leaves the stored marker unchanged.
+        appliedGeneration: null,
+        attempts: 'keep',
+        lastError: row.lastError,
+        // The intent already wrote its own phase reset: keep it.
+        channelState: undefined,
+        // Ignored by the finish's intent guard (the intent moved); the reset's
+        // own due time drives the next claim.
+        nextAttemptAt: new Date(),
+      });
+      return;
+    }
+    // Re-sample the registry AFTER the same awaits: the host may have
+    // completed its hello while the PostgreSQL round-trip was in flight. A
+    // connected channel is proof — skip the exec and charge no attempt.
     if (deps.channels.connectedSince(agent.id) !== undefined) {
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',

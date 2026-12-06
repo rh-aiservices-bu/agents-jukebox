@@ -632,8 +632,11 @@ export interface AgentRuntime {
   // #372 — the durable projection inputs for the list/cap/quotas read path.
   lifecycleStates(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
   // #373 — the reconciler's supervision input. The sandbox's composition is
-  // the durable `agent_runtime.chat_composed` written by the create/recreate
-  // step (`setComposition`), never re-derived from the live catalog row.
+  // the durable `agent_runtime.chat_composed` the create/recreate step
+  // brackets its gateway call with (`markCompositionUnknown` before,
+  // `setComposition` after the accept, atomically with the runtime status),
+  // never re-derived from the live catalog row. A replacement whose record
+  // did not commit stays fail-closed (not chat): no exec.
   // `channel_state` beside it is the resettable phase; an intent resets the
   // phase only, so a Start on an existing chat sandbox stays supervised.
   // #373 — ONE bounded ensure-running exec in a running sandbox (see the
@@ -714,7 +717,10 @@ export function createAgentRuntime(deps: {
     | 'requestRecreate'
     | 'discard'
     | 'restore'
-    // #373 — the create step records the composition it composed.
+    // #373 — the create step brackets the gateway create with the fail-closed
+    // marker and the accepted-request record (see the store's composition
+    // rule); the lifecycle intents never write the composition.
+    | 'markCompositionUnknown'
     | 'setComposition'
   >;
   // #372 — the loop's wake signal, late-bound in index.ts (the #148
@@ -1173,6 +1179,19 @@ export function createAgentRuntime(deps: {
       }
       return mapError(err);
     };
+    // #373 — fail-closed pre-create marker, BEFORE the first create RPC: a
+    // replacement must never keep the previous sandbox's chat composition
+    // while its own request is not recorded. From here until the accepted
+    // record below (or the next accepted create), the row reads non-chat, so
+    // a crash, a console exit or a failed record can only under-claim chat —
+    // supervision can never exec into a terminal-only replacement. A failed
+    // marker fails the step before any gateway mutation: nothing is created
+    // for a row whose composition could not be invalidated.
+    try {
+      await runtimeStore.markCompositionUnknown(agent.id);
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
     try {
       await gateway.createAgentSandbox(req);
       specApplied = true;
@@ -1198,20 +1217,23 @@ export function createAgentRuntime(deps: {
       }
     }
     if (specApplied) {
-      // #373 — record what this create ACTUALLY composed, in the runtime
-      // row: `chatComposed` true with a NULL phase when the chat channel
-      // env/provider was composed (an absence, so supervision spends its
-      // grace before the first ensure), false with `none` for a terminal-only
-      // sandbox. `chatComposed` is durable and the lifecycle intents never
-      // reset it, so a Start on this sandbox keeps supervision armed; the
-      // phase beside it is resettable. Supervision decides from this record,
-      // never the live catalog, so a later admin edit (enabling Chat) can
-      // never exec the host into a sandbox that was created without it — the
-      // edit applies to the next create/recreate. Only a create the gateway
-      // ACCEPTED records a composition (`already_exists` above may be a
-      // foreign sandbox). A failed record fails the step; the row keeps its
-      // prior marker (or the fail-closed default) until a later accepted
-      // create/recreate records one.
+      // #373 — record what this create ACTUALLY composed, in the same
+      // statement as the accepted create's runtime status (observed
+      // `starting`): `chatComposed` true with a NULL phase when the chat
+      // channel env/provider was composed (an absence, so supervision spends
+      // its grace before the first ensure), false with `none` for a
+      // terminal-only sandbox. `chatComposed` is durable and the lifecycle
+      // intents never reset it, so a Start on this sandbox keeps supervision
+      // armed; the phase beside it is resettable. Supervision decides from
+      // this record, never the live catalog, so a later admin edit (enabling
+      // Chat) can never exec the host into a sandbox that was created
+      // without it — the edit applies to the next create/recreate. Only a
+      // create the gateway ACCEPTED records a composition (`already_exists`
+      // above may be a foreign sandbox). A failed record fails the step and
+      // leaves the fail-closed pre-create marker in place (unknown/not-chat):
+      // under-claiming the new sandbox is the only safe direction — the old
+      // composition was already replaced, so supervision can never exec into
+      // this replacement until a later accepted create/recreate records one.
       try {
         await runtimeStore.setComposition(agent.id, {
           chatComposed: session !== undefined,

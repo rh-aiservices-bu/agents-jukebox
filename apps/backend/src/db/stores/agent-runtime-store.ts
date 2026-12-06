@@ -8,10 +8,22 @@
 // Invariant 3: `last_error` holds an `AgentRuntimeErrorCode` word | the two
 // store-local words (`agent_not_found`, `unexpected_error`) — never gateway
 // text. #373 splits supervision into two columns: `chat_composed` is the
-// DURABLE composition a create/recreate recorded (written only by
-// `setComposition`, never by an intent, a claim or a finish), and
+// DURABLE composition a create/recreate recorded (written only by the create
+// step's two markers below, never by an intent, a claim or a finish), and
 // `channel_state` is the resettable supervision PHASE (grace/recheck/bound).
 // `stop_reason` remains reserved (#374).
+//
+// Composition rule (fail-closed, #373): the marker always describes the
+// sandbox the row currently observes. Because the gateway accept is an
+// external side effect, the create step brackets it with two writes:
+// `markCompositionUnknown` BEFORE the create (the row may not keep a
+// PREVIOUS sandbox's `true` for a replacement whose request is not recorded)
+// and `setComposition` AFTER the gateway accepted it — in the same statement
+// as the accepted create's runtime status (`observed_state = 'starting'`), so
+// a row never shows an accepted replacement's status with the old
+// composition. A failed record can therefore only under-claim chat (the
+// pre-create marker already replaced `true`) until the next accepted
+// create/recreate; supervision never execs a row still marked false.
 //
 // Lock order — one order everywhere so concurrent intents cannot deadlock:
 // the `agents` row FIRST, then its `agent_runtime` row. `setDesiredState`,
@@ -92,14 +104,23 @@ export interface AgentRuntimeStore {
     agentId: string,
     actor: LifecycleActor,
   ): Promise<{ agent: Agent; state: LifecycleState } | undefined>;
-  /** #373 — record the composition the create/recreate ACTUALLY composed:
-   *  `chatComposed` true with a NULL phase when the create composed the chat
-   *  channel environment (the absence begins, so supervision spends its
-   *  grace), false with `'none'` for a terminal-only sandbox. Written by the
-   *  create step only; the lifecycle intents reset the PHASE
-   *  (`channel_state`) and deliberately never this column, so a Start on an
-   *  existing chat sandbox keeps its composition and supervision resumes.
-   *  Not an intent: it does not bump `intent_version`. */
+  /** #373 — fail-closed pre-create marker, written immediately BEFORE the
+   *  gateway create: `chat_composed = false` (unknown/not-chat) with a NULL
+   *  phase. A replacement must never inherit the previous sandbox's `true`
+   *  while its own request is not yet recorded — a crash or a failed record
+   *  between here and `setComposition` then leaves the row non-chat, so
+   *  supervision cannot exec a terminal-only replacement. Written by the
+   *  create step only; not an intent (no `intent_version` bump). */
+  markCompositionUnknown(agentId: string): Promise<void>;
+  /** #373 — the accepted create/recreate record: the composition this step
+   *  ACTUALLY composed, written in the SAME statement as the accepted
+   *  create's runtime status (`observed_state = 'starting'`). `chatComposed`
+   *  true with a NULL phase when the create composed the chat channel
+   *  environment (the absence begins, so supervision spends its grace),
+   *  false with `'none'` for a terminal-only sandbox. The lifecycle intents
+   *  reset the PHASE (`channel_state`) and deliberately never this column,
+   *  so a Start on an existing chat sandbox keeps its composition and
+   *  supervision resumes. Not an intent: it does not bump `intent_version`. */
   setComposition(
     agentId: string,
     composition: { readonly chatComposed: boolean; readonly channelState: string | null },
@@ -447,20 +468,42 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       }
     },
 
-    // The create/recreate step's one composition write: both the durable
-    // marker and the phase it starts from (a chat composition begins with a
-    // NULL phase — an absence, so supervision spends its grace; a
-    // terminal-only one records `none`). One statement, no transaction: the
+    // The fail-closed pre-create marker: before the gateway call the row
+    // stops claiming any composition, so a crash or a failed record after the
+    // accept can only under-claim chat. One statement, no transaction: the
     // create step holds the reconciler lease that fences every other writer,
-    // and the write is not an intent (no `intent_version` bump, so the
-    // finish's intent guard ignores it).
+    // and the write is not an intent (no `intent_version` bump).
+    async markCompositionUnknown(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return;
+      }
+      await db.query(
+        `UPDATE agent_runtime
+            SET chat_composed = false, channel_state = NULL, updated_at = now()
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+    },
+
+    // The create/recreate step's accepted-request record: the composition it
+    // actually composed, in ONE statement with the runtime status of that
+    // accepted create (`observed_state = 'starting'`). The two can therefore
+    // never diverge — a row never shows the replacement's status with the
+    // previous sandbox's composition. A chat composition begins with a NULL
+    // phase (an absence, so supervision spends its grace); a terminal-only
+    // one records `none`. The write is not an intent (no `intent_version`
+    // bump, so the finish's intent guard ignores it), and the create step
+    // holds the lease that fences every other writer.
     async setComposition(agentId, composition) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return;
       }
       await db.query(
         `UPDATE agent_runtime
-            SET chat_composed = $2, channel_state = $3, updated_at = now()
+            SET chat_composed = $2,
+                channel_state = $3,
+                observed_state = 'starting',
+                updated_at = now()
           WHERE agent_id = $1`,
         [agentId, composition.chatComposed, composition.channelState],
       );

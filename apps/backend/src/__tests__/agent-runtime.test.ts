@@ -53,6 +53,7 @@ import {
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
+import { selectSessionHostAction } from '../reconciler/steps.js';
 import type { ChannelKeyStore } from '../sessions/index.js';
 import { deferred } from './helpers/deferred.js';
 
@@ -673,6 +674,12 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     },
     async restore(state) {
       states.set(state.agentId, state);
+    },
+    async markCompositionUnknown(agentId) {
+      const current = states.get(agentId);
+      if (current !== undefined) {
+        states.set(agentId, { ...current, chatComposed: false, channelState: null });
+      }
     },
     async setComposition(agentId, composition) {
       const current = states.get(agentId);
@@ -1589,6 +1596,110 @@ describe('session composition record and error code (#373)', () => {
     // The existing sandbox may not have our composition: never claim one.
     expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+  });
+
+  it('a catalog edit applies to the replacement only; the original keeps its composition', async () => {
+    const fake = makeRuntimeStore();
+    fake.states.set(AGENT_ID, lifecycleRow());
+    let present = false;
+    let catalog = makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE);
+    const created: AgentCreateRequest[] = [];
+    const { runtime } = makeRuntimeDeps({
+      runtimeStore: fake.store,
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => catalog),
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          if (!present) {
+            throw new SdkError('not_found', 'no sandbox');
+          }
+          return sandbox({ phase: 'ready' });
+        }),
+        createAgentSandbox: vi.fn(async (req: AgentCreateRequest) => {
+          created.push(req);
+          present = true;
+          return { sandboxId: 'sbx-1' };
+        }),
+      },
+    });
+
+    // The original sandbox is created with Chat declared.
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
+    expect(created).toHaveLength(1);
+    expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(true);
+    expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+    expect(Object.hasOwn(created[0]?.spec.environment ?? {}, SESSION_ENV_NAMES.channelUrl)).toBe(
+      true,
+    );
+
+    // Admin removes Chat between the create and its replacement. A Start on
+    // the still-present sandbox only moves it: the durable record stays the
+    // composition that sandbox was actually created with.
+    catalog = makeCatalogRow('ccbox');
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('running');
+    expect(created).toHaveLength(1);
+    expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(true);
+
+    // The sandbox disappears: Start creates its replacement from the CURRENT
+    // catalog (Chat removed) and records the terminal-only composition it
+    // composed — no channel env in the accepted request.
+    present = false;
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
+    expect(created).toHaveLength(2);
+    expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(false);
+    expect(fake.states.get(AGENT_ID)?.channelState).toBe('none');
+    expect(Object.hasOwn(created[1]?.spec.environment ?? {}, SESSION_ENV_NAMES.channelUrl)).toBe(
+      false,
+    );
+
+    // Recreate goes through the same create path: restoring Chat makes the
+    // next replacement chat-composed again, with its channel env composed.
+    catalog = makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE);
+    await expect(runtime.recreate(makeAgent({ harness: 'ocbox' }))).resolves.toMatchObject({
+      status: 'starting',
+    });
+    expect(created).toHaveLength(3);
+    expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(true);
+    expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+    expect(Object.hasOwn(created[2]?.spec.environment ?? {}, SESSION_ENV_NAMES.channelUrl)).toBe(
+      true,
+    );
+  });
+
+  it('a failed accepted-composition record leaves the replacement fail-closed (never exec)', async () => {
+    const fake = makeRuntimeStore();
+    fake.states.set(AGENT_ID, {
+      ...lifecycleRow(),
+      chatComposed: true,
+      channelState: 'connected',
+    });
+    const recorded = vi.fn(async () => {
+      throw new Error('db down');
+    });
+    fake.store.setComposition = recorded;
+    const { runtime, gateway } = makeRuntimeDeps({
+      runtimeStore: fake.store,
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      // Chat removed: the replacement the gateway accepts is terminal-only.
+      getHarness: vi.fn(async () => makeCatalogRow('ccbox')),
+    });
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+    expect(gateway.createAgentSandbox).toHaveBeenCalled();
+    expect(recorded).toHaveBeenCalledTimes(1);
+    const state = fake.states.get(AGENT_ID);
+    // The pre-create marker already replaced the old `true`; the failed
+    // record cannot restore it, so supervision classifies the replacement as
+    // terminal-only/unknown and never execs.
+    expect(state?.chatComposed).toBe(false);
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: state?.chatComposed ?? true,
+        channelState: state?.channelState ?? null,
+      }),
+    ).toBe('unsupervised');
   });
 
   it('errorCodeOf reads the stored fixed code; a missing row is null', async () => {

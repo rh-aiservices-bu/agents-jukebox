@@ -65,13 +65,14 @@ export type SessionHostAction =
 /** #373 — the supervision decision, evaluated only for a `converged` row
  *  whose observed state is `running` (desired running + sandbox ready +
  *  generation current). `chatComposed` is the DURABLE composition the
- *  create/recreate recorded (migration 027), not the resettable phase: a
- *  lifecycle intent resets the phase and this gate keeps a Start on an
- *  existing chat sandbox supervised. A live channel is proof regardless
- *  (§ D10). The live catalog row is never consulted — an admin enabling Chat
- *  later applies to the next create/recreate, never to an existing sandbox,
- *  and a terminal-only sandbox (`chatComposed` false) is never exec'd even if
- *  the catalog now says chat.
+ *  create/recreate recorded (migration 027), fail-closed (`false`) until an
+ *  accepted create records it — a replacement whose record did not commit is
+ *  never exec'd — not the resettable phase: a lifecycle intent resets the
+ *  phase and this gate keeps a Start on an existing chat sandbox supervised.
+ *  A live channel is proof regardless (§ D10). The live catalog row is never
+ *  consulted — an admin enabling Chat later applies to the next
+ *  create/recreate, never to an existing sandbox, and a terminal-only sandbox
+ *  (`chatComposed` false) is never exec'd even if the catalog now says chat.
  *
  *  The phase carries the schedule (D3/D4): `'connecting'` is only readable
  *  once the row is due, i.e. after its 20 s grace, and means "ensure now";

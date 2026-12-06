@@ -77,7 +77,13 @@
 // survives; an `undefined` outcome phase leaves the stored value (a lifecycle
 // step does not clobber the phase the create recorded). The durable
 // COMPOSITION (`chat_composed`) is never written by a claim, a renewal, an
-// intent or a finish — only the create/recreate step's `setComposition`.
+// intent or a finish — only the create/recreate step's two markers
+// (`markCompositionUnknown` before its gateway create, `setComposition`
+// after the accept). Before an ensure exec the loop re-reads the intent and
+// phase (`readPreExecState`) after the pre-exec renewal: a same-state Start
+// that committed in that window reset the phase and bumped `intent_version`,
+// so the claimed ensure belongs to the old intent and is requeued instead of
+// dispatched.
 import type { AgentStatus } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../db/connection.js';
@@ -320,6 +326,56 @@ export async function renewLease(
 }
 
 export type AttemptPolicy = 'reset' | 'keep' | 'increment';
+
+/** The row values the pre-exec re-check compares against the claim: the
+ *  intent marker and the resettable supervision phase. `undefined` = the
+ *  lease is gone (another worker owns the row, or it was discarded), so the
+ *  worker must not act. */
+export interface PreExecState {
+  desiredState: LifecycleDesiredState;
+  generation: number;
+  /** `agent_runtime.intent_version` as it is NOW. */
+  intentVersion: number;
+  channelState: string | null;
+}
+
+/** Holder-checked read used immediately before an ensure exec, after the
+ *  pre-exec lease renewal (#373): a route intent that committed while the
+ *  renewal was in flight — in particular a same-state Start, which only
+ *  bumps `intent_version` and resets the phase — makes the claimed `ensure`
+ *  stale. The caller then finishes without exec'ing so the intent's own
+ *  reset (phase, budget, due time) survives and the next claim re-decides
+ *  from SQL. */
+export async function readPreExecState(
+  db: Queryable,
+  agentId: string,
+  holder: string,
+): Promise<PreExecState | undefined> {
+  const result = await db.query<{
+    desired_state: string;
+    generation: number;
+    intent_version: string;
+    channel_state: string | null;
+  }>(
+    `SELECT a.desired_state, a.generation, ar.intent_version, ar.channel_state
+       FROM agent_runtime ar
+       JOIN agents a ON a.id = ar.agent_id
+      WHERE ar.agent_id = $1 AND ar.lease_holder = $2`,
+    [agentId, holder],
+  );
+  const row = result.rows[0];
+  if (row === undefined) {
+    return undefined;
+  }
+  return {
+    desiredState: row.desired_state === 'running' ? 'running' : 'stopped',
+    generation: row.generation,
+    // pg returns bigint as a string (the claim's precision guard); the
+    // marker is a small counter, so Number() is exact.
+    intentVersion: Number(row.intent_version),
+    channelState: row.channel_state,
+  };
+}
 
 function attemptsAfter(policy: AttemptPolicy, current: number): number {
   switch (policy) {

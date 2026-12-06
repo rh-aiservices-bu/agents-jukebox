@@ -79,14 +79,20 @@ policy. The session host runs in its own tmux server
 (#373): the create/recreate step records what it composed in the durable
 `agent_runtime.chat_composed` marker (true for a chat-composed sandbox,
 false for a terminal-only or unknown one) beside the resettable supervision
-phase, and supervision decides from that record — never from the live
+phase: the step first marks the row fail-closed before its gateway create
+and then records what it composed in the same statement as the accepted
+create's runtime status, so a replacement whose record did not commit can
+only under-claim chat — it never inherits the previous sandbox's `true` and
+is never exec'd. Supervision decides from that record — never from the live
 catalog row, so an admin enabling Chat later applies to the next
 create/recreate only. Every absence on a composed sandbox — a fresh
 create/recreate, a lifecycle intent, or a channel that dropped — first
 spends one 20 s grace (absorbing the host's own reconnect backoff), then
 one idempotent `has-session || new-session` literal is executed (the
 pre-exec check is re-sampled after the lease renewal, so a hello that lands
-during that await suppresses the exec) — a connected channel is proof and
+during that await suppresses the exec; the same check compares the intent
+marker and phase, so a Start that commits during that renewal is requeued
+for its fresh grace instead of exec'ing) — a connected channel is proof and
 executes nothing, and the create/start/recreate paths never exec the host.
 Lifecycle intents reset the phase only, never the composition, so a Start
 on an existing chat sandbox whose host is gone resumes supervision instead

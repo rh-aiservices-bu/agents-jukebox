@@ -389,6 +389,18 @@ function makeHarness(opts?: {
       control.onRenew?.(renewCalls);
       return true;
     }) as LeaseFns['renew'],
+    snapshot: (async (_db, agentId, holder) => {
+      const row = rows.get(agentId);
+      if (row === undefined || row.holder !== holder) {
+        return undefined;
+      }
+      return {
+        desiredState: row.desired,
+        generation: row.generation,
+        intentVersion: row.intentVersion,
+        channelState: row.channelState,
+      };
+    }) as LeaseFns['snapshot'],
     finish: (async (_db, agentId, holder, intent, outcome) => {
       const row = rows.get(agentId);
       if (row === undefined || row.holder !== holder) {
@@ -1004,6 +1016,38 @@ describe('session host supervision (#373)', () => {
     expect(harness.rows.get(A)?.attempts).toBe(0);
     expect(harness.rows.get(A)?.lastError).toBeNull();
     dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
+  });
+
+  it('a same-state Start committed before the pre-exec renewal requeues: no exec, no charge, fresh grace', async () => {
+    const harness = runningHarness('disconnected');
+    // The Start commits between the claim read and the pre-exec renewal: the
+    // claimed `ensure` belongs to the old intent (phase `disconnected`).
+    harness.control.afterClaim = () => {
+      harness.setDesiredState(A, 'running');
+    };
+    await harness.loop.tickOnce();
+    harness.control.afterClaim = undefined;
+    // The pre-exec re-read saw the bumped intent marker and the reset phase:
+    // no exec, nothing charged, and the finish kept the reset.
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.chatComposed).toBe(true);
+    expect(harness.rows.get(A)?.channelState).toBeNull();
+    expect(harness.rows.get(A)?.lastError).toBeNull();
+    expect(harness.projectionOf(A)).toBe('running');
+
+    // The requeued row is due now and the next tick spends the FRESH grace,
+    // not the old intent's ensure.
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.attempts).toBe(1);
   });
 
   it('a same-state Start during an in-flight ensure keeps its reset (attempts 0, NULL phase, fresh due)', async () => {
