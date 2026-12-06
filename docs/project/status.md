@@ -4,23 +4,49 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-06 (**0.7.0 is released** — M23's session layer and
-M24's chat interface). `main` = `a17e7d129` with annotated tag **`v0.7.0`**
-(release console image `0.7.0@sha256:0f5cb6bf…`); `dev` = `0d44156bf`
-(the back-merge). `aj-dev` runs the release image, chart 0.7.0, helm
-rev 28, gateway **OpenShell 0.1.11**.
+Updated: 2026-12-06 (**0.7.0 is released; M30 is merged**). `main` =
+`a17e7d129` with annotated tag **`v0.7.0`** (release console image
+`0.7.0@sha256:0f5cb6bf…`); `dev` = `3e7ba070f` (M24, the release
+back-merge and M30). `aj-dev` runs the M30 milestone image
+(`milestone-m30-credential-guards-2612a2a@sha256:17e69d94…`, chart 0.7.0,
+helm rev 29) pending the next dev image; gateway **OpenShell 0.1.11**.
 
 ## Repository
 
-- `dev` = `0d44156bf` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`)
-  plus the release docs (#446, `3972a962`) and the `main` back-merge
-  (PR #449). CI green throughout.
+- `dev` = `3e7ba070f` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`),
+  the release docs (#446, `3972a962`), the `main` back-merge (PR #449) and
+  M30 (PR #448). CI green throughout.
+- `milestone/m30-credential-guards` — #275, #343, #342 and #443; merged by
+  PR #448; milestone #34 closed 4/4.
 - `main` = `a17e7d129` — the 0.7.0 release merge (PR #447) with annotated
   tag `v0.7.0`; the tag built the release console image
   (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`) and
   the release session host.
 - `milestone/m24-chat-interface` — #359–#363 + #438; merged by PR #441.
   Milestone #28: all issues closed.
+
+## M30 — Credential and audit guards (delivered)
+
+Merged by PR #448 (`3e7ba070f`); milestone #34 closed 4/4. Every audited
+route now keeps its line after a committed write whatever the HTTP answer:
+the config PUT's post-commit span emits `agent.config` exactly once before
+rethrowing today's 500, the shared-providers PUT and the credential
+create/delete routes write their line before the `config_version` bump
+(#275, #443; ADR-015 gained the 2026-12-06 amendment). One pure
+`taken-env-vars` function composes every variable already taken on an
+agent — existing relayed credentials, the session channel's reserved key,
+the platform provider's committed and stored keys, and attached shared
+providers — and both the credential create and the shared-provider attach
+refuse collisions with `400 credential_env_var_conflict` /
+`shared_provider_env_var_conflict`, naming the variable and a non-secret
+source (#343, #342). The attach path holds the per-agent lock, an empty
+replace performs no gateway read, registration warns via
+`platformEnvConflicts` (admin UI, both themes) instead of refusing, and the
+guards read a provider instance's stored credential key names (values
+redacted by the gateway, never read). Gate 2026-12-06 on the branch image
+(rev 29): four credential rows and the provider rows — colliding attach
+refused, non-colliding attach + start `running`, warning UI in both themes.
+No schema, runtime-composition or chart change.
 
 ## M24 — Chat interface (delivered)
 
@@ -84,11 +110,10 @@ ADR-016 and S18/S19.
 
 ## Live state (`aj-dev`)
 
-- Console runs the **0.7.0 release image**
-  (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`, chart
-  0.7.0, helm rev 28); `/api/health` and `/api/ready` 200; the boot log
-  shows `session presence tiers cleared`; `SESSION_RETENTION_DAYS=90` and
-  `SESSION_PERMISSION_TIMEOUT_S=300` render.
+- Console runs the **M30 milestone image**
+  (`milestone-m30-credential-guards-2612a2a@sha256:17e69d94…`, chart 0.7.0,
+  helm rev 29) — the 0.7.0 release image was rev 28; `/api/health` and
+  `/api/ready` 200, no ERROR in the boot log.
 - The 0.7.0 demonstration passed on this deploy: open the ocbox agent,
   talk, approve once, reload, find the history (session `b928e279…`, seq
   1–18 before and after).
@@ -113,9 +138,11 @@ ADR-016 and S18/S19.
 - **#423** — browser rows that load the console URL from a sandbox fail
   DNS resolution; **#424** — `install.sh profiles` rewrites only ccbox for
   the MaaS proxy.
-- **#393** (advisor API proposals approve to an inert rule), **#343**
-  (relayed-credential collision), **#323** (`helm_converge`), **#275**,
-  **#274**, **#271**, **#135** remain backlog.
+- **#393** (advisor API proposals approve to an inert rule), **#323**
+  (`helm_converge`), **#274**, **#271**, **#135** remain backlog. **#444**
+  (a DB constraint for one env var per agent, for the multi-replica work)
+  is in M28; the standalone #334 platform guard stays profile-based while
+  the #342 shared-provider guards read stored credential names.
 - 200 DB-gated backend tests skip in-container; CI's `postgres:16` job is
   their evidence.
 - Reload with no session id opens the newest session (a recorded
@@ -123,7 +150,6 @@ ADR-016 and S18/S19.
 
 ## Owner actions
 
-None outstanding for 0.7.0 — the release is tagged, deployed and
-demonstrated. The next milestones are M26 (declarative lifecycle) and the
-M30 → M25 → M33 track; the gate findings #445 (sidebar layout), #450
-(first-message race) and the #373 supervision gap are backlog.
+None outstanding for 0.7.0 or M30. The next milestones are M26
+(declarative lifecycle, lane A) and M25 → M33 → M27 (lane B, offerings);
+the gate findings #445 (sidebar layout), #450 (first-message race) and the #373 supervision gap are backlog.
