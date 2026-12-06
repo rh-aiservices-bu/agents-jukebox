@@ -164,7 +164,7 @@ documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the
 ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274,
 and #271, #135 stay backlog.
 
-## Phase 5 — Agent session platform (proposed 2026-12-03)
+## Phase 5 — Agent session platform (started 2026-12-03; M22–M24 delivered)
 
 Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
@@ -191,6 +191,12 @@ Record Store and work with it in a chat.
 | **M26 — Declarative lifecycle** | Desired state and a reconciler, idle stop, wake on message. |
 | **M27 — Everyone** | Hermes harness, files, the My agents home, save points under git, a first non-coding offering; stable step 0.9.0. |
 | **M28 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, a first messaging channel (Telegram). |
+
+**Delivered so far:** M22 (session spikes, PR #420), M32 (harness images,
+PR #422), M23 (session layer, PR #435) and M24 (chat interface, PR #441,
+2026-12-06) are on `dev`; the 0.7.0 stable step closes M24. M30, M25 and
+M33 run as a parallel track (offerings and credential guards); M26
+(declarative lifecycle) follows M24.
 
 ## Later (coarse, will change)
 
