@@ -19,8 +19,13 @@ import type { SandboxSummary } from '../gateway/client.js';
 import {
   type ClaimedRuntime,
   type ClaimIntent,
+  deriveReconcileLeaseTtlMs,
   RECONCILE_LEASE_TTL_MS,
-  RECONCILE_STEP_WORST_CASE_MS,
+  RECONCILE_STEP_CREATE_RPC_CALLS,
+  RECONCILE_STEP_DB_MARGIN_MS,
+  RECONCILE_STEP_ENVELOPE_MS,
+  RECONCILE_STEP_READ_RPC_CALLS,
+  reconcileStepEnvelopeMs,
 } from '../reconciler/lease.js';
 import {
   createReconcileLoop,
@@ -98,6 +103,7 @@ interface Row {
   lastError: string | null;
   nextAt: number;
   holder: string | null;
+  leaseExpiresAt: number | null;
 }
 
 interface Harness {
@@ -201,6 +207,7 @@ function makeHarness(opts?: {
           lastError: null,
           nextAt: Date.now() - 1,
           holder: null,
+          leaseExpiresAt: null,
         });
         inserted += 1;
       }
@@ -280,10 +287,16 @@ function makeHarness(opts?: {
       const now = Date.now();
       const claimed: ClaimedRuntime[] = [];
       for (const [agentId, row] of rows) {
-        if (row.holder !== null || row.nextAt > now) {
+        // A live lease fences the row; an expired one is claimable (the SQL's
+        // `lease_expires_at IS NULL OR lease_expires_at <= now()`).
+        if (row.holder !== null && (row.leaseExpiresAt ?? 0) > now) {
+          continue;
+        }
+        if (row.nextAt > now) {
           continue;
         }
         row.holder = holder;
+        row.leaseExpiresAt = now + ttlMs;
         row.nextAt = now + ttlMs;
         claimed.push({
           agentId,
@@ -298,13 +311,25 @@ function makeHarness(opts?: {
       control.afterClaim?.();
       return claimed;
     }) as LeaseFns['claim'],
-    renew: (async () => {
+    renew: (async (_db, agentId, holder, ttlMs) => {
       renewCalls += 1;
       events.push('renew');
       if (control.renewError?.onCall === renewCalls) {
         throw control.renewError.error;
       }
-      return control.renewResult?.() ?? true;
+      const row = rows.get(agentId);
+      if (row === undefined || row.holder !== holder) {
+        return false;
+      }
+      if (!(control.renewResult?.() ?? true)) {
+        return false;
+      }
+      // The SQL renew extends the lease and keeps an earlier parked due time
+      // (`LEAST(COALESCE(next_attempt_at, expiry), expiry)`).
+      const expiresAt = Date.now() + (ttlMs ?? RECONCILE_LEASE_TTL_MS);
+      row.leaseExpiresAt = expiresAt;
+      row.nextAt = Math.min(row.nextAt, expiresAt);
+      return true;
     }) as LeaseFns['renew'],
     finish: (async (_db, agentId, holder, intent, outcome) => {
       const row = rows.get(agentId);
@@ -312,6 +337,7 @@ function makeHarness(opts?: {
         return false;
       }
       row.holder = null;
+      row.leaseExpiresAt = null;
       row.observed = outcome.observedState;
       // The production merge (lease.ts finishClaim): only an unchanged
       // intent takes the outcome's budget/code/next due time; the applied
@@ -439,6 +465,7 @@ function addRow(
     lastError: null,
     nextAt: Date.now() - 1,
     holder: null,
+    leaseExpiresAt: null,
     ...row,
   });
 }
@@ -607,13 +634,43 @@ describe('reconciler loop (unit)', () => {
     expect(harness.rows.has(C)).toBe(false);
   });
 
-  it('the lease TTL is the crash-recovery window and the step re-fences right before it', async () => {
-    // Twice the DEFAULT-envelope step (two 80 s delete budgets + one 30 s
-    // create RPC), floored to whole minutes. A supported step can exceed it
-    // (a raised GATEWAY_RPC_CREATE_TIMEOUT_MS), which is why a running step
-    // is kept exclusive by the heartbeat, not by the TTL.
-    expect(RECONCILE_STEP_WORST_CASE_MS).toBe(2 * 80_000 + 30_000);
-    expect(RECONCILE_LEASE_TTL_MS).toBe(360_000);
+  it('the lease TTL covers the whole supported step envelope without a heartbeat', async () => {
+    // The supported worst case is a chat-declared recreate: both delete legs
+    // (2 x the 80 s loader maximum), seven create-class deadlines (two
+    // createAgentSandbox calls — the D5 stale-replay one included — with
+    // the facade's bump-once retry each, the profile update/import and
+    // createProvider's collision retry), six read-class calls (two sandbox
+    // reads, the rotation's two provider deletes, the cleanup's provider +
+    // profile delete), the paginated listPlatformProfiles at one deadline
+    // per page up to its 100-page cap, and the database/scheduling margin.
+    expect(RECONCILE_STEP_CREATE_RPC_CALLS).toBe(7);
+    expect(RECONCILE_STEP_READ_RPC_CALLS).toBe(6);
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(
+      2 * 80_000 +
+        RECONCILE_STEP_CREATE_RPC_CALLS * 30_000 +
+        (100 + RECONCILE_STEP_READ_RPC_CALLS) * 15_000 +
+        RECONCILE_STEP_DB_MARGIN_MS,
+    );
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_140_000);
+    // The next whole minute strictly above it: a supported step cannot
+    // outlive this lease without any renewal, and the crash window is it.
+    expect(RECONCILE_LEASE_TTL_MS).toBe(2_160_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_ENVELOPE_MS);
+    // The derivation scales with the deployment's configured create bound.
+    expect(
+      deriveReconcileLeaseTtlMs({
+        deleteTimeoutMs: 80_000,
+        rpcTimeoutMs: 15_000,
+        rpcCreateTimeoutMs: 240_000,
+      }),
+    ).toBe(3_660_000);
+    expect(
+      reconcileStepEnvelopeMs({
+        deleteTimeoutMs: 45_000,
+        rpcTimeoutMs: 15_000,
+        rpcCreateTimeoutMs: 30_000,
+      }),
+    ).toBe(2_070_000);
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, { desired: 'running', observed: 'off' });
     harness.setPhase(A, 'absent');
@@ -715,6 +772,54 @@ describe('reconciler loop (unit)', () => {
           (line) => line.includes('lease renewal failed') && line.includes('(unexpected_error)'),
         ),
       ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a failed renewal cannot let a second loop claim the step before its own deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeHarness({ agentIds: [A], leaseTtlMs: RECONCILE_LEASE_TTL_MS });
+      addRow(harness, A, { desired: 'running', observed: 'off' });
+      harness.setPhase(A, 'absent');
+      harness.control.stepGate = deferred();
+      // Claim pickup and the pre-step fencing renew succeed; the first
+      // heartbeat beat (TTL/3) throws a transient DB error, and no renewal
+      // lands for the rest of the step.
+      harness.control.renewError = { onCall: 3, error: new Error('connection reset') };
+      const tick = harness.loop.tickOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.stepCalls).toHaveLength(1);
+      const firstBeat = Math.floor(RECONCILE_LEASE_TTL_MS / 3);
+      // The failed beat happens INSIDE the step's own envelope.
+      expect(firstBeat).toBeLessThan(RECONCILE_STEP_ENVELOPE_MS);
+      await vi.advanceTimersByTimeAsync(firstBeat + 1);
+      expect(harness.renewCount()).toBe(3);
+      // Run the step to its own deadline — longer than the superseded fixed
+      // 360 s lease — and let a second loop try to claim.
+      await vi.advanceTimersByTimeAsync(RECONCILE_STEP_ENVELOPE_MS - firstBeat - 1);
+      expect(RECONCILE_STEP_ENVELOPE_MS).toBeGreaterThan(360_000);
+      const second = harness.newLoop();
+      await second.tickOnce();
+      expect(harness.observeCalls).toHaveLength(1);
+      expect(harness.stepCalls).toHaveLength(1);
+      // The step settles after its renewal was lost: the outcome is
+      // discarded and the row stays fenced until the lease expires.
+      harness.control.stepGate.resolve();
+      await tick;
+      expect(harness.finishCalls).toEqual([]);
+      expect(
+        harness.logs.some(
+          (line) => line.includes('lease renewal failed') && line.includes('(unexpected_error)'),
+        ),
+      ).toBe(true);
+      await second.tickOnce();
+      expect(harness.stepCalls).toHaveLength(1);
+      // Only past the TTL (envelope + slack) may another loop act on it.
+      await vi.advanceTimersByTimeAsync(RECONCILE_LEASE_TTL_MS - RECONCILE_STEP_ENVELOPE_MS + 1);
+      await second.tickOnce();
+      expect(harness.stepCalls).toHaveLength(2);
     } finally {
       vi.useRealTimers();
     }

@@ -89,15 +89,19 @@ function codeOf(err: unknown): string | undefined {
   return undefined;
 }
 
-/** Renews the lease every TTL/3 while one mutating step runs. A step can
- *  legally outlive any fixed TTL — a supported `GATEWAY_RPC_CREATE_TIMEOUT_MS`
- *  plus two 80 s delete budgets does — so the heartbeat, not the TTL, is what
- *  keeps a running step exclusive. The first failed renewal (holder lost or
- *  DB error) marks the outcome unfinishable: the caller records neither the
- *  success nor the failure result, leaves the lease to expire and lets the
- *  next claim re-decide from the database. Renewals are chained (never
- *  overlapping), and `stop` awaits an in-flight one so none lands after the
- *  finish write. */
+/** Renews the lease every TTL/3 while one mutating step runs. The TTL
+ *  already covers the full supported step envelope without any renewal
+ *  (lease.ts derives it from the facade deadlines), so the heartbeat only
+ *  extends the lease for PATHOLOGICAL scheduling — a stalled database call
+ *  inside the step or a long process pause. The first failed renewal
+ *  (holder lost or DB error) marks the outcome unfinishable: the caller
+ *  records neither the success nor the failure result, leaves the lease to
+ *  expire and lets the next claim re-decide from the database. Renewals are
+ *  chained (never overlapping), and `stop` awaits an in-flight one so none
+ *  lands after the finish write. No abort is threaded into the in-flight
+ *  calls: the facade exposes per-call deadlines only and the SDK's
+ *  `waitDeleted` has no signal option, so the envelope is what keeps a
+ *  failed-heartbeat step from overlapping a second actor. */
 function startLeaseHeartbeat(opts: {
   db: TransactionalDb;
   renew: LeaseFns['renew'];
@@ -274,7 +278,8 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     // The step is the destructive sub-operation (a recreate deletes up to
     // two gateway budgets, then creates): renew right before it, so the
     // fencing check still refuses a lease stolen while the observation ran.
-    // The heartbeat then keeps the lease alive for as long as the step runs.
+    // This renewal's TTL covers the whole supported step envelope; the
+    // heartbeat only extends it for pathological scheduling.
     if (!(await lease.renew(deps.db, row.agentId, holder, leaseTtlMs))) {
       deps.log.warn(`reconciler: lease lost for ${row.agentId} before step; outcome discarded`);
       return;

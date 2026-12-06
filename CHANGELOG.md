@@ -14,8 +14,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   reconciler (#372, M26) — start/stop/recreate now write the agent's desired
   state (`agents.desired_state`) and answer `200` with the durable projection
   (`starting`/`stopping`/`error` from desired vs observed); one console loop
-  claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a 360 s
-  time lease renewed by a heartbeat while a step runs, observes the sandbox
+  claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a time
+  lease derived at boot above the full supported step envelope — both delete
+  legs, the create chain with its bump-once retries, the chat-provider
+  rotation and the paginated profile read — so a failed heartbeat cannot let
+  a second replica claim a step still inside its own deadlines (a heartbeat
+  extends the lease only for pathological scheduling), observes the sandbox
   and runs one existing gateway step toward the intent, retrying with an
   8-attempt bound (an exponential 2 s → 128 s across attempts 1–7, then
   hourly) and a code-only `last_error`. The upgrade

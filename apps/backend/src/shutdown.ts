@@ -84,10 +84,12 @@ export function createShutdownHandler(deps: {
     shuttingDown = true;
     deps.app.log.info({ signal, graceMs: deps.graceMs }, 'shutdown: signal received; draining');
     // Stop scheduling work first: the reconciler's timer is cleared, so no
-    // new tick/claim starts, and the sweeps take no new batch. An in-flight
-    // tick keeps the rows it already claimed and its current step is not
-    // canceled; a step cut at pool close leaves its lease to expire and the
-    // next pod/boot retries (idempotent by design).
+    // new tick starts, and the sweeps take no new batch. A tick already in
+    // flight still runs — one awaiting the upgrade seed can still claim a
+    // batch, and its workers can start further claimed rows; the current
+    // step is not canceled and its heartbeat stops when the process does,
+    // leaving the lease to expire for the next pod/boot (idempotent by
+    // design, ADR-018).
     deps.reconciler.stop();
     deps.presenceCollector.stop();
     deps.permissionSweeper.stop();

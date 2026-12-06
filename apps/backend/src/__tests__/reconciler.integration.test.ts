@@ -646,9 +646,11 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await vi.waitFor(() => expect(fake.intervals).toHaveLength(1), { timeout: 5_000 });
       expect(fake.intervals[0]?.op).toBe('start');
 
-      // The claim parked the lease at the new TTL (360 s), not the old 180 s.
+      // The claim parked the lease at the derived, envelope-sized TTL
+      // (2160 s at the compiled fallback: well above the superseded 180 s
+      // and 360 s values).
       const claimed = await pool.query<{ full: boolean }>(
-        `SELECT lease_expires_at > now() + interval '350 seconds' AS full
+        `SELECT lease_expires_at > now() + interval '2100 seconds' AS full
            FROM agent_runtime WHERE agent_id = $1`,
         [agentId],
       );

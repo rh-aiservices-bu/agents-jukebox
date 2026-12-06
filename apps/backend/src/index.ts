@@ -69,7 +69,11 @@ import {
   createNetworkCeilingProvider,
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
-import { createReconciler, RECONCILE_POLL_MS } from './reconciler/index.js';
+import {
+  createReconciler,
+  deriveReconcileLeaseTtlMs,
+  RECONCILE_POLL_MS,
+} from './reconciler/index.js';
 import {
   bindSessionApiStores,
   bindSessionPermissionStore,
@@ -503,6 +507,16 @@ async function run(): Promise<void> {
       info: (message, fields) => app.log.info(fields ?? {}, message),
       warn: (message, fields) => app.log.warn(fields ?? {}, message),
     },
+    // #372 — the lease TTL covers the whole supported step envelope from
+    // THIS deployment's loaded deadlines (lease.ts's arithmetic), so a
+    // failed heartbeat cannot let a second replica claim a step that is
+    // still inside its own RPC deadlines. No knobs: derived, like the
+    // DELETE budget.
+    leaseTtlMs: deriveReconcileLeaseTtlMs({
+      deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+      rpcTimeoutMs: config.rpcTimeoutMs,
+      rpcCreateTimeoutMs: config.rpcCreateTimeoutMs,
+    }),
     pollMs: RECONCILE_POLL_MS,
   });
   reconciler.start();

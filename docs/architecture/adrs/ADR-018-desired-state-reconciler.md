@@ -63,19 +63,36 @@ operation toward the intent, and records the outcome with backoff.
    machine; storing the projection would lose the ability to re-derive.
 3. **One loop, leases in PostgreSQL.** Each console replica runs one loop.
    Every poll (3 s, or immediately on a route's signal) claims up to 20 due
-   rows with `FOR UPDATE SKIP LOCKED` + a 360 s time lease, runs one step per
-   row in a 4-worker pool, and records the outcome only if the lease is still
-   its own (holder-checked `finishClaim`). The 360 s TTL is a crash-recovery
-   window, not a step bound: a supported recreate can legally outlive any
-   fixed TTL (two 80 s delete budgets — admission plus disappearance — plus
-   one create at a raised `GATEWAY_RPC_CREATE_TIMEOUT_MS`). Exclusivity comes
-   from a heartbeat: while a step runs the loop renews the holder-checked
-   lease every TTL/3, and the first failed renewal (holder lost or DB error)
-   discards the step's outcome — no finish write, the lease is left to expire
-   for the next claim. Renew is also the fencing check, run once before the
-   observation and again immediately before a mutating step. An expired
-   lease is claimable by any loop: a crashed worker strands an agent for at
-   most one TTL. The claim parks `next_attempt_at` at
+   rows with `FOR UPDATE SKIP LOCKED` + a time lease, runs one step per row
+   in a 4-worker pool, and records the outcome only if the lease is still
+   its own (holder-checked `finishClaim`). The TTL is derived at boot from
+   the deployment's configured deadlines (`reconciler/lease.ts`) and covers
+   the FULL supported step envelope without any renewal: the supported worst
+   case is one chat-declared recreate — both `deleteAndWait` legs
+   (2 × `AGENT_SANDBOX_DELETE_TIMEOUT_MS`); seven create-class deadlines
+   (`GATEWAY_RPC_CREATE_TIMEOUT_MS` each: the two `createAgentSandbox`
+   calls, the D5 stale-replay one included, with the facade's bump-once
+   retry each; the profile update/import; and `createProvider`'s
+   `already_exists` retry); six read-class deadlines
+   (`GATEWAY_RPC_TIMEOUT_MS` each: the two sandbox reads, the rotation's two
+   provider deletes and the credential cleanup's two deletes); the paginated
+   `listPlatformProfiles` at one per-page deadline up to its 100-page cap;
+   and a database/scheduling margin. The TTL is the next whole minute
+   strictly above that sum (2 160 000 ms at the compiled fallback bounds;
+   it scales with any raised bound at boot). The guarantee: no second actor
+   before the step's own deadlines, even if every heartbeat renewal fails.
+   The heartbeat remains as a second line for pathological scheduling only —
+   a stalled DB call or a long process pause — renewing every TTL/3 and
+   discarding the step's outcome on the first failed renewal (holder lost or
+   DB error): no finish write, the lease is left to expire for the next
+   claim. No abort is threaded into the in-flight gateway calls: the facade
+   exposes per-call deadlines only and the SDK's `waitDeleted` has no signal
+   option, so the envelope, not cancellation, is what prevents an overlap.
+   Renew is also the fencing check, run once before the observation and
+   again immediately before a mutating step. An expired lease is claimable
+   by any loop: a crashed worker strands an agent for at most one TTL (the
+   derived envelope plus slack; longer when the operator raises a deadline
+   bound). The claim parks `next_attempt_at` at
    the lease expiry (a crashed worker's row is due again there);
    `finishClaim` re-locks the row and re-reads the intent
    in one transaction: only an unchanged intent (desired state, generation

@@ -8,6 +8,7 @@ import type { TransactionalDb } from '../db/connection.js';
 import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
 import { createReconcileLoop, type ReconcileLogger, type ReconcileLoop } from './loop.js';
 
+export { deriveReconcileLeaseTtlMs, type ReconcileStepBounds } from './lease.js';
 export type { ReconcileLogger } from './loop.js';
 export { RECONCILE_POLL_MS } from './loop.js';
 
@@ -19,6 +20,9 @@ export interface ReconcilerDeps {
   runtimeStore: AgentRuntimeStore;
   runtime: Pick<AgentRuntime, 'observe' | 'statusMap' | 'start' | 'stop' | 'recreate'>;
   log: ReconcileLogger;
+  /** The deployment's lease TTL (`deriveReconcileLeaseTtlMs` over the loaded
+   *  RPC/delete bounds); omitted = the compiled fallback. */
+  leaseTtlMs?: number;
   pollMs?: number;
 }
 
@@ -29,6 +33,7 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
     runtimeStore: deps.runtimeStore,
     runtime: deps.runtime,
     log: deps.log,
+    ...(deps.leaseTtlMs !== undefined ? { leaseTtlMs: deps.leaseTtlMs } : {}),
     ...(deps.pollMs !== undefined ? { pollMs: deps.pollMs } : {}),
   });
 }
