@@ -8,6 +8,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-06
+
+The Phase 5 session layer and chat interface: the in-sandbox session host
+with its dial-out channel, journal/replay and permission holds (M23), and
+the agent page's streamed chat with inline approvals, session list and
+history, and the session presence tier that follows the harness instead of
+the screen (M24).
+
 ### Added
 
 - feat(chat): session list, history switcher and content retention (#362,
@@ -35,7 +43,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   stay metadata-only). The agent's owner can delete a session
   (`DELETE /api/agents/:id/sessions/:sid`, `204`): the row and its cascaded
   content go, one `session.delete` audit line carries ids only, and open
-  streams for it get the `revoked` frame. The channel also sends the host a
+  streams for it get the `revoked` frame. The live stream re-checks the
+  session after it registers and releases its admission slot without a false
+  `revoked` frame if that read fails. The channel also sends the host a
   per-session `revoked` frame, so it drops that session's unacknowledged
   events and never replays them; a late event for a session whose row is
   gone or whose content retention already deleted answers the same frame
