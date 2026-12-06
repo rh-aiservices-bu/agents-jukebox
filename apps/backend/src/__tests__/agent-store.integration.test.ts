@@ -183,9 +183,23 @@ describeWithDatabase('agent store (integration)', () => {
       expect(baseline.applied).not.toContain('015-full-path-groups.sql');
 
       await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
-      const agentA = await createAgent(pool, newAgent({ name: 'a', ownerSub: 'alice' }));
-      const agentB = await createAgent(pool, newAgent({ name: 'b', ownerSub: 'alice' }));
-      const agentC = await createAgent(pool, newAgent({ name: 'c', ownerSub: 'alice' }));
+      // The 001-014 baseline predates migration 025, so the CURRENT
+      // createAgent (it writes the seven offering columns) cannot run here:
+      // seed the rows with the pre-025 image's column list — the same
+      // old-shape INSERT as the 005 case above. `sandbox_name` is GENERATED
+      // (005) and backfills.
+      async function seedLegacyAgent(name: string): Promise<string> {
+        const id = randomUUID();
+        await pool.query(
+          `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
+           VALUES ($1, $2, '', 'alice', 'ccbox', 'private', $3, NULL)`,
+          [id, name, `agent-${id}`],
+        );
+        return id;
+      }
+      const agentA = await seedLegacyAgent('a');
+      const agentB = await seedLegacyAgent('b');
+      const agentC = await seedLegacyAgent('c');
       // Legacy rows inserted directly (the API rejects these shapes now):
       // A holds the PK collision 'devs' + '/devs', B a full path, C a bare
       // '/', and A's user row proves user principals are never rewritten.
@@ -196,7 +210,7 @@ describeWithDatabase('agent store (integration)', () => {
                 ($1, 'user', 'devs', 'alice'),
                 ($2, 'group', '/solo', 'alice'),
                 ($3, 'group', '/', 'alice')`,
-        [agentA.id, agentB.id, agentC.id],
+        [agentA, agentB, agentC],
       );
 
       const sql = readFileSync(join(MIGRATIONS_DIR, '015-full-path-groups.sql'), 'utf8');
@@ -210,9 +224,9 @@ describeWithDatabase('agent store (integration)', () => {
       // Sorted by principal in JS: the agent ids are random UUIDs, so a SQL
       // ORDER BY would depend on generated values.
       expect(rows.rows.sort((a, b) => (a.principal < b.principal ? -1 : 1))).toEqual([
-        { agent_id: agentA.id, principal_type: 'group', principal: '/devs' },
-        { agent_id: agentB.id, principal_type: 'group', principal: '/solo' },
-        { agent_id: agentA.id, principal_type: 'user', principal: 'devs' },
+        { agent_id: agentA, principal_type: 'group', principal: '/devs' },
+        { agent_id: agentB, principal_type: 'group', principal: '/solo' },
+        { agent_id: agentA, principal_type: 'user', principal: 'devs' },
       ]);
 
       // Re-running the text is a no-op (the runner may retry a deploy).
@@ -225,7 +239,7 @@ describeWithDatabase('agent store (integration)', () => {
         pool.query(
           `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
            VALUES ($1, 'group', 'devs', 'alice')`,
-          [agentA.id],
+          [agentA],
         ),
       ).rejects.toMatchObject({
         code: '23514',
@@ -235,7 +249,7 @@ describeWithDatabase('agent store (integration)', () => {
         pool.query(
           `UPDATE agent_shares SET principal = 'devs'
             WHERE agent_id = $1 AND principal_type = 'group'`,
-          [agentB.id],
+          [agentB],
         ),
       ).rejects.toMatchObject({
         code: '23514',
@@ -245,7 +259,7 @@ describeWithDatabase('agent store (integration)', () => {
         pool.query(
           `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
            VALUES ($1, 'user', 'carol', 'alice')`,
-          [agentB.id],
+          [agentB],
         ),
       ).resolves.toBeDefined();
 
