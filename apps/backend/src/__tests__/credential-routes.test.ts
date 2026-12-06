@@ -7,7 +7,13 @@
 // (invariant 3).
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { Agent, Harness, HarnessProfileTemplate } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  Harness,
+  HarnessCatalogEntry,
+  HarnessProfileTemplate,
+} from '@agents-jukebox/shared';
+import { isChatCatalogDeclared, SESSION_CHANNEL_TOKEN_ENV } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -22,6 +28,7 @@ import {
   regenerateCredentialProfile,
 } from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
+import { takenEnvVars } from '../credentials/taken-env-vars.js';
 import {
   NetworkAccessPreset,
   NetworkEnforcementMode,
@@ -64,6 +71,12 @@ const VALID_BODY = {
   hosts: ['maas.example.com'],
   value: SENTINEL_VALUE,
 };
+
+/** #343 — one distinct env var per credential name (a second credential may
+ *  no longer reuse a variable taken on the same agent). */
+function envVarFor(name: string): string {
+  return `CRED_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
 
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
@@ -509,7 +522,7 @@ describe('POST duplicate name', () => {
     )({
       method: 'POST',
       url: credUrl(ctx.agentA),
-      payload: { ...VALID_BODY, envVar: 'OPENAI_API_KEY' },
+      payload: { ...VALID_BODY, envVar: 'SECONDARY_API_KEY' },
     });
     expect(second.statusCode).toBe(409);
     expectErrorBody(second.json(), 'credential_name_taken');
@@ -835,6 +848,186 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       'createProvider',
     ]);
     expect(ctx.gateway.creates[0]?.credentials).toEqual({ MY_MAAS_KEY: SENTINEL_VALUE });
+  });
+});
+
+describe('POST taken env vars (#343, M30 30.2)', () => {
+  it('a second credential with the same env var -> 400 naming the first credential, nothing written', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(first.statusCode).toBe(201);
+    const createsBefore = ctx.gateway.creates.length;
+
+    const second = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, name: 'second-key', value: 'sk-second-sentinel-0a1b2c' },
+    });
+    expect(second.statusCode).toBe(400);
+    expectErrorBody(second.json(), 'credential_env_var_conflict');
+    expect(second.json().error.message).toBe(
+      'OPENAI_API_KEY is already used by the agent credential my-key; choose a different environment variable name',
+    );
+    const body = JSON.stringify(second.json());
+    expect(body).not.toContain(SENTINEL_VALUE);
+    expect(body).not.toContain('sk-second-sentinel-0a1b2c');
+    const rows = await ctx.credStore.list(ctx.agentA.id);
+    expect(rows.map((row) => row.name)).toEqual(['my-key']);
+    expect(ctx.gateway.creates).toHaveLength(createsBefore);
+    // The live platform read is the one optional call a refusal still makes;
+    // nothing is imported or created.
+    expect(ctx.gateway.calls.at(-1)?.op).toBe('listPlatformProfiles');
+  });
+
+  it('with no platform provider the credential source refuses with no profile read', async () => {
+    const detached = await setup({
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      const first = await withSession(
+        detached.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(detached.agentA),
+        payload: { ...VALID_BODY, envVar: 'CUSTOM_KEY' },
+      });
+      expect(first.statusCode).toBe(201);
+
+      const second = await withSession(
+        detached.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(detached.agentA),
+        payload: { ...VALID_BODY, name: 'second-key', envVar: 'CUSTOM_KEY' },
+      });
+      expect(second.statusCode).toBe(400);
+      expectErrorBody(second.json(), 'credential_env_var_conflict');
+      expect(second.json().error.message).toBe(
+        'CUSTOM_KEY is already used by the agent credential my-key; choose a different environment variable name',
+      );
+      expect(detached.gateway.calls.map((c) => c.op)).toEqual([
+        'importPlatformProfiles',
+        'createProvider',
+      ]);
+      expect(await detached.credStore.list(detached.agentA.id)).toHaveLength(1);
+    } finally {
+      await detached.app.close();
+    }
+  });
+
+  it('a chat-declared harness keeps the existing reserved_env_var refusal for the channel token', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: { ...VALID_BODY, envVar: 'JUKEBOX_CHANNEL_TOKEN' },
+    });
+    expect(res.statusCode).toBe(400);
+    // The validation-time `JUKEBOX_` prefix already refuses the name before
+    // the create guard runs; the channel source is defence in depth.
+    expectErrorBody(res.json(), 'reserved_env_var');
+    expect(ctx.gateway.calls).toEqual([]);
+    expect(await ctx.credStore.list(ctx.agentA.id)).toEqual([]);
+  });
+
+  it('deleting the first credential frees the variable (the taken set is live rows only)', async () => {
+    const first = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(first.statusCode).toBe(201);
+    const deleted = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'DELETE',
+      url: `${credUrl(ctx.agentA)}/${first.json().id}`,
+    });
+    expect(deleted.statusCode).toBe(204);
+
+    const again = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: credUrl(ctx.agentA),
+      payload: VALID_BODY,
+    });
+    expect(again.statusCode).toBe(201);
+    expect(again.json().envVar).toBe('OPENAI_API_KEY');
+  });
+});
+
+describe('takenEnvVars (#343, M30 30.2)', () => {
+  const base = {
+    harness: 'ccbox' as const,
+    platformProviderName: 'platform-ccbox',
+    liveProfiles: [] as ProfileLive[],
+    existingCredentials: [
+      { name: 'first-key', envVar: 'ANTHROPIC_AUTH_TOKEN' },
+      { name: 'my-key', envVar: 'MY_KEY' },
+      { name: 'channel-key', envVar: SESSION_CHANNEL_TOKEN_ENV },
+    ],
+    channelReserved: true,
+  };
+
+  it('composes all four sources with harness > platform-provider > channel > credential', () => {
+    const taken = takenEnvVars(base);
+    expect(taken.get('MY_KEY')).toEqual({ kind: 'credential', credentialName: 'my-key' });
+    // A channel reservation overrides a credential row reusing its name.
+    expect(taken.get(SESSION_CHANNEL_TOKEN_ENV)).toEqual({ kind: 'channel' });
+    expect(taken.get('ANTHROPIC_AUTH_TOKEN')).toEqual({
+      kind: 'platform-provider',
+      providerName: 'platform-ccbox',
+    });
+    // The harness-consumed name keeps its harness sentence over the
+    // platform-provider source.
+    expect(taken.get('ANTHROPIC_API_KEY')).toEqual({ kind: 'harness', harness: 'ccbox' });
+  });
+
+  it('reserves the channel token only when the catalog row declares chat', () => {
+    const chatRow: Pick<HarnessCatalogEntry, 'interfaces' | 'sessionCommand'> = {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    };
+    const terminalRow: Pick<HarnessCatalogEntry, 'interfaces' | 'sessionCommand'> = {
+      interfaces: ['terminal'],
+      sessionCommand: [],
+    };
+    const withoutRows = { ...base, existingCredentials: [] };
+    expect(
+      takenEnvVars({
+        ...withoutRows,
+        channelReserved: isChatCatalogDeclared(chatRow),
+      }).get(SESSION_CHANNEL_TOKEN_ENV),
+    ).toEqual({ kind: 'channel' });
+    expect(
+      takenEnvVars({
+        ...withoutRows,
+        channelReserved: isChatCatalogDeclared(terminalRow),
+      }).has(SESSION_CHANNEL_TOKEN_ENV),
+    ).toBe(false);
   });
 });
 
@@ -1457,7 +1650,7 @@ describe('GET needsReEntry marker (#191)', () => {
     )({
       method: 'POST',
       url: credUrl(ctx.agentA),
-      payload: { ...VALID_BODY, name },
+      payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
     });
     expect(res.statusCode).toBe(201);
     return res.json();
@@ -1761,7 +1954,7 @@ describe('per-agent credential cap (#184)', () => {
         )({
           method: 'POST',
           url: credUrl(capped.agentA),
-          payload: { ...VALID_BODY, name },
+          payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
         });
         expect(seeded.statusCode).toBe(201);
       }
@@ -1772,7 +1965,7 @@ describe('per-agent credential cap (#184)', () => {
       )({
         method: 'POST',
         url: credUrl(capped.agentA),
-        payload: { ...VALID_BODY, name: 'boundary' },
+        payload: { ...VALID_BODY, name: 'boundary', envVar: envVarFor('boundary') },
       });
       expect(boundary.statusCode).toBe(201);
       expect(await capped.credStore.list(capped.agentA.id)).toHaveLength(CAP);
@@ -1791,7 +1984,7 @@ describe('per-agent credential cap (#184)', () => {
         )({
           method: 'POST',
           url: credUrl(capped.agentA),
-          payload: { ...VALID_BODY, name },
+          payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
         });
         expect(seeded.statusCode).toBe(201);
       }
@@ -1801,7 +1994,7 @@ describe('per-agent credential cap (#184)', () => {
       )({
         method: 'POST',
         url: credUrl(capped.agentA),
-        payload: { ...VALID_BODY, name: 'over' },
+        payload: { ...VALID_BODY, name: 'over', envVar: envVarFor('over') },
       });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'credential_limit_reached');
@@ -1825,7 +2018,7 @@ describe('per-agent credential cap (#184)', () => {
         )({
           method: 'POST',
           url: credUrl(uncapped.agentA),
-          payload: { ...VALID_BODY, name },
+          payload: { ...VALID_BODY, name, envVar: envVarFor(name) },
         });
         expect(res.statusCode).toBe(201);
       }

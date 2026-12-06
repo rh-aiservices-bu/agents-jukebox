@@ -396,6 +396,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   opaque `agent_runtime_failed`; the SPA's lifecycle and credential error
   maps show the backend copy and the credential form no longer suggests
   `ANTHROPIC_AUTH_TOKEN`. Shared providers are #342.
+- fix(credentials): refuse a relayed credential whose env var is already
+  taken on the agent (#343, M30). `POST /api/agents/:id/credentials` now
+  composes one set of taken env-var names — the harness's platform/consumed
+  variables, the session channel's reserved variable for a chat-declared
+  harness, and every relayed credential's variable — and answers the typed
+  `400 credential_env_var_conflict` for a second credential that reuses a
+  name, naming the variable and the existing credential (never a value),
+  before any row, secret registration or provider write. The #334
+  platform-provider check keeps its copy, fail-closed profile read and
+  empty-`LAUNCH_PROVIDER_<HARNESS>` skip; the set is live rows only, so
+  deleting the first credential frees the name. No new route, no schema or
+  frontend change.
 
 ## [0.6.0] — 2026-12-02
 

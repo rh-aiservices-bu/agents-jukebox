@@ -1168,7 +1168,16 @@ pinned to `infra/openshell/profiles/*.yaml` by
 `profiles-consistency.test.ts`; the live profile matching the configured
 provider name adds its declared env vars (additive defense only). An empty
 `LAUNCH_PROVIDER_<HARNESS>` means no platform provider is attached: no
-collision check and no profile read.
+profile read and no platform collision source — the credential and channel
+sources below still refuse.
+One composed check treats every variable already taken on the agent as
+refused: the harness's platform/consumed variables above, the session
+channel's reserved variable (a catalog row declaring `chat`; the
+validation-time `JUKEBOX_` prefix already answers it), and any other
+relayed credential's variable. A second credential reusing a platform or
+credential variable answers the same `400 credential_env_var_conflict` —
+naming the variable and, for a credential collision, the existing
+credential's name, never a value — before any write (#343).
 `hosts` are exact hostnames only (no
 `*.domain`, no IP literals), normalized, de-duplicated, sorted, ≤ 100.
 `value` is relayed byte-exact: ≤ 4096 chars, no control characters,
@@ -1231,12 +1240,14 @@ registered); 502 `credential_env_check_unavailable` (the agent harness's
 platform profile could not be read before any row, secret registration or
 provider — fail-closed, retry); 400 `credential_env_var_conflict`
 (the `envVar` is already supplied by the agent harness's platform
-provider, or is consumed by the harness's own auth path — #394 — the body
-names the variable and, for a provider collision, the provider, never a
-value; checked after the ceiling/hosts refusals and before the name/limit
-insert checks); 502 `credential_ceiling_unavailable` (the ceiling read
-failed before any row or gateway call — fail-closed, never a silently
-unvetted 201); 409 `credential_name_taken` (the per-agent
+provider, is consumed by the harness's own auth path — #394 —, or is
+already taken by another credential of the agent — #343 —; the body names
+the variable and, for a provider or credential collision, the provider or
+the existing credential's name, never a value; checked after the
+ceiling/hosts refusals and before the name/limit insert checks); 502
+`credential_ceiling_unavailable` (the ceiling read failed before any row
+or gateway call — fail-closed, never a silently unvetted 201); 409
+`credential_name_taken` (the per-agent
 label unique); 409 `credential_limit_reached` (the per-agent count cap,
 `CREDENTIAL_MAX_PER_AGENT`, default 20, 0 = off — #184; the caller
 resolves it by deleting a credential); 409 `agent_busy` (a lifecycle or

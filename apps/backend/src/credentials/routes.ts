@@ -17,9 +17,9 @@ import { randomUUID } from 'node:crypto';
 
 import {
   type AgentCredential,
-  HARNESS_CONSUMED_ENV,
   type Harness,
   type HarnessCatalogEntry,
+  isChatCatalogDeclared,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
@@ -41,10 +41,10 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
-import { effectivePlatformEnv } from './platform-env.js';
 import { credentialProviderName, regenerateCredentialProfile } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
+import { type TakenEnvVarSource, takenEnvVars } from './taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
 
@@ -148,24 +148,33 @@ const CREDENTIAL_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
   'credential_env_check_unavailable',
   "the platform provider's environment variables could not be read; retry",
 );
-// #334/#394 — only the env-var name and, for a provider collision, the
-// platform provider name (both non-secret) are echoed; the value never
-// reaches this path (the guard precedes registerSecret). ONE code
-// (`credential_env_var_conflict`), two source-specific sentences; a
-// harness-consumed name wins when a live profile also declares it, because
-// "pick a name the harness does not consume" is the actionable remedy.
-// Kept as a named function, not the `CREDENTIAL_ENV_VAR_CONFLICT`
-// constant, which agents/access.ts exports with the different fixed 502
-// remedy sentence.
-type EnvVarConflictSource =
-  | { readonly kind: 'harness'; readonly harness: Harness }
-  | { readonly kind: 'provider'; readonly providerName: string };
+// #334/#394/#343 — only env-var names, credential names and the platform
+// provider name (all non-secret) are echoed; the value never reaches this
+// path (the guard precedes registerSecret). ONE code
+// (`credential_env_var_conflict`), one sentence per source; a
+// harness-consumed name wins over a live profile that also declares it,
+// because "pick a name the harness does not consume" is the actionable
+// remedy. Kept as a named function, not the
+// `CREDENTIAL_ENV_VAR_CONFLICT` constant, which agents/access.ts exports
+// with the different fixed 502 remedy sentence.
+type EnvVarConflictSource = TakenEnvVarSource;
 
 function credentialEnvVarConflict(envVar: string, source: EnvVarConflictSource): AgentErrorBody {
-  const message =
-    source.kind === 'harness'
-      ? `${envVar} is consumed by the ${source.harness} harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name`
-      : `${envVar} is already provided by the platform provider ${source.providerName}; choose a different environment variable name`;
+  let message: string;
+  switch (source.kind) {
+    case 'harness':
+      message = `${envVar} is consumed by the ${source.harness} harness (x-api-key) and would override the platform provider's bearer token; choose a different environment variable name`;
+      break;
+    case 'platform-provider':
+      message = `${envVar} is already provided by the platform provider ${source.providerName}; choose a different environment variable name`;
+      break;
+    case 'channel':
+      message = `${envVar} is reserved by the console for this agent's session channel; choose a different environment variable name`;
+      break;
+    case 'credential':
+      message = `${envVar} is already used by the agent credential ${source.credentialName}; choose a different environment variable name`;
+      break;
+  }
   return agentError('credential_env_var_conflict', message);
 }
 // #177 — the refused body is built inline per refusal (the message names
@@ -324,22 +333,24 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
                 ),
               );
           }
-          // #334 — a relayed credential whose env var the agent harness's
-          // platform provider already supplies can never attach (the
-          // gateway refuses the sandbox create with a duplicate-env
-          // error). Reject before randomUUID()/registerSecret(): nothing is
-          // written and no secret is registered. The committed profile
-          // table is the authority; the live profile read is additive. An
-          // empty LAUNCH_PROVIDER_<HARNESS> means no platform provider is
-          // attached: skip the check and the read. Fail closed: an
-          // unreadable profile rejects the create (typed, retryable),
-          // never accepts. The #394 harness-consumed row rides the same
-          // union and ordering: it needs no live data but stays behind the
-          // same fail-closed read, so an unreadable profile list is still a
-          // 502, never a 400.
+          // #343 (M30 30.2) — a relayed credential whose env var is already
+          // taken on this agent can never attach (the gateway refuses the
+          // sandbox create with a duplicate-env error). One composed set:
+          // the existing relayed credentials' variables, the session
+          // channel's reserved variable for a chat-declared harness, and
+          // the platform provider's set (#334/#394). Reject before
+          // randomUUID()/registerSecret(): nothing is written and no secret
+          // is registered. The committed profile table is the authority;
+          // the live profile read is additive and fail-closed: when a
+          // platform provider is attached, an unreadable profile list is a
+          // typed 502, never an accept. An empty
+          // LAUNCH_PROVIDER_<HARNESS> means no platform provider is
+          // attached: skip the read (the set still carries the existing
+          // credentials). The catalog row is read once here and reused for
+          // the profile template below.
           const platformProviderName = platformProviders[lookup.agent.harness];
+          let liveProfiles: ProfileLive[] = [];
           if (platformProviderName !== '') {
-            let liveProfiles: ProfileLive[];
             try {
               liveProfiles = await gateway.listPlatformProfiles();
             } catch (err) {
@@ -349,19 +360,18 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               );
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
-            const platformEnv = effectivePlatformEnv({
-              harness: lookup.agent.harness,
-              providerName: platformProviderName,
-              liveProfiles,
-            });
-            if (platformEnv.has(fields.envVar)) {
-              const source: EnvVarConflictSource = HARNESS_CONSUMED_ENV[
-                lookup.agent.harness
-              ].includes(fields.envVar)
-                ? { kind: 'harness', harness: lookup.agent.harness }
-                : { kind: 'provider', providerName: platformProviderName };
-              return reply.code(400).send(credentialEnvVarConflict(fields.envVar, source));
-            }
+          }
+          const harnessRow = await getHarness?.(lookup.agent.harness);
+          const taken = takenEnvVars({
+            harness: lookup.agent.harness,
+            platformProviderName,
+            liveProfiles,
+            existingCredentials: await store.list(req.params.id),
+            channelReserved: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+          });
+          const conflict = taken.get(fields.envVar);
+          if (conflict !== undefined) {
+            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
           }
           // Row-before-gateway ordering is deliberate: a row without a provider
           // is recoverable by DELETE; a provider without a row would be an
@@ -412,7 +422,6 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             // #90 (9.4): a stored catalog profile template is the base; the
             // request's env var and hosts still drive the credential entry and
             // the endpoint list (applyProfileTemplate).
-            const harnessRow = await getHarness?.(lookup.agent.harness);
             const regenerated = regenerateCredentialProfile({
               harness: lookup.agent.harness,
               providerName,
