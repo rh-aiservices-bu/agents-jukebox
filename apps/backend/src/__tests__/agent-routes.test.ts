@@ -9837,7 +9837,6 @@ describe('#194 audit lines', () => {
     }
   });
 
-
   // #372 — the audit line is the COMMITTED INTENT; the reconciler's retries
   // never audit. A vanished row (undefined intent) emits nothing.
   it.each([
