@@ -34,9 +34,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   fresh pending stays in-progress and cross-key name reuse answers
   `agent_name_taken`; a post-commit provider attach or runtime start failure
   keeps the agent published with names-only `provider`/`binding` or `start`
-  setup entries and the same key resumes that step, a consistency failure
-  rolls back before marking the row failed, and a running-cap refusal keeps
-  `created` with a `start` setup entry; the winner publishes the agent id together with
+  setup entries and the same key resumes that step (including a `hosts`
+  entry for a failed host write), a rollback is claimed by a holder CAS
+  before any delete (a lost lease never removes a takeover's agent), adoption
+  uses the row's recorded intended agent id rather than a name lookup, and a
+  running-cap or credential-auto-start failure keeps `created` with a `start`
+  setup entry; the winner publishes the agent id together with
   `created` only after every durable step and the start attempt (a duplicate
   never sees a half-provisioned agent, and a completed replay is a pure
   read); the ledger's `pending|created|failed` state

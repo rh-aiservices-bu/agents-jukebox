@@ -49,7 +49,9 @@ import {
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
+  setAgentOfferingAllowedHosts,
   setAgentOfferingAttachFailure,
+  setAgentOfferingHostsError,
   setAgentOfferingPendingOpenings,
   setAgentOfferingStartError,
   stampAgentUpdatedAt,
@@ -157,6 +159,8 @@ export interface AgentStore {
     agentId: string,
     failure: { code: string; providers: string[] } | null,
   ): Promise<void>;
+  setOfferingAllowedHosts(agentId: string, hosts: readonly string[]): Promise<void>;
+  setOfferingHostsError(agentId: string, error: string | null): Promise<void>;
   setOfferingStartError(agentId: string, error: string | null): Promise<void>;
   putPolicyOverride(input: {
     agentId: string;
@@ -211,6 +215,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
       setAgentOfferingPendingOpenings(db, agentId, hosts),
     setOfferingAttachFailure: (agentId, failure) =>
       setAgentOfferingAttachFailure(db, agentId, failure),
+    setOfferingAllowedHosts: (agentId, hosts) => setAgentOfferingAllowedHosts(db, agentId, hosts),
+    setOfferingHostsError: (agentId, error) => setAgentOfferingHostsError(db, agentId, error),
     setOfferingStartError: (agentId, error) => setAgentOfferingStartError(db, agentId, error),
   };
 }

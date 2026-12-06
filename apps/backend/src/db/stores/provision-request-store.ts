@@ -15,6 +15,7 @@ export interface ProvisionRequestRow {
   requestHash: string;
   state: ProvisionRequestState;
   holder: string | null;
+  intendedAgentId: string | null;
   agentId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -26,6 +27,7 @@ interface ProvisionRequestDbRow {
   request_hash: string;
   state: ProvisionRequestState;
   holder: string | null;
+  intended_agent_id: string | null;
   agent_id: string | null;
   created_at: Date;
   updated_at: Date;
@@ -38,6 +40,7 @@ function toRow(row: ProvisionRequestDbRow): ProvisionRequestRow {
     requestHash: row.request_hash,
     state: row.state,
     holder: row.holder,
+    intendedAgentId: row.intended_agent_id,
     agentId: row.agent_id,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -168,6 +171,42 @@ export async function takeOverStaleProvisionRequest(
       WHERE owner_sub = $1 AND idempotency_key = $2
         AND state = 'pending' AND updated_at < $3`,
     [ownerSub, idempotencyKey, staleBefore, holder],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/** Claim the rollback of an owned pending row (#367 r6): deletes the ledger
+ *  row in one CAS on the holder. ONLY a true result may be followed by
+ *  deleting the agent/PVC — a takeover changes the holder, so the losing
+ *  attempt's claim is false and it must not delete anything. */
+export async function rollbackProvisionClaim(
+  db: Queryable,
+  ownerSub: string,
+  idempotencyKey: string,
+  holder: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `DELETE FROM provision_requests
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $3 AND state = 'pending'`,
+    [ownerSub, idempotencyKey, holder],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
+/** Record the agent id this attempt created BEFORE publication (#367 r6), so
+ *  a takeover can adopt exactly THAT row's agent and nothing found by name. */
+export async function recordIntendedProvisionAgent(
+  db: Queryable,
+  ownerSub: string,
+  idempotencyKey: string,
+  agentId: string,
+  holder: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE provision_requests
+        SET intended_agent_id = $3, updated_at = now()
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $4 AND state = 'pending'`,
+    [ownerSub, idempotencyKey, agentId, holder],
   );
   return (result.rowCount ?? 0) > 0;
 }

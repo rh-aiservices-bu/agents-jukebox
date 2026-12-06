@@ -773,6 +773,28 @@ export function createMemoryAgentStore(opts?: {
       stored.agent.updatedAt = nextTimestamp();
     },
 
+    async setOfferingAllowedHosts(agentId, hosts) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (hosts.length === 0) {
+        delete stored.agent.offeringAllowedHosts;
+      } else {
+        stored.agent.offeringAllowedHosts = [...hosts];
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
+    async setOfferingHostsError(agentId, error) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (error === null) {
+        delete stored.agent.offeringHostsError;
+      } else {
+        stored.agent.offeringHostsError = error;
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
     async setOfferingStartError(agentId, error) {
       const stored = byId.get(agentId);
       if (stored === undefined) return;

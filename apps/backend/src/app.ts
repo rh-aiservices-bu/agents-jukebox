@@ -33,6 +33,7 @@ import {
 } from './agents/index.js';
 import { computeOfferingSetup } from './agents/offering-setup.js';
 import { checkRunningCap } from './agents/routes.js';
+import { AgentRuntimeError } from './agents/runtime.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
@@ -833,11 +834,19 @@ export async function registerRoutes(
                 runtime: agents.runtime,
               });
               if (refusal !== undefined) {
+                await agents.store.setOfferingStartError(agentId, refusal.error.code);
                 return;
               }
             }
-            await agents.runtime.start(row.agent);
-            await agents.store.setOfferingStartError(agentId, null);
+            try {
+              await agents.runtime.start(row.agent);
+              await agents.store.setOfferingStartError(agentId, null);
+            } catch (err) {
+              // Persist the failure so `GET setup` (and a same-key replay)
+              // sees the `start` entry; the credential answer is unchanged.
+              const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
+              await agents.store.setOfferingStartError(agentId, code);
+            }
           };
     registerCredentialRoutes(app, {
       store: credentials.store,

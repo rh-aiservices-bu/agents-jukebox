@@ -43,6 +43,8 @@ interface AgentRow {
   offering_pending_openings: string[] | null;
   offering_start_error: string | null;
   offering_attach_failure: { code: string; providers: string[] } | null;
+  offering_allowed_hosts: string[] | null;
+  offering_hosts_error: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -127,6 +129,10 @@ function toAgent(row: AgentRow): Agent {
     ...(row.offering_attach_failure !== null
       ? { offeringAttachFailure: row.offering_attach_failure }
       : {}),
+    ...(row.offering_allowed_hosts !== null
+      ? { offeringAllowedHosts: row.offering_allowed_hosts }
+      : {}),
+    ...(row.offering_hosts_error !== null ? { offeringHostsError: row.offering_hosts_error } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -317,6 +323,28 @@ export async function setAgentOfferingAttachFailure(
     'UPDATE agents SET offering_attach_failure = $2, updated_at = now() WHERE id = $1',
     [agentId, failure === null ? null : JSON.stringify(failure)],
   );
+}
+
+export async function setAgentOfferingAllowedHosts(
+  db: Queryable,
+  agentId: string,
+  hosts: readonly string[],
+): Promise<void> {
+  await db.query(
+    'UPDATE agents SET offering_allowed_hosts = $2, updated_at = now() WHERE id = $1',
+    [agentId, hosts.length === 0 ? null : JSON.stringify(hosts)],
+  );
+}
+
+export async function setAgentOfferingHostsError(
+  db: Queryable,
+  agentId: string,
+  error: string | null,
+): Promise<void> {
+  await db.query('UPDATE agents SET offering_hosts_error = $2, updated_at = now() WHERE id = $1', [
+    agentId,
+    error,
+  ]);
 }
 
 export async function setAgentOfferingStartError(

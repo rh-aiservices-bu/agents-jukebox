@@ -305,6 +305,7 @@ export type AgentSetupMissingKind =
   | 'provider'
   | 'shared-provider'
   | 'network-opening'
+  | 'hosts'
   | 'start';
 
 export interface AgentSetupMissingItem {

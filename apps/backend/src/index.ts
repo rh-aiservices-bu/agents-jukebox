@@ -55,7 +55,9 @@ import {
   insertProvisionRequestIfAbsent,
   loadDatabaseConfig,
   markProvisionRequestFailed,
+  recordIntendedProvisionAgent,
   recordProvisionAgent,
+  rollbackProvisionClaim,
   runMigrations,
   seedHarnessCatalog,
   seedQuotasFromEnv,
@@ -123,6 +125,14 @@ async function run(): Promise<void> {
       touchProvisionRequest(db, ownerSub, idempotencyKey, holder),
     takeOverStale: (ownerSub: string, idempotencyKey: string, staleBefore: Date, holder: string) =>
       takeOverStaleProvisionRequest(db, ownerSub, idempotencyKey, staleBefore, holder),
+    rollbackClaim: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      rollbackProvisionClaim(db, ownerSub, idempotencyKey, holder),
+    recordIntendedAgent: (
+      ownerSub: string,
+      idempotencyKey: string,
+      agentId: string,
+      holder: string,
+    ) => recordIntendedProvisionAgent(db, ownerSub, idempotencyKey, agentId, holder),
   };
   await verifyConnection(db, dbConfig.target);
   // #181 round-1 review — migrations run on a dedicated pool with the

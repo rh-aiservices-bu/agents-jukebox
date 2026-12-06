@@ -554,9 +554,10 @@ and rollback compare-and-set on the attempt, so a stalled original cannot
 publish or delete over a takeover; adopted agents are allowed only on the
 same ledger row; a provider attach or runtime start failure after the commit
 keeps the published agent with `provider`/`binding` or `start` setup entries
-(the same key resumes that step), a consistency failure rolls back before
-marking the row failed so no takeover sees a half-deleted agent, and a cap
-refusal keeps `created` plus a `start` setup entry. The provider attach takes the per-agent
+(the same key resumes that step), a consistency failure first claims its rollback (holder CAS; a lost lease
+never deletes), a host-write failure keeps `created` plus a `hosts` entry,
+adoption uses the row's recorded intended agent id (never a name lookup), and
+a cap refusal keeps `created` plus a `start` setup entry. The provider attach takes the per-agent
 lock (the shared-providers PUT's discipline), saving the last required
 credential restarts a ready stopped offering agent (cap-aware), and an
 unresolved required binding answers the spec's `binding_unresolved` code.

@@ -84,6 +84,10 @@ export interface Agent {
   /** #367 r5 — a recorded provider-attach failure the next same-key request
    *  resumes (names + typed code only). */
   offeringAttachFailure?: { code: string; providers: string[] };
+  /** #367 r6 — the offering's allowed hosts and a host-write failure the
+   *  next same-key request resumes. */
+  offeringAllowedHosts?: string[];
+  offeringHostsError?: string;
   createdAt: string; // ISO
   updatedAt: string; // ISO
 }

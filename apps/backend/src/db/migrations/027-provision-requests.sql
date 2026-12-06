@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS provision_requests (
   request_hash text NOT NULL,
   state text NOT NULL DEFAULT 'pending',
   holder text,
+  intended_agent_id uuid,
   agent_id uuid,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -49,4 +50,6 @@ ALTER TABLE agents
   ADD COLUMN IF NOT EXISTS offering_connections jsonb,
   ADD COLUMN IF NOT EXISTS offering_pending_openings jsonb,
   ADD COLUMN IF NOT EXISTS offering_start_error text,
-  ADD COLUMN IF NOT EXISTS offering_attach_failure jsonb;
+  ADD COLUMN IF NOT EXISTS offering_attach_failure jsonb,
+  ADD COLUMN IF NOT EXISTS offering_allowed_hosts jsonb,
+  ADD COLUMN IF NOT EXISTS offering_hosts_error text;

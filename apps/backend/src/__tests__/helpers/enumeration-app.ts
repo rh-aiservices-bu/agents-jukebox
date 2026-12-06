@@ -121,6 +121,7 @@ export async function createEnumerationApp(deps?: {
               requestHash: '',
               state: 'pending',
               agentId: null,
+              intendedAgentId: null,
               updatedAt: new Date().toISOString(),
             },
             inserted: true,
@@ -130,6 +131,8 @@ export async function createEnumerationApp(deps?: {
           takeOverFailed: async () => false,
           touch: async () => undefined,
           takeOverStale: async () => false,
+          rollbackClaim: async () => true,
+          recordIntendedAgent: async () => true,
         },
       },
       // #87 — the credential routes register with stub deps so the

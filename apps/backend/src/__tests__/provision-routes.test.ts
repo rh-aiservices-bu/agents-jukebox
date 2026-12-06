@@ -9,6 +9,7 @@ import type { Offering } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { AgentVolumeError } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import { buildLoggerOptions } from '../logging.js';
 import { createOfferings, type Offerings } from '../offerings/index.js';
@@ -50,6 +51,7 @@ function memoryRequests(): ProvisionRequestStore {
       requestHash: string;
       state: 'pending' | 'created' | 'failed';
       agentId: string | null;
+      intendedAgentId: string | null;
       updatedAt: string;
       insertedAt: string;
       holder: string;
@@ -65,6 +67,7 @@ function memoryRequests(): ProvisionRequestStore {
             requestHash: row.requestHash,
             state: row.state,
             agentId: row.agentId,
+            intendedAgentId: row.intendedAgentId,
             updatedAt: row.updatedAt,
           };
     },
@@ -76,6 +79,7 @@ function memoryRequests(): ProvisionRequestStore {
             requestHash: existing.requestHash,
             state: existing.state,
             agentId: existing.agentId,
+            intendedAgentId: existing.intendedAgentId,
             updatedAt: existing.updatedAt,
           },
           inserted: false,
@@ -86,12 +90,19 @@ function memoryRequests(): ProvisionRequestStore {
         requestHash,
         state: 'pending',
         agentId: null,
+        intendedAgentId: null,
         updatedAt: insertedAt,
         insertedAt,
         holder,
       });
       return {
-        row: { requestHash, state: 'pending', agentId: null, updatedAt: insertedAt },
+        row: {
+          requestHash,
+          state: 'pending',
+          agentId: null,
+          intendedAgentId: null,
+          updatedAt: insertedAt,
+        },
         inserted: true,
       };
     },
@@ -128,6 +139,23 @@ function memoryRequests(): ProvisionRequestStore {
       if (row !== undefined && row.state === 'pending' && row.holder === holder) {
         row.updatedAt = new Date().toISOString();
       }
+    },
+    async recordIntendedAgent(ownerSub, idempotencyKey, agentId, holder) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      if (row !== undefined && row.holder === holder) {
+        row.intendedAgentId = agentId;
+        return true;
+      }
+      return false;
+    },
+    async rollbackClaim(ownerSub, idempotencyKey, holder) {
+      const k = key(ownerSub, idempotencyKey);
+      const row = rows.get(k);
+      if (row !== undefined && row.holder === holder && row.state === 'pending') {
+        rows.delete(k);
+        return true;
+      }
+      return false;
     },
     async takeOverStale(ownerSub, idempotencyKey, staleBefore, holder) {
       const row = rows.get(key(ownerSub, idempotencyKey));
@@ -576,13 +604,20 @@ describe('#367 provisioning and setup', () => {
           requestHash: seenHash,
           state: 'created',
           agentId: winnerId,
+          intendedAgentId: winnerId,
           updatedAt: new Date().toISOString(),
         };
       },
       async insert(_owner, _key, requestHash) {
         seenHash = requestHash;
         return {
-          row: { requestHash, state: 'pending', agentId: null, updatedAt: '' },
+          row: {
+            requestHash,
+            state: 'pending',
+            agentId: null,
+            intendedAgentId: null,
+            updatedAt: '',
+          },
           inserted: false,
         };
       },
@@ -598,6 +633,12 @@ describe('#367 provisioning and setup', () => {
       async touch() {},
       async takeOverStale() {
         return false;
+      },
+      async rollbackClaim() {
+        return true;
+      },
+      async recordIntendedAgent() {
+        return true;
       },
     };
     const loserApp = await buildApp({
@@ -632,6 +673,7 @@ describe('#367 provisioning and setup', () => {
           requestHash: seenHash,
           state: 'pending',
           agentId: null,
+          intendedAgentId: null,
           updatedAt: new Date().toISOString(),
         };
       },
@@ -642,6 +684,7 @@ describe('#367 provisioning and setup', () => {
             requestHash,
             state: 'pending',
             agentId: null,
+            intendedAgentId: null,
             updatedAt: new Date().toISOString(),
           },
           inserted: false,
@@ -659,6 +702,12 @@ describe('#367 provisioning and setup', () => {
       async touch() {},
       async takeOverStale() {
         return false;
+      },
+      async rollbackClaim() {
+        return true;
+      },
+      async recordIntendedAgent() {
+        return true;
       },
     };
     const app = await buildApp({
@@ -713,6 +762,7 @@ describe('#367 provisioning and setup', () => {
     });
     let seenHash = '';
     let takenOver = 0;
+    const seededIntended = seeded.id;
     const state = { value: 'failed' as 'failed' | 'pending' | 'created' };
     const failedRequests: ProvisionRequestStore = {
       async get() {
@@ -720,6 +770,7 @@ describe('#367 provisioning and setup', () => {
           requestHash: seenHash,
           state: state.value,
           agentId: null,
+          intendedAgentId: seededIntended,
           updatedAt: new Date().toISOString(),
         };
       },
@@ -730,6 +781,7 @@ describe('#367 provisioning and setup', () => {
             requestHash,
             state: state.value,
             agentId: null,
+            intendedAgentId: seededIntended,
             updatedAt: new Date().toISOString(),
           },
           inserted: false,
@@ -751,6 +803,12 @@ describe('#367 provisioning and setup', () => {
       async touch() {},
       async takeOverStale() {
         return false;
+      },
+      async rollbackClaim() {
+        return true;
+      },
+      async recordIntendedAgent() {
+        return true;
       },
     };
     const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
@@ -1043,15 +1101,28 @@ describe('#367 provisioning and setup', () => {
     let seenHash = '';
     let state: 'pending' | 'created' = 'pending';
     let staleTakeovers = 0;
+    const seededIntended = seeded.id;
     const staleAt = new Date(Date.now() - 60_000).toISOString();
     const staleRequests: ProvisionRequestStore = {
       async get() {
-        return { requestHash: seenHash, state, agentId: null, updatedAt: staleAt };
+        return {
+          requestHash: seenHash,
+          state,
+          agentId: null,
+          intendedAgentId: seededIntended,
+          updatedAt: staleAt,
+        };
       },
       async insert(_owner, _key, requestHash) {
         seenHash = requestHash;
         return {
-          row: { requestHash, state: 'pending', agentId: null, updatedAt: staleAt },
+          row: {
+            requestHash,
+            state: 'pending',
+            agentId: null,
+            intendedAgentId: seededIntended,
+            updatedAt: staleAt,
+          },
           inserted: false,
         };
       },
@@ -1069,6 +1140,12 @@ describe('#367 provisioning and setup', () => {
       async takeOverStale() {
         staleTakeovers += 1;
         state = 'pending';
+        return true;
+      },
+      async rollbackClaim() {
+        return true;
+      },
+      async recordIntendedAgent() {
         return true;
       },
     };
@@ -1112,6 +1189,7 @@ describe('#367 provisioning and setup', () => {
           requestHash: seenHash,
           state: 'pending',
           agentId: null,
+          intendedAgentId: null,
           updatedAt: new Date().toISOString(),
         };
       },
@@ -1122,6 +1200,7 @@ describe('#367 provisioning and setup', () => {
             requestHash,
             state: 'pending',
             agentId: null,
+            intendedAgentId: null,
             updatedAt: new Date().toISOString(),
           },
           inserted: false,
@@ -1140,6 +1219,12 @@ describe('#367 provisioning and setup', () => {
       async takeOverStale() {
         staleAttempts += 1;
         return false;
+      },
+      async rollbackClaim() {
+        return true;
+      },
+      async recordIntendedAgent() {
+        return true;
       },
     };
     const app = await buildApp({
@@ -1358,6 +1443,9 @@ describe('#367 provisioning and setup', () => {
       touch: (owner, key, holder) => ctx.requests.touch(owner, key, holder),
       takeOverStale: (owner, key, before, holder) =>
         ctx.requests.takeOverStale(owner, key, before, holder),
+      rollbackClaim: (owner, key, holder) => ctx.requests.rollbackClaim(owner, key, holder),
+      recordIntendedAgent: (owner, key, agentId, holder) =>
+        ctx.requests.recordIntendedAgent(owner, key, agentId, holder),
     };
     const app = await buildApp({
       store: ctx.store,
@@ -1596,12 +1684,12 @@ describe('#367 provisioning and setup', () => {
     expect(first.statusCode).toBe(201);
     const firstId = (first.json() as { agent: { id: string } }).agent.id;
     const headers = sessionHeaders(ctx.app, OWNER);
-    for (const attempt of [1, 2]) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       const res = await ctx.app.inject({
         method: 'POST',
         url: '/api/agents/from-offering',
         headers,
-        payload: body('paul-agent', `idem-key-cross-${attempt}`),
+        payload: body('paul-agent', 'idem-key-cross'),
       });
       expect(res.statusCode).toBe(409);
       expect(res.json()).toMatchObject({ error: { code: 'agent_name_taken' } });
@@ -1627,9 +1715,9 @@ describe('#367 provisioning and setup', () => {
     const ledger = memoryRequests();
     const ordered = {
       ...ledger,
-      async markFailed(owner: string, key: string, holder: string) {
-        order.push('markFailed');
-        return ledger.markFailed(owner, key, holder);
+      async rollbackClaim(owner: string, key: string, holder: string) {
+        order.push('rollbackClaim');
+        return ledger.rollbackClaim(owner, key, holder);
       },
     };
     const app = await buildApp({
@@ -1648,8 +1736,185 @@ describe('#367 provisioning and setup', () => {
         payload: body('paul-agent', 'idem-key-0025'),
       });
       expect(res.statusCode).toBe(502);
-      expect(order).toEqual(['remove', 'markFailed']);
+      expect(order).toEqual(['rollbackClaim', 'remove']);
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a delayed PVC rejection after a takeover never deletes the takeover agent', async () => {
+    const base = createFakeAgentVolumes();
+    const entered = deferred();
+    const releaseGate = deferred();
+    let calls = 0;
+    const gated = {
+      ...base,
+      async provision(input: { agentId: string; volumeName: string; size?: string }) {
+        calls += 1;
+        if (calls === 1) {
+          entered.resolve();
+          await releaseGate.promise;
+          throw new AgentVolumeError('create_failed', 'delayed provision failure');
+        }
+        return base.provision(input);
+      },
+    };
+    const ledger = memoryRequests();
+    const stranded = { ...ledger, touch: async () => undefined };
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: gated,
+      runtime,
+      registry: ctx.registry,
+      requests: stranded,
+      provisionPollMs: 50,
+      provisionLeaseMs: 150,
+      provisionHeartbeatMs: 50,
+      lines: [],
+    });
+    try {
+      const winnerP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0026'),
+      });
+      await entered.promise;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const takeover = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0026'),
+      });
+      expect(takeover.statusCode).toBe(200);
+      const takeoverId = (takeover.json() as { agent: { id: string } }).agent.id;
+      releaseGate.resolve();
+      const winner = await winnerP;
+      expect(winner.statusCode).toBe(502);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      expect((await ctx.store.listOwnedAgents(OWNER.sub))[0]?.id).toBe(takeoverId);
+      expect(ctx.registry.agentSharedProviders.get(takeoverId)?.sort()).toEqual([
+        'org-gitlab',
+        'org-model-default',
+      ]);
+      expect(base.calls.filter((c) => c.op === 'remove')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a host-write failure keeps the agent (201) and the same key resumes it', async () => {
+    let failHosts = true;
+    const store = {
+      ...ctx.store,
+      async replaceConfig(
+        agentId: string,
+        input: { allowedHosts: string[]; env: Record<string, string> },
+      ) {
+        if (failHosts) {
+          failHosts = false;
+          throw new Error('host write failed');
+        }
+        return ctx.store.replaceConfig(agentId, input);
+      },
+    };
+    const ledger = memoryRequests();
+    const app = await buildApp({
+      store: store as MemoryAgentStore,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: ledger,
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0027'),
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        agent: { id: string };
+        setup: { ready: boolean; missing: Array<{ kind: string; code?: string }> };
+      };
+      expect(payload.setup.missing).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'hosts' })]),
+      );
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0027'),
+      });
+      expect(retry.statusCode).toBe(200);
+      expect((retry.json() as { setup: { ready: boolean } }).setup.ready).toBe(true);
+      const config = await ctx.store.getConfig(payload.agent.id);
+      expect(config.allowedHosts).toContain('allowed.example');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the credential auto-start persists a start failure as a setup entry', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({
+      startStatus: 'running',
+      statusOf: 'off',
+      failStart: 'agent_runtime_failed',
+    });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: createMemoryCredentialStore(), gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      const setupRead = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setupRead.json()).toMatchObject({
+        ready: false,
+        missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
+      });
     } finally {
       await app.close();
     }
