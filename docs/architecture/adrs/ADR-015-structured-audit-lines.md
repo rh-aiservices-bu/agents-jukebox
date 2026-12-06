@@ -164,5 +164,9 @@ line now audit after the commit, whatever the answer:
   bump still audits before the unchanged 500.
 
 The rule is therefore "one line after the commit, whatever the HTTP status".
+The two credential routes follow it the same way (#443): `POST` and `DELETE
+/api/agents/:id/credentials` emit `credential.create` / `credential.delete`
+after their committed row write and before the `config_version` bump, so a
+failed bump still audits before the unchanged 500.
 Names, ids, counts and outcomes only (invariant 3); the vocabulary and the
 coverage totals do not move.
