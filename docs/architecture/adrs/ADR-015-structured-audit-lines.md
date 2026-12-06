@@ -164,5 +164,5 @@ line now audit after the commit, whatever the answer:
   bump still audits before the unchanged 500.
 
 The rule is therefore "one line after the commit, whatever the HTTP status".
-Names, ids, counts and outcomes only (invariant 3); the vocabulary (25) and
-the coverage totals do not move.
+Names, ids, counts and outcomes only (invariant 3); the vocabulary and the
+coverage totals do not move.
