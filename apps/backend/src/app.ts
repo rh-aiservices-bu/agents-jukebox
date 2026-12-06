@@ -46,7 +46,6 @@ import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/st
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import {
-  deriveSharedProviderEnvVars,
   deriveSharedProviderHosts,
   type NetworkCeilingProvider,
   resolveCeiling,
@@ -363,6 +362,35 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 }
 
 /**
+ * #342 r1/r3 — the live env-var NAMES each named gateway provider INSTANCE
+ * injects: resolve the instance by name, its profile by the instance's
+ * `type`, and union every credential env var of that profile. A name the
+ * live state cannot resolve is omitted (callers fall back to their registry
+ * row's recorded `envVar`). Names only (invariant 3). One
+ * `listProviders` + `listPlatformProfiles` pair per call; callers gate it
+ * (no attached provider / empty candidate list = no read).
+ */
+async function readLiveProviderEnvVars(
+  gateway: Pick<GatewayClient, 'listProviders' | 'listPlatformProfiles'>,
+  providerNames: readonly string[],
+): Promise<Array<{ providerName: string; envVars: string[] }>> {
+  const [instances, profiles] = await Promise.all([
+    gateway.listProviders(),
+    gateway.listPlatformProfiles(),
+  ]);
+  const typeByName = new Map(instances.map((instance) => [instance.name, instance.type]));
+  const profileByType = new Map(profiles.map((profile) => [profile.id, profile]));
+  return providerNames.flatMap((providerName) => {
+    const type = typeByName.get(providerName);
+    const profile = type === undefined ? undefined : profileByType.get(type);
+    const envVars = [
+      ...new Set((profile?.credentials ?? []).flatMap((credential) => [...credential.envVars])),
+    ];
+    return envVars.length === 0 ? [] : [{ providerName, envVars }];
+  });
+}
+
+/**
  * #105 — the module-registration tail of `createApp`, so production and the
  * auth-gate enumeration app share one function (the enumeration app calls
  * `createApp`). MUST be called AFTER `app.register(rateLimit, …)`: the
@@ -513,24 +541,8 @@ export async function registerRoutes(
     const providerEnvVars =
       credentialGateway === undefined
         ? undefined
-        : async (providerNames: readonly string[]) => {
-            const [instances, profiles] = await Promise.all([
-              credentialGateway.listProviders(),
-              credentialGateway.listPlatformProfiles(),
-            ]);
-            const typeByName = new Map(instances.map((instance) => [instance.name, instance.type]));
-            const profileByType = new Map(profiles.map((profile) => [profile.id, profile]));
-            return providerNames.flatMap((providerName) => {
-              const type = typeByName.get(providerName);
-              const profile = type === undefined ? undefined : profileByType.get(type);
-              const envVars = [
-                ...new Set(
-                  (profile?.credentials ?? []).flatMap((credential) => [...credential.envVars]),
-                ),
-              ];
-              return envVars.length === 0 ? [] : [{ providerName, envVars }];
-            });
-          };
+        : (providerNames: readonly string[]) =>
+            readLiveProviderEnvVars(credentialGateway, providerNames);
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
@@ -658,16 +670,39 @@ export async function registerRoutes(
     const agents = options.agents;
     const credentials = agents.credentials;
     const harnessStore = agents.harnessStore;
-    // #342 — the credential guard's attached-shared-provider source, through
-    // the ONE derivation (policy/network-ceiling.ts) so the guard reads the
-    // registry the attachment routes write.
-    const listSharedProviderEnvVars =
-      agents.sharedRegistry === undefined
-        ? undefined
-        : deriveSharedProviderEnvVars(agents.sharedRegistry);
     if (credentials === undefined) {
       return;
     }
+    // #342 r3 — the credential create's attached-shared-provider source is
+    // LIVE-AWARE: for each attached provider, the registry row's recorded
+    // `envVar` UNIONED with the keys its live instance injects (instance →
+    // type → profile, the same read as the attach guard's
+    // `providerEnvVars`), because an instance may hold keys the row does
+    // not name. The create calls it only in its second pass; no attached
+    // provider → no gateway read (the registry read still tells us), and an
+    // unresolved instance contributes the recorded key only. Names only
+    // (invariant 3).
+    const sharedRegistryStore = agents.sharedRegistry;
+    const credentialGateway = credentials.gateway;
+    const listSharedProviderEnvVars =
+      sharedRegistryStore === undefined
+        ? undefined
+        : async (agentId: string) => {
+            const rows = await sharedRegistryStore.listAttachedSharedProviders(agentId);
+            if (rows.length === 0) {
+              return [];
+            }
+            const live = await readLiveProviderEnvVars(
+              credentialGateway,
+              rows.map((row) => row.providerName),
+            );
+            const liveByName = new Map(live.map((entry) => [entry.providerName, entry.envVars]));
+            return rows.flatMap((row) =>
+              [...new Set([row.envVar, ...(liveByName.get(row.providerName) ?? [])])].map(
+                (envVar) => ({ providerName: row.providerName, envVar }),
+              ),
+            );
+          };
     registerCredentialRoutes(app, {
       store: credentials.store,
       gateway: credentials.gateway,

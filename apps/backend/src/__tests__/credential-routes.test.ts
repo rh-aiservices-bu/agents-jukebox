@@ -82,6 +82,32 @@ function envVarFor(name: string): string {
   return `CRED_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
 }
 
+/** #342 r3 — one live platform profile carrying `envVars`: the live-aware
+ *  shared-provider read resolves provider instance → `type` → this profile. */
+function liveProfile(id: string, envVars: string[]): ProfileLive {
+  return {
+    id,
+    displayName: id,
+    description: '',
+    category: ProviderProfileCategory.INFERENCE,
+    credentials: envVars.map((envVar) => ({
+      name: envVar,
+      description: '',
+      envVars: [envVar],
+      required: true,
+      authStyle: 'bearer',
+      headerName: 'authorization',
+      queryParam: '',
+      pathTemplate: '',
+    })),
+    endpoints: [],
+    binaries: [],
+    inferenceCapable: false,
+    discovery: { credentials: [] },
+    resourceVersion: 1n,
+  };
+}
+
 /** Pins the unified error shape and the expected code in one call. */
 function expectErrorBody(body: unknown, code: string): void {
   expect(body).toEqual({ error: { code, message: expect.any(String) } });
@@ -1106,13 +1132,16 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
     expect(again.json().envVar).toBe('OPENAI_API_KEY');
   });
 
-  // #342 (M30 30.3) — the shared-provider source, wired through
-  // `agents.sharedRegistry` -> `deriveSharedProviderEnvVars`: an attached
-  // provider's variable is as taken as an existing row's, and the refusal
-  // happens in the row-only pass (no gateway call).
-  it('an attached shared provider makes its env var taken, with no gateway call', async () => {
+  // #342 r3 — the shared-provider source is LIVE-AWARE and runs only in
+  // the second pass: an attached provider's recorded key is judged after
+  // the instance→profile read (no platform provider attached here, so the
+  // derivation's read is the only gateway work).
+  it('an attached shared provider makes its recorded env var taken in the second pass', async () => {
     const registry = createMemorySharedRegistryStore();
-    const shared = await setup({ sharedRegistry: registry });
+    const shared = await setup({
+      sharedRegistry: registry,
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
     try {
       await registry.insertSharedProvider({
         providerName: 'shared-maas',
@@ -1136,11 +1165,108 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
       expect(res.json().error.message).toBe(
         'SHARED_KEY is already provided by the shared provider shared-maas; choose a different environment variable name',
       );
-      // The row/shared-provider pass precedes every gateway call.
-      expect(shared.gateway.calls).toEqual([]);
+      // The live-aware read ran (the instance resolves to no profile here,
+      // so the recorded key is the whole set); nothing was written.
+      expect(shared.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
       expect(await shared.credStore.list(shared.agentA.id)).toEqual([]);
+      expect(shared.gateway.creates).toEqual([]);
     } finally {
       await shared.app.close();
+    }
+  });
+
+  // #342 r3 — an instance may inject keys its registry row does not name:
+  // the second pass resolves the live instance/profile and refuses the
+  // live-only key, naming the shared provider.
+  it('refuses a live-only shared-provider key read in the second pass', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const liveAware = await setup({
+      sharedRegistry: registry,
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'multi-live',
+        displayName: 'Multi live',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(liveAware.agentA.id, ['multi-live']);
+      liveAware.gateway.providers.push({ name: 'multi-live', type: 'multi-live-profile' });
+      liveAware.gateway.liveProfiles.push(
+        liveProfile('multi-live-profile', ['SAFE_KEY', 'LIVE_ONLY_KEY']),
+      );
+      const res = await withSession(
+        liveAware.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(liveAware.agentA),
+        payload: { ...VALID_BODY, envVar: 'LIVE_ONLY_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'LIVE_ONLY_KEY is already provided by the shared provider multi-live; choose a different environment variable name',
+      );
+      // The refusal came from the second pass's live read.
+      expect(liveAware.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+      expect(await liveAware.credStore.list(liveAware.agentA.id)).toEqual([]);
+      expect(liveAware.gateway.creates).toEqual([]);
+    } finally {
+      await liveAware.app.close();
+    }
+  });
+
+  it('a failed live shared-provider read answers 502 and writes nothing', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const failed = await setup({
+      sharedRegistry: registry,
+      gateway: { failListProviders: true },
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'shared-maas',
+        displayName: 'Shared MaaS',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SHARED_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(failed.agentA.id, ['shared-maas']);
+      const res = await withSession(
+        failed.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(failed.agentA),
+        payload: { ...VALID_BODY, envVar: 'SHARED_KEY' },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'credential_env_check_unavailable');
+      expect(res.json().error.message).toBe(
+        "the platform provider's environment variables could not be read; retry",
+      );
+      // Fail closed: no row, no provider, no secret relay.
+      expect(await failed.credStore.list(failed.agentA.id)).toEqual([]);
+      expect(failed.gateway.creates).toEqual([]);
+      expect(failed.gateway.imports).toEqual([]);
+      // No platform provider attached; the shared read is what failed.
+      expect(failed.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+    } finally {
+      await failed.app.close();
     }
   });
 });

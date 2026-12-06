@@ -1175,7 +1175,8 @@ refused: the harness's platform/consumed variables above, the session
 channel's reserved variable (a catalog row declaring `chat`; the
 validation-time `JUKEBOX_` prefix already answers it), any other
 relayed credential's variable, and each attached shared provider's
-`envVar` (#342 — a provider supplies exactly that one variable). A second
+env-var set (#342 — its registry row's recorded `envVar` unioned with the
+env vars its live instance injects, read in the second pass). A second
 credential reusing a taken
 variable answers the same `400 credential_env_var_conflict` — naming the
 variable and, for a credential collision, the existing credential's name,
@@ -1211,16 +1212,21 @@ ceiling no longer admits attaches without its provider, with a warn
 
 The create runs the guard in two lookups over one composition, all inside
 the per-agent lock and before `randomUUID`, `registerSecret` and the row
-insert; a refused request writes nothing and registers no secret. Row
-and attached-shared-provider sources come first, with no gateway read: a
+insert; a refused request writes nothing and registers no secret. The
+FIRST lookup is relayed-row only, with no gateway and no registry read: a
 variable held by an existing
-relayed credential is refused naming that credential, and one held by an
-attached shared provider is refused naming the provider (#342). On a miss
-the #334 platform check keeps its fail-closed live read: when a platform provider
+relayed credential is refused naming that credential. On a miss the
+SECOND lookup reads the live sources: when a platform provider
 is attached, the create reads the platform profiles once (after the
 ceiling and hosts refusals) and refuses a variable taken by the committed
 `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` table or the matching live
-profile — a harness-consumed name keeps its harness sentence. The channel
+profile — a harness-consumed name keeps its harness sentence. It also
+reads the attached shared providers LIVE-AWARE — each registry row's
+recorded `envVar` unioned with every env var its live instance injects
+(instance name → type → profile, #342) — so a key the row does not name
+cannot slip past; a failed shared-provider read fails closed with the
+same 502. An agent with no platform provider and no attached shared
+provider performs no gateway read. The channel
 reservation is evaluated in the same final lookup and answers last, after
 the platform check (so a channel-only name on a platform-attached agent
 with an unreadable profile list is the same fail-closed 502), without any

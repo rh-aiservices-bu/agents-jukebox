@@ -337,7 +337,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `platformEnvConflicts`, the harnesses whose committed
   `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` tables contain the
   variable, and the modal shows it inline. The credential create guard
-  gains the attached shared providers as a source. A pre-existing
+  gains the attached shared providers as a live-aware source (registry
+  row key ∪ live instance keys, read in its second pass; a failed read
+  fails closed). A pre-existing
   colliding attachment keeps the runtime's actionable `502
   credential_env_var_conflict`; no schema, runtime-composition or chart
   change.

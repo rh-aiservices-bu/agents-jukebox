@@ -1574,7 +1574,11 @@ only. An EMPTY replace (pure detach) has no candidate to check and
 performs no gateway read, so it succeeds during a gateway outage. The
 live read fails closed: `502 shared_provider_env_check_unavailable`,
 retry, nothing
-written. The whole validate→replace→audit→bump span holds the per-agent
+written. The credential create's second pass reads the same live-aware
+shared-provider key sets (registry row key ∪ live instance keys; a failed
+read fails closed with `502 credential_env_check_unavailable`), so a
+credential can never take a variable the attached instance already
+injects. The whole validate→replace→audit→bump span holds the per-agent
 lock, so two replace-sets cannot interleave their DELETE-then-INSERT
 transactions and leave two colliding providers (the credential create
 joins the same lock); a lock wait past `AGENT_LOCK_WAIT_TIMEOUT_MS`

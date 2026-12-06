@@ -108,12 +108,13 @@ export interface CredentialRouteDeps {
   // composition (DB-free test apps). Production wires it from the
   // shared-env ConfigMap read at boot.
   endpointPathFor?: (harness: Harness) => string;
-  // #342 (M30 30.3) — the shared providers attached to the agent
-  // (`providerName` + env-var NAME only): the guard's newest source, since
-  // an attached provider's variable is as taken as a platform key. Optional
+  // #342 (M30 30.3) — the attached shared providers' env-var NAMES for the
+  // guard (one entry per name; a provider may return several). Optional
   // like `endpointPathFor`: absent = no shared-provider source, so DB-free
-  // test apps keep their behavior. Production wires it from the shared
-  // registry store (`deriveSharedProviderEnvVars`, app.ts).
+  // test apps keep their behavior. Production wires a LIVE-AWARE
+  // derivation in app.ts: the registry row's recorded `envVar` unioned
+  // with the keys its live instance injects (instance → type → profile),
+  // read only in the second pass; no attached provider = no gateway read.
   listSharedProviderEnvVars?: (agentId: string) => Promise<readonly AttachedSharedProvider[]>;
 }
 
@@ -354,34 +355,38 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           // one `takenEnvVars` composition, each before
           // randomUUID()/registerSecret(): nothing is written and no secret
           // is registered on a refusal.
-          // 1. Row sources only, with no gateway read: a variable held by an
-          //    existing relayed credential is refused first, naming that
-          //    row — a pre-existing row is never masked by a committed
-          //    platform/harness key — and a variable supplied by an
-          //    attached shared provider (#342) is refused naming the
-          //    provider. Both reads are non-gateway and inside the lock.
-          // 2. On a miss, the #334 platform check keeps its fail-closed
-          //    live read: when a platform provider is attached, an
-          //    unreadable profile list is a typed 502, never an accept.
-          //    The final source then comes from the same helper with the
-          //    live profiles and the channel reservation — committed table
-          //    ∪ live profile, the harness sentence winning inside it, and
-          //    the channel name refused last (validation's JUKEBOX_ prefix
-          //    already answers it at the boundary; defence in depth).
+          // 1. Relayed-row source only, with no gateway and no registry
+          //    read: a variable held by an existing relayed credential is
+          //    refused first, naming that row — a pre-existing row is never
+          //    masked by a committed platform/harness key or a shared
+          //    provider.
+          // 2. On a miss, the live sources (each fail-closed, inside the
+          //    lock, before randomUUID()/registerSecret()): the #334
+          //    platform check keeps its live profile read when a platform
+          //    provider is attached, and the #342 attached shared providers
+          //    are read LIVE-AWARE (the registry row's recorded envVar
+          //    unioned with the keys its live instance injects) so a key
+          //    the row does not name cannot slip past. The final source
+          //    comes from the same helper with the live profiles, the
+          //    live-aware shared providers and the channel reservation —
+          //    committed table ∪ live profile, the harness sentence winning
+          //    inside it, and the channel name refused last (validation's
+          //    JUKEBOX_ prefix already answers it at the boundary; defence
+          //    in depth). No platform provider and no attached provider →
+          //    neither read touches the gateway.
           // The row set and the catalog row are read once and reused; the
           // catalog row also feeds the profile template below.
           const platformProviderName = platformProviders[lookup.agent.harness];
           const harnessRow = await getHarness?.(lookup.agent.harness);
           const channelReserved = harnessRow !== undefined && isChatCatalogDeclared(harnessRow);
           const existingCredentials = await store.list(req.params.id);
-          const sharedProviders = (await listSharedProviderEnvVars?.(req.params.id)) ?? [];
           const rowTaken = takenEnvVars({
             harness: lookup.agent.harness,
             platformProviderName: '',
             liveProfiles: [],
             existingCredentials,
             channelReserved: false,
-            sharedProviders,
+            sharedProviders: [],
           });
           const rowConflict = rowTaken.get(fields.envVar);
           if (rowConflict !== undefined) {
@@ -399,15 +404,29 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
           }
-          // The rows and attached shared providers were judged above, so the
-          // final lookup carries only the platform and channel sources.
+          // #342 r3 — the attached shared providers' complete key sets,
+          // read in this second pass only (a registry read tells whether
+          // anything is attached; the instance→profile resolution runs only
+          // when it is). A read failure fails closed like the platform read.
+          let sharedProviders: readonly AttachedSharedProvider[] = [];
+          try {
+            sharedProviders = (await listSharedProviderEnvVars?.(req.params.id)) ?? [];
+          } catch (err) {
+            req.log.error(
+              { agentId: req.params.id, err },
+              'agent credential: shared provider env-var read failed',
+            );
+            return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
+          }
+          // The relayed rows were judged above; the final lookup carries the
+          // live platform, the live-aware shared providers and the channel.
           const taken = takenEnvVars({
             harness: lookup.agent.harness,
             platformProviderName,
             liveProfiles,
             existingCredentials: [],
             channelReserved,
-            sharedProviders: [],
+            sharedProviders,
           });
           const conflict = taken.get(fields.envVar);
           if (conflict !== undefined) {
