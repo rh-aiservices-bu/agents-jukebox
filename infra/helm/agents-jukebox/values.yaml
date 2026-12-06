@@ -102,6 +102,16 @@ console:
       secretName: "" # existing Secret in the release namespace; empty = public client (no client secret)
       secretKey: client-secret
     mountPath: /etc/agents-jukebox-auth
+    # #364 — delegated bearer authentication (M25). Both empty (the default)
+    # = off: every Authorization header is ignored and the API stays
+    # cookie-only, exactly as before. Both set = a trusted client may call a
+    # fixed, reviewed route allow-list on a signed-in user's behalf with a
+    # Keycloak access token whose ONLY audience is delegatedAudience
+    # (AUTH_DELEGATED_AUDIENCE) and whose `azp` is in delegatedClients
+    # (AUTH_DELEGATED_CLIENTS, comma-separated). Production names the allowed
+    # clients; the backend refuses to start when only one of the two is set.
+    delegatedAudience: "" # e.g. agents-jukebox-api
+    delegatedClients: "" # e.g. record-store-artie
   # Backend pino log level; redaction of cookie/authorization headers is
   # unconditional regardless of level (src/logging.ts).
   logLevel: info

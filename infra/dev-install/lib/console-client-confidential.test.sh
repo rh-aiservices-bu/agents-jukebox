@@ -12,7 +12,7 @@
 #    follows the rotated value;
 # 3. the failure path: a still-public web client dies with a clear message
 #    instead of a bare 404, before the secret endpoint is read;
-# 4. step_realm: all three template clients reconcile in place (no runtime
+# 4. step_realm: every template client reconciles in place (no runtime
 #    publicClient transform — the #285 regression pin), then — flag on
 #    only — the web client is looked up and its secret synced; the static
 #    pin keeps the public client public with the device grant and the web
@@ -348,6 +348,10 @@ run_step_realm_case() {
       printf 'client %s\n' "$(jq -r '.clientId' <<<"$1")" >>"$CASE/order.log"
       return 1
     }
+    # #364 — client-scope reconciliation is exercised by
+    # keycloak-client-scopes.test.sh; here it must not call the KMS stub.
+    # shellcheck disable=SC2329
+    _realm_reconcile_client_scope() { return 1; }
     # shellcheck disable=SC2329
     _realm_ensure_group() { return 1; }
     # shellcheck disable=SC2329
@@ -379,9 +383,10 @@ jq -c 'select(.clientId=="agents-jukebox-gateway")' "$CASE/clients.all" >"$CASE/
 jq -c '.clients[] | select(.clientId=="agents-jukebox-console")' "$REALM_TPL" >"$CASE/console.expected"
 jq -c '.clients[] | select(.clientId=="agents-jukebox-console-web")' "$REALM_TPL" >"$CASE/web.expected"
 jq -c '.clients[] | select(.clientId=="agents-jukebox-gateway")' "$REALM_TPL" >"$CASE/gw.expected"
+jq -r '.clients[].clientId | "client " + .' "$REALM_TPL" >"$CASE/order.expected"
+printf 'sync web-id\n' >>"$CASE/order.expected"
 if [ "$status" -eq 0 ] &&
-  printf 'client agents-jukebox-console\nclient agents-jukebox-console-web\nclient agents-jukebox-gateway\nsync web-id\n' |
-    cmp -s - "$CASE/order.log" &&
+  cmp -s "$CASE/order.expected" "$CASE/order.log" &&
   [ "${got_count:-0}" = "$want_count" ] &&
   cmp -s "$CASE/console.expected" "$CASE/console.actual" &&
   cmp -s "$CASE/web.expected" "$CASE/web.actual" &&
@@ -403,15 +408,15 @@ jq -c 'select(.clientId=="agents-jukebox-gateway")' "$CASE/clients.all" >"$CASE/
 jq -c '.clients[] | select(.clientId=="agents-jukebox-console")' "$REALM_TPL" >"$CASE/console.expected"
 jq -c '.clients[] | select(.clientId=="agents-jukebox-console-web")' "$REALM_TPL" >"$CASE/web.expected"
 jq -c '.clients[] | select(.clientId=="agents-jukebox-gateway")' "$REALM_TPL" >"$CASE/gw.expected"
+jq -r '.clients[].clientId | "client " + .' "$REALM_TPL" >"$CASE/order.expected"
 if [ "$status" -eq 0 ] &&
-  printf 'client agents-jukebox-console\nclient agents-jukebox-console-web\nclient agents-jukebox-gateway\n' |
-    cmp -s - "$CASE/order.log" &&
+  cmp -s "$CASE/order.expected" "$CASE/order.log" &&
   [ "${got_count:-0}" = "$want_count" ] &&
   cmp -s "$CASE/console.expected" "$CASE/console.actual" &&
   cmp -s "$CASE/web.expected" "$CASE/web.actual" &&
   cmp -s "$CASE/gw.expected" "$CASE/gw.actual" &&
   ! grep -q '^sync ' "$CASE/order.log"; then
-  ok "realm flag off: the three template clients reconcile byte-identically and no secret sync runs"
+  ok "realm flag off: every template client reconciles byte-identically and no secret sync runs"
 else
   bad "realm flag off misbehaved (status=$status, clients=${got_count:-0}/$want_count)"
 fi

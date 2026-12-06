@@ -60,6 +60,8 @@ check_aborts() {
 check_aborts "_realm_ensure_group" _realm_ensure_group "some-group"
 check_aborts "_realm_reconcile_client" _realm_reconcile_client '{"clientId":"agents-jukebox-console"}'
 check_aborts "_realm_reconcile_mapper" _realm_reconcile_mapper "some-client-id" '{"name":"some-mapper"}'
+check_aborts "_realm_reconcile_client_scope" _realm_reconcile_client_scope '{"name":"agents-jukebox-api-audience"}'
+check_aborts "_realm_reconcile_client_scope_mapper" _realm_reconcile_client_scope_mapper "some-scope-id" '{"name":"some-mapper"}'
 
 # _realm_ensure_test_user has its own pre-existing, unrelated-to-B4 guard
 # ("group agents-jukebox-admins missing; run the groups reconcile first")

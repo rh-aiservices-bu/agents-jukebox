@@ -1038,8 +1038,9 @@ is a fixed dev-install constant, not a params/env knob.
 
 ### 4. Realm — `realm`
 
-`install.sh realm` reconciles the Keycloak realm, all three clients, their
-mappers, the two groups and the optional test user against
+`install.sh realm` reconciles the Keycloak realm, the client scopes, all
+five clients, their mappers, the two groups and the optional test user
+against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
 `partialImport`, which regenerates client UUIDs and secrets on every
@@ -1703,6 +1704,8 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
 | `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
 | `console.auth.mountPath` | Where the console mounts the auth Secret(s), default `/etc/agents-jukebox-auth` |
+| `console.auth.delegatedAudience` | `AUTH_DELEGATED_AUDIENCE` (#364): the ONE audience a delegated bearer token must carry, e.g. `agents-jukebox-api`. Empty = the bearer path is off. Must be set together with `delegatedClients`: the chart fails the render on a lone key and the backend refuses to start |
+| `console.auth.delegatedClients` | `AUTH_DELEGATED_CLIENTS` (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf, e.g. `record-store-artie`. Empty = off; each approved client is a deliberate configuration change (`keycloak-configuration.md` § Delegated API clients) |
 | `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
 
 **Public vs confidential client.** Public is the default: no Secret,

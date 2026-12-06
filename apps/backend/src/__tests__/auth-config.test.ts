@@ -142,4 +142,33 @@ describe('loadAuthConfig', () => {
       expect(String((err as Error).message)).not.toContain('leaked-secret-value');
     }
   });
+
+  // #364 — the delegated bearer pair: both set (on) or both absent (off),
+  // never one alone.
+  it('loads the delegated pair when both settings are set', async () => {
+    const env = await baseEnv({
+      AUTH_DELEGATED_AUDIENCE: 'agents-jukebox-api',
+      AUTH_DELEGATED_CLIENTS: ' record-store-artie, other-client ,record-store-artie ',
+    });
+    const config = loadAuthConfig(env);
+    expect(config.delegatedAudience).toBe('agents-jukebox-api');
+    expect(config.delegatedClients).toEqual(['record-store-artie', 'other-client']);
+  });
+
+  it('both settings absent leaves the bearer path off', async () => {
+    const env = await baseEnv();
+    const config = loadAuthConfig(env);
+    expect(config).not.toHaveProperty('delegatedAudience');
+    expect(config).not.toHaveProperty('delegatedClients');
+  });
+
+  it('rejects a lone delegated setting at startup', async () => {
+    for (const overrides of [
+      { AUTH_DELEGATED_AUDIENCE: 'agents-jukebox-api' },
+      { AUTH_DELEGATED_CLIENTS: 'record-store-artie' },
+    ]) {
+      const env = await baseEnv(overrides);
+      expect(() => loadAuthConfig(env), JSON.stringify(overrides)).toThrow(/AUTH_DELEGATED/);
+    }
+  });
 });

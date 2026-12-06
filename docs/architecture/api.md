@@ -1,8 +1,49 @@
 # Console API — agents
 
+## Authentication
+
+Every route below requires the browser session cookie described in
+[`overview.md`](overview.md#console-authentication) — except the six public
+routes listed there and the delegated-bearer routes below. A denied request
+answers 401 `unauthenticated` before any handler runs.
+
+**Delegated bearer (#364, M25).** When the console is configured with both
+`AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` (chart
+`console.auth.delegatedAudience` / `.delegatedClients`), a trusted client
+may call these routes with `Authorization: Bearer <Keycloak access token>`
+on behalf of the token's user:
+
+| Route | What the caller can do |
+|---|---|
+| `GET /api/agents` | list the agents the subject owns or is shared with |
+| `GET /api/agents/:id` | read one such agent |
+| `POST /api/agents/:id/start` | start one such agent |
+
+Nothing else is delegable, and the list is a reviewed code change
+(`BEARER_API_ROUTES` in `auth/plugin.ts`); #367 adds the provisioning and
+setup entries. The token is accepted only when ALL hold: the signature
+verifies against the realm JWKS; `iss` equals `AUTH_ISSUER`; the
+normalized `aud` is EXACTLY one entry equal to `AUTH_DELEGATED_AUDIENCE`
+(a bare string and a one-element array are the same claim shape; any extra
+audience — the fallback login token's `account` — is refused); `azp` is one
+of `AUTH_DELEGATED_CLIENTS`; and it is not expired (30 s clock skew
+allowed). The subject is `sub`; `groups` are full Keycloak paths and
+authorize exactly as a session cookie's groups do. A delegated caller is
+**never** an administrator, whatever groups its token carries, so the admin
+branch of `GET /api/agents` and the non-owner-admin role are unreachable
+for it. An invalid token answers 401 `unauthenticated`; a valid token on
+any other route answers 403 `route_not_delegable` — a path that matches no
+route is that same 403, never a 404, and an encoded path the router would
+otherwise match is refused too. A bearer request carries no ambient
+credential, so the Origin rule does not apply to it; when a request carries
+both the session cookie and an `Authorization` header, the bearer token
+wins and the cookie is ignored. With the two settings unset the bearer path
+is off: every `Authorization` header is ignored, exactly as before.
+
 ## Conventions
 
-Every route below requires the session cookie (401 `unauthenticated` when
+Every route below requires the session cookie unless [§ Authentication](#authentication)
+grants it a delegated bearer path (401 `unauthenticated` when
 absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
@@ -47,6 +88,12 @@ anything else, in this order:
 | shared by a `user` share on `sub` or a `group` share equal to one session group's **full path** (#196), not admin | ok, role `shared` | **403 `agent_owner_required`** |
 | stranger (none of the above) | **404 `agent_not_found`** | **404 `agent_not_found`** |
 | unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
+
+**Delegated bearer callers are never administrators** (§
+[Authentication](#authentication)): the `admin` rows above never apply to
+them, whatever groups their token carries — their caller is resolved with
+`admin: false`, so the admin-only `owner` filter and the non-owner-admin
+role are unreachable.
 
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,

@@ -272,6 +272,18 @@ spec:
             - name: AUTH_CLIENT_SECRET_PATH
               value: {{ .Values.console.auth.mountPath }}/client-secret
             {{- end }}
+            # #364 — delegated bearer authentication (M25): off when both are
+            # empty; the render fails when only one is set (the backend
+            # refuses to start on that pair too).
+            {{- if or .Values.console.auth.delegatedAudience .Values.console.auth.delegatedClients }}
+            {{- if not (and .Values.console.auth.delegatedAudience .Values.console.auth.delegatedClients) }}
+            {{- fail "console.auth.delegatedAudience and console.auth.delegatedClients must be set together or both left empty (#364)" }}
+            {{- end }}
+            - name: AUTH_DELEGATED_AUDIENCE
+              value: {{ .Values.console.auth.delegatedAudience | quote }}
+            - name: AUTH_DELEGATED_CLIENTS
+              value: {{ .Values.console.auth.delegatedClients | quote }}
+            {{- end }}
             - name: LOG_LEVEL
               value: {{ .Values.console.logLevel | quote }}
             # Database (issue #73): the target as a non-secret value, the

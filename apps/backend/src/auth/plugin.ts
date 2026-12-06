@@ -3,10 +3,16 @@ import fastifyJwt from '@fastify/jwt';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import fp from 'fastify-plugin';
 import type { AuthConfig } from './config.js';
-import type { OidcClient } from './oidc.js';
+import type { DelegatedClaims, OidcClient } from './oidc.js';
 import { isSameOrigin } from './origin.js';
 import { registerAuthRoutes } from './routes.js';
-import { isAdmin, SESSION_AUDIENCE, SESSION_COOKIE, SESSION_ISSUER } from './session.js';
+import {
+  isAdmin,
+  SESSION_AUDIENCE,
+  SESSION_COOKIE,
+  SESSION_ISSUER,
+  type SessionClaims,
+} from './session.js';
 import type { AuthStores } from './stores.js';
 import type { TicketStore } from './tickets.js';
 
@@ -26,6 +32,36 @@ export const PUBLIC_API_ROUTES: ReadonlySet<string> = new Set([
   '/api/auth/callback',
   '/api/auth/logout',
 ]);
+
+/** #364 — the only routes a delegated bearer caller may reach, keyed
+ *  `"METHOD <matched route pattern>"`. A reviewed code change is the only
+ *  way a route becomes delegable; #367 (25.4) adds its own
+ *  provisioning/setup entries (`POST /api/agents/from-offering`,
+ *  `GET /api/agents/:id/setup`) with its diff. Bearer callers are also never
+ *  administrators — see `isAdmin` in `session.ts`. */
+export const BEARER_API_ROUTES: Readonly<Record<string, true>> = {
+  'GET /api/agents': true,
+  'GET /api/agents/:id': true,
+  'POST /api/agents/:id/start': true,
+};
+
+/** Parses `Authorization: Bearer …`. `present` distinguishes "no bearer
+ *  scheme" (the cookie path is unchanged) from a bearer request whose token
+ *  is empty (which fails verification and answers 401). */
+function readBearerHeader(header: string | string[] | undefined): {
+  present: boolean;
+  token: string;
+} {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value !== 'string') {
+    return { present: false, token: '' };
+  }
+  const match = /^\s*Bearer(?:\s+(.*))?$/i.exec(value);
+  if (match === null) {
+    return { present: false, token: '' };
+  }
+  return { present: true, token: (match[1] ?? '').trim() };
+}
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -171,6 +207,84 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       PUBLIC_API_ROUTES.has(routeUrl) &&
       rawPath === routeUrl &&
       decodedPath === routeUrl;
+
+    // #364 — the delegated bearer path. On when both settings are
+    // configured; a request carrying `Authorization: Bearer …` is then a
+    // bearer request and the cookie is ignored. It has no ambient
+    // credential, so the Origin rule below never applies to it. Load-bearing
+    // order (reviewed in R4): verify first (401), then the allow-list on the
+    // SAME three-path resolution the rest of this hook uses — the matched
+    // route pattern must be keyed in `BEARER_API_ROUTES` and the raw and
+    // decoded paths must be identical, so an encoded path the router still
+    // matches (`/%61pi/agents`) or a 404 (no matched route) is refused 403.
+    // A public route keeps its public behaviour whatever the header says
+    // (round 1): the bearer branch is skipped, never a 401/403 for a header
+    // the route does not consume.
+    const bearerConfigured =
+      deps?.config.delegatedAudience !== undefined && deps.config.delegatedClients !== undefined;
+    const bearer = bearerConfigured
+      ? readBearerHeader(request.headers.authorization)
+      : { present: false, token: '' };
+    if (bearer.present && deps !== undefined && !isPublic) {
+      let claims: DelegatedClaims;
+      try {
+        claims = await deps.oidc.verifyDelegatedToken(bearer.token);
+      } catch {
+        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
+        return;
+      }
+      const delegable =
+        routeUrl !== undefined &&
+        rawPath === decodedPath &&
+        BEARER_API_ROUTES[`${request.method} ${routeUrl}`] === true;
+      if (!delegable) {
+        reply.code(403).send({
+          error: {
+            code: 'route_not_delegable',
+            message: 'this route is not available to delegated callers',
+          },
+        });
+        return;
+      }
+      try {
+        await deps.stores.upsertUser({
+          sub: claims.sub,
+          username: claims.username,
+          email: claims.email,
+          groups: claims.groups,
+        });
+      } catch (err) {
+        request.log.error({ err }, 'failed to upsert delegated user');
+        reply.code(500).send({ error: { code: 'internal', message: 'internal error' } });
+        return;
+      }
+      // The principal mirrors a session user, minus ambient authority: `via`
+      // marks the caller as delegated, and `isAdmin` reads it as never-admin.
+      const principal: SessionClaims & { exp: number; iat: number } = {
+        sub: claims.sub,
+        username: claims.username,
+        groups: claims.groups,
+        exp: claims.exp,
+        iat: claims.iat,
+        via: claims.client,
+      };
+      if (claims.email !== undefined) {
+        principal.email = claims.email;
+      }
+      request.user = principal;
+      // #194/#364 — one child logger per request, carrying the delegated
+      // actor and the calling client, so every handler/audit/completion line
+      // names both.
+      const child = request.log.child({
+        actor: claims.sub,
+        actorName: claims.username,
+        admin: false,
+        via: claims.client,
+      });
+      request.log = child;
+      reply.log = child;
+      return;
+    }
 
     if (!isPublic) {
       if (!deps) {

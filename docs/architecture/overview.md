@@ -515,7 +515,9 @@ line is a bug (#275), not a sanctioned exception:
 actor rides the auth gate's child-logger binding (§ Console authentication
 below): every line a
 handler writes — and Fastify's own completion line — carries `actor` (the
-Keycloak `sub`), `actorName` (the session username) and `admin`. A refusal
+Keycloak `sub`), `actorName` (the session username) and `admin`; a
+delegated bearer request adds `via` (the calling client's `azp`, #364) and
+always binds `admin: false`. A refusal
 that committed nothing emits nothing: its answer and its existing warn/error
 lines stand.
 A **committed** mutation whose live half failed still audits — the durable
@@ -642,6 +644,17 @@ amendment; realm setup in
   actorName, admin }` (#194, § Audit logging), so every handler line and
   Fastify's own completion lines name the acting user; public routes carry
   no actor.
+  With `AUTH_DELEGATED_AUDIENCE` + `AUTH_DELEGATED_CLIENTS` set, a second,
+  separate verification path accepts `Authorization: Bearer` on a fixed,
+  reviewed route allow-list (`BEARER_API_ROUTES`): the token is verified
+  against the realm JWKS with the exact Jukebox audience and an `azp`
+  allow-list, the `users` row is upserted, and the request principal is the
+  token's `sub` with `admin: false` — a delegated caller is never an
+  administrator and the cookie is ignored when both credentials are
+  present. The Origin rule does not apply to a bearer request (no ambient
+  credential); off-list routes answer 403 `route_not_delegable` and an
+  invalid token 401. With the settings unset the header is ignored exactly
+  as before (`api.md` § Authentication).
 - **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
   `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
   `auth/tickets.ts`), so a mint on any replica is consumed on any other and

@@ -109,6 +109,26 @@
           "description": "The proxy container's resource requests/limits. Size it for `maxInflight x bodyLimitBytes` buffered bytes plus one upstream socket per slot."
         }
       }
+    },
+    "console": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "auth": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "properties": {
+            "delegatedAudience": {
+              "type": "string",
+              "description": "AUTH_DELEGATED_AUDIENCE (#364): the ONE audience a delegated bearer token must carry (e.g. agents-jukebox-api). Empty (with delegatedClients) = the bearer path is off. Must be set together with delegatedClients; the chart fails the render on a lone setting and the backend refuses to start."
+            },
+            "delegatedClients": {
+              "type": "string",
+              "description": "AUTH_DELEGATED_CLIENTS (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf (e.g. record-store-artie). Empty = off; must be set together with delegatedAudience."
+            }
+          }
+        }
+      }
     }
   }
 }

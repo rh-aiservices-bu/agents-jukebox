@@ -8,6 +8,25 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- feat(auth): delegated bearer authentication (#364, M25) — a trusted
+  client (the realm's `record-store-artie` test client; #370's reference
+  client is the first real one) may call a fixed, reviewed route list
+  (`GET /api/agents`, `GET /api/agents/:id`, `POST /api/agents/:id/start`)
+  with a Keycloak access token on a signed-in user's behalf. The token must
+  verify against the realm JWKS with the configured issuer, carry EXACTLY
+  the `agents-jukebox-api` audience (the fallback login token's extra
+  `account` audience is refused), name an allowed `azp`, and be unexpired;
+  the subject is `sub`, the `users` row is upserted, every audit line
+  carries the calling client as `via`, and a delegated caller is never an
+  administrator even with the admin group. Off-list routes answer 403
+  `route_not_delegable`; cookie callers are unchanged and the bearer path
+  is off unless `AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` are
+  both set. The realm template and `install.sh realm` gain the two
+  delegated clients and the audience client scope (reconciled per resource
+  before the clients), with the chart values and docs updated.
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host
