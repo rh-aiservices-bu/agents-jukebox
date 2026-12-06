@@ -430,6 +430,7 @@ describe('DELETE /api/agents/:id/approved-rules/:host/:port', () => {
         harness: null,
         hosts: ['*.bad'],
         envVar: 'BAD_TOKEN',
+        platformEnvConflicts: [],
       },
     ];
     const { store, app, agentA } = await setup({ sharedRegistry: registry });
@@ -543,6 +544,7 @@ describe('DELETE /api/agents/:id/approved-rules/:host/:port', () => {
           harness: null,
           hosts: ['*.bad'],
           envVar: 'BAD_TOKEN',
+          platformEnvConflicts: [],
         },
       ];
       const { store, app, agentA } = await setup({ sharedRegistry: registry, logStream: stream });

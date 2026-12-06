@@ -1549,8 +1549,25 @@ deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
 before this guard is not auto-detected at runtime: its turn fails with the
 model provider's `403 ... Credential is not authorized for this request
 endpoint`, and the remedy is delete + recreate with a name the harness does
-not consume — there is no typed runtime path for that row. Shared
-providers remain #342.
+not consume — there is no typed runtime path for that row.
+
+Shared providers (#342): an admin-registered shared provider also
+attaches its own env-var NAME at the sandbox create, so the same
+collision class exists outside the relay. The attachment is refused
+before anything is stored: `PUT /api/agents/:id/shared-providers`
+answers `400 shared_provider_env_var_conflict` when a candidate's
+`envVar` is already taken on the agent — the agent harness's committed
+platform/consumed keys, the session channel's reserved variable, an
+existing relayed credential's variable, or another candidate in the same
+set — naming the provider, the variable and the non-secret source.
+Registration is not refused: the admin list and the registration
+response carry a computed `platformEnvConflicts` (the harnesses whose
+committed tables contain the variable), and the registration modal shows
+the warning inline. A provider registered for, say, ccbox's
+`ANTHROPIC_AUTH_TOKEN` is therefore legal metadata — it simply cannot be
+attached to a ccbox agent. A pre-existing colliding attachment is not
+migrated: its next create/recreate answers the runtime's `502
+credential_env_var_conflict` with the delete-and-recreate remedy below.
 
 Residual: the console cannot read a live provider instance's credential
 env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
@@ -1563,7 +1580,8 @@ delete-and-recreate remedy, never the opaque `agent_runtime_failed`; the
 gateway's own text stays in the request log. Re-create the platform
 provider (§ 4b) when it lags a profile rename, then delete and re-create
 the relayed credential with a different env-var name. Shared providers
-are out of this guard's scope (#342).
+are covered by the attachment guard above (#342); a pre-existing
+colliding attachment reaches the same runtime 502.
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the

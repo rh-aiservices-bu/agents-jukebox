@@ -13,7 +13,12 @@ import type {
   SharedVolumeSummary,
   SharedVolumeWithUsage,
 } from '@agents-jukebox/shared';
-import { AGENT_ID_PATTERN, agentSandboxName, HARNESS_NAMES } from '@agents-jukebox/shared';
+import {
+  AGENT_ID_PATTERN,
+  agentSandboxName,
+  HARNESS_NAMES,
+  platformEnvConflicts,
+} from '@agents-jukebox/shared';
 import { vi } from 'vitest';
 import type { AuthContextValue } from '../contexts/AuthContext';
 import type { StubReply } from './api';
@@ -183,12 +188,16 @@ export function makeNetworkRequest(over: Partial<NetworkRequest> = {}): NetworkR
 // #92 — one registered shared provider for the Administration/attach tests:
 // metadata only (invariant 3) — no `value`-shaped field may appear here.
 export function makeSharedProvider(over: Partial<SharedProvider> = {}): SharedProvider {
+  const envVar = over.envVar ?? 'ANTHROPIC_AUTH_TOKEN';
   return {
     providerName: 'm8-ccbox-claude-maas',
     displayName: 'Claude (MaaS)',
     harness: 'ccbox',
     hosts: ['maas.example.com'],
-    envVar: 'ANTHROPIC_AUTH_TOKEN',
+    envVar,
+    // #342 — derived from the committed platform tables, like the backend;
+    // an explicit override wins (a test forcing the warning off).
+    platformEnvConflicts: platformEnvConflicts(envVar),
     createdBy: 'admin-1',
     createdAt: '2026-11-06T00:00:00.000Z',
     ...over,

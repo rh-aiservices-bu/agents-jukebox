@@ -176,3 +176,17 @@ export function deriveSharedProviderHosts(store: {
       .listAttachedSharedProviders(agentId)
       .then((rows) => rows.flatMap((provider) => provider.hosts));
 }
+
+/** #342 — the attached shared providers' env-var NAMES for one agent,
+ *  through the same store the attachment routes write (the
+ *  `deriveSharedProviderHosts` shape): the credential create guard's new
+ *  `attached shared providers` source. The summary rows already carry
+ *  exactly the `providerName + envVar` shape the dep type wants — names
+ *  only, never a value (invariant 3). */
+export function deriveSharedProviderEnvVars(store: {
+  listAttachedSharedProviders(
+    agentId: string,
+  ): Promise<Array<{ providerName: string; envVar: string }>>;
+}): (agentId: string) => Promise<readonly { providerName: string; envVar: string }[]> {
+  return (agentId: string) => store.listAttachedSharedProviders(agentId);
+}

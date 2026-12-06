@@ -34,7 +34,11 @@ export interface TakenEnvVarsInput {
   platformProviderName: string;
   /** gateway.listPlatformProfiles(); [] when no platform provider is attached. */
   liveProfiles: readonly ProfileLive[];
-  /** Shared providers attached to the agent (#342); [] until that source lands. */
+  /** Shared providers attached to the agent (#342): each supplies exactly
+   *  its `envVar`. The credential create reads them from the registry
+   *  store; the shared-provider attachment guard passes `[]` (its
+   *  candidate set replaces every attachment) and compares the candidates
+   *  pairwise. */
   sharedProviders: readonly AttachedSharedProvider[];
   /** store.list(agentId) rows (name + envVar only). */
   existingCredentials: readonly { readonly name: string; readonly envVar: string }[];

@@ -61,14 +61,16 @@ describe('SharedProviderSummary wire shape (invariant 3)', () => {
     harness: 'ccbox',
     hosts: ['maas.example.com'],
     envVar: 'ANTHROPIC_AUTH_TOKEN',
+    platformEnvConflicts: ['ccbox'],
   };
 
-  it('carries exactly the providerName/displayName/harness/hosts/envVar keys', () => {
+  it('carries exactly the providerName/displayName/harness/hosts/envVar/platformEnvConflicts keys', () => {
     expect(Object.keys(summary).sort()).toEqual([
       'displayName',
       'envVar',
       'harness',
       'hosts',
+      'platformEnvConflicts',
       'providerName',
     ]);
   });

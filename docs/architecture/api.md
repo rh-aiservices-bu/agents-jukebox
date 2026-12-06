@@ -1173,8 +1173,10 @@ sources below still refuse.
 One composed check treats every variable already taken on the agent as
 refused: the harness's platform/consumed variables above, the session
 channel's reserved variable (a catalog row declaring `chat`; the
-validation-time `JUKEBOX_` prefix already answers it), and any other
-relayed credential's variable. A second credential reusing a taken
+validation-time `JUKEBOX_` prefix already answers it), any other
+relayed credential's variable, and each attached shared provider's
+`envVar` (#342 — a provider supplies exactly that one variable). A second
+credential reusing a taken
 variable answers the same `400 credential_env_var_conflict` — naming the
 variable and, for a credential collision, the existing credential's name,
 never a value — before any write (#343). A pre-existing row wins over a
@@ -1210,9 +1212,11 @@ ceiling no longer admits attaches without its provider, with a warn
 The create runs the guard in two lookups over one composition, all inside
 the per-agent lock and before `randomUUID`, `registerSecret` and the row
 insert; a refused request writes nothing and registers no secret. Row
-sources come first, with no gateway read: a variable held by an existing
-relayed credential is refused naming that credential. On a miss the #334
-platform check keeps its fail-closed live read: when a platform provider
+and attached-shared-provider sources come first, with no gateway read: a
+variable held by an existing
+relayed credential is refused naming that credential, and one held by an
+attached shared provider is refused naming the provider (#342). On a miss
+the #334 platform check keeps its fail-closed live read: when a platform provider
 is attached, the create reads the platform profiles once (after the
 ceiling and hosts refusals) and refuses a variable taken by the committed
 `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` table or the matching live
@@ -1252,8 +1256,9 @@ registered); 502 `credential_env_check_unavailable` (the agent harness's
 platform profile could not be read before any row, secret registration or
 provider — fail-closed, retry); 400 `credential_env_var_conflict`
 (the `envVar` is already supplied by the agent harness's platform
-provider, is consumed by the harness's own auth path — #394 —, or is
-already taken by another credential of the agent — #343 —; the body names
+provider, is consumed by the harness's own auth path — #394 —, is
+already taken by another credential of the agent — #343 —, or is
+supplied by an attached shared provider — #342; the body names
 the variable and, for a provider or credential collision, the provider or
 the existing credential's name, never a value; checked after the
 ceiling/hosts refusals and before the name/limit insert checks); 502
@@ -1340,8 +1345,11 @@ false })` — the config-read matrix.
 Success: 200 `AgentSharedProvidersResponse`
 (`packages/shared/src/shared-registry.ts`): `attached` — the agent's
 attached shared providers as `SharedProviderSummary[]` (`providerName`,
-`displayName`, `harness` (null = any harness), `hosts`, `envVar` — names
-and hostnames only, never a value); `available` — registered ∧
+`displayName`, `harness` (null = any harness), `hosts` and `envVar` —
+names and hostnames only, never a value — plus the computed
+`platformEnvConflicts`, the harnesses whose platform or harness-consumed
+credential env table contains `envVar`, #342; never stored); `available` —
+registered ∧
 harness-compatible ∧ not already attached, so an attach picker never
 lists an attached row. Both ordered by provider name and capped at
 `SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 — the registry listings' hard
@@ -1363,8 +1371,18 @@ detaches everything.
 
 Every name must be registered (400 `shared_provider_not_registered`) and
 harness-compatible — a row with a non-null `harness` must equal the
-agent's harness (400 `shared_provider_harness_mismatch`). The candidate
-set then runs through the composer's rule budget: if the composed
+agent's harness (400 `shared_provider_harness_mismatch`). A candidate
+whose `envVar` is already taken on the agent is refused (400
+`shared_provider_env_var_conflict`, the message naming the provider, the
+variable and the non-secret source): a platform or harness-consumed key
+of the agent's harness, the session channel's reserved variable on a
+chat-declared harness, an existing relayed credential's variable, or
+another candidate in the same set (every attached provider supplies
+exactly its own `envVar`; the replace-set is what attaches, so the
+current attachments are not a source). The check runs after the
+harness-compatibility check and before the rule-budget guard; nothing is
+stored and `config_version` does not move on a refusal (#342). The
+candidate set then runs through the composer's rule budget: if the composed
 network policy would exceed its 512 rules, the write is refused (409
 `shared_provider_rule_budget_exceeded`) with the stored set unchanged —
 detach providers or remove typed hosts to fit. The write is
@@ -1392,7 +1410,8 @@ available, so the UI re-renders from the response.
 Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
 403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
 `invalid_shared_providers` / `shared_provider_not_registered` /
-`shared_provider_harness_mismatch`; 409
+`shared_provider_harness_mismatch` / `shared_provider_env_var_conflict`;
+409
 `shared_provider_rule_budget_exceeded`; 500.
 
 ### `GET /api/shared-volumes` (#92)
@@ -1786,6 +1805,10 @@ the platform profile its hosts and envVar are validated against),
 `displayName` (presentation
 only, unique), `harness` (null = any harness), `hosts` (exact lowercase
 hostnames), `envVar` (the credential env-var NAME — never a value),
+`platformEnvConflicts` (computed, never stored: the harnesses whose
+platform or harness-consumed credential env table contains `envVar`; a
+non-empty list is the registration warning — an agent of that harness
+cannot attach the provider, #342),
 `createdBy` (the registering admin's Keycloak sub) and `createdAt` (ISO).
 Display-name order, at most `SHARED_REGISTRY_LIST_MAX` = 100 rows (#209 —
 the registry listings' hard cap, no pagination).
@@ -1844,14 +1867,21 @@ must be an endpoint host of that profile on port 443 and `envVar` must
 be one of its credential env vars (400 `invalid_shared_provider`) — an
 admin can only publish exposure the gateway actually grants.
 `createdBy` records the caller's Keycloak sub;
-log lines carry the provider name only (invariant 3).
+log lines carry the provider name only (invariant 3). The response's
+`platformEnvConflicts` is computed from the committed
+`HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` tables (`platformEnvConflicts`
+in `packages/shared/src/harness-credentials.ts`, #342): a non-empty list
+is a WARNING that agents of those harnesses cannot attach the provider —
+registration is never refused for it (the attachment is what is refused,
+see `PUT /api/agents/:id/shared-providers`).
 
 Registration validates the profile's endpoints only; it cannot see the
 gateway's L4/L7 credential admission, so a registered provider can
 still be refused at an agent start (`502 credential_rule_l4_only`, see
 `PUT /api/agents/:id/shared-providers`).
 
-Success: 201 the created `SharedProvider`.
+Success: 201 the created `SharedProvider` (with the computed
+`platformEnvConflicts` warning list).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_shared_provider` (the parser's bounds); 400

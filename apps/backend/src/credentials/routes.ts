@@ -108,6 +108,13 @@ export interface CredentialRouteDeps {
   // composition (DB-free test apps). Production wires it from the
   // shared-env ConfigMap read at boot.
   endpointPathFor?: (harness: Harness) => string;
+  // #342 (M30 30.3) — the shared providers attached to the agent
+  // (`providerName` + env-var NAME only): the guard's newest source, since
+  // an attached provider's variable is as taken as a platform key. Optional
+  // like `endpointPathFor`: absent = no shared-provider source, so DB-free
+  // test apps keep their behavior. Production wires it from the shared
+  // registry store (`deriveSharedProviderEnvVars`, app.ts).
+  listSharedProviderEnvVars?: (agentId: string) => Promise<readonly AttachedSharedProvider[]>;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -218,6 +225,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     credentialMaxPerAgent,
     platformProviders,
     endpointPathFor,
+    listSharedProviderEnvVars,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
   // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
@@ -349,8 +357,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           // 1. Row sources only, with no gateway read: a variable held by an
           //    existing relayed credential is refused first, naming that
           //    row — a pre-existing row is never masked by a committed
-          //    platform/harness key. (`sharedProviders` is #342's input and
-          //    stays empty until that source is wired.)
+          //    platform/harness key — and a variable supplied by an
+          //    attached shared provider (#342) is refused naming the
+          //    provider. Both reads are non-gateway and inside the lock.
           // 2. On a miss, the #334 platform check keeps its fail-closed
           //    live read: when a platform provider is attached, an
           //    unreadable profile list is a typed 502, never an accept.
@@ -365,7 +374,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           const harnessRow = await getHarness?.(lookup.agent.harness);
           const channelReserved = harnessRow !== undefined && isChatCatalogDeclared(harnessRow);
           const existingCredentials = await store.list(req.params.id);
-          const sharedProviders: readonly AttachedSharedProvider[] = [];
+          const sharedProviders = (await listSharedProviderEnvVars?.(req.params.id)) ?? [];
           const rowTaken = takenEnvVars({
             harness: lookup.agent.harness,
             platformProviderName: '',
@@ -390,8 +399,8 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
           }
-          // The rows were judged above, so the final lookup carries only the
-          // platform and channel sources.
+          // The rows and attached shared providers were judged above, so the
+          // final lookup carries only the platform and channel sources.
           const taken = takenEnvVars({
             harness: lookup.agent.harness,
             platformProviderName,

@@ -58,6 +58,10 @@ import {
 } from './helpers/credentials.js';
 import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import {
+  createMemorySharedRegistryStore,
+  type MemorySharedRegistryStore,
+} from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -140,6 +144,9 @@ async function setup(opts?: {
   // #334 — the configured platform provider per harness; absent = the
   // routes' DEFAULT_PROVIDERS default (a stock deployment).
   platformProviders?: Record<Harness, string>;
+  // #342 — the shared registry the attached-shared-provider guard source
+  // reads; absent = no shared-provider source (existing tests unchanged).
+  sharedRegistry?: MemorySharedRegistryStore;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -173,6 +180,7 @@ async function setup(opts?: {
         endpointPathFor: opts?.endpointPathFor,
       },
       harnessStore,
+      sharedRegistry: opts?.sharedRegistry,
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
@@ -1096,6 +1104,44 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
     });
     expect(again.statusCode).toBe(201);
     expect(again.json().envVar).toBe('OPENAI_API_KEY');
+  });
+
+  // #342 (M30 30.3) — the shared-provider source, wired through
+  // `agents.sharedRegistry` -> `deriveSharedProviderEnvVars`: an attached
+  // provider's variable is as taken as an existing row's, and the refusal
+  // happens in the row-only pass (no gateway call).
+  it('an attached shared provider makes its env var taken, with no gateway call', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const shared = await setup({ sharedRegistry: registry });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'shared-maas',
+        displayName: 'Shared MaaS',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SHARED_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(shared.agentA.id, ['shared-maas']);
+      const res = await withSession(
+        shared.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(shared.agentA),
+        payload: { ...VALID_BODY, envVar: 'SHARED_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'SHARED_KEY is already provided by the shared provider shared-maas; choose a different environment variable name',
+      );
+      // The row/shared-provider pass precedes every gateway call.
+      expect(shared.gateway.calls).toEqual([]);
+      expect(await shared.credStore.list(shared.agentA.id)).toEqual([]);
+    } finally {
+      await shared.app.close();
+    }
   });
 });
 

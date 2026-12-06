@@ -42,10 +42,11 @@ import {
 } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
-import { deriveCredentialHosts } from './credentials/store.js';
+import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import {
+  deriveSharedProviderEnvVars,
   deriveSharedProviderHosts,
   type NetworkCeilingProvider,
   resolveCeiling,
@@ -491,6 +492,13 @@ export async function registerRoutes(
       options.agents.credentials === undefined
         ? undefined
         : deriveCredentialHosts(options.agents.credentials.store);
+    // #342 — the credential env-var NAMES for the shared-provider attachment
+    // guard, through the ONE derivation (credentials/store.ts) so the guard
+    // reads the store the relay routes write.
+    const listCredentialEnvVars =
+      options.agents.credentials === undefined
+        ? undefined
+        : deriveCredentialEnvVars(options.agents.credentials.store);
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
@@ -517,6 +525,11 @@ export async function registerRoutes(
       // #177 — the credential hosts' producer (the report's source
       // 'credential'); absent when the credential block is not wired.
       listCredentialHosts,
+      // #342 — the attachment guard's credential and platform sources
+      // (names only). `DEFAULT_PROVIDERS` is the stock config.providers
+      // default (#334's credential block uses the same fallback).
+      listCredentialEnvVars,
+      platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
       // #224 — the delete sequence's provider-name load (#176 consumes it);
       // absent = no read (pre-#224 behavior).
       listCredentialProviderNames: options.agents.listCredentialProviderNames,
@@ -610,6 +623,13 @@ export async function registerRoutes(
     const agents = options.agents;
     const credentials = agents.credentials;
     const harnessStore = agents.harnessStore;
+    // #342 — the credential guard's attached-shared-provider source, through
+    // the ONE derivation (policy/network-ceiling.ts) so the guard reads the
+    // registry the attachment routes write.
+    const listSharedProviderEnvVars =
+      agents.sharedRegistry === undefined
+        ? undefined
+        : deriveSharedProviderEnvVars(agents.sharedRegistry);
     if (credentials === undefined) {
       return;
     }
@@ -638,6 +658,9 @@ export async function registerRoutes(
       // #302 — the relayed-credential endpoint path (ccbox `/maas/v1/**`
       // on a proxy-enabled deployment, `/v1/**` otherwise).
       endpointPathFor: credentials.endpointPathFor,
+      // #342 — the agent's attached shared providers (name + env-var NAME),
+      // the create guard's shared-provider source.
+      listSharedProviderEnvVars,
     });
   }
 

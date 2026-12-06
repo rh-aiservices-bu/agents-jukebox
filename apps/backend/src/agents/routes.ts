@@ -18,6 +18,7 @@ import type {
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
+  Harness,
   HarnessCatalogEntry,
   SharedVolumeSummary,
   TermTicketResponse,
@@ -32,6 +33,7 @@ import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/in
 import { appPath as appPathFor } from '../apps/prefix.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
+import { type TakenEnvVarSource, takenEnvVars } from '../credentials/taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
@@ -164,6 +166,20 @@ export interface AgentRouteDeps {
   // Production always wires it (app.ts derives it through
   // `deriveCredentialHosts`).
   listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #342 (M30 30.3) — the agent's relayed credentials (name + env-var NAME
+  // only): the shared-provider attachment guard refuses a candidate whose
+  // variable an existing credential already uses. Optional like
+  // `sharedRegistry`: absent = no credential source (the DB-free test apps
+  // keep compiling); production wires it from the credential store through
+  // `deriveCredentialEnvVars` (app.ts).
+  listCredentialEnvVars?: (agentId: string) => Promise<readonly { name: string; envVar: string }[]>;
+  // #342 — the configured platform provider per harness (`config.providers`;
+  // the stock values live in `config.ts` DEFAULT_PROVIDERS). Optional:
+  // absent = no platform source in the attachment guard. app.ts always
+  // passes `options.agents.credentials?.platformProviders ??
+  // DEFAULT_PROVIDERS`, so every deployment (and every createApp test app)
+  // keeps the committed platform/harness tables as the authority.
+  platformProviders?: Record<Harness, string>;
   // #94 — the DB quotas singleton. Present = the create cap reads
   // `max_agents_per_user` from it and the start route enforces
   // `max_running_agents_per_user`; absent = the pre-#94 behavior (the env
@@ -231,6 +247,51 @@ const CREDENTIAL_RULE_L4_ONLY: AgentErrorBody = agentError(
   'credential_rule_l4_only',
   'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
 );
+
+// #342 (M30 30.3) — a shared provider whose env var is already taken on the
+// agent can never attach: its variable enters the sandbox env beside the
+// platform provider's / the harness's / the channel's / a relayed
+// credential's, and the gateway refuses the create with a duplicate-env
+// error. ONE code, one sentence per non-secret source (invariant 3: names
+// only). The incoming set replaces every attachment, so a duplicate inside
+// it is judged pairwise (`candidate`) instead of through `takenEnvVars`.
+const SHARED_PROVIDER_ENV_VAR_CONFLICT_CODE = 'shared_provider_env_var_conflict';
+
+type SharedProviderEnvConflict =
+  | TakenEnvVarSource
+  | { readonly kind: 'candidate'; readonly otherProviderName: string };
+
+function sharedProviderEnvVarConflict(
+  providerName: string,
+  envVar: string,
+  source: SharedProviderEnvConflict,
+): AgentErrorBody {
+  let taken: string;
+  switch (source.kind) {
+    case 'harness':
+      taken = `the ${source.harness} harness consumes for its own auth`;
+      break;
+    case 'platform-provider':
+      taken = `the platform provider ${source.providerName} already supplies`;
+      break;
+    case 'shared-provider':
+      taken = `the shared provider ${source.providerName} already supplies`;
+      break;
+    case 'channel':
+      taken = "the console reserves for the agent's session channel";
+      break;
+    case 'credential':
+      taken = `the agent credential ${source.credentialName} already uses`;
+      break;
+    case 'candidate':
+      taken = `the shared provider ${source.otherProviderName} in the same set already supplies`;
+      break;
+  }
+  return agentError(
+    SHARED_PROVIDER_ENV_VAR_CONFLICT_CODE,
+    `the shared provider ${providerName} sets ${envVar}, which ${taken}; choose a different environment variable name`,
+  );
+}
 
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
 // body (never the gateway's own message, R7). A non-runtime error is
@@ -448,6 +509,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     quotas,
     sharedRegistry,
     listCredentialHosts,
+    listCredentialEnvVars,
+    platformProviders,
     listCredentialProviderNames,
     credentials,
     presencePollMs,
@@ -1984,6 +2047,48 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (mismatched) {
         return reply.code(400).send(SHARED_PROVIDER_HARNESS_MISMATCH);
       }
+      // #342 (M30 30.3) — env-var collision at ATTACHMENT, where the
+      // agent's harness is known. A candidate whose `envVar` is already
+      // taken on the agent (the harness/platform tables, the session
+      // channel, a relayed credential) can never attach: the gateway would
+      // refuse the next sandbox create with a duplicate-env error surfaced
+      // as an opaque 502. The check runs before the budget guard and the
+      // write; nothing is stored and `config_version` is not bumped on a
+      // refusal. The candidate set replaces every attachment, so the
+      // current attachments are not a source — a duplicate INSIDE the
+      // incoming set is (`candidate`).
+      const harnessRow =
+        harnessStore === undefined
+          ? undefined
+          : await harnessStore.getHarness(lookup.agent.harness);
+      const existingCredentials = (await listCredentialEnvVars?.(lookup.agent.id)) ?? [];
+      const taken = takenEnvVars({
+        harness: lookup.agent.harness,
+        platformProviderName: platformProviders?.[lookup.agent.harness] ?? '',
+        liveProfiles: [],
+        existingCredentials,
+        channelReserved: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+        sharedProviders: [],
+      });
+      const candidateProviderByEnvVar = new Map<string, string>();
+      for (const row of registered) {
+        const conflict = taken.get(row.envVar);
+        if (conflict !== undefined) {
+          return reply
+            .code(400)
+            .send(sharedProviderEnvVarConflict(row.providerName, row.envVar, conflict));
+        }
+        const otherProviderName = candidateProviderByEnvVar.get(row.envVar);
+        if (otherProviderName !== undefined) {
+          return reply.code(400).send(
+            sharedProviderEnvVarConflict(row.providerName, row.envVar, {
+              kind: 'candidate',
+              otherProviderName,
+            }),
+          );
+        }
+        candidateProviderByEnvVar.set(row.envVar, row.providerName);
+      }
       // #92 r1 M5 — the rule-budget guard (the #171 seam): the candidate
       // hosts enter the composed allowlist at the next recreate, so the
       // ceiling-blind projection must count them BEFORE the write — an
@@ -2001,12 +2106,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       ) {
         return reply.code(400).send(CONSOLE_HOST_RESERVED);
       }
-      // #354 — the budget projection counts the platform rule too: read the
-      // chat declaration once for the guard below.
-      const harnessRow =
-        harnessStore === undefined
-          ? undefined
-          : await harnessStore.getHarness(lookup.agent.harness);
+      // #354 — the chat declaration read above also feeds the budget
+      // projection (the platform console-channel rule).
       if (
         !withinRuleBudget({
           harness: lookup.agent.harness,

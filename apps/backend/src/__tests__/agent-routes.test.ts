@@ -7628,6 +7628,17 @@ describe('#92 per-agent shared providers', () => {
         expect(
           res.json().available.map((p: { providerName: string }) => p.providerName),
         ).not.toContain('ocbox-only');
+        // #342 — the registration warning rides every summary row.
+        const available = res.json().available as Array<{
+          providerName: string;
+          platformEnvConflicts: string[];
+        }>;
+        expect(
+          available.find((p) => p.providerName === 'ccbox-only')?.platformEnvConflicts,
+        ).toEqual(['ccbox']);
+        expect(
+          available.find((p) => p.providerName === 'any-harness')?.platformEnvConflicts,
+        ).toEqual(['ocbox']);
       }
       const stranger = await withSession(app, STRANGER)({ method: 'GET', url: url(agentA.id) });
       expect(stranger.statusCode).toBe(404);
@@ -7684,6 +7695,8 @@ describe('#92 per-agent shared providers', () => {
       expect(ownerRes.json().attached.map((p: { providerName: string }) => p.providerName)).toEqual(
         ['any-harness'],
       );
+      // #342 — the PUT response is a fresh read, warnings included.
+      expect(ownerRes.json().attached[0].platformEnvConflicts).toEqual(['ocbox']);
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
       // restartRequired flipped true (the always-bump).
       const config = await withSession(
@@ -7842,6 +7855,216 @@ describe('#92 per-agent shared providers', () => {
         OWNER,
       )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
       expect(config.json().restartRequired).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 (M30 30.3) — the attachment guard: a shared provider whose env var
+  // is already taken on the agent can never attach (the gateway would answer
+  // the next create with a duplicate-env 502). Each source is one test; the
+  // refusal precedes the write and the config bump.
+  it('#342 refuses a candidate whose env var the agent harness platform provider supplies, attaching nothing', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['ccbox-only'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider ccbox-only sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      // The refusal precedes the write and the bump.
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 attaches the same variable to an agent of a harness it does not collide with', async () => {
+    const { app, store, registry } = await setupWithRegistry();
+    try {
+      const ocboxAgent = await store.createAgent({
+        id: 'c0000000-0000-4000-8000-000000000003',
+        name: 'agent-c',
+        description: '',
+        ownerSub: OWNER.sub,
+        harness: 'ocbox',
+        storageMode: 'private',
+        volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+        sharedVolumeName: null,
+      });
+      // A null-harness row: `ccbox-only` is harness-scoped and would stop at
+      // the harness-compatibility check before the env guard runs.
+      await registry.insertSharedProvider({
+        providerName: 'any-auth-token',
+        displayName: 'Any auth token',
+        harness: null,
+        hosts: ['any.example.com'],
+        envVar: 'ANTHROPIC_AUTH_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(ocboxAgent.id),
+        payload: { providerNames: ['any-auth-token'] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(ocboxAgent.id)).toEqual(['any-auth-token']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 refuses two candidates that set the same env var, naming both provider names', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      for (const [providerName, host] of [
+        ['dup-one', 'one.example.com'],
+        ['dup-two', 'two.example.com'],
+      ] as const) {
+        await registry.insertSharedProvider({
+          providerName,
+          displayName: `Dup ${providerName}`,
+          harness: null,
+          hosts: [host],
+          envVar: 'OPENAI_API_KEY',
+          createdBy: 'admin-sub',
+        });
+      }
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['dup-one', 'dup-two'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider dup-two sets OPENAI_API_KEY, which the shared provider dup-one in the same set already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 refuses a candidate whose env var an existing relayed credential uses, naming the credential', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const credStore = createMemoryCredentialStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: credStore,
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      const seededId = randomUUID();
+      await credStore.insert({
+        id: seededId,
+        agentId: agentA.id,
+        name: 'relayed-key',
+        providerName: credentialProviderName(seededId),
+        hosts: ['maas.example.com'],
+        envVar: 'MY_MAAS_KEY',
+      });
+      await registry.insertSharedProvider({
+        providerName: 'squatting',
+        displayName: 'Squatting provider',
+        harness: null,
+        hosts: ['squat.example.com'],
+        envVar: 'MY_MAAS_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['squatting'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider squatting sets MY_MAAS_KEY, which the agent credential relayed-key already uses; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 refuses a candidate that squats the reserved session-channel variable on a chat harness', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const harnessStore = createMemoryHarnessStore();
+    await harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        harnessStore,
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'channel-squatter',
+        displayName: 'Channel squatter',
+        harness: null,
+        hosts: ['chan.example.com'],
+        envVar: 'JUKEBOX_CHANNEL_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['channel-squatter'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        "the shared provider channel-squatter sets JUKEBOX_CHANNEL_TOKEN, which the console reserves for the agent's session channel; choose a different environment variable name",
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
     } finally {
       await app.close();
     }
@@ -8098,14 +8321,25 @@ describe('#92 per-agent shared providers', () => {
       expectErrorBody(over.json(), 'shared_provider_rule_budget_exceeded');
       // The stored set is unchanged (the guard runs before the write).
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
-      // A fitting set is still accepted after the refusal.
+      // A fitting set is still accepted after the refusal. `ccbox-only`
+      // supplies ANTHROPIC_AUTH_TOKEN, which the ccbox platform provider
+      // already supplies — #342 refuses that attachment, so this case uses
+      // a provider whose variable does not collide on ccbox.
+      await registry.insertSharedProvider({
+        providerName: 'budget-fit',
+        displayName: 'Budget fit',
+        harness: null,
+        hosts: ['fit.example.com'],
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
       const fit = await owner({
         method: 'PUT',
         url: url(agentA.id),
-        payload: { providerNames: ['ccbox-only'] },
+        payload: { providerNames: ['budget-fit'] },
       });
       expect(fit.statusCode).toBe(200);
-      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['ccbox-only']);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['budget-fit']);
     } finally {
       await app.close();
     }

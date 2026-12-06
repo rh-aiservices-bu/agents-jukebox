@@ -107,6 +107,15 @@ const FAKE_PROFILES: ProfileLive[] = [
     ['ocbox.example.com'],
     ['OPENCODE_API_KEY'],
   ),
+  // #342 — a profile whose credential env var is in no harness's platform
+  // or harness-consumed table: the empty-conflict registration case.
+  profileLive(
+    'm8-custom-tool-maas',
+    'Custom tool (MaaS)',
+    ProviderProfileCategory.SOURCE_CONTROL,
+    ['custom.example.com'],
+    ['CUSTOM_TOOL_KEY'],
+  ),
 ];
 
 // #92 r2 low — a profile whose ONLY endpoint is host:8443: the host is a
@@ -333,10 +342,15 @@ describe('GET /api/admin/shared-providers', () => {
       'envVar',
       'harness',
       'hosts',
+      'platformEnvConflicts',
       'providerName',
     ]);
     expect(row.createdBy).toBe(TEST_ADMIN.sub);
     expect(new Date(row.createdAt as string).toString()).not.toBe('Invalid Date');
+    // #342 — the computed warning rides every row: the ccbox row collides
+    // with ccbox's platform env, the ocbox row with ocbox's.
+    expect(row.platformEnvConflicts).toEqual(['ccbox']);
+    expect((rows[0] as Record<string, unknown>).platformEnvConflicts).toEqual(['ocbox']);
   });
 });
 
@@ -521,8 +535,38 @@ describe('POST /api/admin/shared-providers', () => {
       harness: null,
       hosts: ['maas.example.com'],
       envVar: 'ANTHROPIC_AUTH_TOKEN',
+      // #342 — the registration response carries the computed warning.
+      platformEnvConflicts: ['ccbox'],
       createdBy: TEST_ADMIN.sub,
     });
+  });
+
+  // #342 — a variable in no harness's platform/consumed table warns about
+  // nothing (registration stays allowed either way; the attachment is the
+  // refusal).
+  it('#342 registers a non-colliding env var with an empty warning list', async () => {
+    const local = await setup({
+      providerInstances: [{ name: 'custom-inst', type: 'm8-custom-tool-maas' }],
+    });
+    try {
+      const res = await withSession(
+        local.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: '/api/admin/shared-providers',
+        payload: {
+          providerName: 'custom-inst',
+          displayName: 'Custom shared',
+          hosts: ['custom.example.com'],
+          envVar: 'CUSTOM_TOOL_KEY',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json().platformEnvConflicts).toEqual([]);
+    } finally {
+      await local.app.close();
+    }
   });
 
   // #354 — endpoint exclusivity (S18): the console's own host (the

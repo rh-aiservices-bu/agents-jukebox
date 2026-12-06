@@ -308,6 +308,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(shared-providers): a provider whose env var collides with an agent's
+  platform env is refused at attachment (#342, M30) — `PUT
+  /api/agents/:id/shared-providers` answers `400
+  shared_provider_env_var_conflict`, naming the provider, the variable and
+  the non-secret source (the agent harness's platform or harness-consumed
+  key, the session channel's reserved variable, an existing relayed
+  credential, or another candidate in the same set), before the budget
+  guard and the write, so nothing is stored. Registration stays a warning:
+  the admin list, the registration response and the modal carry
+  `platformEnvConflicts`, the harnesses whose committed
+  `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` tables contain the
+  variable, and the modal shows it inline. The credential create guard
+  gains the attached shared providers as a source. A pre-existing
+  colliding attachment keeps the runtime's actionable `502
+  credential_env_var_conflict`; no schema, runtime-composition or chart
+  change.
+
 - fix(audit): credential create and delete emit their audit line before the
   `config_version` bump (#443, M30) — both routes commit their row write and
   then bump; the line now follows the commit and precedes the bump, so a
