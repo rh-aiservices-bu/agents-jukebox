@@ -1557,9 +1557,21 @@ collision class exists outside the relay. The attachment is refused
 before anything is stored: `PUT /api/agents/:id/shared-providers`
 answers `400 shared_provider_env_var_conflict` when a candidate's
 `envVar` is already taken on the agent — the agent harness's committed
-platform/consumed keys, the session channel's reserved variable, an
-existing relayed credential's variable, or another candidate in the same
-set — naming the provider, the variable and the non-secret source.
+platform/consumed keys, any extra key the live configured platform
+provider instance injects (read from its profile: `listProviders` +
+`listPlatformProfiles`, name → type → profile), the session channel's
+reserved variable, an existing relayed credential's variable, or another
+candidate in the same set — naming the provider, the variable and the
+non-secret source. A candidate is judged on every key its live instance
+injects, not just the one recorded in the registry row (a multi-key
+profile cannot slip a second key); when the live instance/profile cannot
+be resolved the row's `envVar` is the fallback. The live read fails
+closed: `502 shared_provider_env_check_unavailable`, retry, nothing
+written. The whole validate→replace→audit→bump span holds the per-agent
+lock, so two replace-sets cannot interleave their DELETE-then-INSERT
+transactions and leave two colliding providers (the credential create
+joins the same lock); a lock wait past `AGENT_LOCK_WAIT_TIMEOUT_MS`
+answers `409 agent_busy` with nothing written.
 Registration is not refused: the admin list and the registration
 response carry a computed `platformEnvConflicts` (the harnesses whose
 committed tables contain the variable), and the registration modal shows

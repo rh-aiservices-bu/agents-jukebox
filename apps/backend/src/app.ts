@@ -133,6 +133,7 @@ export interface CreateAppOptions {
         | 'detachSandboxProvider'
         | 'importPlatformProfiles'
         | 'listPlatformProfiles'
+        | 'listProviders'
         | 'createProvider'
         | 'deleteProvider'
         | 'deleteProviderProfile'
@@ -499,6 +500,37 @@ export async function registerRoutes(
       options.agents.credentials === undefined
         ? undefined
         : deriveCredentialEnvVars(options.agents.credentials.store);
+    // #342 r1 — the shared-provider attachment guard's LIVE env-var read:
+    // a provider INSTANCE injects every credential env var of the profile
+    // its `type` names (it was created from that profile), not just the one
+    // recorded in a registry row. Name→type→profile, like the registration
+    // route's projection; a name the live state cannot resolve is omitted,
+    // so the guard falls back to the registry row's `envVar` (candidates) or
+    // to the committed tables alone (the platform provider). Names only
+    // (invariant 3). One `listProviders` + one `listPlatformProfiles` per
+    // attach that needs them; a failure rejects and the route fails closed.
+    const credentialGateway = options.agents.credentials?.gateway;
+    const providerEnvVars =
+      credentialGateway === undefined
+        ? undefined
+        : async (providerNames: readonly string[]) => {
+            const [instances, profiles] = await Promise.all([
+              credentialGateway.listProviders(),
+              credentialGateway.listPlatformProfiles(),
+            ]);
+            const typeByName = new Map(instances.map((instance) => [instance.name, instance.type]));
+            const profileByType = new Map(profiles.map((profile) => [profile.id, profile]));
+            return providerNames.flatMap((providerName) => {
+              const type = typeByName.get(providerName);
+              const profile = type === undefined ? undefined : profileByType.get(type);
+              const envVars = [
+                ...new Set(
+                  (profile?.credentials ?? []).flatMap((credential) => [...credential.envVars]),
+                ),
+              ];
+              return envVars.length === 0 ? [] : [{ providerName, envVars }];
+            });
+          };
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
@@ -530,6 +562,9 @@ export async function registerRoutes(
       // default (#334's credential block uses the same fallback).
       listCredentialEnvVars,
       platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
+      // #342 r1 — the live per-instance env-var read (custom platform keys,
+      // multi-key instances); absent when the credential block is not wired.
+      providerEnvVars,
       // #224 — the delete sequence's provider-name load (#176 consumes it);
       // absent = no read (pre-#224 behavior).
       listCredentialProviderNames: options.agents.listCredentialProviderNames,

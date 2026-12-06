@@ -15,9 +15,11 @@ import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import { DEFAULT_PROVIDERS } from '../config.js';
 import { credentialProviderName } from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
 import { AgentNotFoundError } from '../db/index.js';
+import { type ProfileLive, ProviderProfileCategory } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import {
@@ -55,6 +57,33 @@ function expectErrorBody(body: unknown, code: string): void {
 function must<T>(value: T | undefined, message: string): T {
   if (value === undefined) throw new Error(message);
   return value;
+}
+
+/** #342 r1 — one live platform profile carrying exactly `envVars`: the
+ *  attach guard's live read resolves provider instance → `type` → this
+ *  profile and judges every credential env var on it. */
+function liveProfile(id: string, envVars: string[]): ProfileLive {
+  return {
+    id,
+    displayName: id,
+    description: '',
+    category: ProviderProfileCategory.INFERENCE,
+    credentials: envVars.map((envVar) => ({
+      name: envVar,
+      description: '',
+      envVars: [envVar],
+      required: true,
+      authStyle: 'bearer',
+      headerName: 'authorization',
+      queryParam: '',
+      pathTemplate: '',
+    })),
+    endpoints: [],
+    binaries: [],
+    inferenceCapable: false,
+    discovery: { credentials: [] },
+    resourceVersion: 1n,
+  };
 }
 
 interface Ctx {
@@ -6212,7 +6241,8 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
   });
 
   it('a bump landing between the config re-read and the stamp leaves the marker at the written version', async () => {
-    // A lockless bumper (PUT /api/agents/:id/shared-providers) lands inside
+    // An out-of-process/legacy bumper (the shared-providers PUT now takes
+    // this lock, #342 r1 — simulated here at the store level) lands inside
     // the residual one-round-trip window: the gate's re-read still sees the
     // write fully applied, but the conditional stamp refuses the moved
     // version. Order matters — seed first, THEN wrap: a wrapper installed
@@ -6222,7 +6252,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     const realMark = store.markConfigApplied.bind(store);
     store.markConfigApplied = async (id, generation, composedVersion) => {
       if (markCalls.length === 0) {
-        // The lockless shared-providers bump lands inside the residual window.
+        // The concurrent bump lands inside the residual window.
         await store.bumpConfigVersion(id);
       }
       markCalls.push({ generation, composedVersion });
@@ -8066,6 +8096,241 @@ describe('#92 per-agent shared providers', () => {
       );
       expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
     } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r1 — the guard's LIVE env-var read: a custom platform provider's
+  // keys beyond the committed tables, a multi-key candidate instance, and
+  // the fail-closed 502. The dep is wired from the credential gateway in
+  // app.ts, so these apps carry the credential block.
+  it('#342 r1 refuses a candidate colliding with a live platform key beyond the committed tables', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push({ name: 'custom-platform', type: 'custom-profile' });
+    gateway.liveProfiles.push(liveProfile('custom-profile', ['CUSTOM_LIVE_KEY']));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+          platformProviders: { ...DEFAULT_PROVIDERS, ccbox: 'custom-platform' },
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'custom-squatter',
+        displayName: 'Custom squatter',
+        harness: null,
+        hosts: ['custom.example.com'],
+        envVar: 'CUSTOM_LIVE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['custom-squatter'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider custom-squatter sets CUSTOM_LIVE_KEY, which the platform provider custom-platform already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 r1 judges a multi-key candidate instance on every env var it injects', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push(
+      { name: 'm8-ccbox-claude-maas', type: 'ccbox-platform-profile' },
+      { name: 'two-key', type: 'two-key-profile' },
+    );
+    gateway.liveProfiles.push(
+      liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
+      // The registry row records SAFE_KEY; the live instance injects a
+      // second, colliding key the row does not name.
+      liveProfile('two-key-profile', ['SAFE_KEY', 'ANTHROPIC_AUTH_TOKEN']),
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'two-key',
+        displayName: 'Two key provider',
+        harness: null,
+        hosts: ['two.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['two-key'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      // The recorded SAFE_KEY passes; the live instance's second key is the
+      // refusal, naming the candidate and that variable.
+      expect(res.json().error.message).toBe(
+        'the shared provider two-key sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 r1 a failed live env-var read answers 502 shared_provider_env_check_unavailable and writes nothing', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway({ failListProviders: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'safe-provider',
+        displayName: 'Safe provider',
+        harness: null,
+        hosts: ['safe.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['safe-provider'] },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'shared_provider_env_check_unavailable');
+      expect(res.json().error.message).toBe(
+        "the platform provider's environment variables could not be read; retry",
+      );
+      // Fail closed: nothing attached, no config bump.
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r1 — the per-agent lock: two replace-sets cannot interleave their
+  // DELETE-then-INSERT transactions. A lock held by another operation makes
+  // this PUT answer 409 agent_busy with nothing written (the config-PUT
+  // contention pattern).
+  it('#342 r1 a held per-agent lock answers 409 agent_busy with nothing written', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['any.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    const gate = deferred();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const realApply = runtime.applyNetworkPolicy.bind(runtime);
+    runtime.applyNetworkPolicy = async (agent, rules) => {
+      await realApply(agent, rules);
+      await gate.promise;
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: registry,
+        lockWaitMs: 200,
+      },
+    });
+    let putPromise!: Promise<LightMyRequestResponse>;
+    try {
+      putPromise = withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      await vi.waitFor(() => {
+        expect(runtime.calls.some((c) => c.op === 'applyNetworkPolicy')).toBe(true);
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_busy');
+      // The queued fn was cancelled on timeout: no replace ran.
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      gate.resolve();
+      await putPromise.catch(() => undefined);
       await app.close();
     }
   });

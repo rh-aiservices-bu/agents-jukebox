@@ -312,11 +312,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   platform env is refused at attachment (#342, M30) — `PUT
   /api/agents/:id/shared-providers` answers `400
   shared_provider_env_var_conflict`, naming the provider, the variable and
-  the non-secret source (the agent harness's platform or harness-consumed
-  key, the session channel's reserved variable, an existing relayed
-  credential, or another candidate in the same set), before the budget
-  guard and the write, so nothing is stored. Registration stays a warning:
-  the admin list, the registration response and the modal carry
+  the non-secret source (the agent harness's committed platform or
+  harness-consumed key or an extra key the live configured platform
+  provider instance injects, the session channel's reserved variable, an
+  existing relayed credential, or another candidate in the same set),
+  before the budget guard and the write, so nothing is stored. Each
+  candidate is judged on every env var its live instance injects
+  (`listProviders` + `listPlatformProfiles`, name → type → profile), so a
+  multi-key profile cannot slip an unregistered key; an unresolvable
+  instance falls back to the row's `envVar`, and a failed live read fails
+  closed (`502 shared_provider_env_check_unavailable`). The
+  validate→replace→audit→bump span now holds the per-agent lock (a lock
+  wait answers `409 agent_busy`), so two replace-sets cannot interleave
+  their DELETE-then-INSERT transactions and leave two colliding providers;
+  the credential create serializes against it too. Registration stays a
+  warning: the admin list, the registration response and the modal carry
   `platformEnvConflicts`, the harnesses whose committed
   `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` tables contain the
   variable, and the modal shows it inline. The credential create guard

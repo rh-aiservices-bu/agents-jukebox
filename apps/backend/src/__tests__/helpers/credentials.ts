@@ -146,6 +146,9 @@ export function createMemoryCredentialStore(): MemoryCredentialStore {
 export interface FakeCredentialGateway {
   importPlatformProfiles(items: ProfileImportItem[]): Promise<ProfileImportResult>;
   listPlatformProfiles(): Promise<ProfileLive[]>;
+  // #342 r1 — the workspace-scoped provider INSTANCES (name → the profile id
+  // its `type` names): the attach guard's live env-var source.
+  listProviders(): Promise<Array<{ name: string; type: string }>>;
   updatePlatformProfile(
     id: string,
     profile: ProfileInit,
@@ -158,6 +161,7 @@ export interface FakeCredentialGateway {
   calls: Array<
     | { op: 'importPlatformProfiles'; items: ProfileImportItem[] }
     | { op: 'listPlatformProfiles' }
+    | { op: 'listProviders' }
     | { op: 'updatePlatformProfile'; id: string; profile: ProfileInit; resourceVersion: bigint }
     | { op: 'createProvider'; init: ProviderInit }
     | { op: 'deleteProvider'; name: string }
@@ -176,6 +180,9 @@ export interface FakeCredentialGateway {
   /** #191 — the live platform-profile list `listPlatformProfiles` returns;
    *  tests seed it with `gateway.liveProfiles.push(...)`. */
   liveProfiles: ProfileLive[];
+  /** #342 r1 — the live provider INSTANCES `listProviders` returns; tests
+   *  seed it with `gateway.providers.push(...)`. */
+  providers: Array<{ name: string; type: string }>;
 }
 
 export interface FakeCredentialGatewayOptions {
@@ -189,6 +196,8 @@ export interface FakeCredentialGatewayOptions {
   failDetachSandboxProvider?: boolean;
   // #191 — the marker / refresh paths.
   failListPlatformProfiles?: boolean;
+  // #342 r1 — the attach guard's live instance read.
+  failListProviders?: boolean;
   /** #191 — a stale-RV / conflict style refusal: the RPC answers
    *  `updated`/`imported` false instead of throwing (optionally with one
    *  severity-"warning" diagnostic), the shape the refresh must classify as
@@ -217,6 +226,7 @@ export function createFakeCredentialGateway(
   const imports: ProfileImportItem[][] = [];
   const updates: FakeCredentialGateway['updates'] = [];
   const liveProfiles: ProfileLive[] = [];
+  const providers: Array<{ name: string; type: string }> = [];
   const creates: ProviderInit[] = [];
   const providerDeletes: string[] = [];
   const profileDeletes: string[] = [];
@@ -230,6 +240,7 @@ export function createFakeCredentialGateway(
     profileDeletes,
     detachCalls,
     liveProfiles,
+    providers,
     async importPlatformProfiles(items) {
       calls.push({ op: 'importPlatformProfiles', items });
       imports.push(items);
@@ -269,6 +280,13 @@ export function createFakeCredentialGateway(
         throw new Error('fake platform profile list failure');
       }
       return liveProfiles;
+    },
+    async listProviders() {
+      calls.push({ op: 'listProviders' });
+      if (opts?.failListProviders) {
+        throw new Error('fake provider instance list failure');
+      }
+      return providers;
     },
     async updatePlatformProfile(id, profile, resourceVersion) {
       calls.push({ op: 'updatePlatformProfile', id, profile, resourceVersion });

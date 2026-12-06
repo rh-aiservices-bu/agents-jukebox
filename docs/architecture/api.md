@@ -1372,22 +1372,36 @@ detaches everything.
 Every name must be registered (400 `shared_provider_not_registered`) and
 harness-compatible — a row with a non-null `harness` must equal the
 agent's harness (400 `shared_provider_harness_mismatch`). A candidate
-whose `envVar` is already taken on the agent is refused (400
+whose env var is already taken on the agent is refused (400
 `shared_provider_env_var_conflict`, the message naming the provider, the
-variable and the non-secret source): a platform or harness-consumed key
-of the agent's harness, the session channel's reserved variable on a
-chat-declared harness, an existing relayed credential's variable, or
-another candidate in the same set (every attached provider supplies
-exactly its own `envVar`; the replace-set is what attaches, so the
-current attachments are not a source). The check runs after the
-harness-compatibility check and before the rule-budget guard; nothing is
-stored and `config_version` does not move on a refusal (#342). The
-candidate set then runs through the composer's rule budget: if the composed
+variable and the non-secret source): a committed platform or
+harness-consumed key of the agent's harness or a key the live configured
+platform provider instance injects beyond those tables, the session
+channel's reserved variable on a chat-declared harness, an existing
+relayed credential's variable, or another candidate in the same set. A
+candidate is judged on every env var its live instance injects — the
+registry row records one `envVar`, but a multi-key profile must not slip
+a second key; when the live instance/profile cannot be resolved the row's
+`envVar` is the fallback. The live read is one `listProviders` +
+`listPlatformProfiles` pair; a failed read fails closed (`502
+shared_provider_env_check_unavailable`, retry, nothing written). The
+check runs after the harness-compatibility check and before the
+rule-budget guard; the replace-set is what attaches, so the current
+attachments are not a source. Nothing is stored and `config_version` does
+not move on a refusal (#342). The candidate set then runs through the
+composer's rule budget: if the composed
 network policy would exceed its 512 rules, the write is refused (409
 `shared_provider_rule_budget_exceeded`) with the stored set unchanged —
 detach providers or remove typed hosts to fit. The write is
 one transaction; a provider deleted between the validation and the write
-(the RESTRICT FK) answers the same 400. After a successful write the
+(the RESTRICT FK) answers the same 400. The whole
+validate→replace→audit→bump span holds the per-agent lock (the config
+PUT's lock): two replace-sets cannot interleave their DELETE-then-INSERT
+transactions, and a credential create on the same agent serializes
+against the attachment. A lock wait past `AGENT_LOCK_WAIT_TIMEOUT_MS`
+answers `409 agent_busy` with nothing written; the in-lock existence
+re-check answers 404 for an agent deleted while queued (a liveness
+check, not an auth re-run). After a successful write the
 route ALWAYS bumps `config_version` (a provider reference is a
 launch-composition input: providers attach at create/recreate, never
 live), so `restartRequired` becomes true until the next recreate. The
@@ -1409,10 +1423,14 @@ available, so the UI re-renders from the response.
 
 Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
 403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
-`invalid_shared_providers` / `shared_provider_not_registered` /
+`invalid_shared_providers`; 409 `agent_busy` (the lock wait); 404
+`agent_not_found` (the in-lock liveness re-check); 400
+`shared_provider_not_registered` /
 `shared_provider_harness_mismatch` / `shared_provider_env_var_conflict`;
-409
-`shared_provider_rule_budget_exceeded`; 500.
+502 `shared_provider_env_check_unavailable` (the live env-var read —
+fail-closed, nothing written); 400 `console_host_reserved`; 409
+`shared_provider_rule_budget_exceeded`; 400
+`shared_provider_not_registered` (the RESTRICT-FK race); 500.
 
 ### `GET /api/shared-volumes` (#92)
 
@@ -1873,7 +1891,11 @@ log lines carry the provider name only (invariant 3). The response's
 in `packages/shared/src/harness-credentials.ts`, #342): a non-empty list
 is a WARNING that agents of those harnesses cannot attach the provider —
 registration is never refused for it (the attachment is what is refused,
-see `PUT /api/agents/:id/shared-providers`).
+see `PUT /api/agents/:id/shared-providers`). The row records the ONE
+selected `envVar`; the live instance may inject more keys from the profile
+it was created from, and the attachment guard reads those live
+(`listProviders` + `listPlatformProfiles`), so a multi-key profile is
+checked in full at attach.
 
 Registration validates the profile's endpoints only; it cannot see the
 gateway's L4/L7 credential admission, so a registered provider can
