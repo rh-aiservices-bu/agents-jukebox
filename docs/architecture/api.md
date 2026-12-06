@@ -1173,14 +1173,13 @@ sources below still refuse.
 One composed check treats every variable already taken on the agent as
 refused: the harness's platform/consumed variables above, the session
 channel's reserved variable (a catalog row declaring `chat`; the
-validation-time `JUKEBOX_` prefix already answers it), any attached shared
-provider's variable (#342) and any other relayed credential's variable. A
-second credential reusing a taken variable answers the same
-`400 credential_env_var_conflict` — naming the variable and, for a
-credential or shared-provider collision, the existing row's name, never a
-value — before any write (#343). A pre-existing row wins over a committed
-platform/harness key, so the refusal names the existing row rather than a
-provider.
+validation-time `JUKEBOX_` prefix already answers it), and any other
+relayed credential's variable. A second credential reusing a taken
+variable answers the same `400 credential_env_var_conflict` — naming the
+variable and, for a credential collision, the existing credential's name,
+never a value — before any write (#343). A pre-existing row wins over a
+committed platform/harness key, so the refusal names the existing row
+rather than a provider.
 `hosts` are exact hostnames only (no
 `*.domain`, no IP literals), normalized, de-duplicated, sorted, ≤ 100.
 `value` is relayed byte-exact: ≤ 4096 chars, no control characters,
@@ -1208,19 +1207,22 @@ and again at every recreate when providers attach (a pre-existing row the
 ceiling no longer admits attaches without its provider, with a warn
 (#177)).
 
-The create runs the guard in three steps, all inside the per-agent lock and
-before `randomUUID`, `registerSecret` and the row insert; a refused request
-writes nothing and registers no secret. Row sources come first, with no
-gateway read: a variable held by an existing relayed credential or an
-attached shared provider is refused naming that row. Then the #334
-platform check keeps its fail-closed live read: when a platform provider is
-attached, the create reads the platform profiles once (after the ceiling
-and hosts refusals), composes the committed `HARNESS_PLATFORM_ENV`/
-`HARNESS_CONSUMED_ENV` table with the matching live profile, and refuses a
-collision — a harness-consumed name keeps its harness sentence. A
-profile-read failure fails closed (`502 credential_env_check_unavailable`,
-retry) — never a silently unvetted 201. Last, the channel reservation
-answers without a gateway read.
+The create runs the guard in two lookups over one composition, all inside
+the per-agent lock and before `randomUUID`, `registerSecret` and the row
+insert; a refused request writes nothing and registers no secret. Row
+sources come first, with no gateway read: a variable held by an existing
+relayed credential is refused naming that credential. On a miss the #334
+platform check keeps its fail-closed live read: when a platform provider
+is attached, the create reads the platform profiles once (after the
+ceiling and hosts refusals) and refuses a variable taken by the committed
+`HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` table or the matching live
+profile — a harness-consumed name keeps its harness sentence. The channel
+reservation is evaluated in the same final lookup and answers last, after
+the platform check (so a channel-only name on a platform-attached agent
+with an unreadable profile list is the same fail-closed 502), without any
+gateway read when no platform provider is attached. A profile-read failure
+fails closed (`502 credential_env_check_unavailable`, retry) — never a
+silently unvetted 201.
 
 The create holds the agent's lifecycle/config lock for its whole span —
 the same per-agent lock the lifecycle routes and the runtime use — and
@@ -1266,9 +1268,10 @@ config operation holds the per-agent lock past
 deferred, and writes nothing — #176). Order at create: the admin
 ceiling check FIRST (fail-closed, nothing written), then the hosts
 refusal, then the row-source collision check (no gateway read), then the
-platform-env collision check (one fail-closed live read when a platform
-provider is attached), then the counted insert (count checked inside the
-same transaction that inserts the row), and only then the gateway calls —
+platform/channel collision check (one fail-closed live read when a
+platform provider is attached), then the counted insert (count checked
+inside the same transaction that inserts the row), and only then the
+gateway calls —
 ADR-012's row-before-gateway ordering holds; 502
 `credential_provider_failed` (the profile import or
 provider create failed; the row and any gateway state are compensated);

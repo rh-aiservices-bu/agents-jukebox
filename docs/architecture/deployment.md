@@ -1528,14 +1528,14 @@ committed table `HARNESS_PLATFORM_ENV`
 `profiles-consistency.test.ts`; the live profile that matches the
 configured provider name (`LAUNCH_PROVIDER_<HARNESS>`) contributes its
 declared env vars additively. The create first refuses a variable already
-held by an existing relayed credential or by an attached shared provider,
-naming that row and without any gateway call; otherwise, when a platform
-provider is attached, it performs one paginated platform-profile list
-before the row insert and refuses a collision with the committed table or
-the matching live profile. An unreadable list fails closed (`502
-credential_env_check_unavailable`, retry, nothing written), and an empty
-`LAUNCH_PROVIDER_<HARNESS>` disables both the platform check and the read
-(no platform provider is attached).
+held by an existing relayed credential, naming that credential and
+without any gateway call; otherwise, when a platform provider is attached,
+it performs one paginated platform-profile list before the row insert and
+refuses a collision with the committed table or the matching live profile.
+An unreadable list fails closed (`502 credential_env_check_unavailable`,
+retry, nothing written), and an empty `LAUNCH_PROVIDER_<HARNESS>`
+disables both the platform check and the read (no platform provider is
+attached).
 
 Harness-consumed names (#394): the same guard has a second source that is
 harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in

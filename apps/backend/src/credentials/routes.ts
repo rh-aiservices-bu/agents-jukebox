@@ -17,11 +17,9 @@ import { randomUUID } from 'node:crypto';
 
 import {
   type AgentCredential,
-  HARNESS_CONSUMED_ENV,
   type Harness,
   type HarnessCatalogEntry,
   isChatCatalogDeclared,
-  SESSION_CHANNEL_TOKEN_ENV,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
@@ -43,7 +41,6 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
-import { effectivePlatformEnv } from './platform-env.js';
 import { credentialProviderName, regenerateCredentialProfile } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
@@ -345,27 +342,23 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           }
           // #343 (M30 30.2) — a relayed credential whose env var is already
           // taken on this agent can never attach (the gateway refuses the
-          // sandbox create with a duplicate-env error). Three steps, in
-          // order, each before randomUUID()/registerSecret(): nothing is
-          // written and no secret is registered on a refusal.
-          // 1. Row sources first, needing no gateway read: a variable held
-          //    by an existing relayed credential or by an attached shared
-          //    provider is refused naming that row — a pre-existing row is
-          //    never masked by a committed platform/harness key. (#342
-          //    wires the attached shared-provider rows; this tree has no
-          //    shared-provider source yet, so the pass carries the relayed
-          //    rows.)
-          // 2. The #334 platform check keeps its pre-#343 position and
-          //    fail-closed live read: when a platform provider is attached,
-          //    an unreadable profile list is a typed 502, never an accept;
-          //    otherwise the committed HARNESS_PLATFORM_ENV/
-          //    HARNESS_CONSUMED_ENV table composed with the matching live
-          //    profile decides, and a harness-consumed name keeps its
-          //    harness sentence.
-          // 3. The channel reservation needs no gateway read and answers
-          //    last: a chat-declared harness reserves the session-channel
-          //    variable (validation's JUKEBOX_ prefix already refuses it at
-          //    the boundary; this is defence in depth).
+          // sandbox create with a duplicate-env error). Two lookups over the
+          // one `takenEnvVars` composition, each before
+          // randomUUID()/registerSecret(): nothing is written and no secret
+          // is registered on a refusal.
+          // 1. Row sources only, with no gateway read: a variable held by an
+          //    existing relayed credential is refused first, naming that
+          //    row — a pre-existing row is never masked by a committed
+          //    platform/harness key. (`sharedProviders` is #342's input and
+          //    stays empty until that source is wired.)
+          // 2. On a miss, the #334 platform check keeps its fail-closed
+          //    live read: when a platform provider is attached, an
+          //    unreadable profile list is a typed 502, never an accept.
+          //    The final source then comes from the same helper with the
+          //    live profiles and the channel reservation — committed table
+          //    ∪ live profile, the harness sentence winning inside it, and
+          //    the channel name refused last (validation's JUKEBOX_ prefix
+          //    already answers it at the boundary; defence in depth).
           // The row set and the catalog row are read once and reused; the
           // catalog row also feeds the profile template below.
           const platformProviderName = platformProviders[lookup.agent.harness];
@@ -385,8 +378,8 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           if (rowConflict !== undefined) {
             return reply.code(400).send(credentialEnvVarConflict(fields.envVar, rowConflict));
           }
+          let liveProfiles: ProfileLive[] = [];
           if (platformProviderName !== '') {
-            let liveProfiles: ProfileLive[];
             try {
               liveProfiles = await gateway.listPlatformProfiles();
             } catch (err) {
@@ -396,28 +389,20 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               );
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
-            const platformEnv = effectivePlatformEnv({
-              harness: lookup.agent.harness,
-              providerName: platformProviderName,
-              liveProfiles,
-            });
-            if (platformEnv.has(fields.envVar)) {
-              return reply
-                .code(400)
-                .send(
-                  credentialEnvVarConflict(
-                    fields.envVar,
-                    HARNESS_CONSUMED_ENV[lookup.agent.harness].includes(fields.envVar)
-                      ? { kind: 'harness', harness: lookup.agent.harness }
-                      : { kind: 'platform-provider', providerName: platformProviderName },
-                  ),
-                );
-            }
           }
-          if (channelReserved && fields.envVar === SESSION_CHANNEL_TOKEN_ENV) {
-            return reply
-              .code(400)
-              .send(credentialEnvVarConflict(fields.envVar, { kind: 'channel' }));
+          // The rows were judged above, so the final lookup carries only the
+          // platform and channel sources.
+          const taken = takenEnvVars({
+            harness: lookup.agent.harness,
+            platformProviderName,
+            liveProfiles,
+            existingCredentials: [],
+            channelReserved,
+            sharedProviders: [],
+          });
+          const conflict = taken.get(fields.envVar);
+          if (conflict !== undefined) {
+            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
           }
           // Row-before-gateway ordering is deliberate: a row without a provider
           // is recoverable by DELETE; a provider without a row would be an
