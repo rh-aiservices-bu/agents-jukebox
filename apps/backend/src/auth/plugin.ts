@@ -104,13 +104,28 @@ function isApiPath(path: string): boolean {
 }
 
 /** Best-effort percent-decode; an undecodable path is kept raw (still
- * checked against isApiPath, so it never slips through as "not API"). */
+ *  checked against isApiPath, so it never slips through as "not API"). */
 function tryDecode(path: string): string {
   try {
     return decodeURIComponent(path);
   } catch {
     return path;
   }
+}
+
+/** The request target's pathname for the public/bearer equality checks.
+ *  Origin-form targets are returned verbatim (query stripped, no URL
+ *  normalization). An absolute-form target (`GET https://host/api/health
+ *  HTTP/1.1`) has its scheme and authority stripped and keeps the
+ *  origin-form path — RFC 9112 §3.2.2 — so a public route stays public
+ *  however the caller addressed it (round 3). An empty path is "/". */
+function targetPathname(rawTarget: string): string {
+  const withoutQuery = rawTarget.split('?')[0] ?? '/';
+  const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*(\/.*)?$/.exec(withoutQuery);
+  if (absolute !== null) {
+    return absolute[1] ?? '/';
+  }
+  return withoutQuery.length === 0 ? '/' : withoutQuery;
 }
 
 async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<void> {
@@ -177,13 +192,15 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
     // Two path views, each with one job:
     //
-    // - `rawPath` is the INCOMING request-target pathname: the raw target
-    //   split at "?", with NO URL normalization. It is the byte-level
-    //   contract for the public-route and bearer-allow-list equality checks:
-    //   the WHATWG URL parser folds percent-encoded dot segments (`%2e%2e`)
-    //   while find-my-way matches from the target itself, so a normalized
+    // - `rawPath` is the incoming target's ORIGIN-FORM pathname: the raw
+    //   target split at "?", with an absolute-form target's scheme/authority
+    //   stripped and NO URL normalization. It is the byte-level contract for
+    //   the public-route and bearer-allow-list equality checks: the WHATWG
+    //   URL parser folds percent-encoded dot segments (`%2e%2e`) while
+    //   find-my-way matches from the target itself, so a normalized
     //   pathname could equal a route the target's own bytes do not name
-    //   (acceptance #364 round 2).
+    //   (acceptance #364 rounds 2-3). An absolute-form target keeps its
+    //   origin-form path, so a public route stays public however addressed.
     // - `normalizedPath` is the URL-parsed pathname, used ONLY to keep the
     //   `isApi` decision fail-closed (it resolves absolute-form targets and
     //   folds dot segments). It is authoritative for nothing else.
@@ -198,7 +215,7 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
     // (`GET /%61pi/auth/me`, `GET http://host/api/auth/me`). The raw path
     // is still required for 404s, where no routeOptions.url exists yet.
     const rawTarget = request.raw.url ?? request.url;
-    const rawPath = rawTarget.split('?')[0] ?? '/';
+    const rawPath = targetPathname(rawTarget);
     const decodedPath = tryDecode(rawPath);
     let normalizedPath: string;
     try {

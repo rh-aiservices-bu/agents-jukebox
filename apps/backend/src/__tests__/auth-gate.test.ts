@@ -25,6 +25,31 @@ import {
 import { createEnumerationApp, KNOWN_NON_PUBLIC_ROUTES } from './helpers/enumeration-app.js';
 import { captureStream } from './helpers/log-capture.js';
 
+/** A raw HTTP/1.1 request over a real socket. `inject` normalizes the
+ *  request target before Fastify sees it, so absolute-form targets and
+ *  percent-encoded dot segments need the real bytes. */
+function rawRequest(
+  port: number,
+  method: string,
+  target: string,
+  headers: Record<string, string> = {},
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+      const lines = [`${method} ${target} HTTP/1.1`, 'Host: 127.0.0.1', 'Content-Length: 0'];
+      for (const [name, value] of Object.entries(headers)) {
+        lines.push(`${name}: ${value}`);
+      }
+      lines.push('Connection: close', '', '');
+      socket.write(lines.join('\r\n'));
+    });
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+    socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    socket.on('error', reject);
+  });
+}
+
 describe('auth gate', () => {
   it('every registered /api route except PUBLIC_API_ROUTES returns 401 anonymously', async () => {
     const app = await createEnumerationApp();
@@ -553,22 +578,6 @@ describe('delegated bearer authentication (#364)', () => {
     const address = await app.listen({ port: 0, host: '127.0.0.1' });
     const port = Number(address.split(':').pop());
     const token = await auth.idp.signAccessToken(bearerClaims());
-    const send = (method: string, path: string): Promise<string> =>
-      new Promise<string>((resolve, reject) => {
-        const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
-          socket.write(
-            `${method} ${path} HTTP/1.1\r\n` +
-              'Host: 127.0.0.1\r\n' +
-              `Authorization: Bearer ${token}\r\n` +
-              'Content-Length: 0\r\n' +
-              'Connection: close\r\n\r\n',
-          );
-        });
-        const chunks: Buffer[] = [];
-        socket.on('data', (chunk: Buffer) => chunks.push(chunk));
-        socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-        socket.on('error', reject);
-      });
     try {
       // light-my-request (inject) normalizes the request target before the
       // app sees it; over a real socket the bytes reach the gate unchanged.
@@ -577,10 +586,57 @@ describe('delegated bearer authentication (#364)', () => {
         ['GET', '/api/agents/%2E'],
         ['POST', '/api/agents/%2e%2E/start'],
       ] as const) {
-        const response = await send(method, path);
+        const response = await rawRequest(port, method, path, {
+          authorization: `Bearer ${token}`,
+        });
         expect(response, `${method} ${path}`).toMatch(/^HTTP\/1\.1 403/);
         expect(response, `${method} ${path}`).toContain('route_not_delegable');
       }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an absolute-form public target stays public with and without delegation, any bearer', async () => {
+    for (const auth of [await bearerAuth(), await testAuthDeps()]) {
+      const { app } = await bearerAgentsApp(auth);
+      const address = await app.listen({ port: 0, host: '127.0.0.1' });
+      const port = Number(address.split(':').pop());
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      try {
+        const variants: Array<Record<string, string>> = [
+          {},
+          { authorization: 'Bearer not-a-jwt' },
+          { authorization: `Bearer ${token}` },
+        ];
+        for (const headers of variants) {
+          const response = await rawRequest(port, 'GET', `${TEST_PUBLIC_URL}/api/health`, headers);
+          expect(response, JSON.stringify(headers)).toMatch(/^HTTP\/1\.1 200/);
+        }
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  it('a bearer token with the admin group is refused on a registered admin route (403 route_not_delegable)', async () => {
+    const auth = await bearerAuth();
+    const app = await createEnumerationApp({ auth });
+    try {
+      // A real registered admin route (the harness catalog, `requireAdmin`)
+      // — not a probe — so the allow-list, not just the admin check, is what
+      // answers.
+      expect(app.hasRoute({ method: 'GET', url: '/api/admin/harnesses' })).toBe(true);
+      const token = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-admins'] }),
+      );
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/admin/harnesses',
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.code).toBe('route_not_delegable');
     } finally {
       await app.close();
     }

@@ -22,7 +22,7 @@ import {
   createMemoryAgentStore,
   NO_AGENT_LIMIT,
 } from './agents.js';
-import { TEST_ADMIN_GROUP, testAuthDeps } from './auth.js';
+import { TEST_ADMIN_GROUP, type TestAuthDeps, testAuthDeps } from './auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './credentials.js';
 import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './harnesses.js';
 import { createMemoryNetworkPolicyStore } from './network-policy.js';
@@ -73,8 +73,10 @@ export function stubConfig(): BackendConfig {
  * just the handful the default `createApp()` call wires. A module added
  * later without being plugged in here makes the sentinel-url assertion
  * fail, instead of silently enumerating fewer routes (M1). */
-export async function createEnumerationApp(): Promise<FastifyInstance> {
-  const auth = await testAuthDeps();
+export async function createEnumerationApp(deps?: {
+  auth?: TestAuthDeps;
+}): Promise<FastifyInstance> {
+  const auth = deps?.auth ?? (await testAuthDeps());
   const gateway = stubGatewayClient();
   const config = stubConfig();
   // #93 — one store shared by the agents block and the admin policy routes.

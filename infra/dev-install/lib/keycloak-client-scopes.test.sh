@@ -12,10 +12,14 @@
 #    (`offline_access`) survives the reconcile, and the new one is added;
 # 3. a re-run converges to `unchanged` with zero write calls (scope, mapper,
 #    client and realm reads only);
-# 4. a drifted scope is PUT without its `protocolMappers` (the per-name
-#    mapper reconcile owns those), its id is preserved, and the drifted
-#    mapper is PUT back by name;
-# 5. the template's client-scope rules are exercised through the REAL
+# 4. a drifted scope is PUT with its live protocolMappers preserved (the
+#    per-name mapper reconcile owns their content), its id is preserved, and
+#    the drifted mapper is PUT back by name;
+# 5. a fresh client (no seeded stub) is POSTed with NO scope name arrays —
+#    Keycloak 26.4 would treat them as the complete set and drop the
+#    inherited basic/roles scopes — and gains the audience scope through the
+#    dedicated additive endpoint afterwards;
+# 6. the template's client-scope rules are exercised through the REAL
 #    realm JSON, not a fixture copy.
 #
 # Standalone, not sourced by install.sh — run by hand or from the CI
@@ -102,10 +106,11 @@ store_scope() {
 # client representation carries no scope names (Keycloak reports the actual
 # assignments from the dedicated endpoint, which is what the stub models).
 seed_clients() {
-  local c cid body scopes
+  local skip="${1:-}" c cid body scopes
   while IFS= read -r c; do
     [ -z "$c" ] && continue
     cid=$(jq -r '.clientId' <<<"$c")
+    [ "$cid" = "$skip" ] && continue
     body=$(jq -c '. + {id:("client-" + .clientId), protocolMappers:[]}' <<<"$c")
     if [ "$cid" = "record-store-artie" ]; then
       body=$(jq -c '.optionalClientScopes = ["offline_access"]' <<<"$body")
@@ -198,6 +203,10 @@ kc_api() {
       body=$(cat)
       local cid
       cid=$(jq -r '.clientId' <<<"$body")
+      printf '%s' "$body" >"$(client_file "$cid").post"
+      if jq -e 'has("optionalClientScopes") or has("defaultClientScopes")' <<<"$body" >/dev/null; then
+        printf 'POST-CLIENT-SCOPE-ARRAYS %s\n' "$cid" >>"$(calls)"
+      fi
       # Order check: a client naming an optional scope requires it to exist.
       while IFS= read -r sc; do
         [ -z "$sc" ] && continue
@@ -411,6 +420,47 @@ if grep -q 'PUT scope-mapper mapper-agents-jukebox-api-audience' "$(calls)"; the
   ok "the drifted mapper was updated by name"
 else
   bad "the drifted mapper was not updated by name: $(cat "$(calls)")"
+fi
+
+# --- case 4: a FRESH client is created without scope name arrays -----------
+#
+# The seeded cases exercise the EXISTING-client path. A realm without
+# record-store-artie must create it with no scope name arrays (Keycloak 26.4
+# treats them as the complete set and drops the inherited basic/roles scopes)
+# and then gain the audience scope through the dedicated additive endpoint.
+
+reset_case
+seed_realm
+seed_clients record-store-artie
+if run_realm; then
+  ok "step_realm reconciled a realm where record-store-artie did not exist yet"
+else
+  bad "step_realm failed creating a fresh record-store-artie (see $CASE/step.log)"
+fi
+
+post_body="$CASE/clients/record-store-artie.json.post"
+if [ -f "$post_body" ] &&
+  jq -e 'has("optionalClientScopes") or has("defaultClientScopes") | not' "$post_body" >/dev/null 2>&1; then
+  ok "the fresh-client POST carries no scope name arrays"
+else
+  bad "the fresh-client POST carries scope name arrays (Keycloak would drop the inherited scopes): $(cat "$post_body" 2>/dev/null)"
+fi
+if grep -q '^PUT client-optional-scope record-store-artie agents-jukebox-api-audience$' "$(calls)"; then
+  ok "the fresh client gains the audience scope through the dedicated endpoint"
+else
+  bad "the fresh client did not gain the audience scope through the dedicated endpoint: $(cat "$(calls)")"
+fi
+if jq -e 'index("agents-jukebox-api-audience") != null' \
+  "$CASE/client-scopes/record-store-artie.json" >/dev/null 2>&1; then
+  ok "the fresh client's optional scopes contain the audience scope"
+else
+  bad "the fresh client's optional scopes are missing the audience scope"
+fi
+if jq -e '.attributes["standard.token.exchange.enabled"] == "true"' \
+  "$CASE/clients/record-store-artie.json" >/dev/null 2>&1; then
+  ok "the fresh client keeps its exchange switch"
+else
+  bad "the fresh client lost its exchange switch"
 fi
 
 exit "$fail"

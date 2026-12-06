@@ -97,14 +97,20 @@ _realm_reconcile_client() {
   existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty') ||
     die "failed to look up client $client_id"
 
-  local tpl_no_mappers
+  local tpl_no_mappers tpl_create
   tpl_no_mappers=$(jq -c 'del(.protocolMappers)' <<<"$tpl_client")
+  # #364 round 3 — a fresh client is created WITHOUT scope name arrays:
+  # Keycloak 26.4 treats the arrays as the complete set and drops the realm's
+  # inherited basic/roles scopes. The audience scope is attached afterwards
+  # through the dedicated additive endpoint, for new and existing clients
+  # alike.
+  tpl_create=$(jq -c 'del(.protocolMappers, .optionalClientScopes, .defaultClientScopes)' <<<"$tpl_client")
 
   local client_changed=1
   if [ -z "$existing" ]; then
     local create_body
     create_body=$(jq -c -n \
-      --argjson tpl "$tpl_no_mappers" \
+      --argjson tpl "$tpl_create" \
       --arg redirect "$redirect_uri" \
       --arg origin "$web_origin" \
       --arg postlogout "$post_logout" \
