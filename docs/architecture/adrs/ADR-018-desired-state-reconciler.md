@@ -82,7 +82,8 @@ operation toward the intent, and records the outcome with backoff.
      cleanup's two deletes), plus the paginated `listPlatformProfiles` at
      one per-page `GATEWAY_RPC_TIMEOUT_MS` deadline up to its 100-page cap;
    - the awaited shared-env ConfigMap GET (`KUBERNETES_TIMEOUT_MS`, a
-     compiled 10 s bound);
+     compiled 10 s WALL-CLOCK deadline over the whole call, not only the
+     socket-inactivity timeout; a trickling response cannot outlive it);
    - seventeen awaited database statements — the 13 step statements (the
      fresh-agent and two config reads, the harness/shared-provider/ceiling/
      approved-rule/override/credential reads, the channel key read + upsert
@@ -91,7 +92,10 @@ operation toward the intent, and records the outcome with backoff.
      bounded by BOTH `DATABASE_STATEMENT_TIMEOUT_MS` (the server timer,
      which also bounds lock waits) and `DATABASE_QUERY_TIMEOUT_MS` (the
      independent client timer), and fourteen pool checkouts bounded by
-     `DATABASE_CONNECT_TIMEOUT_MS`;
+     `DATABASE_CONNECT_TIMEOUT_MS`. These are the pool's EFFECTIVE timers:
+     the loader drops a `statement_timeout`/`query_timeout` query parameter
+     from `DATABASE_URL`, so pg's URI-over-options precedence cannot raise
+     the deadlines the sum is priced from;
    - a fixed one-minute slack for the unpriced tail (SA-token/CA file reads,
      JSON parsing, crypto, event-loop dispatch).
 
@@ -198,6 +202,12 @@ operation toward the intent, and records the outcome with backoff.
 
 - **Running cap.** Counted from the durable projection (one `lifecycleStates`
   read, no gateway call), checked before the intent write; 409 immediate.
+  A slot is occupied while the projection is `running`/`starting` or the
+  observed sandbox state is `running`/`starting` (`occupiesRunningSlot`), so
+  a display `error` — the attempt bound, including #373's
+  `session_channel_unavailable` — never releases a physically running
+  sandbox; a genuinely `off`/`error` sandbox occupies nothing. The display
+  status stays the UI word (never rewritten for the cap).
   Advisory strength is unchanged (count-then-write without a row lock): a
   concurrent start can still overshoot by one.
 - **Residuals.** (a) A config PUT and a reconcile step can still overlap —

@@ -31,7 +31,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   inside its locked span; configuration writes keep the per-agent lock. The
   gateway request-id recipes are unchanged (ADR-009), and the lifecycle
   routes audit their one committed intent while the reconciler emits nothing
-  (ADR-018, ADR-015 amendment).
+  (ADR-018, ADR-015 amendment). The database statement/query timers are the
+  pool's EFFECTIVE deadlines (a URL's `statement_timeout`/`query_timeout`
+  parameters are dropped so pg cannot override them), the awaited ConfigMap
+  read is a wall-clock bound rather than socket inactivity, and the running
+  cap counts an observed `running`/`starting` sandbox even when the display
+  projects `error` (#373's `session_channel_unavailable`), so a display
+  error never releases a physical slot.
 - feat(lifecycle): supervised session-host start (#373, M26) — the session
   host now starts from the reconciler instead of the create path: a
   converged agent whose sandbox is observed ready, whose harness is

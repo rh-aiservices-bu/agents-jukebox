@@ -72,7 +72,11 @@ console:
   # statement_timeout=0 (startup `options` GUC) so the advisory-lock wait
   # and migration DDL stay unbounded while workload queries keep the 10 s
   # bound.
-  # The backend fails loud on a non-positive-integer.
+  # The backend fails loud on a non-positive-integer. These are the pool's
+  # EFFECTIVE deadlines: a `statement_timeout`/`query_timeout` query
+  # parameter in an external DATABASE_URL is dropped before pg sees it, so
+  # the URL cannot override them (the reconciler lease is priced from these
+  # values, #372).
   database:
     mountPath: /etc/agents-jukebox-db
     poolMax: 10

@@ -1016,10 +1016,13 @@ column is not an activity signal: a rename moves it too (#224).
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished at the intent write); 409
 `running_limit_reached` (#94/#372 — the agent OWNER's durable running count
-(`running`/`starting`) has reached `max_running_agents_per_user`; a
+(`running`/`starting`, or an observed `running`/`starting` sandbox whose
+display is `error` — [§ Status projection](#status-projection-80-372)) has
+reached `max_running_agents_per_user`; a
 shared user's or another admin's start consumes the owner's slots, and
 the exemption covers only an admin's OWN agents; a start of an agent
-already `running`/`starting` occupies no new slot and is allowed through;
+already occupying a slot (projected or observed `running`/`starting`)
+occupies no new slot and is allowed through;
 advisory-strength under concurrent starts — the count is a projection, not
 a row lock); 500
 `internal` (the route's generic catch-all for any unexpected handler
@@ -1093,8 +1096,9 @@ Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (the row vanished
 at the intent write); **409 `running_limit_reached`**: a recreate ends in a
 sandbox create, so it is charged against the agent OWNER's running quota
 exactly like a start (#94 review ruling; a recreate of a stopped agent is
-not a cap bypass; the already-`running`/`starting` short-circuit keeps the
-legitimate running-agent recreate passing — it occupies no new slot — and
+not a cap bypass; the already-occupying short-circuit (projected or observed
+`running`/`starting`) keeps the legitimate running-agent recreate passing —
+it occupies no new slot — and
 the check runs before the intent, so a refused recreate leaves the sandbox
 untouched); 429 `rate_limited` (10/60 s, #184; the `x-ratelimit-*` headers
 as on `start`); 500 `internal`.
@@ -1839,14 +1843,17 @@ Who: any session (the global gate only). The caller's own view of the
 per-user limits (#94/#143): the `quotas` singleton's three values plus the
 caller's own usage — one `listOwnedAgents` read, one `countKeptVolumes`
 read and one `lifecycleStates` projection (#372: the durable desired/
-observed state; `running`/`starting` count as running; see
+observed state; a slot counts while the projection is `running`/`starting`
+or the observed sandbox is `running`/`starting`, so a display `error` does
+not release a physically running sandbox; see
 [Status projection](#status-projection-80-372)). No gateway call, no cache.
 
 Success: 200 `QuotasUsage` (`packages/shared/src/quotas.ts`):
 `maxAgentsPerUser`, `maxRunningAgentsPerUser`, `maxKeptVolumesPerUser`
 (`0 = no cap`), `ownedAgents` (rows the caller owns; shared agents never
 count), `runningAgents` (the caller's owned agents projected
-`running`/`starting`) and `keptVolumes` (the caller's own
+`running`/`starting`, plus any observed `running`/`starting` sandbox whose
+display is `error`) and `keptVolumes` (the caller's own
 `agent_kept_volumes` rows — a live count of the kept bound's usage, the
 `deleteData=false` deletes included).
 
@@ -2175,6 +2182,17 @@ as well as "the user asked for running and the sandbox is not there yet";
 `stopping` is the reverse. A stop of an already-stopped sandbox answers
 `stopping` for at most one reconcile tick (the stale no-op, ADR-018 D5).
 `last_error` never rides the wire.
+
+**Running-slot accounting.** The running cap and `GET /api/quotas` count a
+slot while the projected status is `running`/`starting` **or** the observed
+sandbox state is `running`/`starting`, whatever the display word. A
+projected `error` — the attempt bound, including #373's
+`session_channel_unavailable` — therefore never releases the slot of a
+sandbox that is still physically running; a genuinely `off`/`error` observed
+sandbox does not occupy one. The display status is unchanged: `error` stays
+the UI word (the cap reads `observed_state`, never rewrites the projection).
+This also keeps a channel-errored agent's own start/recreate passable: it
+already occupies its slot, so the intent adds no new one.
 
 The 8-attempt failure budget is shared by lifecycle steps and session-host
 supervision (#373): an agent whose chat channel never connects records

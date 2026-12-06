@@ -8,6 +8,7 @@
 import { Writable } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { RECONCILE_MAX_ATTEMPTS, SESSION_CHANNEL_UNAVAILABLE } from '../agents/runtime.js';
 import { createApp } from '../app.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
@@ -85,11 +86,13 @@ describe('GET /api/quotas', () => {
     const startId = 'f0000002-0000-4000-8000-000000000002';
     const stopId = 'f0000003-0000-4000-8000-000000000003';
     const errId = 'f0000004-0000-4000-8000-000000000004';
+    const channelId = 'f0000006-0000-4000-8000-000000000006';
     for (const [id, name] of [
       [runId, 'owned-running'],
       [startId, 'owned-starting'],
       [stopId, 'owned-stopped'],
       [errId, 'owned-error'],
+      [channelId, 'owned-channel-down'],
     ] as const) {
       await store.createAgent({
         id,
@@ -128,6 +131,19 @@ describe('GET /api/quotas', () => {
       { agent: { id: errId, generation: 1 }, status: 'error' },
       { agent: { id: sharedId, generation: 1 }, status: 'running' },
     ]);
+    // #373 — observed ready, 8 attempts burned, channel unavailable: the
+    // display projects `error` but the sandbox still occupies the owner's
+    // slot (the cap follows the physical sandbox, not the display word).
+    states.set(channelId, {
+      agentId: channelId,
+      desiredState: 'running',
+      observedState: 'running',
+      appliedGeneration: 1,
+      generation: 1,
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
     ctx.runtime.setLifecycleStates(states);
 
     const res = await withSession(ctx.app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
@@ -136,8 +152,10 @@ describe('GET /api/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
-      ownedAgents: 4,
-      runningAgents: 2, // running + starting; off/error do not count, shared is not owned
+      ownedAgents: 5,
+      // running + starting + the channel-down running sandbox; off/error do
+      // not count, shared is not owned.
+      runningAgents: 3,
       keptVolumes: 0,
     });
   });

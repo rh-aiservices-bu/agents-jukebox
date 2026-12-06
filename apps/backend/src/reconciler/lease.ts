@@ -28,13 +28,18 @@
 //                                 (the SDK takes whole seconds, so the wait
 //                                 is the ceil);
 //   shared-env read               `KUBERNETES_TIMEOUT_MS` for the ConfigMap
-//                                 GET `createSandbox` awaits;
+//                                 GET `createSandbox` awaits (a wall-clock
+//                                 deadline over the whole call);
 //   database statements           each awaited statement is bounded by both
 //                                 `DATABASE_STATEMENT_TIMEOUT_MS` (server
 //                                 timer) and `DATABASE_QUERY_TIMEOUT_MS`
 //                                 (client timer) — independent timers, each
 //                                 priced — and each pool checkout by
-//                                 `DATABASE_CONNECT_TIMEOUT_MS`;
+//                                 `DATABASE_CONNECT_TIMEOUT_MS`. These are
+//                                 the pool's EFFECTIVE timers: the loader
+//                                 drops a URL's statement_timeout/
+//                                 query_timeout parameters so pg cannot
+//                                 override them (db/connection.ts);
 //   slack                         a fixed minute for the unpriced parts
 //                                 (file reads, parsing, event-loop dispatch).
 //
@@ -129,9 +134,10 @@ export const RECONCILE_STEP_DB_STATEMENTS = 17;
 export const RECONCILE_STEP_DB_CHECKOUTS = 14;
 
 /** The one awaited non-gateway call in `createSandbox`: the shared-env
- *  ConfigMap GET, bounded by the Kubernetes client's compiled timeout. A
- *  fixed term (not a deployment knob) priced so the enumeration stays
- *  complete. */
+ *  ConfigMap GET, bounded by the Kubernetes client's wall-clock deadline
+ *  (kube/request.ts — a timer from call start to settle, not the socket
+ *  inactivity timeout, so a trickling response cannot outlive it). A fixed
+ *  term (not a deployment knob) priced so the enumeration stays complete. */
 export const RECONCILE_STEP_SHARED_ENV_READ_MS = KUBERNETES_TIMEOUT_MS;
 
 /** The unpriced tail of a step: SA-token/CA file reads, JSON parsing, crypto

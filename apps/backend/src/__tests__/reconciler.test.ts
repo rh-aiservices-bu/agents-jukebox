@@ -1164,6 +1164,41 @@ describe('reconciler loop (unit)', () => {
     expect(loadAgentRuntimeConfig({}).deleteTimeoutMs).toBe(45_000);
   });
 
+  it('a URL statement_timeout/query_timeout cannot raise the derived lease', () => {
+    // pg parses URI parameters over explicit options; the loader drops the
+    // two deadline parameters, so the values passed into the derivation (and
+    // therefore the TTL) are the env values, not the URL's. The db-connection
+    // test constructs a real pg Client and proves those are the effective
+    // pool timers.
+    const hostile = loadDatabaseConfig({
+      DATABASE_URL: 'postgresql://u:p@db:5432/app?statement_timeout=120000&query_timeout=120000',
+      DATABASE_STATEMENT_TIMEOUT_MS: '1000',
+      DATABASE_QUERY_TIMEOUT_MS: '1000',
+    });
+    expect(hostile.statementTimeoutMs).toBe(1000);
+    expect(hostile.queryTimeoutMs).toBe(1000);
+    const priced = deriveReconcileLeaseTtlMs({
+      ...RECONCILE_STEP_BOUNDS_FALLBACK,
+      dbStatementTimeoutMs: hostile.statementTimeoutMs,
+      dbQueryTimeoutMs: hostile.queryTimeoutMs,
+    });
+    expect(priced).toBe(
+      deriveReconcileLeaseTtlMs({
+        ...RECONCILE_STEP_BOUNDS_FALLBACK,
+        dbStatementTimeoutMs: 1000,
+        dbQueryTimeoutMs: 1000,
+      }),
+    );
+    // The superseded behavior (pricing the URL's 120 s) would be far larger.
+    expect(priced).toBeLessThan(
+      deriveReconcileLeaseTtlMs({
+        ...RECONCILE_STEP_BOUNDS_FALLBACK,
+        dbStatementTimeoutMs: 120_000,
+        dbQueryTimeoutMs: 120_000,
+      }),
+    );
+  });
+
   it('a claimed step renews twice and settles without a heartbeat', async () => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, { desired: 'running', observed: 'off' });

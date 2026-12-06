@@ -35,7 +35,9 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
   // the caller reads only their OWN numbers, so there is no admin branch).
   // A failed quotas or projection read is a 500: an unknown usage number
   // would be misleading. The running count is the durable projection (#372,
-  // ADR-018): `running`/`starting` occupy a slot, `error` does not.
+  // ADR-018): `running`/`starting` occupy a slot, and so does an observed
+  // running/starting sandbox whose display word is `error` (the #373
+  // session-channel bound never releases a physical slot).
   app.get('/api/quotas', { errorHandler: adminRouteErrorHandler }, async (req, reply) => {
     const quotas = await quotasStore.getQuotas();
     const owned = await store.listOwnedAgents(req.user.sub);

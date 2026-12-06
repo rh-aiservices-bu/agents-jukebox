@@ -18,6 +18,9 @@ export interface DatabaseConfig {
   // #181 — statement_timeout/idle_in_transaction_session_timeout ride the
   // startup packet as server GUCs; query_timeout is a client-side read
   // timer. All three env-tunable, fail-loud on a non-positive integer.
+  // #372 — these values are authoritative: `loadDatabaseConfig` drops a
+  // URL's `statement_timeout`/`query_timeout` parameters so pg cannot
+  // override them (the reconciler lease is priced from this config).
   statementTimeoutMs: number; // DATABASE_STATEMENT_TIMEOUT_MS, default 10000
   idleInTxTimeoutMs: number; // DATABASE_IDLE_TX_TIMEOUT_MS, default 5000
   queryTimeoutMs: number; // DATABASE_QUERY_TIMEOUT_MS, default 30000
@@ -101,6 +104,17 @@ export function loadDatabaseConfig(env: Record<string, string | undefined>): Dat
     const password = readSecretFile(env, 'DATABASE_PASSWORD_PATH');
     url.password = encodeURIComponent(password);
   }
+
+  // #372 — pg parses URI query parameters OVER the explicit Pool options
+  // (pg-connection-string index.js:39-42 → pg connection-parameters.js:57-61),
+  // so a URL could silently replace the statement/query deadlines the
+  // reconciler's lease is priced from. The env settings are authoritative:
+  // drop these two parameters before the URL reaches pg. Everything else
+  // (sslmode, host, …) is preserved; a URL `options=-c …` cannot override
+  // the explicit startup GUCs, which Postgres applies after the command-line
+  // options (postinit.c process_startup_options).
+  url.searchParams.delete('statement_timeout');
+  url.searchParams.delete('query_timeout');
 
   const poolMax = positiveIntEnv(env, 'DATABASE_POOL_MAX', DATABASE_POOL_MAX_DEFAULT);
   const connectTimeoutMs = positiveIntEnv(env, 'DATABASE_CONNECT_TIMEOUT_MS', 10_000);

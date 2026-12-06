@@ -9,6 +9,7 @@ import {
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RECONCILE_MAX_ATTEMPTS, SESSION_CHANNEL_UNAVAILABLE } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
@@ -27,6 +28,7 @@ import {
   createFakeAgentVolumes,
   createMemoryAgentStore,
   GROUP_MEMBER,
+  lifecycleStateFor,
   type MemoryAgentStore,
   NO_AGENT_LIMIT,
   OWNER,
@@ -6814,6 +6816,96 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'running_limit_reached');
       expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#373: a channel-down sandbox still consumes its owner’s slot at the cap', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    // The #373 exhaustion row: the sandbox is observed ready but the session
+    // host never connected and the 8-attempt budget is burned — the display
+    // projects `error` while the sandbox keeps running. It must keep
+    // occupying the owner's only slot, or a second agent's start would pass.
+    const states = agentLifecycleStates([{ agent: agentA, status: 'off' }]);
+    states.set(running.id, {
+      ...lifecycleStateFor(running, 'running'),
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("#373: the channel-down agent's own start is still allowed at the cap", async () => {
+    const store = createMemoryAgentStore();
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    // The display error must not deadlock the remedy: the agent's own slot
+    // is the one it already occupies, so its start adds no new slot.
+    const states = new Map([
+      [
+        running.id,
+        {
+          ...lifecycleStateFor(running, 'running'),
+          attempts: RECONCILE_MAX_ATTEMPTS,
+          lastError: SESSION_CHANNEL_UNAVAILABLE,
+          channelState: 'unavailable',
+        },
+      ],
+    ]);
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${running.id}/start` });
+      expect(res.statusCode).toBe(200);
+      expect(runtime.calls.some((c) => c.op === 'requestStart' && c.agentId === running.id)).toBe(
+        true,
+      );
     } finally {
       await app.close();
     }

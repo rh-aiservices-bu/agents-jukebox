@@ -104,6 +104,7 @@ import {
   AgentRuntimeError,
   countActiveAgents,
   DEFAULT_LIFECYCLE_STATE,
+  occupiesRunningSlot,
   projectAgentStatus,
 } from './runtime.js';
 import type { AgentStore } from './store.js';
@@ -478,12 +479,18 @@ async function readSharedProviders(
 // One `lifecycleStates` read — no gateway call, no 3 s cache: a DB failure
 // propagates to `agentRouteErrorHandler` (500), fail-closed, never a silent
 // uncapped start. Advisory strength is unchanged (count-then-write without a
-// row lock), documented in ADR-018; `running`/`starting` occupy a slot,
-// `error` does not.
+// row lock), documented in ADR-018; a slot is occupied while the sandbox is
+// projected running/starting or observed running/starting — a display
+// `error` (the attempt bound, #373's `session_channel_unavailable`) never
+// releases the physical slot.
 //
-// An agent already projecting `running`/`starting` is let through: its start
+// An agent whose sandbox already occupies a slot is let through: its start
 // is the reconciler's converged no-op and occupies no NEW slot (api.md:
-// already running → no-op success).
+// already running → no-op success). The same pass-through applies when the
+// observed sandbox is running/starting but the projection reads `error`:
+// without it, the display error would count the agent against its own slot
+// and a cap-1 owner could not re-start or recreate the very agent that
+// needs the remedy.
 async function checkRunningCap(input: {
   agent: Agent;
   caller: AgentCaller;
@@ -500,8 +507,7 @@ async function checkRunningCap(input: {
   }
   const owned = await input.store.listOwnedAgents(input.agent.ownerSub);
   const states = await input.runtime.lifecycleStates(owned.map((agent) => agent.id));
-  const ownStatus = projectAgentStatus(states.get(input.agent.id) ?? DEFAULT_LIFECYCLE_STATE);
-  if (ownStatus === 'running' || ownStatus === 'starting') {
+  if (occupiesRunningSlot(states.get(input.agent.id) ?? DEFAULT_LIFECYCLE_STATE)) {
     return undefined;
   }
   if (countActiveAgents(owned, states) >= maxRunningAgentsPerUser) {

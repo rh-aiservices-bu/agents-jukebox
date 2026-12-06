@@ -29,10 +29,12 @@ import {
   agentRequestId,
   composeAgentCreateRequest,
   composeAgentEnvironment,
+  countActiveAgents,
   createAgentRuntime,
   loadAgentRuntimeConfig,
   observedStateOf,
   projectAgentStatus,
+  RECONCILE_MAX_ATTEMPTS,
 } from '../agents/runtime.js';
 import type { HarnessRuntimeConfig } from '../config.js';
 import {
@@ -212,6 +214,51 @@ describe('projectAgentStatus (durable projection)', () => {
     expect(projectAgentStatus({ ...stopped, observedState: 'running' })).toBe('stopping');
     expect(projectAgentStatus({ ...stopped, observedState: 'starting' })).toBe('stopping');
     expect(projectAgentStatus({ ...stopped, observedState: 'stopping' })).toBe('stopping');
+  });
+});
+
+// #94/#373 — the running cap follows the PHYSICAL sandbox: a display
+// `error` (the attempt bound, session_channel_unavailable) must not release
+// the slot of an observed-running sandbox.
+describe('countActiveAgents (running cap)', () => {
+  const OTHER_ID = 'b0000000-0000-4000-8000-000000000002';
+  const agent = makeAgent();
+  const other = makeAgent({ id: OTHER_ID });
+  const state = (over: Partial<LifecycleState> = {}): LifecycleState => ({
+    agentId: agent.id,
+    desiredState: 'running',
+    observedState: 'running',
+    appliedGeneration: 1,
+    generation: 1,
+    attempts: 0,
+    lastError: null,
+    channelState: null,
+    ...over,
+  });
+
+  it('#373: a session_channel_unavailable sandbox keeps its owner’s slot', () => {
+    const channelDown = state({
+      observedState: 'running',
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: 'session_channel_unavailable',
+      channelState: 'unavailable',
+    });
+    expect(projectAgentStatus(channelDown)).toBe('error');
+    const states = new Map([[agent.id, channelDown]]);
+    expect(countActiveAgents([agent], states)).toBe(1);
+  });
+
+  it('a genuinely stopped or errored sandbox occupies no slot', () => {
+    const states = new Map([
+      [agent.id, state({ desiredState: 'stopped', observedState: 'off' })],
+      [OTHER_ID, state({ observedState: 'error' })],
+    ]);
+    expect(countActiveAgents([agent, other], states)).toBe(0);
+  });
+
+  it('an observed-running sandbox counts even while the intent is stopped', () => {
+    const states = new Map([[agent.id, state({ desiredState: 'stopped' })]]);
+    expect(countActiveAgents([agent], states)).toBe(1);
   });
 });
 

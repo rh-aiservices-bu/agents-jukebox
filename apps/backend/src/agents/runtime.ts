@@ -205,18 +205,35 @@ export const DEFAULT_LIFECYCLE_STATE: LifecycleState = {
   channelState: null,
 };
 
+/** #94/#372 — does this row occupy a running slot? A slot is occupied while
+ *  the projected status is `running`/`starting` (a pending create included)
+ *  OR the observed sandbox state is `running`/`starting`. The second arm is
+ *  what keeps a display `error` from releasing a physical slot: the #373
+ *  session-channel bound and the attempt bound both project `error` while
+ *  the sandbox keeps running, and `error` is a UI word, never a capacity
+ *  fact. A row that is neither projected nor observed running/starting (a
+ *  genuinely stopped or errored sandbox) occupies nothing. Pure so the
+ *  start/recreate routes and the `GET /api/quotas` usage share one
+ *  definition (api.md § Status projection). */
+export function occupiesRunningSlot(state: LifecycleState): boolean {
+  const status = projectAgentStatus(state);
+  if (status === 'running' || status === 'starting') {
+    return true;
+  }
+  return state.observedState === 'running' || state.observedState === 'starting';
+}
+
 /** #94 — the max-running cap's count: one durable projection per agent,
- *  `running` and `starting` occupy a slot (`off`/`stopping`/`error` do not —
- *  the status model, api.md § Status projection). Pure so the start/recreate
- *  routes and the `GET /api/quotas` usage share one definition. */
+ *  `running` and `starting` occupy a slot, plus any observed-running/starting
+ *  sandbox the display projection calls `error` or `stopping`
+ *  (`occupiesRunningSlot`; api.md § Status projection). */
 export function countActiveAgents(
   agents: readonly Agent[],
   states: ReadonlyMap<string, LifecycleState>,
 ): number {
   let active = 0;
   for (const agent of agents) {
-    const status = projectAgentStatus(states.get(agent.id) ?? DEFAULT_LIFECYCLE_STATE);
-    if (status === 'running' || status === 'starting') {
+    if (occupiesRunningSlot(states.get(agent.id) ?? DEFAULT_LIFECYCLE_STATE)) {
       active += 1;
     }
   }
