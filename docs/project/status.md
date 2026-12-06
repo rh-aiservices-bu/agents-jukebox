@@ -51,8 +51,8 @@ setup entries (never grants), is cap-aware on start and reports
 (rev 31): realm reconciled, delegated exchange + identical agent list,
 provision from an offering (recorded release, pinned pod image, running),
 unsupported 422, recreate keeps the release across a catalog change, old-way
-agent starts, 409 / 403 off-list / 401 wrong-audience negatives. Follow-ups
-the follow-ups #454–#458 cover the binding-ref column, the credential link,
+agent starts, 409 / 403 off-list / 401 wrong-audience negatives. The
+follow-ups (#454–#458) cover the binding-ref column, the credential link,
 an actionable pending request, and the provisioning retry/fencing edge
 cases.
 
