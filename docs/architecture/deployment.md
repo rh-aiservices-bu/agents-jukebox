@@ -1610,11 +1610,13 @@ attached to a ccbox agent. A pre-existing colliding attachment is not
 migrated: its next create/recreate answers the runtime's `502
 credential_env_var_conflict` with the delete-and-recreate remedy below.
 
-Residual: the console cannot read a live provider instance's credential
-env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
-platform provider created before a committed profile rename keeps
-injecting the old name (see
-`infra/dev-install/providers.md` § 4b). A collision that still reaches
+Residual: the standalone #334 credential guard is profile-based and does
+not read a live provider instance's stored credential names, so a platform
+provider created before a committed profile rename keeps injecting the old
+name (see `infra/dev-install/providers.md` § 4b). The #342 shared-provider
+guards do read them (`listProviders` returns the stored key names with the
+values redacted; the console never reads a value). A collision that still
+reaches
 the sandbox create — that residual, or a pre-existing row — answers
 `502 credential_env_var_conflict` on start/recreate with a fixed
 delete-and-recreate remedy, never the opaque `agent_runtime_failed`; the
