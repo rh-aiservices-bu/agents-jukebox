@@ -10,21 +10,25 @@
 //
 // #373 — session-host supervision is the loop's second path, beside the
 // lifecycle step: only a `converged` row observed `running` is eligible. The
-// create/recreate step records the sandbox's composition in
-// `agent_runtime.channel_state` (`connecting` = chat env composed, `none` =
-// terminal-only); supervision never reads the live catalog, so a later admin
-// edit applies to the NEXT create/recreate. A live channel is proof (nothing
-// is exec'd) and is re-sampled after the pre-exec lease renewal, so a hello
-// that lands during that await suppresses the exec and its attempt charge. A
-// recorded `connected` phase whose channel dropped waits one grace
-// (absorbing the host's own reconnect backoff) before one bounded ensure,
-// then rechecks. A NULL phase — an intent reset, a seeded legacy row, a
-// restore — or an unknown value records no composition and never execs.
-// Ensures share the lifecycle failure budget (8 attempts), so the bound
-// names `session_channel_unavailable` and the projection is `error`; the
-// phase (`channel_state`) and `next_attempt_at` carry the schedule, so a
-// console restart resumes it. No readiness poll: the loop's observation is
-// the readiness signal.
+// create/recreate step records the sandbox's DURABLE composition in
+// `agent_runtime.chat_composed` (true = chat env/provider composed, false =
+// terminal-only or unknown); supervision never reads the live catalog, so a
+// later admin edit applies to the NEXT create/recreate. The lifecycle
+// intents reset the resettable phase (`channel_state`) only, never this
+// flag, so Start on an existing chat sandbox resumes supervision. A live
+// channel is proof (nothing is exec'd) and is re-sampled after the pre-exec
+// lease renewal, so a hello that lands during that await suppresses the exec
+// and its attempt charge. An absence on a composed sandbox — a fresh
+// create/recreate (NULL phase), an intent reset (NULL), a dropped channel
+// (`connected`) or an unknown value — first spends one 20 s grace
+// (absorbing the host's own reconnect backoff and covering a fresh create),
+// then one bounded ensure, then rechecks. A terminal-only or unknown
+// composition (`chat_composed` false: seeded legacy, a failed record, a
+// restore) never execs. Ensures share the lifecycle failure budget (8
+// attempts), so the bound names `session_channel_unavailable` and the
+// projection is `error`; the phase (`channel_state`) and `next_attempt_at`
+// carry the schedule, so a console restart resumes it. No readiness poll:
+// the loop's observation is the readiness signal.
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 
@@ -389,10 +393,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       appliedGeneration: settled.outcome.appliedGeneration,
       attempts: 'reset',
       lastError: null,
-      // A start/recreate keeps the composition the create just recorded in
-      // `channel_state`; a stop has no channel to keep and clears it. The
-      // delete a recreate performs makes the old phase stale, so the
-      // create's write (or a failed create leaving NULL) is the truth.
+      // A start/recreate leaves the phase to the create's composition write
+      // (or to the intent's reset when the create failed); a stop has no
+      // channel to keep and clears the phase. The durable `chat_composed`
+      // marker is never touched by a step outcome — only the create writes it.
       channelState: action === 'stop' ? null : undefined,
       nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
     });
@@ -416,6 +420,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     const appliedGeneration = row.appliedGeneration === null ? agent.generation : null;
     const hostAction = selectSessionHostAction({
       channelConnected: connected,
+      chatComposed: row.chatComposed,
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
@@ -429,27 +434,11 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       });
       return;
     }
-    if (hostAction === 'unknown') {
-      // No recorded composition (NULL after an intent reset, a seeded legacy
-      // row, a restore) or a phase this version does not know: observation
-      // only, never an exec. The stored NULL is kept — recording `none` here
-      // would claim a terminal composition the row never proved. A catalog
-      // edit cannot rearm supervision either; the next create/recreate
-      // records the composition it actually composes.
-      await lease.finish(deps.db, agent.id, holder, intent, {
-        observedState: 'running',
-        appliedGeneration,
-        attempts: 'keep',
-        lastError: row.lastError,
-        channelState: undefined,
-        nextAttemptAt: new Date(Date.now() + observeIntervalMs),
-      });
-      return;
-    }
     if (hostAction === 'unsupervised') {
-      // Healthy running sandbox with no session channel (terminal-only):
-      // evaluate once per supervision re-arm, then never read the catalog for
-      // it again.
+      // Healthy running sandbox whose recorded composition is not chat
+      // (`chat_composed` false: terminal-only, a seeded legacy row, or a
+      // restore). Never exec, whatever the live catalog now says; the phase
+      // records `none` and the durable flag stays the gate.
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
@@ -461,6 +450,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       return;
     }
     if (hostAction === 'grace') {
+      // An absence just began (a fresh create/recreate, an intent reset, a
+      // dropped channel, or no phase at all): wait one settle window and
+      // record `connecting`, whose due read issues the ensure. No exec here,
+      // nothing charged.
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,

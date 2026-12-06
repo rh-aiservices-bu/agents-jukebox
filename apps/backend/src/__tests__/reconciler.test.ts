@@ -111,6 +111,8 @@ interface Row {
   generation: number;
   attempts: number;
   lastError: string | null;
+  /** #373 — the durable composition; only the create/recreate write sets it. */
+  chatComposed: boolean;
   channelState: string | null;
   /** The migration-027 intent marker: only intent writes bump it. */
   intentVersion: number;
@@ -159,7 +161,9 @@ interface Harness {
   };
   due(agentId: string): void;
   setDesiredState(agentId: string, desired: 'running' | 'stopped'): void;
-  setChannelState(agentId: string, value: string | null): void;
+  /** The create/recreate composition write: both the durable marker and the
+   *  phase it starts from. */
+  setComposition(agentId: string, chatComposed: boolean, channelState: string | null): void;
   setChannel(agentId: string, connected: boolean): void;
   bumpGeneration(agentId: string): void;
   addAgent(agent: Agent): void;
@@ -238,6 +242,7 @@ function makeHarness(opts?: {
           generation: agent.generation,
           attempts: 0,
           lastError: null,
+          chatComposed: false,
           channelState: null,
           intentVersion: 0,
           nextAt: Date.now() - 1,
@@ -355,6 +360,7 @@ function makeHarness(opts?: {
           generation: row.generation,
           attempts: row.attempts,
           lastError: row.lastError,
+          chatComposed: row.chatComposed,
           channelState: row.channelState,
           intentVersion: row.intentVersion,
         });
@@ -479,7 +485,8 @@ function makeHarness(opts?: {
       row.desired = 'running';
       row.attempts = 0;
       row.lastError = null;
-      row.channelState = null;
+      // The intent resets the phase only; the composition survives.
+      row.channelState = row.chatComposed ? null : 'none';
       row.intentVersion += 1;
       row.nextAt = Date.now() - 1;
     },
@@ -495,17 +502,21 @@ function makeHarness(opts?: {
         row.desired = desired;
         row.attempts = 0;
         row.lastError = null;
-        row.channelState = null;
+        // The intent resets the phase only, never the composition: a
+        // composed row goes back to NULL (a fresh absence, so the next
+        // evaluation spends its grace) and a terminal-only one to `none`.
+        row.channelState = row.chatComposed ? null : 'none';
         // Every intent write bumps the migration-027 marker, even when
         // desired/generation/attempts do not move (the same-state Start).
         row.intentVersion += 1;
         row.nextAt = Date.now() - 1;
       }
     },
-    setChannelState(agentId, value) {
+    setComposition(agentId, chatComposed, channelState) {
       const row = rows.get(agentId);
       if (row !== undefined) {
-        row.channelState = value;
+        row.chatComposed = chatComposed;
+        row.channelState = channelState;
       }
     },
     setChannel(agentId, isConnected) {
@@ -552,6 +563,7 @@ function addRow(
     generation: 1,
     attempts: 0,
     lastError: null,
+    chatComposed: false,
     channelState: null,
     intentVersion: 0,
     nextAt: Date.now() - 1,
@@ -637,7 +649,28 @@ describe('selectAction (the decision table)', () => {
 });
 
 describe('selectSessionHostAction (the supervision table)', () => {
-  it('a live channel is proof regardless of the persisted phase', () => {
+  it('a live channel is proof regardless of the composition and phase', () => {
+    for (const chatComposed of [true, false]) {
+      for (const channelState of [
+        null,
+        'none',
+        'connected',
+        'connecting',
+        'disconnected',
+        'unavailable',
+        'weird',
+      ]) {
+        expect(
+          selectSessionHostAction({ channelConnected: true, chatComposed, channelState }),
+        ).toBe('converged');
+      }
+    }
+  });
+
+  it('a non-chat composition is never supervised, whatever the phase', () => {
+    // The durable composition gate: terminal-only, a seeded legacy row and a
+    // restore are all `chatComposed: false` and never exec, even if the live
+    // catalog would now say chat.
     for (const channelState of [
       null,
       'none',
@@ -647,47 +680,61 @@ describe('selectSessionHostAction (the supervision table)', () => {
       'unavailable',
       'weird',
     ]) {
-      expect(selectSessionHostAction({ channelConnected: true, channelState })).toBe('converged');
+      expect(
+        selectSessionHostAction({ channelConnected: false, chatComposed: false, channelState }),
+      ).toBe('unsupervised');
     }
   });
 
-  it('maps the recorded composition/phase to its action', () => {
-    expect(selectSessionHostAction({ channelConnected: false, channelState: 'none' })).toBe(
-      'unsupervised',
-    );
-    expect(selectSessionHostAction({ channelConnected: false, channelState: 'connected' })).toBe(
-      'grace',
-    );
-    expect(selectSessionHostAction({ channelConnected: false, channelState: 'connecting' })).toBe(
-      'ensure',
-    );
-    expect(selectSessionHostAction({ channelConnected: false, channelState: 'disconnected' })).toBe(
-      'ensure',
-    );
-    expect(selectSessionHostAction({ channelConnected: false, channelState: 'unavailable' })).toBe(
-      'exhausted',
-    );
-  });
-
-  it('a NULL or unknown phase never execs: no composition was recorded', () => {
-    expect(selectSessionHostAction({ channelConnected: false, channelState: null })).toBe(
-      'unknown',
-    );
-    expect(selectSessionHostAction({ channelConnected: false, channelState: 'weird' })).toBe(
-      'unknown',
-    );
+  it('a composed sandbox spends one grace on an absence, then ensures', () => {
+    // NULL (a fresh create/recreate, an intent reset), a dropped channel and
+    // an unknown value mean the absence just began: one grace, no exec yet.
+    for (const channelState of [null, 'connected', 'weird']) {
+      expect(
+        selectSessionHostAction({ channelConnected: false, chatComposed: true, channelState }),
+      ).toBe('grace');
+    }
+    // `connecting` is only readable once due, i.e. after the grace; a
+    // recheck after an ensure is due immediately.
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        channelState: 'connecting',
+      }),
+    ).toBe('ensure');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        channelState: 'disconnected',
+      }),
+    ).toBe('ensure');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        channelState: 'unavailable',
+      }),
+    ).toBe('exhausted');
   });
 });
 
 describe('session host supervision (#373)', () => {
   const A = 'a0000000-0000-4000-8000-000000000001';
 
-  /** A converged, observed-ready row. `phase` is the composition the create
-   *  recorded (`connecting` for a chat-composed sandbox, `none` for a
-   *  terminal one, NULL for a row whose composition is unknown). */
-  const runningHarness = (phase: string | null = 'connecting') => {
+  /** A converged, observed-ready row with a recorded composition. `phase` is
+   *  the resettable supervision phase (NULL = an absence just began,
+   *  `connecting` = grace elapsed / ensure due, `connected` = a prior live
+   *  channel that dropped). */
+  const runningHarness = (phase: string | null = 'connecting', chatComposed = true) => {
     const harness = makeHarness({ agentIds: [A] });
-    addRow(harness, A, { desired: 'running', observed: 'running', channelState: phase });
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'running',
+      chatComposed,
+      channelState: phase,
+    });
     harness.setPhase(A, 'ready');
     return harness;
   };
@@ -698,11 +745,55 @@ describe('session host supervision (#373)', () => {
     expect(delta).toBeLessThanOrEqual(expected + 250);
   };
 
-  it('a recorded chat composition gets one ensure, then the recheck; a connect resets', async () => {
+  it('a fresh chat create waits its grace, then exactly one ensure; a connect suppresses it', async () => {
+    // The create recorded the chat composition with a NULL phase: an
+    // absence, not "ensure now".
+    const harness = runningHarness(null);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    // Inside the grace the row is not due: another tick observes only.
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+
+    // Grace elapsed: exactly one ensure, then the recheck.
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_RECHECK_MS);
+
+    // The host connects: no further exec, the budget resets.
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toHaveLength(1);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.stepCalls).toEqual([]);
+  });
+
+  it('a connect inside the fresh-create grace prevents the ensure entirely', async () => {
+    const harness = runningHarness(null);
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+  });
+
+  it('an ensure-due phase gets one ensure, then the recheck; a connect resets', async () => {
     const harness = runningHarness('connecting');
     await harness.loop.tickOnce();
-    // The create recorded the composition: the first ready observation runs
-    // the single ensure and moves to the recheck phase.
     expect(harness.ensureCalls).toEqual([A]);
     expect(harness.rows.get(A)?.channelState).toBe('disconnected');
     expect(harness.rows.get(A)?.attempts).toBe(1);
@@ -713,8 +804,6 @@ describe('session host supervision (#373)', () => {
     expect(harness.ensureCalls).toEqual([A, A]);
     expect(harness.rows.get(A)?.attempts).toBe(2);
 
-    // The channel connects: the next observation resets the budget and
-    // issues no further exec.
     harness.setChannel(A, true);
     harness.due(A);
     await harness.loop.tickOnce();
@@ -750,11 +839,40 @@ describe('session host supervision (#373)', () => {
     expect(harness.ensureCalls).toEqual([]);
   });
 
+  it('Start on an existing chat sandbox with no live host resumes supervision', async () => {
+    // The acceptance regression: the sandbox was chat-composed (its host
+    // connected, then died) and is still running. A Start resets only the
+    // phase; the durable composition survives, so the next absent-channel
+    // tick spends a fresh grace and then ensures — never a false
+    // converged/running with no host.
+    const harness = runningHarness('connected');
+    harness.setDesiredState(A, 'running');
+    const reset = harness.rows.get(A);
+    expect(reset?.chatComposed).toBe(true);
+    expect(reset?.channelState).toBeNull();
+    expect(reset?.attempts).toBe(0);
+
+    await harness.loop.tickOnce();
+    // The grace, not observe-only and not an exec inside the window.
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    // No lifecycle step ran over the same sandbox.
+    expect(harness.stepCalls).toEqual([]);
+  });
+
   it('a terminal-only composition is never exec’d, whatever the live catalog says', async () => {
-    // `'none'` is what the create recorded for a terminal-only sandbox. The
-    // loop has no catalog input at all: an admin enabling Chat later cannot
-    // change this row — it applies to the next create/recreate.
-    const harness = runningHarness('none');
+    // `'none'` is what the create recorded for a terminal-only sandbox; the
+    // durable flag is false. The loop has no catalog input at all: an admin
+    // enabling Chat later cannot change this row — it applies to the next
+    // create/recreate.
+    const harness = runningHarness('none', false);
     await harness.loop.tickOnce();
     expect(harness.rows.get(A)?.channelState).toBe('none');
     expect(harness.rows.get(A)?.attempts).toBe(0);
@@ -767,44 +885,39 @@ describe('session host supervision (#373)', () => {
     expect(harness.rows.get(A)?.channelState).toBe('none');
   });
 
-  it('a NULL phase observes only, keeps NULL and burns nothing (an intent reset invents no capability)', async () => {
-    const harness = runningHarness(null);
+  it('a composition-less row (seeded legacy, restore) observes only and never execs', async () => {
+    const harness = runningHarness(null, false);
     addRow(harness, A, {
       desired: 'running',
       observed: 'running',
       attempts: 2,
       lastError: 'agent_runtime_failed',
+      chatComposed: false,
       channelState: null,
     });
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toEqual([]);
-    // The reset is kept: no `none` is invented for a composition the row
-    // never proved, and no attempt is charged.
-    expect(harness.rows.get(A)?.channelState).toBeNull();
-    expect(harness.rows.get(A)?.attempts).toBe(2);
-    expect(harness.rows.get(A)?.lastError).toBe('agent_runtime_failed');
+    // Fail-closed: no composition is invented and no exec is attempted; the
+    // non-chat branch records `none` and resets the budget.
+    expect(harness.rows.get(A)?.chatComposed).toBe(false);
+    expect(harness.rows.get(A)?.channelState).toBe('none');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.lastError).toBeNull();
     dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
 
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toEqual([]);
-    expect(harness.rows.get(A)?.channelState).toBeNull();
+    expect(harness.rows.get(A)?.channelState).toBe('none');
   });
 
-  it('an unknown phase observes only, never execs', async () => {
-    const harness = runningHarness('weird');
-    await harness.loop.tickOnce();
-    expect(harness.ensureCalls).toEqual([]);
-    expect(harness.rows.get(A)?.channelState).toBe('weird');
-    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
-  });
-
-  it('the bound names the state, stops execs; a new create/recreate re-arms supervision', async () => {
+  it('the bound names the state, stops execs; a Start on the composed row re-arms supervision', async () => {
     const harness = runningHarness('disconnected');
     addRow(harness, A, {
       desired: 'running',
       observed: 'running',
       attempts: RECONCILE_MAX_ATTEMPTS - 1,
+      chatComposed: true,
       channelState: 'disconnected',
     });
     await harness.loop.tickOnce();
@@ -822,28 +935,33 @@ describe('session host supervision (#373)', () => {
     expect(harness.rows.get(A)?.channelState).toBe('unavailable');
     expect(harness.projectionOf(A)).toBe('error');
 
-    // A new Start intent resets the budget AND clears the phase: the cleared
-    // phase is "unknown composition", so it observes only — supervision is
-    // re-armed by the next create/recreate, not by the intent.
+    // A Start resets the budget and the phase, but NOT the composition: the
+    // same sandbox gets a fresh grace and then an ensure.
     harness.setDesiredState(A, 'running');
+    expect(harness.rows.get(A)?.chatComposed).toBe(true);
     await harness.loop.tickOnce();
-    expect(harness.rows.get(A)?.channelState).toBeNull();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
     expect(harness.rows.get(A)?.attempts).toBe(0);
     expect(harness.ensureCalls).toHaveLength(1);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
 
-    // The create/recreate records the composition it composed.
-    harness.setChannelState(A, 'connecting');
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toHaveLength(2);
     expect(harness.rows.get(A)?.attempts).toBe(1);
   });
 
-  it('a slow provisioning sandbox burns no attempt and triggers no exec', async () => {
+  it('a slow provisioning sandbox burns no attempt, preserves the composition and then spends its grace', async () => {
     const harness = makeHarness({ agentIds: [A] });
-    // The create recorded the composition while the sandbox was still
-    // provisioning: transitional observations must preserve it.
-    addRow(harness, A, { desired: 'running', observed: 'starting', channelState: 'connecting' });
+    // The create recorded the chat composition while the sandbox was still
+    // provisioning: transitional observations must preserve both the
+    // composition flag and the waiting phase.
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'starting',
+      chatComposed: true,
+      channelState: null,
+    });
     harness.setPhase(A, 'starting');
     // As many ticks as a 85 s cold pull wants: every one is `pending`.
     for (let i = 0; i < 3; i += 1) {
@@ -851,12 +969,20 @@ describe('session host supervision (#373)', () => {
       await harness.loop.tickOnce();
       expect(harness.rows.get(A)?.observed).toBe('starting');
       expect(harness.rows.get(A)?.attempts).toBe(0);
-      expect(harness.rows.get(A)?.channelState).toBe('connecting');
+      expect(harness.rows.get(A)?.chatComposed).toBe(true);
+      expect(harness.rows.get(A)?.channelState).toBeNull();
       expect(harness.ensureCalls).toEqual([]);
       dueIn(harness.rows.get(A), RECONCILE_PENDING_INTERVAL_MS);
     }
-    // Ready now: the recorded composition earns its one ensure.
+    // Ready now: the recorded chat composition earns its grace, not an
+    // immediate exec.
     harness.setPhase(A, 'ready');
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toEqual([A]);
@@ -887,16 +1013,27 @@ describe('session host supervision (#373)', () => {
     await vi.waitFor(() => expect(harness.ensureCalls).toEqual([A]));
     // Start on an already-running agent: desired_state stays `running`, the
     // generation does not move and attempts are already 0 — only the intent
-    // marker and the reset phase/due time change.
+    // marker, the reset phase/due time and the composition-preserving budget
+    // move.
     harness.setDesiredState(A, 'running');
     harness.control.ensureGate.resolve();
     await pending;
     const row = harness.rows.get(A);
     // The stale finish (attempt 1, `disconnected`, +10 s) must not undo the
     // reset.
-    expect(row).toMatchObject({ attempts: 0, channelState: null, lastError: null });
+    expect(row).toMatchObject({
+      attempts: 0,
+      chatComposed: true,
+      channelState: null,
+      lastError: null,
+    });
     expect((row?.nextAt ?? Number.POSITIVE_INFINITY) - Date.now()).toBeLessThanOrEqual(0);
     expect(harness.projectionOf(A)).toBe('running');
+
+    // The reset is not observe-only: the next tick starts the grace.
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.ensureCalls).toHaveLength(1);
   });
 
   it('a sandbox gone during the ensure burns nothing and returns to the lifecycle step', async () => {
@@ -906,6 +1043,7 @@ describe('session host supervision (#373)', () => {
     expect(harness.ensureCalls).toEqual([A]);
     expect(harness.rows.get(A)?.observed).toBe('off');
     expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.chatComposed).toBe(true);
     expect(harness.rows.get(A)?.channelState).toBeNull();
     expect(harness.rows.get(A)?.lastError).toBeNull();
     dueIn(harness.rows.get(A), RECONCILE_PENDING_INTERVAL_MS);
@@ -928,13 +1066,20 @@ describe('session host supervision (#373)', () => {
 
   it('lifecycle steps still win: stop and recreate never reach supervision', async () => {
     const stopping = makeHarness({ agentIds: [A] });
-    addRow(stopping, A, { desired: 'stopped', observed: 'running', channelState: 'connected' });
+    addRow(stopping, A, {
+      desired: 'stopped',
+      observed: 'running',
+      chatComposed: true,
+      channelState: 'connected',
+    });
     stopping.setPhase(A, 'ready');
     await stopping.loop.tickOnce();
     expect(stopping.stepCalls).toEqual([{ op: 'stop', agentId: A }]);
     expect(stopping.ensureCalls).toEqual([]);
-    // A stop has no channel to keep: the phase is cleared.
+    // A stop has no channel to keep: the phase is cleared, the composition
+    // (the sandbox's own property) survives.
     expect(stopping.rows.get(A)?.channelState).toBeNull();
+    expect(stopping.rows.get(A)?.chatComposed).toBe(true);
 
     const recreating = makeHarness({ agents: [makeAgent({ id: A, generation: 2 })] });
     addRow(recreating, A, {
@@ -942,14 +1087,15 @@ describe('session host supervision (#373)', () => {
       observed: 'running',
       applied: 1,
       generation: 2,
+      chatComposed: true,
       channelState: 'connected',
     });
     recreating.setPhase(A, 'ready');
     await recreating.loop.tickOnce();
     expect(recreating.stepCalls).toEqual([{ op: 'recreate', agentId: A }]);
     expect(recreating.ensureCalls).toEqual([]);
-    // The step does not clobber the composition record; the create inside
-    // the real step writes the new one.
+    // The step does not clobber the phase; the create inside the real step
+    // writes the new composition.
     expect(recreating.rows.get(A)?.channelState).toBe('connected');
   });
 

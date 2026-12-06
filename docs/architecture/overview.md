@@ -76,23 +76,28 @@ write time (`400 console_host_reserved`) and dropped at compose time, so
 endpoint-scoped credential substitution can never be reached from user
 policy. The session host runs in its own tmux server
 (`jukebox-session-host`) and starts from the reconciler's supervision step
-(#373): the create/recreate step records what it composed in
-`agent_runtime.channel_state` (`connecting` for a chat-composed sandbox,
-`none` for a terminal-only one) and supervision decides from that record —
-never from the live catalog row, so an admin enabling Chat later applies to
-the next create/recreate only. Once the recorded chat composition is
-observed running with an absent channel, one idempotent
-`has-session || new-session` literal is executed (a previously connected
-channel that dropped first gets a 20 s grace for the host's own reconnect;
-the pre-exec check is re-sampled after the lease renewal, so a hello that
-lands during that await suppresses the exec) — a connected channel is proof
-and executes nothing, and the create/start/recreate paths never exec the
-host. Ensures share the lifecycle 8-attempt budget; at the bound the row
-records the server-side `session_channel_unavailable` and the agent projects
-`error` until a lifecycle intent resets it (the code also reaches the agent
-read wire as `errorCode`). A NULL phase — an intent reset, a seeded legacy
-row, a restore — or an unknown value records no composition and is never
-exec'd; a terminal-only composition is never touched.
+(#373): the create/recreate step records what it composed in the durable
+`agent_runtime.chat_composed` marker (true for a chat-composed sandbox,
+false for a terminal-only or unknown one) beside the resettable supervision
+phase, and supervision decides from that record — never from the live
+catalog row, so an admin enabling Chat later applies to the next
+create/recreate only. Every absence on a composed sandbox — a fresh
+create/recreate, a lifecycle intent, or a channel that dropped — first
+spends one 20 s grace (absorbing the host's own reconnect backoff), then
+one idempotent `has-session || new-session` literal is executed (the
+pre-exec check is re-sampled after the lease renewal, so a hello that lands
+during that await suppresses the exec) — a connected channel is proof and
+executes nothing, and the create/start/recreate paths never exec the host.
+Lifecycle intents reset the phase only, never the composition, so a Start
+on an existing chat sandbox whose host is gone resumes supervision instead
+of projecting `running` with no host. Ensures share the lifecycle 8-attempt
+budget; at the bound the row records the server-side
+`session_channel_unavailable` and the agent projects `error` until a
+lifecycle intent resets it (the code also reaches the agent read wire as
+`errorCode`). A row without a recorded chat composition — a seeded legacy
+row, a restore, a refused create — is never exec'd (fail-closed); a
+terminal-only composition is never touched, whatever the live catalog now
+says.
 
 Inside the sandbox the session host owns the harness over ACP in structured
 mode, translates its traffic into the seven-kind event model, journals the
@@ -132,9 +137,10 @@ loop (`reconciler/`, #372, ADR-018) runs beside it: it claims due
 `agent_runtime` rows with PostgreSQL leases, observes each sandbox and runs
 one step toward the agent's desired state — the loop that makes start/stop
 answer before the gateway converges. It also keeps a chat agent's session
-host running (#373: one ensure exec when the composition the create recorded
-is chat and the channel is absent — a dropped channel gets its grace first,
-and a NULL/unknown composition never execs) and never starts or stops a
+host running (#373: one ensure exec when the durable composition the create
+recorded is chat and the channel is absent — every absence (a fresh create,
+an intent reset, a dropped channel) gets its grace first, and a row without
+a recorded chat composition never execs) and never starts or stops a
 sandbox for it.
 
 When the OSC tier is stale or absent, the collector falls back to a

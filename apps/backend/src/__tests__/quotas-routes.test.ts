@@ -142,6 +142,7 @@ describe('GET /api/quotas', () => {
       generation: 1,
       attempts: RECONCILE_MAX_ATTEMPTS,
       lastError: SESSION_CHANNEL_UNAVAILABLE,
+      chatComposed: true,
       channelState: 'unavailable',
     });
     ctx.runtime.setLifecycleStates(states);

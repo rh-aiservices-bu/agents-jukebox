@@ -232,6 +232,7 @@ describe('countActiveAgents (running cap)', () => {
     generation: 1,
     attempts: 0,
     lastError: null,
+    chatComposed: false,
     channelState: null,
     ...over,
   });
@@ -241,6 +242,7 @@ describe('countActiveAgents (running cap)', () => {
       observedState: 'running',
       attempts: RECONCILE_MAX_ATTEMPTS,
       lastError: 'session_channel_unavailable',
+      chatComposed: false,
       channelState: 'unavailable',
     });
     expect(projectAgentStatus(channelDown)).toBe('error');
@@ -591,6 +593,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     generation: 1,
     attempts: 0,
     lastError: null,
+    chatComposed: false,
     channelState: null,
   });
   const store: AgentRuntimeStore = {
@@ -613,11 +616,14 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     async markSeeded() {},
     async setDesiredState(agentId, desired, actor) {
       writes.push({ agentId, desired, actor });
+      const prior = states.get(agentId) ?? baseline(agentId);
       const next: LifecycleState = {
-        ...(states.get(agentId) ?? baseline(agentId)),
+        ...prior,
         desiredState: desired,
         attempts: 0,
         lastError: null,
+        // #373 — an intent resets the PHASE only, never the composition.
+        channelState: prior.chatComposed ? null : 'none',
       };
       states.set(agentId, next);
       return next;
@@ -633,12 +639,13 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         return { state: current, wrote: false };
       }
       wakes.push({ agentId, wrote: true });
+      const prior = current ?? baseline(agentId);
       const next: LifecycleState = {
-        ...(current ?? baseline(agentId)),
+        ...prior,
         desiredState: 'running',
         attempts: 0,
         lastError: null,
-        channelState: null,
+        channelState: prior.chatComposed ? null : 'none',
       };
       states.set(agentId, next);
       return { state: next, wrote: true };
@@ -654,6 +661,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         appliedGeneration: generation - 1,
         attempts: 0,
         lastError: null,
+        channelState: prior.chatComposed ? null : 'none',
       };
       states.set(agentId, next);
       return { agent: makeAgent({ id: agentId, generation }), state: next };
@@ -666,10 +674,14 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     async restore(state) {
       states.set(state.agentId, state);
     },
-    async setChannelState(agentId, channelState) {
+    async setComposition(agentId, composition) {
       const current = states.get(agentId);
       if (current !== undefined) {
-        states.set(agentId, { ...current, channelState });
+        states.set(agentId, {
+          ...current,
+          chatComposed: composition.chatComposed,
+          channelState: composition.channelState,
+        });
       }
     },
     async seed() {
@@ -1520,10 +1532,11 @@ describe('session composition record and error code (#373)', () => {
     generation: 1,
     attempts: 0,
     lastError: null,
+    chatComposed: false,
     channelState: null,
   });
 
-  it('a chat-composed create records the waiting phase; a terminal one records none', async () => {
+  it('a chat-composed create records its composition; a terminal one records none', async () => {
     const chat = makeRuntimeStore();
     chat.states.set(AGENT_ID, lifecycleRow());
     const chatDeps = makeRuntimeDeps({
@@ -1533,8 +1546,11 @@ describe('session composition record and error code (#373)', () => {
     });
     await expect(chatDeps.runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
     // The sandbox's composition is a property of the create, recorded so the
-    // reconciler never re-derives it from a later catalog edit.
-    expect(chat.states.get(AGENT_ID)?.channelState).toBe('connecting');
+    // reconciler never re-derives it from a later catalog edit. A fresh chat
+    // composition starts with no phase (an absence: supervision spends its
+    // grace before the first ensure).
+    expect(chat.states.get(AGENT_ID)?.chatComposed).toBe(true);
+    expect(chat.states.get(AGENT_ID)?.channelState).toBeNull();
 
     const terminal = makeRuntimeStore();
     terminal.states.set(AGENT_ID, lifecycleRow());
@@ -1544,6 +1560,7 @@ describe('session composition record and error code (#373)', () => {
       getHarness: vi.fn(async () => makeCatalogRow('ccbox')),
     });
     await expect(terminalDeps.runtime.start(makeAgent())).resolves.toBe('starting');
+    expect(terminal.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(terminal.states.get(AGENT_ID)?.channelState).toBe('none');
   });
 
@@ -1570,6 +1587,7 @@ describe('session composition record and error code (#373)', () => {
     });
     await runtime.start(makeAgent({ harness: 'ocbox' }));
     // The existing sandbox may not have our composition: never claim one.
+    expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
   });
 
@@ -2098,6 +2116,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 0,
             lastError: null,
+            chatComposed: false,
             channelState: null,
           },
         ],
@@ -2160,6 +2179,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 8,
             lastError: 'agent_runtime_failed',
+            chatComposed: false,
             channelState: null,
           },
         ],
@@ -2221,6 +2241,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 0,
             lastError: null,
+            chatComposed: false,
             channelState: null,
           },
         ],
@@ -2250,6 +2271,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 0,
             lastError: null,
+            chatComposed: false,
             channelState: null,
           },
         ],

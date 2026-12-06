@@ -71,11 +71,13 @@
 // the same-state Start that moves none of the other three. The
 // applied-generation marker is recorded monotonically even when the intent
 // changed — it names the generation the step actually ran at, so a completed
-// replacement is never replayed. `channel_state` (#373) follows the same
-// intent-merge rule: a finish whose claimed intent moved keeps the row's
-// phase, so a detected intent's `NULL` reset survives; an `undefined`
-// outcome phase leaves the stored value (a lifecycle step does not clobber
-// the composition the create recorded).
+// replacement is never replayed. `channel_state` (#373) is the resettable
+// supervision PHASE and follows the same intent-merge rule: a finish whose
+// claimed intent moved keeps the row's phase, so a detected intent's reset
+// survives; an `undefined` outcome phase leaves the stored value (a lifecycle
+// step does not clobber the phase the create recorded). The durable
+// COMPOSITION (`chat_composed`) is never written by a claim, a renewal, an
+// intent or a finish — only the create/recreate step's `setComposition`.
 import type { AgentStatus } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../db/connection.js';
@@ -220,6 +222,10 @@ export interface ClaimedRuntime {
   generation: number;
   attempts: number;
   lastError: string | null;
+  /** #373 — the durable composition the create/recreate recorded; the
+   *  supervision gate. Never written by a claim, renewal, intent or finish. */
+  chatComposed: boolean;
+  /** #373 — the resettable supervision phase. */
   channelState: string | null;
   /** The intent marker at claim time (migration 027): bumped by every intent
    *  write, never by the claim, a renewal or the composition write. */
@@ -232,6 +238,7 @@ interface ClaimRow {
   applied_generation: number | null;
   attempts: number;
   last_error: string | null;
+  chat_composed: boolean;
   channel_state: string | null;
   intent_version: string;
   desired_state: string;
@@ -266,8 +273,8 @@ export async function claimDueAgents(
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
-               ar.last_error, ar.channel_state, ar.intent_version, a.desired_state,
-               a.generation`,
+               ar.last_error, ar.chat_composed, ar.channel_state, ar.intent_version,
+               a.desired_state, a.generation`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -278,6 +285,7 @@ export async function claimDueAgents(
     generation: row.generation,
     attempts: row.attempts,
     lastError: row.last_error,
+    chatComposed: row.chat_composed,
     channelState: row.channel_state,
     // pg returns bigint as a string (precision guard); the marker is a small
     // counter, so Number() is exact.
@@ -367,8 +375,9 @@ export async function finishClaim(
     lastError: string | null;
     nextAttemptAt: Date;
     /** `undefined` = leave the stored phase unchanged: a lifecycle step that
-     *  did not recompose the sandbox keeps the composition recorded by the
-     *  create that composed it (#373). `null` clears it; a string writes it. */
+     *  did not recompose the sandbox keeps the phase recorded by the create
+     *  that composed it (#373). `null` clears it; a string writes it. The
+     *  durable composition (`chat_composed`) is never part of an outcome. */
     channelState: string | null | undefined;
   },
 ): Promise<boolean> {

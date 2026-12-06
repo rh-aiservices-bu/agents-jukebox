@@ -7,8 +7,11 @@
 //
 // Invariant 3: `last_error` holds an `AgentRuntimeErrorCode` word | the two
 // store-local words (`agent_not_found`, `unexpected_error`) — never gateway
-// text. `channel_state` is written by the reconciler (#373): the durable
-// session-host supervision phase; `stop_reason` remains reserved (#374).
+// text. #373 splits supervision into two columns: `chat_composed` is the
+// DURABLE composition a create/recreate recorded (written only by
+// `setComposition`, never by an intent, a claim or a finish), and
+// `channel_state` is the resettable supervision PHASE (grace/recheck/bound).
+// `stop_reason` remains reserved (#374).
 //
 // Lock order — one order everywhere so concurrent intents cannot deadlock:
 // the `agents` row FIRST, then its `agent_runtime` row. `setDesiredState`,
@@ -39,6 +42,16 @@ export interface LifecycleState {
   generation: number;
   attempts: number;
   lastError: string | null;
+  /** #373 — the durable composition: true = the sandbox was created/recreated
+   *  with the chat channel env/provider, false = terminal-only or unknown
+   *  (fail-closed). Never reset by a lifecycle intent. */
+  chatComposed: boolean;
+  /** #373 — the resettable supervision phase. NULL = an absence just began
+   *  (a fresh composition or an intent reset: spend the grace); `connecting`
+   *  = the grace elapsed / ensure due; `connected` = a live channel was
+   *  recorded; `disconnected` = an ensure ran, recheck due; `unavailable` =
+   *  the attempt bound; `none` = not a chat composition. An intent resets
+   *  it; it is not the composition. */
   channelState: string | null;
 }
 
@@ -79,14 +92,18 @@ export interface AgentRuntimeStore {
     agentId: string,
     actor: LifecycleActor,
   ): Promise<{ agent: Agent; state: LifecycleState } | undefined>;
-  /** #373 — record the composition the sandbox was created/recreated with:
-   *  `'connecting'` (the supervision waiting phase) when the create composed
-   *  the chat channel environment, `'none'` when it composed a terminal-only
-   *  sandbox. Written by the create step (the one place that knows the
-   *  composition); the intent writes deliberately do NOT set it — a cleared
-   *  phase means "unknown composition" and the supervision never execs on
-   *  one. Not an intent: it does not bump `intent_version`. */
-  setChannelState(agentId: string, channelState: string | null): Promise<void>;
+  /** #373 — record the composition the create/recreate ACTUALLY composed:
+   *  `chatComposed` true with a NULL phase when the create composed the chat
+   *  channel environment (the absence begins, so supervision spends its
+   *  grace), false with `'none'` for a terminal-only sandbox. Written by the
+   *  create step only; the lifecycle intents reset the PHASE
+   *  (`channel_state`) and deliberately never this column, so a Start on an
+   *  existing chat sandbox keeps its composition and supervision resumes.
+   *  Not an intent: it does not bump `intent_version`. */
+  setComposition(
+    agentId: string,
+    composition: { readonly chatComposed: boolean; readonly channelState: string | null },
+  ): Promise<void>;
   discard(agentId: string): Promise<LifecycleState | undefined>;
   restore(state: LifecycleState): Promise<void>;
   seed(
@@ -106,6 +123,7 @@ interface LifecycleRow {
   applied_generation: number | null;
   attempts: number;
   last_error: string | null;
+  chat_composed: boolean;
   channel_state: string | null;
 }
 
@@ -118,6 +136,7 @@ function toLifecycleState(row: LifecycleRow): LifecycleState {
     generation: row.generation,
     attempts: row.attempts,
     lastError: row.last_error,
+    chatComposed: row.chat_composed,
     channelState: row.channel_state,
   };
 }
@@ -130,6 +149,7 @@ const LIFECYCLE_SELECT = `
          ar.applied_generation,
          COALESCE(ar.attempts, 0) AS attempts,
          ar.last_error,
+         COALESCE(ar.chat_composed, false) AS chat_composed,
          ar.channel_state
     FROM agents a
     LEFT JOIN agent_runtime ar ON ar.agent_id = a.id`;
@@ -138,7 +158,11 @@ const LIFECYCLE_SELECT = `
  *  (observed `off`, applied = the current generation — "the sandbox baseline
  *  is this generation") or keep the existing one, and reset the failure
  *  budget. `requestRecreate` binds a generation one behind the bump instead,
- *  which is what makes its step a recreate. */
+ *  which is what makes its step a recreate. The conflict branch resets the
+ *  PHASE only: a composed row goes back to NULL (a fresh absence, so the next
+ *  evaluation spends its grace before an ensure) and a terminal-only row to
+ *  `'none'`; `chat_composed` is never written here. The inserted row's phase
+ *  is NULL (no composition recorded yet; the create writes both). */
 const INTENT_UPSERT_HEAD = `
   INSERT INTO agent_runtime (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)`;
 
@@ -214,15 +238,20 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             applied_generation: number | null;
             attempts: number;
             last_error: string | null;
+            chat_composed: boolean;
             channel_state: string | null;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
                SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                   channel_state = NULL, intent_version = agent_runtime.intent_version + 1,
+                   channel_state = CASE
+                     WHEN agent_runtime.chat_composed THEN NULL ELSE 'none'
+                   END,
+                   intent_version = agent_runtime.intent_version + 1,
                    updated_at = now()
-             RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
+             RETURNING observed_state, applied_generation, attempts, last_error,
+                       chat_composed, channel_state`,
             [agentId, agent.generation],
           );
           const updated = await client.query<{ generation: number }>(
@@ -244,6 +273,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             generation: row.generation,
             attempts: runtime.attempts,
             lastError: runtime.last_error,
+            chatComposed: runtime.chat_composed,
             channelState: runtime.channel_state,
           };
         } catch (err) {
@@ -274,6 +304,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                     ar.applied_generation,
                     COALESCE(ar.attempts, 0) AS attempts,
                     ar.last_error,
+                    COALESCE(ar.chat_composed, false) AS chat_composed,
                     ar.channel_state,
                     (ar.agent_id IS NOT NULL) AS has_runtime
                FROM agents a
@@ -305,15 +336,20 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             applied_generation: number | null;
             attempts: number;
             last_error: string | null;
+            chat_composed: boolean;
             channel_state: string | null;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
                SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                   channel_state = NULL, intent_version = agent_runtime.intent_version + 1,
+                   channel_state = CASE
+                     WHEN agent_runtime.chat_composed THEN NULL ELSE 'none'
+                   END,
+                   intent_version = agent_runtime.intent_version + 1,
                    updated_at = now()
-             RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
+             RETURNING observed_state, applied_generation, attempts, last_error,
+                       chat_composed, channel_state`,
             [agentId, current.generation],
           );
           await client.query("UPDATE agents SET desired_state = 'running' WHERE id = $1", [
@@ -334,6 +370,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               generation: current.generation,
               attempts: runtime.attempts,
               lastError: runtime.last_error,
+              chatComposed: runtime.chat_composed,
               channelState: runtime.channel_state,
             },
             wrote: true,
@@ -375,15 +412,19 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                VALUES ($1, 'off', $2, now(), now())
                ON CONFLICT (agent_id) DO UPDATE
                  SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                     channel_state = NULL, intent_version = agent_runtime.intent_version + 1,
+                     channel_state = CASE
+                       WHEN agent_runtime.chat_composed THEN NULL ELSE 'none'
+                     END,
+                     intent_version = agent_runtime.intent_version + 1,
                      updated_at = now()
                RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
-                         channel_state
+                         chat_composed, channel_state
              )
              UPDATE agents a SET desired_state = 'running'
                FROM upsert u WHERE a.id = u.agent_id
              RETURNING a.id AS agent_id, a.desired_state, a.generation, u.observed_state,
-                       u.applied_generation, u.attempts, u.last_error, u.channel_state`,
+                       u.applied_generation, u.attempts, u.last_error, u.chat_composed,
+                       u.channel_state`,
             [agentId, bumped.generation - 1],
           );
           const row = result.rows[0];
@@ -406,18 +447,22 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       }
     },
 
-    async setChannelState(agentId, channelState) {
+    // The create/recreate step's one composition write: both the durable
+    // marker and the phase it starts from (a chat composition begins with a
+    // NULL phase — an absence, so supervision spends its grace; a
+    // terminal-only one records `none`). One statement, no transaction: the
+    // create step holds the reconciler lease that fences every other writer,
+    // and the write is not an intent (no `intent_version` bump, so the
+    // finish's intent guard ignores it).
+    async setComposition(agentId, composition) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return;
       }
-      // One statement, no transaction: the create step holds the reconciler
-      // lease that fences every other writer, and the write is not an intent
-      // (no `intent_version` bump, so the finish's intent guard ignores it).
       await db.query(
         `UPDATE agent_runtime
-            SET channel_state = $2, updated_at = now()
+            SET chat_composed = $2, channel_state = $3, updated_at = now()
           WHERE agent_id = $1`,
-        [agentId, channelState],
+        [agentId, composition.chatComposed, composition.channelState],
       );
     },
 
@@ -429,10 +474,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
         `WITH del AS (
            DELETE FROM agent_runtime WHERE agent_id = $1
            RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
-                     channel_state
+                     chat_composed, channel_state
          )
          SELECT a.id AS agent_id, a.desired_state, a.generation, d.observed_state,
-                d.applied_generation, d.attempts, d.last_error, d.channel_state
+                d.applied_generation, d.attempts, d.last_error, d.chat_composed,
+                d.channel_state
            FROM del d JOIN agents a ON a.id = d.agent_id`,
         [agentId],
       );
@@ -461,9 +507,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             await client.query('ROLLBACK');
             return;
           }
-          // The channel phase is deliberately not restored: the sandbox was
-          // removed, so the row starts as NULL ("evaluate on the next running
-          // observation"), never as its pre-delete phase.
+          // Neither the composition marker nor the channel phase is restored:
+          // the sandbox was removed, so the row starts `chat_composed = false`
+          // (the insert's default — fail-closed, no exec) with a NULL phase;
+          // the next create/recreate records what it actually composes.
           await client.query(
             `INSERT INTO agent_runtime
                (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)
@@ -488,7 +535,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
     // The upgrade seed's write. Runs on every tick until `markSeeded` — not
     // only when the table is empty — and inserts a baseline row for exactly
     // the agents that still lack one (one atomic INSERT … SELECT), so a
-    // partly-seeded table converges instead of being treated as done.
+    // partly-seeded table converges instead of being treated as done. A
+    // seeded legacy row keeps the defaults: `chat_composed = false` (an
+    // unknown composition is never exec'd) and a NULL phase.
     // Lock order: every listed agents row first (id order, so two replicas
     // cannot cycle), then the runtime insert; a concurrent intent write on
     // one of these agents either committed before the locks (its row makes

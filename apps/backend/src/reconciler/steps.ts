@@ -57,46 +57,53 @@ export interface StepOutcome {
 
 export type SessionHostAction =
   | 'converged' // channel connected: proof enough, reset the budget
-  | 'unsupervised' // recorded terminal-only composition: never exec
-  | 'unknown' // no recorded composition (NULL/unknown): never exec
-  | 'grace' // a prior connect's channel dropped: wait out the settle window
-  | 'ensure' // recorded chat composition, absence past the window: one exec
+  | 'unsupervised' // recorded terminal-only (or unknown) composition: never exec
+  | 'grace' // an absence began: wait one settle window, no exec yet
+  | 'ensure' // chat composition, grace elapsed (or a retry due): one exec
   | 'exhausted'; // attempt bound reached: observe only, no exec
 
 /** #373 — the supervision decision, evaluated only for a `converged` row
  *  whose observed state is `running` (desired running + sandbox ready +
- *  generation current). The stored phase IS the sandbox's recorded
- *  composition: the create/recreate step writes `'connecting'` when it
- *  composed the chat channel and `'none'` when it composed a terminal-only
- *  sandbox. A live channel is proof regardless (§ D10). The live catalog row
- *  is never consulted — an admin enabling Chat later applies to the next
- *  create/recreate, never to an existing sandbox. `NULL` (and any value this
- *  table does not know) records no composition: the intent writes clear the
- *  phase and a cleared phase must never invent chat capability, so it
- *  observes only. `'connecting'` means "ensure now" (the row was scheduled
- *  for its grace); `'connected'` means a channel existed and dropped, so the
- *  host's own reconnect gets the grace first. */
+ *  generation current). `chatComposed` is the DURABLE composition the
+ *  create/recreate recorded (migration 027), not the resettable phase: a
+ *  lifecycle intent resets the phase and this gate keeps a Start on an
+ *  existing chat sandbox supervised. A live channel is proof regardless
+ *  (§ D10). The live catalog row is never consulted — an admin enabling Chat
+ *  later applies to the next create/recreate, never to an existing sandbox,
+ *  and a terminal-only sandbox (`chatComposed` false) is never exec'd even if
+ *  the catalog now says chat.
+ *
+ *  The phase carries the schedule (D3/D4): `'connecting'` is only readable
+ *  once the row is due, i.e. after its 20 s grace, and means "ensure now";
+ *  `'disconnected'` is a recheck/retry after an ensure; `'unavailable'` is
+ *  the bound. `NULL` (a fresh composition or an intent reset) and any
+ *  unknown value on a composed sandbox mean the absence just began: one
+ *  grace first. `'connected'` means a channel existed and dropped, so the
+ *  host's own reconnect gets the same grace. */
 export function selectSessionHostAction(input: {
   channelConnected: boolean;
+  chatComposed: boolean;
   channelState: string | null;
 }): SessionHostAction {
   if (input.channelConnected) {
     return 'converged';
   }
+  if (!input.chatComposed) {
+    // Terminal-only, seeded legacy, or a failed composition record: the
+    // sandbox was not composed with the channel, so an exec can never work.
+    return 'unsupervised';
+  }
   switch (input.channelState) {
-    case 'none':
-      return 'unsupervised';
-    case 'connected':
-      return 'grace';
     case 'connecting':
     case 'disconnected':
       return 'ensure';
     case 'unavailable':
       return 'exhausted';
     default:
-      // NULL (an intent reset, a seeded legacy row, a restore) or a value
-      // this version does not know: no composition recorded, never exec.
-      return 'unknown';
+      // NULL (a fresh create/recreate or an intent reset), 'connected' (a
+      // dropped channel) or a value this version does not know: the absence
+      // just began, so spend one grace without exec'ing.
+      return 'grace';
   }
 }
 

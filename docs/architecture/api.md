@@ -2236,10 +2236,15 @@ The 8-attempt failure budget is shared by lifecycle steps and session-host
 supervision (#373): an agent whose chat channel never connects records
 `last_error = session_channel_unavailable` (a fixed code that also reaches
 the read wire as `errorCode`), projects `error`, and is retried only after
-the next lifecycle intent (which resets the budget and the supervision phase
-in the same upsert); a connected channel resets it. The composition is
-recorded at create/recreate, so a NULL/unknown phase — an intent reset
-included — never execs. Terminal-only agents are not supervised.
+the next lifecycle intent (which resets the budget and the supervision
+phase in the same upsert); a connected channel resets it. The composition
+is a durable create/recreate record (`agent_runtime.chat_composed`) and is
+never reset by an intent, so a Start on an existing chat sandbox keeps
+supervision armed; the resettable phase (`channel_state`) decides only the
+schedule, and every absence on a composed sandbox spends a 20 s grace
+before its first ensure. A row without a recorded chat composition — a
+seeded legacy row, a restore, a refused create — never execs, and
+terminal-only agents are not supervised.
 
 Freshness: the reconciler observes due rows every ~3 s poll and re-observes
 converged/transitional rows every ~5 s / ~2 s, so a listed status is at most

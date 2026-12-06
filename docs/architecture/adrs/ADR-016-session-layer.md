@@ -180,17 +180,20 @@ in `docs/project/plans/phase-5.md` § Decisions.
 §7's image-entrypoint start remains unimplemented (audit 2026-12-06: the
 ocbox image has no CMD/entrypoint for the host). The console's fixed literal
 is the only start path and is owned by the reconciler (ADR-018): the
-create/recreate step records the sandbox's composition in
-`agent_runtime.channel_state` (`connecting` = chat env composed, `none` =
-terminal-only) and supervision decides from that record, never from the live
-catalog row — a catalog edit applies to the next create/recreate. One
-idempotent `has-session || new-session` exec runs only for a recorded chat
-composition whose channel is absent (a dropped channel first gets a 20 s
-grace); a connected channel is proof and executes nothing, and the pre-exec
-check is re-sampled after the lease renewal so a hello landing during that
-await suppresses the exec. A NULL phase (an intent reset, a seeded legacy
-row, a restore) or an unknown value records no composition and is never
-exec'd. The shared 8-attempt budget names `session_channel_unavailable` at
-its bound; there is no readiness poll inside the step (the loop's
-observation is the readiness signal), and the create/start/recreate paths
-never exec the host.
+create/recreate step records the sandbox's composition in the durable
+`agent_runtime.chat_composed` marker (`true` = chat env composed, `false` =
+terminal-only or unknown) beside the resettable supervision phase
+(`channel_state`), and supervision decides from that record, never from the
+live catalog row — a catalog edit applies to the next create/recreate. The
+lifecycle intents reset the phase only, never the composition, so a Start
+on an existing chat sandbox keeps supervision armed. Every absence on a
+composed sandbox — a fresh create/recreate, an intent reset or a dropped
+channel — first spends a 20 s grace, then one idempotent
+`has-session || new-session` exec runs; a connected channel is proof and
+executes nothing, and the pre-exec check is re-sampled after the lease
+renewal so a hello landing during that await suppresses the exec. A row
+without a recorded chat composition (a seeded legacy row, a restore, a
+refused create) is never exec'd — fail-closed. The shared 8-attempt budget
+names `session_channel_unavailable` at its bound; there is no readiness
+poll inside the step (the loop's observation is the readiness signal), and
+the create/start/recreate paths never exec the host.

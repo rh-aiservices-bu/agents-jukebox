@@ -203,6 +203,7 @@ export const DEFAULT_LIFECYCLE_STATE: LifecycleState = {
   generation: 0,
   attempts: 0,
   lastError: null,
+  chatComposed: false,
   channelState: null,
 };
 
@@ -631,8 +632,10 @@ export interface AgentRuntime {
   // #372 — the durable projection inputs for the list/cap/quotas read path.
   lifecycleStates(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
   // #373 — the reconciler's supervision input. The sandbox's composition is
-  // recorded in `agent_runtime.channel_state` by the create/recreate step
-  // (`setChannelState`), never re-derived from the live catalog row.
+  // the durable `agent_runtime.chat_composed` written by the create/recreate
+  // step (`setComposition`), never re-derived from the live catalog row.
+  // `channel_state` beside it is the resettable phase; an intent resets the
+  // phase only, so a Start on an existing chat sandbox stays supervised.
   // #373 — ONE bounded ensure-running exec in a running sandbox (see the
   // implementation comment). true = exit 0, false = the sandbox is gone,
   // throws AgentRuntimeError on any other failure.
@@ -712,7 +715,7 @@ export function createAgentRuntime(deps: {
     | 'discard'
     | 'restore'
     // #373 — the create step records the composition it composed.
-    | 'setChannelState'
+    | 'setComposition'
   >;
   // #372 — the loop's wake signal, late-bound in index.ts (the #148
   // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
@@ -1196,17 +1199,24 @@ export function createAgentRuntime(deps: {
     }
     if (specApplied) {
       // #373 — record what this create ACTUALLY composed, in the runtime
-      // row: `connecting` (the supervision waiting phase) when the chat
-      // channel env/provider was composed, `none` for a terminal-only
-      // sandbox. The reconciler's supervision decides from this record, so a
-      // later admin catalog edit (enabling Chat) can never exec the host into
-      // a sandbox that was created without it — the edit applies to the next
-      // create/recreate. Only a create the gateway ACCEPTED records a
-      // composition (`already_exists` above may be a foreign sandbox). A
-      // failed record fails the step: without it the sandbox is
-      // intentionally unsupervised (a NULL phase never execs).
+      // row: `chatComposed` true with a NULL phase when the chat channel
+      // env/provider was composed (an absence, so supervision spends its
+      // grace before the first ensure), false with `none` for a terminal-only
+      // sandbox. `chatComposed` is durable and the lifecycle intents never
+      // reset it, so a Start on this sandbox keeps supervision armed; the
+      // phase beside it is resettable. Supervision decides from this record,
+      // never the live catalog, so a later admin edit (enabling Chat) can
+      // never exec the host into a sandbox that was created without it — the
+      // edit applies to the next create/recreate. Only a create the gateway
+      // ACCEPTED records a composition (`already_exists` above may be a
+      // foreign sandbox). A failed record fails the step; the row keeps its
+      // prior marker (or the fail-closed default) until a later accepted
+      // create/recreate records one.
       try {
-        await runtimeStore.setChannelState(agent.id, session !== undefined ? 'connecting' : 'none');
+        await runtimeStore.setComposition(agent.id, {
+          chatComposed: session !== undefined,
+          channelState: session !== undefined ? null : 'none',
+        });
       } catch (err) {
         throw new AgentRuntimeError('agent_runtime_failed', err);
       }

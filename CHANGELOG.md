@@ -40,30 +40,34 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   error never releases a physical slot.
 - feat(lifecycle): supervised session-host start (#373, M26) — the session
   host now starts from the reconciler instead of the create path: the
-  create/recreate step records the composition it actually composed in
-  `agent_runtime.channel_state` (`connecting` for a chat-composed sandbox,
-  `none` for a terminal-only one) and supervision decides from that record,
-  never from the live catalog row — an admin enabling Chat later applies to
-  the next create/recreate. A recorded chat composition whose channel is
-  absent gets one bounded 5 s `has-session || new-session` exec, rechecked
-  every 10 s (a previously connected channel that dropped first gets a 20 s
-  grace for the host's own ≤15 s reconnect backoff). A connected channel is
-  proof and executes nothing: the pre-exec check is re-sampled after the
-  lease renewal, so a hello landing during that await skips the exec and its
+  create/recreate step records the composition it actually composed in the
+  durable `agent_runtime.chat_composed` marker (true for a chat-composed
+  sandbox, false for a terminal-only or unknown one) beside the resettable
+  supervision phase, and supervision decides from that record, never from
+  the live catalog row — an admin enabling Chat later applies to the next
+  create/recreate, and a terminal-only sandbox is never executed even when
+  the catalog now says chat. Every absence on a chat-composed sandbox — a
+  fresh create/recreate, a lifecycle intent, a dropped channel — first
+  spends one 20 s grace (the host's own ≤15 s reconnect backoff), then gets
+  one bounded 5 s `has-session || new-session` exec, rechecked every 10 s.
+  Lifecycle intents reset the phase only, never the composition, so a Start
+  on an existing chat sandbox whose host is gone resumes supervision instead
+  of projecting `running` with no host. A connected channel is proof and
+  executes nothing: the pre-exec check is re-sampled after the lease
+  renewal, so a hello landing during that await skips the exec and its
   attempt charge, and a healthy sandbox is never touched. Ensures share the
   lifecycle 8-attempt budget: at the bound the server-side
   `last_error = session_channel_unavailable` makes the agent project `error`
   and surfaces as the `errorCode` on the agent read wire (codes only), where
   the UI shows the "try Recreate" remedy, while observation-only rechecks
-  let a late-connecting host heal. A NULL phase (an intent reset, a seeded
-  legacy row, a restore) or an unknown value records no composition and is
-  never executed — an intent reset invents no capability; the next
-  create/recreate re-arms supervision. A slow cold pull burns no attempt
-  because the loop's observation is the only readiness signal — the old
-  30 s poll and its stranded host are gone. `channel_state` stays the
-  durable phase (reserved by #372); migration 027 adds the per-row
-  `intent_version` marker, so a stale finish can no longer undo a same-state
-  Start's budget/phase/due reset.
+  let a late-connecting host heal. A row without a recorded chat composition
+  (a seeded legacy row, a restore, a refused create) is never executed —
+  fail-closed until the next accepted create/recreate records one. A slow
+  cold pull burns no attempt because the loop's observation is the only
+  readiness signal — the old 30 s poll and its stranded host are gone.
+  Migration 027 adds the `chat_composed` marker and the per-row
+  `intent_version` counter, so a stale finish can no longer undo a
+  same-state Start's budget/phase/due reset.
 
 - feat(chat): wake a stopped agent from a message or by opening its chat
   (#375, M26) — a message to an agent whose durable projection is `off`,

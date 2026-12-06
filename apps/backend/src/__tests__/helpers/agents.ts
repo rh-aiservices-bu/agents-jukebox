@@ -949,6 +949,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        chatComposed: false,
         channelState: null,
       };
     case 'starting':
@@ -960,6 +961,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        chatComposed: false,
         channelState: null,
       };
     case 'stopping':
@@ -971,6 +973,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        chatComposed: false,
         channelState: null,
       };
     case 'error':
@@ -982,6 +985,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        chatComposed: false,
         channelState: null,
       };
     case 'off':
@@ -993,6 +997,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        chatComposed: false,
         channelState: null,
       };
   }
