@@ -4,26 +4,57 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-06 (**0.7.0 is released; M30 is merged**). `main` =
-`a17e7d129` with annotated tag **`v0.7.0`** (release console image
-`0.7.0@sha256:0f5cb6bf…`); `dev` = `3e7ba070f` (M24, the release
-back-merge and M30). `aj-dev` runs the M30 milestone image
-(`milestone-m30-credential-guards-2612a2a@sha256:17e69d94…`, chart 0.7.0,
-helm rev 29) pending the next dev image; gateway **OpenShell 0.1.11**.
+Updated: 2026-12-06 (**0.7.0 is released; M30 and M25 are merged**).
+`main` = `a17e7d129` with annotated tag **`v0.7.0`** (release console image
+`0.7.0@sha256:0f5cb6bf…`); `dev` = `35c4ccfc4` (M24, the release
+back-merge, M30 and M25). `aj-dev` runs the M25 milestone image
+(`milestone-m25-offerings-c3ad64b@sha256:56099e3a…`, chart 0.7.0, helm
+rev 31) with delegated identity on; gateway **OpenShell 0.1.11**.
 
 ## Repository
 
-- `dev` = `3e7ba070f` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`),
-  the release docs (#446, `3972a962`), the `main` back-merge (PR #449) and
-  M30 (PR #448). CI green throughout.
+- `dev` = `35c4ccfc4` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`),
+  the release docs (#446, `3972a962`), the `main` back-merge (PR #449), M30
+  (PR #448) and M25 (PR #459). CI green throughout.
 - `milestone/m30-credential-guards` — #275, #343, #342 and #443; merged by
   PR #448; milestone #34 closed 4/4.
+- `milestone/m25-offerings` — #364, #365, #366, #367 and #417; merged by PR
+  #459; milestone #29 closed 5/5.
 - `main` = `a17e7d129` — the 0.7.0 release merge (PR #447) with annotated
   tag `v0.7.0`; the tag built the release console image
   (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`) and
   the release session host.
 - `milestone/m24-chat-interface` — #359–#363 + #438; merged by PR #441.
   Milestone #28: all issues closed.
+
+## M25 — Offerings and delegated identity (delivered)
+
+Merged by PR #459 (`35c4ccfc4`); milestone #29 closed 5/5. A trusted client
+(`record-store-artie`) can act for a signed-in user on a reviewed route list
+with a Keycloak access token whose audience is exactly `agents-jukebox-api`
+(`azp` allow-listed, never admin, `via` on the audit binding; the cookie
+path and its Origin rule are unchanged). The console resolves and validates
+a Record Store v0.2 offering itself (platform-configured sources, a pinned
+40-hex commit, the vendored schemas at `df1085a3`, strict YAML, a bounded
+input-pattern subset), records the release on the agent (migration 025:
+offering id/version/source, image pin, resources, interface list, skill
+revisions, filesystem baseline) and composes the recorded image/resources on
+create and recreate (approved registries, no catalog fallback for offering
+agents). `POST /api/agents/from-offering` takes the document or a reference
+with an idempotency key backed by `provision_requests` (migration 027: claim
+token, holder fencing, states `pending`/`created`/`failed`, 409 on a
+different body, same-key resume), attaches shared providers through the one
+env-var guard under the per-agent lock, records ceiling-refused openings as
+setup entries (never grants), is cap-aware on start and reports
+`GET /api/agents/:id/setup` names-only. ADR-017 (`decided`) amends ADR-011
+(bearer path) and ADR-010 (provenance). Gate 2026-12-06 on the branch image
+(rev 31): realm reconciled, delegated exchange + identical agent list,
+provision from an offering (recorded release, pinned pod image, running),
+unsupported 422, recreate keeps the release across a catalog change, old-way
+agent starts, 409 / 403 off-list / 401 wrong-audience negatives. The
+follow-ups (#454–#458) cover the binding-ref column, the credential link,
+an actionable pending request, and the provisioning retry/fencing edge
+cases.
 
 ## M30 — Credential and audit guards (delivered)
 
@@ -143,6 +174,13 @@ ADR-016 and S18/S19.
   (a DB constraint for one env var per agent, for the multi-replica work)
   is in M28; the standalone #334 platform guard stays profile-based while
   the #342 shared-provider guards read stored credential names.
+- **#454–#458** — M25 offering follow-ups: a logical `binding_ref` on the
+  registry, a credential-to-connection link, an actionable pending network
+  request for a refused opening, and the provisioning retry/fencing edge
+  cases (the last two from #367's acceptance).
+- An offering's `model` connection cannot bind to the harness's own platform
+  provider (the #342 guard refuses the duplicate env var); it must bind a
+  registered provider whose key differs. Documented in the M25 gate notes.
 - 200 DB-gated backend tests skip in-container; CI's `postgres:16` job is
   their evidence.
 - Reload with no session id opens the newest session (a recorded
@@ -150,6 +188,7 @@ ADR-016 and S18/S19.
 
 ## Owner actions
 
-None outstanding for 0.7.0 or M30. The next milestones are M26
-(declarative lifecycle, lane A) and M25 → M33 → M27 (lane B, offerings);
-the gate findings #445 (sidebar layout), #450 (first-message race) and the #373 supervision gap are backlog.
+None outstanding for 0.7.0, M30 or M25. The next milestones are M26
+(declarative lifecycle, lane A) and M33 (offerings on sessions) then M27
+(lane B); the gate findings #445 (sidebar layout), #450 (first-message race),
+the #373 supervision gap and #454–#458 are backlog.
