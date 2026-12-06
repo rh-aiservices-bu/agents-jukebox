@@ -190,12 +190,13 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/admin/shared-volumes/:pvcName',
   '/api/agents/:id/shared-providers',
   // #355 — the session API: list/create share one path; the four
-  // session-scoped reads/writes.
+  // session-scoped reads/writes; #362 adds the owner session DELETE.
   '/api/agents/:id/sessions',
   '/api/agents/:id/sessions/:sid/events',
   '/api/agents/:id/sessions/:sid/stream',
   '/api/agents/:id/sessions/:sid/messages',
   '/api/agents/:id/sessions/:sid/cancel',
+  '/api/agents/:id/sessions/:sid',
   // #356 — the permission decision route.
   '/api/agents/:id/sessions/:sid/permissions/:requestId',
 ];

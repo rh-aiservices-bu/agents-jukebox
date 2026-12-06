@@ -151,6 +151,8 @@ describe('session frames and commands (#351)', () => {
       { type: 'event', event: draft() },
       { type: 'ack', sessionId: 's1', upTo: 3, hostEventId: 'host-3' },
       { type: 'ack', sessionId: 's1', upTo: 0, hostEventId: '' },
+      { type: 'revoked', sessionId: 's1', reason: 'session_deleted' },
+      { type: 'revoked', sessionId: 's1', reason: 'session_not_found' },
       {
         type: 'command',
         id: '00000000-0000-4000-8000-000000000001',
@@ -169,6 +171,10 @@ describe('session frames and commands (#351)', () => {
       false,
     );
     expect(isSessionFrame({ type: 'event', event: { ...draft(), type: 'mystery' } })).toBe(false);
+    expect(isSessionFrame({ type: 'revoked', sessionId: 's1', reason: 'owner' })).toBe(false);
+    expect(isSessionFrame({ type: 'revoked', sessionId: '', reason: 'session_deleted' })).toBe(
+      false,
+    );
     expect(isSessionFrame({ type: 'mystery' })).toBe(false);
     expect(isSessionFrame(null)).toBe(false);
   });

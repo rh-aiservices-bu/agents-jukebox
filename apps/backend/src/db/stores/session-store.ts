@@ -2,7 +2,8 @@
 // conversation's content is in `session-event-store.ts`; this store carries
 // metadata only. `lastSeq` is derived (`next_seq - 1`) so a caller never has
 // to remember the counter's off-by-one. #353's channel handler owns
-// `bindHarnessSession`/`endSession`; #362 owns `deleteSessionContent`.
+// `bindHarnessSession`/`endSession`; #362 owns `deleteSessionContent` and
+// the owner's `deleteSession` row delete.
 import type { Queryable, TransactionalDb } from '../connection.js';
 import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
 
@@ -218,19 +219,26 @@ export async function tryAcquireSessionRetentionLock(
 }
 
 /** Retention (#362): the next bounded batch, oldest activity first. A row
- *  with no events yet ages by created_at. */
+ *  with no events yet ages by created_at. `excludeIds` is the sweeper's
+ *  in-tick exclusion (§ 0.5): an id whose `deleteContent` threw is left out
+ *  of every later candidate query in that tick, so a poison row cannot be
+ *  re-selected ahead of later rows. The bound is the tick's own
+ *  `SESSION_RETENTION_MAX_BATCHES × SESSION_RETENTION_BATCH` = 10 000 ids
+ *  in one bind; the default `[]` keeps every other call site unchanged. */
 export async function listExpiredSessionIds(
   db: Queryable,
   olderThanDays: number,
   limit: number,
+  excludeIds: readonly string[] = [],
 ): Promise<string[]> {
   const result = await db.query<{ id: string }>(
     `SELECT id FROM sessions
       WHERE content_deleted_at IS NULL
         AND COALESCE(last_event_at, created_at) < now() - make_interval(days => $1::int)
+        AND id <> ALL($3::uuid[])
       ORDER BY COALESCE(last_event_at, created_at)
       LIMIT $2`,
-    [olderThanDays, limit],
+    [olderThanDays, limit, excludeIds],
   );
   return result.rows.map((row) => row.id);
 }
@@ -251,11 +259,26 @@ export async function setSessionTitleIfEmpty(
 export const SESSION_CONTENT_DELETE_CHUNK = 1000;
 
 /** Retention (#362): delete the content in one transaction, keep the row,
- *  and never reset `next_seq` — a stale resume cursor must not resurrect an
- *  old sequence number. Idempotent: a second call keeps the first timestamp. */
+ *  clear the title and never reset `next_seq` — a stale resume cursor must
+ *  not resurrect an old sequence number.
+ *
+ *  The transition is ONE conditional `UPDATE`: `content_deleted_at IS NULL`
+ *  plus the age cutoff. Under READ COMMITTED PostgreSQL re-evaluates the
+ *  predicate against the latest committed row after the row-lock wait
+ *  (EvalPlanQual), so a message that committed between the candidate
+ *  `SELECT` and this statement makes the row look newer and the predicate
+ *  fail — the failure direction is always "keep content", never "delete
+ *  fresh content". The candidate `SELECT` alone never authorizes a delete.
+ *
+ *  Not idempotent in its return value: a second call matches no row and is
+ *  a no-op `undefined` (the first timestamp is unchanged); the sweeper never
+ *  calls it twice. `retentionDays` is the deployment value; `0` would mean
+ *  "no age" and is not a supported sweep input (the sweeper's own guard
+ *  returns before the store). */
 export async function deleteSessionContent(
   db: TransactionalDb,
   sessionId: string,
+  retentionDays: number,
 ): Promise<SessionRow | undefined> {
   const client = await db.connect();
   let destroy = false;
@@ -265,10 +288,13 @@ export async function deleteSessionContent(
       const updated = await client.query<SessionDbRow>(
         `UPDATE sessions
             SET content_deleted_at = COALESCE(content_deleted_at, now()),
-                state = 'ended'
+                state = 'ended',
+                title = ''
           WHERE id = $1
+            AND content_deleted_at IS NULL
+            AND COALESCE(last_event_at, created_at) < now() - make_interval(days => $2::int)
           RETURNING ${SESSION_COLUMNS}`,
-        [sessionId],
+        [sessionId, retentionDays],
       );
       const row = updated.rows[0];
       if (row === undefined) {
@@ -305,4 +331,24 @@ export async function deleteSessionContent(
   } finally {
     client.release(destroy ? true : undefined);
   }
+}
+
+/** Owner delete (#362, D1): the agent-scoped row delete. The schema's
+ *  foreign keys (`019`, `020`, `023`) cascade the session's events, outbox
+ *  rows and permission requests; no console statement touches them.
+ *  Deliberately unconditional — unlike retention, the owner may delete a
+ *  session at any time, including one whose content retention already
+ *  deleted (D1: erasing just-accepted history is the point, not an
+ *  accident). A message append racing this delete is serialized by the
+ *  session row lock; whichever commits last wins. */
+export async function deleteSession(
+  db: Queryable,
+  agentId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const result = await db.query<{ id: string }>(
+    'DELETE FROM sessions WHERE id = $1 AND agent_id = $2 RETURNING id',
+    [sessionId, agentId],
+  );
+  return (result.rowCount ?? 0) > 0;
 }

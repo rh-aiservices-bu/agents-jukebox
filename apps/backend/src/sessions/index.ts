@@ -27,6 +27,7 @@ import {
 import {
   bindHarnessSession,
   createSessionWithOutbox,
+  deleteSession,
   deleteSessionContent,
   endSession,
   getSessionForAgent,
@@ -88,6 +89,7 @@ export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
       appendSessionEventWithOutbox(db, draft, outbox, effects, options),
     listEvents: (sessionId, afterSeq, limit) => listSessionEvents(db, sessionId, afterSeq, limit),
     enqueueOutbox: (input) => enqueueOutbox(db, input),
+    remove: (agentId, sessionId) => deleteSession(db, agentId, sessionId),
   };
 }
 
@@ -109,8 +111,8 @@ export function bindSessionRetention(db: TransactionalDb): {
 } {
   return {
     stores: {
-      listExpired: (days, limit) => listExpiredSessionIds(db, days, limit),
-      deleteContent: async (id) => (await deleteSessionContent(db, id)) !== undefined,
+      listExpired: (days, limit, exclude) => listExpiredSessionIds(db, days, limit, exclude),
+      deleteContent: async (id, days) => (await deleteSessionContent(db, id, days)) !== undefined,
     },
     tryLock: () => tryAcquireSessionRetentionLock(db),
   };

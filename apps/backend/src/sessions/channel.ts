@@ -7,7 +7,10 @@
 //
 // The handler owns one frame pipeline per channel: hello (5 s) → resume acks
 // + outbox flush → events (stored, acked) / command_ack. A second valid
-// channel replaces the first (4414). Foreign sessions/agent ids close 4413.
+// channel replaces the first (4414). A foreign agent `hello` closes 4413; an
+// event for a session this agent does not have (deleted, or another agent's)
+// answers a per-session `revoked` frame and is never stored, acked or
+// published — the channel stays open for the agent's other sessions (#362).
 // Frames above the protocol cap close 4411; the token bucket closes 4412.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -31,7 +34,11 @@ import { type RawData, type WebSocket, WebSocketServer } from 'ws';
 
 import type { AgentStore } from '../agents/store.js';
 import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
-import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
+import {
+  type AppendSessionEventResult,
+  SessionContentDeletedError,
+  SessionNotFoundError,
+} from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { InsertPermissionRequestInput } from '../db/stores/session-permission-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
@@ -347,17 +354,54 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
     };
 
+    // #362 — a session whose row is gone (owner delete, or an id that never
+    // belonged to this agent) is terminal per session: tell the host to drop
+    // its unacknowledged events instead of closing the whole channel, so a
+    // delete that raced a disconnect cannot turn into a reconnect/replay
+    // loop and the agent's other sessions stay live. Nothing is stored,
+    // acked or published; ids only (invariant 9).
+    const revokeMissing = (sessionId: string): void => {
+      send(ws, { type: 'revoked', sessionId, reason: 'session_not_found' });
+      deps.log.warn(
+        { agentId, sessionId, code: 'session_not_found' },
+        'session event refused: session not found',
+      );
+    };
+
     const onEvent = async (draft: SessionEventDraft): Promise<void> => {
       const session = await deps.sessionStore.getForAgent(agentId, draft.sessionId);
       if (session === undefined) {
-        close(SESSION_CLOSE_FOREIGN, 'foreign_session');
+        revokeMissing(draft.sessionId);
         return;
       }
       const permission = permissionRequestInput(draft, agentId, deps.permissionTimeoutS);
-      const appended =
-        permission === undefined
-          ? await deps.eventStore.append(draft)
-          : await deps.eventStore.appendPermissionRequested(draft, permission);
+      let appended: AppendSessionEventResult;
+      try {
+        appended =
+          permission === undefined
+            ? await deps.eventStore.append(draft)
+            : await deps.eventStore.appendPermissionRequested(draft, permission);
+      } catch (err) {
+        if (err instanceof SessionContentDeletedError) {
+          // #362 — a late host event (a replay after reconnect) for a session
+          // whose content retention deleted. Nothing is stored, acked or
+          // published, and the channel stays open for every other session
+          // (an uncaught throw would close it 1011). Ids only: never the
+          // payload (invariant 9).
+          deps.log.warn(
+            { agentId, sessionId: draft.sessionId, code: 'content_deleted' },
+            'session event refused: content deleted',
+          );
+          return;
+        }
+        if (err instanceof SessionNotFoundError) {
+          // The owner deleted the row between the check above and the
+          // append's row lock: the same per-session terminal answer.
+          revokeMissing(draft.sessionId);
+          return;
+        }
+        throw err;
+      }
       if (draft.type === 'lifecycle') {
         const harnessSessionId = draft.payload.harnessSessionId;
         if (

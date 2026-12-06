@@ -49,6 +49,17 @@ function eventAt(events: SessionEventDraft[], index: number): SessionEventDraft 
   return event;
 }
 
+async function waitUntil(check: () => boolean, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) {
+      return;
+    }
+    await delay(25);
+  }
+  throw new Error('timed out waiting for the condition');
+}
+
 async function createSession(harness: TestHarness, sessionId = SESSION): Promise<string> {
   harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId });
   const started = await harness.console.waitForEvent(
@@ -670,6 +681,92 @@ describe('session host (#352)', () => {
       const after = harness.console.eventFrames().map((event) => event.hostEventId);
       expect(after.slice(0, before.length)).toEqual(before);
       expect(after.slice(before.length, before.length * 2)).toEqual(before);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a console revoked frame is terminal for that session after a replay and keeps the channel', async () => {
+    const harness = await startHost('full');
+    try {
+      await createSession(harness, SESSION);
+      await prompt(harness, SESSION, 'one');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      await createSession(harness, SESSION_TWO);
+      await prompt(harness, SESSION_TWO, 'two');
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      const sessionTwoIds = harness.console
+        .eventFrames()
+        .filter((event) => event.sessionId === SESSION_TWO)
+        .map((event) => event.hostEventId);
+      expect(sessionTwoIds.length).toBeGreaterThan(0);
+
+      // Reconnect: the host replays both sessions' unacknowledged events.
+      harness.console.closeAll();
+      await harness.console.waitForConnection(2, 15_000);
+      const replayStart = harness.console.frames.length;
+      await waitUntil(() =>
+        harness.console.frames
+          .slice(replayStart)
+          .some((frame) => frame.type === 'event' && frame.event.sessionId === SESSION),
+      );
+      // The console answers the deleted session's replay with its terminal
+      // frame (the row is gone). The channel must stay the same connection.
+      harness.console.send({
+        type: 'revoked',
+        sessionId: SESSION,
+        reason: 'session_not_found',
+      });
+      await delay(100);
+      expect(harness.console.connectionCount).toBe(2);
+
+      // A command already in flight for the revoked session is acked, never
+      // executed, and emits nothing.
+      const beforeGhost = harness.console.eventFrames().length;
+      const ghostCommand = nextCommandId();
+      harness.console.sendCommand(ghostCommand, {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'ghost',
+      });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === ghostCommand,
+      );
+      await delay(100);
+      expect(harness.console.eventFrames()).toHaveLength(beforeGhost);
+
+      // The next reconnect replays the other session only: the revoked
+      // session's journal lines are gone, so there is no replay loop.
+      const beforeReconnect = harness.console.frames.length;
+      harness.console.closeAll();
+      await harness.console.waitForConnection(3, 15_000);
+      await waitUntil(
+        () =>
+          harness.console.frames
+            .slice(beforeReconnect)
+            .filter((frame) => frame.type === 'event' && frame.event.sessionId === SESSION_TWO)
+            .length === sessionTwoIds.length,
+      );
+      const replayed = harness.console.frames.slice(beforeReconnect);
+      expect(
+        replayed.filter((frame) => frame.type === 'event' && frame.event.sessionId === SESSION),
+      ).toEqual([]);
+      expect(
+        replayed
+          .flatMap((frame) => (frame.type === 'event' ? [frame.event.hostEventId] : []))
+          .filter((hostEventId) => sessionTwoIds.includes(hostEventId)),
+      ).toEqual(sessionTwoIds);
+      expect(harness.console.connectionCount).toBe(3);
     } finally {
       await harness.stop();
     }

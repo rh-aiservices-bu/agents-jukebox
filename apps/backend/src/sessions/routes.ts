@@ -1,22 +1,29 @@
-// Session API routes (#355/#356, M23; ADR-016, ADR-011). Seven routes under
-// `/api/agents/:id` — list, create, events, stream, messages, cancel and the
-// permission decision — all resolved through the one
-// `loadAgentForUser({ requireOwner: false })` gate.
+// Session API routes (#355/#356, M23; #362, M24; ADR-016, ADR-011). Eight
+// routes under `/api/agents/:id` — list, create, events, stream, messages,
+// cancel, the owner-only session DELETE and the permission decision — all
+// resolved through the one `loadAgentForUser({ requireOwner: false })` gate.
 // The owner and the principals an agent is shared with may list, read
 // content, create sessions and send; administrators see metadata only (the
-// list), and every content or write route answers `403 admin_metadata_only`.
-// A stranger's probe is the agent gate's own `404 agent_not_found`; after
-// the gate, a malformed, unknown or another agent's session id is one
-// `404 session_not_found` body (ADR-011: never "exists but not yours").
+// list, with every `title` blanked), and every content or write route
+// answers `403 admin_metadata_only`.
+// The session DELETE is the family's one owner-only route
+// (`requireOwner: true`): a shared principal gets `403
+// agent_owner_required`, a non-owner administrator `403
+// admin_metadata_only` (D1 — deleting is identity management, not
+// "operable", and administrators stay metadata-only); an administrator who
+// owns the agent is `role: 'owner'`. A stranger's probe is the agent gate's
+// own `404 agent_not_found`; after the gate, a malformed, unknown or another
+// agent's session id is one `404 session_not_found` body (ADR-011: never
+// "exists but not yours").
 //
 // Transport (ADR-016 § D7): server-sent events on a GET plus POST for
 // messages/cancel is final; the ticketed-WebSocket fallback on the `/term`
 // pattern is noted there and not built. The SSE GET is a safe method, so the
 // gate's Origin rule does not apply to it and it performs no writes.
 //
-// Audit (ADR-015): create/message/cancel/permission each emit exactly one
-// event; the lines carry ids, the seq, the text's byte length and the chosen
-// option — never the text or the request's description.
+// Audit (ADR-015): create/message/cancel/delete/permission each emit exactly
+// one event; the lines carry ids, the seq, the text's byte length and the
+// chosen option — never the text, the title or the request's description.
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -108,7 +115,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
         return reply.code(400).send(limit.body);
       }
       const rows = await service.list(lookup.agent.id, limit.value);
-      return reply.code(200).send({ sessions: rows.map(toSessionSummary) });
+      return reply.code(200).send({
+        sessions: rows.map((row) =>
+          toSessionSummary(row, { redactTitle: lookup.role === 'admin' }),
+        ),
+      });
     },
   );
 
@@ -294,7 +305,65 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     },
   );
 
-  // 7. Decide a pending permission request — owner/shared only (D-F: an
+  // 7. Owner delete — one row, cascade, 204 (#362, D1). The gate runs first
+  //    with `requireOwner: true` (shared principals get
+  //    `agent_owner_required`, strangers the gate's `agent_not_found`); a
+  //    non-owner administrator is then refused `admin_metadata_only` because
+  //    the generic helper lets `role: 'admin'` through and this family does
+  //    not. Deleting is unconditional (no age recheck — the deliberate
+  //    difference from retention). The row is gone synchronously, so the
+  //    status is 204 (the family's 202 writes are "accepted, delivery
+  //    later"); exactly one audit line, after the commit and before the
+  //    response; no audit on any refusal.
+  app.delete<{ Params: { id: string; sid: string } }>(
+    '/api/agents/:id/sessions/:sid',
+    {
+      errorHandler: sessionRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
+      const result = await service.delete({
+        agentId: lookup.agent.id,
+        sessionId: req.params.sid,
+      });
+      if (!result.ok) {
+        return reply.code(result.status).send(result.body);
+      }
+      // Every open stream for this session gets the final `revoked` frame and
+      // a terminal close (never `closeAll`: the agent's other sessions stay).
+      deps.streams.closeSession(lookup.agent.id, req.params.sid);
+      // #362 — the host is told the session is terminal, so it drops that
+      // session's unacknowledged journal events and never replays them. A
+      // channel that is down at delete time learns the same from the
+      // per-session `revoked` answer to its next replay (channel.ts).
+      try {
+        deps.channels.send(lookup.agent.id, {
+          type: 'revoked',
+          sessionId: req.params.sid,
+          reason: 'session_deleted',
+        });
+      } catch (err) {
+        req.log.warn(
+          { agentId: lookup.agent.id, code: (err as NodeJS.ErrnoException).code ?? null },
+          'session revoke delivery failed',
+        );
+      }
+      auditWrite(req, AUDIT_EVENTS.sessionDelete, {
+        agentId: lookup.agent.id,
+        sessionId: req.params.sid,
+      });
+      return reply.code(204).send();
+    },
+  );
+
+  // 8. Decide a pending permission request — owner/shared only (D-F: an
   //    administrator who is not the owner gets `403 admin_metadata_only`;
   //    a decision requires reading what the harness asked, which the content
   //    routes already refuse admins). One accepted decision → one `decided`

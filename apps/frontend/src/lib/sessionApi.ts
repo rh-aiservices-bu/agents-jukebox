@@ -15,6 +15,7 @@ import {
   agentSessionCancelPath,
   agentSessionEventsPath,
   agentSessionMessagesPath,
+  agentSessionPath,
   agentSessionPermissionPath,
   agentSessionStreamPath,
   agentSessionsPath,
@@ -28,7 +29,7 @@ import {
   type SessionSummary,
 } from '@agents-jukebox/shared';
 import { AGENT_GONE_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './agentApi';
-import { ApiError, apiJson, jsonRequest } from './api';
+import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
 // The server's GET cap for both collections and stored events
 // (`AGENTS_LIST_MAX`); a backlog page shorter than this is the last one.
@@ -107,6 +108,13 @@ export function decidePermission(
   );
 }
 
+// `DELETE /api/agents/:id/sessions/:sid` — owner-only; `204` with an empty
+// body (the row is gone synchronously). A bare DELETE init, no
+// Content-Type (see `deleteAgent`); `session_not_found` means already gone.
+export async function deleteSession(agentId: string, sessionId: string): Promise<void> {
+  await apiFetch(agentSessionPath(agentId, sessionId), { method: 'DELETE' });
+}
+
 // Same-origin path for the browser's `EventSource`; ids and seq only, never
 // message text.
 export function sessionStreamUrl(agentId: string, sessionId: string, afterSeq?: number): string {
@@ -121,6 +129,7 @@ export const SESSION_ENDED_MESSAGE = 'This session has ended. Start a new sessio
 export const SESSION_GONE_MESSAGE = 'This session no longer exists.';
 export const ADMIN_METADATA_ONLY_MESSAGE =
   "Only the agent's owner or people it is shared with can read the conversation.";
+export const OWNER_REQUIRED_MESSAGE = 'Only the agent owner can do this.';
 export const RATE_LIMITED_MESSAGE = 'Too many requests. Wait a moment and try again.';
 export const STREAM_LIMIT_MESSAGE =
   'Too many conversations are open for this agent or account. Close another chat and try again.';
@@ -153,6 +162,8 @@ export function mapSessionError(err: unknown): string {
       return AGENT_GONE_MESSAGE;
     case 'admin_metadata_only':
       return ADMIN_METADATA_ONLY_MESSAGE;
+    case 'agent_owner_required':
+      return OWNER_REQUIRED_MESSAGE;
     case 'rate_limited':
       return RATE_LIMITED_MESSAGE;
     case 'stream_limit_reached':

@@ -571,7 +571,9 @@ export function AgentPage() {
                   // Rendered only while selected: the Tabs block keeps mounted
                   // children in the DOM across switches, and a hidden Chat
                   // would hold a stream slot; unmounting closes its EventSource.
-                  activeTab === 'chat' && <Chat agentId={agent.id} />
+                  activeTab === 'chat' && (
+                    <Chat agentId={agent.id} canDelete={agent.role === 'owner'} />
+                  )
                 ) : (
                   <EmptyState
                     titleText={CHAT_EMPTY_STATE[status].titleText}

@@ -13,12 +13,14 @@ import {
   AGENT_NOT_RUNNING_MESSAGE,
   cancelTurn,
   createSession,
+  deleteSession,
   INVALID_DECISION_MESSAGE,
   INVALID_MESSAGE_MESSAGE,
   INVALID_REQUEST_MESSAGE,
   listEvents,
   listSessions,
   mapSessionError,
+  OWNER_REQUIRED_MESSAGE,
   PERMISSION_DECIDED_MESSAGE,
   PERMISSION_GONE_MESSAGE,
   RATE_LIMITED_MESSAGE,
@@ -126,6 +128,16 @@ describe('sessionApi routes', () => {
     expect(result).toEqual({ sessionId: 's' });
   });
 
+  it('deleteSession sends a bare DELETE with no body and no Content-Type', async () => {
+    const mock = stubApi({ 'DELETE /api/agents/a/sessions/s': { status: 204 } });
+    await expect(deleteSession('a', 's')).resolves.toBeUndefined();
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents/a/sessions/s');
+    expect(init.method).toBe('DELETE');
+    expect(init.body).toBeUndefined();
+    expect((init.headers as Record<string, string> | undefined)?.['Content-Type']).toBeUndefined();
+  });
+
   it('sessionStreamUrl builds the same-origin stream path with an optional cursor', () => {
     expect(sessionStreamUrl('a', 's')).toBe('/api/agents/a/sessions/s/stream');
     expect(sessionStreamUrl('a', 's', 3)).toBe('/api/agents/a/sessions/s/stream?after=3');
@@ -139,6 +151,7 @@ describe('mapSessionError', () => {
     ['session_not_found', SESSION_GONE_MESSAGE],
     ['agent_not_found', AGENT_GONE_MESSAGE],
     ['admin_metadata_only', ADMIN_METADATA_ONLY_MESSAGE],
+    ['agent_owner_required', OWNER_REQUIRED_MESSAGE],
     ['rate_limited', RATE_LIMITED_MESSAGE],
     ['stream_limit_reached', STREAM_LIMIT_MESSAGE],
     ['invalid_message', INVALID_MESSAGE_MESSAGE],

@@ -14,10 +14,18 @@ export const SESSION_RETENTION_MAX_BATCHES = 20;
 /** The retention sweep's bound store slice. Both functions are ids-only:
  *  retention never selects conversation content. */
 export interface RetentionStores {
-  /** Oldest-first ids whose content is still present and past the cutoff. */
-  listExpired(retentionDays: number, limit: number): Promise<string[]>;
-  /** True when this call found and deleted the session's content. */
-  deleteContent(sessionId: string): Promise<boolean>;
+  /** Oldest-first ids whose content is still present and past the cutoff;
+   *  `excludeIds` are the ids that already failed earlier in this tick. */
+  listExpired(
+    retentionDays: number,
+    limit: number,
+    excludeIds: readonly string[],
+  ): Promise<string[]>;
+  /** True when this call found a due row and deleted its content. The
+   *  cutoff is re-checked inside the delete transaction, so a row that got
+   *  fresh activity after the candidate query answers false and keeps its
+   *  content; a repeat or already-gone row is false too. */
+  deleteContent(sessionId: string, retentionDays: number): Promise<boolean>;
 }
 
 /** The cross-replica tick lock; the advisory lock itself lives in the store. */
@@ -35,10 +43,14 @@ export interface RetentionSweeper {
 /** The sweep factory (the `createPermissionSweeper` shape): an in-process
  *  `ticking` guard and `unref()`ed timers. `retentionDays <= 0` is the
  *  deployment's "keep everything" setting — nothing is scheduled and a tick
- *  never touches the stores or the locker. One session's failure is isolated
- *  (counted, its content stays due) so a poison history can never abort the
- *  tick; a failed tick logs the error's code and the counts so far, and the
- *  rows stay due for the next one. */
+ *  never touches the stores or the locker. The cutoff is re-checked inside
+ *  `deleteContent`'s transaction, so a message accepted between the
+ *  candidate query and the delete keeps the session's content. One
+ *  session's failure is isolated: it is counted, its id is excluded from
+ *  every later candidate query in the same tick (so it cannot be
+ *  re-selected ahead of later rows), and it stays due for the next tick
+ *  (one attempt per row per tick) — never an aborted tick. A failed tick
+ *  logs the error's code and the counts so far. */
 export function createRetentionSweeper(deps: {
   stores: RetentionStores;
   tryLock: () => Promise<RetentionLock | undefined>;
@@ -58,20 +70,25 @@ export function createRetentionSweeper(deps: {
     let failed = 0;
     let batches = 0;
     let lastFailureCode: string | null = null;
+    // Ids whose delete threw: excluded from every later candidate query in
+    // this tick, so a poison row cannot be re-selected ahead of later rows
+    // (one attempt per row per tick; it stays due for the next tick).
+    const excluded = new Set<string>();
     try {
       lock = await tryLock();
       if (lock === undefined) return 0; // another replica sweeps this tick
       for (;;) {
-        const ids = await stores.listExpired(retentionDays, SESSION_RETENTION_BATCH);
+        const ids = await stores.listExpired(retentionDays, SESSION_RETENTION_BATCH, [...excluded]);
         batches += 1;
         for (const id of ids) {
           try {
-            if (await stores.deleteContent(id)) deleted += 1;
+            if (await stores.deleteContent(id, retentionDays)) deleted += 1;
           } catch (err) {
             // One session must not abort the batch: count it, keep going,
             // and leave its content due for the next tick.
             failed += 1;
             lastFailureCode = (err as NodeJS.ErrnoException).code ?? null;
+            excluded.add(id);
           }
         }
         if (ids.length < SESSION_RETENTION_BATCH || batches === SESSION_RETENTION_MAX_BATCHES) {

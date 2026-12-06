@@ -598,6 +598,41 @@ describe('#355 session stream', () => {
     }
   });
 
+  it('the owner DELETE revokes only that session’s open stream through the real route (#362)', async () => {
+    const f = await createStreamFixture();
+    try {
+      const target = await createSession(f.memory, f.agentA.id);
+      const other = await createSession(f.memory, f.agentA.id);
+      const targetConn = await openSse(
+        streamUrl(f.base, f.agentA.id, target.id),
+        f.cookieFor(OWNER),
+      );
+      const otherConn = await openSse(streamUrl(f.base, f.agentA.id, other.id), f.cookieFor(OWNER));
+
+      const deleted = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${f.agentA.id}/sessions/${target.id}`,
+      });
+      expect(deleted.statusCode).toBe(204);
+      await targetConn.waitFor((frames) => frames.some((frame) => /^event: revoked$/m.test(frame)));
+      const frame = targetConn.frames.find((candidate) => /^event: revoked$/m.test(candidate));
+      expect(frame).toContain(`"sessionId":"${target.id}"`);
+      expect(frame).toContain('"reason":"revoked"');
+      await targetConn.ended;
+
+      // The other session's stream is untouched and still receives events.
+      expect(otherConn.frames.some((candidate) => /^event: revoked$/m.test(candidate))).toBe(false);
+      f.bus.publish(other.id, liveEvent(other.id, 1, 'still-live'));
+      await otherConn.waitFor((frames) => frames.join('\n').includes('still-live'));
+      otherConn.close();
+    } finally {
+      await f.close();
+    }
+  });
+
   it('shutdown closes every open stream with reason shutdown and lets app.close() resolve', async () => {
     const f = await createStreamFixture();
     try {
@@ -765,6 +800,41 @@ function openInput(raw: FastifyReply) {
 }
 
 describe('#355 session stream teardown bounds (unit)', () => {
+  it('closeSession revokes only that session’s streams (#362)', async () => {
+    const bus = createSessionBus();
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus,
+      limits: { maxPerAgent: 2, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+    });
+    const rawA = new FakeRaw();
+    const rawB = new FakeRaw();
+    const inputA = openInput(fakeReply(rawA));
+    const inputB = openInput(fakeReply(rawB));
+    await expect(streams.open(inputA)).resolves.toEqual({ ok: true });
+    await expect(streams.open(inputB)).resolves.toEqual({ ok: true });
+
+    streams.closeSession(UNIT_AGENT_ID, inputA.sessionId);
+
+    expect(rawA.writableEnded).toBe(true);
+    const revoked = rawA.write.mock.calls.map(([frame]) => frame).join('\n');
+    expect(revoked).toContain('event: revoked');
+    expect(revoked).toContain('"reason":"revoked"');
+    expect(revoked).toContain(`"sessionId":"${inputA.sessionId}"`);
+    // The other session's stream is untouched and still receives its events.
+    expect(rawB.writableEnded).toBe(false);
+    expect(rawB.write.mock.calls.some(([frame]) => frame.includes('revoked'))).toBe(false);
+    bus.publish(inputB.sessionId, liveEvent(inputB.sessionId, 1, 'still-live'));
+    expect(rawB.write.mock.calls.some(([frame]) => frame.includes('still-live'))).toBe(true);
+
+    // A's agent slot was released: maxPerAgent is 2, B still holds one.
+    const rawC = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(rawC)))).resolves.toEqual({ ok: true });
+    streams.closeAll('shutdown');
+    expect(rawC.writableEnded).toBe(true);
+  });
+
   it('a hijack failure destroys the reply and releases the admission slot', async () => {
     const streams = createSessionStreams({
       listEvents: async () => [],

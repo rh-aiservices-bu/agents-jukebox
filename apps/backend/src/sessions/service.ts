@@ -33,6 +33,7 @@ import {
   type AppendSessionOptions,
   type SessionAppendEffects,
   SessionEndedError,
+  SessionNotFoundError,
 } from '../db/stores/session-event-store.js';
 import type { EnqueueOutboxInput, OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
@@ -140,12 +141,20 @@ export function sessionTitleFromMessage(text: string): string | undefined {
 }
 
 /** The wire projection of a session row: exactly the contract's
- *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker). */
-export function toSessionSummary(row: SessionRow): SessionSummary {
+ *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker).
+ *  `redactTitle` blanks the title at the list boundary for the callers this
+ *  family restricts to `admin_metadata_only` (#362, D1): the stored title is
+ *  content-derived metadata, so a non-owner administrator sees `''`. The
+ *  create route keeps the plain projection (admins are refused before it)
+ *  and owner/shared callers keep the stored value. */
+export function toSessionSummary(
+  row: SessionRow,
+  options?: { redactTitle?: boolean },
+): SessionSummary {
   return {
     id: row.id,
     agentId: row.agentId,
-    title: row.title,
+    title: options?.redactTitle === true ? '' : row.title,
     state: row.state,
     createdBy: row.createdBy,
     createdAt: row.createdAt,
@@ -171,6 +180,8 @@ export interface SessionApiStores {
   ): Promise<AppendSessionEventResult>;
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
   enqueueOutbox(input: EnqueueOutboxInput): Promise<OutboxRow>;
+  /** Owner delete (#362): true when the agent-scoped row was deleted. */
+  remove(agentId: string, sessionId: string): Promise<boolean>;
 }
 
 export interface SessionService {
@@ -197,6 +208,11 @@ export interface SessionService {
     agent: Agent;
     sessionId: string;
     createdBy: string;
+  }): Promise<SessionResult<{ sessionId: string }>>;
+  /** Owner delete (#362, D1): removes the row and its cascaded content. */
+  delete(input: {
+    agentId: string;
+    sessionId: string;
   }): Promise<SessionResult<{ sessionId: string }>>;
 }
 
@@ -347,6 +363,11 @@ export function createSessionService(deps: {
         if (err instanceof SessionEndedError) {
           return failure(409, SESSION_ENDED);
         }
+        // #362 — the owner deleted the row between the read above and the
+        // append's row lock: the family's one 404, never a sanitized 500.
+        if (err instanceof SessionNotFoundError) {
+          return failure(404, SESSION_NOT_FOUND);
+        }
         throw err;
       }
       if (!appended.duplicate) {
@@ -384,6 +405,22 @@ export function createSessionService(deps: {
       } satisfies EnqueueOutboxInput;
       const row = await stores.enqueueOutbox(outbox);
       flushCommand(input.agent.id, row);
+      return { ok: true, value: { sessionId: input.sessionId } };
+    },
+
+    async delete(input) {
+      // A malformed id is normalized to the family's one 404 before SQL
+      // (PostgreSQL would cast-fail); the row write is agent-scoped, so even
+      // a race with an ownership change cannot cross agents. Deliberately
+      // unconditional: the owner may delete any of the agent's sessions at
+      // any time, including one whose content retention already deleted.
+      if (!SESSION_ID_PATTERN.test(input.sessionId)) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      const removed = await stores.remove(input.agentId, input.sessionId);
+      if (!removed) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
       return { ok: true, value: { sessionId: input.sessionId } };
     },
   };

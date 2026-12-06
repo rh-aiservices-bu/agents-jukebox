@@ -657,15 +657,18 @@ database rows.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `sessions.retentionDays` | `SESSION_RETENTION_DAYS` | `90` | How long conversation content is kept after a session's last activity; `0` = keep everything (valid here, unlike the positive-only session values). Expiry deletes the session's `session_events`, `session_outbox` and `session_permission_requests` rows and sets `content_deleted_at` + `state = 'ended'` in one transaction per session, keeping the row, its title and `next_seq` (never reset — a stale resume cursor must not reuse a seq). The session then lists as ended with an empty history. The sweep runs ~60 s after boot and hourly, at most 20 batches of 500 ids per tick, one replica at a time via the `'ajrt'` advisory lock (a replica that cannot take it skips the tick); its log line carries counts only. Accepted range 0–3650, fail-loud at boot, schema rejects outside; nil-safe chart key (backend default 90). No new table, index or migration — `018`'s `sessions_retention_idx` serves the candidate scan (the query uses `COALESCE(last_event_at, created_at)`, so PostgreSQL may filter rows after the partial-index scan; that residual is bounded to one hourly batch scan per deployment). No per-agent or per-session knob. An administrator still sees metadata only (D1): the title is metadata and survives content expiry; no admin content view exists and no route deletes a session row. |
+| `sessions.retentionDays` | `SESSION_RETENTION_DAYS` | `90` | How long conversation content is kept after a session's last activity; `0` = keep everything (valid here, unlike the positive-only session values). Expiry deletes the session's `session_events`, `session_outbox` and `session_permission_requests` rows and sets `content_deleted_at` + `state = 'ended'` in one transaction per session, keeping the row and `next_seq` (never reset — a stale resume cursor must not reuse a seq) and clearing its title. The session then lists as ended with an empty history. The sweep runs ~60 s after boot and hourly, at most 20 batches of 500 ids per tick, one replica at a time via the `'ajrt'` advisory lock (a replica that cannot take it skips the tick); its log line carries counts only. Accepted range 0–3650, fail-loud at boot, schema rejects outside; nil-safe chart key (backend default 90). No new table, index or migration — `018`'s `sessions_retention_idx` serves the candidate scan (the query uses `COALESCE(last_event_at, created_at)`, so PostgreSQL may filter rows after the partial-index scan; that residual is bounded to one hourly batch scan per deployment). No per-agent or per-session knob. An administrator still sees metadata only (D1) with `title: ''` in the list; no admin content view exists. The agent's owner may delete a session row at any time (`DELETE /api/agents/:id/sessions/:sid`, `204`, one `session.delete` audit line with ids only). |
 
 The advisory lock holds one pool client for the tick, so the console's
 `DATABASE_POOL_MAX` must be at least 2 (default 10); the backend refuses to
 start when retention is enabled (any non-zero value) with a smaller pool, and
 `0` (keep everything) never locks a client. A session's event rows are deleted
 in bounded chunks per statement inside the one transaction, so an
-unusually long history cannot trip `DATABASE_STATEMENT_TIMEOUT_MS`; one
-session's failure is counted and skipped, never an aborted tick.
+unusually long history cannot trip `DATABASE_STATEMENT_TIMEOUT_MS`; the
+cutoff is re-checked inside that transaction (a message accepted after the
+candidate selection keeps the content), and one session's failure is
+counted, its id excluded for the rest of the tick (retried next tick), never
+an aborted tick.
 
 ### Session channel bound (#353)
 

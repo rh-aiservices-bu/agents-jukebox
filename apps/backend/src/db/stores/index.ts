@@ -140,6 +140,7 @@ export {
   countSessionEvents,
   listSessionEvents,
   type SessionAppendEffects,
+  SessionContentDeletedError,
   SessionEndedError,
   SessionNotFoundError,
 } from './session-event-store.js';
@@ -166,6 +167,7 @@ export {
   bindHarnessSession,
   createSession,
   createSessionWithOutbox,
+  deleteSession,
   deleteSessionContent,
   endSession,
   getSessionForAgent,

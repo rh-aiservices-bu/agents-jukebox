@@ -21,10 +21,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   reload. `sessions.retentionDays` (`SESSION_RETENTION_DAYS`, default 90,
   `0` = keep everything) expires a session's conversation content hourly in
   bounded batches: its events, queued commands and permission rows are
-  deleted in one transaction while the row, title and sequence counter stay,
-  and the session lists as ended with an empty history. One replica sweeps
-  at a time; the log line carries counts only. No route deletes a session
-  row and no admin content view exists (D1: admins stay metadata-only).
+  deleted in one transaction while the row and sequence counter stay and the
+  title is cleared; the delete re-checks the cutoff inside its transaction
+  (a message accepted after the candidate selection keeps the session fresh)
+  and excludes a failed id for the rest of the tick. The session lists as
+  ended with an empty history. One replica sweeps at a time; the log line
+  carries counts only. The list route blanks `title` for a non-owner
+  administrator (`title: ''`) and no admin content view exists (D1: admins
+  stay metadata-only). The agent's owner can delete a session
+  (`DELETE /api/agents/:id/sessions/:sid`, `204`): the row and its cascaded
+  content go, one `session.delete` audit line carries ids only, and open
+  streams for it get the `revoked` frame. The channel also sends the host a
+  per-session `revoked` frame, so it drops that session's unacknowledged
+  events and never replays them; a late event for a session whose row is
+  gone answers the same frame instead of closing the channel, keeping the
+  agent's other sessions live. Only the owner sees the Delete control. The
+  sidebar merges a stale list
+  snapshot so a new session's row cannot vanish and a deleted row cannot
+  come back.
 
 - chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
   session host built from milestone `45b6cf2f` is pinned
@@ -175,9 +189,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
   dispatcher; the session host's bearer is verified as `sha256` against
   `agent_channel_keys` (migration `021`) before the handshake, then hello
-  protocol 1, one live channel per agent (4414), foreign session/agent
-  (4413), 256 KiB frame and token-bucket caps (4411/4412), resume acks and
-  the at-least-once outbox flush. The `aj-channel-<agentId>` provider
+  protocol 1, one live channel per agent (4414), a foreign agent `hello`
+  (4413; a session this agent does not have answers a per-session `revoked`
+  frame, #362), 256 KiB frame and token-bucket caps (4411/4412), resume acks
+  and the at-least-once outbox flush. The `aj-channel-<agentId>` provider
   authorizes only the console host and port with `/agent-channel/**` for
   `SESSION_CHANNEL_BINARIES`, is minted on create, reused on start and
   rotated on recreate; only the hash is stored. The agent DELETE releases

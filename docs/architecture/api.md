@@ -51,7 +51,11 @@ anything else, in this order:
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
-`DELETE /api/agents/:id/credentials/:credId`. Shared principals may
+`DELETE /api/agents/:id/credentials/:credId` and
+`DELETE /api/agents/:id/sessions/:sid` (#362). The session DELETE is
+owner-only: a shared principal gets `403 agent_owner_required` and a
+non-owner administrator `403 admin_metadata_only` (D1); an administrator
+who owns the agent is the owner. Shared principals may
 `GET /api/agents/:id`, `GET /api/agents/:id/config`,
 `GET /api/agents/:id/credentials`,
 `GET /api/agents/:id/effective-policy` (#86),
@@ -423,14 +427,15 @@ Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 
 ### Session API (#355)
 
-The session layer's console half (ADR-016 § D7): a REST surface for
-sessions, stored events and the live event stream. Every route resolves
+The session layer's console half (ADR-016 § D7): eight routes under
+`/api/agents/:id` — the REST surface for sessions, stored events and the
+live event stream. Every route resolves
 the agent through `loadAgentForUser(req, id, { requireOwner: false })`
 first (invariant 8), so the access matrix is the agent one: owner,
 shared user and shared group may list, read content, create and write;
 an administrator who is **not** the owner sees metadata only (the list
-and each `SessionSummary`) and every content or write route answers
-`403 admin_metadata_only`. An admin who owns the agent is `role:
+and each `SessionSummary`, with `title: ''`) and every content or write
+route answers `403 admin_metadata_only`. An admin who owns the agent is `role:
 'owner'` and follows the owner column. A stranger, an unknown or
 malformed agent id and an unauthenticated call are the gate's own `404
 agent_not_found` / `401 unauthenticated`; after the gate, a malformed,
@@ -451,22 +456,30 @@ when the page is empty — pass it back as `after` to continue.
 | `GET /api/agents/:id/sessions/:sid/stream` | Server-sent events, live | owner/shared | `200 text/event-stream` |
 | `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues `prompt` | owner/shared | `202 { sessionId, seq }` |
 | `POST /api/agents/:id/sessions/:sid/cancel` | Queues `cancel` | owner/shared | `202 { sessionId }` |
+| `DELETE /api/agents/:id/sessions/:sid` | Deletes the session row and its content | owner (shared 403, non-owner admin 403) | `204` |
 | `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `{ decision }`; decides a pending approval | owner/shared | `200 { requestId, option, seq }` |
 
 Rate limits (per caller `sub`, 60 s buckets, the shared `rate_limited`
 body and `retry-after` header): create 10/min, message 30/min, cancel
-30/min, permission decision 30/min. The three GETs are unlimited.
+30/min, session delete 10/min, permission decision 30/min. The three GETs
+are unlimited.
 
 **Retention.** `sessions.retentionDays` (default 90 days; `0` = keep
 everything) is measured from a session's last event, or its creation time
 before the first event. Expired content — the session's events, queued
 commands and permission-request rows — is deleted in one transaction per
-session while the row, its title and `next_seq` stay; the row becomes
-`state: 'ended'`. `SessionSummary` has no deletion marker, so an expired
-session reads as an ended session with an empty history. The list order is
-`created_at DESC` (newest first). **No route deletes a session row and no
-admin content view exists**; an administrator stays metadata-only (D1 — the
-title is metadata and survives content expiry).
+session while the row and `next_seq` stay and the title is cleared; the row
+becomes `state: 'ended'`. The cutoff is re-checked inside that transaction:
+a message accepted after the candidate selection keeps the whole session
+fresh (the failure direction is always "keep content"). The candidate query
+excludes ids whose delete failed earlier in the same tick, so a poison row
+cannot starve later rows (it is retried on the next tick). `SessionSummary`
+has no deletion marker, so an expired session reads as an ended session with
+an empty history. The list order is `created_at DESC` (newest first). **No
+admin content view exists**; an administrator stays metadata-only and
+receives `title: ''` (D1 — the prompt-derived title is content-derived
+metadata, not metadata access). The agent's owner may delete a session row
+(see Delete).
 
 Create (`POST /sessions`): the body is optional; `{ title? }` accepts a
 string title of at most 200 characters. An absent/`null` body, `{}` and
@@ -478,8 +491,9 @@ the command and #353's reconnect flush delivers it after the next start
 title, in the same transaction as the first accepted user message, from
 that message's whitespace-collapsed first 200 code points (never split
 surrogate pairs); a title supplied
-at creation is never overwritten. The title is metadata (list/admin-visible
-per D1), never logged or audited.
+at creation is never overwritten. The title is content-derived metadata:
+owner/shared callers see it in the list, a non-owner administrator sees
+`title: ''`, and it is never logged or audited.
 
 Message (`POST …/messages`): `{ text }` must be a non-empty string of at
 most 32768 UTF-8 bytes (`400 invalid_message`). The session must be
@@ -497,6 +511,41 @@ on the in-process bus before the `202` reaches the caller.
 Cancel (`POST …/cancel`): the same `404`/`409` legs as message
 (`409 session_ended`, `409 agent_not_running`, `502
 agent_runtime_failed`); queues one `cancel` command.
+
+Delete (`DELETE …/sessions/:sid`): owner-only and unconditional — the
+owner may delete any of the agent's sessions, any state, including one
+whose content retention already deleted (D1: erasing just-accepted history
+is the point, not a retention path). A shared principal is `403
+agent_owner_required`; a non-owner administrator is `403
+admin_metadata_only`; a stranger is the gate's `404 agent_not_found`; an
+unauthenticated call is `401`. After the gate, a malformed, unknown or
+another agent's session id and a second delete are the one `404
+session_not_found` body. The agent-scoped `DELETE FROM sessions` removes the
+row; the schema's foreign keys cascade its `session_events`,
+`session_outbox` and `session_permission_requests` rows. `204` with an empty
+body (the row is gone synchronously, unlike the family's `202` writes).
+Open streams for that session get the final `revoked` frame and a terminal
+close (never the agent's other streams); exactly one `session.delete` audit
+line carries `{ agentId, sessionId }` after the commit and before the `204`,
+and no refusal audits. The route also sends the host a per-session `revoked`
+channel frame (`reason: 'session_deleted'`), so the host drops that
+session's unacknowledged journal events and never replays them — no
+reconnect/replay loop, and the agent's other sessions stay live. A host
+event for a session whose row is gone (a delete that raced a channel-down
+host) is answered with the same per-session `revoked` frame (`reason:
+'session_not_found'`), never stored or acked; only a `hello` naming another
+agent closes `4413`. A message whose append races the delete answers the
+family's `404 session_not_found` (the append's row lock matches no row).
+No `cancel` command is queued: the outbox rows cascade.
+
+**Chat load behaviour.** The chat has no session id in the URL and does not
+persist a selection: a load opens the newest *created* session. A reload
+while a turn runs in an older selected session therefore opens the newest
+one instead; the earlier turn stays selectable in the sidebar and its stored
+history is intact. The sidebar merges a list snapshot taken before a
+create/delete with the local state, so an overlapping request can neither
+hide a just-created row nor resurrect a deleted one. This is the documented
+newest/no-persistence decision, not a resume guarantee.
 
 Permission decision (`POST …/permissions/:requestId`): the body
 `{ decision }` is required and is one of `allow_once`, `allow_session` or

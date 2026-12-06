@@ -1,20 +1,20 @@
 // #353 — the `/agent-channel/` upgrade endpoint over a real ws listener and a
 // fake gateway/DB: credential-before-handshake, hello/protocol, one channel
-// per agent, foreign sessions, frame/rate caps, resume ack and outbox flush.
-// No test prints a frame body; the handler's log lines are captured to prove
-// they carry ids/codes/counts only.
+// per agent, per-session revocation, frame/rate caps, resume ack and outbox
+// flush. No test prints a frame body; the handler's log lines are captured to
+// prove they carry ids/codes/counts only.
 
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 import {
-  SESSION_CLOSE_FOREIGN,
   SESSION_CLOSE_FRAME_TOO_LARGE,
   SESSION_CLOSE_PROTOCOL,
   SESSION_CLOSE_RATE_LIMIT,
   SESSION_CLOSE_REPLACED,
   SESSION_FRAME_MAX_BYTES,
   SESSION_PROTOCOL_VERSION,
+  type SessionEvent,
 } from '@agents-jukebox/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -22,6 +22,10 @@ import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
 
 import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
+import {
+  SessionContentDeletedError,
+  SessionNotFoundError,
+} from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import {
@@ -72,6 +76,7 @@ interface ChannelFixture {
   sessions: Map<string, SessionRow>;
   events: Array<{ sessionId: string; seq: number }>;
   outbox: OutboxRow[];
+  published: SessionEvent[];
   logs: string[];
   frameRate: number;
 }
@@ -85,6 +90,9 @@ async function createFixture(opts?: {
     input: { state: string; kind: string | null },
   ) => Promise<unknown>;
   clearSession?: (agentId: string) => Promise<unknown>;
+  /** #362 race: the row disappears between the check and the append (the
+   *  owner-delete interleaving); the append then answers the absent row. */
+  deleteOnAppend?: string;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const { agentA: a, agentB: b } = await seedAgentFixture(store);
@@ -95,6 +103,7 @@ async function createFixture(opts?: {
     sessions.set(opts.seededSession.id, opts.seededSession);
   }
   const events: Array<{ sessionId: string; seq: number }> = [];
+  const published: SessionEvent[] = [];
   const outbox = opts?.seededOutbox === undefined ? [] : [opts.seededOutbox];
   const logs: string[] = [];
   const seq = new Map<string, number>();
@@ -155,12 +164,24 @@ async function createFixture(opts?: {
     sessionStore,
     eventStore: {
       async append(draft) {
+        const row = sessions.get(draft.sessionId);
+        if (opts?.deleteOnAppend === draft.sessionId) {
+          sessions.delete(draft.sessionId);
+          throw new SessionNotFoundError(draft.sessionId);
+        }
+        if (row !== undefined && row.contentDeletedAt !== null) {
+          throw new SessionContentDeletedError(draft.sessionId);
+        }
         const next = (seq.get(draft.sessionId) ?? 0) + 1;
         seq.set(draft.sessionId, next);
         events.push({ sessionId: draft.sessionId, seq: next });
         return { seq: next, duplicate: false };
       },
       async appendPermissionRequested(draft) {
+        const row = sessions.get(draft.sessionId);
+        if (row !== undefined && row.contentDeletedAt !== null) {
+          throw new SessionContentDeletedError(draft.sessionId);
+        }
         const next = (seq.get(draft.sessionId) ?? 0) + 1;
         seq.set(draft.sessionId, next);
         events.push({ sessionId: draft.sessionId, seq: next });
@@ -184,6 +205,7 @@ async function createFixture(opts?: {
     },
     frameRate: opts?.frameRate ?? 1000,
     permissionTimeoutS: 300,
+    publish: (event) => published.push(event),
     upsertSession: opts?.upsertSession ?? (async () => undefined),
     clearSession: opts?.clearSession ?? (async () => undefined),
     upgradeRoutes: [] as UpgradeRoute[],
@@ -203,6 +225,7 @@ async function createFixture(opts?: {
     sessions,
     events,
     outbox,
+    published,
     logs,
     frameRate: deps.frameRate,
   };
@@ -332,28 +355,207 @@ describe('session channel endpoint', () => {
     second.close();
   });
 
-  it('closes 4413 for a session that belongs to another agent and stores nothing', async () => {
+  it('a session this agent does not have is revoked per session and stores nothing (#362)', async () => {
     fixture = await createFixture();
-    const foreign = sessionRow(fixture.agentB.agent.id, 's0000000-0000-4000-8000-000000000002');
-    fixture.sessions.set(foreign.id, foreign);
+    const missing = sessionRow(fixture.agentB.agent.id, 's0000000-0000-4000-8000-000000000002');
+    const live = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000003');
+    fixture.sessions.set(missing.id, missing);
+    fixture.sessions.set(live.id, live);
+
     const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
     socket.send(hello(fixture.agentA.agent.id));
-    await waitForOpen(fixture);
-    const closed = nextClose(socket);
+    // The resume flush acks only the live session (the missing row belongs to
+    // another agent).
+    await vi.waitFor(() => expect(messages).toHaveLength(1));
+
     socket.send(
       JSON.stringify({
         type: 'event',
         event: {
-          sessionId: foreign.id,
-          hostEventId: 'host-2',
+          sessionId: missing.id,
+          hostEventId: 'host-missing-1',
           at: '2026-12-04T00:00:01.000Z',
           type: 'status',
           payload: { state: 'idle' },
         },
       }),
     );
-    await expect(closed).resolves.toBe(SESSION_CLOSE_FOREIGN);
-    expect(fixture.events).toEqual([]);
+    await vi.waitFor(() =>
+      expect(
+        messages.some((message) => message.type === 'revoked' && message.sessionId === missing.id),
+      ).toBe(true),
+    );
+    const revoked = messages.find(
+      (message) => message.type === 'revoked' && message.sessionId === missing.id,
+    );
+    expect(revoked).toMatchObject({
+      type: 'revoked',
+      sessionId: missing.id,
+      reason: 'session_not_found',
+    });
+
+    // The channel stays open for the agent's other sessions: the live event
+    // is stored and acked, the missing one is neither stored nor acked.
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: live.id,
+          hostEventId: 'host-live-1',
+          at: '2026-12-04T00:00:02.000Z',
+          type: 'status',
+          payload: { state: 'working' },
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        messages.some((message) => message.type === 'ack' && message.hostEventId === 'host-live-1'),
+      ).toBe(true),
+    );
+    expect(
+      messages.some(
+        (message) => message.type === 'ack' && message.hostEventId === 'host-missing-1',
+      ),
+    ).toBe(false);
+    expect(socket.readyState).toBe(1);
+    expect(fixture.events).toEqual([{ sessionId: live.id, seq: 1 }]);
+
+    const logged = fixture.logs.join('\n');
+    expect(logged).toContain('session event refused: session not found');
+    expect(logged).toContain(missing.id);
+    expect(logged).toContain('session_not_found');
+    socket.close();
+  });
+
+  it('an event whose session is deleted between the check and the append is revoked per session (#362)', async () => {
+    const racerId = 's0000000-0000-4000-8000-000000000018';
+    const liveId = 's0000000-0000-4000-8000-000000000019';
+    fixture = await createFixture({ deleteOnAppend: racerId });
+    const racer = sessionRow(fixture.agentA.agent.id, racerId);
+    const live = sessionRow(fixture.agentA.agent.id, liveId);
+    fixture.sessions.set(racer.id, racer);
+    fixture.sessions.set(live.id, live);
+
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    socket.send(hello(fixture.agentA.agent.id));
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+
+    // The pre-append check sees the row; the append's row lock does not.
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: racerId,
+          hostEventId: 'host-racer-1',
+          at: '2026-12-04T00:00:01.000Z',
+          type: 'status',
+          payload: { state: 'idle' },
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        messages.some((message) => message.type === 'revoked' && message.sessionId === racerId),
+      ).toBe(true),
+    );
+    expect(fixture.sessions.has(racerId)).toBe(false);
+
+    // Same channel, live session unaffected.
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: liveId,
+          hostEventId: 'host-live-2',
+          at: '2026-12-04T00:00:02.000Z',
+          type: 'status',
+          payload: { state: 'working' },
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        messages.some((message) => message.type === 'ack' && message.hostEventId === 'host-live-2'),
+      ).toBe(true),
+    );
+    expect(socket.readyState).toBe(1);
+    expect(fixture.events).toEqual([{ sessionId: liveId, seq: 1 }]);
+    socket.close();
+  });
+
+  it('a late event on a content-deleted session is dropped without closing the channel (#362 acceptance fix)', async () => {
+    fixture = await createFixture();
+    const deleted = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000016');
+    deleted.state = 'ended';
+    deleted.contentDeletedAt = '2026-12-04T00:00:02.000Z';
+    const live = sessionRow(fixture.agentA.agent.id, 's0000000-0000-4000-8000-000000000017');
+    fixture.sessions.set(deleted.id, deleted);
+    fixture.sessions.set(live.id, live);
+
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    socket.send(hello(fixture.agentA.agent.id));
+    // The resume flush acks both sessions (frames may arrive back-to-back).
+    await vi.waitFor(() => expect(messages).toHaveLength(2));
+
+    const sentinel = 'late-content-sentinel-never-stored';
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: deleted.id,
+          hostEventId: 'host-late-1',
+          at: '2026-12-04T00:00:03.000Z',
+          type: 'message',
+          payload: { role: 'agent', text: sentinel, final: true },
+        },
+      }),
+    );
+    // The next frame the client sees is the LIVE session's ack, never the
+    // deleted session's: the refused event is not acked, published or stored.
+    socket.send(
+      JSON.stringify({
+        type: 'event',
+        event: {
+          sessionId: live.id,
+          hostEventId: 'host-live-1',
+          at: '2026-12-04T00:00:04.000Z',
+          type: 'status',
+          payload: { state: 'working' },
+        },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        messages.some((message) => message.type === 'ack' && message.hostEventId === 'host-live-1'),
+      ).toBe(true),
+    );
+    const ack = messages.find((message) => message.hostEventId === 'host-live-1');
+    expect(ack).toMatchObject({
+      type: 'ack',
+      sessionId: live.id,
+      upTo: 1,
+    });
+    // The refused event was never acked, and the live ack came after it in
+    // the same frame queue, so this is not a timing guess.
+    expect(messages.some((message) => message.hostEventId === 'host-late-1')).toBe(false);
+    expect(socket.readyState).toBe(1);
+    expect(fixture.events).toEqual([{ sessionId: live.id, seq: 1 }]);
+    expect(fixture.published.map((event) => event.sessionId)).toEqual([live.id]);
+    expect(fixture.sessions.get(deleted.id)).toMatchObject({ nextSeq: 1, lastSeq: 0 });
+
+    const logged = fixture.logs.join('\n');
+    expect(logged).toContain('session event refused: content deleted');
+    expect(logged).toContain(deleted.id);
+    expect(logged).toContain('content_deleted');
+    expect(logged).not.toContain(sentinel);
+    socket.close();
   });
 
   it('closes 4410 for a wrong protocol version', async () => {

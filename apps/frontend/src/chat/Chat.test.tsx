@@ -2,7 +2,11 @@ import type { NetworkRequestsResponse, SessionSummary } from '@agents-jukebox/sh
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ADMIN_METADATA_ONLY_MESSAGE, SESSION_ENDED_MESSAGE } from '../lib/sessionApi';
+import {
+  ADMIN_METADATA_ONLY_MESSAGE,
+  OWNER_REQUIRED_MESSAGE,
+  SESSION_ENDED_MESSAGE,
+} from '../lib/sessionApi';
 import { type StubReply, stubApi } from '../test/api';
 import {
   type FakeStreams,
@@ -666,7 +670,7 @@ describe('Chat', () => {
     render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
 
-    fireEvent.click(screen.getByRole('button', { name: /Older topic/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
     await waitFor(() => expect(streams.sources).toHaveLength(2));
     expect(streams.sources[0]?.closed).toBe(true);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
@@ -798,6 +802,207 @@ describe('Chat', () => {
     expect(within(list).getAllByRole('listitem')).toHaveLength(3);
     expect(within(list).getAllByText('Stored answer')).toHaveLength(1);
     expect(within(list).getByText('Live answer')).toBeInTheDocument();
+  });
+
+  it('a stale list response never hides the session created while it was in flight (#362 acceptance fix)', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    const created: SessionSummary = { ...SESSION, id: 'sNew', title: '' };
+    const list = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          return list.promise;
+        }
+        if (method === 'POST' && path === SESSIONS_PATH) {
+          return Promise.resolve(jsonResponse(201, created));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/sNew/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+
+    // New is available during the initial load; the create commits while the
+    // first list GET is still parked on its pre-create snapshot.
+    fireEvent.click(screen.getByRole('button', { name: 'Start session' }));
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sNew/stream`));
+
+    await act(async () => {
+      list.resolve(jsonResponse(200, { sessions: [existing] }));
+    });
+
+    // The merge keeps the locally created row in front of the stale snapshot
+    // instead of replacing the sidebar with it; the created session stays
+    // selected and streamed.
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+    expect(screen.getByText('Untitled session')).toBeInTheDocument();
+    expect(screen.getByText('Existing topic')).toBeInTheDocument();
+    const current = screen
+      .getAllByRole('button')
+      .find((button) => button.getAttribute('aria-current') === 'page');
+    expect(current?.textContent).toContain('Untitled session');
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sNew/stream`);
+  });
+
+  it('renders the Delete action only for the agent owner (#362)', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [existing] } },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    const { rerender } = render(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    // Shared users and non-owner admins get no control the backend refuses.
+    expect(screen.queryByRole('button', { name: 'Delete session Existing topic' })).toBeNull();
+
+    rerender(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    expect(
+      screen.getByRole('button', { name: 'Delete session Existing topic' }),
+    ).toBeInTheDocument();
+  });
+
+  it('deleting a session removes its row; deleting the active one clears the conversation', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [existing] } },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`DELETE ${SESSIONS_PATH}/s1`]: { status: 204 },
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    expect(streams.sources.every((source) => source.closed)).toBe(true);
+  });
+
+  it('a stale list refresh never resurrects a deleted row', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    const staleList = deferred<Response>();
+    let listCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return Promise.resolve(jsonResponse(200, { sessions: [existing] }));
+          }
+          return staleList.promise;
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'POST' && path === `${SESSIONS_PATH}/s1/messages`) {
+          return Promise.resolve(jsonResponse(202, { sessionId: 's1', seq: 2 }));
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s1`) {
+          return Promise.resolve(jsonResponse(204, undefined));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+
+    // The first accepted message starts a list refresh; hold that snapshot.
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'title me' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(listCalls).toBe(2));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
+
+    // The held snapshot still names the deleted session: the deleted-id set
+    // filters it out, so it stays absent.
+    await act(async () => {
+      staleList.resolve(jsonResponse(200, { sessions: [existing] }));
+    });
+    expect(screen.queryByText('Existing topic')).toBeNull();
+  });
+
+  it('a DELETE 404 session_not_found removes the row (it is already gone)', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [existing] } },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`DELETE ${SESSIONS_PATH}/s1`]: {
+          status: 404,
+          body: { error: { code: 'session_not_found', message: 'session not found' } },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
+    expect(screen.queryByText('Only the agent owner can do this.')).toBeNull();
+  });
+
+  it('a refused DELETE keeps the row and shows the mapped copy', async () => {
+    const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [existing] } },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`DELETE ${SESSIONS_PATH}/s1`]: {
+          status: 403,
+          body: { error: { code: 'agent_owner_required', message: 'owner required' } },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    render(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+
+    expect(await screen.findByText(OWNER_REQUIRED_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByText('Existing topic')).toBeInTheDocument();
   });
 
   it('a failed list shows its mapped copy and Retry refetches', async () => {

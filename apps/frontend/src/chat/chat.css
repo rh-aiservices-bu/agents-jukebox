@@ -29,6 +29,23 @@
   flex-direction: column;
   gap: var(--pf-t--global--spacer--xs);
 }
+/* #362 — each row is the title button plus a Delete action. The nav's
+ * full-width button rule applies to the title; the Delete keeps its own
+ * intrinsic width. */
+.aj-session-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--pf-t--global--spacer--xs);
+}
+.aj-session-row .aj-session-link {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.aj-session-row .aj-session-delete {
+  flex: 0 0 auto;
+  width: auto;
+  white-space: nowrap;
+}
 .aj-session-title {
   display: block;
   overflow: hidden;

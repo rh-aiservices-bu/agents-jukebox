@@ -15,7 +15,9 @@ import {
   type AppendSessionEventResult,
   type AppendSessionOptions,
   type SessionAppendEffects,
+  SessionContentDeletedError,
   SessionEndedError,
+  SessionNotFoundError,
 } from '../../db/stores/session-event-store.js';
 import type { EnqueueOutboxInput, OutboxRow } from '../../db/stores/session-outbox-store.js';
 import {
@@ -156,21 +158,32 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       }
       await gate;
     }
-    // #362 — the SQL `next_seq` bump re-checks the state under the row lock.
-    if (options?.requireActive === true && row.state !== 'active') {
+    // #362 — the SQL bump re-checks the session under its row lock. A row
+    // deleted while this append was parked (the owner-delete race) is the
+    // absent arm of the production decision ladder.
+    const current = rows.get(draft.sessionId);
+    if (current === undefined) {
+      throw new SessionNotFoundError(draft.sessionId);
+    }
+    if (options?.requireActive === true && current.state !== 'active') {
       throw new SessionEndedError(draft.sessionId);
     }
-    const seq = row.nextSeq;
+    // #362 — the production wrappers default the content guard on: a late
+    // host event may not repopulate a content-deleted session.
+    if (current.contentDeletedAt !== null && options?.requireContent !== false) {
+      throw new SessionContentDeletedError(draft.sessionId);
+    }
+    const seq = current.nextSeq;
     const event = { ...draft, seq } as SessionEvent;
     (eventsBySession.get(draft.sessionId) ?? []).push(event);
-    row.nextSeq = seq + 1;
-    row.lastSeq = seq;
-    row.lastEventAt = new Date(now()).toISOString();
+    current.nextSeq = seq + 1;
+    current.lastSeq = seq;
+    current.lastEventAt = new Date(now()).toISOString();
     if (outboxRow !== undefined) outbox.push(outboxRow);
     // #362 — the title rides the same atomic append; a session that already
     // has one is never overwritten (the SQL `WHERE title = ''`).
-    if (effects?.sessionTitle !== undefined && row.title === '') {
-      row.title = effects.sessionTitle;
+    if (effects?.sessionTitle !== undefined && current.title === '') {
+      current.title = effects.sessionTitle;
     }
     return { seq, duplicate: false };
   }
@@ -372,6 +385,19 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       const row = buildOutbox(input);
       outbox.push(row);
       return row;
+    },
+    async remove(agentId, sessionId) {
+      const row = rows.get(sessionId);
+      if (row === undefined || row.agentId !== agentId) return false;
+      rows.delete(sessionId);
+      eventsBySession.delete(sessionId);
+      for (let index = outbox.length - 1; index >= 0; index -= 1) {
+        if (outbox[index]?.sessionId === sessionId) outbox.splice(index, 1);
+      }
+      for (const key of [...permissionRows.keys()]) {
+        if (key.startsWith(`${sessionId}:`)) permissionRows.delete(key);
+      }
+      return true;
     },
   };
 

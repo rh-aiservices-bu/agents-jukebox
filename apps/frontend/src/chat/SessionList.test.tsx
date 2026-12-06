@@ -26,9 +26,11 @@ function quiet(over: Partial<SessionListProps> = {}): SessionListProps {
     sessions: [],
     loading: false,
     creating: false,
+    canDelete: true,
     onSelect: () => undefined,
     onCreate: () => undefined,
     onRetry: () => undefined,
+    onDelete: () => undefined,
     ...over,
   };
 }
@@ -51,7 +53,10 @@ describe('SessionList', () => {
     expect(within(rows[0] as HTMLElement).getByText('Newest')).toBeInTheDocument();
     expect(within(rows[1] as HTMLElement).getByText('Middle')).toBeInTheDocument();
     expect(within(rows[2] as HTMLElement).getByText('Oldest')).toBeInTheDocument();
-    const buttons = rows.map((row) => within(row as HTMLElement).getByRole('button'));
+    // Each row has the title button first and the Delete action second.
+    const buttons = rows.map(
+      (row) => within(row as HTMLElement).getAllByRole('button')[0] as HTMLElement,
+    );
     expect(buttons[1]).toHaveAttribute('aria-current', 'page');
     expect(buttons[0]).not.toHaveAttribute('aria-current');
     expect(buttons[2]).not.toHaveAttribute('aria-current');
@@ -87,7 +92,7 @@ describe('SessionList', () => {
 
     const { rerender } = render(<SessionList {...props} creating />);
     expect(screen.getByRole('button', { name: 'New session' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: /First session/ }));
+    fireEvent.click(screen.getAllByRole('button', { name: /First session/ })[0] as HTMLElement);
     expect(onSelect).toHaveBeenCalledWith('s1');
 
     rerender(<SessionList {...props} creating={false} />);
@@ -118,8 +123,62 @@ describe('SessionList', () => {
     expect(screen.getByText('Could not load sessions.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(screen.getAllByRole('listitem')).toHaveLength(2);
-    expect(screen.getByRole('button', { name: /Newest/ })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /Newest/ })[0]).toBeInTheDocument();
     expect(screen.queryByText('No sessions yet')).not.toBeInTheDocument();
+  });
+
+  it('renders no Delete action without canDelete (shared users and non-owner admins) (#362)', () => {
+    renderList({ sessions: [summary({})], canDelete: false });
+    expect(screen.queryByRole('button', { name: 'Delete session First session' })).toBeNull();
+  });
+
+  it('Delete opens a confirmation naming the session; Cancel closes with no callback', () => {
+    const onDelete = vi.fn();
+    renderList({ sessions: [summary({})], onDelete });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session First session' }));
+    expect(screen.getByText('Delete session?')).toBeInTheDocument();
+    expect(screen.getByText(/First session and its conversation history/)).toBeInTheDocument();
+
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByText('Delete session?')).not.toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('the delete confirmation falls back to Untitled session', () => {
+    renderList({ sessions: [summary({ title: '' })] });
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Untitled session' }));
+    expect(screen.getByText(/Untitled session and its conversation history/)).toBeInTheDocument();
+  });
+
+  it('confirm calls onDelete and closes; both controls are disabled while deletingId matches', () => {
+    const onDelete = vi.fn();
+    const props = quiet({ sessions: [summary({})], onDelete });
+    const { rerender } = render(<SessionList {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session First session' }));
+
+    // An in-flight DELETE disables both the row action and the confirm.
+    rerender(<SessionList {...props} deletingId="s1" />);
+    expect(
+      within(screen.getByRole('dialog')).getByRole('button', { name: /Delete/ }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Delete session First session', hidden: true }),
+    ).toBeDisabled();
+
+    rerender(<SessionList {...props} deletingId={undefined} />);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Delete/ }));
+    expect(onDelete).toHaveBeenCalledWith('s1');
+    expect(screen.queryByText('Delete session?')).not.toBeInTheDocument();
+  });
+
+  it('renders the delete failure above the list', () => {
+    renderList({
+      sessions: [summary({})],
+      actionError: 'Only the agent owner can do this.',
+    });
+    expect(screen.getByText('Only the agent owner can do this.')).toBeInTheDocument();
+    expect(screen.getAllByRole('listitem')).toHaveLength(1);
   });
 
   it('keeps the full stored title on the row button', () => {

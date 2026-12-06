@@ -31,6 +31,7 @@ import { ApiError } from '../lib/api';
 import {
   cancelTurn,
   createSession,
+  deleteSession as deleteSessionApi,
   listSessions,
   mapSessionError,
   sendMessage,
@@ -102,6 +103,9 @@ export interface ChatProps {
   sessionId?: string;
   /** Test seam, forwarded to the stream hook. */
   streamFactory?: SessionStreamFactory;
+  /** Owner-only session Delete control (#362). Defaults off: the backend is
+   *  the gate, the UI never offers an action the caller cannot perform. */
+  canDelete?: boolean;
 }
 
 interface ConversationViewProps {
@@ -295,7 +299,12 @@ interface CreatedSession {
   sessionId: string;
 }
 
-export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactElement {
+export function Chat({
+  agentId,
+  sessionId,
+  streamFactory,
+  canDelete = false,
+}: ChatProps): ReactElement {
   const [created, setCreated] = useState<CreatedSession | undefined>(undefined);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -308,6 +317,20 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
   // The session the user chose from the list, tagged with its agent (the
   // `created` shape and the same cross-agent guard).
   const [selected, setSelected] = useState<CreatedSession | undefined>(undefined);
+  // #362 — the delete path: which row's DELETE is in flight and its mapped
+  // failure copy (rendered above the sidebar, never replacing the row).
+  const [deletingId, setDeletingId] = useState<string | undefined>(undefined);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // #362 — a created session's local copy and the list request in flight when
+  // it was minted. A list response keeps (`>= request`) or drops (`<`) each
+  // local entry by that stamp, so a snapshot that started before the create
+  // can never hide the row it did not see.
+  const localSessionsRef = useRef<Array<{ summary: SessionSummary; listRequest: number }>>([]);
+  // #362 — ids this page deleted: a stale snapshot must never resurrect one.
+  const deletedIdsRef = useRef(new Set<string>());
+  // The delete request identity (the create/list guard family): only the
+  // newest delete may write the spinner and the error copy.
+  const deleteRequestRef = useRef(0);
   // The agent a create call was issued for; a completion that lands after a
   // navigation must not write state for the new agent.
   const agentIdRef = useRef(agentId);
@@ -340,6 +363,11 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
     setSessions([]);
     setListError(undefined);
     setListLoading(true);
+    setDeletingId(undefined);
+    setDeleteError(null);
+    localSessionsRef.current = [];
+    deletedIdsRef.current.clear();
+    deleteRequestRef.current += 1;
     autoSelectedRef.current = false;
     chosenRef.current = false;
     titledRef.current.clear();
@@ -364,10 +392,22 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
           setListLoading(false);
           return;
         }
-        setSessions(data.sessions);
+        const keptLocal = localSessionsRef.current.filter((entry) => entry.listRequest >= request);
+        localSessionsRef.current = keptLocal;
+        const serverIds = new Set(data.sessions.map((session) => session.id));
+        const missing = keptLocal
+          .map((entry) => entry.summary)
+          .filter(
+            (summary) => !serverIds.has(summary.id) && !deletedIdsRef.current.has(summary.id),
+          );
+        const merged = [
+          ...missing,
+          ...data.sessions.filter((session) => !deletedIdsRef.current.has(session.id)),
+        ];
+        setSessions(merged);
         setListLoading(false);
         setListError(undefined);
-        const newest = data.sessions[0];
+        const newest = merged[0];
         if (
           sessionId === undefined &&
           !chosenRef.current &&
@@ -420,7 +460,11 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
         setCreated({ agentId: forAgent, sessionId: summary.id });
         setSelected(undefined);
         // Show the new session in the sidebar immediately (the list refresh
-        // after the first send replaces this with the server's copy).
+        // after the first send replaces this with the server's copy). The
+        // stamp is the list request in flight at this moment: a snapshot
+        // that started before it is merged with, not allowed to hide, this
+        // row (see the list effect).
+        localSessionsRef.current.push({ summary, listRequest: listRequestRef.current });
         setSessions((previous) => [summary, ...previous.filter((s) => s.id !== summary.id)]);
       }
     } catch (err) {
@@ -434,6 +478,48 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
     }
   };
 
+  // #362 — the owner delete. A `session_not_found` answer is success (the row
+  // is already gone); any other failure keeps the row and shows the mapped
+  // copy above the sidebar. A confirmed delete drops the id from the list and
+  // from the local created-session copies, records it in `deletedIdsRef` (a
+  // stale list snapshot must not resurrect it), and clears the view when the
+  // deleted session was the active one (the existing empty state; no
+  // auto-switch, so no surprise stream).
+  const removeSession = async (id: string): Promise<void> => {
+    const forAgent = agentId;
+    const request = ++deleteRequestRef.current;
+    setDeletingId(id);
+    setDeleteError(null);
+    let gone = true;
+    try {
+      await deleteSessionApi(forAgent, id);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.code === 'session_not_found')) {
+        gone = false;
+        if (deleteRequestRef.current === request && agentIdRef.current === forAgent) {
+          setDeleteError(mapSessionError(err));
+        }
+      }
+    }
+    if (agentIdRef.current !== forAgent) return;
+    if (gone) {
+      deletedIdsRef.current.add(id);
+      setSessions((previous) => previous.filter((session) => session.id !== id));
+      localSessionsRef.current = localSessionsRef.current.filter(
+        (entry) => entry.summary.id !== id,
+      );
+      setCreated((current) =>
+        current?.agentId === forAgent && current.sessionId === id ? undefined : current,
+      );
+      setSelected((current) =>
+        current?.agentId === forAgent && current.sessionId === id ? undefined : current,
+      );
+    }
+    if (deleteRequestRef.current === request) {
+      setDeletingId(undefined);
+    }
+  };
+
   return (
     <div className="aj-chat-layout">
       <SessionList
@@ -441,10 +527,14 @@ export function Chat({ agentId, sessionId, streamFactory }: ChatProps): ReactEle
         selectedId={activeSessionId}
         loading={listLoading}
         error={listError}
+        actionError={deleteError ?? undefined}
         creating={creating}
+        deletingId={deletingId}
+        canDelete={canDelete}
         onSelect={select}
         onCreate={() => void create()}
         onRetry={() => setListVersion((version) => version + 1)}
+        onDelete={(id) => void removeSession(id)}
       />
       <div className="aj-chat-main">
         {activeSessionId === undefined ? (

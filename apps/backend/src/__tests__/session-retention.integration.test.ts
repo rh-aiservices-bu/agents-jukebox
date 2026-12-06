@@ -93,7 +93,7 @@ async function permissionRows(pool: Pool, sessionId: string): Promise<number> {
 }
 
 describeWithDatabase('session content retention (integration, #362)', () => {
-  it('expires content older than the limit, keeps the row, title and next_seq', async () => {
+  it('expires content older than the limit, keeps the row and next_seq, clears the title', async () => {
     const { s, pool, agentId } = await setup();
     try {
       const sessionId = randomUUID();
@@ -131,7 +131,7 @@ describeWithDatabase('session content retention (integration, #362)', () => {
       expect(stored?.contentDeletedAt).not.toBeNull();
       expect(stored?.state).toBe('ended');
       expect(stored?.nextSeq).toBe(3);
-      expect(stored?.title).toBe('kept title');
+      expect(stored?.title).toBe('');
       expect(await listSessionEvents(pool, sessionId)).toEqual([]);
       expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
       expect(await permissionRows(pool, sessionId)).toBe(0);
@@ -244,11 +244,84 @@ describeWithDatabase('session content retention (integration, #362)', () => {
         `UPDATE sessions SET created_at = now() - interval '300 days' WHERE id = $1`,
         [alreadyDeleted],
       );
-      await deleteSessionContent(pool, alreadyDeleted);
+      await deleteSessionContent(pool, alreadyDeleted, 90);
 
       expect(await listExpiredSessionIds(pool, 90, 10)).toEqual([olderByEvent, olderByCreation]);
       // The limit bounds the batch, oldest first.
       expect(await listExpiredSessionIds(pool, 90, 1)).toEqual([olderByEvent]);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a message accepted after candidate selection keeps the session content (#362 acceptance fix)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const sessionId = randomUUID();
+      await createSession(pool, { id: sessionId, agentId, createdBy: 'alice' });
+      await appendSessionEvent(pool, messageDraft(sessionId, 'first'));
+      await age(pool, sessionId, 100);
+
+      const bound = bindSessionRetention(pool);
+      let injected = false;
+      const sweeper = createRetentionSweeper({
+        stores: {
+          ...bound.stores,
+          listExpired: async (days, limit, exclude) => {
+            const candidates = await bound.stores.listExpired(days, limit, exclude);
+            if (!injected) {
+              injected = true;
+              // Deterministic between the candidate query and the delete: the
+              // accepted message commits, so the delete's conditional UPDATE
+              // must find the row fresh and keep everything.
+              await appendSessionEvent(pool, messageDraft(sessionId, 'late but accepted'));
+            }
+            return candidates;
+          },
+        },
+        tryLock: bound.tryLock,
+        retentionDays: 90,
+        log: { info: () => undefined, warn: () => undefined },
+      });
+
+      await expect(sweeper.sweepOnce()).resolves.toBe(0);
+
+      const stored = await getSessionForAgent(pool, agentId, sessionId);
+      expect(stored?.contentDeletedAt).toBeNull();
+      expect(stored?.state).toBe('active');
+      expect(stored?.nextSeq).toBe(3);
+      const events = await listSessionEvents(pool, sessionId);
+      expect(events.map((event) => event.payload)).toEqual([
+        { role: 'user', text: 'first', final: true },
+        { role: 'user', text: 'late but accepted', final: true },
+      ]);
+      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+
+      // The same guard applies to a direct store call: the candidate list is
+      // an optimization, never an authorization.
+      await expect(deleteSessionContent(pool, sessionId, 90)).resolves.toBeUndefined();
+      expect(await listSessionEvents(pool, sessionId)).toHaveLength(2);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('candidate exclusion skips the failed ids (#362 acceptance fix)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const first = randomUUID();
+      const second = randomUUID();
+      const third = randomUUID();
+      for (const id of [first, second, third]) {
+        await createSession(pool, { id, agentId, createdBy: 'alice' });
+      }
+      await age(pool, first, 200);
+      await age(pool, second, 150);
+      await age(pool, third, 100);
+
+      expect(await listExpiredSessionIds(pool, 90, 10)).toEqual([first, second, third]);
+      expect(await listExpiredSessionIds(pool, 90, 10, [first])).toEqual([second, third]);
+      expect(await listExpiredSessionIds(pool, 90, 10, [first, second])).toEqual([third]);
     } finally {
       await s.drop();
     }
@@ -287,7 +360,7 @@ describeWithDatabase('session content retention (integration, #362)', () => {
     }
   });
 
-  it('a repeated sweep keeps the first content_deleted_at', async () => {
+  it('a second deleteSessionContent is a no-op and keeps the first timestamp', async () => {
     const { s, pool, agentId } = await setup();
     try {
       const sessionId = randomUUID();
@@ -297,8 +370,9 @@ describeWithDatabase('session content retention (integration, #362)', () => {
 
       await expect(sweeperFor(pool).sweepOnce()).resolves.toBe(1);
       const firstDeleted = await getSessionForAgent(pool, agentId, sessionId);
-      const again = await deleteSessionContent(pool, sessionId);
-      expect(again?.contentDeletedAt).toBe(firstDeleted?.contentDeletedAt);
+      await expect(deleteSessionContent(pool, sessionId, 90)).resolves.toBeUndefined();
+      const stored = await getSessionForAgent(pool, agentId, sessionId);
+      expect(stored?.contentDeletedAt).toBe(firstDeleted?.contentDeletedAt);
     } finally {
       await s.drop();
     }
@@ -339,7 +413,7 @@ describeWithDatabase('session content retention (integration, #362)', () => {
         },
       } as unknown as TransactionalDb;
 
-      await expect(deleteSessionContent(counting, sessionId)).resolves.toBeDefined();
+      await expect(deleteSessionContent(counting, sessionId, 90)).resolves.toBeDefined();
       expect(eventDeletes).toBeGreaterThan(1);
       expect(await listSessionEvents(pool, sessionId)).toEqual([]);
       const stored = await getSessionForAgent(pool, agentId, sessionId);

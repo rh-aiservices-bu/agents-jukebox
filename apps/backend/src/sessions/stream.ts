@@ -71,6 +71,10 @@ export interface SessionStreams {
     input: OpenSessionStreamInput,
   ): Promise<{ ok: true } | { ok: false; status: 429; body: AgentErrorBody }>;
   closeAll(reason: 'shutdown'): void;
+  /** Owner delete (#362): close every open stream of ONE session with the
+   *  existing `revoked` frame and terminal FIN. Per-session by design — the
+   *  agent's other conversations stay open (never `closeAll`). */
+  closeSession(agentId: string, sessionId: string): void;
 }
 
 interface StreamEntry {
@@ -359,6 +363,14 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
 
     closeAll(reason) {
       for (const entry of [...openStreams]) close(entry, reason);
+    },
+
+    closeSession(agentId, sessionId) {
+      for (const entry of [...openStreams]) {
+        if (entry.agentId === agentId && entry.sessionId === sessionId) {
+          close(entry, 'revoked');
+        }
+      }
     },
   };
 }

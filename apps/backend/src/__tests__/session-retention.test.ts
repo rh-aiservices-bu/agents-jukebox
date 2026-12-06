@@ -74,7 +74,7 @@ describe('createRetentionSweeper', () => {
 
     await expect(sweeper.sweepOnce()).resolves.toBe(2);
     expect(listExpired).toHaveBeenCalledTimes(1);
-    expect(listExpired).toHaveBeenCalledWith(30, SESSION_RETENTION_BATCH);
+    expect(listExpired).toHaveBeenCalledWith(30, SESSION_RETENTION_BATCH, []);
     expect(deleteContent).toHaveBeenCalledTimes(2);
     expect(lock.release).toHaveBeenCalledTimes(1);
     expect(log.info).toHaveBeenCalledTimes(1);
@@ -173,6 +173,87 @@ describe('createRetentionSweeper', () => {
     expect(JSON.stringify(log.warn.mock.calls)).not.toContain('connection terminated');
   });
 
+  it('a full failing batch is never reselected in the same tick (#362 acceptance fix)', async () => {
+    const poison = ids(SESSION_RETENTION_BATCH, 'poison');
+    const listExpired = vi.fn().mockResolvedValueOnce(poison).mockResolvedValueOnce(ids(3, 'good'));
+    const deleteContent = vi.fn(async (id: string) => {
+      if (id.startsWith('poison')) {
+        throw Object.assign(new Error('statement timeout'), { code: '57014' });
+      }
+      return true;
+    });
+    const log = fakeLog();
+    const sweeper = createRetentionSweeper({
+      stores: { listExpired, deleteContent },
+      tryLock: async () => fakeLock(),
+      retentionDays: 90,
+      log,
+    });
+
+    // The poison batch is attempted once, excluded from the next query (the
+    // short good batch then ends the tick), so later rows are not starved by
+    // 29 retries of the same ordered prefix.
+    await expect(sweeper.sweepOnce()).resolves.toBe(3);
+    expect(deleteContent).toHaveBeenCalledTimes(SESSION_RETENTION_BATCH + 3);
+    expect(listExpired).toHaveBeenCalledTimes(2);
+    expect(listExpired.mock.calls[1]?.[2]).toEqual(poison);
+    expect(log.warn).toHaveBeenCalledWith(
+      { code: '57014', failed: SESSION_RETENTION_BATCH, batches: 2 },
+      'session content delete failed',
+    );
+    expect(log.info).toHaveBeenCalledWith(
+      { deleted: 3, failed: SESSION_RETENTION_BATCH, batches: 2 },
+      MESSAGE,
+    );
+    const logged = JSON.stringify([...log.info.mock.calls, ...log.warn.mock.calls]);
+    expect(logged).not.toContain('poison');
+    expect(logged).not.toContain('good');
+  });
+
+  it('a failed id is retried on the next tick', async () => {
+    const listExpired = vi.fn(async () => ['id-poison']);
+    let attempts = 0;
+    const deleteContent = vi.fn(async (id: string, _days: number) => {
+      attempts += 1;
+      if (id === 'id-poison' && attempts === 1) {
+        throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+      }
+      return true;
+    });
+    const log = fakeLog();
+    const sweeper = createRetentionSweeper({
+      stores: { listExpired, deleteContent },
+      tryLock: async () => fakeLock(),
+      retentionDays: 90,
+      log,
+    });
+
+    await expect(sweeper.sweepOnce()).resolves.toBe(0);
+    // A new tick starts with an empty exclusion set: the row is due again.
+    await expect(sweeper.sweepOnce()).resolves.toBe(1);
+    expect(listExpired).toHaveBeenNthCalledWith(1, 90, SESSION_RETENTION_BATCH, []);
+    expect(listExpired).toHaveBeenNthCalledWith(2, 90, SESSION_RETENTION_BATCH, []);
+    expect(deleteContent).toHaveBeenCalledTimes(2);
+    expect(log.info).toHaveBeenCalledWith({ deleted: 1, failed: 0, batches: 1 }, MESSAGE);
+  });
+
+  it('a row refused by the cutoff is not counted', async () => {
+    const listExpired = vi.fn(async () => ['id-still-fresh']);
+    const deleteContent = vi.fn(async () => false);
+    const log = fakeLog();
+    const sweeper = createRetentionSweeper({
+      stores: { listExpired, deleteContent },
+      tryLock: async () => fakeLock(),
+      retentionDays: 90,
+      log,
+    });
+
+    await expect(sweeper.sweepOnce()).resolves.toBe(0);
+    expect(deleteContent).toHaveBeenCalledWith('id-still-fresh', 90);
+    expect(log.info).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
   it('isolates one failing session and keeps the batch going (#362 review)', async () => {
     const listExpired = vi.fn(async () => ['id-good-a', 'id-poison', 'id-good-b']);
     const deleteContent = vi.fn(async (id: string) => {
@@ -194,6 +275,7 @@ describe('createRetentionSweeper', () => {
     // The poison session neither aborts the tick nor hides the two deletes.
     await expect(sweeper.sweepOnce()).resolves.toBe(2);
     expect(deleteContent).toHaveBeenCalledTimes(3);
+    expect(listExpired).toHaveBeenCalledWith(90, SESSION_RETENTION_BATCH, []);
     expect(log.warn).toHaveBeenCalledTimes(1);
     expect(log.warn).toHaveBeenCalledWith(
       { code: '57014', failed: 1, batches: 1 },
@@ -246,7 +328,7 @@ describe('createRetentionSweeper', () => {
     });
 
     await expect(sweeper.sweepOnce()).resolves.toBe(0);
-    expect(deleteContent).toHaveBeenCalledWith('id-gone');
+    expect(deleteContent).toHaveBeenCalledWith('id-gone', 90);
     expect(log.info).not.toHaveBeenCalled();
     expect(log.warn).not.toHaveBeenCalled();
   });

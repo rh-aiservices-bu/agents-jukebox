@@ -331,9 +331,10 @@ sessions:
   # activity (SESSION_RETENTION_DAYS, D1). 90 is the owner's default; 0 = keep
   # everything (valid here, unlike the positive-only session values). Expiry
   # deletes a session's events, queued commands and permission rows, marks the
-  # row ended with content_deleted_at, and keeps the row, title and next_seq.
-  # Swept hourly in bounded batches, one replica at a time. Nil-safe chart
-  # key; the backend fails loud outside 0-3650 and the schema rejects it.
+  # row ended with content_deleted_at, and keeps the row and next_seq while
+  # clearing the title. Swept hourly in bounded batches, one replica at a
+  # time. Nil-safe chart key; the backend fails loud outside 0-3650 and the
+  # schema rejects it.
   retentionDays: 90
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The

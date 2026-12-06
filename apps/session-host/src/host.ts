@@ -20,6 +20,7 @@ import {
   type SessionEventDraft,
   type SessionEventType,
   type SessionFrame,
+  type SessionRevokedFrame,
 } from '@agents-jukebox/shared';
 
 import { AcpClient, AcpRpcError } from './acp/client.js';
@@ -98,6 +99,8 @@ export class SessionHost {
   private readonly sessions = new Map<string, SessionState>();
   private readonly consoleByHarness = new Map<string, string>();
   private readonly suppressed = new Set<string>();
+  /** #362 — sessions the console revoked: never journal or send again. */
+  private readonly revokedSessions = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** Host-owned `allow_session`: keyed by harness session + tool kind (S19). */
   private readonly allowSessionKinds = new Map<string, Set<string>>();
@@ -204,6 +207,9 @@ export class SessionHost {
       case 'command':
         this.onCommand(frame);
         return;
+      case 'revoked':
+        this.onRevoked(frame);
+        return;
       default:
         // hello/event/command_ack are host → console frames; ignore an echo.
         return;
@@ -221,11 +227,55 @@ export class SessionHost {
 
   private onAck(frame: SessionAckFrame): void {
     this.journal.acknowledge(frame.sessionId, frame.upTo, frame.hostEventId);
+    this.maybeResumeAfterTrim();
+  }
+
+  private maybeResumeAfterTrim(): void {
     if (this.journalFullNotified && this.journal.hasSpace()) {
       this.journalFullNotified = false;
       this.journalPaused = false;
       this.acp?.resume();
     }
+  }
+
+  /**
+   * #362 — the console revoked this session: the owner deleted its row, or a
+   * connect/replay found it gone. Drop its unacknowledged events so a
+   * reconnect can never replay them again, forget the session and stop its
+   * harness turn. The channel stays open: the agent's other sessions are
+   * unaffected, and no event for the revoked id is journaled or sent again.
+   */
+  private onRevoked(frame: SessionRevokedFrame): void {
+    this.revokedSessions.add(frame.sessionId);
+    this.journal.revoke(frame.sessionId);
+    const state = this.sessions.get(frame.sessionId);
+    if (state !== undefined) {
+      this.sessions.delete(frame.sessionId);
+      if (state.harnessSessionId !== null) {
+        this.consoleByHarness.delete(state.harnessSessionId);
+        this.allowSessionKinds.delete(state.harnessSessionId);
+        if (this.acp?.running === true) {
+          try {
+            this.acp.notify('session/cancel', { sessionId: state.harnessSessionId });
+          } catch {
+            // The harness is gone or busy; its updates are filtered anyway.
+          }
+        }
+      }
+    }
+    // Never leave a console permission prompt waiting on a session that no
+    // longer exists.
+    for (const pending of [...this.pendingPermissions.values()]) {
+      if (pending.sessionId === frame.sessionId) {
+        this.resolvePermission(pending, { outcome: { outcome: 'cancelled' } }, undefined);
+      }
+    }
+    this.maybeResumeAfterTrim();
+    this.log({
+      level: 'info',
+      code: 'session_revoked',
+      sessionId: frame.sessionId,
+    });
   }
 
   private onCommand(frame: SessionCommandFrame): void {
@@ -254,6 +304,11 @@ export class SessionHost {
   }
 
   private async runCommand(command: SessionCommand, commandId: string): Promise<void> {
+    if (this.revokedSessions.has(command.sessionId)) {
+      // A command that was already in flight when the console revoked the
+      // session: ack it (the caller's finally) and never execute it.
+      return;
+    }
     switch (command.kind) {
       case 'session_new':
         await this.runSessionNew(command.sessionId, commandId);
@@ -738,6 +793,9 @@ export class SessionHost {
   }
 
   private emit(draft: SessionEventDraft): void {
+    if (this.revokedSessions.has(draft.sessionId)) {
+      return;
+    }
     const check = checkSessionEventDraft(draft);
     if (!check.ok) {
       this.log({
