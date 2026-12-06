@@ -1567,7 +1567,10 @@ DISTINCT credential env var (400 `invalid_shared_provider`, the names
 listed; split the profile or register a single-credential one), so the
 registry row's one recorded `envVar` is the instance's complete key set.
 The attach still judges the UNION of the recorded key and the live
-instance's keys — never a substitution, so a profile edited after
+instance's keys — the instance's STORED credential names (the gateway
+keeps the key names and redacts the values; the console reads the names
+only, never a value) plus its current profile's declared keys — never a
+substitution, so a profile edited after
 registration cannot drop the recorded key even when the old instance
 keeps injecting it; an unresolved instance contributes the recorded key
 only. An EMPTY replace (pure detach) has no candidate to check and

@@ -362,13 +362,17 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 }
 
 /**
- * #342 r1/r3 — the live env-var NAMES each named gateway provider INSTANCE
- * injects: resolve the instance by name, its profile by the instance's
- * `type`, and union every credential env var of that profile. A name the
- * live state cannot resolve is omitted (callers fall back to their registry
- * row's recorded `envVar`). Names only (invariant 3). One
- * `listProviders` + `listPlatformProfiles` pair per call; callers gate it
- * (no attached provider / empty candidate list = no read).
+ * #342 r1/r3/r4 — the live env-var NAMES each named gateway provider
+ * INSTANCE injects: resolve the instance by name, its profile by the
+ * instance's `type`, and union the instance's STORED credential key names
+ * (`listProviders`'s `credentialKeys`; OpenShell 0.1.11 keeps the key
+ * names and redacts the values) with every credential env var the live
+ * profile declares (additive: the stored names stay authoritative against
+ * profile drift). A name the live state cannot resolve is omitted (callers
+ * fall back to their registry row's recorded `envVar`). Names only
+ * (invariant 3). One `listProviders` + `listPlatformProfiles` pair per
+ * call; callers gate it (no attached provider / empty candidate list = no
+ * read).
  */
 async function readLiveProviderEnvVars(
   gateway: Pick<GatewayClient, 'listProviders' | 'listPlatformProfiles'>,
@@ -378,13 +382,21 @@ async function readLiveProviderEnvVars(
     gateway.listProviders(),
     gateway.listPlatformProfiles(),
   ]);
-  const typeByName = new Map(instances.map((instance) => [instance.name, instance.type]));
+  const instanceByName = new Map(instances.map((instance) => [instance.name, instance]));
   const profileByType = new Map(profiles.map((profile) => [profile.id, profile]));
   return providerNames.flatMap((providerName) => {
-    const type = typeByName.get(providerName);
-    const profile = type === undefined ? undefined : profileByType.get(type);
+    const instance = instanceByName.get(providerName);
+    if (instance === undefined) {
+      return [];
+    }
+    const profile = profileByType.get(instance.type);
     const envVars = [
-      ...new Set((profile?.credentials ?? []).flatMap((credential) => [...credential.envVars])),
+      ...new Set([
+        // #342 r4 — the stored key names are authoritative: a profile edit
+        // must not drop a key the instance still injects.
+        ...instance.credentialKeys,
+        ...(profile?.credentials ?? []).flatMap((credential) => [...credential.envVars]),
+      ]),
     ];
     return envVars.length === 0 ? [] : [{ providerName, envVars }];
   });

@@ -1223,7 +1223,9 @@ ceiling and hosts refusals) and refuses a variable taken by the committed
 profile — a harness-consumed name keeps its harness sentence. It also
 reads the attached shared providers LIVE-AWARE — each registry row's
 recorded `envVar` unioned with every env var its live instance injects
-(instance name → type → profile, #342) — so a key the row does not name
+(the instance's stored credential names from `ListProviders` — values
+redacted, never read — plus its current profile's declared keys, instance
+name → type → profile, #342) — so a key the row does not name
 cannot slip past; a failed shared-provider read fails closed with the
 same 502. An agent with no platform provider and no attached shared
 provider performs no gateway read. The channel
@@ -1388,8 +1390,12 @@ relayed credential's variable, or another candidate in the same set. A
 candidate is judged on the UNION of its registry row's `envVar` and every
 key its live instance injects — never a substitution: a drifted profile
 must not drop the recorded key, and a second live key must not slip past;
-an unresolved instance contributes the recorded key only. Registration
-refuses multi-credential profiles (see the admin POST), so the recorded
+the live key set is the instance's STORED credential names (the gateway's
+`ListProviders` keeps the keys and redacts the values — the console reads
+the names only, never a value) unioned with the keys its current profile
+declares; an unresolved instance contributes the recorded key only.
+Registration refuses multi-credential profiles (see the admin POST), so
+the recorded
 key is normally the instance's complete set. An EMPTY replace (pure
 detach) has no candidate to check and performs no gateway read at all, so
 it succeeds during a gateway outage. The live read is one
@@ -1909,9 +1915,11 @@ registration is never refused for it (the attachment is what is refused,
 see `PUT /api/agents/:id/shared-providers`). The row records the ONE
 selected `envVar`; because a multi-credential profile cannot be
 registered, that name is the instance's complete key set. The attachment
-guard still unions the recorded key with the live instance's keys, so a
-profile edited after registration (a drifted instance may keep injecting
-the old key) is checked in full.
+guard still unions the recorded key with the live instance's keys — its
+STORED credential names (the gateway keeps the key names and redacts the
+values; the console never reads a value) plus the current profile's
+declared keys — so a profile edited after registration (a drifted
+instance may keep injecting the old key) is checked in full.
 
 Registration validates the profile's endpoints only; it cannot see the
 gateway's L4/L7 credential admission, so a registered provider can

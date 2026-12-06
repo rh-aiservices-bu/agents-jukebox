@@ -1197,7 +1197,11 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
         createdBy: 'admin-sub',
       });
       registry.agentSharedProviders.set(liveAware.agentA.id, ['multi-live']);
-      liveAware.gateway.providers.push({ name: 'multi-live', type: 'multi-live-profile' });
+      liveAware.gateway.providers.push({
+        name: 'multi-live',
+        type: 'multi-live-profile',
+        credentialKeys: ['SAFE_KEY'],
+      });
       liveAware.gateway.liveProfiles.push(
         liveProfile('multi-live-profile', ['SAFE_KEY', 'LIVE_ONLY_KEY']),
       );
@@ -1223,6 +1227,56 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
       expect(liveAware.gateway.creates).toEqual([]);
     } finally {
       await liveAware.app.close();
+    }
+  });
+
+  // #342 r4 — the instance's STORED credential names are authoritative: a
+  // key the current profile no longer declares but the instance still
+  // stores is refused in the second pass (the facade projects the gateway's
+  // credential key names; values are redacted and never read here).
+  it('#342 r4 refuses a stored credential key the current profile no longer declares', async () => {
+    const registry = createMemorySharedRegistryStore();
+    const stored = await setup({
+      sharedRegistry: registry,
+      platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'stored-drift',
+        displayName: 'Stored drift',
+        harness: 'ccbox',
+        hosts: ['maas.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(stored.agentA.id, ['stored-drift']);
+      stored.gateway.providers.push({
+        name: 'stored-drift',
+        type: 'stored-drift-profile',
+        credentialKeys: ['SAFE_KEY', 'STORED_ONLY_KEY'],
+      });
+      stored.gateway.liveProfiles.push(liveProfile('stored-drift-profile', ['SAFE_KEY']));
+      const res = await withSession(
+        stored.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(stored.agentA),
+        payload: { ...VALID_BODY, envVar: 'STORED_ONLY_KEY' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'credential_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'STORED_ONLY_KEY is already provided by the shared provider stored-drift; choose a different environment variable name',
+      );
+      expect(stored.gateway.calls.map((call) => call.op)).toEqual([
+        'listProviders',
+        'listPlatformProfiles',
+      ]);
+      expect(await stored.credStore.list(stored.agentA.id)).toEqual([]);
+      expect(stored.gateway.creates).toEqual([]);
+    } finally {
+      await stored.app.close();
     }
   });
 

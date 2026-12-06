@@ -318,9 +318,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   existing relayed credential, or another candidate in the same set),
   before the budget guard and the write, so nothing is stored. Each
   candidate is judged on the union of its recorded `envVar` and every key
-  its live instance injects (`listProviders` + `listPlatformProfiles`,
-  name → type → profile) — never a substitution, so a drifted profile
-  cannot drop the recorded key and a second live key cannot slip past; an
+  its live instance injects — its stored credential names
+  (`listProviders` projects the gateway's credential key names; values are
+  redacted by the gateway and never read) plus its current profile's
+  declared keys, name → type → profile — never a substitution, so a
+  drifted profile cannot drop the recorded key and a second live key
+  cannot slip past; an
   unresolvable instance contributes the recorded key, an empty replace
   performs no gateway read (pure detach, no 502 on an outage), and a
   failed live read fails closed (`502

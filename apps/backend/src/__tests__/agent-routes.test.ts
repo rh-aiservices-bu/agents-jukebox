@@ -8109,7 +8109,11 @@ describe('#92 per-agent shared providers', () => {
     const { agentA } = await seedAgentFixture(store);
     const registry = createMemorySharedRegistryStore();
     const gateway = createFakeCredentialGateway();
-    gateway.providers.push({ name: 'custom-platform', type: 'custom-profile' });
+    gateway.providers.push({
+      name: 'custom-platform',
+      type: 'custom-profile',
+      credentialKeys: ['CUSTOM_LIVE_KEY'],
+    });
     gateway.liveProfiles.push(liveProfile('custom-profile', ['CUSTOM_LIVE_KEY']));
     const app = await createApp({
       auth: await testAuthDeps(),
@@ -8161,8 +8165,12 @@ describe('#92 per-agent shared providers', () => {
     const registry = createMemorySharedRegistryStore();
     const gateway = createFakeCredentialGateway();
     gateway.providers.push(
-      { name: 'm8-ccbox-claude-maas', type: 'ccbox-platform-profile' },
-      { name: 'two-key', type: 'two-key-profile' },
+      {
+        name: 'm8-ccbox-claude-maas',
+        type: 'ccbox-platform-profile',
+        credentialKeys: ['ANTHROPIC_AUTH_TOKEN'],
+      },
+      { name: 'two-key', type: 'two-key-profile', credentialKeys: ['SAFE_KEY'] },
     );
     gateway.liveProfiles.push(
       liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
@@ -8275,8 +8283,12 @@ describe('#92 per-agent shared providers', () => {
     const registry = createMemorySharedRegistryStore();
     const gateway = createFakeCredentialGateway();
     gateway.providers.push(
-      { name: 'm8-ccbox-claude-maas', type: 'ccbox-platform-profile' },
-      { name: 'drifted', type: 'drifted-profile' },
+      {
+        name: 'm8-ccbox-claude-maas',
+        type: 'ccbox-platform-profile',
+        credentialKeys: ['ANTHROPIC_AUTH_TOKEN'],
+      },
+      { name: 'drifted', type: 'drifted-profile', credentialKeys: ['SAFE_KEY'] },
     );
     gateway.liveProfiles.push(
       liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
@@ -8321,6 +8333,76 @@ describe('#92 per-agent shared providers', () => {
       expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
       expect(res.json().error.message).toBe(
         'the shared provider drifted sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r4 — the STORED credential key names are authoritative: the live
+  // instance keeps a key its current profile no longer declares, and the
+  // attach guard must still refuse a collision on it (the stored keys come
+  // from `listProviders`, values redacted by the gateway).
+  it('#342 r4 refuses a collision on a stored key the current profile no longer declares', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push(
+      {
+        name: 'm8-ccbox-claude-maas',
+        type: 'ccbox-platform-profile',
+        credentialKeys: ['ANTHROPIC_AUTH_TOKEN'],
+      },
+      // The instance still stores ANTHROPIC_AUTH_TOKEN; the current profile
+      // declares only SAFE_KEY (a drift the profile read alone would miss).
+      {
+        name: 'stored-drift',
+        type: 'stored-drift-profile',
+        credentialKeys: ['SAFE_KEY', 'ANTHROPIC_AUTH_TOKEN'],
+      },
+    );
+    gateway.liveProfiles.push(
+      liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
+      liveProfile('stored-drift-profile', ['SAFE_KEY']),
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'stored-drift',
+        displayName: 'Stored drift provider',
+        harness: null,
+        hosts: ['stored.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['stored-drift'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider stored-drift sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
       );
       expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
     } finally {

@@ -216,7 +216,14 @@ async function setup(opts?: {
       return FAKE_PROFILES;
     },
     // #92 r2 — the /available instance list (the modal's data source).
-    listProviders: async () => [...instanceTypes.entries()].map(([name, type]) => ({ name, type })),
+    // #342 r4 — the facade projects the stored credential key names too;
+    // these fixtures declare none (values never exist here).
+    listProviders: async () =>
+      [...instanceTypes.entries()].map(([name, type]) => ({
+        name,
+        type,
+        credentialKeys: [],
+      })),
     // The identity check + profile resolver: NOT_FOUND for a name no
     // instance carries (SdkError code, what the real facade throws); the
     // answer carries the instance's `type`, which the route joins to the
@@ -908,7 +915,9 @@ describe('POST /api/admin/shared-providers', () => {
     const volumes = createFakeAgentVolumes();
     const gateway = {
       listPlatformProfiles: async () => TLS_ONLY_PROFILE,
-      listProviders: async () => [{ name: 'm8-ccbox-claude-maas', type: 'm8-ccbox-claude-maas' }],
+      listProviders: async () => [
+        { name: 'm8-ccbox-claude-maas', type: 'm8-ccbox-claude-maas', credentialKeys: [] },
+      ],
       getProvider: async (name: string) => ({ name, type: 'm8-ccbox-claude-maas' }),
     };
     const app = await createApp({

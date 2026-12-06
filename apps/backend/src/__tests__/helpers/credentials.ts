@@ -147,8 +147,9 @@ export interface FakeCredentialGateway {
   importPlatformProfiles(items: ProfileImportItem[]): Promise<ProfileImportResult>;
   listPlatformProfiles(): Promise<ProfileLive[]>;
   // #342 r1 — the workspace-scoped provider INSTANCES (name → the profile id
-  // its `type` names): the attach guard's live env-var source.
-  listProviders(): Promise<Array<{ name: string; type: string }>>;
+  // its `type` names) plus the STORED credential key names `listProviders`
+  // projects (#342 r4; values never exist in this fake — invariant 3).
+  listProviders(): Promise<Array<{ name: string; type: string; credentialKeys: string[] }>>;
   updatePlatformProfile(
     id: string,
     profile: ProfileInit,
@@ -180,9 +181,9 @@ export interface FakeCredentialGateway {
   /** #191 — the live platform-profile list `listPlatformProfiles` returns;
    *  tests seed it with `gateway.liveProfiles.push(...)`. */
   liveProfiles: ProfileLive[];
-  /** #342 r1 — the live provider INSTANCES `listProviders` returns; tests
-   *  seed it with `gateway.providers.push(...)`. */
-  providers: Array<{ name: string; type: string }>;
+  /** #342 r1/r4 — the live provider INSTANCES `listProviders` returns;
+   *  tests seed it with `gateway.providers.push(...)`. */
+  providers: Array<{ name: string; type: string; credentialKeys: string[] }>;
 }
 
 export interface FakeCredentialGatewayOptions {
@@ -226,7 +227,7 @@ export function createFakeCredentialGateway(
   const imports: ProfileImportItem[][] = [];
   const updates: FakeCredentialGateway['updates'] = [];
   const liveProfiles: ProfileLive[] = [];
-  const providers: Array<{ name: string; type: string }> = [];
+  const providers: Array<{ name: string; type: string; credentialKeys: string[] }> = [];
   const creates: ProviderInit[] = [];
   const providerDeletes: string[] = [];
   const profileDeletes: string[] = [];
