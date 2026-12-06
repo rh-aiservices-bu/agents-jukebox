@@ -93,12 +93,14 @@ function profileLive(
 }
 
 const FAKE_PROFILES: ProfileLive[] = [
+  // #342 r2 — registration refuses a multi-credential profile, so every
+  // registrable fixture carries exactly one distinct env var.
   profileLive(
     'm8-ccbox-claude-maas',
     'Claude (MaaS)',
     ProviderProfileCategory.INFERENCE,
     ['maas.example.com', 'api.example.com'],
-    ['ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY'],
+    ['ANTHROPIC_AUTH_TOKEN'],
   ),
   profileLive(
     'm8-ocbox-opencode-maas',
@@ -115,6 +117,15 @@ const FAKE_PROFILES: ProfileLive[] = [
     ProviderProfileCategory.SOURCE_CONTROL,
     ['custom.example.com'],
     ['CUSTOM_TOOL_KEY'],
+  ),
+  // #342 r2 — a multi-credential profile: registration must refuse it (the
+  // registry row records ONE variable while the instance injects them all).
+  profileLive(
+    'm8-multi-key-maas',
+    'Multi key (MaaS)',
+    ProviderProfileCategory.SOURCE_CONTROL,
+    ['multi.example.com'],
+    ['MULTI_B_KEY', 'MULTI_A_KEY'],
   ),
 ];
 
@@ -384,7 +395,7 @@ describe('GET /api/admin/shared-providers/available', () => {
       displayName: 'Claude (MaaS)',
       category: 'inference',
       hosts: ['api.example.com', 'maas.example.com'],
-      envVars: ['ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY'],
+      envVars: ['ANTHROPIC_AUTH_TOKEN'],
       profileFound: true,
       registered: true,
     });
@@ -564,6 +575,40 @@ describe('POST /api/admin/shared-providers', () => {
       });
       expect(res.statusCode).toBe(201);
       expect(res.json().platformEnvConflicts).toEqual([]);
+    } finally {
+      await local.app.close();
+    }
+  });
+
+  // #342 r2 — the registry row records ONE credential env var, while a
+  // provider instance injects every env var of its profile. A
+  // multi-credential profile is therefore unregistrable (the admin splits
+  // it or registers a single-credential profile); nothing is stored.
+  it('#342 r2 refuses a profile that declares more than one credential env var', async () => {
+    const local = await setup({
+      providerInstances: [{ name: 'multi-inst', type: 'm8-multi-key-maas' }],
+    });
+    try {
+      const res = await withSession(
+        local.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: '/api/admin/shared-providers',
+        payload: {
+          providerName: 'multi-inst',
+          displayName: 'Multi shared',
+          hosts: ['multi.example.com'],
+          envVar: 'MULTI_A_KEY',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_shared_provider');
+      // Both declared names, sorted, so the admin knows what to split.
+      expect(res.json().error.message).toBe(
+        'the registry records one credential variable per shared provider; this profile declares several (MULTI_A_KEY, MULTI_B_KEY); register a provider from a single-credential profile or split the profile',
+      );
+      expect(await local.store.listSharedProviders()).toEqual([]);
     } finally {
       await local.app.close();
     }

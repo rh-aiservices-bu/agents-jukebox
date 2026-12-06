@@ -1562,11 +1562,18 @@ provider instance injects (read from its profile: `listProviders` +
 `listPlatformProfiles`, name → type → profile), the session channel's
 reserved variable, an existing relayed credential's variable, or another
 candidate in the same set — naming the provider, the variable and the
-non-secret source. A candidate is judged on every key its live instance
-injects, not just the one recorded in the registry row (a multi-key
-profile cannot slip a second key); when the live instance/profile cannot
-be resolved the row's `envVar` is the fallback. The live read fails
-closed: `502 shared_provider_env_check_unavailable`, retry, nothing
+non-secret source. Registration refuses a profile declaring more than one
+DISTINCT credential env var (400 `invalid_shared_provider`, the names
+listed; split the profile or register a single-credential one), so the
+registry row's one recorded `envVar` is the instance's complete key set.
+The attach still judges the UNION of the recorded key and the live
+instance's keys — never a substitution, so a profile edited after
+registration cannot drop the recorded key even when the old instance
+keeps injecting it; an unresolved instance contributes the recorded key
+only. An EMPTY replace (pure detach) has no candidate to check and
+performs no gateway read, so it succeeds during a gateway outage. The
+live read fails closed: `502 shared_provider_env_check_unavailable`,
+retry, nothing
 written. The whole validate→replace→audit→bump span holds the per-agent
 lock, so two replace-sets cannot interleave their DELETE-then-INSERT
 transactions and leave two colliding providers (the credential create

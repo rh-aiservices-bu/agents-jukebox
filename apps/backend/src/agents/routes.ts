@@ -2093,28 +2093,32 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // sandbox create with a duplicate-env error surfaced as an opaque
           // 502. The check runs before the budget guard and the write;
           // nothing is stored and `config_version` is not bumped on a
-          // refusal. A candidate is judged on EVERY env var its live
-          // instance injects (a registry row records one name; a multi-key
-          // profile must not slip a second key), falling back to the row's
-          // `envVar` when the live state cannot resolve it. The candidate
-          // set replaces every attachment, so the current attachments are
-          // not a source — a duplicate INSIDE the incoming set is
-          // (`candidate`).
+          // refusal. A candidate is judged on the UNION of its registry
+          // row's `envVar` and every env var its live instance injects —
+          // never a substitution: a drifted profile must not drop the
+          // recorded key, and a multi-key profile must not slip a second
+          // key; an unresolved live instance leaves the recorded key only.
+          // The candidate set replaces every attachment, so the current
+          // attachments are not a source — a duplicate INSIDE the incoming
+          // set is (`candidate`).
           const harnessRow =
             harnessStore === undefined
               ? undefined
               : await harnessStore.getHarness(lookup.agent.harness);
           const platformProviderName = platformProviders?.[lookup.agent.harness] ?? '';
           // r1 — the live read: the platform instance's extra keys and each
-          // candidate's full key set. One `providerEnvVars` call; a failure
+          // candidate's live key set. One `providerEnvVars` call; a failure
           // fails closed (502, nothing written), like the credential
-          // create's #334 profile read.
-          const liveRequested = [
-            ...(platformProviderName === '' ? [] : [platformProviderName]),
-            ...registered.map((row) => row.providerName),
-          ];
+          // create's #334 profile read. r2 — an EMPTY replace has no
+          // candidate to check: it performs no gateway read at all (it is a
+          // pure detach and must answer 200 even while the gateway is
+          // down), and the platform source cannot matter without one.
           const liveEnvByProvider = new Map<string, readonly string[]>();
-          if (providerEnvVars !== undefined && liveRequested.length > 0) {
+          if (providerEnvVars !== undefined && registered.length > 0) {
+            const liveRequested = [
+              ...(platformProviderName === '' ? [] : [platformProviderName]),
+              ...registered.map((row) => row.providerName),
+            ];
             try {
               for (const live of await providerEnvVars(liveRequested)) {
                 liveEnvByProvider.set(live.providerName, live.envVars);
@@ -2152,8 +2156,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           }
           const candidateProviderByEnvVar = new Map<string, string>();
           for (const row of registered) {
-            const live = liveEnvByProvider.get(row.providerName);
-            const candidateEnvVars = live !== undefined && live.length > 0 ? live : [row.envVar];
+            const live = liveEnvByProvider.get(row.providerName) ?? [];
+            // r2 — the UNION, never a substitution: an instance created
+            // from an older profile may still inject the recorded key after
+            // a profile edit, and a resolved newer profile must not mask
+            // that. Unresolved live state leaves the recorded key only.
+            const candidateEnvVars = new Set<string>([row.envVar, ...live]);
             for (const envVar of candidateEnvVars) {
               const conflict = taken.get(envVar);
               if (conflict !== undefined) {

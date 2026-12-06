@@ -1379,12 +1379,16 @@ harness-consumed key of the agent's harness or a key the live configured
 platform provider instance injects beyond those tables, the session
 channel's reserved variable on a chat-declared harness, an existing
 relayed credential's variable, or another candidate in the same set. A
-candidate is judged on every env var its live instance injects — the
-registry row records one `envVar`, but a multi-key profile must not slip
-a second key; when the live instance/profile cannot be resolved the row's
-`envVar` is the fallback. The live read is one `listProviders` +
-`listPlatformProfiles` pair; a failed read fails closed (`502
-shared_provider_env_check_unavailable`, retry, nothing written). The
+candidate is judged on the UNION of its registry row's `envVar` and every
+key its live instance injects — never a substitution: a drifted profile
+must not drop the recorded key, and a second live key must not slip past;
+an unresolved instance contributes the recorded key only. Registration
+refuses multi-credential profiles (see the admin POST), so the recorded
+key is normally the instance's complete set. An EMPTY replace (pure
+detach) has no candidate to check and performs no gateway read at all, so
+it succeeds during a gateway outage. The live read is one
+`listProviders`/`listPlatformProfiles` pair; a failed read fails closed
+(`502 shared_provider_env_check_unavailable`, retry, nothing written). The
 check runs after the harness-compatibility check and before the
 rule-budget guard; the replace-set is what attaches, so the current
 attachments are not a source. Nothing is stored and `config_version` does
@@ -1880,8 +1884,13 @@ instance with this name must exist (400 `invalid_shared_provider` —
 the registry key is the provider instance name, not the profile id, so
 a renamed instance such as `--name github --type github-https`
 registers as `github`); the instance's `type` must match a live
-platform profile (409 `shared_provider_unknown`); every declared host
-must be an endpoint host of that profile on port 443 and `envVar` must
+platform profile (409 `shared_provider_unknown`); a profile declaring
+more than one DISTINCT credential env var is refused (400
+`invalid_shared_provider`, the message listing the names — the registry
+row records ONE variable while the instance injects them all, so the
+admin registers a provider from a single-credential profile or splits
+the profile, #342 r2); every declared host must be an endpoint host of
+that profile on port 443 and `envVar` must
 be one of its credential env vars (400 `invalid_shared_provider`) — an
 admin can only publish exposure the gateway actually grants.
 `createdBy` records the caller's Keycloak sub;
@@ -1892,10 +1901,11 @@ in `packages/shared/src/harness-credentials.ts`, #342): a non-empty list
 is a WARNING that agents of those harnesses cannot attach the provider —
 registration is never refused for it (the attachment is what is refused,
 see `PUT /api/agents/:id/shared-providers`). The row records the ONE
-selected `envVar`; the live instance may inject more keys from the profile
-it was created from, and the attachment guard reads those live
-(`listProviders` + `listPlatformProfiles`), so a multi-key profile is
-checked in full at attach.
+selected `envVar`; because a multi-credential profile cannot be
+registered, that name is the instance's complete key set. The attachment
+guard still unions the recorded key with the live instance's keys, so a
+profile edited after registration (a drifted instance may keep injecting
+the old key) is checked in full.
 
 Registration validates the profile's endpoints only; it cannot see the
 gateway's L4/L7 credential admission, so a registered provider can
@@ -1909,7 +1919,8 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_body` / `invalid_shared_provider` (the parser's bounds); 400
 `invalid_shared_provider` (no provider instance with this name exists
 on the gateway); 409 `shared_provider_unknown` (the instance's type has
-no matching platform profile); 400 `invalid_shared_provider` (a host
+no matching platform profile); 400 `invalid_shared_provider` (the
+profile declares more than one distinct credential env var, a host
 that is not an endpoint host of the profile on port 443, or an env var
 its credentials do not carry); 409 `shared_provider_exists` (either
 unique constraint — provider name or display name); 500.

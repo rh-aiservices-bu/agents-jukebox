@@ -8269,6 +8269,127 @@ describe('#92 per-agent shared providers', () => {
     }
   });
 
+  it('#342 r2 an unresolved or drifted live profile never drops the recorded key (the check is a union)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push(
+      { name: 'm8-ccbox-claude-maas', type: 'ccbox-platform-profile' },
+      { name: 'drifted', type: 'drifted-profile' },
+    );
+    gateway.liveProfiles.push(
+      liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
+      // The instance's profile was edited and no longer lists the key the
+      // registry row recorded; the old instance may still inject it, so the
+      // recorded key stays in the checked set.
+      liveProfile('drifted-profile', ['SAFE_KEY']),
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'drifted',
+        displayName: 'Drifted provider',
+        harness: null,
+        hosts: ['drift.example.com'],
+        envVar: 'ANTHROPIC_AUTH_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['drifted'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider drifted sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r2 — a pure detach has no candidate to check: it performs no live
+  // env read at all, so a gateway outage cannot turn the empty replace into
+  // a 502. The normal replace path (bump) still runs.
+  it('#342 r2 an empty replace performs no live env read and succeeds during a gateway outage', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway({ failListProviders: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'attached-before',
+        displayName: 'Attached before',
+        harness: null,
+        hosts: ['attached.example.com'],
+        envVar: 'OPENCODE_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(agentA.id, ['attached-before']);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().attached).toEqual([]);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual([]);
+      // No gateway read at all — not even for the configured platform
+      // provider.
+      expect(
+        gateway.calls.filter(
+          (call) => call.op === 'listProviders' || call.op === 'listPlatformProfiles',
+        ),
+      ).toEqual([]);
+      // The normal replace path still bumped the config version.
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
   // #342 r1 — the per-agent lock: two replace-sets cannot interleave their
   // DELETE-then-INSERT transactions. A lock held by another operation makes
   // this PUT answer 409 agent_busy with nothing written (the config-PUT

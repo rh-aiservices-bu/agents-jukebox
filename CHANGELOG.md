@@ -317,11 +317,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   provider instance injects, the session channel's reserved variable, an
   existing relayed credential, or another candidate in the same set),
   before the budget guard and the write, so nothing is stored. Each
-  candidate is judged on every env var its live instance injects
-  (`listProviders` + `listPlatformProfiles`, name → type → profile), so a
-  multi-key profile cannot slip an unregistered key; an unresolvable
-  instance falls back to the row's `envVar`, and a failed live read fails
-  closed (`502 shared_provider_env_check_unavailable`). The
+  candidate is judged on the union of its recorded `envVar` and every key
+  its live instance injects (`listProviders` + `listPlatformProfiles`,
+  name → type → profile) — never a substitution, so a drifted profile
+  cannot drop the recorded key and a second live key cannot slip past; an
+  unresolvable instance contributes the recorded key, an empty replace
+  performs no gateway read (pure detach, no 502 on an outage), and a
+  failed live read fails closed (`502
+  shared_provider_env_check_unavailable`). Registration refuses a profile
+  that declares more than one distinct credential env var (400
+  `invalid_shared_provider`, the names listed; split it or register a
+  single-credential profile), so a row's one recorded variable is the
+  instance's complete key set. The
   validate→replace→audit→bump span now holds the per-agent lock (a lock
   wait answers `409 agent_busy`), so two replace-sets cannot interleave
   their DELETE-then-INSERT transactions and leave two colliding providers;
