@@ -14,6 +14,14 @@
 -- a recorded release without its checked baseline or its skill revisions is
 -- exactly the half-filled row the guard exists for, and the writer always sets
 -- both. A half-filled row is refused at INSERT, never silently composed.
+--
+-- Round 5 (#366): the three object columns must be JSON OBJECTS (and the skill
+-- revisions a JSON ARRAY). `jsonb 'null'` is not SQL NULL, so the presence
+-- half alone let a hand-edited `'null'::jsonb`/`'[]'::jsonb` value through;
+-- the read then had to represent it. A JSON null/non-object in any offering
+-- column is now refused by the database, and the store read passes a
+-- constraint-bypassed value through without an untyped throw (the creation
+-- composer's validators refuse it with the typed offering_unsupported).
 ALTER TABLE agents
   ADD COLUMN IF NOT EXISTS offering_id text,
   ADD COLUMN IF NOT EXISTS offering_version text,
@@ -50,6 +58,10 @@ BEGIN
           AND runtime_resources IS NOT NULL
           AND policy_baseline IS NOT NULL
           AND skill_revisions IS NOT NULL
+          AND jsonb_typeof(offering_source) = 'object'
+          AND jsonb_typeof(runtime_resources) = 'object'
+          AND jsonb_typeof(policy_baseline) = 'object'
+          AND jsonb_typeof(skill_revisions) = 'array'
         )
       );
   END IF;

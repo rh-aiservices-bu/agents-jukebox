@@ -632,6 +632,9 @@ describe('offering-pinned runtime (#366)', () => {
         expect((err as OfferingError).requirement).toBe('runtime.interface');
       }
     }
+    expect(() =>
+      validateOfferingRuntime(null as unknown as AgentOfferingRelease['runtime']),
+    ).toThrow(OfferingError);
     expect(() => validateOfferingRuntime(base)).not.toThrow();
     expect(() =>
       validateOfferingRuntime(corrupted({ serviceName: 'app', port: 8080 })),

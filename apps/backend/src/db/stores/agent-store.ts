@@ -62,33 +62,37 @@ interface AgentWithSharesRow extends AgentRow {
   shares: AgentShareAggRow[];
 }
 
-// #366 — the recorded release, or undefined for an agent created the old way.
-// A partial row cannot exist under migration 025's CHECK; if it somehow does
-// (a truncated restore, a hand edit), fail loud: falling back to the catalog
-// would silently substitute a different image for the recorded release.
+// #366 (round 5) — `jsonb 'null'` is not SQL NULL, so a hand-edited JSON
+// null/non-object can survive the column-presence half of migration 025's
+// CHECK on an older row. The read must never throw an untyped 500 for it:
+// constrained writes are refused by the DB, and a constraint-bypassed value is
+// passed through as-is — the creation composer's validators
+// (`validateOfferingRuntime`/`validateOfferingBaseline`) refuse it with the
+// typed `offering_unsupported` (mapped to `agent_runtime_failed`), and the
+// shared exposure helper is null-safe. The digest is derived best-effort for
+// the same reason; a malformed pin is refused by the composer's image check.
+function recordedImageDigest(image: string): string {
+  try {
+    return offeringImageDigest(image);
+  } catch {
+    return '';
+  }
+}
+
 function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
   if (row.offering_id === null) {
     return undefined;
   }
-  if (
-    row.offering_version === null ||
-    row.offering_source === null ||
-    row.image_pin === null ||
-    row.runtime_resources === null ||
-    row.policy_baseline === null ||
-    row.skill_revisions === null
-  ) {
-    throw new Error('agent row carries a partial offering release');
-  }
+  const image = row.image_pin ?? '';
   return {
     id: row.offering_id,
-    version: row.offering_version,
-    source: row.offering_source,
-    image: row.image_pin,
-    imageDigest: offeringImageDigest(row.image_pin),
-    skillRevisions: row.skill_revisions,
-    runtime: row.runtime_resources,
-    policyBaseline: row.policy_baseline,
+    version: row.offering_version ?? '',
+    source: row.offering_source as OfferingRecordedSource,
+    image,
+    imageDigest: recordedImageDigest(image),
+    skillRevisions: row.skill_revisions as OfferingSkillRevision[],
+    runtime: row.runtime_resources as AgentOfferingRuntime,
+    policyBaseline: row.policy_baseline as OfferingOpenShellPolicy,
   };
 }
 

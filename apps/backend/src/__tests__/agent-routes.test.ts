@@ -9192,7 +9192,7 @@ describe('#180 start/recreate PVC self-heal', () => {
       missingAgentPvc: true,
       harnessVolumeSize: '20Gi',
     });
-    const corruptions: Array<{ id: string; runtime: Record<string, unknown> }> = [
+    const corruptions: Array<{ id: string; runtime: unknown }> = [
       {
         id: 'd0000000-0000-4000-8000-000000000004',
         runtime: {
@@ -9210,6 +9210,9 @@ describe('#180 start/recreate PVC self-heal', () => {
           interface: { primary: 'terminal', supported: ['terminal'] },
         },
       },
+      // A whole-column JSON null (jsonb 'null', not SQL NULL): the store read
+      // passes it through and the route refuses it typed, never a 500.
+      { id: 'f0000000-0000-4000-8000-000000000006', runtime: null },
     ];
     try {
       for (const corruption of corruptions) {

@@ -423,6 +423,38 @@ describeWithDatabase('agent store (integration)', () => {
           code: '23514',
           constraint: 'agents_offering_complete_ck',
         });
+
+        // Round 5 — `jsonb 'null'` is not SQL NULL: the CHECK now also
+        // requires a JSON object (and an array for the skill revisions), so a
+        // hand-edited whole-column null/non-object is refused at the write.
+        const offeringAgent = await createAgent(
+          pool,
+          newAgent({ name: 'offering-row', offering: newOffering() }),
+        );
+        await expect(
+          pool.query(`UPDATE agents SET runtime_resources = 'null'::jsonb WHERE id = $1`, [
+            offeringAgent.id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+        await expect(
+          pool.query(`UPDATE agents SET offering_source = '[]'::jsonb WHERE id = $1`, [
+            offeringAgent.id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+        await expect(
+          pool.query(`UPDATE agents SET skill_revisions = '{}'::jsonb WHERE id = $1`, [
+            offeringAgent.id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
       });
     });
   });
