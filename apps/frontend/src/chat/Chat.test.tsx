@@ -1887,6 +1887,115 @@ describe('Chat', () => {
     expect(screen.queryByText('Active topic')).toBeNull();
   });
 
+  it('a failed newer DELETE keeps the older claim for the same session (#362 acceptance fix)', async () => {
+    const active: SessionSummary = {
+      ...SESSION,
+      id: 's1',
+      title: 'Active topic',
+      createdAt: '2026-12-05T00:00:02.000Z',
+    };
+    const other: SessionSummary = {
+      ...SESSION,
+      id: 's2',
+      title: 'Other topic',
+      createdAt: '2026-12-05T00:00:01.000Z',
+    };
+    let listCalls = 0;
+    let probeCalls = 0;
+    let activeDeleteCalls = 0;
+    const refresh = deferred<Response>();
+    const firstDelete = deferred<Response>();
+    const backgroundDelete = deferred<Response>();
+    const secondDelete = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return Promise.resolve(jsonResponse(200, { sessions: [active, other] }));
+          }
+          return refresh.promise;
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=1`) {
+          probeCalls += 1;
+          return Promise.resolve(
+            jsonResponse(404, {
+              error: { code: 'session_not_found', message: 'session not found' },
+            }),
+          );
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'POST' && path === `${SESSIONS_PATH}/s1/messages`) {
+          return Promise.resolve(jsonResponse(202, { sessionId: 's1', seq: 2 }));
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s1`) {
+          activeDeleteCalls += 1;
+          return activeDeleteCalls === 1 ? firstDelete.promise : secondDelete.promise;
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s2`) {
+          return backgroundDelete.promise;
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+
+    // A held list refresh, as in the sibling test.
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'title me' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(listCalls).toBe(2));
+
+    // Two confirmations of the active session plus a background delete that
+    // re-enables its button while the first request is still pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Other topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    expect(activeDeleteCalls).toBe(2);
+
+    // The NEWER request fails first. The older claim is still in flight, so
+    // the id stays claimed: the held refresh cannot probe, fall back or
+    // auto-open.
+    await act(async () => {
+      secondDelete.resolve(
+        jsonResponse(500, { error: { code: 'internal', message: 'delete failed' } }),
+      );
+    });
+    await act(async () => {
+      refresh.resolve(jsonResponse(200, { sessions: [other] }));
+    });
+    expect(probeCalls).toBe(0);
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
+
+    // The older request's 204 settles the view: empty state, cleared URL.
+    await act(async () => {
+      firstDelete.resolve(jsonResponse(204, undefined));
+    });
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}`));
+    expect(screen.queryByText('Active topic')).toBeNull();
+  });
+
   it('a DELETE 404 session_not_found removes the row (it is already gone)', async () => {
     const existing: SessionSummary = { ...SESSION, id: 's1', title: 'Existing topic' };
     stubApi(

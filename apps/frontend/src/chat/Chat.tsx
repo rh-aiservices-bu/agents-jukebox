@@ -425,15 +425,15 @@ export function Chat({
   const localSessionsRef = useRef<Array<{ summary: SessionSummary; listRequest: number }>>([]);
   // #362 — ids this page deleted: a stale snapshot must never resurrect one.
   const deletedIdsRef = useRef(new Set<string>());
-  // #362 — each in-flight DELETE's claim: id → the request token that owns it.
-  // The server can commit the deletion before the response reaches this page,
-  // so a list refresh may already show the row gone (and its probe would 404)
-  // while the DELETE is still pending. The in-flight delete owns its session:
-  // no probe, fallback or newest-session auto-open may move the view; the
-  // DELETE response settles it. A second confirmation for the same id takes
-  // the claim with a newer token, so an older request's settle can never
-  // release it.
-  const pendingDeleteTokensRef = useRef(new Map<string, number>());
+  // #362 — the in-flight DELETE claims, counted per session id. The server can
+  // commit the deletion before the response reaches this page, so a list
+  // refresh may already show the row gone (and its probe would 404) while the
+  // DELETE is still pending. The in-flight deletes own their session: no
+  // probe, fallback or newest-session auto-open may move the view until every
+  // request for that id has settled (a count, not a token: two requests for
+  // the same id can be in flight and one failing must not release the other's
+  // claim).
+  const pendingDeleteCountsRef = useRef(new Map<string, number>());
   // The delete request identity (the create/list guard family): only the
   // newest delete may write the spinner and the error copy.
   const deleteRequestRef = useRef(0);
@@ -500,7 +500,7 @@ export function Chat({
     setDeleteError(null);
     localSessionsRef.current = [];
     deletedIdsRef.current.clear();
-    pendingDeleteTokensRef.current.clear();
+    pendingDeleteCountsRef.current.clear();
     deleteRequestRef.current += 1;
     autoSelectedRef.current = false;
     chosenRef.current = restored !== undefined;
@@ -538,7 +538,7 @@ export function Chat({
             (summary) =>
               !serverIds.has(summary.id) &&
               !deletedIdsRef.current.has(summary.id) &&
-              !pendingDeleteTokensRef.current.has(summary.id),
+              !((pendingDeleteCountsRef.current.get(summary.id) ?? 0) > 0),
           );
         const merged = newestFirst([
           ...missing,
@@ -557,8 +557,10 @@ export function Chat({
         // either.
         const pendingActiveId = activeSessionIdRef.current;
         if (
-          (restored !== undefined && pendingDeleteTokensRef.current.has(restored.sessionId)) ||
-          (pendingActiveId !== undefined && pendingDeleteTokensRef.current.has(pendingActiveId))
+          (restored !== undefined &&
+            (pendingDeleteCountsRef.current.get(restored.sessionId) ?? 0) > 0) ||
+          (pendingActiveId !== undefined &&
+            (pendingDeleteCountsRef.current.get(pendingActiveId) ?? 0) > 0)
         ) {
           return;
         }
@@ -615,7 +617,7 @@ export function Chat({
             choiceTokenRef.current !== choiceToken ||
             restoredSessionIdRef.current !== restored.sessionId ||
             deletedIdsRef.current.has(restored.sessionId) ||
-            pendingDeleteTokensRef.current.has(restored.sessionId)
+            (pendingDeleteCountsRef.current.get(restored.sessionId) ?? 0) > 0
           ) {
             return;
           }
@@ -733,15 +735,14 @@ export function Chat({
   // auto-switch, so no surprise stream).
   const removeSession = async (id: string): Promise<void> => {
     const forAgent = agentId;
-    // The request token is also this request's claim on the id: the confirmed
-    // intent claims the id before the await (the server can commit the
-    // deletion before this response lands, and a list refresh that reads the
-    // committed state must not probe, fall back or auto-open under the
-    // in-flight DELETE). A later confirmation of the same id takes the claim
-    // with its own token, so this request's settle must only release the
-    // claim if it is still its own.
+    // The confirmed intent claims the id before the await (the server can
+    // commit the deletion before this response lands, and a list refresh that
+    // reads the committed state must not probe, fall back or auto-open under
+    // the in-flight DELETE). The claim is counted, so two requests for the
+    // same id can be in flight and each response releases only its own
+    // increment — a failure cannot uncover the other request's claim.
     const request = ++deleteRequestRef.current;
-    pendingDeleteTokensRef.current.set(id, request);
+    pendingDeleteCountsRef.current.set(id, (pendingDeleteCountsRef.current.get(id) ?? 0) + 1);
     setDeletingId(id);
     setDeleteError(null);
     let gone = true;
@@ -757,11 +758,15 @@ export function Chat({
     }
     if (agentIdRef.current !== forAgent) return;
     // The response settles only its own claim: success moves the id to the
-    // permanent `deletedIdsRef`; a failure releases the claim (with the
+    // permanent `deletedIdsRef`; a failure releases its increment (with the
     // selection and the URL untouched, so a later refresh can probe again) —
-    // unless a newer DELETE for the same id has taken it over.
-    if (pendingDeleteTokensRef.current.get(id) === request) {
-      pendingDeleteTokensRef.current.delete(id);
+    // a second request for the same id keeps the id claimed until it too
+    // settles, whichever order the two responses arrive in.
+    const claims = pendingDeleteCountsRef.current.get(id) ?? 0;
+    if (claims <= 1) {
+      pendingDeleteCountsRef.current.delete(id);
+    } else {
+      pendingDeleteCountsRef.current.set(id, claims - 1);
     }
     if (gone) {
       deletedIdsRef.current.add(id);
