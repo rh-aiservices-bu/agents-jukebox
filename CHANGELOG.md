@@ -247,6 +247,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- chore(harness): the repository is profile-agnostic — `.omp/config.yml`
+  no longer sets `modelRoles` or a fallback policy, and the agent
+  profile's *Models* section, the `implement-milestone` skill and
+  `AGENTS.md` name role aliases only; which model serves a role belongs
+  to the launch profile, outside the repository. The implementer's
+  default role moves from `slow` to `task`, so the writer, reviewer and
+  judgment tiers are three aliases. New under `scripts/harness/`: a
+  dependency-free guard test (`profile-agnostic.test.sh`) and two
+  preflight scripts (`check-models.sh`, `probe-agent.sh`). The Phase 5
+  plan and the orchestra readiness review record the decision of
+  2026-12-06 (item 29.6: profiles are mounted read-only, not committed);
+  the gateway facts that left the profile are in `lessons.md`; stale
+  milestone and count references in the agent profile now point at
+  `status.md`; the block `turbo` appended to `AGENTS.md` is switched off
+  (`"agentGuidance": false`).
+
 - docs(status): record M23 merged into `dev` (PR #435), the permission-ask
   fix (PR #436), and the M24 plan awaiting approval.
 

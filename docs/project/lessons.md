@@ -1593,6 +1593,31 @@ retrieval; stable credential placeholders; gRPC reflection; TS SDK
   bundle, which must be imported after `patternfly.css` for the correct
   cascade order.
 
+## Model gateway (verified 2026-10-26)
+
+Facts about the model service the dev harness reaches, not routing: which
+model serves which role is the launch profile's business
+([`agent-profile.md`](../development/agent-profile.md) § Models).
+
+- **The gateway speaks two APIs, and a model answers on one of them.** The
+  Anthropic Messages API (`/v1/messages`) carries the Claude families and
+  the self-hosted models; tool use and prompt caching were verified there.
+  The OpenAI Chat Completions / Responses API (`/v1/chat/completions`)
+  carries the OpenAI and Google families. A harness that speaks one API
+  cannot reach the models of the other.
+- **The Anthropic-API endpoint rejects omp's experimental
+  `thinking.adaptive.block_binding` parameter (400)** for the Opus and
+  Haiku families. Launch omp with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`
+  when the active profile maps a role to one of them. The gateway key never
+  goes in that variable or in the repository.
+- **A model can answer the gateway and still be absent from omp's
+  catalog.** Direct tool calls succeeded on ids the catalog did not list;
+  a selector that 404s is stale more often than the model is gone —
+  refresh the catalog once (`omp models refresh`) before concluding.
+- **Listed is not reachable.** `omp models` shows what the catalog and the
+  configured credentials allow, without sending a request; only a real
+  call proves a model answers (`scripts/harness/check-models.sh`).
+
 ## Process
 
 - Pinning versions and digests in the chart, and bumping them with the
