@@ -431,9 +431,12 @@ pair wins, #366) — gets that port exposed through the gateway
 **console origin** at
 `/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
 agent authorization matrix (owner / shared / admin; a stranger gets the
-indistinguishable 404). The admin sets the pair in the harness catalog; the
-backend rejects a pair that is only half set, and a `serviceName` must be an
-RFC 1123 label (it becomes part of the service hostname).
+indistinguishable 404). For an agent created the old way the admin sets the
+pair in the harness catalog; the backend rejects a pair that is only half set,
+and a `serviceName` must be an RFC 1123 label (it becomes part of the service
+hostname). An offering agent's recorded interface list is authoritative: one
+without `web` (chat/terminal only) declares NO exposure and never inherits the
+catalog row's pair.
 
 Gateway requirements and facts:
 

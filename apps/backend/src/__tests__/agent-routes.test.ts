@@ -9184,6 +9184,67 @@ describe('#180 start/recreate PVC self-heal', () => {
     }
   });
 
+  // #366 — an offering agent NEVER falls back to the catalog volume size: a
+  // missing or invalid recorded runtime is the typed sanitized refusal before
+  // any PVC call (create/recreate would refuse it later at composition too).
+  it('an offering agent with a missing/invalid recorded size is refused before provisioning', async () => {
+    const { app, store, volumes, runtime } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: '20Gi',
+    });
+    const corruptions: Array<{ id: string; runtime: Record<string, unknown> }> = [
+      {
+        id: 'd0000000-0000-4000-8000-000000000004',
+        runtime: {
+          cpu: '1',
+          memory: '2Gi',
+          interface: { primary: 'terminal', supported: ['terminal'] },
+        },
+      },
+      {
+        id: 'e0000000-0000-4000-8000-000000000005',
+        runtime: {
+          cpu: '1',
+          memory: '2Gi',
+          volumeSize: '7GB',
+          interface: { primary: 'terminal', supported: ['terminal'] },
+        },
+      },
+    ];
+    try {
+      for (const corruption of corruptions) {
+        const offering = offeringFixture();
+        offering.runtime = corruption.runtime as unknown as AgentOfferingRelease['runtime'];
+        const agent = await store.createAgent({
+          id: corruption.id,
+          name: `offering-${corruption.id.slice(-1)}`,
+          description: '',
+          ownerSub: OWNER.sub,
+          harness: 'ccbox',
+          storageMode: 'private',
+          volumeName: `agent-${corruption.id}`,
+          sharedVolumeName: null,
+          offering,
+        });
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: `/api/agents/${agent.id}/start`,
+        });
+        expect(res.statusCode).toBe(502);
+        expectErrorBody(res.json(), 'agent_runtime_failed');
+      }
+      // No catalog fallback, no PVC call, no runtime start.
+      expect(volumes.calls).toEqual([]);
+      expect(volumes.provisionCalls).toEqual([]);
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('edge: an existing PVC never provisions (the pre-#180 tripwire)', async () => {
     const { app, volumes, runtime, agentA } = await setup();
     try {

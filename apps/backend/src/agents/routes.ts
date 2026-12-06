@@ -41,6 +41,7 @@ import {
   SharedVolumeRegistryMissingError,
 } from '../db/index.js';
 import type { GatewayClient } from '../gateway/client.js';
+import { validateOfferingRuntime } from '../offerings/accept.js';
 import {
   composeEffectiveNetworkPolicy,
   NETWORK_POLICY_APPLY,
@@ -611,14 +612,25 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return true;
     }
     if (snapshot.exists) return false; // proceed
-    // Size derivation mirrors the create path: #366 — an offering agent's
-    // recorded runtime volume size wins (the release pins it); otherwise the
-    // per-harness catalog row's admin-validated volume_size, falling back to
-    // AGENT_VOLUME_SIZE inside provision (volumes.ts). The `enabled` flag is
-    // deliberately ignored — the runtime read for existing agents ignores it
-    // too.
-    let size: string | undefined = agent.offering?.runtime.volumeSize;
-    if (size === undefined && harnessStore !== undefined) {
+    // Size derivation mirrors the create path. #366 — an offering agent's
+    // recorded release pins the size: a missing/invalid recorded runtime is
+    // refused HERE, before any PVC call, with the same sanitized typed body
+    // the composer's refusal uses, and NEVER falls back to the catalog row
+    // (that would silently substitute a different release). An agent created
+    // the old way keeps the per-harness catalog row's admin-validated
+    // volume_size, falling back to AGENT_VOLUME_SIZE inside provision
+    // (volumes.ts); the `enabled` flag is deliberately ignored — the runtime
+    // read for existing agents ignores it too.
+    let size: string | undefined;
+    if (agent.offering !== undefined) {
+      try {
+        validateOfferingRuntime(agent.offering.runtime);
+      } catch (err) {
+        sendRuntimeError(req, reply, new AgentRuntimeError('agent_runtime_failed', err));
+        return true;
+      }
+      size = agent.offering.runtime.volumeSize;
+    } else if (harnessStore !== undefined) {
       size = (await harnessStore.getHarness(agent.harness))?.volumeSize ?? undefined;
     }
     req.log.warn(

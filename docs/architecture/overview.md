@@ -727,8 +727,10 @@ amendment; realm setup in
   `authenticate` per request (a document navigation answers 302 to login),
   the same Origin rule for unsafe methods, then `loadAgentForUser` (owner,
   shared user/group and admin served; a stranger gets the indistinguishable
-  404), then the exposure decision (catalog row, cached status sweep,
-  endpoint ownership) before any gateway read or dial. Websockets upgrade on
+  404), then the exposure decision (the recorded offering interface, else
+  the catalog row — #366; cached status sweep, endpoint ownership) before
+  any gateway read or dial. A recorded interface without `web` declares no
+  exposure; it never falls back to the catalog pair. Websockets upgrade on
   the shared raw listener against the session cookie (re-authorized on a
   fresh row), with per-agent/per-user caps and the shared revocation
   registry. The proxied app runs on the console origin: agent-controlled

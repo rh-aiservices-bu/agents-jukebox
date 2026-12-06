@@ -2175,8 +2175,10 @@ Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
 Not part of the `/api` contract: the console reverse-proxies the agent's
 exposed harness web UI (a catalog row declaring `exposedPort` +
 `serviceName`, or a recorded offering interface declaring `web` — #366; the
-recorded pair wins for an offering agent). Every method
-(`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
+recorded pair wins for an offering agent, and a recorded interface without
+`web` (chat/terminal only) declares NO exposure — the recorded interface list
+is authoritative and an offering agent never inherits the catalog pair). Every
+method (`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
 forwarded; `/apps/<id>` answers a `308` to `/apps/<id>/` preserving the raw
 query. The session cookie is required (a document navigation — GET/HEAD with
 `Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —

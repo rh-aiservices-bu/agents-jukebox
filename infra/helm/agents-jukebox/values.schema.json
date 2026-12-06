@@ -120,7 +120,7 @@
         },
         "approvedRegistries": {
           "type": "array",
-          "description": "OFFERING_APPROVED_REGISTRIES: the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (#366). Default is the project the console's own harness images come from; add an operator mirror here. An empty array refuses every offering image (fail-closed).",
+          "description": "OFFERING_APPROVED_REGISTRIES: the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (#366). Three states: a list is the allow-list (the chart ships the explicit shipped default); `null` or an omitted key renders no env and the backend applies its compiled default, that same shipped registry; an explicit `[]` is a deliberate lockdown that refuses every offering image. Add an operator mirror to the list.",
           "items": {
             "type": "string",
             "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)*$"
