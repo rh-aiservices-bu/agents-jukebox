@@ -531,8 +531,10 @@ in one transaction. A live channel is flushed immediately; a channel-down
 prompt stays queued and is replayed after the next `hello`, the host
 de-duplicating by command id, so it is delivered exactly once. Until that
 hello replay finishes the socket is not usable for direct sends: a prompt
-committed in the window stays queued and the drain retries, so the host sees
-the older prompt first — a wake never reorders prompts. `delivered_at`
+committed in the window stays queued and the drain walks the durable outbox
+page by page — restarting from the oldest row whenever a live send was
+refused — so the host sees the older prompts first however large the
+backlog — a wake never reorders prompts. `delivered_at`
 flips only on the host's `command_ack`, never on write-to-socket. The stored
 event is published on the in-process bus before the `202` reaches the caller,
 and the cap refusal's commit is published and audited too (one

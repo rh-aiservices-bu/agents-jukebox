@@ -972,10 +972,11 @@ describe('session channel — replay/live ordering (#375)', () => {
     const gate = deferred<void>();
     let reads = 0;
     const outboxStore: SessionOutboxStore = {
-      async listUndelivered(agentId, limit) {
+      async listUndelivered(agentId, limit, after) {
         // Snapshot BEFORE the gate: the prompt committed while it is held is
-        // not in this pass and must arrive through the drain's retry.
-        const rows = memory.listUndelivered(agentId).slice(0, limit);
+        // not in this pass and must arrive through the drain's retry. `after`
+        // is the page keyset the channel walked to.
+        const rows = memory.listUndelivered(agentId, after).slice(0, limit);
         reads += 1;
         if (reads === 1) {
           firstReadStarted.resolve();
@@ -1132,6 +1133,84 @@ describe('session channel — replay/live ordering (#375)', () => {
       // Exactly once each: the retry pass re-listed the unacked rows and
       // skipped every id it had already sent.
       expect(new Set(commands.map((command) => command.id)).size).toBe(3);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('drains every page before a live prompt may follow the backlog', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // A full page plus one: a drain that stopped at the first page left
+      // the current row unsent and turned the socket ready, so a live
+      // prompt could overtake it.
+      for (let i = 1; i <= 1001; i += 1) {
+        expect((await f.message(`q${i}`)).ok).toBe(true);
+      }
+      socket.send(hello(f.agentId));
+      await f.firstRead; // page one is held from here
+      f.setProjection('starting');
+      // Committed while the first page is in flight: the registry must
+      // refuse the direct send and the drain must still deliver it last.
+      expect((await f.message('live')).ok).toBe(true);
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1002), { timeout: 10_000 });
+
+      // A prompt committed after the drain follows the whole backlog: the
+      // socket could only accept it because the drain marked ready at its end.
+      expect((await f.message('after')).ok).toBe(true);
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1003), { timeout: 10_000 });
+
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual([...Array.from({ length: 1001 }, (_, i) => `q${i + 1}`), 'live', 'after']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
+
+      for (const command of commands) {
+        socket.send(JSON.stringify({ type: 'command_ack', id: command.id }));
+      }
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      expect(prompts).toHaveLength(1003);
+      await vi.waitFor(() => expect(prompts.every((row) => row.deliveredAt !== null)).toBe(true));
+      // One-shot: a replayed ACK for an already delivered row is a no-op.
+      expect(f.memory.markDelivered(f.agentId, prompts[0]?.id ?? '')).toBe(false);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('keeps a burst committed at the page boundary in commit order', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // Exactly one full page: the burst lands after the cursor, so only the
+      // page-by-page walk can see it — a re-read of page one cannot.
+      for (let i = 1; i <= 1000; i += 1) {
+        expect((await f.message(`q${i}`)).ok).toBe(true);
+      }
+      socket.send(hello(f.agentId));
+      await f.firstRead;
+      f.setProjection('starting');
+      for (const text of ['b1', 'b2', 'b3']) {
+        expect((await f.message(text)).ok).toBe(true);
+      }
+      expect(commandsOf(messages)).toEqual([]);
+
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1003), { timeout: 10_000 });
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual([...Array.from({ length: 1000 }, (_, i) => `q${i + 1}`), 'b1', 'b2', 'b3']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
     } finally {
       socket.close();
       await f.app.close();
