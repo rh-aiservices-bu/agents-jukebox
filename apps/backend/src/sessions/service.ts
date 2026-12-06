@@ -1,0 +1,470 @@
+// Session API service (#355, M23; ADR-016). The message flow lives here so
+// #375 (wake on message) changes one place: validate, require a running
+// agent, append the user event and the prompt outbox row in ONE transaction,
+// publish, then flush the command when a channel is live. `delivered_at` is
+// never set here — only the host's `command_ack` flips it (#353), so a
+// channel-down message is queued and replayed exactly once on reconnect.
+//
+// Invariant 9: ids, seqs, byte counts, event types and statuses are the only
+// things this module may log. Message text, event payloads and command
+// bodies never reach a log line or an error body.
+import { randomUUID } from 'node:crypto';
+
+import {
+  type Agent,
+  type AgentStatus,
+  SESSION_MESSAGE_MAX_BYTES,
+  type SessionCommand,
+  type SessionEvent,
+  type SessionEventDraft,
+  type SessionSummary,
+} from '@agents-jukebox/shared';
+import type { FastifyBaseLogger } from 'fastify';
+
+import {
+  AGENT_NOT_RUNNING,
+  AGENT_RUNTIME_FAILED,
+  type AgentErrorBody,
+  agentError,
+  INVALID_BODY,
+} from '../agents/access.js';
+import {
+  type AppendSessionEventResult,
+  type AppendSessionOptions,
+  type SessionAppendEffects,
+  SessionEndedError,
+  SessionNotFoundError,
+} from '../db/stores/session-event-store.js';
+import type {
+  EnqueueOutboxForActiveSessionResult,
+  EnqueueOutboxInput,
+} from '../db/stores/session-outbox-store.js';
+import type { SessionRow } from '../db/stores/session-store.js';
+import type { SessionBus } from './bus.js';
+import type { ChannelRegistry } from './registry.js';
+
+/** Console session ids are UUIDs; a malformed one is normalized to
+ *  `session_not_found` before any store call (Postgres would cast-fail). */
+const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** #362 — validates a session id and returns its stored canonical form. The
+ *  pattern is case-insensitive (a valid upper-case spelling must still work)
+ *  while PostgreSQL accepts upper-case UUID input and returns the lower-case
+ *  standard form; SSE registrations, bus keys, revocation frames and audit
+ *  lines all use that form. `undefined` keeps the family's one 404. */
+export function canonicalSessionId(raw: string): string | undefined {
+  return SESSION_ID_PATTERN.test(raw) ? raw.toLowerCase() : undefined;
+}
+
+/** `POST /api/agents/:id/sessions` title bound (characters, not bytes). */
+export const SESSION_TITLE_MAX_LENGTH = 200;
+
+// The session API's error vocabulary. One body per meaning, shared by every
+// route so a caller can never tell "unknown" from "another agent's".
+export const SESSION_NOT_FOUND: AgentErrorBody = agentError(
+  'session_not_found',
+  'session not found',
+);
+export const SESSION_ENDED: AgentErrorBody = agentError('session_ended', 'this session has ended');
+export const INVALID_MESSAGE: AgentErrorBody = agentError(
+  'invalid_message',
+  `message text must be a non-empty string of at most ${SESSION_MESSAGE_MAX_BYTES} bytes`,
+);
+export const INVALID_AFTER: AgentErrorBody = agentError(
+  'invalid_after',
+  'after must be a non-negative integer',
+);
+
+export type SessionResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; status: 400 | 404 | 409 | 502; body: AgentErrorBody };
+
+function failure<S extends 400 | 404 | 409 | 502>(
+  status: S,
+  body: AgentErrorBody,
+): { ok: false; status: S; body: AgentErrorBody } {
+  return { ok: false, status, body };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** `POST /api/agents/:id/sessions`: absent/`null` body or `{}` creates an
+ *  untitled session; only `title` is read (extra keys are ignored). */
+export function parseSessionCreateBody(body: unknown): SessionResult<{ title?: string }> {
+  if (body === undefined || body === null) {
+    return { ok: true, value: {} };
+  }
+  if (!isPlainObject(body)) {
+    return failure(400, INVALID_BODY);
+  }
+  const title = body.title;
+  if (title === undefined) {
+    return { ok: true, value: {} };
+  }
+  if (typeof title !== 'string' || title.length > SESSION_TITLE_MAX_LENGTH) {
+    return failure(400, INVALID_BODY);
+  }
+  return { ok: true, value: { title } };
+}
+
+/** `POST /api/agents/:id/sessions/:sid/messages`: a non-empty string within
+ *  #351's `SESSION_MESSAGE_MAX_BYTES` (UTF-8 bytes). */
+export function parseSessionMessageBody(body: unknown): SessionResult<{ text: string }> {
+  if (!isPlainObject(body)) {
+    return failure(400, INVALID_MESSAGE);
+  }
+  const text = body.text;
+  if (
+    typeof text !== 'string' ||
+    text.length === 0 ||
+    Buffer.byteLength(text, 'utf8') > SESSION_MESSAGE_MAX_BYTES
+  ) {
+    return failure(400, INVALID_MESSAGE);
+  }
+  return { ok: true, value: { text } };
+}
+
+/** The resume cursor: `Last-Event-ID` first, then `?after=`, default 0.
+ *  Any non-string (a repeated header/query is an array) or a value that is
+ *  not a plain decimal integer is `400 invalid_after`. */
+export function parseAfterValue(raw: unknown): SessionResult<number> {
+  if (raw === undefined) {
+    return { ok: true, value: 0 };
+  }
+  if (typeof raw !== 'string' || !/^[0-9]{1,15}$/.test(raw)) {
+    return failure(400, INVALID_AFTER);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    return failure(400, INVALID_AFTER);
+  }
+  return { ok: true, value };
+}
+
+/** #362 — the stored title is one line, ≤ SESSION_TITLE_MAX_LENGTH code
+ *  points (`String.slice` could split a surrogate pair and store U+FFFD).
+ *  A whitespace-only message yields no title; the full text stays only in
+ *  the event payload. */
+export function sessionTitleFromMessage(text: string): string | undefined {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized === '') return undefined;
+  return Array.from(normalized).slice(0, SESSION_TITLE_MAX_LENGTH).join('');
+}
+
+/** The wire projection of a session row: exactly the contract's
+ *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker).
+ *  `redactTitle` blanks the title at the list boundary for the callers this
+ *  family restricts to `admin_metadata_only` (#362, D1): the stored title is
+ *  content-derived metadata, so a non-owner administrator sees `''`. The
+ *  create route keeps the plain projection (admins are refused before it)
+ *  and owner/shared callers keep the stored value. */
+export function toSessionSummary(
+  row: SessionRow,
+  options?: { redactTitle?: boolean },
+): SessionSummary {
+  return {
+    id: row.id,
+    agentId: row.agentId,
+    title: options?.redactTitle === true ? '' : row.title,
+    state: row.state,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    lastEventAt: row.lastEventAt,
+    lastSeq: row.lastSeq,
+  };
+}
+
+/** The bound store slice the API reads. `sessions/index.ts` binds it over a
+ *  real pool; the route tests use an in-memory double. */
+export interface SessionApiStores {
+  create(
+    input: { id: string; agentId: string; title?: string; createdBy: string },
+    outbox: EnqueueOutboxInput,
+  ): Promise<SessionRow>;
+  get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
+  list(agentId: string, limit: number): Promise<SessionRow[]>;
+  appendEvent(
+    draft: SessionEventDraft,
+    outbox: EnqueueOutboxInput,
+    effects?: SessionAppendEffects,
+    options?: AppendSessionOptions,
+  ): Promise<AppendSessionEventResult>;
+  listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
+  /** #362 — the cancel path's guarded write: the session state re-check and
+   *  the insert share one transaction under the session row lock, so an
+   *  expiry/owner delete that commits first answers ended/not_found and
+   *  never leaves a queued command behind. */
+  enqueueOutboxForActiveSession(
+    input: EnqueueOutboxInput,
+  ): Promise<EnqueueOutboxForActiveSessionResult>;
+  /** Owner delete (#362): true when the agent-scoped row was deleted. */
+  remove(agentId: string, sessionId: string): Promise<boolean>;
+}
+
+export interface SessionService {
+  create(input: {
+    agentId: string;
+    createdBy: string;
+    title?: string;
+  }): Promise<SessionResult<SessionRow>>;
+  list(agentId: string, limit: number): Promise<SessionRow[]>;
+  get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
+  events(input: {
+    agentId: string;
+    sessionId: string;
+    after?: number;
+    limit?: number;
+  }): Promise<SessionResult<{ events: SessionEvent[]; nextSeq: number }>>;
+  message(input: {
+    agent: Agent;
+    sessionId: string;
+    text: string;
+    author: { sub: string; name: string };
+  }): Promise<SessionResult<{ seq: number; textBytes: number }>>;
+  cancel(input: {
+    agent: Agent;
+    sessionId: string;
+    createdBy: string;
+  }): Promise<SessionResult<{ sessionId: string }>>;
+  /** Owner delete (#362, D1): removes the row and its cascaded content. */
+  delete(input: {
+    agentId: string;
+    sessionId: string;
+  }): Promise<SessionResult<{ sessionId: string }>>;
+}
+
+export function createSessionService(deps: {
+  stores: SessionApiStores;
+  bus: SessionBus;
+  channels: Pick<ChannelRegistry, 'has' | 'send'>;
+  statusOf(agent: Agent): Promise<AgentStatus>;
+  log: Pick<FastifyBaseLogger, 'warn'>;
+}): SessionService {
+  const { stores, bus, channels, statusOf, log } = deps;
+
+  /** Delivers a committed command when a channel is live. A failure here is
+   *  never a request failure: the row stays undelivered and #353's reconnect
+   *  flush replays it, the host de-duplicating by command id. */
+  function flushCommand(agentId: string, command: { id: string; payload: SessionCommand }): void {
+    if (!channels.has(agentId)) return;
+    try {
+      channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
+    } catch (err) {
+      log.warn(
+        { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+        'session command flush failed',
+      );
+    }
+  }
+
+  /** The stored row plus the canonical spelling of the id (the row's own id
+   *  in production; the validated lower-case form keeps the memory doubles
+   *  and every later write on the same key). */
+  async function loadSession(
+    agentId: string,
+    sessionId: string,
+  ): Promise<{ row: SessionRow; sessionId: string } | undefined> {
+    const canonical = canonicalSessionId(sessionId);
+    if (canonical === undefined) return undefined;
+    const row = await stores.get(agentId, canonical);
+    return row === undefined ? undefined : { row, sessionId: canonical };
+  }
+
+  async function requireRunning(
+    agent: Agent,
+  ): Promise<{ ok: true } | { ok: false; status: 409 | 502; body: AgentErrorBody }> {
+    let status: AgentStatus;
+    try {
+      status = await statusOf(agent);
+    } catch {
+      // The status read's own failure is not a session verdict; answer the
+      // family's runtime error and write nothing.
+      return failure(502, AGENT_RUNTIME_FAILED);
+    }
+    if (status !== 'running') {
+      return failure(409, AGENT_NOT_RUNNING);
+    }
+    return { ok: true };
+  }
+
+  return {
+    async create(input) {
+      const sessionId = randomUUID();
+      const commandId = randomUUID();
+      const outbox = {
+        id: commandId,
+        agentId: input.agentId,
+        sessionId,
+        kind: 'session_new',
+        payload: { kind: 'session_new', sessionId },
+        createdBy: input.createdBy,
+      } satisfies EnqueueOutboxInput;
+      // No status check: a stopped agent just queues `session_new`; #353's
+      // resume flush delivers it after the next start.
+      const row = await stores.create(
+        { id: sessionId, agentId: input.agentId, title: input.title, createdBy: input.createdBy },
+        outbox,
+      );
+      flushCommand(input.agentId, outbox);
+      return { ok: true, value: row };
+    },
+
+    async list(agentId, limit) {
+      return stores.list(agentId, limit);
+    },
+
+    async get(agentId, sessionId) {
+      return (await loadSession(agentId, sessionId))?.row;
+    },
+
+    async events(input) {
+      const found = await loadSession(input.agentId, input.sessionId);
+      if (found === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      // History stays readable on an ended session: no status read here.
+      const events = await stores.listEvents(found.sessionId, input.after, input.limit);
+      const nextSeq = events.at(-1)?.seq ?? input.after ?? 0;
+      return { ok: true, value: { events, nextSeq } };
+    },
+
+    async message(input) {
+      const found = await loadSession(input.agent.id, input.sessionId);
+      if (found === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      const { row: session, sessionId } = found;
+      if (session.state !== 'active') {
+        return failure(409, SESSION_ENDED);
+      }
+      const running = await requireRunning(input.agent);
+      if (!running.ok) {
+        return failure(running.status, running.body);
+      }
+      const draft: SessionEventDraft = {
+        sessionId,
+        hostEventId: `console:${randomUUID()}`,
+        type: 'message',
+        at: new Date().toISOString(),
+        payload: {
+          role: 'user',
+          text: input.text,
+          final: true,
+          author: { sub: input.author.sub, name: input.author.name },
+        },
+      };
+      const outbox = {
+        id: randomUUID(),
+        agentId: input.agent.id,
+        sessionId,
+        kind: 'prompt',
+        payload: {
+          kind: 'prompt',
+          sessionId,
+          text: input.text,
+          ...(session.harnessSessionId !== null
+            ? { harnessSessionId: session.harnessSessionId }
+            : {}),
+        },
+        createdBy: input.author.sub,
+      } satisfies EnqueueOutboxInput;
+      // One transaction: the user event and the prompt command commit
+      // together, so a crash between them cannot lose the prompt. #362 — an
+      // untitled session takes its title from this first message in the same
+      // transaction; a supplied title is never overwritten.
+      const sessionTitle = session.title === '' ? sessionTitleFromMessage(input.text) : undefined;
+      let appended: AppendSessionEventResult;
+      try {
+        // `requireActive`: re-check the state under the append's row lock, so
+        // an expiry tick that committed between the read above and here
+        // answers session_ended instead of stranding an event on deleted
+        // content (the `state` check above stays the common-path fast no).
+        appended = await stores.appendEvent(
+          draft,
+          outbox,
+          sessionTitle === undefined ? undefined : { sessionTitle },
+          { requireActive: true },
+        );
+      } catch (err) {
+        if (err instanceof SessionEndedError) {
+          return failure(409, SESSION_ENDED);
+        }
+        // #362 — the owner deleted the row between the read above and the
+        // append's row lock: the family's one 404, never a sanitized 500.
+        if (err instanceof SessionNotFoundError) {
+          return failure(404, SESSION_NOT_FOUND);
+        }
+        throw err;
+      }
+      if (!appended.duplicate) {
+        // Before the 202 reaches the caller, so a live stream sees it first.
+        bus.publish(sessionId, { ...draft, seq: appended.seq } as SessionEvent);
+        flushCommand(input.agent.id, outbox);
+      }
+      return {
+        ok: true,
+        value: { seq: appended.seq, textBytes: Buffer.byteLength(input.text, 'utf8') },
+      };
+    },
+
+    async cancel(input) {
+      const found = await loadSession(input.agent.id, input.sessionId);
+      if (found === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      const { row: session, sessionId } = found;
+      if (session.state !== 'active') {
+        return failure(409, SESSION_ENDED);
+      }
+      // A queued cancel would fire against a later host lifetime, so the
+      // agent must be running now (the message rule).
+      const running = await requireRunning(input.agent);
+      if (!running.ok) {
+        return failure(running.status, running.body);
+      }
+      const outbox = {
+        id: randomUUID(),
+        agentId: input.agent.id,
+        sessionId,
+        kind: 'cancel',
+        payload: { kind: 'cancel', sessionId },
+        createdBy: input.createdBy,
+      } satisfies EnqueueOutboxInput;
+      // #362 — the state above is the fast path only: an expiry tick or the
+      // owner's DELETE can commit while the status read is in flight. The
+      // guarded write re-checks `state`/`content_deleted_at` under the
+      // session row lock and inserts in the same transaction, so the cancel
+      // can neither recreate a queued command after expiry nor 500 on the
+      // outbox FK after a delete: it answers the family's 409/404 and writes
+      // nothing.
+      const queued = await stores.enqueueOutboxForActiveSession(outbox);
+      if (!queued.ok) {
+        return queued.reason === 'not_found'
+          ? failure(404, SESSION_NOT_FOUND)
+          : failure(409, SESSION_ENDED);
+      }
+      flushCommand(input.agent.id, queued.row);
+      return { ok: true, value: { sessionId } };
+    },
+
+    async delete(input) {
+      // A malformed id is normalized to the family's one 404 before SQL
+      // (PostgreSQL would cast-fail); the row write is agent-scoped, so even
+      // a race with an ownership change cannot cross agents. The canonical
+      // spelling is what the caller must then revoke and audit. Deliberately
+      // unconditional: the owner may delete any of the agent's sessions at
+      // any time, including one whose content retention already deleted.
+      const sessionId = canonicalSessionId(input.sessionId);
+      if (sessionId === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      const removed = await stores.remove(input.agentId, sessionId);
+      if (!removed) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      return { ok: true, value: { sessionId } };
+    },
+  };
+}

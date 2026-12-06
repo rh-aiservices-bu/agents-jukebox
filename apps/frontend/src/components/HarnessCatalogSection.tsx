@@ -7,7 +7,11 @@
  * card wraps the body (#199); the create mode re-creates one of the fixed
  * five keys that a delete removed.
  */
-import { HARNESS_NAMES, type HarnessCatalogEntry } from '@agents-jukebox/shared';
+import {
+  HARNESS_NAMES,
+  type HarnessCatalogEntry,
+  isChatCatalogDeclared,
+} from '@agents-jukebox/shared';
 import {
   Alert,
   Bullseye,
@@ -178,10 +182,25 @@ export function HarnessCatalogSection() {
                       <Label isCompact variant="outline">
                         {`${entry.cpu} CPU · ${entry.memory}`}
                       </Label>
+                      {isChatCatalogDeclared(entry) && (
+                        <Label isCompact color="blue">
+                          Chat
+                        </Label>
+                      )}
                     </Flex>
                     <Content component={ContentVariants.small}>{entry.image}</Content>
                     <Content component={ContentVariants.small}>
                       Volume size: {entry.volumeSize ?? 'platform default'}
+                    </Content>
+                    <Content component={ContentVariants.small}>
+                      Interfaces: {entry.interfaces.join(', ') || 'none'}
+                    </Content>
+                    <Content component={ContentVariants.small}>
+                      Session command:{' '}
+                      {entry.sessionCommand.length > 0 ? entry.sessionCommand.join(' ') : 'none'}
+                    </Content>
+                    <Content component={ContentVariants.small}>
+                      Session resume: {entry.sessionResume ? 'yes' : 'no'}
                     </Content>
                     <Content component={ContentVariants.small}>{provenanceLine(entry)}</Content>
                   </CardBody>

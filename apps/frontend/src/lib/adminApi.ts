@@ -75,6 +75,10 @@ export interface HarnessFormErrors {
   // #113 — the exposed-service pair.
   exposedPort?: string;
   serviceName?: string;
+  // #354 — the session-layer declaration.
+  interfaces?: string;
+  sessionCommand?: string;
+  sessionResume?: string;
   form?: string;
 }
 
@@ -117,6 +121,12 @@ export function mapHarnessFormError(err: unknown): HarnessFormErrors {
       return { exposedPort: err.message };
     case 'invalid_service_name':
       return { serviceName: err.message };
+    case 'invalid_interfaces':
+      return { interfaces: err.message };
+    case 'invalid_session_command':
+      return { sessionCommand: err.message };
+    case 'invalid_session_resume':
+      return { sessionResume: err.message };
     case 'harness_exists':
       return { form: HARNESS_EXISTS_MESSAGE };
     case 'harness_in_use':

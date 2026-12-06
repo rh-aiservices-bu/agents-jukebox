@@ -53,6 +53,11 @@ const CCBOX_WORKING = readFileSync(`${FIXTURES_DIR}ccbox-turn-working.txt`, 'utf
 const CCBOX_TURN_DONE = readFileSync(`${FIXTURES_DIR}ccbox-turn-done.txt`, 'utf8').split('\n');
 const CCBOX_TURN_ERROR = readFileSync(`${FIXTURES_DIR}ccbox-turn-error.txt`, 'utf8').split('\n');
 
+/** #357 live row (2026-12-04): the OpenCode 1.19.3 idle footer, transcribed
+ *  from the console terminal screenshot. The TUI emits no OSC 7501, so the
+ *  footer is the steady idle marker the ocbox pack can use. */
+const OPENCODE_IDLE = readFileSync(`${FIXTURES_DIR}opencode-idle.txt`, 'utf8').split('\n');
+
 function ev(paneTitle: string | null, bottomLines: string[]): PresenceEvidence {
   return { paneTitle, bottomLines };
 }
@@ -170,6 +175,20 @@ describe('presence evaluator — per-harness happy paths', () => {
   it('opencode: "esc to interrupt" ⇒ working (interrupt_hint_working)', () => {
     const screen = ['Building…', '', 'esc to interrupt'];
     expect(evaluatePresence(PACKS.ocbox, ev(null, screen))).toBe('working');
+  });
+
+  it('opencode: idle footer ⇒ idle; a working hint on the same screen still wins', () => {
+    expect(evaluatePresenceDetailed(PACKS.ocbox, ev(null, OPENCODE_IDLE))).toEqual({
+      verdict: 'idle',
+      ruleId: 'idle_footer',
+    });
+    const working = evaluatePresenceDetailed(
+      PACKS.ocbox,
+      ev(null, [...OPENCODE_IDLE, 'esc to interrupt']),
+    );
+    expect(working).toEqual({ verdict: 'working', ruleId: 'interrupt_hint_working' });
+    // The rule needs both footer needles: "Build" alone is not OpenCode idle.
+    expect(evaluatePresence(PACKS.ocbox, ev(null, ['Build complete']))).toBe('unknown');
   });
 
   it('omp: "Working..." body ⇒ working (working_literal, REAL pack rule)', () => {

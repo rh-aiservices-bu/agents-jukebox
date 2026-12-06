@@ -132,7 +132,7 @@ export function makeHarnessEntry(over: Partial<HarnessCatalogEntry> = {}): Harne
   return {
     key: 'ccbox',
     displayName: null,
-    image: `quay.io/guimou/ccbox:1@sha256:${'a'.repeat(64)}`,
+    image: `quay.io/example/ccbox:1@sha256:${'a'.repeat(64)}`,
     tag: '1',
     digest: 'a'.repeat(64),
     defaultCommand: [],
@@ -143,6 +143,9 @@ export function makeHarnessEntry(over: Partial<HarnessCatalogEntry> = {}): Harne
     profileTemplate: null,
     exposedPort: null,
     serviceName: null,
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
     updatedBy: null,
     createdAt: '2026-11-01T00:00:00.000Z',
     updatedAt: '2026-11-01T00:00:00.000Z',

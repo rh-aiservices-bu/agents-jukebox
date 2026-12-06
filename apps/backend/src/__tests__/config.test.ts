@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
+import { HARNESS_IMAGE_PATTERN, HARNESS_NAMES, type Harness } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -16,11 +16,9 @@ import {
 } from '../config.js';
 
 // Invariant 5 (AGENTS.md): one image per harness, pinned by digest.
-const PINNED_IMAGE_PATTERN = /^quay\.io\/guimou\/(cc|oc|qc|cx|omp)box:[\w.-]+@sha256:[0-9a-f]{64}$/;
-
 describe('DEFAULT_HARNESS_CATALOG images (invariant 5)', () => {
   it.each(HARNESS_NAMES)('pins %s by tag@digest', (harness: Harness) => {
-    expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(PINNED_IMAGE_PATTERN);
+    expect(DEFAULT_HARNESS_CATALOG[harness].image).toMatch(HARNESS_IMAGE_PATTERN);
   });
 });
 
@@ -70,12 +68,67 @@ describe('loadConfig (providers + shared env keys)', () => {
     );
   });
 
+  it('defaults the session stream caps to 3/8 (#355)', async () => {
+    const config = await loadWith({});
+    expect(config.sessionMaxStreamsPerAgent).toBe(3);
+    expect(config.sessionMaxStreamsPerUser).toBe(8);
+  });
+
+  it('SESSION_MAX_STREAMS_PER_AGENT / _PER_USER reject 0 and non-integers (#355)', async () => {
+    for (const name of ['SESSION_MAX_STREAMS_PER_AGENT', 'SESSION_MAX_STREAMS_PER_USER']) {
+      await expect(loadWith({ [name]: '0' })).rejects.toThrow(
+        new RegExp(`${name} value 0 is not a valid positive integer`),
+      );
+      await expect(loadWith({ [name]: 'abc' })).rejects.toThrow('not a valid positive integer');
+    }
+    const config = await loadWith({ SESSION_MAX_STREAMS_PER_AGENT: '2' });
+    expect(config.sessionMaxStreamsPerAgent).toBe(2);
+  });
+
   it('READY_DB_TIMEOUT_MS at or above the 5000 probe-timeout ceiling fails loud (#182, r1)', async () => {
     await expect(loadWith({ READY_DB_TIMEOUT_MS: '5000' })).rejects.toThrow('must stay below 5000');
     await expect(loadWith({ READY_DB_TIMEOUT_MS: '6000' })).rejects.toThrow(
       /READY_DB_TIMEOUT_MS value 6000 must stay below 5000/,
     );
     expect((await loadWith({ READY_DB_TIMEOUT_MS: '4999' })).readyDbTimeoutMs).toBe(4999);
+  });
+
+  it('defaults SESSION_RETENTION_DAYS to 90 when unset or empty (#362)', async () => {
+    expect((await loadWith({})).sessionRetentionDays).toBe(90);
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '' })).sessionRetentionDays).toBe(90);
+  });
+
+  it('accepts 0 (keep everything) and the 1-3650 window (#362)', async () => {
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '0' })).sessionRetentionDays).toBe(0);
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '30' })).sessionRetentionDays).toBe(30);
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '3650' })).sessionRetentionDays).toBe(3650);
+  });
+
+  it.each(['-1', '1.5', 'abc', '3651', '030'])(
+    'SESSION_RETENTION_DAYS=%s fails loud (#362)',
+    async (value) => {
+      await expect(loadWith({ SESSION_RETENTION_DAYS: value })).rejects.toThrow(
+        `SESSION_RETENTION_DAYS value ${value} is not an integer between 0 and 3650`,
+      );
+    },
+  );
+
+  it('enabled retention fails loud when DATABASE_POOL_MAX < 2 (#362 review)', async () => {
+    await expect(
+      loadWith({ SESSION_RETENTION_DAYS: '30', DATABASE_POOL_MAX: '1' }),
+    ).rejects.toThrow(
+      'DATABASE_POOL_MAX value 1 is too small: SESSION_RETENTION_DAYS needs at least 2 pool clients',
+    );
+    // The floor exists because the sweep holds one client for its lock.
+    expect(
+      (await loadWith({ SESSION_RETENTION_DAYS: '30', DATABASE_POOL_MAX: '2' }))
+        .sessionRetentionDays,
+    ).toBe(30);
+    // Retention off ("keep everything") never locks: one client is fine.
+    expect(
+      (await loadWith({ SESSION_RETENTION_DAYS: '0', DATABASE_POOL_MAX: '1' }))
+        .sessionRetentionDays,
+    ).toBe(0);
   });
 
   it('defaults providers to the five ratified D6 ids', async () => {

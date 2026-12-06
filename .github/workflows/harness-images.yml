@@ -1,0 +1,982 @@
+name: Harness images
+
+# Builds and publishes the Jukebox harness images (#397, M32):
+#
+#   base:  quay.io/rh-aiservices-bu/agents-jukebox-images/base:stream10-<run>
+#   <key>: quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>
+#   ompbox-browser: quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<version>-<run>-browser
+#
+# The browser variant (#415) is a second tag of the plain ompbox
+# repository, built FROM the digest the plain job published in the same
+# run. The plain ompbox job is therefore separate from the matrix: a
+# matrix leg cannot export the per-key digest the variant must extend.
+#
+# A later catalog item pins the `tag@sha256:<digest>` reference printed in
+# the job summary. The digest is the linux/amd64 SINGLE-MANIFEST digest —
+# this workflow builds one platform, exactly like the console image
+# workflow; it is NOT a manifest-list digest.
+#
+# Order: each image is built and loaded into the local daemon without
+# pushing, the contract check and the no-token checks run on that local
+# image, and only then is it pushed. A failed check leaves nothing public
+# on the registry; the digest in the summary is parsed from the push
+# itself, not from the build.
+#
+# The build context is always the repository root: the base image copies
+# images/contract-check.sh, and every harness image builds FROM the base
+# this workflow publishes in the same run.
+#
+# Secrets: QUAY_USERNAME/QUAY_PASSWORD — the robot account the console
+# image workflow already uses (CONTRIBUTING.md § Versioning). It needs
+# Write on every agents-jukebox-images/<key> repository. No other secret is
+# used and none is ever baked into an image.
+#
+# Triggers: workflow_dispatch only. GitHub dispatches a workflow only when
+# it exists on the default branch, so the first dispatch runs on `dev`
+# after this workflow's first merge; every later run can target a branch.
+# (During M32 a temporary `push:` trigger built the images from the
+# milestone/issue branches; it was removed before the milestone PR — the
+# security reviewer read the commit that added it and the one that
+# removed it.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: Which images to build
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - all
+          - base
+          - ccbox
+          - ocbox
+          - qcbox
+          - cxbox
+          - ompbox
+          - ompbox-browser
+      version:
+        description: Override the version tag for every selected harness (empty = images/<key>/version)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cut a push mid-flight: a cancelled build-push can leave a
+  # half-written manifest on the registry.
+  cancel-in-progress: false
+
+env:
+  REGISTRY: quay.io
+  IMAGE_ORG: quay.io/rh-aiservices-bu/agents-jukebox-images
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_harnesses: ${{ steps.plan.outputs.has_harnesses }}
+      ompbox: ${{ steps.plan.outputs.ompbox }}
+      browser: ${{ steps.plan.outputs.browser }}
+      ompbox_version: ${{ steps.plan.outputs.ompbox_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Plan the build matrix
+        id: plan
+        env:
+          INPUT_HARNESS: ${{ github.event.inputs.harness }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+
+          harness="${INPUT_HARNESS:-auto}"
+          # The matrix carries the harness keys without a dependent
+          # variant. ompbox has its own job (#415) because a matrix leg
+          # cannot export the per-key digest the browser variant must
+          # extend; ocbox has no dependent variant.
+          fixed="ccbox ocbox qcbox cxbox"
+          selected=()
+          ompbox=false
+          browser=false
+
+          browser_files() {
+            [ -f images/browser/Containerfile ] &&
+              [ -f images/browser/playwright-smoke.cjs ]
+          }
+
+          validate_version() {
+            local version=$1 key=$2
+            if ! [[ "$version" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+              echo "::error::version '$version' for $key is not a valid tag component (^[a-z0-9][a-z0-9._-]*$)"
+              exit 1
+            fi
+          }
+
+          case "$harness" in
+            auto)
+              for key in $fixed; do
+                if [ -f "images/$key/Containerfile" ]; then
+                  selected+=("$key")
+                fi
+              done
+              if [ -f images/ompbox/Containerfile ]; then
+                ompbox=true
+                if browser_files; then
+                  browser=true
+                fi
+              fi
+              ;;
+            all)
+              for key in ccbox ocbox qcbox cxbox ompbox; do
+                if [ ! -f "images/$key/Containerfile" ]; then
+                  echo "::error::harness=all but images/$key/Containerfile is missing"
+                  exit 1
+                fi
+              done
+              if ! browser_files; then
+                echo "::error::harness=all but images/browser/Containerfile or images/browser/playwright-smoke.cjs is missing"
+                exit 1
+              fi
+              selected=(ccbox ocbox qcbox cxbox)
+              ompbox=true
+              browser=true
+              ;;
+            base)
+              ;;
+            ccbox | ocbox | qcbox | cxbox)
+              if [ ! -f "images/$harness/Containerfile" ]; then
+                echo "::error::harness=$harness but images/$harness/Containerfile is missing"
+                exit 1
+              fi
+              selected+=("$harness")
+              ;;
+            ompbox | ompbox-browser)
+              if [ ! -f images/ompbox/Containerfile ]; then
+                echo "::error::harness=$harness but images/ompbox/Containerfile is missing"
+                exit 1
+              fi
+              if ! browser_files; then
+                echo "::error::harness=$harness but images/browser/Containerfile or images/browser/playwright-smoke.cjs is missing"
+                exit 1
+              fi
+              # Any ompbox build builds the pair: the variant is a second
+              # tag of the same repository, derived from this run's plain
+              # digest.
+              ompbox=true
+              browser=true
+              ;;
+            *)
+              echo "::error::unknown harness input '$harness' (expected auto, all, base, ccbox, ocbox, qcbox, cxbox, ompbox or ompbox-browser)"
+              exit 1
+              ;;
+          esac
+
+          entries="[]"
+          for key in "${selected[@]}"; do
+            version="${INPUT_VERSION:-}"
+            if [ -z "$version" ]; then
+              if [ ! -f "images/$key/version" ]; then
+                echo "::error::images/$key/version is missing; add the pinned harness version or pass the version input"
+                exit 1
+              fi
+              version=$(cat "images/$key/version")
+            fi
+            validate_version "$version" "$key"
+            entries=$(jq -c --arg key "$key" --arg version "$version" \
+              '. + [{key: $key, version: $version}]' <<< "$entries")
+          done
+
+          ompbox_version=""
+          if [ "$ompbox" = true ]; then
+            ompbox_version="${INPUT_VERSION:-}"
+            if [ -z "$ompbox_version" ]; then
+              if [ ! -f images/ompbox/version ]; then
+                echo "::error::images/ompbox/version is missing; add the pinned harness version or pass the version input"
+                exit 1
+              fi
+              ompbox_version=$(cat images/ompbox/version)
+            fi
+            validate_version "$ompbox_version" ompbox
+          fi
+
+          if [ "${#selected[@]}" -gt 0 ]; then
+            echo "Selected matrix harnesses: ${selected[*]}"
+            echo "has_harnesses=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_harnesses=false" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "matrix=$(jq -c '{include: .}' <<< "$entries")"
+            echo "ompbox=${ompbox}"
+            echo "browser=${browser}"
+            echo "ompbox_version=${ompbox_version}"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "${#selected[@]}" -eq 0 ] && [ "$ompbox" = false ]; then
+            echo "no harness image selected or present; harness jobs skipped"
+            echo "no harness image selected or present; harness jobs skipped" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  base:
+    name: Base image
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      ref: ${{ steps.digest.outputs.ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check required secrets
+        env:
+          HAVE_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_QUAY" != "true" ]; then
+            echo "::error::QUAY_USERNAME/QUAY_PASSWORD are not set. Create the robot-account repo secrets (CONTRIBUTING.md § Versioning) before running this workflow."
+            exit 1
+          fi
+
+      - name: Compute image tag
+        id: tag
+        run: |
+          set -euo pipefail
+          tag="stream10-${GITHUB_RUN_NUMBER}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_ORG}/base:${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          # Repo root: the base copies images/contract-check.sh. No
+          # BASE_IMAGE build-arg — the Containerfile's pinned default is
+          # the point.
+          #
+          # Built and loaded into the local daemon, NOT pushed: the
+          # contract and no-token checks run on this image first, so a
+          # failed check leaves nothing public on the registry.
+          context: .
+          file: images/base/Containerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ steps.tag.outputs.ref }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=harness-base
+          cache-to: type=gha,mode=max,scope=harness-base
+
+      - name: Run the contract check as a sandbox uid
+        id: contract
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # The build step loaded the image into the local daemon and
+          # pushed nothing; this checks exactly the bits that would be
+          # published.
+          docker run --rm --user 1000790000:0 "$REF" /usr/local/bin/contract-check.sh base
+
+      - name: Verify no auth token in the image
+        id: verify
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed: the credential scan below must have a value to
+          # look for.
+          if [ -z "${QUAY_PASSWORD:-}" ]; then
+            echo "::error::QUAY_PASSWORD is empty; the credential scan cannot run."
+            exit 1
+          fi
+
+          evidence="$(docker history --no-trunc --format '{{.CreatedBy}}' "$REF")"
+          evidence="${evidence}
+          $(docker image inspect "$REF" --format '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.Cmd}}')"
+
+          if printf '%s' "$evidence" | grep -q '_authToken'; then
+            echo "::error::_authToken found in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # Fail closed on the actual robot password, not just the npm
+          # config key. grep -q never prints the value, and the secret
+          # stays in the environment (GitHub also masks it in logs).
+          if printf '%s' "$evidence" | grep -F -q -- "$QUAY_PASSWORD"; then
+            echo "::error::The Quay robot password appears in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # The image has no /app or /home (the console's paths); check the
+          # paths a Jukebox image actually ships. Missing path = failure,
+          # not a false clean. Runs as root so /root is readable.
+          # The filesystem marker is assignment-shaped (`_authToken` then
+          # `=` or `:`): released Claude Code and Oh My Pi binaries
+          # legitimately contain the bare npm config-key string, while a
+          # baked credential is an .npmrc assignment. node_modules is
+          # excluded: third-party package source legitimately names the
+          # key (pnpm 9.15.9's bundle does). The inner double quotes stop
+          # the shell from globbing the bracket expression.
+          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rEqs --exclude-dir=node_modules "_authToken[[:space:]]*[=:]" /usr/local /etc/codebox /sandbox /root'
+
+      # Publish only after both checks passed: this is the first point the
+      # tag becomes public.
+      - name: Push the verified image
+        id: digest
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Keep the push output visible in the log even when the push
+          # fails, so the registry error is not swallowed.
+          if ! push_output="$(docker push "$REF" 2>&1)"; then
+            printf '%s\n' "$push_output"
+            echo "::error::docker push failed for ${REF}."
+            exit 1
+          fi
+          printf '%s\n' "$push_output"
+          # The digest line docker prints ("<tag>: digest: sha256:… size: …")
+          # is the manifest the registry actually stored for the tag.
+          digest="$(printf '%s\n' "$push_output" | sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' | tail -n 1)"
+          if [ -z "$digest" ]; then
+            echo "::error::docker push produced no digest line; no reference from this run may be pinned."
+            exit 1
+          fi
+          # linux/amd64 single-manifest digest (one platform, no manifest
+          # list) — this is the string a catalog pin copies.
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        if: always()
+        env:
+          IMAGE: ${{ env.IMAGE_ORG }}/base
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          REF: ${{ steps.digest.outputs.ref }}
+          COMMIT: ${{ github.sha }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DIGEST" ]; then
+            echo "No pushed digest was recorded for the harness base image (the build, a pre-push check or the push failed): DO NOT PIN any reference from this run. See the failed step above." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## Harness base image"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pinned ref | \`${REF}\` |"
+            echo "| Commit | \`${COMMIT}\` |"
+            echo "| Trigger | \`${TRIGGER}\` |"
+            echo
+            echo "The digest is the linux/amd64 single-manifest digest (this workflow builds one platform), not a manifest-list digest. It passed the contract check and the no-token checks before the push."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  harness:
+    name: ${{ matrix.key }}
+    needs: [plan, base]
+    if: needs.plan.outputs.has_harnesses == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the session host pin
+        id: session_host
+        run: |
+          set -euo pipefail
+          test -s images/ocbox/session-host.pin
+          echo "image=$(cat images/ocbox/session-host.pin)" >> "$GITHUB_OUTPUT"
+
+      - name: Check required secrets
+        env:
+          HAVE_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_QUAY" != "true" ]; then
+            echo "::error::QUAY_USERNAME/QUAY_PASSWORD are not set. Create the robot-account repo secrets (CONTRIBUTING.md § Versioning) before running this workflow."
+            exit 1
+          fi
+
+      - name: Compute image tag
+        id: tag
+        env:
+          KEY: ${{ matrix.key }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          tag="${VERSION}-${GITHUB_RUN_NUMBER}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_ORG}/${KEY}:${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          # Repo root: the harness image inherits the base's contract check
+          # and the build context must stay uniform.
+          #
+          # Built and loaded into the local daemon, NOT pushed: the
+          # contract and no-token checks run on this image first, so a
+          # failed check leaves nothing public on the registry.
+          context: .
+          file: images/${{ matrix.key }}/Containerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ steps.tag.outputs.ref }}
+          build-args: |
+            BASE_IMAGE=${{ needs.base.outputs.ref }}
+            HARNESS_VERSION=${{ matrix.version }}
+            SESSION_HOST_IMAGE=${{ steps.session_host.outputs.image }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=harness-${{ matrix.key }}
+          cache-to: type=gha,mode=max,scope=harness-${{ matrix.key }}
+
+      - name: Run the contract check as a sandbox uid
+        id: contract
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          HARNESS_KEY: ${{ matrix.key }}
+          HARNESS_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          # The build step loaded the image into the local daemon and
+          # pushed nothing; this checks exactly the bits that would be
+          # published.
+          docker run --rm --user 1000790000:0 \
+            -e JUKEBOX_HARNESS="$HARNESS_KEY" \
+            -e JUKEBOX_HARNESS_VERSION="$HARNESS_VERSION" \
+            "$REF" /usr/local/bin/contract-check.sh harness
+
+      - name: Verify no auth token in the image
+        id: verify
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed: the credential scan below must have a value to
+          # look for.
+          if [ -z "${QUAY_PASSWORD:-}" ]; then
+            echo "::error::QUAY_PASSWORD is empty; the credential scan cannot run."
+            exit 1
+          fi
+
+          evidence="$(docker history --no-trunc --format '{{.CreatedBy}}' "$REF")"
+          evidence="${evidence}
+          $(docker image inspect "$REF" --format '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.Cmd}}')"
+
+          if printf '%s' "$evidence" | grep -q '_authToken'; then
+            echo "::error::_authToken found in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # Fail closed on the actual robot password, not just the npm
+          # config key. grep -q never prints the value, and the secret
+          # stays in the environment (GitHub also masks it in logs).
+          if printf '%s' "$evidence" | grep -F -q -- "$QUAY_PASSWORD"; then
+            echo "::error::The Quay robot password appears in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # Missing path = failure, not a false clean (the console's /app
+          # and /home do not exist in a Jukebox harness image).
+          # The filesystem marker is assignment-shaped (`_authToken` then
+          # `=` or `:`): released Claude Code and Oh My Pi binaries
+          # legitimately contain the bare npm config-key string, while a
+          # baked credential is an .npmrc assignment. node_modules is
+          # excluded: third-party package source legitimately names the
+          # key (pnpm 9.15.9's bundle does). The inner double quotes stop
+          # the shell from globbing the bracket expression.
+          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rEqs --exclude-dir=node_modules "_authToken[[:space:]]*[=:]" /usr/local /etc/codebox /sandbox /root'
+
+      # Publish only after both checks passed: this is the first point the
+      # tag becomes public.
+      - name: Push the verified image
+        id: digest
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Keep the push output visible in the log even when the push
+          # fails, so the registry error is not swallowed.
+          if ! push_output="$(docker push "$REF" 2>&1)"; then
+            printf '%s\n' "$push_output"
+            echo "::error::docker push failed for ${REF}."
+            exit 1
+          fi
+          printf '%s\n' "$push_output"
+          # The digest line docker prints ("<tag>: digest: sha256:… size: …")
+          # is the manifest the registry actually stored for the tag.
+          digest="$(printf '%s\n' "$push_output" | sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' | tail -n 1)"
+          if [ -z "$digest" ]; then
+            echo "::error::docker push produced no digest line; no reference from this run may be pinned."
+            exit 1
+          fi
+          # linux/amd64 single-manifest digest — the string a catalog pin
+          # copies.
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        if: always()
+        env:
+          IMAGE: ${{ env.IMAGE_ORG }}/${{ matrix.key }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          REF: ${{ steps.digest.outputs.ref }}
+          BASE_REF: ${{ needs.base.outputs.ref }}
+          COMMIT: ${{ github.sha }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DIGEST" ]; then
+            echo "No pushed digest was recorded for this harness image (the build, a pre-push check or the push failed): DO NOT PIN any reference from this run. See the failed step above." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## Harness image"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pinned ref | \`${REF}\` |"
+            echo "| Base | \`${BASE_REF}\` |"
+            echo "| Commit | \`${COMMIT}\` |"
+            echo "| Trigger | \`${TRIGGER}\` |"
+            echo
+            echo "The digest is the linux/amd64 single-manifest digest (this workflow builds one platform), not a manifest-list digest. It passed the contract check and the no-token checks before the push."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The plain ompbox image in a dedicated job: its pushed digest is the
+  # BASE_IMAGE of the browser variant (#415), and a matrix leg cannot
+  # export a per-key digest. Otherwise the same build as a matrix leg.
+  ompbox:
+    name: ompbox
+    needs: [plan, base]
+    if: needs.plan.outputs.ompbox == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.digest.outputs.ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check required secrets
+        env:
+          HAVE_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_QUAY" != "true" ]; then
+            echo "::error::QUAY_USERNAME/QUAY_PASSWORD are not set. Create the robot-account repo secrets (CONTRIBUTING.md § Versioning) before running this workflow."
+            exit 1
+          fi
+
+      - name: Compute image tag
+        id: tag
+        env:
+          VERSION: ${{ needs.plan.outputs.ompbox_version }}
+        run: |
+          set -euo pipefail
+          tag="${VERSION}-${GITHUB_RUN_NUMBER}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_ORG}/ompbox:${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          # Repo root, like every harness image. Built and loaded into the
+          # local daemon, NOT pushed: the contract and no-token checks run
+          # on this image first, so a failed check leaves nothing public.
+          context: .
+          file: images/ompbox/Containerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ steps.tag.outputs.ref }}
+          build-args: |
+            BASE_IMAGE=${{ needs.base.outputs.ref }}
+            HARNESS_VERSION=${{ needs.plan.outputs.ompbox_version }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=harness-ompbox
+          cache-to: type=gha,mode=max,scope=harness-ompbox
+
+      - name: Run the contract check as a sandbox uid
+        id: contract
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          HARNESS_VERSION: ${{ needs.plan.outputs.ompbox_version }}
+        run: |
+          set -euo pipefail
+          # `browser_absent` in this stage is the plain-image negative
+          # proof: the ompbox image this run builds, and the variant
+          # extends, must carry no Chromium and no browser prefix.
+          docker run --rm --user 1000790000:0 \
+            -e JUKEBOX_HARNESS=ompbox \
+            -e JUKEBOX_HARNESS_VERSION="$HARNESS_VERSION" \
+            "$REF" /usr/local/bin/contract-check.sh harness
+
+      - name: Verify no auth token in the image
+        id: verify
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed: the credential scan below must have a value to
+          # look for.
+          if [ -z "${QUAY_PASSWORD:-}" ]; then
+            echo "::error::QUAY_PASSWORD is empty; the credential scan cannot run."
+            exit 1
+          fi
+
+          evidence="$(docker history --no-trunc --format '{{.CreatedBy}}' "$REF")"
+          evidence="${evidence}
+          $(docker image inspect "$REF" --format '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.Cmd}}')"
+
+          if printf '%s' "$evidence" | grep -q '_authToken'; then
+            echo "::error::_authToken found in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # Fail closed on the actual robot password, not just the npm
+          # config key. grep -q never prints the value, and the secret
+          # stays in the environment (GitHub also masks it in logs).
+          if printf '%s' "$evidence" | grep -F -q -- "$QUAY_PASSWORD"; then
+            echo "::error::The Quay robot password appears in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # Missing path = failure, not a false clean. The marker is
+          # assignment-shaped, node_modules is excluded, and the inner
+          # double quotes stop the shell from globbing the bracket
+          # expression.
+          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rEqs --exclude-dir=node_modules "_authToken[[:space:]]*[=:]" /usr/local /etc/codebox /sandbox /root'
+
+      # Publish only after both checks passed: this is the first point the
+      # tag becomes public.
+      - name: Push the verified image
+        id: digest
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Keep the push output visible in the log even when the push
+          # fails, so the registry error is not swallowed.
+          if ! push_output="$(docker push "$REF" 2>&1)"; then
+            printf '%s\n' "$push_output"
+            echo "::error::docker push failed for ${REF}."
+            exit 1
+          fi
+          printf '%s\n' "$push_output"
+          # The digest line docker prints ("<tag>: digest: sha256:… size: …")
+          # is the manifest the registry actually stored for the tag.
+          digest="$(printf '%s\n' "$push_output" | sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' | tail -n 1)"
+          if [ -z "$digest" ]; then
+            echo "::error::docker push produced no digest line; no reference from this run may be pinned."
+            exit 1
+          fi
+          # linux/amd64 single-manifest digest — the string a catalog pin
+          # copies.
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        if: always()
+        env:
+          IMAGE: ${{ env.IMAGE_ORG }}/ompbox
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          REF: ${{ steps.digest.outputs.ref }}
+          BASE_REF: ${{ needs.base.outputs.ref }}
+          COMMIT: ${{ github.sha }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DIGEST" ]; then
+            echo "No pushed digest was recorded for the ompbox image (the build, a pre-push check or the push failed): DO NOT PIN any reference from this run, including the browser variant. See the failed step above." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## Harness image: ompbox"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pinned ref | \`${REF}\` |"
+            echo "| Base | \`${BASE_REF}\` |"
+            echo "| Commit | \`${COMMIT}\` |"
+            echo "| Trigger | \`${TRIGGER}\` |"
+            echo
+            echo "The digest is the linux/amd64 single-manifest digest (this workflow builds one platform), not a manifest-list digest. It passed the contract check (including \`browser_absent\`) and the no-token checks before the push."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The browser variant (#415): a harness-agnostic layer built FROM the
+  # plain ompbox digest this run published, tagged <plain tag>-browser in
+  # the same repository so the pair is visible and one catalog key stays
+  # one entry (invariant 5).
+  browser:
+    name: ompbox-browser
+    needs: [plan, ompbox]
+    if: needs.plan.outputs.browser == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.digest.outputs.ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check required secrets
+        env:
+          HAVE_QUAY: ${{ secrets.QUAY_USERNAME != '' && secrets.QUAY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_QUAY" != "true" ]; then
+            echo "::error::QUAY_USERNAME/QUAY_PASSWORD are not set. Create the robot-account repo secrets (CONTRIBUTING.md § Versioning) before running this workflow."
+            exit 1
+          fi
+
+      - name: Compute image tag
+        id: tag
+        env:
+          PLAIN_TAG: ${{ needs.ompbox.outputs.tag }}
+          PLAIN_REF: ${{ needs.ompbox.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Fail closed: an empty plain tag/ref must not fall back to a
+          # bare tag or an older digest. The variant always extends the
+          # plain image this run built and published.
+          if [ -z "$PLAIN_TAG" ] || [ -z "$PLAIN_REF" ]; then
+            echo "::error::the ompbox job produced no tag/ref; refusing to build the browser variant from an older digest."
+            exit 1
+          fi
+          tag="${PLAIN_TAG}-browser"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE_ORG}/ompbox:${tag}" >> "$GITHUB_OUTPUT"
+          printf 'Plain image: %s\nVariant tag: %s\n' "$PLAIN_REF" "$tag"
+
+      - name: Log in to Quay.io
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the browser variant
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          # Repo root: the layer copies images/browser/playwright-smoke.cjs.
+          # Built and loaded, NOT pushed: the browser contract check and the
+          # no-token checks run on this image first.
+          context: .
+          file: images/browser/Containerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ steps.tag.outputs.ref }}
+          build-args: |
+            BASE_IMAGE=${{ needs.ompbox.outputs.ref }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=harness-ompbox-browser
+          cache-to: type=gha,mode=max,scope=harness-ompbox-browser
+
+      - name: Run the browser contract check as a sandbox uid
+        id: contract
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          HARNESS_VERSION: ${{ needs.plan.outputs.ompbox_version }}
+        run: |
+          set -euo pipefail
+          # The commit's contract script, mounted read-only: the browser
+          # stage checked here is exactly the code in this commit. The
+          # build loaded the image and pushed nothing.
+          docker run --rm --user 1000790000:0 \
+            -v "$PWD/images:/check:ro" \
+            -e JUKEBOX_HARNESS=ompbox \
+            -e JUKEBOX_HARNESS_VERSION="$HARNESS_VERSION" \
+            --entrypoint sh "$REF" -c 'bash /check/contract-check.sh browser'
+
+      - name: Verify no auth token in the image
+        id: verify
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Fail closed: the credential scan below must have a value to
+          # look for.
+          if [ -z "${QUAY_PASSWORD:-}" ]; then
+            echo "::error::QUAY_PASSWORD is empty; the credential scan cannot run."
+            exit 1
+          fi
+
+          evidence="$(docker history --no-trunc --format '{{.CreatedBy}}' "$REF")"
+          evidence="${evidence}
+          $(docker image inspect "$REF" --format '{{json .Config.Env}} {{json .Config.Labels}} {{json .Config.Cmd}}')"
+
+          if printf '%s' "$evidence" | grep -q '_authToken'; then
+            echo "::error::_authToken found in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # Fail closed on the actual robot password, not just the npm
+          # config key. grep -q never prints the value, and the secret
+          # stays in the environment (GitHub also masks it in logs).
+          if printf '%s' "$evidence" | grep -F -q -- "$QUAY_PASSWORD"; then
+            echo "::error::The Quay robot password appears in image history/config — DO NOT PIN ${REF}."
+            exit 1
+          fi
+
+          # The browser prefix is under /usr/local, so this scan covers it.
+          # Missing path = failure, not a false clean. The marker is
+          # assignment-shaped, node_modules is excluded, and the inner
+          # double quotes stop the shell from globbing the bracket
+          # expression.
+          docker run --rm --entrypoint sh "$REF" -c 'set -e; for d in /usr/local /etc/codebox /sandbox /root; do [ -e "$d" ] || { echo "missing $d" >&2; exit 1; }; done; ! grep -rEqs --exclude-dir=node_modules "_authToken[[:space:]]*[=:]" /usr/local /etc/codebox /sandbox /root'
+
+      # Publish only after both checks passed: this is the first point the
+      # tag becomes public.
+      - name: Push the verified image
+        id: digest
+        env:
+          REF: ${{ steps.tag.outputs.ref }}
+        run: |
+          set -euo pipefail
+          # Keep the push output visible in the log even when the push
+          # fails, so the registry error is not swallowed.
+          if ! push_output="$(docker push "$REF" 2>&1)"; then
+            printf '%s\n' "$push_output"
+            echo "::error::docker push failed for ${REF}."
+            exit 1
+          fi
+          printf '%s\n' "$push_output"
+          # The digest line docker prints ("<tag>: digest: sha256:… size: …")
+          # is the manifest the registry actually stored for the tag.
+          digest="$(printf '%s\n' "$push_output" | sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' | tail -n 1)"
+          if [ -z "$digest" ]; then
+            echo "::error::docker push produced no digest line; no reference from this run may be pinned."
+            exit 1
+          fi
+          # linux/amd64 single-manifest digest — the string a catalog pin
+          # copies.
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        if: always()
+        env:
+          IMAGE: ${{ env.IMAGE_ORG }}/ompbox
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          REF: ${{ steps.digest.outputs.ref }}
+          PLAIN_REF: ${{ needs.ompbox.outputs.ref }}
+          COMMIT: ${{ github.sha }}
+          TRIGGER: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$DIGEST" ]; then
+            echo "No pushed digest was recorded for the ompbox browser variant (the build, the browser contract check or the push failed): DO NOT PIN any reference from this run. See the failed step above." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## Harness image: ompbox browser variant"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Image | \`${IMAGE}\` |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Digest | \`${DIGEST}\` |"
+            echo "| Pinned ref | \`${REF}\` |"
+            echo "| Extends (plain) | \`${PLAIN_REF}\` |"
+            echo "| Commit | \`${COMMIT}\` |"
+            echo "| Trigger | \`${TRIGGER}\` |"
+            echo
+            echo "The digest is the linux/amd64 single-manifest digest (this workflow builds one platform), not a manifest-list digest. It passed the browser contract check (Chromium, Playwright, the env and a real headless screenshot) and the no-token checks before the push."
+          } >> "$GITHUB_STEP_SUMMARY"

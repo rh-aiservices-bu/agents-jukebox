@@ -73,8 +73,8 @@ User decisions that shape this phase (2026-10-21/22):
    intersected with the admin's global allowlist, plus an admin-only
    advanced raw-policy panel.
 6. Store: PostgreSQL.
-7. Images: the user owns `guimou/ccbox`; images are adapted for this
-   project rather than worked around.
+7. Images: built in this repository (`images/<key>`, #398) and published
+   as digest pins; ocbox still uses the owner's image until #357.
 8. UI: follow `rh-aiservices-bu/sardeenz` (PatternFly 6, masthead, left
    nav, dark/light, user menu, notifications); one image serving the
    SPA from the backend.
@@ -139,8 +139,9 @@ Phase 4 then runs as five milestones; the shape is the owner's decision of
 | **M19-c — Hardening** (#24) | Every hardening issue: #99, #133, #134, #208, #209, #251, #253, #256 and the security headers (#266). |
 | **M20 — Release 0.6.0** (#18) | The live verification gate for the M16, M17 and M18 rows (#268), `main` back-merged into `dev` with the CHANGELOG repaired after #264 lands (#269), then the release checklist (#270: version surfaces, `dev → main` PR, tag, release image). |
 
-The policy advisor (#112) and exposed web-UI services (#113) both ship in
-0.6.0. #271 tracks running the console with more than one replica:
+Exposed web-UI services (#113) ship in 0.6.0; the policy advisor (#112)
+did not make that cut and became the post-release M21 (below). #271
+tracks running the console with more than one replica:
 unmilestoned, not planned for 0.6.0, and `replicaCount: 1` holds until
 then. #227 stays upstream-filed with #230 as the fallback; #229 waits on
 it. Issues #188 and #160 were closed on 2026-11-27 (the first was the same
@@ -151,18 +152,60 @@ SECURITY.md wait until the repository goes public.
 the tag and the release image — with the #268 live gate passed, the #269
 back-merge done and the #270 checklist complete.
 
-**Released 2026-12-02: 0.6.0** (this cut). The post-release items stay
-tracked: the policy advisor's in-sandbox guide (#335, upstream #3698) and
-issue #112 behind it, the ompbox grammar pre-bake (#117), and the
-follow-ups #334/#323.
+**Released 2026-12-02: 0.6.0** (this cut). The post-release **M21 —
+Policy advisor delivery & credential guards (#25)** then delivered #112
+(advisor on, manual only), #334 (credential env-var collision guard) and
+issue #335 (the in-sandbox guide absence, upstream #3698, documented):
+implemented, verified and accepted on
+`milestone/m21-policy-advisor` with the live rows posted; merged
+2026-12-03 as **PR #395** (`dev` @ `414a62f8`, CI green). The M21 live gate filed two open
+bugs, #393 (API-proposal approvals merge an inert rule) and #394 (the
+documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the
+ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274,
+and #271, #135 stay backlog.
+
+## Phase 5 — Agent session platform (started 2026-12-03; M22–M24 delivered)
+
+Direction:
+[`../architecture/target-architecture.md`](../architecture/target-architecture.md)
+(the north star). Detailed plan: [`plans/phase-5.md`](plans/phase-5.md).
+The plan was revised with the owner on 2026-12-03 and is mirrored to
+GitHub as milestones M22 to M33 and their issues; pipelines are agreed
+milestone by milestone.
+
+Phase 5 moves the console's centre from the terminal to the agent
+session, so that people who are not developers can get an agent through
+Record Store and work with it in a chat.
+
+| Milestone | Goal |
+|---|---|
+| **M29 — Coding orchestra workshop** | Runs first: a team of coding agents on Jukebox itself builds the rest of the phase. Stable namespace with its own gateway, tokens that expire within the hour, agent volumes on single-attach storage, the milestone skills in distributed mode. |
+| **M30 — Credential and audit guards** | Three defects from M18 and M21 on existing routes (audit line, credential variable collisions), fixed before the phase adds new routes and providers. |
+| **M31 — Dependency sweep** | The Dependabot updates open when the phase was planned, and one frontend test fix; the first load for the coding orchestra. |
+| **M32 — Harness images** | The harness image pipeline and base image, then the four coding harness images built here; a track of its own. |
+| **M22 — Session spikes and decisions** | Settle the session channel, ACP through a session host, and delegated identity; ADR-016; the move to Node 26. |
+| **M23 — Session layer** | A conversation with one harness through a session host, a channel and a session API; no user interface yet; the ocbox image with the session host. |
+| **M24 — Chat interface** | Chat view, inline approvals, history; stable step 0.7.0. |
+| **M25 — Offerings and delegated identity** | Provision from an offering document through the API, for a signed-in user or a client acting for one; no session layer needed. |
+| **M33 — Offerings on sessions** | Skill delivery, first task, the setup page, a reference client and the console action; stable step 0.8.0. |
+| **M26 — Declarative lifecycle** | Desired state and a reconciler, idle stop, wake on message. |
+| **M27 — Everyone** | Hermes harness, files, the My agents home, save points under git, a first non-coding offering; stable step 0.9.0. |
+| **M28 — Scale out** | Chat for the remaining harnesses, more than one console replica, usage metering, a first messaging channel (Telegram). |
+
+**Delivered so far:** M22 (session spikes, PR #420), M32 (harness images,
+PR #422), M23 (session layer, PR #435) and M24 (chat interface, PR #441,
+2026-12-06) are on `dev`; the 0.7.0 stable step closes M24. M30, M25 and
+M33 run as a parallel track (offerings and credential guards); M26
+(declarative lifecycle) follows M24.
 
 ## Later (coarse, will change)
 
-- Scenario helpers: pick a harness, model and credentials from a task
-  description; agent templates.
-- Chat-mode UI per harness next to the terminal.
+- Scenario helpers and agent templates: now Record Store and its
+  concierge, a separate project; the Jukebox side is Phase 5's M25.
+- Chat-mode UI per harness next to the terminal: Phase 5, M23 and M24.
 - Per-user sessions inside a shared agent; namespace-per-user tenancy
   using the gateway's `roles_claim=groups` mode.
-- Agent metrics and cost.
+- Agent metrics and cost: usage metering is Phase 5's M28; budgets stay
+  later.
 - Omnigent gap analysis
   ([S10](spikes/S10-omnigent-gap-analysis.md)): pursue, don't adopt.

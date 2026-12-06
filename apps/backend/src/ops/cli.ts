@@ -6,6 +6,7 @@ import {
   createPool,
   listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
+  listChannelProviderNames,
   listHarnesses,
   listSharedProviderNames,
   loadDatabaseConfig,
@@ -16,10 +17,11 @@ import { readSharedEnv } from '../shared-env.js';
 import { printIds, runCredentialProfilesCommand } from './credential-profiles.js';
 import { deleteOrphanCandidates, relayExclusionSet, selectOrphanedRelayNames } from './orphans.js';
 import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './profiles.js';
+import { runSettingsCommand } from './settings.js';
 
 /**
  * #118 (dev-install ops CLI) — `node dist/ops/cli.js
- * <profiles|status|orphans|credential-profiles>`.
+ * <orphans|credential-profiles|settings|profiles|status>`.
  *
  * Runs inside the console pod (`infra/dev-install/lib/ops.sh` execs this via
  * `oc exec -i deploy/agents-jukebox-console`), reusing the exact
@@ -36,6 +38,12 @@ import { checkPlatformProfiles, ensurePlatformProfiles, toProfileInit } from './
  * (`m8-*`/`github-https`). SDK runtime imports stay confined to
  * `gateway/client.ts` (ADR-006, invariant 3) — this file imports only the
  * facade.
+ *
+ * #112 — `settings` is the only gateway-global writer: it converges
+ * `agent_policy_proposals_enabled` and `proposal_approval_mode` through the
+ * facade, takes no stdin and no database, and prints key names, counts and
+ * the settings revision only (never a value). `settings --check` is
+ * read-only; drift exits 1 in both modes (the `status` drift convention).
  *
  * Output is ids and counts ONLY (invariant 3's "never persisted/logged"
  * spirit extended to stdout): never a profile body, a config value, or an
@@ -141,13 +149,14 @@ async function runOrphans(args: readonly string[], gateway: GatewayClient): Prom
     // Two row sources: live agents' credentials AND the admin registry — a
     // relay-shaped provider adopted as a shared provider is operator state,
     // not an orphan.
-    const [agentNames, sharedNames] = await Promise.all([
+    const [agentNames, channelNames, sharedNames] = await Promise.all([
       listAllAgentCredentialProviderNames(pool),
+      listChannelProviderNames(pool),
       listSharedProviderNames(pool),
     ]);
     const candidates = selectOrphanedRelayNames(
       { providerNames: providers.map((p) => p.name), profileIds: profiles.map((p) => p.id) },
-      relayExclusionSet(agentNames, sharedNames),
+      relayExclusionSet([...agentNames, ...channelNames], sharedNames),
     );
     if (!deleteMode) {
       console.log(`orphans: ${candidates.length} candidate(s)`);
@@ -217,10 +226,11 @@ async function main(): Promise<void> {
     command !== 'profiles' &&
     command !== 'status' &&
     command !== 'orphans' &&
-    command !== 'credential-profiles'
+    command !== 'credential-profiles' &&
+    command !== 'settings'
   ) {
     throw new Error(
-      'usage: cli.js <profiles|status|orphans|credential-profiles>  (profiles/status read the profile bundle on stdin; orphans takes [--delete]; credential-profiles takes no input)',
+      'usage: cli.js <orphans|credential-profiles|settings|profiles|status>  (profiles/status read the profile bundle on stdin; orphans takes [--delete]; credential-profiles takes no input; settings takes [--check])',
     );
   }
 
@@ -233,6 +243,18 @@ async function main(): Promise<void> {
   }
   if (command === 'credential-profiles') {
     await runCredentialProfiles(gateway, config);
+    return;
+  }
+  if (command === 'settings') {
+    const args = process.argv.slice(3);
+    const check = args.length === 1 && args[0] === '--check';
+    if (args.length > 0 && !check) {
+      throw new Error('usage: cli.js settings [--check]');
+    }
+    const code = await runSettingsCommand({ gateway, check });
+    if (code !== 0) {
+      process.exitCode = code;
+    }
     return;
   }
   if (command === 'profiles') {

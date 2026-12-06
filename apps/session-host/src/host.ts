@@ -1,0 +1,951 @@
+// Host wiring (#352): starts the channel, owns the harness child lazily,
+// executes the five commands, journals before sending, and owns the
+// host-side permission scope and backstop. `allow_session` is process
+// memory keyed by harness session + tool kind: it re-asks after the host
+// restarts and is never a permanent grant (the console never surfaces it as
+// "always allow"). All conversation content stays in session events; logs
+// carry ids, types, sizes and codes only (invariant 9).
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import {
+  checkSessionEventDraft,
+  type PermissionOption,
+  SESSION_FRAME_MAX_BYTES,
+  SESSION_PROTOCOL_VERSION,
+  type SessionAckFrame,
+  type SessionCommand,
+  type SessionCommandFrame,
+  type SessionEventDraft,
+  type SessionEventType,
+  type SessionFrame,
+  type SessionRevokedFrame,
+} from '@agents-jukebox/shared';
+
+import { AcpClient, AcpRpcError } from './acp/client.js';
+import type {
+  AcpPermissionReply,
+  AcpPermissionRequest,
+  AcpPromptResult,
+  HarnessAdapter,
+} from './adapters/adapter.js';
+import { OpenCodeAdapter } from './adapters/opencode.js';
+import { ChannelClient, type ChannelHandlers } from './channel/client.js';
+import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
+import { createLogger, type Logger } from './log.js';
+
+export class AlreadyRunningError extends Error {
+  constructor() {
+    super('session host already running');
+    this.name = 'AlreadyRunningError';
+  }
+}
+
+export interface SessionHostOptions {
+  agentId: string;
+  channelUrl: string;
+  sessionCommand: string[];
+  home: string;
+  /** The provider placeholder sent as the bearer credential (S18). */
+  channelToken?: string;
+  permissionTimeoutS?: number;
+  /** Test-only override; production derives it from permissionTimeoutS. */
+  permissionBackstopMs?: number;
+  journalMaxBytes?: number;
+  log?: Logger;
+  onFatal?: (code: string) => void;
+  now?: () => Date;
+  bootId?: string;
+  singleInstance?: boolean;
+}
+
+interface SessionState {
+  sessionId: string;
+  harnessSessionId: string | null;
+  chain: Promise<void>;
+}
+
+interface PendingPermission {
+  requestId: string;
+  sessionId: string;
+  harnessSessionId: string;
+  toolKind: string | null;
+  request: AcpPermissionRequest;
+  resolve: (reply: AcpPermissionReply) => void;
+  timer: NodeJS.Timeout;
+}
+
+/** The host's permission backstop: the console's setting + 30 s (S19: the
+ *  harness never times out, so the host must). */
+export const PERMISSION_BACKSTOP_GRACE_S = 30;
+
+/** The host's permission deadline: the console setting + 30 s (S19). */
+export function permissionBackstopMs(permissionTimeoutS: number): number {
+  return (permissionTimeoutS + PERMISSION_BACKSTOP_GRACE_S) * 1_000;
+}
+
+export class SessionHost {
+  private readonly options: Required<
+    Pick<SessionHostOptions, 'agentId' | 'channelUrl' | 'sessionCommand' | 'home'>
+  > &
+    SessionHostOptions;
+  private readonly log: Logger;
+  private readonly now: () => Date;
+  private readonly journal: Journal;
+  private readonly channel: ChannelClient;
+  private readonly adapter: HarnessAdapter;
+  private readonly backstopMs: number;
+  private readonly sessions = new Map<string, SessionState>();
+  private readonly consoleByHarness = new Map<string, string>();
+  private readonly suppressed = new Set<string>();
+  /** #362 — sessions the console revoked: never journal or send again. */
+  private readonly revokedSessions = new Set<string>();
+  private readonly pendingPermissions = new Map<string, PendingPermission>();
+  /** Host-owned `allow_session`: keyed by harness session + tool kind (S19). */
+  private readonly allowSessionKinds = new Map<string, Set<string>>();
+  private acp: AcpClient | undefined;
+  private acpStarting: Promise<AcpClient> | undefined;
+  private lastProtocolError: string | undefined;
+  private resendTimer: NodeJS.Timeout | undefined;
+  private journalPaused = false;
+  private journalFullNotified = false;
+  private started = false;
+
+  constructor(options: SessionHostOptions) {
+    this.options = options;
+    this.log = options.log ?? createLogger();
+    this.now = options.now ?? (() => new Date());
+    this.backstopMs =
+      options.permissionBackstopMs ?? permissionBackstopMs(options.permissionTimeoutS ?? 300);
+    this.journal = Journal.open({
+      dir: join(options.home, '.jukebox', 'session-host'),
+      agentId: options.agentId,
+      maxBytes: options.journalMaxBytes ?? DEFAULT_JOURNAL_MAX_BYTES,
+      log: this.log,
+      ...(options.bootId === undefined ? {} : { bootId: options.bootId }),
+    });
+    this.adapter = new OpenCodeAdapter({
+      nextHostEventId: () => this.journal.nextHostEventId(),
+      now: this.now,
+      emit: (events) => this.emitMany(events),
+    });
+    this.channel = new ChannelClient({
+      url: options.channelUrl,
+      agentId: options.agentId,
+      log: this.log,
+      ...(options.channelToken === undefined ? {} : { token: options.channelToken }),
+      handlers: this.channelHandlers(),
+    });
+  }
+
+  start(): void {
+    if (this.started) {
+      return;
+    }
+    this.started = true;
+    if (this.options.singleInstance !== false) {
+      this.acquireLock();
+    }
+    this.channel.start();
+  }
+
+  stop(): void {
+    this.adapter.reset();
+    this.channel.stop();
+    if (this.resendTimer !== undefined) {
+      clearTimeout(this.resendTimer);
+      this.resendTimer = undefined;
+    }
+    this.acp?.stop();
+    this.acp = undefined;
+    for (const pending of this.pendingPermissions.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve({ outcome: { outcome: 'cancelled' } });
+    }
+    this.pendingPermissions.clear();
+    if (this.options.singleInstance !== false) {
+      try {
+        rmSync(this.lockPath(), { force: true });
+      } catch {
+        // Best effort.
+      }
+    }
+  }
+
+  private channelHandlers(): ChannelHandlers {
+    return {
+      onReady: () => this.scheduleResend(),
+      onFrame: (frame) => this.onFrame(frame),
+      onFatal: (code) => {
+        this.stop();
+        this.options.onFatal?.(code);
+      },
+    };
+  }
+
+  /** Let the console's one-ack-per-session trim arrive first, then resend
+   *  whatever is still above each cursor (spec § Channel client). */
+  private scheduleResend(): void {
+    if (this.resendTimer !== undefined) {
+      clearTimeout(this.resendTimer);
+    }
+    // Snapshot now: an event created during the ack window is sent live, not
+    // replayed as if it predated the hello.
+    const atHello = new Set(this.journal.pendingEvents().map((record) => record.hostEventId));
+    this.resendTimer = setTimeout(() => {
+      this.resendTimer = undefined;
+      this.resendPending(atHello);
+    }, 50);
+  }
+
+  private onFrame(frame: SessionFrame): void {
+    switch (frame.type) {
+      case 'ack':
+        this.onAck(frame);
+        return;
+      case 'command':
+        this.onCommand(frame);
+        return;
+      case 'revoked':
+        this.onRevoked(frame);
+        return;
+      default:
+        // hello/event/command_ack are host → console frames; ignore an echo.
+        return;
+    }
+  }
+
+  private resendPending(only?: ReadonlySet<string>): void {
+    for (const record of this.journal.pendingEvents()) {
+      if (only !== undefined && !only.has(record.hostEventId)) {
+        continue;
+      }
+      this.channel.send({ type: 'event', event: record.event });
+    }
+  }
+
+  private onAck(frame: SessionAckFrame): void {
+    this.journal.acknowledge(frame.sessionId, frame.upTo, frame.hostEventId);
+    this.maybeResumeAfterTrim();
+  }
+
+  private maybeResumeAfterTrim(): void {
+    if (this.journalFullNotified && this.journal.hasSpace()) {
+      this.journalFullNotified = false;
+      this.journalPaused = false;
+      this.acp?.resume();
+    }
+  }
+
+  /**
+   * #362 — the console revoked this session: the owner deleted its row, or a
+   * connect/replay found it gone. Drop its unacknowledged events so a
+   * reconnect can never replay them again, forget the session and stop its
+   * harness turn. The channel stays open: the agent's other sessions are
+   * unaffected, and no event for the revoked id is journaled or sent again.
+   */
+  private onRevoked(frame: SessionRevokedFrame): void {
+    this.revokedSessions.add(frame.sessionId);
+    this.journal.revoke(frame.sessionId);
+    const state = this.sessions.get(frame.sessionId);
+    if (state !== undefined) {
+      this.sessions.delete(frame.sessionId);
+      if (state.harnessSessionId !== null) {
+        this.consoleByHarness.delete(state.harnessSessionId);
+        this.allowSessionKinds.delete(state.harnessSessionId);
+        if (this.acp?.running === true) {
+          try {
+            this.acp.notify('session/cancel', { sessionId: state.harnessSessionId });
+          } catch {
+            // The harness is gone or busy; its updates are filtered anyway.
+          }
+        }
+      }
+    }
+    // Never leave a console permission prompt waiting on a session that no
+    // longer exists.
+    for (const pending of [...this.pendingPermissions.values()]) {
+      if (pending.sessionId === frame.sessionId) {
+        this.resolvePermission(pending, { outcome: { outcome: 'cancelled' } }, undefined);
+      }
+    }
+    this.maybeResumeAfterTrim();
+    this.log({
+      level: 'info',
+      code: 'session_revoked',
+      sessionId: frame.sessionId,
+    });
+  }
+
+  private onCommand(frame: SessionCommandFrame): void {
+    if (this.journal.hasCommand(frame.id)) {
+      this.ackCommand(frame.id);
+      return;
+    }
+    this.journal.appendCommand(frame.id);
+    void this.runCommand(frame.command, frame.id)
+      .catch((error: unknown) => {
+        this.log({
+          level: 'error',
+          code: 'command_failed',
+          sessionId: frame.command.sessionId,
+        });
+        this.emitStatus(frame.command.sessionId, 'error', 'command_failed', frame.id);
+        if (error instanceof Error && error.message === 'acp_not_running') {
+          this.acp = undefined;
+        }
+      })
+      .finally(() => this.ackCommand(frame.id));
+  }
+
+  private ackCommand(id: string): void {
+    this.channel.send({ type: 'command_ack', id });
+  }
+
+  /** #362 — a revoked session is terminal: a command that was already queued
+   *  behind an earlier turn must not start new work after the console deleted
+   *  or purged the session. The command is still acked by `onCommand`'s
+   *  finally (delivery happened); nothing is sent or journaled. */
+  private droppedByRevoke(sessionId: string, commandId?: string): boolean {
+    if (!this.revokedSessions.has(sessionId)) {
+      return false;
+    }
+    this.log({
+      level: 'info',
+      code: 'command_dropped_revoked',
+      sessionId,
+      ...(commandId === undefined ? {} : { commandId }),
+    });
+    return true;
+  }
+
+  private async runCommand(command: SessionCommand, commandId: string): Promise<void> {
+    if (this.droppedByRevoke(command.sessionId, commandId)) {
+      // A command that was already in flight when the console revoked the
+      // session: ack it (the caller's finally) and never execute it.
+      return;
+    }
+    switch (command.kind) {
+      case 'session_new':
+        await this.runSessionNew(command.sessionId, commandId);
+        return;
+      case 'session_load':
+        await this.runSessionLoad(command.sessionId, command.harnessSessionId, commandId);
+        return;
+      case 'prompt':
+        await this.enqueuePrompt(command.sessionId, command, commandId);
+        return;
+      case 'cancel':
+        this.runCancel(command.sessionId, commandId);
+        return;
+      case 'permission_decision':
+        this.runPermissionDecision(
+          command.sessionId,
+          command.requestId,
+          command.decision,
+          commandId,
+        );
+        return;
+      default: {
+        // A future shared command kind must be answered, never ignored.
+        const unknown = command as unknown as { sessionId: string };
+        this.emitStatus(unknown.sessionId, 'error', 'unknown_command', commandId);
+      }
+    }
+  }
+
+  private sessionState(sessionId: string): SessionState {
+    let state = this.sessions.get(sessionId);
+    if (state === undefined) {
+      state = {
+        sessionId,
+        harnessSessionId: null,
+        chain: Promise.resolve(),
+      };
+      this.sessions.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private bindHarness(state: SessionState, harnessSessionId: string): void {
+    if (state.harnessSessionId !== null && state.harnessSessionId !== harnessSessionId) {
+      this.allowSessionKinds.delete(state.harnessSessionId);
+      this.consoleByHarness.delete(state.harnessSessionId);
+    }
+    state.harnessSessionId = harnessSessionId;
+    this.consoleByHarness.set(harnessSessionId, state.sessionId);
+  }
+
+  private async runSessionNew(sessionId: string, commandId: string): Promise<void> {
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
+    const state = this.sessionState(sessionId);
+    if (state.harnessSessionId !== null) {
+      this.emit(
+        this.event(sessionId, 'lifecycle', {
+          state: 'started',
+          harnessSessionId: state.harnessSessionId,
+        }),
+      );
+      return;
+    }
+    const acp = await this.ensureAcp(sessionId);
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
+    const result = await acp.request('session/new', { cwd: this.options.home, mcpServers: [] });
+    const harnessSessionId = stringField(result, 'sessionId');
+    if (harnessSessionId === undefined) {
+      this.emitStatus(sessionId, 'error', 'session_new_failed', commandId);
+      return;
+    }
+    this.bindHarness(state, harnessSessionId);
+    this.emit(this.event(sessionId, 'lifecycle', { state: 'started', harnessSessionId }));
+  }
+
+  private async runSessionLoad(
+    sessionId: string,
+    harnessSessionId: string,
+    commandId?: string,
+  ): Promise<void> {
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
+    const state = this.sessionState(sessionId);
+    const acp = await this.ensureAcp(sessionId);
+    if (this.droppedByRevoke(sessionId, commandId)) {
+      return;
+    }
+    this.bindHarness(state, harnessSessionId);
+    this.suppressed.add(harnessSessionId);
+    try {
+      await acp.request('session/load', {
+        sessionId: harnessSessionId,
+        cwd: this.options.home,
+        mcpServers: [],
+      });
+    } catch (error) {
+      // The command catch turns this into one command_failed event carrying
+      // the command id; do not emit a second error here.
+      this.log({ level: 'warn', code: 'session_load_failed', sessionId });
+      throw error;
+    } finally {
+      this.suppressed.delete(harnessSessionId);
+    }
+    this.emit(this.event(sessionId, 'lifecycle', { state: 'resumed', harnessSessionId }));
+  }
+
+  private enqueuePrompt(
+    sessionId: string,
+    command: SessionCommand & { kind: 'prompt' },
+    commandId: string,
+  ): Promise<void> {
+    const state = this.sessionState(sessionId);
+    state.chain = state.chain
+      .then(() => this.promptTurn(state, command.text, command.harnessSessionId, commandId))
+      .catch(() => {
+        // promptTurn reports its own error; the chain must stay usable.
+      });
+    return state.chain;
+  }
+
+  private async promptTurn(
+    state: SessionState,
+    text: string,
+    harnessSessionId: string | undefined,
+    commandId: string,
+  ): Promise<void> {
+    if (this.droppedByRevoke(state.sessionId, commandId)) {
+      return;
+    }
+    const acp = await this.ensureAcp(state.sessionId);
+    if (this.droppedByRevoke(state.sessionId, commandId)) {
+      return;
+    }
+    if (state.harnessSessionId === null && harnessSessionId !== undefined) {
+      await this.runSessionLoad(state.sessionId, harnessSessionId, commandId);
+    }
+    if (this.droppedByRevoke(state.sessionId, commandId)) {
+      return;
+    }
+    if (state.harnessSessionId === null) {
+      this.emitStatus(state.sessionId, 'error', 'session_not_loaded', commandId);
+      return;
+    }
+    this.adapter.beginTurn(state.sessionId);
+    this.emit(this.event(state.sessionId, 'status', { state: 'working' }));
+    this.emit(this.event(state.sessionId, 'lifecycle', { state: 'turn_started' }));
+    let result: unknown;
+    try {
+      result = await acp.request('session/prompt', {
+        sessionId: state.harnessSessionId,
+        prompt: [{ type: 'text', text }],
+      });
+    } catch {
+      // Text the harness produced before the prompt failed still ends with its
+      // final slice, before the error status; nothing stays buffered into the
+      // next turn (#438).
+      this.emitMany(this.adapter.endTurn(state.sessionId));
+      this.emitStatus(state.sessionId, 'error', 'prompt_failed', commandId);
+      return;
+    }
+    this.emitMany(
+      this.adapter.toEvents({
+        type: 'prompt_result',
+        sessionId: state.sessionId,
+        result: normalizePromptResult(result),
+      }),
+    );
+  }
+
+  private runCancel(sessionId: string, commandId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (state?.harnessSessionId === null || state?.harnessSessionId === undefined) {
+      this.emitStatus(sessionId, 'error', 'session_not_loaded', commandId);
+      return;
+    }
+    this.acp?.notify('session/cancel', { sessionId: state.harnessSessionId });
+    for (const pending of [...this.pendingPermissions.values()]) {
+      if (pending.sessionId === sessionId) {
+        this.resolvePermission(pending, { outcome: { outcome: 'cancelled' } }, undefined);
+      }
+    }
+  }
+
+  private runPermissionDecision(
+    sessionId: string,
+    requestId: string,
+    decision: PermissionOption,
+    commandId: string,
+  ): void {
+    const pending = this.pendingPermissions.get(requestId);
+    if (pending === undefined || pending.sessionId !== sessionId) {
+      this.emitStatus(sessionId, 'error', 'unknown_permission_request', commandId);
+      return;
+    }
+    this.resolvePermission(pending, this.adapter.fromDecision(pending.request, decision), decision);
+    this.emitStatus(sessionId, 'working', 'permission_decided');
+  }
+
+  private resolvePermission(
+    pending: PendingPermission,
+    reply: AcpPermissionReply,
+    decision: PermissionOption | undefined,
+  ): void {
+    clearTimeout(pending.timer);
+    this.pendingPermissions.delete(pending.requestId);
+    if (decision === 'allow_session' && pending.toolKind !== null) {
+      let kinds = this.allowSessionKinds.get(pending.harnessSessionId);
+      if (kinds === undefined) {
+        kinds = new Set();
+        this.allowSessionKinds.set(pending.harnessSessionId, kinds);
+      }
+      kinds.add(pending.toolKind);
+    }
+    // No `permission_decided` event here: a console decision is recorded
+    // durably by the console's route (with `decidedBy`) and the console's
+    // sweep owns the durable `expired`, so the host must not append a second
+    // record. The auto-answered `allow_session` short-circuit in
+    // `requestPermission` emits its own event — that ask never reached the
+    // console, so it has no other record.
+    pending.resolve(reply);
+  }
+
+  private async ensureAcp(sessionId?: string): Promise<AcpClient> {
+    if (this.acp?.running === true) {
+      return this.acp;
+    }
+    if (this.acpStarting !== undefined) {
+      return this.acpStarting;
+    }
+    this.acpStarting = (async () => {
+      this.lastProtocolError = undefined;
+      const client = new AcpClient({
+        command: this.options.sessionCommand,
+        cwd: this.options.home,
+        log: this.log,
+        handlers: {
+          onNotification: (method, params) => this.onNotification(method, params),
+          onRequest: (method, params, id) => this.onRequest(method, params, id),
+          onExit: (info) => this.onAcpExit(info.code),
+          onProtocolError: (code) => this.onProtocolError(code),
+        },
+      });
+      this.acp = client;
+      client.start();
+      try {
+        await client.request('initialize', {
+          protocolVersion: SESSION_PROTOCOL_VERSION,
+          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+        });
+      } catch (error) {
+        if (sessionId === undefined) {
+          this.log({ level: 'error', code: 'acp_initialize_failed' });
+        } else {
+          this.emitStatus(sessionId, 'error', 'acp_initialize_failed');
+        }
+        client.stop();
+        this.acp = undefined;
+        throw error;
+      }
+      return client;
+    })().finally(() => {
+      this.acpStarting = undefined;
+    });
+    return this.acpStarting;
+  }
+
+  private onProtocolError(code: string): void {
+    this.lastProtocolError = code;
+    this.log({ level: 'error', code });
+    for (const sessionId of new Set(this.consoleByHarness.values())) {
+      this.emitStatus(sessionId, 'error', code);
+    }
+  }
+
+  private onNotification(method: string, params: unknown): void {
+    if (method !== 'session/update' || !isRecord(params)) {
+      return;
+    }
+    const harnessSessionId = stringField(params, 'sessionId');
+    const update = params.update;
+    if (harnessSessionId === undefined || !isRecord(update)) {
+      return;
+    }
+    if (this.suppressed.has(harnessSessionId)) {
+      return;
+    }
+    const sessionId = this.consoleByHarness.get(harnessSessionId);
+    if (sessionId === undefined) {
+      this.log({ level: 'warn', code: 'acp_unknown_session' });
+      return;
+    }
+    this.emitMany(this.adapter.toEvents({ type: 'session_update', sessionId, update }));
+  }
+
+  private async onRequest(method: string, params: unknown, _id: number | string): Promise<unknown> {
+    switch (method) {
+      case 'fs/write_text_file':
+        return this.writeTextFile(params);
+      case 'fs/read_text_file':
+        return this.readTextFile(params);
+      case 'session/request_permission':
+        return this.requestPermission(params);
+      default:
+        throw new AcpRpcError({ code: -32601, message: 'method not found' });
+    }
+  }
+
+  private writeTextFile(params: unknown): Record<string, never> {
+    if (!isRecord(params)) {
+      throw new AcpRpcError({ code: -32602, message: 'invalid params' });
+    }
+    const path = stringField(params, 'path');
+    const content = typeof params.content === 'string' ? params.content : '';
+    if (path === undefined) {
+      throw new AcpRpcError({ code: -32602, message: 'invalid params' });
+    }
+    const existed = existsSync(path);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+    const harnessSessionId = stringField(params, 'sessionId');
+    const sessionId =
+      harnessSessionId === undefined ? undefined : this.consoleByHarness.get(harnessSessionId);
+    if (sessionId !== undefined) {
+      this.emit(
+        this.event(sessionId, 'file', {
+          path,
+          change: existed ? 'modified' : 'created',
+          bytes: Buffer.byteLength(content),
+        }),
+      );
+    }
+    return {};
+  }
+
+  private readTextFile(params: unknown): { content: string } {
+    if (!isRecord(params)) {
+      throw new AcpRpcError({ code: -32602, message: 'invalid params' });
+    }
+    const path = stringField(params, 'path');
+    if (path === undefined) {
+      throw new AcpRpcError({ code: -32602, message: 'invalid params' });
+    }
+    const content = readFileSync(path, 'utf8');
+    const line = typeof params.line === 'number' ? params.line : undefined;
+    const limit = typeof params.limit === 'number' ? params.limit : undefined;
+    if (line === undefined) {
+      return { content };
+    }
+    const lines = content.split('\n');
+    const start = Math.max(0, line - 1);
+    const end = limit === undefined ? undefined : start + limit;
+    return { content: lines.slice(start, end).join('\n') };
+  }
+
+  private requestPermission(params: unknown): Promise<AcpPermissionReply> {
+    if (!isRecord(params)) {
+      return Promise.reject(new AcpRpcError({ code: -32602, message: 'invalid params' }));
+    }
+    const harnessSessionId = stringField(params, 'sessionId');
+    if (harnessSessionId === undefined) {
+      return Promise.reject(new AcpRpcError({ code: -32602, message: 'invalid params' }));
+    }
+    const sessionId = this.consoleByHarness.get(harnessSessionId);
+    if (sessionId === undefined) {
+      return Promise.reject(new AcpRpcError({ code: -32602, message: 'unknown session' }));
+    }
+    const request: AcpPermissionRequest = {
+      sessionId: harnessSessionId,
+      ...(isRecord(params.toolCall)
+        ? {
+            toolCall: {
+              toolCallId: stringField(params.toolCall, 'toolCallId'),
+              title: stringField(params.toolCall, 'title'),
+              kind: stringField(params.toolCall, 'kind'),
+              status: stringField(params.toolCall, 'status'),
+            },
+          }
+        : {}),
+      options: Array.isArray(params.options)
+        ? params.options.flatMap((option) =>
+            isRecord(option) && typeof option.optionId === 'string'
+              ? [
+                  {
+                    optionId: option.optionId,
+                    name: typeof option.name === 'string' ? option.name : undefined,
+                    kind: typeof option.kind === 'string' ? option.kind : undefined,
+                  },
+                ]
+              : [],
+          )
+        : [],
+    };
+    const toolKind = request.toolCall?.kind ?? null;
+    const requestId = randomUUID();
+    const allowed = this.allowSessionKinds.get(harnessSessionId);
+    if (toolKind !== null && allowed?.has(toolKind) === true) {
+      this.emitMany(
+        this.adapter.toEvents({
+          type: 'permission_decided',
+          sessionId,
+          requestId,
+          decision: 'allow_session',
+        }),
+      );
+      return Promise.resolve(this.adapter.fromDecision(request, 'allow_session'));
+    }
+
+    this.emitStatus(sessionId, 'blocked', 'permission_requested');
+    this.emitMany(
+      this.adapter.toEvents({
+        type: 'permission_request',
+        sessionId,
+        requestId,
+        request,
+      }),
+    );
+    const { promise, resolve } = Promise.withResolvers<AcpPermissionReply>();
+    const timer = setTimeout(() => {
+      // Backstop: answer deny/cancelled and emit no `expired` event — the
+      // console's sweeper owns the durable event (#356).
+      this.resolvePermission(
+        {
+          requestId,
+          sessionId,
+          harnessSessionId,
+          toolKind,
+          request,
+          resolve,
+          timer,
+        },
+        this.adapter.fromDecision(request, 'deny'),
+        undefined,
+      );
+      this.emitStatus(sessionId, 'working', 'permission_timeout');
+    }, this.backstopMs);
+    this.pendingPermissions.set(requestId, {
+      requestId,
+      sessionId,
+      harnessSessionId,
+      toolKind,
+      request,
+      resolve,
+      timer,
+    });
+    return promise;
+  }
+
+  private onAcpExit(code: number | null): void {
+    this.log({ level: 'warn', code: 'acp_exited', closeCode: code ?? undefined });
+    const protocolError = this.lastProtocolError;
+    this.lastProtocolError = undefined;
+    for (const state of this.sessions.values()) {
+      if (state.harnessSessionId !== null) {
+        // Text the harness produced before the exit still ends with its final
+        // slice, before the error status and the ended event (#438).
+        this.emitMany(this.adapter.endTurn(state.sessionId));
+        if (protocolError === undefined) {
+          this.emitStatus(state.sessionId, 'error', 'acp_exited');
+        }
+        this.emit(
+          this.event(state.sessionId, 'lifecycle', {
+            state: 'ended',
+            harnessSessionId: state.harnessSessionId,
+            reason: 'harness_exited',
+          }),
+        );
+        this.allowSessionKinds.delete(state.harnessSessionId);
+        this.consoleByHarness.delete(state.harnessSessionId);
+        state.harnessSessionId = null;
+      }
+    }
+    this.adapter.reset();
+    for (const pending of [...this.pendingPermissions.values()]) {
+      this.resolvePermission(pending, { outcome: { outcome: 'cancelled' } }, undefined);
+    }
+    this.acp = undefined;
+  }
+
+  private emitStatus(
+    sessionId: string,
+    state: 'working' | 'idle' | 'blocked' | 'error',
+    detail: string,
+    commandId?: string,
+  ): void {
+    if (sessionId.length === 0) {
+      this.log({ level: 'warn', code: detail });
+      return;
+    }
+    this.emit(
+      this.event(sessionId, 'status', {
+        state,
+        detail,
+        ...(commandId === undefined ? {} : { commandId }),
+      }),
+    );
+  }
+
+  private emitMany(drafts: SessionEventDraft[]): void {
+    for (const draft of drafts) {
+      this.emit(draft);
+    }
+  }
+
+  private emit(draft: SessionEventDraft): void {
+    if (this.revokedSessions.has(draft.sessionId)) {
+      return;
+    }
+    const check = checkSessionEventDraft(draft);
+    if (!check.ok) {
+      this.log({
+        level: 'warn',
+        code: 'event_invalid',
+        sessionId: draft.sessionId,
+        eventType: draft.type,
+        bytes: check.reason.length,
+      });
+      return;
+    }
+    const frame: SessionFrame = { type: 'event', event: draft };
+    if (Buffer.byteLength(JSON.stringify(frame), 'utf8') > SESSION_FRAME_MAX_BYTES) {
+      this.log({
+        level: 'error',
+        code: 'frame_too_large',
+        sessionId: draft.sessionId,
+        eventType: draft.type,
+      });
+      return;
+    }
+    const record = this.journal.appendEvent(draft);
+    this.channel.send({ type: 'event', event: record.event });
+    if (this.journal.isFull() && !this.journalFullNotified) {
+      this.journalFullNotified = true;
+      this.journalPaused = true;
+      this.acp?.pause();
+      this.emit(this.event(draft.sessionId, 'status', { state: 'error', detail: 'journal_full' }));
+    }
+  }
+
+  private event(
+    sessionId: string,
+    type: SessionEventType,
+    payload: Record<string, unknown>,
+  ): SessionEventDraft {
+    return {
+      sessionId,
+      hostEventId: this.journal.nextHostEventId(),
+      type,
+      at: this.now().toISOString(),
+      payload,
+    } as SessionEventDraft;
+  }
+
+  private lockPath(): string {
+    return join(this.journal.dir, 'host.lock');
+  }
+
+  private acquireLock(): void {
+    try {
+      const pid = Number(readFileSync(this.lockPath(), 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+        try {
+          process.kill(pid, 0);
+          throw new AlreadyRunningError();
+        } catch (error) {
+          if (error instanceof AlreadyRunningError) {
+            throw error;
+          }
+          // ESRCH/EPERM: a stale pid is replaced below.
+        }
+      }
+    } catch (error) {
+      if (error instanceof AlreadyRunningError) {
+        throw error;
+      }
+      // No lock file yet.
+    }
+    writeFileSync(this.lockPath(), String(process.pid), { mode: 0o600 });
+  }
+
+  /** Test seam: journal paused because it hit the cap. */
+  get pausedForJournal(): boolean {
+    return this.journalPaused;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stringField(value: unknown, key: string): string | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const field = value[key];
+  return typeof field === 'string' && field.length > 0 ? field : undefined;
+}
+
+function normalizePromptResult(value: unknown): AcpPromptResult {
+  if (!isRecord(value)) {
+    return {};
+  }
+  const result: AcpPromptResult = {};
+  if (typeof value.stopReason === 'string') {
+    result.stopReason = value.stopReason;
+  }
+  if (isRecord(value.usage)) {
+    result.usage = {
+      inputTokens: numberField(value.usage.inputTokens),
+      outputTokens: numberField(value.usage.outputTokens),
+      totalTokens: numberField(value.usage.totalTokens),
+    };
+  }
+  return result;
+}
+
+function numberField(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}

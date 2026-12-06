@@ -24,11 +24,15 @@
 // trail — ADR-015 § Amendment (2026-11-30, transport exemption).
 // `__tests__/audit-coverage.test.ts` is the arbiter that every unsafe route
 // on the console app instance maps to exactly one event or an exemption.
-import type { FastifyRequest } from 'fastify';
+import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 
-/** One member per auditable unsafe route — 25 today; `ROUTE_EVENTS` in
+/** One member per auditable unsafe route — 30 today; `ROUTE_EVENTS` in
  *  `__tests__/audit-coverage.test.ts` maps each to exactly one route and the
- *  test asserts the sets are equal in both directions. */
+ *  test asserts the sets are equal in both directions. `session.permission`
+ *  has a DOCUMENTED non-route emitter beside its route: the permission
+ *  timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
+ *  binding). The sweeper is not a route, so the route↔event bijection is
+ *  unchanged. */
 export const AUDIT_EVENTS = {
   harnessCreate: 'harness.create',
   harnessUpdate: 'harness.update',
@@ -55,6 +59,11 @@ export const AUDIT_EVENTS = {
   networkReject: 'network.reject',
   networkRevoke: 'network.revoke',
   volumePurge: 'volume.purge',
+  sessionCreate: 'session.create',
+  sessionMessage: 'session.message',
+  sessionCancel: 'session.cancel',
+  sessionPermission: 'session.permission',
+  sessionDelete: 'session.delete',
 } as const;
 
 export type AuditEvent = (typeof AUDIT_EVENTS)[keyof typeof AUDIT_EVENTS];
@@ -62,6 +71,19 @@ export type AuditEvent = (typeof AUDIT_EVENTS)[keyof typeof AUDIT_EVENTS];
 /** Scalars, id lists and counts only: an object literal is a compile error,
  *  so a request body or a whole entity can never reach a line (invariant 3). */
 export type AuditValue = string | number | boolean | readonly string[] | null | undefined;
+
+/** The req-less form for a non-route emitter (#356's permission sweeper,
+ *  which has no request and therefore no actor binding). Same line shape;
+ *  the actorless line is the documented exemption in `AUDIT_EVENTS`. */
+export type AuditLog = Pick<FastifyBaseLogger, 'info'>;
+
+export function auditLog(
+  log: AuditLog,
+  event: AuditEvent,
+  fields: Record<string, AuditValue> = {},
+): void {
+  log.info({ ...fields, audit: true, event }, 'audit');
+}
 
 /** The ONE audit emitter (#194). The actor is not passed here: it lives on
  *  the gate's child logger binding and pino merges it into every record.
@@ -75,5 +97,5 @@ export function auditWrite(
   event: AuditEvent,
   fields: Record<string, AuditValue> = {},
 ): void {
-  req.log.info({ ...fields, audit: true, event }, 'audit');
+  auditLog(req.log, event, fields);
 }

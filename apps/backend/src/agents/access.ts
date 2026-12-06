@@ -27,6 +27,23 @@ export const INVALID_BODY: AgentErrorBody = agentError(
   'request body must be a JSON object within the size limit',
 );
 
+// #355 — the one 429 body of the route families that install a per-route
+// limiter: the plugin's thrown plain object (statusCode 429 + an `error`
+// key) is answered with this through the family's error handler
+// (`agentRouteErrorHandler`, `sessionRouteErrorHandler`). Moved here from
+// agents/routes.ts so the two handlers cannot drift.
+export const RATE_LIMIT_BODY: AgentErrorBody = agentError(
+  'rate_limited',
+  'too many requests; retry later',
+);
+
+// #355 — the session API's administrator boundary: an admin who is not the
+// agent's owner sees metadata (the session list) and nothing else.
+export const ADMIN_METADATA_ONLY: AgentErrorBody = agentError(
+  'admin_metadata_only',
+  'administrators can see session metadata only',
+);
+
 /** #185 — the one route error handler: 4xx → the family's `invalidBody`,
  *  everything else → logged with the cause and answered as the fixed
  *  `internal` body (never the message).
@@ -57,6 +74,16 @@ export function routeErrorHandlerFor(
 // One constant body for "no such agent" and "not yours": a stranger can't
 // tell the two apart (ADR-011 amendment, #78).
 export const AGENT_NOT_FOUND: AgentErrorBody = agentError('agent_not_found', 'agent not found');
+// #354 — the console's own host is the session channel's endpoint: provider
+// substitution is endpoint-scoped (S18), so ANY non-platform rule admitting
+// it would hand the channel bearer to every binary. Every write boundary
+// refuses it with this one code and message.
+export const CONSOLE_HOST_RESERVED_MESSAGE =
+  "the console's own host is reserved for the session channel; it cannot be added to an agent, an approved rule or a shared provider";
+export const CONSOLE_HOST_RESERVED: AgentErrorBody = agentError(
+  'console_host_reserved',
+  CONSOLE_HOST_RESERVED_MESSAGE,
+);
 export const AGENT_OWNER_REQUIRED: AgentErrorBody = agentError(
   'agent_owner_required',
   'only the agent owner or an administrator can do this',
@@ -134,6 +161,15 @@ export const AGENT_RUNTIME_FAILED: AgentErrorBody = agentError(
 export const AGENT_RUNTIME_TIMEOUT: AgentErrorBody = agentError(
   'agent_runtime_timeout',
   'the agent runtime operation timed out',
+);
+// #334 — the gateway refused a sandbox create because a relayed
+// credential's env key is also supplied by the agent harness's platform
+// provider. Fixed remedy copy (create-legs only); the gateway's own text
+// (which names the credential/profile ids) rides err.cause into the
+// request log only (invariant 3/CWE-209).
+export const CREDENTIAL_ENV_VAR_CONFLICT: AgentErrorBody = agentError(
+  'credential_env_var_conflict',
+  'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name',
 );
 // #80 round-1 fix: D10/blueprint §3 wiring calls for "… the agent was not
 // deleted" on DELETE's 502/504 specifically (the row and volume are kept,

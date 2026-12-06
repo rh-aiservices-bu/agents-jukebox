@@ -3469,6 +3469,7 @@ describe.each([
     ['agent_runtime_timeout', 504],
     ['agent_env_invalid', 500],
     ['credential_rule_l4_only', 502],
+    ['credential_env_var_conflict', 502],
   ] as const)(
     'runtime error %s -> %s, the gateway message never appears in the body',
     async (code, status) => {
@@ -3627,6 +3628,76 @@ describe('credentialed L4-only create refusal (#212)', () => {
       expect(res.statusCode).toBe(502);
       expect(res.json()).toEqual({
         error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY },
+      });
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// #334 — a platform env-var collision on a create leg answers its own fixed
+// 502 body; the cause rides err.cause into the log only.
+describe('platform env collision create refusal (#334)', () => {
+  const CONFLICT_COPY =
+    'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name';
+  const SENTINEL = 'SENTINEL-gateway-detail-should-not-leak';
+
+  it('start -> 502 credential_env_var_conflict with the fixed copy, cause never in the body', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      failStart: 'credential_env_var_conflict',
+      failCause: new Error(SENTINEL),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({
+        error: { code: 'credential_env_var_conflict', message: CONFLICT_COPY },
+      });
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('recreate -> the same fixed body', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      failRecreate: 'credential_env_var_conflict',
+      failCause: new Error(SENTINEL),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+      expect(res.statusCode).toBe(502);
+      expect(res.json()).toEqual({
+        error: { code: 'credential_env_var_conflict', message: CONFLICT_COPY },
       });
       expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
     } finally {
@@ -5550,6 +5621,24 @@ describe('PUT /api/agents/:id/config', () => {
     expect(res.statusCode).toBe(403);
     expect(res.json().error.code).toBe('origin_mismatch');
   });
+
+  it('#354 refuses the console channel host and persists nothing', async () => {
+    for (const host of ['console.test', 'CONSOLE.test']) {
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${ctx.agentA.id}/config`,
+        payload: { allowedHosts: [host], env: {} },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'console_host_reserved');
+    }
+    const config = await ctx.store.getConfig(ctx.agentA.id);
+    expect(config.configVersion).toBe(0);
+    expect(config.allowedHosts).toEqual([]);
+  });
 });
 
 describe('PUT /api/agents/:id/config validation', () => {
@@ -5964,13 +6053,54 @@ describe('GET /api/agents/:id/effective-policy', () => {
       // (the OQ1 decision): the response carries no dropped count.
       expect(JSON.stringify(body)).not.toContain('dropped');
       const warns = lines.filter(
-        (l) => l.includes('approved rule dropped') && l.includes('8.8.8.8'),
+        (l) => l.includes('network rule dropped') && l.includes('8.8.8.8'),
       );
       expect(warns).toHaveLength(1);
       expect(warns[0]).toContain(agentA.id);
     } finally {
       await app.close();
     }
+  });
+});
+
+// #354 — the platform console-channel rule in the report: only a
+// chat-declared harness gets the console host; the terminal row does not.
+describe('GET /api/agents/:id/effective-policy session channel (#354)', () => {
+  it('a chat-declared harness reports console.test as source [platform] with the session-host binary only', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/effective-policy` });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.network.hosts.find((h: { host: string }) => h.host === 'console.test')).toEqual({
+      host: 'console.test',
+      sources: ['platform'],
+      allowed: true,
+      blockedByAdmin: false,
+    });
+    expect(body.network.rules.filter((r: { host: string }) => r.host === 'console.test')).toEqual([
+      { host: 'console.test', port: 443, binaries: ['/usr/local/bin/jukebox-session-host'] },
+    ]);
+  });
+
+  it('the default terminal row reports no console host and no console rule', async () => {
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({ method: 'GET', url: `/api/agents/${ctx.agentA.id}/effective-policy` });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(
+      body.network.hosts.find((h: { host: string }) => h.host === 'console.test'),
+    ).toBeUndefined();
+    expect(
+      body.network.rules.find((r: { host: string }) => r.host === 'console.test'),
+    ).toBeUndefined();
   });
 });
 
@@ -7679,6 +7809,39 @@ describe('#92 per-agent shared providers', () => {
       });
       expect(detach.statusCode).toBe(200);
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#354 refuses a shared provider whose host is the console channel host, attaching nothing', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'console-squatter',
+        displayName: 'Console squatter',
+        harness: null,
+        hosts: ['console.test'],
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['console-squatter'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'console_host_reserved');
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      // The config was not bumped either (the refusal precedes the write).
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(false);
     } finally {
       await app.close();
     }

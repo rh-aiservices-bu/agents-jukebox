@@ -21,120 +21,90 @@ skills reference. Rationale lives in the ADRs (`docs/architecture/adrs/`).
 
 ## Models
 
-All models come through one gateway (`https://api.enmaas.devshift.net`,
-key in the harness's own config, never in the repo). It speaks two APIs,
-and that decides what a model can do here:
+The project is profile-agnostic: it never names a model, a provider or a
+gateway. Model routing belongs to the OMP profile the user launches with,
+which lives in the user's own configuration, outside this repository: which
+model serves each role, per-agent overrides, thinking levels and fallback
+chains. Skills, agent definitions and briefs refer to **role aliases** only
+(`default`, `smol`, `task`, `plan`, `slow`); `.omp/config.yml` holds no
+`modelRoles`.
 
-- **Anthropic Messages API (`/v1/messages`, tool use, prompt caching
-  verified 2026-10-26):** `claude-opus-5-5`, `claude-sonnet-5-5`,
-  `claude-haiku-5-5` (plus older Claude 4.x/5 ids), `rits/zai-org/glm-5-3`,
-  `rits/deepseek-ai/DeepSeek-V4.1-Flash-1017`.
-- **OpenAI Chat Completions / Responses (`/v1/chat/completions`):**
-  `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-astra`, `gpt-6-luna`,
-  `gpt-5.6-sol|terra|luna`, `gpt-5.5`, `gpt-5.3-codex`,
-  `codex-auto-review`, the GPT minis, `gemini-3.1-pro-preview`,
-  `gemini-3.6|3.7|3.8-flash`.
-- `claude-fable-5-1` is **not** served (404, re-checked 2026-10-26).
+- **What each role means here** — the contract a profile is expected to
+  honour:
 
-The omp selector is `<provider>/<model id>`. Gateway credentials stay in the
-harness's own config, never in this repo. The project-scoped `.omp/config.yml`
-sets chat roles and exposes per-task effort; `.omp/agents/*.md` sets each
-agent's default role (resolved through the active config — see the role-agent
-table below). The gateway's Opus/Haiku endpoint rejects omp's
-experimental `thinking.adaptive.block_binding` parameter (400): launch omp with
-`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` for Claude roles. Do not put the
-gateway key in this variable or in the repo.
+  | Role | Tier | Meaning in this project |
+  |---|---|---|
+  | `default` | — | Orchestrator session and ordinary bare-model work (planner, grouper, item author, sync, drift check) |
+  | `smol` | writer | Light builder: pattern-following work behind a self-sufficient spec |
+  | `task` | writer | Full implementer and fixer: builds from a Blueprint |
+  | `plan` | reviewer | Review, security review and verification: reads a diff and its evidence, and judges them |
+  | `slow` | judgment | The strongest judgment the profile offers: Full blueprints, hard-trigger judgment, boundary review, acceptance |
 
-- **Orchestrator (session):** the session's model comes from the launch
-  config/profile; verify it before starting a milestone run and say so if it
-  is not what the run assumes. Use the `slow` role for hard-trigger judgment
-  and Full blueprints that cross auth, credentials, raw sockets, or `term/`.
+  The three tiers are the chain of custody expressed as aliases: a profile
+  gives the writer tier, the reviewer tier and the judgment tier different
+  models wherever its lineup allows, and never serves `slow` with the model
+  that serves `task` or `smol`. A profile that cannot keep them apart says
+  so, and the orchestrator records it before the run.
+
+- **Orchestrator (session):** the session's model comes from the active
+  profile. Before a milestone run, record in the milestone notes which model
+  each role resolves to, as the active configuration states it, and say so
+  if the lineup cannot keep the tiers above apart. Use the `slow` role
+  for hard-trigger judgment and Full blueprints that cross auth,
+  credentials, raw sockets, or `term/`.
 - **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
 
   | Role | Agent definition | Frontmatter model | Effort |
   |---|---|---|---|
   | Builder (Light) | `blueprint-implementer` | `smol` role | medium |
-  | Implementer / fixer | `implementer` | `slow` role | medium / high |
+  | Implementer / fixer | `implementer` | `task` role | medium / high |
   | Reviewer | `reviewer` | `plan` role | medium / high |
   | Boundary reviewer | `boundary-reviewer` | `slow` role | high |
   | Security reviewer | `security-reviewer` | `plan` role | high |
   | Verifier | `verifier` | `plan` role | medium |
   | Acceptance | `acceptance` | `slow` role | high |
 
-  Agent frontmatter references **role aliases** (`default`, `plan`, `slow`,
-  `smol`), never concrete model ids. The alias resolves through the active
-  configuration: `.omp/config.yml` normally, or the routing overlay passed
-  with `--config` (`.omp/profiles/EnMaaS-free.yml`, `EnMaaS-standard.yml`).
-  `task.agentModelOverrides` in the active config wins over the frontmatter.
-  Switching profiles therefore re-points every agent without editing any
-  agent definition.
+  Agent frontmatter references role aliases, never concrete model ids. The
+  alias resolves through the active profile, and the profile's
+  `task.agentModelOverrides` wins over the frontmatter. Switching profiles
+  therefore re-points every agent without editing any agent definition.
+  Effort is a request: how a level maps onto a model that does not offer it
+  is the profile's concern.
 - **Bare-model roles:** ordinary planner, sync and drift check use the
   `default` role; hard-trigger judgment and Full blueprints use `slow`. A
   per-spawn `model` or `effort` override is still required for the high-risk
-  seats when the active lineup makes the default wrong: the frontmatter is
-  only the default, not a substitute for issue triage.
+  seats when the frontmatter default is wrong for the issue: the frontmatter
+  is only the default, not a substitute for issue triage. A per-spawn
+  `model` is always a role alias, never a concrete model id. Raising a
+  writer to `slow` puts it on the judgment tier's model: give that issue's
+  acceptance to a seat on another model, or record the exception.
 - **Cross-vendor rule:** the writer never reviews and the reviewer agent
   never accepts (`implement-milestone`). Review with a genuinely different
-  model than the writer where the active lineup offers one; compare unique
+  model than the writer where the active profile offers one; compare unique
   findings for the first 2–3 issues before relying on it alone. The boundary
   seat remains mandatory when the cross-service trigger fires. Record token
   usage (input, cache read, output), review rounds and defects missed by
   review under the milestone notes.
-- **Availability (2026-10-26):** omp tool calls succeeded on the three
-  Claude models, GPT-6.1 Sol / GPT-6 Sol, GLM 5.3 and the existing
-  `litemaas`/`tmm` selectors. Opus showed 29,732 cache-read tokens and Sonnet
-  14,756 in the tool probes. Gemini ids and `codex-auto-review` answered
-  direct gateway tool calls, but are absent from omp's current catalog; the
-  latter resolved to GPT-5.6 Luna. `claude-fable-5-1` still returns 404.
 - **Report channel:** reports go to `.omp/reports/` (gitignored), one file
   per report, e.g. `.omp/reports/review-<id>-<dimension>-r<R>.md`. Delivery:
   the agent writes the full report with `write`, then sends its ≤10-line
   summary as its final result (peer messaging `agent://all` is unavailable in
   this setup). The orchestrator waits on report files in `.omp/reports/`,
   capped at 10 minutes per phase.
-- **Known fallback behavior:** selectors can be stale — re-check the exact
-  selector if a role 404s, and refresh the catalog once if necessary. The
-  project disables automatic request-failure model fallbacks so a cheaper
-  model cannot silently take over a security-sensitive seat.
-
-### EnMaaS-free allocation mode
-
-When paid allocations are exhausted, launch the project-local routing overlay:
-
-```bash
-omp --config .omp/profiles/EnMaaS-free.yml
-```
-
-This is a model-routing profile, not an isolated `omp --profile` auth store.
-It reuses existing credentials and leaves normal defaults untouched. Its pool
-contains the current picker-`free` chat entries across providers, not only `tmm`.
-The label is catalog metadata, not a billing guarantee. Embeddings mislabeled
-as chat remain in the eligible pool but never become agent fallbacks.
-
-Implementation uses GLM-5.3-Flash; reasoning/review uses EnMaaS DeepSeek V4.1
-Flash, and independent acceptance uses EnMaaS GLM-5.3. Agent overrides take
-precedence over the normal frontmatter pins. Automatic recovery is limited to
-these stronger free candidates and never restores an exhausted paid primary.
-This user-selected mode replaces the normal Opus-seat requirement; record the
-actual model, and retain separate writer, reviewer and acceptance instances.
-
-GLM-Flash, DeepSeek and GLM passed response and agent read-tool smokes. This is
-not review-quality equivalence. Gemma 4's response probe passed, but its full
-agent request timed out before the first event; it is not an automatic review
-fallback. Its advertised image capability remains unverified.
-
-### EnMaaS-standard restoration profile
-
-After paid allocations recover, start the original mixed free/paid lineup:
-
-```bash
-omp --config .omp/profiles/EnMaaS-standard.yml
-```
-
-This restores the recorded default/plan/slow/smol/vision assignments, uses the
-unchanged agent frontmatter, allows non-free models and keeps automatic
-seat replacement disabled. Use one profile overlay per launch, not both.
-Creating this profile does not activate paid models in the current session.
+- **Fallback behavior:** whether a failed request falls back to another
+  model is the profile's decision, not the project's. Whatever the profile
+  decides, the chain of custody must survive it: a fallback must never put
+  the writer's model in a reviewer's seat, or a reviewer's model in the
+  acceptance seat. Record the model each seat actually ran on
+  (*Instrumentation*); if a seat's output contradicts its assignment,
+  inspect its transcript rather than assuming.
+- **Preflight:** `bash scripts/harness/check-models.sh` sends one request
+  to every model the active profile references;
+  `bash scripts/harness/probe-agent.sh` runs a four-step tool-use task on
+  the `default` role (or `--model <role alias>`) and checks the result on
+  disk. `bash scripts/harness/profile-agnostic.test.sh` fails when a model, a
+  provider selector or a routing key reaches the agent-facing files
+  (*Verification → docs gate*).
 
 ## Tracker
 
@@ -169,11 +139,9 @@ Creating this profile does not activate paid models in the current session.
   `pipeline/light`, `pipeline/full` and `security` exist (created
   2026-10-09).
 - **Milestone naming:** `M<N> — <title>` (e.g. `M6 — Foundations: DB, auth,
-  shell`). Milestones M6–M12 and M10.5 are closed (M11 released 0.4.0);
-  the open milestone is M13 — Agent reliability (#176, #216, #224, #225,
-  #122, #153). M1–M5 are closed with a Phase 3 note. `$ARGUMENTS` matches
-  by milestone title or `M<N>` token, both case-insensitive,
-  hyphen/underscore-tolerant.
+  shell`). Which milestones are open, merged or closed is in
+  `docs/project/status.md`, never here. `$ARGUMENTS` matches by milestone
+  title or `M<N>` token, both case-insensitive, hyphen/underscore-tolerant.
 
 ## Branching
 
@@ -215,14 +183,18 @@ Creating this profile does not activate paid models in the current session.
 
 - **pnpm workspace** (pnpm 9 + Turborepo): `apps/frontend` (React 19 +
   PatternFly 6 + Vite), `apps/backend` (Fastify 5 + `@ai-openshell/sdk`
-  ^0.1.11 + `pg`), `packages/shared`, `packages/tsconfig`, per-area
+  ^0.1.11 + `pg`), `apps/session-host` (the sandbox-side ACP host, Node 26
+  SEA build in CI; in `pnpm -r typecheck/test`), `packages/shared`,
+  `packages/tsconfig`, per-area
   `AGENTS.md` files. Phase 3 target module map:
   `docs/architecture/overview.md` § Backend modules — backend
   `src/gateway/` (the only SDK runtime connection; `SdkError` may be
   imported where a facade error is classified), `src/db/` (pool + numbered SQL
   migrations), `src/auth/` (Keycloak code flow, session JWT, tickets),
   `src/agents/` (entity, lifecycle, authorization helper), `src/policy/`,
-  `src/credentials/` (relay, never at rest), `src/term/`, `src/admin/`,
+  `src/credentials/` (relay, never at rest), `src/term/`, `src/sessions/`
+  (channel endpoint + per-agent credential, routes/service/bus, SSE stream,
+  permissions), `src/admin/`,
   `src/kube/` (the single Kubernetes REST seam, #185);
   frontend `src/App.tsx` shell + `contexts/` + `pages/` ported from
   `rh-aiservices-bu/sardeenz` (ADR-013). Phase 0–2 modules that the plan
@@ -231,8 +203,9 @@ Creating this profile does not activate paid models in the current session.
 - **Single image:** the backend serves the built SPA; the Helm chart ships
   one Deployment plus PostgreSQL (ADR-013). The old frontend image and
   the frontend-mirror rule are gone.
-- **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` (not
-  `.claude/`; this project uses omp).
+- **Worktree location:** `/workspace/.omp/worktrees/issue-<N>` for a
+  milestone issue, `/workspace/.omp/worktrees/task-<slug>` for an ad-hoc
+  task (`implement` skill); not `.claude/`, this project uses omp.
 - **Dependency install step:** the user runs `pnpm install` on the host
   (shared `/workspace` mount) by default. In-container
   `pnpm install --frozen-lockfile` in a worktree is allowed only when the
@@ -269,6 +242,15 @@ Creating this profile does not activate paid models in the current session.
   gate is authoritative).
 - **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox --set console.image.tag=test`,
   `helm template` renders, values documented in `docs/architecture/`.
+- **Session host:** `pnpm -C apps/session-host test` (fake ACP agent: a full
+  turn, permission round trip, cancel, reconnect/resume, journal cap, and the
+  no-content-in-logs test); `node --build-sea` runs on Node 26 in CI
+  (`session-host.yml`), never in-container.
+- **Session API matrix:** every route in
+  `apps/backend/src/sessions/routes.ts` carries owner / shared user / shared
+  group / admin (metadata-only `403 admin_metadata_only`) / stranger (`404`)
+  / unauthenticated tests, plus the stream caps, revocation and
+  `session_not_found` cases.
 - **Completeness layers:** for a docs/config change — every referencing file
   updated (grep the changed symbol), no stale links. For code — shared
   types, DB migration + store, backend route + authorization, frontend,
@@ -282,7 +264,10 @@ Creating this profile does not activate paid models in the current session.
   stranger / unauthenticated).
 - **Docs gate (always available):** internal links resolve
   (`grep -oP '\]\([^)]+\)'` over changed `.md` files, each target exists);
-  YAML frontmatter of edited `.omp` skills/agents parses.
+  YAML frontmatter of edited `.omp` skills/agents parses;
+  `bash scripts/harness/profile-agnostic.test.sh` and
+  `node --test .omp/hooks/pre/safety.test.mjs` pass (no dependencies:
+  the profile-agnostic guard and the tool-guard tests).
 
 ## Runtime verification
 
@@ -316,7 +301,11 @@ Creating this profile does not activate paid models in the current session.
   container, headless `/usr/bin/chromium-browser` over CDP works against
   the cluster or a scratchpad mock API (8.6). Run the browser verifier
   in round 1: it found a keyboard-trap HIGH that reviewers and tests
-  missed (8.6).
+  missed (8.6). A browser row runs on the ompbox browser variant,
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<plain tag>-browser@sha256:<digest>`
+  (Chromium plus Playwright 1.65.2 under `/usr/local/lib/jukebox-browser`),
+  selected by pinning the ompbox catalog row; the plain images carry no
+  browser and there is no per-agent image field.
 - **Database:** migrations exercised against a disposable Postgres
   (`TEST_DATABASE_URL`, CI); a migration that cannot run twice is a
   failure.
@@ -359,21 +348,22 @@ Map to the generic list in `implement-milestone`:
 |---|---|
 | Schema or migrations | anything under `apps/backend/src/db/` (numbered SQL migrations, advisory-locked runner) |
 | Shared packages | `packages/shared` (agent/harness/config types consumed by both apps) |
-| Auth/session/scoping | `apps/backend/src/auth/` (Keycloak code flow, session JWT, websocket tickets), the agent authorization helper in `src/agents/`, admin group resolution — invariants 4/8, ADR-011 |
+| Auth/session/scoping | `apps/backend/src/auth/` (Keycloak code flow, session JWT, websocket tickets), `apps/backend/src/sessions/` (the channel bearer and its per-agent authorization, the raw `/agent-channel/` upgrade, the SSE/authorization matrix), the agent authorization helper in `src/agents/`, admin group resolution — invariants 4/8, ADR-011 |
 | Secrets, credentials, env | `apps/backend/src/credentials/` relay, provider attachment, env composition, log scrubbing — invariants 3/6, ADR-012 |
-| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image) |
+| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image), the session-host SEA workflow |
 | Security label | issue carries `security` |
-| External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms |
-| Cross-service | console ↔ gateway contract (`@ai-openshell/sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak |
+| External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms, the catalog `sessionCommand` argv |
+| Cross-service | console ↔ gateway contract (`@ai-openshell/sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak, console ↔ sandbox session channel (endpoint exclusivity, ACP ownership in `apps/session-host/`) |
+| Sandbox-side contract | `apps/session-host/` — ACP client, journal, permission bridge and backstop, the content-free logger |
 
 ## Project references
 
-- **Named rule sets:** `.omp/RULES.md` (git permissions, 5 rules);
-  `AGENTS.md` invariants (8, numbered); `docs/README.md` documentation
-  rules. ADRs `docs/architecture/adrs/` (14, admission-gated; ADR-010 to
-  ADR-014 are the Phase 3 decisions, earlier ones carry superseded/amended
-  notices). Verified platform facts: `docs/project/lessons.md` — rely on
-  them, do not re-discover them.
+- **Named rule sets:** `.omp/RULES.md` (git permissions, parallel
+  sessions); `AGENTS.md` invariants (numbered); `docs/README.md`
+  documentation rules. ADRs `docs/architecture/adrs/` (admission-gated;
+  the `AGENTS.md` index says which ones carry the current decisions,
+  earlier ones carry superseded/amended notices). Verified platform facts:
+  `docs/project/lessons.md` — rely on them, do not re-discover them.
 - **Boundary-review instructions:** the `boundary-reviewer` agent's
   dimensions as written (inline create-spec composition, credential relay,
   auth/authorization, exec-stream bridge, console API, gateway requestIds,
@@ -390,8 +380,9 @@ Map to the generic list in `implement-milestone`:
 - **Plan file** (written by `plan-milestone`): `.omp/plans/<milestone>-plan.md`.
 - **Notes file** (per milestone): `.omp/plans/<milestone>-notes.md`.
 - **Status document:** `docs/project/status.md`.
-- **Roadmap:** `docs/project/overall-plan.md`; phase detail
-  `docs/project/plans/phase-3.md` (item → issue mapping table).
+- **Roadmap:** `docs/project/overall-plan.md`; phase detail in
+  `docs/project/plans/` (item → issue mapping table) — the `AGENTS.md`
+  index names the current phase plan.
 - **Lessons:** `docs/project/lessons.md` — append a verified platform fact
   the moment a spike or a deploy proves it.
 - **Decision records:** `docs/architecture/adrs/ADR-00N-<slug>.md`, status
@@ -412,10 +403,11 @@ Map to the generic list in `implement-milestone`:
 
 ## Instrumentation
 
-- Model routing: exact selector in every issue brief; if a role probe
-  fails, diagnose it rather than silently switching. The project disables
-  automatic request-failure fallback. Inspect a subagent transcript if its
-  output contradicts the model assignment.
+- Model routing: name the role alias of every seat in the issue brief and
+  record the model it resolved to; if a role probe fails, diagnose it rather
+  than silently switching. Fallback is the active profile's decision
+  (*Models → fallback behavior*): list every fallback observed. Inspect a
+  subagent transcript if its output contradicts the model assignment.
 - Orchestration cost: for each issue record input, cache-read and output
   tokens by seat, review rounds, defects that acceptance or CI found but
   review missed, and user interventions in the milestone notes. Record a
@@ -440,12 +432,12 @@ Map to the generic list in `implement-milestone`:
   `docs/architecture/overview.md` — a stale profile sends every fresh
   agent to the wrong layout.
 - 2026-10-22 (M7): auth and raw-socket code needed 4 review rounds at
-  default models; start such issues on the `slow`-role implementer at high
-  effort. Security fixes can regress (a here-string added `\n` to every
+  default models; start such issues with the implementer raised to the
+  `slow` role (per-spawn override) at high effort. Security fixes can regress (a here-string added `\n` to every
   Secret): demand byte-level proof for shell recipes in docs. Use
   absolute paths in every agent command.
-- 2026-10-23 (M8 8.1/8.2): a Sonnet implementer behind a detailed Opus
-  blueprint needed one fix round on schema and authorization code.
+- 2026-10-23 (M8 8.1/8.2): an implementer on a lighter model than its
+  blueprint's author needed one fix round on schema and authorization code.
   Blueprints written without a database can be internally wrong (an
   idempotence test on an already-migrated schema; CI caught it). Fixers
   must list every finding as fixed or deferred; one silently dropped
@@ -459,6 +451,9 @@ Map to the generic list in `implement-milestone`:
   worked when fixes were docs/tests only (the deployed image stayed
   valid).
 - 2026-10-26: M6–M8 were orchestrated by Claude Code driving these skills
-  through its own Agent tool (Opus orchestrator and blueprint, Sonnet
-  implementer, Opus review, verify and acceptance). The project returns
-  to omp on the new gateway; *Models* holds the mapping.
+  through its own Agent tool. The project returned to omp afterwards;
+  *Models* holds the role contract.
+- 2026-12-06: the project became profile-agnostic. Model routing left
+  `.omp/config.yml` and this profile for the launch profile, and the
+  implementer moved from the `slow` role to `task` so that the writer and
+  the acceptance gate no longer share an alias by default.

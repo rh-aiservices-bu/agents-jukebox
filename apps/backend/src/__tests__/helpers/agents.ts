@@ -205,6 +205,8 @@ export function createMemoryAgentStore(opts?: {
       reportedAt: string | null;
       manifestState: string | null;
       manifestAt: string | null;
+      sessionState: string | null;
+      sessionKind: string | null;
       lastActivityAt: string | null;
       seenAt: string | null;
     }

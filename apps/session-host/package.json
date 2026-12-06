@@ -1,0 +1,26 @@
+{
+  "name": "@agents-jukebox/session-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Owns the harness in the sandbox and relays its events to the console (#352, M23).",
+  "scripts": {
+    "build": "tsc --build",
+    "typecheck": "tsc --build",
+    "bundle": "esbuild src/index.ts --bundle --platform=node --format=cjs --outfile=dist/session-host.cjs",
+    "clean": "rm -rf dist",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@agents-jukebox/shared": "workspace:*",
+    "ws": "8.22.0"
+  },
+  "devDependencies": {
+    "@agents-jukebox/tsconfig": "workspace:*",
+    "@types/node": "^22.20.5",
+    "@types/ws": "8.18.2",
+    "esbuild": "0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

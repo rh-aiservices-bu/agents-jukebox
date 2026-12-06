@@ -423,6 +423,7 @@ function makeConfig(): BackendConfig {
     termStdinWatermarkBytes: 64,
     termIdleCloseMs: 50,
     presencePollMs: 5000,
+    sessionRetentionDays: 90,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,
@@ -626,6 +627,8 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
     const onShutdown = createShutdownHandler({
       app,
       presenceCollector: { stop() {} },
+      permissionSweeper: { stop() {} },
+      retentionSweeper: { stop() {} },
       graceMs: 500,
       exit: exitSpy,
     });
@@ -865,7 +868,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
         );
       });
       const chunks: Buffer[] = [];
-      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk));
       socket.on('close', () => resolve(Buffer.concat(chunks)));
       socket.on('error', reject);
     });
@@ -880,7 +883,7 @@ describe('term bridge session machinery over /term/:agentId (real http + ws tran
         socket.write('GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
       });
       const chunks: Buffer[] = [];
-      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk));
       socket.on('end', () => resolve(Buffer.concat(chunks)));
       socket.on('error', reject);
     });
@@ -2762,7 +2765,7 @@ function openRawUpgrade(port: number, path: string): RawUpgrade {
     socket.write(`GET ${path} HTTP/1.1\r\n${RAW_UPGRADE_HEADERS}\r\n`);
   });
   const bytes = (): string => Buffer.concat(chunks).toString('utf8');
-  socket.on('data', (chunk) => chunks.push(chunk));
+  socket.on('data', (chunk: Buffer) => chunks.push(chunk));
   socket.on('error', () => {});
   const closed = new Promise<string>((resolve) => {
     socket.on('close', () => resolve(bytes()));
@@ -2828,7 +2831,7 @@ function upgradeThenReset(
         if (when === 'after-write') socket.resetAndDestroy();
       });
     });
-    socket.on('data', (chunk) => {
+    socket.on('data', (chunk: Buffer) => {
       chunks.push(chunk);
       if (when === 'after-101' && Buffer.concat(chunks).includes('\r\n\r\n')) {
         socket.resetAndDestroy();
@@ -2848,7 +2851,7 @@ function upgradeThenSend(port: number, path: string, frame: Buffer): Promise<str
     const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
       socket.write(`GET ${path} HTTP/1.1\r\n${RAW_UPGRADE_HEADERS}\r\n`);
     });
-    socket.on('data', (chunk) => {
+    socket.on('data', (chunk: Buffer) => {
       chunks.push(chunk);
       if (!sent && Buffer.concat(chunks).includes('\r\n\r\n')) {
         sent = true;
@@ -2917,7 +2920,7 @@ function rawHealth(port: number): Promise<string> {
     const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
       socket.write('GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
     });
-    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('data', (chunk: Buffer) => chunks.push(chunk));
     socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     socket.on('error', reject);
   });

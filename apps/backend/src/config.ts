@@ -2,7 +2,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HARNESS_NAMES, type Harness, normalizeAgentHost } from '@agents-jukebox/shared';
+import {
+  HARNESS_NAMES,
+  type Harness,
+  type HarnessInterface,
+  normalizeAgentHost,
+} from '@agents-jukebox/shared';
 
 // Provider names only, never values (invariant 3). Empty entries are
 // rejected by the pattern; '' as a stored per-harness value means opt-out.
@@ -33,6 +38,26 @@ export interface BackendConfig {
   termMaxFrameBytes: number; // TERM_MAX_FRAME_BYTES, default 65536 — ws maxPayload + JSON-level frame bound
   termStdinWatermarkBytes: number; // TERM_STDIN_WATERMARK_BYTES, default 4194304 — supervisor's 4 MiB pending-stdin bound
   termIdleCloseMs: number; // TERM_IDLE_CLOSE_MS, default 55000 — peer-idle close under the supervisor's 60 s
+  // #353 — the session channel's per-channel token bucket (frames/s; burst
+  // 2x). Optional with the compiled default (the `appProxy` precedent) so
+  // the many literal test `BackendConfig` objects stay unchanged.
+  sessionChannelFrameRate?: number; // SESSION_CHANNEL_FRAME_RATE, default 100
+  // #354 — how long the session host waits for a permission decision
+  // (`JUKEBOX_PERMISSION_TIMEOUT_S`); #356 ships the chart value and the
+  // sweeper. Optional with the compiled default (the `appProxy` precedent).
+  sessionPermissionTimeoutS?: number; // SESSION_PERMISSION_TIMEOUT_S, default 300
+  // #355 — open SSE stream bounds per agent and per non-admin user
+  // (`SESSION_MAX_STREAMS_PER_AGENT` / `SESSION_MAX_STREAMS_PER_USER`).
+  // Optional with the compiled defaults so literal test configs stay
+  // unchanged; positiveIntEnv rejects 0/non-integers at boot.
+  sessionMaxStreamsPerAgent?: number; // SESSION_MAX_STREAMS_PER_AGENT, default 3
+  sessionMaxStreamsPerUser?: number; // SESSION_MAX_STREAMS_PER_USER, default 8
+  // #362 — how long conversation content is kept after the session's last
+  // activity (SESSION_RETENTION_DAYS); 0 = keep everything. Required:
+  // `loadConfig` always computes it from the compiled default, and the
+  // sweep's pool floor is validated against it at load time. Deliberately
+  // NOT positiveIntEnv (which rejects 0).
+  sessionRetentionDays: number;
   // #201 — the presence poll interval; `0` = presence polling off.
   presencePollMs: number; // PRESENCE_POLL_MS, default 5000
   // #181 — per-call deadlines for every console→gateway RPC (reads/lists
@@ -56,6 +81,26 @@ export interface BackendConfig {
   // sets the env vars.
   appProxy?: AppProxyConfig;
 }
+
+/** #353 — the compiled production default of `SESSION_CHANNEL_FRAME_RATE`. */
+export const SESSION_CHANNEL_FRAME_RATE_DEFAULT = 100;
+
+/** #354 — the compiled production default of `SESSION_PERMISSION_TIMEOUT_S`. */
+export const SESSION_PERMISSION_TIMEOUT_S_DEFAULT = 300;
+
+/** #355 — the compiled defaults of the SSE stream caps. */
+export const SESSION_MAX_STREAMS_PER_AGENT_DEFAULT = 3;
+export const SESSION_MAX_STREAMS_PER_USER_DEFAULT = 8;
+
+/** The compiled default of `DATABASE_POOL_MAX` (`db/connection.ts` uses it
+ *  too). #362's retention sweep holds one client for its advisory lock while
+ *  its batches use others, so an enabled sweep needs at least 2. */
+export const DATABASE_POOL_MAX_DEFAULT = 10;
+
+/** #362 — the compiled default and accepted ceiling of
+ *  `SESSION_RETENTION_DAYS` (0 = keep everything). */
+export const SESSION_RETENTION_DAYS_DEFAULT = 90;
+export const SESSION_RETENTION_DAYS_MAX = 3650;
 
 /** #113 — the console reverse proxy's bounds (see `config.ts` env names). */
 export interface AppProxyConfig {
@@ -86,49 +131,81 @@ export const APP_PROXY_DEFAULTS: AppProxyConfig = {
 };
 
 /** Per-harness sandbox runtime shape (D8 as amended by #80/ADR-014: the
- * gateway workload template is gone — image/resources ride the inline
- * create spec, `agents/runtime.ts` `composeAgentCreateRequest`). Code
- * constants only, no per-harness env override (the old
- * `LAUNCH_TEMPLATE_<HARNESS>` templateName override went with the
- * template it named). */
+ *  gateway workload template is gone — image/resources ride the inline
+ *  create spec, `agents/runtime.ts` `composeAgentCreateRequest`). Code
+ *  constants only, no per-harness env override (the old
+ *  `LAUNCH_TEMPLATE_<HARNESS>` templateName override went with the
+ *  template it named). */
 export interface HarnessRuntimeConfig {
   image: string;
   cpu: string;
   memory: string;
 }
 
+/** #354 — the compiled seed shape: runtime fields plus the chat declaration.
+ *  `config.harnessCatalog` stays the runtime-only bag; only
+ *  `seedHarnessCatalog` reads this wider shape. */
+export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
+  interfaces: HarnessInterface[];
+  sessionCommand: string[];
+  sessionResume: boolean;
+}
+
 // D8 five-entry catalog (ratified Decision 2026-10-13), pins updated for
-// #68 (invariant 5: `tag@sha256` manifest-list digest, not a bare tag).
-export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessRuntimeConfig> = {
+// #68 (invariant 5: `tag@sha256` digest, not a bare tag). The five harness
+// images are built in this repository (#398, #357); ocbox also carries the
+// session host.
+//
+// #354 — the chat declaration: `interfaces` names how the harness can be
+// used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
+// session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
+// `sessionResume` records that the host can reload a harness session (S19).
+// Only ocbox declares chat; the other four rows are terminal-only.
+export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
     image:
-      'quay.io/guimou/ccbox:2.1.303-1@sha256:ece8da7e84dac5c2a91941633ae2c78de56d2a03a5f86c6602b054c56fa51b34',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b',
     cpu: '2',
     memory: '4Gi',
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
   },
   ocbox: {
     image:
-      'quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-15@sha256:0a7c6a0900d7e72a7bd8c3f60d32f9558728cea70f47798fe694b81f9a15f719',
     cpu: '2',
     memory: '4Gi',
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['opencode', 'acp'],
+    sessionResume: true,
   },
   qcbox: {
     image:
-      'quay.io/guimou/qcbox:0.25.3-1@sha256:fd20e896b2b4e2904bc190825670b68cbfff58652f4a6f0611956fe191762319',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912',
     cpu: '2',
     memory: '4Gi',
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
   },
   cxbox: {
     image:
-      'quay.io/guimou/cxbox:0.163.0-1@sha256:ccb605df68cc76f0edfb6fe2e28ff33e81f7083ba32aab9e824eabb4c7c3101b',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061',
     cpu: '2',
     memory: '4Gi',
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
   },
   ompbox: {
     image:
-      'quay.io/guimou/ompbox:18.12.2-1@sha256:d7b245c93a57ae67a9415e83f47a4a99c5be991e999387fc22d8f327a7692f60',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284',
     cpu: '2',
     memory: '4Gi',
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
   },
 };
 
@@ -190,6 +267,22 @@ export function loadPresencePollMs(env: Record<string, string | undefined>): num
   }
   if (!/^(0|[1-9][0-9]{0,5})$/.test(raw) || Number(raw) > 1_000_000) {
     throw new Error(`PRESENCE_POLL_MS value ${raw} is not an integer between 0 and 1000000`);
+  }
+  return Number(raw);
+}
+
+/** #362 — SESSION_RETENTION_DAYS. 0 = keep everything. Range 0–3650
+ *  (`/^(0|[1-9][0-9]{0,3})$/` + the max check); absent/'' ⇒ 90. Fail loud
+ *  on anything else — a typo must never silently disable retention. */
+export function loadSessionRetentionDays(env: Record<string, string | undefined>): number {
+  const raw = env.SESSION_RETENTION_DAYS;
+  if (raw === undefined || raw === '') {
+    return SESSION_RETENTION_DAYS_DEFAULT;
+  }
+  if (!/^(0|[1-9][0-9]{0,3})$/.test(raw) || Number(raw) > SESSION_RETENTION_DAYS_MAX) {
+    throw new Error(
+      `SESSION_RETENTION_DAYS value ${raw} is not an integer between 0 and ${SESSION_RETENTION_DAYS_MAX}`,
+    );
   }
   return Number(raw);
 }
@@ -361,7 +454,41 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
   const termMaxFrameBytes = positiveIntEnv(env, 'TERM_MAX_FRAME_BYTES', 65536);
   const termStdinWatermarkBytes = positiveIntEnv(env, 'TERM_STDIN_WATERMARK_BYTES', 4194304);
   const termIdleCloseMs = positiveIntEnv(env, 'TERM_IDLE_CLOSE_MS', 55000);
+  const sessionChannelFrameRate = positiveIntEnv(
+    env,
+    'SESSION_CHANNEL_FRAME_RATE',
+    SESSION_CHANNEL_FRAME_RATE_DEFAULT,
+  );
+  const sessionPermissionTimeoutS = positiveIntEnv(
+    env,
+    'SESSION_PERMISSION_TIMEOUT_S',
+    SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+  );
+  // #355 — the SSE stream caps: positive ints (positiveIntEnv rejects 0).
+  const sessionMaxStreamsPerAgent = positiveIntEnv(
+    env,
+    'SESSION_MAX_STREAMS_PER_AGENT',
+    SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
+  );
+  const sessionMaxStreamsPerUser = positiveIntEnv(
+    env,
+    'SESSION_MAX_STREAMS_PER_USER',
+    SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+  );
   const presencePollMs = loadPresencePollMs(env);
+  // #362 — the content retention window: 0 = keep everything.
+  const sessionRetentionDays = loadSessionRetentionDays(env);
+  // The sweep holds one pool client for its advisory lock while its batch
+  // queries use others; a one-client pool can never sweep. Fail loud at load
+  // (this loader family's principle) instead of a self-healing hourly miss.
+  if (sessionRetentionDays > 0) {
+    const poolMax = positiveIntEnv(env, 'DATABASE_POOL_MAX', DATABASE_POOL_MAX_DEFAULT);
+    if (poolMax < 2) {
+      throw new Error(
+        `DATABASE_POOL_MAX value ${poolMax} is too small: SESSION_RETENTION_DAYS needs at least 2 pool clients`,
+      );
+    }
+  }
   // #181 — per-call RPC deadlines (the same positive-integer fail-loud
   // `positiveIntEnv` pattern the TERM_* bounds use).
   const rpcTimeoutMs = positiveIntEnv(env, 'GATEWAY_RPC_TIMEOUT_MS', 15_000);
@@ -447,7 +574,10 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
 
   const harnessCatalog = {} as Record<Harness, HarnessRuntimeConfig>;
   for (const harness of HARNESS_NAMES) {
-    harnessCatalog[harness] = { ...DEFAULT_HARNESS_CATALOG[harness] };
+    // The runtime-only bag: the chat declaration stays in the compiled seed
+    // shape (`DEFAULT_HARNESS_CATALOG`), never on `BackendConfig`.
+    const { image, cpu, memory } = DEFAULT_HARNESS_CATALOG[harness];
+    harnessCatalog[harness] = { image, cpu, memory };
   }
 
   const providers = {} as Record<Harness, string>;
@@ -499,6 +629,11 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termMaxFrameBytes,
     termStdinWatermarkBytes,
     termIdleCloseMs,
+    sessionChannelFrameRate,
+    sessionPermissionTimeoutS,
+    sessionMaxStreamsPerAgent,
+    sessionMaxStreamsPerUser,
+    sessionRetentionDays,
     presencePollMs,
     rpcTimeoutMs,
     rpcCreateTimeoutMs,

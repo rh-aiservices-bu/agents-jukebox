@@ -17,7 +17,7 @@ function renderModal(
   return { onSaved, onClose };
 }
 
-const CREATED_PIN = `quay.io/guimou/ompbox:1@sha256:${'b'.repeat(64)}`;
+const CREATED_PIN = `quay.io/example/ompbox:1@sha256:${'b'.repeat(64)}`;
 
 function fillValidCreateForm(): void {
   fireEvent.change(screen.getByLabelText('Image', { exact: false }), {
@@ -51,6 +51,9 @@ describe('HarnessEditModal', () => {
       tag: '1',
       digest: 'a'.repeat(64),
       defaultCommand: [],
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
       cpu: '2',
       memory: '4Gi',
       volumeSize: null,
@@ -65,7 +68,7 @@ describe('HarnessEditModal', () => {
     const mock = stubApi({});
     const { onSaved } = renderModal();
     fireEvent.change(screen.getByLabelText('Image', { exact: false }), {
-      target: { value: 'quay.io/guimou/ccbox:latest' },
+      target: { value: 'quay.io/example/ccbox:latest' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(
@@ -137,7 +140,7 @@ describe('HarnessEditModal', () => {
   });
 
   it('an image change clears the prefilled tag/digest (the pin-bump body sends nulls)', async () => {
-    const newImage = `quay.io/guimou/ccbox:2.0.0@sha256:${'b'.repeat(64)}`;
+    const newImage = `quay.io/example/ccbox:2.0.0@sha256:${'b'.repeat(64)}`;
     const mock = stubApi({
       'PUT /api/admin/harnesses/ccbox': { status: 200, body: makeHarnessEntry() },
     });
@@ -274,6 +277,9 @@ describe('HarnessEditModal', () => {
       tag: null,
       digest: null,
       defaultCommand: [],
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
       cpu: '2',
       memory: '4Gi',
       volumeSize: null,
@@ -311,6 +317,76 @@ describe('HarnessEditModal', () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+});
+
+describe('HarnessEditModal #354 session declaration', () => {
+  it('edits an ocbox-shaped row: Chat checked, command prefilled, resume checked, PUT carries all three', async () => {
+    const entry = makeHarnessEntry({
+      key: 'ocbox',
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+      sessionResume: true,
+    });
+    const mock = stubApi({ 'PUT /api/admin/harnesses/ocbox': { status: 200, body: entry } });
+    const { onSaved } = renderModal({ kind: 'edit', entry });
+    expect(screen.getByLabelText('Chat')).toBeChecked();
+    expect(screen.getByLabelText('Terminal')).toBeChecked();
+    expect(screen.getByLabelText('Web')).not.toBeChecked();
+    expect(screen.getByLabelText('Session command')).toHaveValue('opencode, acp');
+    expect(screen.getByLabelText('The session host can resume a harness session')).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(entry));
+    const call = mock.mock.calls.find(([, init]) => init?.method === 'PUT');
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+      sessionResume: true,
+    });
+  });
+
+  it('checking Chat with an empty command blocks the save and sends nothing', async () => {
+    const mock = stubApi({});
+    const { onSaved } = renderModal();
+    fireEvent.click(screen.getByLabelText('Chat'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('A chat harness needs a session command.')).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('a shell-metacharacter token blocks the save', async () => {
+    const mock = stubApi({});
+    const { onSaved } = renderModal();
+    fireEvent.change(screen.getByLabelText('Session command'), {
+      target: { value: 'opencode, acp; rm -rf /' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText(/Session command must be at most 8 comma-separated tokens/),
+    ).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('a server invalid_session_command maps under the field', async () => {
+    stubApi({
+      'PUT /api/admin/harnesses/ccbox': {
+        status: 400,
+        body: {
+          error: {
+            code: 'invalid_session_command',
+            message: 'a chat interface needs a non-empty sessionCommand',
+          },
+        },
+      },
+    });
+    const { onSaved } = renderModal();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('a chat interface needs a non-empty sessionCommand'),
+    ).toBeInTheDocument();
     expect(onSaved).not.toHaveBeenCalled();
   });
 });

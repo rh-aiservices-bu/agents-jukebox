@@ -92,6 +92,41 @@
   mint-time 404 keeps the generic not-shared copy (#225). In production
   the backend serves the built SPA (single image).
 
+- Chat: `chat/` (`Chat`, `MessageList`, `Message`, `ToolActivity`,
+  `Composer`, `useSessionStream`, `ApprovalPrompt`) is the #359 chat view,
+  mounted only through the temporary `/agents/:id/chat` route until #361
+  adds the AgentPage Chat tab. `ApprovalPrompt` (#360) renders a pending
+  permission request with one button per offered option (never a fourth or
+  a remember control) and waits for the stream's `decided` event instead of
+  rendering optimistically (409 = already answered, timeout = expired);
+  pending network rules render through the Configuration tab's own
+  `lib/useNetworkRequests.ts` poll, with the server-computed gating, the
+  Administration advisory wording for pending API-origin proposals and,
+  after a decision, one shared note that says either that an advisor
+  proposal was recorded but does not take effect (the proposed host stays
+  denied) or — a denial draft on a ceiling-blocked host — that the rule is
+  live now and the next apply closes it again. A decided request names the
+  deciding user (username, subject fallback on pre-existing events), and a
+  409 already-answered answer reconnects the stream from the last seq so
+  the winner's `decided` event arrives; the pane's empty state stays off
+  while any prompt or notice renders. The chat
+  list takes the agent and session ids. `useSessionStream` takes an
+  injectable `SessionStreamFactory` because happy-dom has no
+  `EventSource`; cursor rules: `?after=` on every deliberate reconnect
+  (`Last-Event-ID` only when the browser reconnects on its own), dedupe by
+  `seq`, one source per mounted view. Backoff: 1 s base, doubling, 15 s
+  cap, five attempts, and the budget resets only after a source stayed open
+  15 s.
+  Agent messages render as Markdown through `react-markdown` +
+  `remark-gfm` + `rehype-sanitize` with raw HTML dropped (`skipHtml`,
+  no `rehype-raw`, never `dangerouslySetInnerHTML`), a chat-local
+  sanitiser schema that also drops `img` elements (markdown images would
+  only be blocked by the app CSP — a beacon surface), and links
+  `target="_blank" rel="noopener noreferrer"`; user text, tool
+  summaries and permission descriptions stay plain text. Privacy:
+  message text never enters `localStorage`/`sessionStorage`, the URL,
+  notifications or logs; a malformed stream frame is dropped silently.
+
 - Configuration tab: `AgentConfigTab` + its three sections
   (`AgentAllowedHostsSection`, `AgentEnvSection`,
   `AgentCredentialsSection`) consume `GET|PUT /api/agents/:id/config`
@@ -104,7 +139,9 @@
   pre-filled, cleared on success/close, never rendered (invariant 3).
 - The Configuration tab also hosts `NetworkRequestsList` (#111): the
   gateway's pending network rules, mounted outside `canManage` because
-  shared-with users decide too (ADR-012). Its admin gate is the session
+  shared-with users decide too (ADR-012). Its data and decision path lives
+  in `lib/useNetworkRequests.ts`, shared with the chat's inline approvals
+  (#360); its admin gate is the session
   flag `useAuth().isAdmin` passed down from `AgentPage`, **never**
   `agent.role` — `decideAgentAccess` projects owner precedence, so an
   admin who owns an agent is `role: 'owner'`. A disabled control that

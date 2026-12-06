@@ -1,0 +1,92 @@
+# images/ompbox/Containerfile — Oh My Pi harness image (#398, M32).
+#
+# Built FROM the Jukebox harness base (#397) and adds only the omp CLI, the
+# pre-extracted natives addon, the pre-baked tree-sitter grammars, the state
+# dir and the state-dir manifest. What the image must provide is
+# docs/architecture/harness-image-contract.md, checked by
+# images/contract-check.sh (stage `harness`).
+#
+# The build context is the REPOSITORY ROOT, and both build arguments are
+# required — no default may hide a wrong base or a drifting version:
+#   docker build -f images/ompbox/Containerfile \
+#     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
+#     --build-arg HARNESS_VERSION=$(cat images/ompbox/version) .
+#
+# The pinned version is deliberate: 19.1.1 and later write timestamps into
+# the root-owned natives dir at every start and break for an arbitrary
+# sandbox uid; 18.12.2 uses the pre-extracted, read-only dir as it is. A
+# bump is its own decision.
+#
+# Integrity: the release's SHA256SUMS.txt carries omp-linux-x64's SHA-256;
+# the download is verified against it before install. The version guard
+# after install is the backstop: a CLI that reports anything but
+# HARNESS_VERSION fails the build.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG HARNESS_VERSION
+RUN test -n "$HARNESS_VERSION"
+
+LABEL org.opencontainers.image.title="agents-jukebox ompbox" \
+      org.opencontainers.image.version="${HARNESS_VERSION}" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# `omp config path` extracts the natives addon into PI_NATIVES_DIR (the
+# path the base's profile.d exports); the build asserts the addon exists
+# so a release that changes its layout fails here, not in a sandbox. The
+# dir is then root-owned and read-only for the sandbox uid (a+rX,go-w):
+# 18.12.2 tolerates that and does not try to refresh it. PI_CONFIG_FILES
+# points at the base's no-update-check config.
+RUN set -e; \
+    url="https://github.com/can1357/oh-my-pi/releases/download/v${HARNESS_VERSION}"; \
+    curl -fsSL -o /tmp/omp-linux-x64 "${url}/omp-linux-x64"; \
+    curl -fsSL -o /tmp/SHA256SUMS.txt "${url}/SHA256SUMS.txt"; \
+    (cd /tmp && grep ' omp-linux-x64$' SHA256SUMS.txt | sha256sum -c -); \
+    install -m 0755 /tmp/omp-linux-x64 /usr/local/bin/omp; \
+    mkdir -p /tmp/build-home /usr/local/lib/omp/natives; \
+    HOME=/tmp/build-home \
+      PI_NATIVES_DIR=/usr/local/lib/omp/natives \
+      PI_CONFIG_FILES=/etc/codebox/omp-config.yml \
+      omp config path; \
+    test -n "$(find /usr/local/lib/omp/natives -type f -name 'pi_natives.*.node' -print -quit)"; \
+    chmod -R a+rX,go-w /usr/local/lib/omp; \
+    out=$(HOME=/tmp/build-home \
+      PI_NATIVES_DIR=/usr/local/lib/omp/natives \
+      PI_CONFIG_FILES=/etc/codebox/omp-config.yml \
+      omp --version 2>&1); \
+    printf '%s\n' "$out"; \
+    case "$out" in \
+      *"$HARNESS_VERSION"*) ;; \
+      *) echo "omp version mismatch" >&2; exit 1 ;; \
+    esac; \
+    rm -rf /tmp/build-home /tmp/omp-linux-x64 /tmp/SHA256SUMS.txt
+
+# #117: pre-bake the grammars omp would otherwise download on first use.
+# The value is checked against the addon and the manifest, never trusted.
+COPY images/ompbox/prebake-grammars.mjs /tmp/prebake-grammars.mjs
+ARG GRAMMARS_RELEASE=v1
+RUN set -e; \
+    addon=$(find /usr/local/lib/omp/natives -type f -name 'pi_natives.*.node' -print -quit); \
+    test -n "$addon"; \
+    node /tmp/prebake-grammars.mjs "$addon" /usr/local/lib/omp/natives "$GRAMMARS_RELEASE"; \
+    rm -f /tmp/prebake-grammars.mjs; \
+    test "$(wc -l < /etc/codebox/omp-grammars.txt)" -ge 39; \
+    test "$(find /usr/local/lib/omp/natives/grammars -maxdepth 1 -type f -name '*.wasm' | wc -l)" -ge 39; \
+    GRAMMAR_DIR=/usr/local/lib/omp/natives/grammars \
+      node -e 'const a=require(process.argv[1]); a.__ompSetGrammarDir(process.env.GRAMMAR_DIR); for (const l of ["kotlin","ruby"]) { const s=a.wasmGrammarFor({lang:l}); if (!s || !s.installed) { console.error("grammar "+l+" not installed"); process.exit(1); } }' "$addon"; \
+    chmod 0644 /etc/codebox/omp-grammars.txt; \
+    chmod -R a+rX,go-w /usr/local/lib/omp
+
+# Contract entry 3: the state dir 0777 and the exact manifest line. The
+# path equals HARNESS_STATE_DIRS.ompbox in packages/shared; the drift test
+# pins the contract table against it.
+RUN set -e; \
+    mkdir -p /sandbox/.omp; \
+    chmod 0777 /sandbox/.omp; \
+    printf '%s\n' /sandbox/.omp > /etc/codebox/sandbox-state-dirs; \
+    chmod 0644 /etc/codebox/sandbox-state-dirs
+
+# The harness key the contract check and the terminal bridge expect.
+ENV JUKEBOX_HARNESS=ompbox
+
+# No USER, WORKDIR or CMD: OpenShell runs the container as an arbitrary
+# non-root uid and the console starts the CLI in the mounted /sandbox/home.

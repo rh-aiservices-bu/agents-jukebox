@@ -32,6 +32,32 @@ describe('HarnessCatalogSection', () => {
     expect(screen.getAllByText('Volume size: platform default')).toHaveLength(2);
   });
 
+  it('#354 shows the chat badge and the session declaration lines', async () => {
+    stubApi({
+      'GET /api/admin/harnesses': {
+        status: 200,
+        body: [
+          makeHarnessEntry({
+            key: 'ocbox',
+            interfaces: ['terminal', 'chat'],
+            sessionCommand: ['opencode', 'acp'],
+            sessionResume: true,
+          }),
+          makeHarnessEntry({ key: 'qcbox' }),
+        ],
+      },
+    });
+    render(<HarnessCatalogSection />);
+    expect(await screen.findByText('Chat')).toBeInTheDocument();
+    expect(screen.getAllByText('Chat')).toHaveLength(1);
+    expect(screen.getByText('Interfaces: terminal, chat')).toBeInTheDocument();
+    expect(screen.getByText('Interfaces: terminal')).toBeInTheDocument();
+    expect(screen.getByText('Session command: opencode acp')).toBeInTheDocument();
+    expect(screen.getByText('Session command: none')).toBeInTheDocument();
+    expect(screen.getByText('Session resume: yes')).toBeInTheDocument();
+    expect(screen.getByText('Session resume: no')).toBeInTheDocument();
+  });
+
   it('the card shows the last-editor provenance', async () => {
     stubApi({
       'GET /api/admin/harnesses': {
@@ -109,7 +135,7 @@ describe('HarnessCatalogSection', () => {
     expect(await screen.findByText('ccbox')).toBeInTheDocument();
   });
 
-  const CREATED_PIN = `quay.io/guimou/ompbox:1@sha256:${'b'.repeat(64)}`;
+  const CREATED_PIN = `quay.io/example/ompbox:1@sha256:${'b'.repeat(64)}`;
 
   it('the Add harness action offers only the keys missing from the catalog', async () => {
     stubApi({
@@ -192,6 +218,9 @@ describe('HarnessCatalogSection', () => {
       tag: null,
       digest: null,
       defaultCommand: [],
+      interfaces: ['terminal'],
+      sessionCommand: [],
+      sessionResume: false,
       cpu: '4',
       memory: '8Gi',
       volumeSize: null,

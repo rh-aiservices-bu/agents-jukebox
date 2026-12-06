@@ -195,6 +195,33 @@ describe('AgentApprovedRulesSection', () => {
     expect(screen.queryByText('approved')).not.toBeInTheDocument();
   });
 
+  it('#354 renders the platform console-channel source label', async () => {
+    const platformRule: AgentApprovedRule = {
+      ...RULE,
+      chunkId: 'chunk_platform',
+      ruleName: 'allow_console_test_443',
+      host: 'console.test',
+      port: 443,
+    };
+    const effectiveHosts: EffectiveNetworkHost[] = [
+      {
+        host: 'console.test',
+        sources: ['platform'],
+        allowed: true,
+        blockedByAdmin: false,
+      },
+    ];
+    stubApi({
+      [`GET /api/agents/${AGENT_ID}/approved-rules`]: {
+        status: 200,
+        body: { rules: [platformRule] },
+      },
+    });
+    renderSection({ effectiveHosts });
+    expect(await screen.findByText('Also declared by:')).toBeInTheDocument();
+    expect(screen.getByText('platform (console channel)')).toBeInTheDocument();
+  });
+
   it('policyError renders the provenance-unavailable copy instead of guessing', async () => {
     stubApi({
       [`GET /api/agents/${AGENT_ID}/approved-rules`]: { status: 200, body: { rules: [RULE] } },

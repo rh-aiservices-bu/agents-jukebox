@@ -18,8 +18,9 @@ gateway credential admission, #212) · **amended 2026-11-30** (§ Amendment:
 the substitution host can be a console-owned proxy, #230) · **amended
 2026-12-01** (§ Amendment: the Responses translator, #125) ·
 **amended 2026-12-02** (§ Amendment: one correlated L4 approvability
-exception, #249) · verification
-remains open for 10.6/10.7 (#112, #113)
+exception, #249) · **amended 2026-12-03** (§ Amendment: gateway-global
+advisor settings, #112; the in-sandbox policy-advisor guide is never
+installed, #335) · 10.6/10.7 delivered (#112, #113)
 
 ## Context
 
@@ -259,6 +260,10 @@ Decision:
   refuses connections, and a denied egress drafts no chunk. Until #283
   resolves, the advisor path above is not exercisable and #112 / #249
   stay open.
+  **Superseded by § Amendment 2026-12-03:** on 0.1.11 `policy.local`
+  answers and proposals/drafts are held by `manual`; the guide files are
+  still absent (#335). Enablement is gateway-global settings written by
+  the install `settings` step, not a per-sandbox setting.
 - **In-cluster exposure is DNS-limited.** The supervisor policy DNS does
   not forward `*.svc` names upstream, so in-cluster service-CA TLS
   endpoints are unreachable even with a matching rule
@@ -875,3 +880,95 @@ Consequences: a real gateway draft is approvable, so #193's show/revoke
 gets its first real rows and #112 can build on this verdict; #112 must not
 add a second approvability check; a future gateway/source change to the
 draft builder or `parse_l7_config` needs a fresh live probe.
+
+## Amendment 2026-12-03 — gateway-global advisor settings; the guide files stay absent (#112, #335)
+
+Context: the 2026-11-02 bullet above ("0.1.6+ expectation") and its
+2026-11-29 correction were written against 0.1.5/0.1.10. On 0.1.11 the
+surface is real but partial: the W0.5 probe (2026-12-03, `aj-dev`,
+gateway 0.1.11, console 0.6.0, CLI 0.1.11, node kernel 5.14; raw output
+`.omp/reports/m21/probe-0111/`) found `policy.local` 200 in a
+**console-created** sandbox, a plain `POST /v1/proposals` landing a
+pending L4 chunk, denial drafts held by `manual`, and `protocol: tcp` /
+`tls: skip` refused 400 with no chunk. The guide files
+(`/etc/openshell/skills/…`, `/AGENTS.md`) never install — upstream #3698,
+read-only supervisor rootfs. The console service principal **is**
+authorized for the gateway-global write (`client.raw`, revision 8 → 9 →
+10, restored).
+
+Decision:
+
+- **Enablement is two gateway-global settings**, written through the
+  console facade's `UpdateConfig` (`global: true`; no workspace scope,
+  sandbox or policy): `agent_policy_proposals_enabled=true` and
+  `proposal_approval_mode=manual`. The `install.sh settings` step
+  converges them after `console` and before `profiles`/`verify`, reads
+  before writing, reads back, and exits 1 on residual drift; a second run
+  is `unchanged` with an equal `settingsRevision`.
+- **No other mechanism.** No chart `gatewayConfig` key, no
+  `AgentCreateRequest` settings field, no console UI/API toggle, no
+  other approval mode anywhere. Nothing writes a setting at sandbox
+  scope, so no sandbox can disable the advisor or change the mode.
+- **Approvability is unchanged.** #178's refusal and the 2026-12-02
+  amendment's single L4 `UNSPECIFIED` exception remain the only rules;
+  this amendment adds no second check.
+- **The Admin copy states the limitation**: proposals are drafted and
+  held for manual approval; the in-sandbox guide is not installed on
+  this gateway (#335).
+
+Consequences: the step targets 0.1.11, and nothing skips it automatically
+on a 0.1.5 rollback — the runbook excludes `settings` there because the
+step's behaviour on 0.1.5 is not proven (S11 recorded both setting keys
+as real on 0.1.5 while the in-sandbox surface was absent), and a failed
+RPC aborts the run via `set -e`; a `403` for the service principal would
+be a STOP (not observed on 0.1.11) with the owner-run CLI plus the
+read-only `ops settings --check` as the documented fallback; the guide
+limitation stays #335's, and the advisor's end-to-end approve/reject
+path is exercised by #112's live rows on top of #249's exception.
+
+## Amendment 2026-12-03 — the in-sandbox policy-advisor guide is never installed (#335, #283, S17)
+
+Context: the advisor's two halves were undifferentiated through 0.1.10
+(the 2026-10-22 amendment and its 2026-11-02/2026-11-29 corrections).
+0.1.11 fixes the broker/denial half (#295) and its 2026-12-02 re-probe
+separated the halves for the first time.
+
+Evidence (`aj-dev`, gateway 0.1.11 chart rev 6, CLI 0.1.11, node kernel
+5.14.0-570, 2026-12-02; `logs/spike-283/0111/` and
+`docs/project/spikes/S17-policy-advisor-0.1.10.md`):
+
+- `GET http://policy.local/v1/policy/current` answers 200 in a sandbox
+  created after the settings were enabled (#283; and in a
+  console-created agent sandbox, M21 W0.5, 2026-12-03).
+- Two out-of-policy hosts produced two pending L4 plain host:port draft
+  chunks with `enforcement: UNSPECIFIED`, held by
+  `proposal_approval_mode=manual`; the #249 exception makes that shape
+  approvable through the console.
+- The guide files (`/etc/openshell/skills/policy_advisor.md`,
+  `/etc/openshell/skills/policy-advisor/SKILL.md`, `/AGENTS.md`) are
+  absent both when the flag is already on at create and after a timed
+  `false → true` toggle (rev 7 → 8) whose supervisor log shows
+  `Setting changed … old:false new:true`, `agent-driven policy proposals
+  toggled`, then `WARN … Failed to install sandbox agent skill on
+  toggle-on`.
+
+Decision:
+
+- The API/draft half is supported and approvable; the guide half is
+  absent in every mode and no configuration closes it.
+- `skills::install_static_skills()` runs only on the toggle and writes
+  the supervisor process's own `/etc`
+  (`crates/openshell-supervisor/src/config_runtime.rs:1606`); the
+  supervisor Pod is `readOnlyRootFilesystem: true` and distroless.
+  Upstream `ai-openshell/openshell#3698` is closed `not_planned`.
+- The console does not duplicate the upstream guide text and does not
+  add a filesystem-policy or mount exception in M21. #112 ships the
+  enablement machinery and the manual-only guarantee without a
+  guide-presence row; a console-delivered guide would need its own issue
+  and a feasibility checkpoint.
+
+Consequences: operators must not expect `/etc/openshell/**` or
+`/AGENTS.md` in any sandbox; #335 and the deployment known-limit note
+carry the operator-facing statement, and #112 owns the Administration
+copy and the `overview.md` text. Closing the gap requires upstream work
+or a future console-delivery issue.

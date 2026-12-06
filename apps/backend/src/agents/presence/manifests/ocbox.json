@@ -1,7 +1,7 @@
 {
   "attribution": "Ported from herdrdev/herdr src/detect/manifests/opencode.toml (Apache-2.0), upstream version 2026.06.10.1",
-  "version": "2026.06.10.1",
-  "notes": "All three upstream rules port whole: their region is whole_recent, which ports to bottom_lines 25 (the capture-pane -S -25 slice is our recent screen). The contains matchers are case-insensitive (herdr lowercases both sides), so upstream's '△ Permission required' needles keep their exact glyphs while matching case-insensitively. interrupt_hint_working's (?i).*opencode.*esc … run is bounded .{0,512} each (security review r1: two unbounded .* in one pattern is quadratic on JS engines; a 20 KB line of 'opencode opencode …' no longer stalls the tick).",
+  "version": "2026.12.04.1",
+  "notes": "All three upstream rules port whole: their region is whole_recent, which ports to bottom_lines 25 (the capture-pane -S -25 slice is our recent screen). The contains matchers are case-insensitive (herdr lowercases both sides), so upstream's '△ Permission required' needles keep their exact glyphs while matching case-insensitively. interrupt_hint_working's (?i).*opencode.*esc … run is bounded .{0,512} each (security review r1: two unbounded .* in one pattern is quadratic on JS engines; a 20 KB line of 'opencode opencode …' no longer stalls the tick). Local rule idle_footer (#357 live row): OpenCode 1.19.3's idle footer `Build · <model> RHOAI MaaS` is the only steady idle marker (the TUI emits no OSC 7501); priority 50 sits below every working/blocked rule, so it answers only when no turn hint matches. The fixture is transcribed from the 2026-12-04 live console screenshot, not a raw tmux capture.",
   "rules": [
     {
       "id": "permission_required",
@@ -52,6 +52,14 @@
       "region": "bottom_lines",
       "bottomLines": 25,
       "match": { "regex": ["(■|⬝){4,}"] }
+    },
+    {
+      "id": "idle_footer",
+      "state": "idle",
+      "priority": 50,
+      "region": "bottom_lines",
+      "bottomLines": 5,
+      "match": { "contains": ["build", "rhoai maas"] }
     }
   ]
 }

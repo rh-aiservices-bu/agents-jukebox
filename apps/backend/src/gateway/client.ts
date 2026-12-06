@@ -15,6 +15,7 @@ import {
   type DetachSandboxProviderResponse,
   type GetDraftHistoryResponse,
   type GetDraftPolicyResponse,
+  type GetGatewayConfigResponse,
   NetworkAccessPreset,
   type NetworkEndpoint,
   NetworkEnforcementMode,
@@ -29,6 +30,8 @@ import {
   SandboxRestartPolicy,
   ServiceAuthorizationMode,
   type ServiceEndpointResponse,
+  type SettingValue,
+  type UpdateConfigResponse,
 } from '@ai-openshell/sdk/raw';
 
 // The numeric proto enum on the raw createSandbox path (drift §0.1): the
@@ -325,6 +328,24 @@ function mapSandboxSummary(sandbox: Sandbox): SandboxSummary {
     };
   }
   return summary;
+}
+
+/** #112 — `SettingValue` → the read projection. The oneof is nested under
+ *  `value` (probe P5); an absent/empty oneof is `unset`, `intValue` /
+ *  `bytesValue` is `other` (value dropped). No coercion, no logging, and
+ *  no value ever leaves the facade: the command prints key names only. */
+function mapGatewaySetting(raw: SettingValue): GatewaySettingView {
+  const oneof = raw.value;
+  if (oneof === undefined || oneof.case === undefined) {
+    return { kind: 'unset' };
+  }
+  if (oneof.case === 'boolValue') {
+    return { kind: 'bool', value: oneof.value === true };
+  }
+  if (oneof.case === 'stringValue') {
+    return { kind: 'string', value: typeof oneof.value === 'string' ? oneof.value : '' };
+  }
+  return { kind: 'other' };
 }
 
 /** #113/#321 — raw `ServiceEndpointResponse` (openshell_pb.d.ts:2744-2768)
@@ -988,6 +1009,32 @@ export interface DetachResult {
   receiptId: string | null;
 }
 
+/** #112 — the closed set of gateway-global setting keys the console reads
+ *  and writes. Deliberately an explicit union, not `string`: the facade
+ *  itself refuses an unrelated key, so a caller cannot turn the settings
+ *  read into an arbitrary gateway-settings reader. `ops/settings.ts` pins
+ *  its desired-value map to this union, so the two sides cannot drift. */
+export type GatewaySettingKey = 'agent_policy_proposals_enabled' | 'proposal_approval_mode';
+
+/** #112 — one gateway-global setting value the console may write. Only the
+ *  two desired advisor settings exist; the union is deliberately narrow so
+ *  no call site can invent an approval mode. If a future probe reports a
+ *  different oneof case for one of the two keys, extend THIS union — never
+ *  coerce. */
+export type GatewaySettingValue =
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'string'; value: string };
+
+/** #112 — the read projection. `unset` = a registered key whose
+ *  `SettingValue.value` oneof is empty (`sandbox_pb.d.ts:911-914`);
+ *  `other` = a case the console does not write (`intValue`/`bytesValue`),
+ *  value deliberately dropped. An absent key is omitted entirely (the
+ *  command treats it as drift). */
+export interface GatewaySettingView {
+  kind: 'unset' | 'bool' | 'string' | 'other';
+  value?: boolean | string;
+}
+
 export interface GatewayClient {
   // --- #87 (credential relay): provider instances ---------------------------
   /**
@@ -1061,6 +1108,33 @@ export interface GatewayClient {
     rules: readonly NetworkPolicyRule[],
   ): Promise<UpdateConfigResult>;
   deleteAndWait(sandboxName: string, timeoutMs: number, expectedSandboxId?: string): Promise<void>;
+  // --- #112 (gateway-global advisor settings) ----------------------------
+  /**
+   * Gateway-global settings read (`GetGatewayConfig`, empty request). Uses
+   * the PLATFORM family `client.raw.*` — P1 pinned it for the global
+   * settings (the workspace-scoped draft RPCs below use
+   * `client.sandbox.raw.*`). Filters the response map to `keys` (the
+   * closed `GatewaySettingKey` set): an ops command must never see an
+   * unrelated gateway setting. The RPC runs
+   * inside `fromConnect`; the response mapping runs OUTSIDE that try (a
+   * mapping defect is a console bug, not a gateway failure — the
+   * `getDraftPolicy` rationale). `settingsRevision` is a decimal string.
+   */
+  getGatewaySettings(keys: readonly GatewaySettingKey[]): Promise<{
+    settings: Record<string, GatewaySettingView>;
+    settingsRevision: string;
+  }>;
+  /**
+   * Gateway-global setting upsert, the same settings-only global shape as
+   * `openshell settings set --global`: `settingKey`, the nested
+   * `settingValue.value` oneof, `global: true`, a fresh UUID `requestId`;
+   * NO `workspaceScope`, `sandbox`, `policy`, `mergeOperations`,
+   * `deleteSetting` or `expectedResourceVersion`. No bump-once and no
+   * `markDeadlineUncertain`: the ops command is a converge loop, so a
+   * retry after an uncertain outcome is a fresh read/write, and nothing
+   * under `/api` classifies this call. NEVER called from a route.
+   */
+  setGatewaySetting(key: string, value: GatewaySettingValue): Promise<{ settingsRevision: string }>;
   // --- #80 (agent runtime) -------------------------------------------------
   /**
    * Raw createSandbox for an agent sandbox (D7 inline shape — no
@@ -1692,6 +1766,50 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
       } catch (err) {
         throw markDeadlineUncertain(fromConnect(err));
       }
+    },
+
+    /** #112 — see the interface member's doc. Raw platform call, read
+     *  deadline; mapping outside the `fromConnect` try. */
+    async getGatewaySettings(keys) {
+      let resp: GetGatewayConfigResponse;
+      try {
+        resp = await client.raw.getGatewayConfig({}, { timeoutMs: rpcTimeoutMs });
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      const settings: Record<string, GatewaySettingView> = {};
+      for (const key of keys) {
+        const raw = resp.settings[key];
+        if (raw !== undefined) {
+          settings[key] = mapGatewaySetting(raw);
+        }
+      }
+      return { settings, settingsRevision: resp.settingsRevision.toString() };
+    },
+
+    /** #112 — see the interface member's doc. The settings-only global
+     *  `updateConfig`; the revision mapping is outside the try. */
+    async setGatewaySetting(key, value) {
+      let resp: UpdateConfigResponse;
+      try {
+        resp = await client.raw.updateConfig(
+          {
+            settingKey: key,
+            settingValue: {
+              value:
+                value.kind === 'bool'
+                  ? { case: 'boolValue', value: value.value }
+                  : { case: 'stringValue', value: value.value },
+            },
+            global: true,
+            requestId: randomUUID(),
+          },
+          { timeoutMs: rpcTimeoutMs },
+        );
+      } catch (err) {
+        throw fromConnect(err);
+      }
+      return { settingsRevision: resp.settingsRevision.toString() };
     },
 
     /**

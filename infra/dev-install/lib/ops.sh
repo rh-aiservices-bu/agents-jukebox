@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# lib/ops.sh — the `profiles` step and the `status` check used by
-# `verify` (#118), plus the one-off `orphans` sweep (#176) and the
-# `credential-profiles` converge (#191; neither is ever called by
+# lib/ops.sh — the `profiles` and `settings` steps and the `status` check
+# used by `verify` (#118, #112), plus the one-off `orphans` sweep (#176)
+# and the `credential-profiles` converge (#191; neither is ever called by
 # `install.sh` or `verify`). Each shells out to the backend's own ops CLI
 # inside the console pod (`node apps/backend/dist/ops/cli.js
-# <profiles|status|orphans|credential-profiles>`, built in parallel by
-# #115's workflow) — this script never talks to the gateway directly and
-# never prints a profile body, config value or env (the CLI's own
-# contract; we only relay its stdout). #80 (ADR-014 amended): the
-# `templates` step is gone — every agent sandbox is created inline
+# <orphans|credential-profiles|settings|profiles|status>`, built in
+# parallel by #115's workflow) — this script never talks to the gateway
+# directly and never prints a profile body, config value or env (the
+# CLI's own contract; we only relay its stdout). #80 (ADR-014 amended):
+# the `templates` step is gone — every agent sandbox is created inline
 # (`agents/runtime.ts`), so there is nothing left to seed.
 
 ops_exec() {
@@ -38,10 +38,11 @@ ops_orphans() {
 # `status` diffs the same desired bundle `profiles` would converge to —
 # otherwise a converged install still fails `status` for want of its input.
 #
-# #230 — when MAAS_PROXY_ENABLED=true the substitution ALSO rewrites the
-# ccbox profile's endpoint to the proxy Route host with `path: /maas/v1/**`
-# (that profile only; the other four MaaS profiles keep `<MAAS_HOST>` and
-# `/v1/**`).
+# #230/#424 — when MAAS_PROXY_ENABLED=true the substitution ALSO rewrites
+# the ccbox and cxbox profiles' endpoints to the proxy Route host with
+# `path: /maas/v1/**` (those two; the other three inference profiles keep
+# `<MAAS_HOST>` and `/v1/**`). The cxbox shim prefers the proxy base for
+# codex's Responses path (#125).
 # Off: the bundle is byte-identical to the pre-#230 render.
 profile_bundle() {
   local repo f proxy_host='' proxy='false'
@@ -53,10 +54,23 @@ profile_bundle() {
   for f in "$repo"/infra/openshell/profiles/*.yaml; do
     yq -o=json "$f" | jq --arg h "$MAAS_HOST" --arg ph "$proxy_host" --argjson proxy "$proxy" '
       walk(if type == "string" then gsub("maas\\.invalid"; $h) else . end)
-      | if $proxy and .id == "m8-ccbox-claude-maas"
+      | if $proxy and (.id == "m8-ccbox-claude-maas" or .id == "m8-cxbox-codex-maas")
         then (.endpoints |= map(if .host == $h then (.host = $ph | .path = "/maas/v1/**") else . end))
         else . end'
   done | jq -s .
+}
+
+# #112 — converge the gateway-global policy-advisor settings
+# (`agent_policy_proposals_enabled=true`, `proposal_approval_mode=manual`)
+# through the console pod's service credential. Ids/counts/revision only;
+# residual drift exits 1. P1 (2026-12-03) proved the service principal may
+# perform the global write, so this step CONVERGES. The read-only fallback
+# for a deployment whose principal is refused is `settings --check` (no
+# write, exit 1 on drift), documented in deployment.md § 9 — deliberately
+# not wired here (ship exactly one branch).
+step_settings() {
+  log "==> step: settings"
+  ops_exec settings
 }
 
 step_profiles() {

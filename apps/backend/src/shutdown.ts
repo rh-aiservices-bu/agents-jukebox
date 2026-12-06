@@ -1,8 +1,9 @@
 // #180 — graceful shutdown: the SIGTERM/SIGINT handler factory and the
 // drain-bound env loader. On signal the process stops accepting requests
 // (Fastify `closing` + `return503OnClosing` → 503), closes live terminal
-// sockets with 1001 (the term preClose hook), stops the presence collector,
-// drains in-flight requests within the bounded grace, runs the Fastify
+// sockets with 1001 (the term preClose hook), stops the presence collector
+// and the #356 permission sweeper, drains in-flight requests within the
+// bounded grace, runs the Fastify
 // onClose hooks (DB pool `end()`, `wss.close()`) and exits 0 — an overrun
 // or an `app.close()` failure force-exits 1 (an in-flight agent DELETE cut
 // past the bound is outcome-uncertain; #179's per-agent lock/replay
@@ -13,6 +14,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import type { PresenceCollector } from './agents/presence/collector.js';
+import type { PermissionSweeper, RetentionSweeper } from './sessions/index.js';
 
 // --- loadShutdownConfig (SHUTDOWN_GRACE_MS) --------------------------------
 
@@ -47,6 +49,15 @@ export function loadShutdownConfig(env: Record<string, string | undefined>): Shu
 export function createShutdownHandler(deps: {
   app: Pick<FastifyInstance, 'close' | 'log'>;
   presenceCollector: Pick<PresenceCollector, 'stop'>;
+  // #356 — the permission timeout sweep stops before `app.close()`, like the
+  // presence collector. A cut in-flight tick's rows stay due; the decision
+  // CAS makes a retry idempotent (the presence residual's shape).
+  permissionSweeper: Pick<PermissionSweeper, 'stop'>;
+  // #362 — the content retention sweep stops before `app.close()` too. A cut
+  // in-flight tick leaves rows due; the dead session's advisory lock is
+  // released by the server and the next pod's tick repeats the idempotent
+  // delete.
+  retentionSweeper: Pick<RetentionSweeper, 'stop'>;
   graceMs: number;
   // The test hook — production leaves it unset (the real `process.exit`).
   exit?: (code: number) => void;
@@ -69,6 +80,8 @@ export function createShutdownHandler(deps: {
     // pool close — accepted residual: rows are idempotent upserts and the
     // next pod re-derives state from the taps.)
     deps.presenceCollector.stop();
+    deps.permissionSweeper.stop();
+    deps.retentionSweeper.stop();
     let drained = false;
     try {
       // `app.close()` sets `closing` (new requests → 503), runs the

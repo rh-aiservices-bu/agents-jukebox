@@ -1,0 +1,62 @@
+# images/cxbox/Containerfile — Codex CLI harness image (#398, M32).
+#
+# Built FROM the Jukebox harness base (#397) and adds only the Codex CLI,
+# its state dir and the state-dir manifest. What the image must provide is
+# docs/architecture/harness-image-contract.md, checked by
+# images/contract-check.sh (stage `harness`).
+#
+# The build context is the REPOSITORY ROOT, and both build arguments are
+# required — no default may hide a wrong base or a drifting version:
+#   docker build -f images/cxbox/Containerfile \
+#     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
+#     --build-arg HARNESS_VERSION=$(cat images/cxbox/version) .
+#
+# Integrity: the npm registry's own SRI (the lockfile-style integrity that
+# `npm install` verifies) is the provenance of the package; the exact
+# version is in the install spec. Codex has no runtime auto-update switch:
+# the exact npm version here and the image digest are the control. The
+# version guard after install is the backstop: a CLI that reports anything
+# but HARNESS_VERSION fails the build.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG HARNESS_VERSION
+RUN test -n "$HARNESS_VERSION"
+
+LABEL org.opencontainers.image.title="agents-jukebox cxbox" \
+      org.opencontainers.image.version="${HARNESS_VERSION}" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# NPM_CONFIG_PREFIX=/usr/local is inherited from the base, so the wrapper
+# lands under /usr/local/lib/node_modules/@openai and the bin at
+# /usr/local/bin/codex — the paths HARNESS_BINARIES and the provider
+# profiles name. `chmod -R` covers the aliased platform package in the
+# same scope. Under a build-only HOME codex may warn that it cannot create
+# PATH aliases; that warning is benign and does not affect the exit code.
+RUN set -e; \
+    npm install -g --no-audit --no-fund "@openai/codex@${HARNESS_VERSION}"; \
+    npm cache clean --force; \
+    rm -rf /root/.npm /root/.cache; \
+    chmod -R a+rX /usr/local/lib/node_modules/@openai; \
+    mkdir -p /tmp/build-home; \
+    out=$(HOME=/tmp/build-home codex --version 2>&1); \
+    printf '%s\n' "$out"; \
+    case "$out" in \
+      *"$HARNESS_VERSION"*) ;; \
+      *) echo "codex version mismatch" >&2; exit 1 ;; \
+    esac; \
+    rm -rf /tmp/build-home
+
+# Contract entry 3: the state dir 0777 and the exact manifest line. The
+# path equals HARNESS_STATE_DIRS.cxbox in packages/shared; the drift test
+# pins the contract table against it.
+RUN set -e; \
+    mkdir -p /sandbox/.codex; \
+    chmod 0777 /sandbox/.codex; \
+    printf '%s\n' /sandbox/.codex > /etc/codebox/sandbox-state-dirs; \
+    chmod 0644 /etc/codebox/sandbox-state-dirs
+
+# The harness key the contract check and the terminal bridge expect.
+ENV JUKEBOX_HARNESS=cxbox
+
+# No USER, WORKDIR or CMD: OpenShell runs the container as an arbitrary
+# non-root uid and the console starts the CLI in the mounted /sandbox/home.

@@ -1,7 +1,7 @@
 # MaaS host is substituted at install; see infra/dev-install/README.md
 id: m8-ompbox-omp-maas
 display_name: ompbox omp via RHOAI MaaS
-description: "omp CLI inside quay.io/guimou/ompbox calling the RHOAI MaaS OpenAI-compatible gateway — launch with AIAND_BASE_URL=https://maas.invalid/v1 (omp's aiand provider discovery)\
+description: "omp CLI inside the Jukebox ompbox image calling the RHOAI MaaS OpenAI-compatible gateway — launch with AIAND_BASE_URL=https://maas.invalid/v1 (omp's aiand provider discovery)\
   \ and AIAND_API_KEY as the provider env"
 category: inference
 inference_capable: true

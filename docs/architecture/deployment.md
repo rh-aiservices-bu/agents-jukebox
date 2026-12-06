@@ -32,6 +32,18 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
+Harness images: the five catalog rows start from `DEFAULT_HARNESS_CATALOG`
+(`apps/backend/src/config.ts`). All five harnesses are built and
+published by `.github/workflows/harness-images.yml` from `images/<key>/`
+to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
+contract check passes; ocbox additionally carries the session host from #352's
+digest-pinned image. The console consumes them through the full
+`tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
+seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
+through `PUT /api/admin/harnesses/:key`. See
+[`harness-image-contract.md`](harness-image-contract.md) and
+[`../../images/README.md`](../../images/README.md).
+
 Cluster-scoped, installed by the charts but not held in `$NS`:
 
 - the gateway chart's `ClusterRole`/`ClusterRoleBinding`
@@ -387,9 +399,9 @@ Requirements and consequences:
   before the proxy was enabled shows `needsReEntry` until it is re-entered,
   or converged with
   `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
-  provider `m8-ccbox-claude-maas`
+  providers `m8-ccbox-claude-maas` and `m8-cxbox-codex-maas`
   ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
-  remains the operator-created route; neither path is live-verified yet
+  remain the operator-created routes; neither path is live-verified yet
   (#295).
 - Read the route host back with
   `oc -n "$NS" get route agents-jukebox-maas-proxy -o jsonpath='{.spec.host}'`
@@ -626,12 +638,61 @@ replay semantics own the retry.
 | `consoleLimits.credentialMaxPerAgent` | `CREDENTIAL_MAX_PER_AGENT` | `20` | The per-agent credential cap: the counted insert answers `409 credential_limit_reached` (api.md § credential create) once an agent owns this many credentials. `0` = the cap is disabled — the ONLY knob here where 0 is valid. Accepted range 0–1000000 (integer, pattern `^(0&#124;[1-9][0-9]{0,6})$`); the backend fails loud at boot on anything else (a typoed value never silently disables the cap: the chart renders the raw string and the loader pattern-matches it). Nil-safe chart key: a release predating it renders nothing (backend default 20). |
 | `consoleLimits.termMaxSocketsPerAgent` | `TERM_MAX_SOCKETS_PER_AGENT` | `3` | The per-agent terminal websocket cap: the `/term` upgrade answers a raw `503 terminal_limit_reached` once this many live sockets exist on one agent. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
 | `consoleLimits.termMaxSocketsPerUser` | `TERM_MAX_SOCKETS_PER_USER` | `8` | The per-user terminal websocket cap across all of a caller's agents; members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still stops an admin on a single agent — ADR-011). Same fail-loud contract and nil-safe chart key as `termMaxSocketsPerAgent` (backend default 8). |
+| `consoleLimits.sessionMaxStreamsPerAgent` | `SESSION_MAX_STREAMS_PER_AGENT` | `3` | The per-agent session SSE stream cap (#355): admission happens before any header and answers `429 stream_limit_reached`. Accepted range: any positive integer — the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`). Nil-safe chart key: a release predating it renders nothing (backend default 3). |
+| `consoleLimits.sessionMaxStreamsPerUser` | `SESSION_MAX_STREAMS_PER_USER` | `8` | The per-user session SSE stream cap across all of a caller's agents (#355); members of `console.auth.adminGroup` are exempt from THIS bound only (the per-agent cap above still applies). Same fail-loud contract and nil-safe chart key as `sessionMaxStreamsPerAgent` (backend default 8). |
 
 The lifecycle/ticket rate limits (start/stop/recreate 10/min, ticket mint
 30/min) and the `/term` ticket TTL (30 s, purge on every mint plus the login
 sweep, no entry cap — the `term_tickets` table is bounded only by those
 sweeps) are compiled-in, NOT tunable here; the tickets themselves are
 database rows.
+
+### `sessions.permissionTimeoutSeconds` (#356)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.permissionTimeoutSeconds` | `SESSION_PERMISSION_TIMEOUT_S` | `300` | How long a pending session permission request may stay unanswered before the console's sweeper expires it (`expired` event + `deny` command + one `session.permission` audit line). Positive integer; the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`), and `values.schema.json` rejects `< 1` before render. Nil-safe chart key: a release predating it renders nothing and the compiled-in default (300) applies. Two consumers from the one loaded value: the console's row `expires_at` + sweep cadence (`clamp(timeout/4, 1 s, 30 s)`), and the sandbox's `JUKEBOX_PERMISSION_TIMEOUT_S` (#354's runtime composition) for the host's own backstop at **setting + 30 s**. Both sides deny; whichever fires first wins and the other is a no-op. Deploy-time only — no per-agent, per-session or per-request override. |
+
+### `sessions.retentionDays` (#362)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.retentionDays` | `SESSION_RETENTION_DAYS` | `90` | How long conversation content is kept after a session's last activity; `0` = keep everything (valid here, unlike the positive-only session values). Expiry deletes the session's `session_events`, `session_outbox` and `session_permission_requests` rows and sets `content_deleted_at` + `state = 'ended'` in one transaction per session, keeping the row and `next_seq` (never reset — a stale resume cursor must not reuse a seq) and clearing its title. The session then lists as ended with an empty history. The sweep runs ~60 s after boot and hourly, at most 20 batches of 500 ids per tick, one replica at a time via the `'ajrt'` advisory lock (a replica that cannot take it skips the tick); its log line carries counts only. Accepted range 0–3650, fail-loud at boot, schema rejects outside; nil-safe chart key (backend default 90). No new table, index or migration — `018`'s `sessions_retention_idx` serves the candidate scan (the query uses `COALESCE(last_event_at, created_at)`, so PostgreSQL may filter rows after the partial-index scan; that residual is bounded to one hourly batch scan per deployment). No per-agent or per-session knob. An administrator still sees metadata only (D1) with `title: ''` in the list; no admin content view exists. The agent's owner may delete a session row at any time (`DELETE /api/agents/:id/sessions/:sid`, `204`, one `session.delete` audit line with ids only). |
+
+The advisory lock holds one pool client for the tick, so the console's
+`DATABASE_POOL_MAX` must be at least 2 (default 10); the backend refuses to
+start when retention is enabled (any non-zero value) with a smaller pool, and
+`0` (keep everything) never locks a client. A session's event rows are deleted
+in bounded chunks per statement inside the one transaction, so an
+unusually long history cannot trip `DATABASE_STATEMENT_TIMEOUT_MS`; the
+cutoff is re-checked inside that transaction (a message accepted after the
+candidate selection keeps the content), and one session's failure is
+counted, its id excluded for the rest of the tick (retried next tick), never
+an aborted tick.
+
+### Session channel bound (#353)
+
+`SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's
+per-agent token bucket: `frameRate` inbound frames/s with a 2× burst, and a
+burst over it closes the channel with 4412. It is an environment value, not a
+chart key in M23 — a deployment that needs another bound sets it on the
+console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
+at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
+the 20 s ping and the two-miss termination are protocol constants, not values.
+
+### Session stream bounds (#355)
+
+The session event stream (`GET /api/agents/:id/sessions/:sid/stream`,
+api.md § Session API) is `no-store`, never compressed and never buffered;
+it writes one raw frame per event behind `reply.hijack()`. The heartbeat is
+the code constant `SESSION_STREAM_HEARTBEAT_MS = 15000` (a `: keep-alive`
+comment while idle) — deliberately NOT a chart knob in M23. The two
+`consoleLimits.sessionMaxStreams*` values above are the only stream knobs;
+the 1 MiB pending-frame bound and the 500-row backlog page are code
+constants (a slow consumer is disconnected and resumes from
+`Last-Event-ID`). Revocation and shutdown end a stream with the final
+`event: revoked` frame and FIN, so a draining pod never waits on a
+keep-alive SSE connection.
 
 ### `storageQuota.*` (#139)
 
@@ -788,6 +849,50 @@ Credentialed shared-provider hosts additionally need an inspected (L7)
 or explicitly uninspected rule at the gateway — see
 [§ Credentialed hosts and L4-only rules (#212)](#credentialed-hosts-and-l4-only-rules-212).
 
+The policy advisor's two settings are **not** chart values —
+`gatewayConfig` has no key for them and this step seeds neither. The
+gateway-global [`settings`](#9-gateway-settings--settings) step (§ 9)
+owns them once the console is up.
+
+### Policy advisor — in-sandbox guide files are not installed (#335, #283)
+
+**Status (2026-12-02, gateway 0.1.11):** the advisor's API half works;
+only the in-sandbox guide is missing, and no configuration closes it.
+
+- **Works:** `policy.local` resolves and `GET /v1/policy/current`
+  answers 200 inside a sandbox (a console-created agent sandbox too,
+  M21 W0.5 2026-12-03); a denied egress produces pending L4 plain
+  host:port draft chunks with `enforcement: UNSPECIFIED`, which
+  `proposal_approval_mode=manual` holds for review
+  ([ADR-012 § Amendment 2026-12-02](adrs/ADR-012-credential-relay-and-curated-exposure.md#amendment-2026-12-02--one-correlated-approvability-exception-an-l4-plain-hostport-draft-may-carry-enforcement-unspecified-249),
+  #249). Approving a **denial draft** in the console merges its rule and the
+  host becomes reachable after the supervisor poll; rejecting it leaves the
+  host denied.
+- **API proposals are advisory (upstream
+  [ai-openshell/openshell#6212](https://github.com/ai-openshell/openshell/issues/6212)).**
+  A proposal submitted through `POST http://policy.local/v1/proposals` lands
+  as a pending chunk, but it carries no requesting binary, so approving it
+  merges a rule with neither `binaries` nor `any_binary` and the host stays
+  denied. Denied egress (the denial-draft path above) is the effective way to
+  ask for a host until upstream fixes the chunk shape.
+- **Does not work:** `/etc/openshell/skills/policy_advisor.md`,
+  `/etc/openshell/skills/policy-advisor/SKILL.md` and `/AGENTS.md` are
+  absent both on create with `agent_policy_proposals_enabled=true` and
+  after a `false → true` toggle. Cause: `install_static_skills()` writes
+  the supervisor process's own read-only, distroless `/etc`
+  (`crates/openshell-supervisor/src/config_runtime.rs:1606`); upstream
+  [ai-openshell/openshell#3698](https://github.com/ai-openshell/openshell/issues/3698)
+  is closed `not_planned`.
+- **What to do instead:** point agents at
+  `http://policy.local/v1/policy/current` and the console's pending
+  network requests; do not expect a guide file. The install `settings`
+  step enables and pins the settings, and the Administration copy states
+  this limitation (#112, #335).
+
+[ADR-012 § Amendment 2026-12-03](adrs/ADR-012-credential-relay-and-curated-exposure.md#amendment-2026-12-03--the-in-sandbox-policy-advisor-guide-is-never-installed-335-283-s17)
+records the decision; [#335](https://github.com/rh-aiservices-bu/agents-jukebox/issues/335)
+tracks the limitation.
+
 ### Sandbox egress — known limit on 0.1.10 + kernel < 6.4 (#295)
 
 **Status (2026-12-01): fixed upstream in `v0.1.11`, probed PASS on this
@@ -860,7 +965,11 @@ network_policies:
     endpoints:
       - { host: example.com, port: 443, protocol: tcp }
     binaries:
+      # The real path matters: on images whose /bin is a symlink to usr/bin
+      # the binary identity is /usr/bin/bash, and a /bin/bash-only rule
+      # denies the allowed host (spike S18, #345).
       - { path: /bin/bash }
+      - { path: /usr/bin/bash }
 YAML
 openshell sandbox create --name egress-probe --policy /tmp/policy-allow-tcp.yaml \
   --no-auto-providers --no-tty --detach -- bash -c 'exec sleep infinity'
@@ -870,6 +979,12 @@ openshell sandbox exec --name egress-probe -- bash -lc \
 kubectl -n <release-ns> logs default--egress-probe --tail=40 | grep -i panicked
 openshell sandbox delete egress-probe
 ```
+
+Both bash paths are listed because on the 0.1.11 sandbox image the exec
+shell resolves to `/usr/bin/bash`; a policy naming only `/bin/bash`
+denies the allowed host (verified 2026-12-04: `example.com:443`
+`Permission denied` with `policy.local` connected; with both paths
+`CONNECTED` + `POLICY_LOCAL`, no panic).
 
 Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
 with the auxv panic means #295 is still live: stop, do not record the
@@ -1054,7 +1169,80 @@ recreating these objects is an admin cluster-scoped action (the
 cluster-admin grant in § Prerequisites); a namespace `admin` cannot do
 it.
 
-### 9. Providers (user-only, never scripted)
+### 9. Gateway settings — `settings`
+
+Converges the two gateway-global policy-advisor settings through the
+console pod's own ops CLI — the same service-credential path as
+`profiles`/`verify`; the recipe never talks to the gateway's SDK
+directly (invariant 4):
+
+| Key | Desired value | Scope |
+|---|---|---|
+| `agent_policy_proposals_enabled` | `true` | gateway-global |
+| `proposal_approval_mode` | `manual` | gateway-global |
+
+The step reads both keys (`GetGatewayConfig`), writes only the
+missing/drifted ones as a settings-only `UpdateConfig` with
+`global: true` (no workspace scope, no sandbox, no policy), and reads
+back. The enablement relies on gateway-global scope: a sandbox's
+effective settings resolve both keys from the global scope
+(`openshell settings get <sandbox>` printed both as `(global)` in the
+0.1.11 re-probe of #283, 2026-12-02), and the console writes only that
+scope — nothing in the repo writes either key at sandbox scope (no
+create spec, chart key, route or ops path). That absence, not a probed
+precedence rule, is what the console relies on; a future sandbox-scope
+writer would need its own probe before any resolution order is claimed.
+No other setting is written. There is no chart `gatewayConfig` key and no
+agent-create field for either value — this step is the only enablement
+path. The step runs after `console` (the command execs inside that
+Deployment as its service principal) and before `profiles`/`verify`.
+
+Output is key names, counts and the settings revision — never a value:
+
+```text
+settings: updated 2 (2/2 in sync) revision 8->10
+  updated: agent_policy_proposals_enabled
+  updated: proposal_approval_mode
+```
+
+A second run with nothing to do prints
+`settings: unchanged (2/2 in sync) revision 10` and issues no write; the
+revision is equal before and after (the ADR-014 twice test). Residual
+drift after a write prints `settings: drifted (N/2 in sync) revision <R>`
+and exits 1. The read-only mode never writes and exits 1 on drift:
+
+```text
+settings: in sync (2/2) revision 10
+settings: drifted (1/2 in sync) revision 10
+  drifted: proposal_approval_mode
+```
+
+The step requires OpenShell 0.1.11. Nothing skips it automatically: on
+a 0.1.5 rollback the runbook excludes `settings` from the run, because
+the step's behaviour on 0.1.5 is not proven — S11 recorded both setting
+keys as real on 0.1.5 while the in-sandbox surface was absent, so the
+step must not be described as failing loudly; a failed RPC would abort
+the run through `set -e` (see the sandbox-egress known-limit note in § 3
+for the section format). The in-sandbox **guide files** are a separate,
+still-open limitation (#335); this step does not install them and the
+copy in Administration says so.
+
+The console service principal is authorized for the gateway-global write
+on 0.1.11 (probed 2026-12-03, issue #112 P1: `settingsRevision` 8 → 9 →
+10). If a deployment answers `403`, do not broaden the service
+credential: run the owner command and switch the step to the read-only
+check.
+
+```sh
+openshell settings set --global --key agent_policy_proposals_enabled --value true --yes
+openshell settings set --global --key proposal_approval_mode --value manual --yes
+openshell settings get --global
+
+oc -n "$NS" exec -i deploy/agents-jukebox-console -c console -- \
+  node apps/backend/dist/ops/cli.js settings --check
+```
+
+### 10. Providers (user-only, never scripted)
 
 Provider credentials are never created, read or relayed by
 `install.sh` (invariant 3, ADR-012) — only a human, in their own shell,
@@ -1065,7 +1253,7 @@ provider and the five MaaS providers. Neither of the remaining steps
 runs straight through them and prints this pointer only at the very
 end, as a reminder.
 
-### 10. Provider profiles — `profiles`
+### 11. Provider profiles — `profiles`
 
 Converges the six platform provider profiles
 (`infra/openshell/profiles/*.yaml`, MaaS host substituted from
@@ -1074,7 +1262,7 @@ Converges the six platform provider profiles
 console pod holds the service credential (invariant 4). See
 [§ Re-seeding profiles](#re-seeding-profiles-after-an-image-bump).
 
-### 11. Verify — `verify`
+### 12. Verify — `verify`
 
 Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
@@ -1342,6 +1530,53 @@ its next create/recreate. A credential whose refresh failed stays on the
 agent's credential list with `needsReEntry: true` (see
 [`api.md`](api.md#get-apiagentsidcredentials)); the user repairs it with the
 section's Replace action (delete + create re-enters the value).
+
+### Credential env-var collision guard (#334)
+
+A relayed credential whose `envVar` the agent harness's platform provider
+already supplies can never attach: the gateway refuses the sandbox create
+with `credential env key '<NAME>' is provided by both provider ...`. The
+create therefore rejects it before any row, secret registration or
+provider write — `400 credential_env_var_conflict`, naming the variable
+and the conflicting platform provider. The env-key authority is the
+committed table `HARNESS_PLATFORM_ENV`
+(`packages/shared/src/harness-credentials.ts`), derived from
+`infra/openshell/profiles/*.yaml` and pinned by
+`profiles-consistency.test.ts`; the live profile that matches the
+configured provider name (`LAUNCH_PROVIDER_<HARNESS>`) contributes its
+declared env vars additively. The create performs one paginated
+platform-profile list before the row insert; an unreadable list fails
+closed (`502 credential_env_check_unavailable`, retry, nothing written),
+and an empty `LAUNCH_PROVIDER_<HARNESS>` disables both the check and the
+read (no platform provider is attached).
+
+Harness-consumed names (#394): the same guard has a second source that is
+harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in
+the same module. For ccbox it is `ANTHROPIC_API_KEY`, which Claude Code
+presents as `x-api-key` and which overrides the platform provider's bearer
+`ANTHROPIC_AUTH_TOKEN`; the create refuses it with the same `400
+credential_env_var_conflict` and a message naming the harness behaviour,
+under the same ordering (after the profile read, before any row, secret
+registration or provider write) and the same fail-closed read. It is
+deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
+before this guard is not auto-detected at runtime: its turn fails with the
+model provider's `403 ... Credential is not authorized for this request
+endpoint`, and the remedy is delete + recreate with a name the harness does
+not consume — there is no typed runtime path for that row. Shared
+providers remain #342.
+
+Residual: the console cannot read a live provider instance's credential
+env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
+platform provider created before a committed profile rename keeps
+injecting the old name (see
+`infra/dev-install/providers.md` § 4b). A collision that still reaches
+the sandbox create — that residual, or a pre-existing row — answers
+`502 credential_env_var_conflict` on start/recreate with a fixed
+delete-and-recreate remedy, never the opaque `agent_runtime_failed`; the
+gateway's own text stays in the request log. Re-create the platform
+provider (§ 4b) when it lags a profile rename, then delete and re-create
+the relayed credential with a different env-var name. Shared providers
+are out of this guard's scope (#342).
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
@@ -1666,7 +1901,7 @@ An OIDC-mode gateway rejects mTLS-only calls (see the keycloak doc
 ## Fresh-namespace walk-through
 
 Follow [`infra/dev-install/README.md`](../../infra/dev-install/README.md):
-`./infra/dev-install/install.sh all`, then the providers (step 9), then
+`./infra/dev-install/install.sh all`, then the providers (step 10), then
 its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,

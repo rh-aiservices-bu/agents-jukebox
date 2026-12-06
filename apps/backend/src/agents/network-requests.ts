@@ -55,7 +55,11 @@
 // `redact.paths` belt-and-braces in logging.ts + a sentinel test).
 import {
   AGENT_HOST_MAX_LENGTH,
+  type Harness,
+  type HarnessCatalogEntry,
   hasControlChar,
+  isChatCatalogDeclared,
+  isConsoleChannelHost,
   NETWORK_REQUEST_REASON_MAX_LENGTH,
   type NetworkApplyNote,
   type NetworkRequest,
@@ -79,6 +83,7 @@ import {
   AGENT_BUSY,
   type AgentErrorBody,
   agentError,
+  CONSOLE_HOST_RESERVED,
   callerFromRequest,
   INVALID_BODY,
   type LoadAgentForUser,
@@ -141,6 +146,12 @@ export interface NetworkRequestRouteDeps {
   // ALWAYS provides it whenever `sharedRegistry` is wired — `createApp`
   // derives it from that same store (review r1 H1).
   listSharedProviderHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #354 — the harness catalog row (chat declaration) and the console's
+  // public origin: the approval budget counts the platform rule, and an
+  // endpoint naming the console host is refused (endpoint exclusivity,
+  // S18). Optional like the rest of the block: absent = pre-#354 behavior.
+  getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
+  sessionChannel?: { publicOrigin: string };
 }
 
 export function deriveApplyNote(apply: {
@@ -388,7 +399,7 @@ export function registerNetworkRequestRoutes(
 ): void {
   const { store, loadAgentForUser, adminGroup, drafts, getCeiling, counts } = deps;
   // #92 — hoisted so both budget guards narrow it (the `drafts` pattern).
-  const { listSharedProviderHosts } = deps;
+  const { listSharedProviderHosts, getHarness, sessionChannel } = deps;
   // #175 — the same compiled-in default as the credential POST (#176) and
   // the agent DELETE/config PUT (#179); production wires
   // AGENT_LOCK_WAIT_TIMEOUT_MS through app.ts.
@@ -491,6 +502,18 @@ export function registerNetworkRequestRoutes(
       if (projectedChunk.unsupportedHosts.length > 0) {
         return reply.code(400).send(NETWORK_REQUEST_UNSUPPORTED_HOST);
       }
+      // #354 — endpoint exclusivity (S18): a chunk naming the console's own
+      // host is refused for EVERY caller (admins included), BEFORE the
+      // ceiling check and any gateway call; nothing is recorded (the same
+      // placement discipline as the unsupported-host refusal above).
+      if (
+        sessionChannel !== undefined &&
+        projectedChunk.endpoints.some((e) =>
+          isConsoleChannelHost(e.host, sessionChannel.publicOrigin),
+        )
+      ) {
+        return reply.code(400).send(CONSOLE_HOST_RESERVED);
+      }
       // Ceiling: keyed on the CALLER's admin flag, not the projected
       // relationship role — decideAgentAccess projects owner first, so an
       // admin who owns the agent is `role: 'owner'` and a `role !==
@@ -528,6 +551,18 @@ export function registerNetworkRequestRoutes(
           .code(400)
           .send(NETWORK_REQUEST_UNAPPROVED_FIELD(projectedChunk.unapprovableFields));
       }
+      // #354 — the budget projection counts the platform rule too. One read
+      // for both guard calls (the pre-decision check and the pre-record
+      // re-check must see the same chat declaration).
+      const harnessRow =
+        getHarness === undefined ? undefined : await getHarness(lookup.agent.harness);
+      const sessionPolicy =
+        sessionChannel === undefined
+          ? undefined
+          : {
+              publicOrigin: sessionChannel.publicOrigin,
+              chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
+            };
       // #175 — the approval budget is check-then-act across the gateway
       // RPC: two concurrent approvals of distinct chunks could both pass
       // the pre-decision guard below and both record past MAX_RULES (512),
@@ -586,6 +621,8 @@ export function registerNetworkRequestRoutes(
                   listSharedProviderHosts === undefined
                     ? []
                     : await listSharedProviderHosts(lookup.agent.id),
+                // #354 — a chat-declared harness's platform rule counts.
+                sessionChannel: sessionPolicy,
               })
             ) {
               return reply.code(409).send(NETWORK_REQUEST_RULE_BUDGET_EXCEEDED);
@@ -644,6 +681,8 @@ export function registerNetworkRequestRoutes(
                     listSharedProviderHosts === undefined
                       ? []
                       : await listSharedProviderHosts(lookup.agent.id),
+                  // #354 — the platform rule counts here too.
+                  sessionChannel: sessionPolicy,
                 })
               ) {
                 req.log.error(
@@ -677,10 +716,13 @@ export function registerNetworkRequestRoutes(
             }
             // Response computed locally — remaining chunks (fetched set minus
             // the decided one), no second RPC. `decided` carries the decided
-            // chunk as it read at decide time (an admin's approval of a
-            // ceiling-blocked host succeeds and merges the rule live — the note
-            // above says so; the decided row is gone from `requests`, so it
-            // cannot be inferred).
+            // chunk as it read at decide time — the chunk's `origin` included,
+            // so the UI can distinguish a live denial approval from an
+            // advisory one — and an admin's approval of a ceiling-blocked
+            // `denial` host succeeds and merges the rule live (the note above
+            // says so; the decided row is gone from `requests`, so it cannot
+            // be inferred); an `advisor` approval is recorded and does not
+            // open the host.
             const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
             const projected = projectRequests(remaining, ceiling);
             const response: NetworkRequestDecisionResponse = {
@@ -695,6 +737,7 @@ export function registerNetworkRequestRoutes(
                 ruleName: projectedChunk.ruleName,
                 blockedByPolicy: projectedChunk.blockedByPolicy,
                 blockedHosts: projectedChunk.blockedHosts,
+                origin: projectedChunk.origin,
               },
             };
             counts.invalidate(lookup.agent.id);
@@ -771,8 +814,10 @@ export function registerNetworkRequestRoutes(
         return reply.code(502).send(NETWORK_REQUESTS_UNAVAILABLE);
       }
       // Reject writes nothing (no row, no config bump). `decided` carries
-      // the decided chunk as it read at decide time — the decided row is
-      // gone from `requests`, so it cannot be inferred.
+      // the decided chunk as it read at decide time, the chunk's `origin`
+      // included, so the UI can distinguish a live denial approval from an
+      // advisory one — the decided row is gone from `requests`, so it cannot
+      // be inferred.
       const remaining = policy.chunks.filter((c) => c.chunkId !== req.params.chunkId);
       const projected = projectRequests(remaining, ceiling);
       const response: NetworkRequestDecisionResponse = {
@@ -787,6 +832,7 @@ export function registerNetworkRequestRoutes(
           ruleName: projectedChunk.ruleName,
           blockedByPolicy: projectedChunk.blockedByPolicy,
           blockedHosts: projectedChunk.blockedHosts,
+          origin: projectedChunk.origin,
         },
       };
       counts.invalidate(lookup.agent.id);

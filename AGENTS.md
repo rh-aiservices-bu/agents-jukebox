@@ -13,9 +13,12 @@ task needs, don't guess.
 | [`docs/project/status.md`](docs/project/status.md) | Where we are right now — read first every session |
 | [`docs/project/overall-plan.md`](docs/project/overall-plan.md) | What we build, in what order; the user decisions that shape each phase (Phase 3 is closed; what follows is in status.md) |
 | [`docs/project/plans/phase-3.md`](docs/project/plans/phase-3.md) | Phase 3 history: the M6–M11 plan, one item per GitHub issue, plus the M10.5 hardening milestone and M12 — Phase 3 closed 2026-11-21 (M11 released 0.4.0) |
+| [`docs/architecture/target-architecture.md`](docs/architecture/target-architecture.md) | Where the system is going — the north star (proposed 2026-12-03): session layer, chat, offerings, declarative lifecycle. Direction, not shipped behaviour: build nothing from it without a planned item |
+| [`docs/project/plans/phase-5.md`](docs/project/plans/phase-5.md) | Phase 5 plan, M22–M33 — revised with the owner on 2026-12-03 (decisions recorded), mirrored to GitHub (milestones and issues); pipelines agreed per milestone |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`docs/architecture/harness-image-contract.md`](docs/architecture/harness-image-contract.md) | What a harness image must guarantee the console and terminal bridge; read before changing `images/` or a harness pin |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
@@ -36,13 +39,13 @@ task needs, don't guess.
    upgrade, requires the Keycloak session; backend to gateway uses the
    service credential.
 5. One catalog entry per harness key, always digest-pinned
-   (`<registry>/<repo>:<tag>@sha256:<digest>`, e.g.
-   `quay.io/guimou/ccbox:2.1.303-1@sha256:<digest>`); never bundle
-   harnesses into one image. Two keys may share an image; the registry
-   is an administrator's choice — the shipped defaults come from
-   `quay.io/guimou/<box>` (all five are built from the `guimou/ccbox`
-   GitHub repo for now). A catalog image change is security-sensitive:
-   it is audited (#194) and never shipped unpinned.
+   (`<registry>/<repo>:<tag>@sha256:<digest>`); never bundle harnesses
+   into one image. Two keys may share an image; the registry is an
+   administrator's choice. All five shipped defaults are built in this
+   repository (`images/<key>`, published to
+   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox also
+   carries the session host (#357). A catalog image change is
+   security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected
    ConfigMap/Secret mounts for sandboxes — do not add them. This invariant
@@ -55,6 +58,11 @@ task needs, don't guess.
 7. Never push directly to `main` or `dev`; everything goes through PRs.
 8. Authorization is enforced in the backend for every agent operation
    (owner, shared-with, admin). The UI is never the only gate (ADR-011).
+9. Nothing from a conversation — message text, tool input/output, file
+   names or content, first-task text — appears in a log line, an audit
+   line or the database outside the session event tables. Ids, event
+   types, sizes, `seq` and the audit actor are allowed. ADR-016 records
+   the owner's 2026-12-03 acceptance of D8, without exception.
 
 ## Instructions
 
@@ -87,9 +95,23 @@ task needs, don't guess.
 - Documentation is the project's memory: update
   `docs/architecture/`, `docs/project/status.md`, `lessons.md` and ADRs
   whenever behavior or design changes; remove obsolete docs.
-- Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`) hold
+- Per-area `AGENTS.md` files (`apps/frontend/`, `apps/backend/`,
+  `apps/session-host/`) hold
   only that area's specifics; keep this file lean — derivable content
   moves to docs.
+- **Model routing is never named in this repository.** Skills, agent
+  definitions, briefs and docs refer to role aliases only (`default`,
+  `smol`, `task`, `plan`, `slow`); which model serves a role is the launch
+  profile's business, outside the repo
+  ([`docs/development/agent-profile.md`](docs/development/agent-profile.md)
+  § Models). Never add `modelRoles`, a model id or a provider name to
+  `.omp/`; `bash scripts/harness/profile-agnostic.test.sh` fails if one
+  appears.
+- **Turborepo:** before changing `turbo.json` or a turbo command, read the
+  docs bundled with the installed version (`node -p
+  "require.resolve('turbo/package.json')"` from a workspace that depends on
+  it, then its `docs/`), not memory. The block `turbo` appends to this file
+  is switched off (`"agentGuidance": false`).
 - **Parallel sessions:** sessions sharing this checkout coordinate through
   `/workspace/logs/session-bus/` — **absolute paths only**, since a
   worktree's own `logs/` is a different directory. Read
@@ -98,16 +120,3 @@ task needs, don't guess.
   shared test database, live-cluster lock, message bus, merge claim. The
   CPU-lock line is restated in every subagent brief. Never merge to `dev`
   without the owner.
-
-<!-- markdownlint-disable MD025 -- turbo-managed block below, re-added automatically -->
-
-<!-- BEGIN:turborepo-agent-rules -->
-
-# This is NOT the Turborepo you know
-
-Turborepo configuration, task behavior, and CLI commands can vary between installed versions and may differ from your training data. Resolve the `turbo` package from this file's directory or relevant workspace; in monorepos, it may not be visible from the repository root. For example, run `node -p "require.resolve('turbo/package.json')"` from a workspace that depends on `turbo`.
-
-Read `docs/README.md` inside that installed package first, then read the relevant pages from its `docs/` directory before changing Turborepo configuration or commands. Heed deprecation notices. These bundled docs match the installed package version and are available without network access.
-
-This block is written and re-added by `turbo` before repository-scoped commands when an AI agent is detected. In the Turborepo source repository, its template is defined in `crates/turborepo-cli/src/cli/agent_guidance.rs`. Removing the managed block while updates are enabled means a later qualifying invocation will add it again. Set `"agentGuidance": false` in the root `turbo.json` or `turbo.jsonc` to opt out; this does not remove an existing block. Keep the block committed with your work to avoid an uncommitted change on the next agent invocation.
-<!-- END:turborepo-agent-rules -->

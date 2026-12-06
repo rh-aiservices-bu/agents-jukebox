@@ -11,9 +11,11 @@
 import {
   type CreateHarnessRequest,
   HARNESS_DISPLAY_NAME_MAX_LENGTH,
+  HARNESS_INTERFACES,
   HARNESS_NAMES,
   type Harness,
   type HarnessCatalogEntry,
+  type HarnessInterface,
 } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -51,6 +53,7 @@ import {
   HARNESS_VOLUME_SIZE_INVALID,
   parseHarnessDefaultCommand,
   parseHarnessProfileTemplateText,
+  parseHarnessSessionCommand,
   validateHarnessCpu,
   validateHarnessDigest,
   validateHarnessDisplayName,
@@ -66,6 +69,13 @@ import {
 export type HarnessEditModalTarget =
   | { kind: 'edit'; entry: HarnessCatalogEntry }
   | { kind: 'create'; keys: readonly Harness[] }; // the missing keys, never empty
+
+// #354 — the three interface values, in the shared order.
+const INTERFACE_LABELS: Record<HarnessInterface, string> = {
+  chat: 'Chat',
+  terminal: 'Terminal',
+  web: 'Web',
+};
 
 export interface HarnessEditModalProps {
   target: HarnessEditModalTarget;
@@ -91,6 +101,13 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
   const [tag, setTag] = useState(entry?.tag ?? '');
   const [digest, setDigest] = useState(entry?.digest ?? '');
   const [defaultCommand, setDefaultCommand] = useState(entry?.defaultCommand.join(', ') ?? '');
+  // #354 — the session-layer declaration; create defaults mirror the SQL
+  // defaults (`['terminal']`, `[]`, false).
+  const [interfaces, setInterfaces] = useState<HarnessInterface[]>(
+    entry?.interfaces ?? ['terminal'],
+  );
+  const [sessionCommand, setSessionCommand] = useState(entry?.sessionCommand.join(', ') ?? '');
+  const [sessionResume, setSessionResume] = useState(entry?.sessionResume ?? false);
   const [cpu, setCpu] = useState(entry?.cpu ?? '');
   const [memory, setMemory] = useState(entry?.memory ?? '');
   const [volumeSize, setVolumeSize] = useState(entry?.volumeSize ?? '');
@@ -111,8 +128,18 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
     setErrors((prev) => ({ ...prev, [key]: undefined, form: undefined }));
   };
 
+  const toggleInterface = (iface: HarnessInterface, checked: boolean): void => {
+    setInterfaces((prev) =>
+      checked ? (prev.includes(iface) ? prev : [...prev, iface]) : prev.filter((i) => i !== iface),
+    );
+    clearError('interfaces');
+    // A chat toggle changes whether the command is required.
+    clearError('sessionCommand');
+  };
+
   const submit = async (): Promise<void> => {
     const command = parseHarnessDefaultCommand(defaultCommand);
+    const session = parseHarnessSessionCommand(sessionCommand, interfaces);
     const template = parseHarnessProfileTemplateText(profileTemplate);
     const pinMatch = validateHarnessPinMatch(image, tag, digest);
     const next: HarnessFormErrors = {
@@ -126,6 +153,7 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
       exposedPort: validateHarnessExposedPort(exposedPort),
       serviceName: validateHarnessServiceName(serviceName, exposedPort),
       defaultCommand: command.error,
+      sessionCommand: session.error,
       profileTemplate: template.ok ? undefined : template.error,
     };
     if (Object.values(next).some((value) => value !== undefined)) {
@@ -148,6 +176,9 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
       tag: tag.trim() === '' ? null : tag,
       digest: digest.trim() === '' ? null : digest,
       defaultCommand: command.entries,
+      interfaces,
+      sessionCommand: session.entries,
+      sessionResume,
       cpu,
       memory,
       volumeSize: volumeSize === '' ? null : volumeSize,
@@ -374,6 +405,70 @@ export function HarnessEditModal({ target, onClose, onSaved }: HarnessEditModalP
                 >
                   {errors.defaultCommand ??
                     "Comma-separated bare lowercase CLI words; empty runs the harness CLI with its own default. Applies to the agent's next fresh terminal session (Stop/Start or a new sandbox); an open terminal keeps the command it is running."}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Interfaces" fieldId="harness-edit-interfaces-chat">
+            {HARNESS_INTERFACES.map((iface) => (
+              <Checkbox
+                key={iface}
+                id={`harness-edit-interfaces-${iface}`}
+                label={INTERFACE_LABELS[iface]}
+                isChecked={interfaces.includes(iface)}
+                onChange={(_e, checked) => toggleInterface(iface, checked)}
+              />
+            ))}
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="harness-edit-interfaces-helper"
+                  variant={errors.interfaces ? 'error' : undefined}
+                >
+                  {errors.interfaces ??
+                    'How the harness can be used. Chat needs a session command below; Web is accepted and unused in this release.'}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Session command" fieldId="harness-edit-session-command">
+            <TextInput
+              id="harness-edit-session-command"
+              value={sessionCommand}
+              aria-describedby="harness-edit-session-command-helper"
+              validated={errors.sessionCommand ? 'error' : 'default'}
+              onChange={(_e, v) => {
+                setSessionCommand(v);
+                clearError('sessionCommand');
+              }}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="harness-edit-session-command-helper"
+                  variant={errors.sessionCommand ? 'error' : undefined}
+                >
+                  {errors.sessionCommand ??
+                    'Comma-separated argv tokens the session host runs (a word or a flag such as --model / --flag=value). Required for Chat; at most 8 tokens of 64 bytes each. Applies to the next recreate.'}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Session resume" fieldId="harness-edit-session-resume">
+            <Checkbox
+              id="harness-edit-session-resume"
+              label="The session host can resume a harness session"
+              isChecked={sessionResume}
+              onChange={(_e, checked) => {
+                setSessionResume(checked);
+                clearError('sessionResume');
+              }}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem id="harness-edit-session-resume-helper">
+                  Records that the harness supports reloading a session (session/load). Applies to
+                  the next recreate.
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>

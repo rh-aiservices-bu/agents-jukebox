@@ -11,7 +11,13 @@ import type {
   Harness,
   HarnessCatalogEntry,
 } from '@agents-jukebox/shared';
-import { agentSandboxName, HARNESS_BINARIES, parseImagePin } from '@agents-jukebox/shared';
+import {
+  agentSandboxName,
+  HARNESS_BINARIES,
+  HARNESS_NAMES,
+  parseImagePin,
+  SESSION_ENV_NAMES,
+} from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it, type Mock, vi } from 'vitest';
 import { loadAgentLockConfig, withAgentLock } from '../agents/agent-lock.js';
@@ -40,6 +46,7 @@ import {
 } from '../gateway/client.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
+import type { ChannelKeyStore } from '../sessions/index.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const SANDBOX_NAME = agentSandboxName(AGENT_ID);
@@ -65,7 +72,7 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
 
 function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
   const entry: HarnessRuntimeConfig = {
-    image: `quay.io/guimou/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
+    image: `quay.io/example/ccbox:2.1.303-1@sha256:${'a'.repeat(64)}`,
     cpu: '2',
     memory: '4Gi',
   };
@@ -73,8 +80,12 @@ function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
 }
 
 /** #90 — a catalog row shaped like the boot seed's (pin metadata parsed from
- *  the compiled fixture, every nullable column unset). */
-function makeCatalogRow(harness: Harness): HarnessCatalogEntry {
+ *  the compiled fixture, every nullable column unset). `over` extends the
+ *  row for the #354 session tests (chat declaration). */
+function makeCatalogRow(
+  harness: Harness,
+  over: Partial<HarnessCatalogEntry> = {},
+): HarnessCatalogEntry {
   const seeded = harnessCatalogFixture()[harness];
   const pin = parseImagePin(seeded.image);
   return {
@@ -91,8 +102,12 @@ function makeCatalogRow(harness: Harness): HarnessCatalogEntry {
     profileTemplate: null,
     exposedPort: null,
     serviceName: null,
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
+    ...over,
   };
 }
 
@@ -269,6 +284,55 @@ describe('composeAgentEnvironment', () => {
       HOME: '/sandbox/home',
     });
   });
+
+  // #354 — byte identity when the session input is absent: for every
+  // harness, the composed environment is exactly today's shape and carries
+  // no `JUKEBOX_*` key. Pinned as a literal (not compared against the same
+  // post-change call with an explicit `undefined`, which is the same path).
+  it.each(HARNESS_NAMES)('off: %s adds no JUKEBOX_* key without a session input', (harness) => {
+    const env = composeAgentEnvironment(harness, { FOO: 'bar' }, { EXTRA: 'e' });
+    expect(Object.keys(env).filter((key) => key.startsWith('JUKEBOX_'))).toEqual([]);
+    expect(env).toEqual({ FOO: 'bar', EXTRA: 'e', HOME: '/sandbox/home' });
+  });
+
+  // #354 — on: exactly the four non-secret session keys, the command as a
+  // JSON argv array, and no token key.
+  it('on: adds exactly the four SESSION_ENV_NAMES keys with the composed values', () => {
+    const env = composeAgentEnvironment('ocbox', { FOO: 'bar' }, {}, undefined, {
+      agentId: AGENT_ID,
+      channelUrl: `wss://console.test/agent-channel/${AGENT_ID}`,
+      sessionCommand: ['opencode', 'acp'],
+      permissionTimeoutS: 300,
+    });
+    expect(
+      Object.keys(env)
+        .filter((key) => key.startsWith('JUKEBOX_'))
+        .sort(),
+    ).toEqual(Object.values(SESSION_ENV_NAMES).sort());
+    expect(env[SESSION_ENV_NAMES.channelUrl]).toBe(`wss://console.test/agent-channel/${AGENT_ID}`);
+    expect(env[SESSION_ENV_NAMES.agentId]).toBe(AGENT_ID);
+    expect(JSON.parse(env[SESSION_ENV_NAMES.sessionCommand] ?? '')).toEqual(['opencode', 'acp']);
+    expect(env[SESSION_ENV_NAMES.permissionTimeout]).toBe('300');
+    expect(Object.hasOwn(env, 'JUKEBOX_CHANNEL_TOKEN')).toBe(false);
+    expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it('on: overwrites a shared-env session key (the composer is authoritative)', () => {
+    const env = composeAgentEnvironment(
+      'ocbox',
+      { JUKEBOX_CHANNEL_URL: 'wss://evil.example/x' },
+      {},
+      undefined,
+      {
+        agentId: AGENT_ID,
+        channelUrl: `wss://console.test/agent-channel/${AGENT_ID}`,
+        sessionCommand: ['opencode', 'acp'],
+        permissionTimeoutS: 90,
+      },
+    );
+    expect(env[SESSION_ENV_NAMES.channelUrl]).toBe(`wss://console.test/agent-channel/${AGENT_ID}`);
+    expect(env[SESSION_ENV_NAMES.permissionTimeout]).toBe('90');
+  });
 });
 
 describe('composeAgentCreateRequest', () => {
@@ -323,6 +387,45 @@ describe('composeAgentCreateRequest', () => {
     });
     expect(req.spec.providers).toEqual([]);
   });
+
+  // #354 — byte identity: the exact same array reference, same order/dupes.
+  it('off: providers is the input array itself and command stays []', () => {
+    const providers = ['m8-ocbox-opencode-maas', 'dup', 'dup'];
+    const req = composeAgentCreateRequest({
+      agent: makeAgent({ harness: 'ocbox' }),
+      workspace: 'default',
+      runtime: harnessCatalogFixture().ocbox,
+      environment: {},
+      providers,
+      networkPolicy: [],
+      requestId: 'req-1',
+    });
+    expect(req.spec.providers).toBe(providers);
+    expect(req.spec.command).toEqual([]);
+  });
+
+  // #354 — on: the channel provider is appended once (deduped) and the
+  // session command never becomes the sandbox command.
+  it('on: appends the channel provider exactly once and keeps command []', () => {
+    const req = composeAgentCreateRequest({
+      agent: makeAgent({ harness: 'ocbox' }),
+      workspace: 'default',
+      runtime: harnessCatalogFixture().ocbox,
+      environment: {},
+      providers: ['m8-ocbox-opencode-maas', `aj-channel-${AGENT_ID}`],
+      networkPolicy: [],
+      requestId: 'req-1',
+      session: {
+        agentId: AGENT_ID,
+        channelUrl: `wss://console.test/agent-channel/${AGENT_ID}`,
+        sessionCommand: ['opencode', 'acp'],
+        permissionTimeoutS: 300,
+        providerName: `aj-channel-${AGENT_ID}`,
+      },
+    });
+    expect(req.spec.providers).toEqual(['m8-ocbox-opencode-maas', `aj-channel-${AGENT_ID}`]);
+    expect(req.spec.command).toEqual([]);
+  });
 });
 
 function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntimeGateway {
@@ -341,6 +444,20 @@ function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntime
       settingsRevision: 'r',
       deleted: false,
     })),
+    listPlatformProfiles: vi.fn(async () => []),
+    importPlatformProfiles: vi.fn(async () => ({
+      diagnostics: [],
+      profiles: [],
+      imported: true,
+    })),
+    updatePlatformProfile: vi.fn(async () => ({ diagnostics: [], updated: true })),
+    createProvider: vi.fn(async () => {}),
+    deleteProvider: vi.fn(async () => {}),
+    deleteProviderProfile: vi.fn(async () => {}),
+    // #354 — the session-host start's one bounded exec.
+    execStream: vi.fn(async function* () {
+      yield { type: 'exit' as const, exitCode: 0 };
+    }),
     ...overrides,
   };
 }
@@ -393,6 +510,13 @@ function makeRuntimeDeps(opts?: {
   warn?: (message: string) => void;
   // #113 — the exposure instance seam (index.ts's one shared object).
   appExposure?: { ensure: Mock; forget: Mock };
+  // #353/#354 — the session channel wiring. Absent = pre-#354 (no
+  // provider, no session env, no host start).
+  channel?: {
+    keyStore: ChannelKeyStore;
+    publicOrigin: string;
+    permissionTimeoutS?: number;
+  };
 }) {
   const gateway = makeGateway(opts?.gateway);
   const bumpGeneration =
@@ -468,6 +592,7 @@ function makeRuntimeDeps(opts?: {
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
     ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
     ...(opts?.appExposure !== undefined ? { appExposure: opts.appExposure } : {}),
+    ...(opts?.channel !== undefined ? { channel: opts.channel } : {}),
   });
   // #179 — record the agent each locked public method receives so the
   // default getAgentWithShares re-read mirrors the caller's row (the
@@ -516,6 +641,40 @@ function gatewayCall(gateway: AgentRuntimeGateway): AgentCreateRequest {
   const calls = (gateway.createAgentSandbox as ReturnType<typeof vi.fn>).mock.calls;
   return calls[0]?.[0] as AgentCreateRequest;
 }
+
+// #354 — the fixed literal the runtime execs (pinned here, so a command-line
+// change that would interpolate catalog/agent data fails the test).
+const SESSION_HOST_START_SCRIPT =
+  'mkdir -p "$HOME/.jukebox/session-host"; ' +
+  'tmux -L jukebox-session-host has-session -t host 2>/dev/null || ' +
+  'tmux -L jukebox-session-host new-session -d -s host -- /usr/local/bin/jukebox-session-host ' +
+  '>>"$HOME/.jukebox/session-host/tmux.log" 2>&1';
+
+/** #353/#354 — a key store with the agent's current-generation row, so
+ *  `ensureChannelCredential` takes the existing-row branch (zero gateway
+ *  calls). */
+function makeChannelKeyStore(): ChannelKeyStore {
+  return {
+    async get(agentId: string) {
+      return {
+        agentId,
+        keySha256: 'x',
+        generation: 1,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      };
+    },
+    async upsert() {
+      throw new Error('the existing-row branch must not upsert');
+    },
+  };
+}
+
+const CHAT_ROW_OVERRIDE = {
+  interfaces: ['terminal', 'chat'] as HarnessCatalogEntry['interfaces'],
+  sessionCommand: ['opencode', 'acp'],
+  sessionResume: true,
+};
 
 describe('start', () => {
   it('absent sandbox -> createAgentSandbox once, no volumes call (R4)', async () => {
@@ -938,6 +1097,157 @@ describe('start', () => {
       }),
     });
     await expect(runtime.start(makeAgent())).rejects.toThrow('db down');
+  });
+
+  // #354 — a chat-declared harness composes the channel provider and the
+  // four env values, then runs ONE fixed-literal host start.
+  it('create on a chat row composes the channel provider/env and execs the fixed host start', async () => {
+    let calls = 0;
+    const { runtime, gateway } = makeRuntimeDeps({
+      channel: {
+        keyStore: makeChannelKeyStore(),
+        publicOrigin: 'https://console.test',
+        permissionTimeoutS: 300,
+      },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new SdkError('not_found', 'no sandbox');
+          }
+          // The helper's readiness poll sees ready immediately (no 30 s wait).
+          return sandbox({ phase: 'ready' });
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers.filter((p) => p === `aj-channel-${AGENT_ID}`)).toHaveLength(1);
+    const env = req.spec.environment;
+    for (const key of Object.values(SESSION_ENV_NAMES)) {
+      expect(Object.hasOwn(env, key)).toBe(true);
+    }
+    expect(env[SESSION_ENV_NAMES.channelUrl]).toBe(`wss://console.test/agent-channel/${AGENT_ID}`);
+    expect(env[SESSION_ENV_NAMES.agentId]).toBe(AGENT_ID);
+    expect(JSON.parse(env[SESSION_ENV_NAMES.sessionCommand] ?? '')).toEqual(['opencode', 'acp']);
+    expect(env[SESSION_ENV_NAMES.permissionTimeout]).toBe('300');
+    expect(Object.hasOwn(env, 'JUKEBOX_CHANNEL_TOKEN')).toBe(false);
+    // The platform console-channel rule rides the create spec.
+    expect(JSON.stringify(req.spec.policy.networkPolicies)).toContain('console.test');
+    await vi.waitFor(() =>
+      expect(gateway.execStream).toHaveBeenCalledWith(
+        SANDBOX_NAME,
+        ['sh', '-c', SESSION_HOST_START_SCRIPT],
+        expect.anything(),
+      ),
+    );
+    const argv = (gateway.execStream as Mock).mock.calls[0]?.[1] as string[];
+    // Compile-time literal: no agent/catalog value is interpolated.
+    expect(argv.join(' ')).not.toContain(AGENT_ID);
+    expect(argv.join(' ')).not.toContain('opencode');
+  });
+
+  it('create on a terminal-only row attaches nothing and execs nothing', async () => {
+    let calls = 0;
+    const getSpy = vi.fn(async (agentId: string) => ({
+      agentId,
+      keySha256: 'x',
+      generation: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }));
+    const { runtime, gateway } = makeRuntimeDeps({
+      channel: {
+        keyStore: {
+          get: getSpy,
+          upsert: async () => {
+            throw new Error('the existing-row branch must not upsert');
+          },
+        },
+        publicOrigin: 'https://console.test',
+      },
+      getHarness: vi.fn(async () => makeCatalogRow('qcbox')),
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new SdkError('not_found', 'no sandbox');
+          }
+          return sandbox({ phase: 'provisioning' });
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent({ harness: 'qcbox' }))).resolves.toBe('starting');
+    const req = gatewayCall(gateway);
+    expect(req.spec.providers).toEqual([]);
+    expect(Object.keys(req.spec.environment).filter((key) => key.startsWith('JUKEBOX_'))).toEqual(
+      [],
+    );
+    // The credential is never even looked up for a non-chat harness.
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(gateway.execStream).not.toHaveBeenCalled();
+  });
+
+  it('start on a ready chat agent execs the idempotent tmux command once', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })) },
+    });
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('running');
+    await vi.waitFor(() => expect(gateway.execStream).toHaveBeenCalledTimes(1));
+    expect(gateway.execStream).toHaveBeenCalledWith(
+      SANDBOX_NAME,
+      ['sh', '-c', SESSION_HOST_START_SCRIPT],
+      expect.anything(),
+    );
+  });
+
+  it('start on a ready terminal agent execs no host start', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ccbox')),
+      gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })) },
+    });
+    await expect(runtime.start(makeAgent())).resolves.toBe('running');
+    expect(gateway.execStream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'a non-zero exit',
+      async function* () {
+        yield { type: 'exit' as const, exitCode: 1 };
+      },
+    ],
+    [
+      'a thrown stream',
+      async function* () {
+        yield { stream: 'stdout' as const, data: Buffer.from('') };
+        throw new Error('gateway down');
+      },
+    ],
+  ])('a host exec failure (%s) is warned and never fails the start', async (_label, impl) => {
+    const warn = vi.fn();
+    const { runtime } = makeRuntimeDeps({
+      warn,
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        execStream: vi.fn(impl),
+      },
+    });
+    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('running');
+    await vi.waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('session_host_exec_failed')),
+    );
+    // Invariant 3: the warn carries the agent id and the code only.
+    const line = (warn as Mock).mock.calls.find((c) =>
+      String(c[0]).includes('session_host_exec_failed'),
+    )?.[0] as string;
+    expect(line).not.toContain('gateway down');
   });
 });
 
@@ -1765,7 +2075,7 @@ describe('create edges', () => {
   it('a catalog row supplies the create spec image/resources (the compiled fixture is the fallback)', async () => {
     const row: HarnessCatalogEntry = {
       ...makeCatalogRow('ccbox'),
-      image: `quay.io/guimou/ccbox:9.9.9@sha256:${'c'.repeat(64)}`,
+      image: `quay.io/example/ccbox:9.9.9@sha256:${'c'.repeat(64)}`,
       cpu: '500m',
       memory: '2Gi',
     };
@@ -1784,13 +2094,13 @@ describe('create edges', () => {
     const { runtime, gateway } = makeRuntimeDeps({
       getHarness: vi.fn(async (harness: Harness) => ({
         ...makeCatalogRow(harness),
-        image: `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+        image: `quay.io/example/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
         enabled: false,
       })),
     });
     await runtime.start(makeAgent());
     expect(gatewayCall(gateway).spec?.template?.image).toBe(
-      `quay.io/guimou/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
+      `quay.io/example/ccbox:8.8.8@sha256:${'d'.repeat(64)}`,
     );
   });
 
@@ -1962,6 +2272,97 @@ describe('credentialed L4-only classification (#212)', () => {
       gateway: {
         createAgentSandbox: vi.fn(async () => {
           throw new Error(l4OnlyText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+});
+
+// #334 — the gateway's duplicate-env refusal on the create legs is
+// actionable: its own 502 code with fixed copy naming the remedy, never the
+// opaque agent_runtime_failed. Create-legs-only, like #212: stop keeps the
+// generic code, and a reworded message degrades to the generic 502.
+describe('platform env collision classification (#334)', () => {
+  const collisionText = () =>
+    "credential env key 'ANTHROPIC_AUTH_TOKEN' is provided by both provider 'm8-ccbox-claude-maas' and provider 'aj-0123'; use provider-specific env names";
+
+  it('createAgentSandbox throws the duplicate-env refusal -> credential_env_var_conflict 502, one create, no delete', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', collisionText());
+        }),
+        deleteAndWait,
+      },
+    });
+    const err = (await runtime.start(makeAgent()).catch((e: unknown) => e)) as AgentRuntimeError;
+    expect(err).toMatchObject({ code: 'credential_env_var_conflict', httpStatus: 502 });
+    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
+    expect(deleteAndWait).not.toHaveBeenCalled();
+    // The fixed copy never embeds the gateway's text (invariant 3).
+    expect(err.message).not.toContain('ANTHROPIC');
+    expect(err.message).not.toContain('m8-ccbox-claude-maas');
+  });
+
+  it('a recreate whose post-bump create is refused -> the same code and status', async () => {
+    const deleteAndWait = vi.fn(async () => {});
+    const bumpGeneration = vi.fn(async (id: string) => makeAgent({ id, generation: 2 }));
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', collisionText());
+        }),
+        deleteAndWait,
+      },
+      bumpGeneration,
+    });
+    await expect(runtime.recreate(makeAgent())).rejects.toMatchObject({
+      code: 'credential_env_var_conflict',
+      httpStatus: 502,
+    });
+    expect(deleteAndWait).toHaveBeenCalledTimes(1);
+    expect(bumpGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop with the same text stays agent_runtime_failed 502', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', collisionText());
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+
+  it('the same words without the [rpc] code stay agent_runtime_failed', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new Error(collisionText());
+        }),
+      },
+    });
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+      httpStatus: 502,
+    });
+  });
+
+  it('a message missing one clause stays agent_runtime_failed', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('rpc', "credential env key 'ANTHROPIC_AUTH_TOKEN' is duplicated");
         }),
       },
     });
@@ -2261,6 +2662,7 @@ describe('AgentRuntimeError', () => {
     'agent_runtime_timeout',
     'agent_env_invalid',
     'credential_rule_l4_only',
+    'credential_env_var_conflict',
   ];
 
   it.each(codes)('%s never embeds the cause message in .message (CWE-209)', (code) => {

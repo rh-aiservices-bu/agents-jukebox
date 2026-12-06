@@ -51,15 +51,26 @@ anything else, in this order:
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
-`DELETE /api/agents/:id/credentials/:credId`. Shared principals may
+`DELETE /api/agents/:id/credentials/:credId` and
+`DELETE /api/agents/:id/sessions/:sid` (#362). The session DELETE is
+owner-only: a shared principal gets `403 agent_owner_required` and a
+non-owner administrator `403 admin_metadata_only` (D1); an administrator
+who owns the agent is the owner. Shared principals may
 `GET /api/agents/:id`, `GET /api/agents/:id/config`,
 `GET /api/agents/:id/credentials`,
 `GET /api/agents/:id/effective-policy` (#86),
 `GET /api/agents/:id/network-requests` (#111),
 `POST /api/agents/:id/network-requests/:chunkId/approve` (#111),
-`POST /api/agents/:id/network-requests/:chunkId/reject` (#111) and see
+`POST /api/agents/:id/network-requests/:chunkId/reject` (#111),
+the session list/create (`GET|POST /api/agents/:id/sessions`), the
+stored-event and live-stream reads (`GET …/sessions/:sid/events`,
+`GET …/sessions/:sid/stream`) and the message/cancel writes (#355:
+`POST …/sessions/:sid/messages`, `POST …/sessions/:sid/cancel`) and see
 the agent in `GET /api/agents`; they may never rename, delete, re-share,
-reconfigure it or relay a credential.
+reconfigure it or relay a credential. Administrators who are not the
+owner see session **metadata** only — the list and each
+`SessionSummary` — and every session content read or write answers `403
+admin_metadata_only` (#355).
 `POST /api/agents/:id/{start,stop,recreate}` are `requireOwner: false`
 ("operable" per the ADR-011 amendment below): owner, shared and admin
 callers may all trigger them, recreate included.
@@ -216,9 +227,15 @@ composed allowlist — baseline ∪ agent ∪ shared-provider ∪ approved
 filtered by the admin ceiling, 443/baseline-agent/shared-provider ports,
 chunk ports for approved); and
 `network.hosts[]` carrying `sources` (every contributor, order baseline →
-agent → shared-provider → credential → approved/advisor), `allowed` and `blockedByAdmin` — a host outside the
+agent → shared-provider → credential → approved/advisor → platform),
+`allowed` and `blockedByAdmin` — a host outside the
 ceiling (an allowlist miss OR a blocklist hit) is provenance-only, never a
-rule. A `credential`-source host (the relayed credentials' declared
+rule. `platform` (#354) is the console-channel rule a chat-declared
+harness gets: the console host on the `AUTH_PUBLIC_URL` port (443 when
+absent), restricted to `/usr/local/bin/jukebox-session-host`; it is
+emitted after the ceiling/blocklist (never ceiling-filtered, never
+removable) and rendered with `sources: ['platform']` ("platform (console
+channel)"). A `credential`-source host (the relayed credentials' declared
 hosts, #177) is provenance + `allowed`/`blockedByAdmin` only — never a
 composed rule. LIVE-PROBE VERDICT (2026-11-12, 0.1.5): the relayed
 provider profile governs connect-time egress — the ceiling does NOT gate
@@ -326,12 +343,16 @@ Success: 200 `NetworkRequestDecisionResponse` computed locally — the
 fetched set minus the decided chunk re-projected as in GET (no second
 RPC), `decision: 'approved'`, `policyVersion` (string) and `policyHash`
 from the approve result, and `decided: { chunkId, ruleName,
-blockedByPolicy, blockedHosts }` for the decided chunk as it read at
-decide time (the row is gone from `requests`, so an admin approving a
-ceiling-blocked host — `decided.blockedByPolicy: true` — must be told the
-approved rule merged live and that the next composed apply (config PUT /
+blockedByPolicy, blockedHosts, origin }` for the decided chunk as it read
+at decide time — `origin` is the chunk's gateway origin (`denial` |
+`advisor`): an `advisor` approval is recorded but does not take effect
+(it carries no requesting binary, so the proposed host stays denied),
+whereas a `denial` approval is the live merge described below. The row is
+gone from `requests`, so an admin approving a ceiling-blocked host —
+`decided.blockedByPolicy: true` — must be told the outcome for its origin:
+a `denial` approval merged live and the next composed apply (config PUT /
 recreate) will close the blocked hosts again until the admin policy admits
-them). The gateway merges the rule live (S11 Q4); `agent_config` is NOT
+them; an `advisor` approval is recorded but the host stays denied. The gateway merges the rule live (S11 Q4); `agent_config` is NOT
 written, `restartRequired`/the banner is unaffected, `applyNote` stays
 `'live'`. The approved endpoints
 are recorded in `agent_approved_rules` (migration 007; #93 adds the
@@ -352,10 +373,11 @@ chunk endpoint host the console cannot represent in a composed policy —
 an IP literal or a `*.` wildcard; refused for EVERY caller, admins
 included, before the decision RPC, and nothing is recorded); 403
 `network_request_blocked_by_policy` (a caller without the admin flag
-approving a host the admin policy blocks — an admin may approve; the
-gateway merges the rule live (S11 Q4), so a blocked host opens at approve
-time, and #86's ceiling filter closes it again at the next composed apply
-until the admin policy admits the host); 400
+approving a host the admin policy blocks — an admin may approve; for a
+`denial` draft the gateway merges the rule live (S11 Q4), so a blocked
+host opens at approve time, and #86's ceiling filter closes it again at the
+next composed apply until the admin policy admits the host; an `advisor`
+proposal is recorded but does not open the host); 400
 `network_request_unapproved_field` (any proposed endpoint carries a
 field outside the composer's emitted shape — the ALLOWLIST verdict: an
 endpoint is approvable only if it carries nothing beyond `{host, port(s),
@@ -402,6 +424,198 @@ Errors (check order): 401; 404 `agent_not_found`; 400 `invalid_body`;
 404 `network_request_not_found` (as in approve); 409
 `network_request_stale` (stale token or decided meanwhile); 502
 `network_requests_unavailable`; 500.
+
+### Session API (#355)
+
+The session layer's console half (ADR-016 § D7): eight routes under
+`/api/agents/:id` — the REST surface for sessions, stored events and the
+live event stream. Every route resolves the agent through
+`loadAgentForUser` first (invariant 8): the seven list/read/create/write
+routes with `{ requireOwner: false }`, the delete with
+`{ requireOwner: true }`. The access matrix is the agent one: owner,
+shared user and shared group may list, read content, create and write;
+an administrator who is **not** the owner sees metadata only (the list
+and each `SessionSummary`, with `title: ''`) and every content or write
+route answers `403 admin_metadata_only`; the delete is owner-only (a
+shared principal gets `403 agent_owner_required`). An admin who owns the
+agent is `role: 'owner'` and follows the owner column. A stranger, an
+unknown or malformed agent id and an unauthenticated call are the gate's
+own `404 agent_not_found` / `401 unauthenticated`; after the gate, a
+malformed, unknown or another agent's session id is one `404
+session_not_found` body — never "exists but not yours".
+
+`SessionSummary` is `{ id, agentId, title, state: 'active' | 'ended',
+createdBy, createdAt, lastEventAt, lastSeq }`. `lastSeq` is the highest
+assigned event `seq` (0 before the first event). The events response's
+`nextSeq` is the highest `seq` in the page, or the request's `after`
+when the page is empty — pass it back as `after` to continue.
+
+| Method and path | Purpose | Access | Success |
+|---|---|---|---|
+| `GET /api/agents/:id/sessions?limit=` | List, newest first; `limit` 1–500, default 500 | owner/shared; admin metadata | `200 { sessions: SessionSummary[] }` |
+| `POST /api/agents/:id/sessions` | Create; queues `session_new` | owner/shared | `201 SessionSummary` |
+| `GET /api/agents/:id/sessions/:sid/events?after=<seq>&limit=` | Stored events after a sequence | owner/shared | `200 { events, nextSeq }` |
+| `GET /api/agents/:id/sessions/:sid/stream` | Server-sent events, live | owner/shared | `200 text/event-stream` |
+| `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues `prompt` | owner/shared | `202 { sessionId, seq }` |
+| `POST /api/agents/:id/sessions/:sid/cancel` | Queues `cancel` | owner/shared | `202 { sessionId }` |
+| `DELETE /api/agents/:id/sessions/:sid` | Deletes the session row and its content | owner (shared 403, non-owner admin 403) | `204` |
+| `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `{ decision }`; decides a pending approval | owner/shared | `200 { requestId, option, seq }` |
+
+Rate limits (per caller `sub`, 60 s buckets, the shared `rate_limited`
+body and `retry-after` header): create 10/min, message 30/min, cancel
+30/min, session delete 10/min, permission decision 30/min. The three GETs
+are unlimited.
+
+**Retention.** `sessions.retentionDays` (default 90 days; `0` = keep
+everything) is measured from a session's last event, or its creation time
+before the first event. Expired content — the session's events, queued
+commands and permission-request rows — is deleted in one transaction per
+session while the row and `next_seq` stay and the title is cleared; the row
+becomes `state: 'ended'`. The cutoff is re-checked inside that transaction:
+a message accepted after the candidate selection keeps the whole session
+fresh (the failure direction is always "keep content"). The candidate query
+excludes ids whose delete failed earlier in the same tick, so a poison row
+cannot starve later rows (it is retried on the next tick). `SessionSummary`
+has no deletion marker, so an expired session reads as an ended session with
+an empty history. The list order is `created_at DESC` (newest first). **No
+admin content view exists**; an administrator stays metadata-only and
+receives `title: ''` (D1 — the prompt-derived title is content-derived
+metadata, not metadata access). The agent's owner may delete a session row
+(see Delete).
+
+Create (`POST /sessions`): the body is optional; `{ title? }` accepts a
+string title of at most 200 characters. An absent/`null` body, `{}` and
+extra keys are accepted; a non-object body, a non-string title or a
+201-character title is `400 invalid_body`. The session row and its
+`session_new` command commit in one transaction; a stopped agent queues
+the command and #353's reconnect flush delivers it after the next start
+(no status check on create). An untitled session (`title: ''`) gets its
+title, in the same transaction as the first accepted user message, from
+that message's whitespace-collapsed first 200 code points (never split
+surrogate pairs); a title supplied
+at creation is never overwritten. The title is content-derived metadata:
+owner/shared callers see it in the list, a non-owner administrator sees
+`title: ''`, and it is never logged or audited.
+
+Message (`POST …/messages`): `{ text }` must be a non-empty string of at
+most 32768 UTF-8 bytes (`400 invalid_message`). The session must be
+`active` (`409 session_ended`) and the agent must be `running`
+(`409 agent_not_running`, nothing stored; a failed status read is
+`502 agent_runtime_failed`). The user event (`role: 'user'`, `final:
+true`, `author: { sub, name }`, `hostEventId: console:<uuid>`) and the
+prompt outbox command commit in one transaction. A live channel is
+flushed immediately; a channel-down prompt stays queued and is replayed
+after the next `hello`, the host de-duplicating by command id, so it is
+delivered exactly once. `delivered_at` flips only on the host's
+`command_ack`, never on write-to-socket. The stored event is published
+on the in-process bus before the `202` reaches the caller.
+
+Cancel (`POST …/cancel`): the same `404`/`409` legs as message
+(`409 session_ended`, `409 agent_not_running`, `502
+agent_runtime_failed`); queues one `cancel` command. The state re-check and
+the outbox insert share one transaction under the session row lock, so an
+expiry tick or the owner's DELETE that commits while the request is in
+flight answers the family's `409 session_ended` / `404 session_not_found`
+and queues nothing — a cancel can neither recreate a queued command after
+expiry (the retained row keeps the FK satisfied) nor turn an owner delete
+into a 500.
+
+Delete (`DELETE …/sessions/:sid`): owner-only and unconditional — the
+owner may delete any of the agent's sessions, any state, including one
+whose content retention already deleted (D1: erasing just-accepted history
+is the point, not a retention path). A shared principal is `403
+agent_owner_required`; a non-owner administrator is `403
+admin_metadata_only`; a stranger is the gate's `404 agent_not_found`; an
+unauthenticated call is `401`. After the gate, a malformed, unknown or
+another agent's session id and a second delete are the one `404
+session_not_found` body. The agent-scoped `DELETE FROM sessions` removes the
+row; the schema's foreign keys cascade its `session_events`,
+`session_outbox` and `session_permission_requests` rows. `204` with an empty
+body (the row is gone synchronously, unlike the family's `202` writes).
+Open streams for that session get the final `revoked` frame and a terminal
+close (never the agent's other streams); exactly one `session.delete` audit
+line carries `{ agentId, sessionId }` after the commit and before the `204`,
+and no refusal audits. The route also sends the host a per-session `revoked`
+channel frame (`reason: 'session_deleted'`), so the host drops that
+session's unacknowledged journal events and never replays them — no
+reconnect/replay loop, and the agent's other sessions stay live. A host
+event for a session whose row is gone (a delete that raced a channel-down
+host) is answered with the same per-session `revoked` frame (`reason:
+'session_not_found'`), never stored or acked; a host event for a session
+whose content retention already deleted (the row and `next_seq` stay) is
+answered the per-session `revoked` frame (`reason: 'session_deleted'`), so
+the host drops its unacknowledged journal lines instead of replaying them on
+every reconnect. Only a `hello` naming another agent closes `4413`. An SSE
+stream whose lookup saw the row but whose registration loses the race to the
+delete is closed with the same final `revoked` frame: `open` re-checks the
+row after registering, and `closeSession` catches every commit after that.
+A message whose append races the delete answers the family's `404
+session_not_found` (the append's row lock matches no row).
+No `cancel` command is queued: the outbox rows cascade.
+
+**Chat load behaviour.** The chat keeps the selected session in the agent
+page's query string as `?session=<id>` — ids only, never a title or message
+text. Selecting a row (or creating a session) rewrites the parameter with
+`replace`; deleting the active session removes it; a mount reads it back, so
+a reload keeps the conversation being read. A link without the parameter
+opens the newest *created* session, and an id that is not one of this agent's
+sessions (deleted elsewhere, another agent's link) falls back to the newest
+and rewrites the parameter. The sidebar merges a list snapshot taken before a
+create/delete with the local state newest-first by `createdAt`, so an
+overlapping request can neither hide a just-created row, reorder two creates,
+nor resurrect a deleted one. The stream resume itself is
+`useSessionStream`'s stored-backlog + `Last-Event-ID` path, not a URL
+guarantee about a turn already running elsewhere.
+
+Permission decision (`POST …/permissions/:requestId`): the body
+`{ decision }` is required and is one of `allow_once`, `allow_session` or
+`deny` — anything else, or an option the harness did not offer for this
+request (the row stores the offered set exactly as the host reported it),
+is `400 invalid_decision` with no state change. The session must belong
+to the agent (`404 session_not_found`); an unknown request id and another
+session's request id are the same `404 permission_request_not_found`
+body. A request already decided or expired is `409
+permission_already_decided` (the first decision wins, applied with one
+conditional update). An administrator who is not the owner answers `403
+admin_metadata_only` (D-F — deciding requires reading what the harness
+asked, which the content routes already refuse admins); a stranger is the
+agent gate's `404 agent_not_found`; an unauthenticated call is `401`.
+Exactly one `decided` event, one `permission_decision` command and one
+`session.permission` audit line (ids + the chosen option) are committed
+per accepted decision. The response is always `200` after that commit —
+delivery is exactly-once on the outbox id and does not gate the status.
+An undecided request is expired after
+`sessions.permissionTimeoutSeconds` (default 300) and answered `deny`
+(one `expired` event, one deny command, one audit line with option
+`expired`); the sandbox's own backstop denies at the setting + 30 s.
+`allow_always` never exists. The M23 gate did not exercise an approval —
+OpenCode 1.19.3 auto-approves tool calls, so no `permission` event fired; the
+route, store and sweeper are unit- and store-tested, and the live row stays
+deferred.
+
+Stream (`GET …/stream`): a plain authenticated GET (the Origin rule does
+not apply — the method is safe and the stream never writes). Headers:
+`content-type: text/event-stream; charset=utf-8`, `cache-control:
+no-store`, `connection: keep-alive`, `x-accel-buffering: no`; the stream
+is never compressed or buffered (`reply.hijack()` plus raw writes). Each
+event is `id: <seq>\ndata: <JSON SessionEvent>\n\n`. On open the stream
+subscribes before reading the backlog, so a live event that commits
+during the replay is buffered and flushed in order; de-duplication is by
+`seq` only (no gap, no duplicate). Resume: `Last-Event-ID` first, else
+`?after=`, default `0`; anything but a non-negative decimal integer is
+`400 invalid_after`. While idle, a `: keep-alive` comment is written
+every 15 s (`SESSION_STREAM_HEARTBEAT_MS`, a code constant, no chart
+knob). Open streams are bounded per agent
+(`consoleLimits.sessionMaxStreamsPerAgent`, default 3) and per non-admin
+user (`consoleLimits.sessionMaxStreamsPerUser`, default 8); admission
+happens before any header and answers `429 stream_limit_reached`.
+Revocation (share removal, agent delete) and shutdown end the stream
+with one final `event: revoked` frame whose data is
+`{"sessionId","reason":"revoked"|"shutdown"}`, then FIN; a client that
+reconnects with the last `id` resumes without loss, and a slow consumer
+is disconnected so it can resume from `Last-Event-ID`. The console restart
+mid-turn was not exercised in the M23 gate; the reconnect and resume path is
+unit-tested.
 
 ### `GET /api/agents/:id/approved-rules` (#193)
 
@@ -560,7 +774,11 @@ control characters and must not start with `openshell:`; a schema-level
 guard rejects credential-shaped names and values. A `*.domain` host is
 rejected (`400 invalid_host` — wildcard hosts are not supported; list
 exact hostnames; S11 Q1 probes 4/5): the sandbox policy composer cannot
-represent a wildcard. When the hosts change and the live apply does not
+represent a wildcard. The console's own hostname is reserved (#354, S18
+endpoint exclusivity): a host that normalizes to the public origin's host
+is refused with `400 console_host_reserved`, because the session channel
+rides that host and the sandbox may reach it for the session-host binary
+only. When the hosts change and the live apply does not
 happen (the sandbox is not running), the route bumps `configVersion` so
 `restartRequired` reports the pending change (#86 round 2): a stopped
 sandbox is resumed by `start()` without recomposing, and an absent
@@ -815,6 +1033,12 @@ the attach itself succeeds — the refusal is at this create leg; enable
 L7 inspection or set `allow_uninspected_credentials` for the host's
 rule, see
 [§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212));
+502 `credential_env_var_conflict` (a relayed credential's env var is also
+supplied by the agent harness's platform provider — a pre-existing row, or
+a provider that lags a committed profile rename; the fixed copy tells the
+user to delete and recreate the credential with a different variable name,
+and the gateway's own text stays in the request log — see
+[§ Credential env-var collision guard (#334)](deployment.md#credential-env-var-collision-guard-334));
 504 `agent_runtime_timeout`; 500
 `agent_env_invalid` (the shared/derived env failed composition — the
 message never embeds the gateway's own cause text, CWE-209); 500
@@ -882,6 +1106,7 @@ shapes).
 
 The create leg classifies the same gateway refusal, so a recreate whose
 fresh sandbox is refused answers the same `502 credential_rule_l4_only`
+or `502 credential_env_var_conflict`
 (see start's Errors and
 [§ Credentialed hosts and L4-only rules (#212)](deployment.md#credentialed-hosts-and-l4-only-rules-212)).
 
@@ -1010,8 +1235,26 @@ Request JSON: `{ name, envVar, hosts[], value }`
 `HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, and every derived inference
 key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …) are rejected. The five
 native credential names (`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`,
-`CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`) are ACCEPTED
-(ADR-012 amendment 2026-10-23). `hosts` are exact hostnames only (no
+`CODEX_API_KEY`, `OPENCODE_API_KEY`, `AIAND_API_KEY`) are accepted
+(ADR-012 amendment 2026-10-23) **unless the agent harness's platform
+provider already supplies that name** — such a credential could never
+attach. The create answers `400 credential_env_var_conflict` naming the
+variable and the conflicting platform provider (for ccbox the refused name
+is `ANTHROPIC_AUTH_TOKEN`). The ccbox harness also consumes
+`ANTHROPIC_API_KEY` itself — Claude Code presents it as `x-api-key`, which
+overrides the platform provider's bearer token — so that name is refused
+with the same code and a message naming the harness behaviour (#394; the
+`HARNESS_CONSUMED_ENV` row in the same module). Choose a name the harness
+does not consume, for example `MY_MAAS_KEY`, and reference it from the
+tool's own configuration.
+The env-key authority is the committed table
+`HARNESS_PLATFORM_ENV` (`packages/shared/src/harness-credentials.ts`),
+pinned to `infra/openshell/profiles/*.yaml` by
+`profiles-consistency.test.ts`; the live profile matching the configured
+provider name adds its declared env vars (additive defense only). An empty
+`LAUNCH_PROVIDER_<HARNESS>` means no platform provider is attached: no
+collision check and no profile read.
+`hosts` are exact hostnames only (no
 `*.domain`, no IP literals), normalized, de-duplicated, sorted, ≤ 100.
 `value` is relayed byte-exact: ≤ 4096 chars, no control characters,
 never trimmed.
@@ -1038,6 +1281,13 @@ and again at every recreate when providers attach (a pre-existing row the
 ceiling no longer admits attaches without its provider, with a warn
 (#177)).
 
+The create reads the platform profiles once, inside the per-agent lock,
+after the ceiling and hosts refusals and before `randomUUID`,
+`registerSecret` and the row insert; a refused request writes nothing and
+registers no secret. A profile-read failure fails closed
+(`502 credential_env_check_unavailable`, retry) — never a silently
+unvetted 201.
+
 The create holds the agent's lifecycle/config lock for its whole span —
 the same per-agent lock the lifecycle routes and the runtime use — and
 re-checks inside it that the row still exists (a liveness check, not an
@@ -1062,7 +1312,14 @@ value prefix, ADR-012); 400 `credential_host_refused` (hosts outside the
 administrator's network policy — the body names the refused hosts; a
 blocklisted host is refused even under an open `['*']` ceiling, #91 deny
 precedence; no row is inserted, no provider created, no value
-registered); 502 `credential_ceiling_unavailable` (the ceiling read
+registered); 502 `credential_env_check_unavailable` (the agent harness's
+platform profile could not be read before any row, secret registration or
+provider — fail-closed, retry); 400 `credential_env_var_conflict`
+(the `envVar` is already supplied by the agent harness's platform
+provider, or is consumed by the harness's own auth path — #394 — the body
+names the variable and, for a provider collision, the provider, never a
+value; checked after the ceiling/hosts refusals and before the name/limit
+insert checks); 502 `credential_ceiling_unavailable` (the ceiling read
 failed before any row or gateway call — fail-closed, never a silently
 unvetted 201); 409 `credential_name_taken` (the per-agent
 label unique); 409 `credential_limit_reached` (the per-agent count cap,
@@ -1071,10 +1328,12 @@ resolves it by deleting a credential); 409 `agent_busy` (a lifecycle or
 config operation holds the per-agent lock past
 `AGENT_LOCK_WAIT_TIMEOUT_MS`; the queued create is CANCELLED, never
 deferred, and writes nothing — #176). Order at create: the admin
-ceiling check FIRST (fail-closed, nothing written), then the counted
-insert (count checked inside the same transaction that inserts the
-row), and only then the gateway calls — ADR-012's row-before-gateway
-ordering holds; 502 `credential_provider_failed` (the profile import or
+ceiling check FIRST (fail-closed, nothing written), then the hosts
+refusal, then the platform-env collision check (one profile read;
+fail-closed), then the counted insert (count checked inside the same
+transaction that inserts the row), and only then the gateway calls —
+ADR-012's row-before-gateway ordering holds; 502
+`credential_provider_failed` (the profile import or
 provider create failed; the row and any gateway state are compensated);
 500.
 
@@ -1223,7 +1482,10 @@ shim; anything else falls back to the compiled CLI word),
 `cpu`/`memory` (the limits the inline create spec composes, #90's 8.4
 read), `volumeSize` (null = the `agentVolumes.size` fallback; a non-null
 value is that harness's new-agent volume size, #94/#190),
-`enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113) and
+`enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113),
+`interfaces` (the declared interfaces: `terminal`, `chat`, `web`; default
+`['terminal']`), `sessionCommand` (the session host's argv; empty = the row
+declares no chat), `sessionResume` (the harness session can be resumed) and
 `createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
 `updatedBy` are NOT on this read (the create modal never needs them); the
 admin list below carries both.
@@ -1263,8 +1525,16 @@ and the presence collector never reads the value — no per-sweep warning
 path exists),
 `volumeSize` (`Mi`/`Gi`/`Ti`, or null),
 `enabled` (default true), `profileTemplate`, `exposedPort` (integer
-1..65535, or null) and `serviceName` (≤ 19 characters, or null — the
-gateway's sandbox-routing label cap, #322).
+1..65535, or null), `serviceName` (≤ 19 characters, or null — the
+gateway's sandbox-routing label cap, #322), `interfaces` (default
+`['terminal']`; any of `chat`/`terminal`/`web`, each at most once),
+`sessionCommand` (default `[]`; at most 8 argv tokens, 64 bytes each and
+256 bytes total, each a bare word or a flag `--x` / `--flag=value` — shell
+metacharacters are refused) and `sessionResume` (default false; boolean).
+Declaring `chat` requires a non-empty valid `sessionCommand`; the reverse
+constraint applies on PUT against the row that will exist, so a partial
+update cannot create or leave an inconsistent pair (`400
+invalid_session_command`).
 `profileTemplate` is a JSON object validated against the templateable
 `ProfileInit` subset — `displayName`, `description`, `category` (the
 `ops/profiles.ts` spellings), `credentials`, `endpoints`, `binaries`,
@@ -1284,7 +1554,8 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 / `invalid_tag` / `invalid_digest` / `invalid_default_command` /
 `invalid_cpu` / `invalid_memory` / `invalid_volume_size` / `invalid_enabled`
 / `invalid_profile_template` / `invalid_exposed_port` /
-`invalid_service_name`; 409 `harness_exists`; 500.
+`invalid_service_name` / `invalid_interfaces` / `invalid_session_command` /
+`invalid_session_resume`; 409 `harness_exists`; 500.
 
 ### `PUT /api/admin/harnesses/:key` (#90)
 
@@ -1434,9 +1705,13 @@ fs/landlock block plus the composer's `network_policies` map, one
 proto-camelCase dialect (OQ2; the same shape the create request carries);
 `hosts[]` — the composer's per-host provenance (`sources` include
 `advisor` for an approved advisor-proposed chunk, #112 c,
-`shared-provider` for an attached shared provider's hosts, #92, and
+`shared-provider` for an attached shared provider's hosts, #92,
 `credential` for a relayed credential's declared hosts (#177,
-provenance only, never a composed rule));
+provenance only, never a composed rule) and `platform` for a
+chat-declared harness's console-channel rule: the console host on the
+`AUTH_PUBLIC_URL` port (443 when absent), restricted to
+`/usr/local/bin/jukebox-session-host`, emitted after the ceiling/blocklist
+and never removable);
 `ceiling` — the
 provenance block from #91 (mode, both lists, `updatedBy`/`updatedAt` null
 while the deployment default is in effect, `source`), which is where the

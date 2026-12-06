@@ -7,7 +7,10 @@ export type NetworkHostSource =
   | 'approved'
   | 'advisor'
   | 'shared-provider'
-  | 'credential';
+  | 'credential'
+  // #354 — the console's own session-channel endpoint, composed in addition
+  // to the admin ceiling. Always last, always allowed, never removable.
+  | 'platform';
 
 /** One composed OpenShell network rule — the console-side semantic shape.
  *  Field set = S11 Q1's verdict (spike branch ff9e6073); the L4 envelope
@@ -33,7 +36,7 @@ export interface ApprovedNetworkRule {
 
 export interface EffectiveNetworkHost {
   host: string;
-  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → credential → approved/advisor
+  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → credential → approved/advisor → platform (platform is always last, allowed: true, blockedByAdmin: false)
   allowed: boolean; // false = excluded from rules; true = admitted by the ceiling (a 'credential'-only host is admitted but composes no rule)
   blockedByAdmin: boolean; // true iff the ceiling is the cause
 }

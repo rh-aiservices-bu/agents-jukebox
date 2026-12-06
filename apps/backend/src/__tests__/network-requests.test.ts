@@ -31,7 +31,8 @@ import {
   STRANGER,
   seedAgentFixture,
 } from './helpers/agents.js';
-import { TEST_ADMIN, testAuthDeps, withSession } from './helpers/auth.js';
+import { TEST_ADMIN, TEST_PUBLIC_URL, testAuthDeps, withSession } from './helpers/auth.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
@@ -213,12 +214,23 @@ async function setup(opts?: {
   narrowCeiling?: boolean;
   logger?: boolean;
   logStream?: Writable;
+  // #354 — a chat-declared ccbox row, so the compose budget counts the
+  // platform rule (the seeded rows are terminal-only).
+  chatHarness?: boolean;
 }): Promise<Ctx> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
   const volumes = createFakeAgentVolumes();
   const runtime = createFakeAgentRuntime();
   const gateway = createFakeDraftPolicyGateway(opts?.gateway);
+  const harnessStore = createMemoryHarnessStore();
+  if (opts?.chatHarness === true) {
+    await harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+      sessionResume: true,
+    });
+  }
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: {
@@ -229,6 +241,7 @@ async function setup(opts?: {
       // A narrow ceiling admits the apex only when asked; the default is open.
       networkGlobalAllow: opts?.narrowCeiling ? ['example.com'] : ['*'],
       drafts: gateway,
+      harnessStore: opts?.chatHarness === true ? harnessStore : undefined,
     },
     logger: opts?.logger ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
@@ -458,11 +471,34 @@ describe('POST …/approve', () => {
       ruleName: 'allow_allow_github_com_80',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     // Row recorded (store assert).
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
       { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
+  });
+
+  it('an advisor-origin approval carries its origin on the decided projection', async () => {
+    ctx = await setup({
+      gateway: { chunks: [draftChunk({ chunkId: 'advisor-chunk', origin: 'advisor' })] },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'advisor-chunk', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decided.origin).toBe('advisor');
+    // The recorded rule keeps the gateway origin, so the next composed
+    // apply still treats it as advisory.
+    const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+    expect(rows).toEqual([
+      { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'advisor' },
     ]);
   });
 
@@ -487,6 +523,43 @@ describe('POST …/approve', () => {
     expectErrorBody(res.json(), 'network_request_blocked_by_policy');
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([]);
+  });
+
+  it('#354 refuses the console channel host for owner and admin, recording nothing; reject still succeeds', async () => {
+    ctx = await setup({
+      gateway: {
+        chunks: [
+          draftChunk({ chunkId: 'console', endpoints: [{ host: 'console.test', port: 443 }] }),
+        ],
+      },
+    });
+    for (const principal of [OWNER, ADMIN]) {
+      const res = await withSession(
+        ctx.app,
+        principal,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'console', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'console_host_reserved');
+    }
+    expect(ctx.gateway.calls.some((call) => call.op === 'approveDraftChunk')).toBe(false);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+
+    // The refusal is approve-only: the same chunk can still be rejected.
+    const rejected = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'console', 'reject'),
+      payload: {},
+    });
+    expect(rejected.statusCode).toBe(200);
+    expect(ctx.gateway.calls.some((call) => call.op === 'rejectDraftChunk')).toBe(true);
+    expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
   });
 
   it('admin + blocked host -> 200 and the row is recorded', async () => {
@@ -517,6 +590,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_blocked',
       blockedByPolicy: true,
       blockedHosts: ['api.example.com'],
+      origin: 'denial',
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
@@ -843,6 +917,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_clean-approve',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
@@ -881,6 +956,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_l4-unspecified',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     expect(body.pendingCount).toBe(0);
     const approvals = ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk');
@@ -1213,6 +1289,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_flagged-rejectable',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
   });
 
@@ -1326,6 +1403,63 @@ describe('POST …/approve', () => {
     },
   );
 
+  // #354 — the platform rule counts once in the approval budget: a
+  // chat-declared row composes baseline (ccbox = 14 rules) + typed hosts +
+  // the candidate + one platform rule. 496 typed + 1 candidate + 14 + 1 =
+  // 512 (admitted); one more typed host is 513 (refused).
+  it.each([
+    [496, 200],
+    [497, 409],
+  ] as const)(
+    'a chat-declared row at the platform-rule budget boundary (%s typed hosts) -> %s',
+    async (typedHosts, expectedStatus) => {
+      ctx = await setup({
+        chatHarness: true,
+        gateway: {
+          chunks: [
+            draftChunk({
+              chunkId: 'boundary',
+              endpoints: [{ host: 'candidate.example.com', port: 443 }],
+            }),
+          ],
+        },
+      });
+      const allowedHosts = Array.from(
+        { length: typedHosts },
+        (_, index) => `t${index}.example.com`,
+      );
+      await ctx.store.replaceConfig(ctx.agentA.id, { allowedHosts, env: {} });
+      const res = await withSession(
+        ctx.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: decideUrl(ctx.agentA, 'boundary', 'approve'),
+        payload: {},
+      });
+      expect(res.statusCode).toBe(expectedStatus);
+      if (expectedStatus === 409) {
+        // The platform rule is the one that crossed the line: without it
+        // the same approval composes 512 rules and fits.
+        expectErrorBody(res.json(), 'network_request_rule_budget_exceeded');
+        expect(ctx.gateway.calls.some((c) => c.op === 'approveDraftChunk')).toBe(false);
+        expect(await ctx.store.listApprovedNetworkRules(ctx.agentA.id)).toEqual([]);
+      } else {
+        const stored = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+        expect(stored).toHaveLength(1);
+        expect(
+          composeEffectiveNetworkPolicy({
+            harness: 'ccbox',
+            agentHosts: allowedHosts,
+            approvedRules: stored,
+            globalAllow: ['*'],
+            sessionChannel: { publicOrigin: TEST_PUBLIC_URL, chatDeclared: true },
+          }).network.rules.length,
+        ).toBe(512);
+      }
+    },
+  );
+
   it('an approval within the budget is unaffected by the guard (the ceiling-bypass pin rides it)', async () => {
     // An admin's approval of a ceiling-blocked, within-budget host still
     // 200s — the budget must not swallow the ceiling bypass.
@@ -1351,6 +1485,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_blocked',
       blockedByPolicy: true,
       blockedHosts: ['api.example.com'],
+      origin: 'denial',
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
@@ -1888,6 +2023,7 @@ describe('POST …/reject', () => {
       ruleName: 'allow_allow_github_com_80',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     // The request carries the reason (and the token rides the digest only).
     const rejectCall = ctx.gateway.calls.find((c) => c.op === 'rejectDraftChunk');

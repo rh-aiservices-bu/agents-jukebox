@@ -8,6 +8,513 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-06
+
+The Phase 5 session layer and chat interface: the in-sandbox session host
+with its dial-out channel, journal/replay and permission holds (M23), and
+the agent page's streamed chat with inline approvals, session list and
+history, and the session presence tier that follows the harness instead of
+the screen (M24).
+
+### Added
+
+- feat(chat): session list, history switcher and content retention (#362,
+  M24) — the Chat view gains a session sidebar listing the agent's sessions
+  newest-first with an "Untitled session" fallback, an "Ended" label and the
+  last activity, plus a New session control; the selected session's id rides
+  the URL (`?session=<id>`, ids only), so selecting another switches the
+  conversation and a reload keeps it, while a link without the parameter
+  opens the newest session (an id that is not the agent's falls back to the
+  newest and rewrites the parameter; a valid id just outside the bounded
+  newest list is verified by id and kept).
+  An untitled session takes its title from its first accepted user message
+  (whitespace-collapsed, first 200 code points) in the same transaction, and
+  the sidebar refreshes once after that send so the title appears without a
+  reload. `sessions.retentionDays` (`SESSION_RETENTION_DAYS`, default 90,
+  `0` = keep everything) expires a session's conversation content hourly in
+  bounded batches: its events, queued commands and permission rows are
+  deleted in one transaction while the row and sequence counter stay and the
+  title is cleared; the delete re-checks the cutoff inside its transaction
+  (a message accepted after the candidate selection keeps the session fresh)
+  and excludes a failed id for the rest of the tick. The session lists as
+  ended with an empty history. One replica sweeps at a time; the log line
+  carries counts only. The list route blanks `title` for a non-owner
+  administrator (`title: ''`) and no admin content view exists (D1: admins
+  stay metadata-only). The agent's owner can delete a session
+  (`DELETE /api/agents/:id/sessions/:sid`, `204`): the row and its cascaded
+  content go, one `session.delete` audit line carries ids only, and open
+  streams for it get the `revoked` frame. The live stream re-checks the
+  session after it registers and releases its admission slot without a false
+  `revoked` frame if that read fails. The channel also sends the host a
+  per-session `revoked` frame, so it drops that session's unacknowledged
+  events and never replays them; a late event for a session whose row is
+  gone or whose content retention already deleted answers the same frame
+  (reason `session_not_found` / `session_deleted`) instead of closing the
+  channel, keeping the agent's other sessions live. A cancel re-checks the
+  session under its row lock with the outbox insert, so an expiry or owner
+  delete that wins the race answers `409 session_ended` / `404
+  session_not_found` and queues nothing. A session id is matched in its
+  stored form, so an upper-case spelling of a live session's id revokes that
+  same session with the canonical id in the host frame and the audit line.
+  Only the owner sees the Delete control, and a delete that completes after
+  another session was selected leaves the new selection's link alone. The
+  sidebar merges a stale list snapshot newest-first, so a new session's row
+  cannot vanish, two creates cannot flip order, and a deleted row cannot
+  come back.
+
+- chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
+  session host built from the final tree is pinned
+  (`images/ocbox/session-host.pin`,
+  `session-host:0.1.0-10@sha256:2198c7556292f12359e6d86c6431161778fa28d2d924694a18781b446cb867aa`)
+  and the default catalog row pins the rebuilt image
+  (`ocbox:1.19.3-15@sha256:0a7c6a0900d7e72a7bd8c3f60d32f9558728cea70f47798fe694b81f9a15f719`);
+  no behaviour beyond #438's streaming.
+- feat(presence): the session presence tier and the AgentPage Chat tab (#361,
+  M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
+  session channel writes it from stored `status` events (`blocked` +
+  `permission_requested` → kind `permission`), clears it on an
+  identity-checked close (a replaced socket never clears its successor) and
+  the console clears every row before `listen`; the resolver ranks it above
+  the OSC and manifest tiers and never ages it, so a long turn or a long
+  hold is not reported idle. The agent page gains a Chat tab (`Chat` from
+  #359) only for a harness whose enabled catalog row passes
+  `isChatDeclared`; it comes first and is the default tab for such an agent
+  (Terminal for every other), renders #359's view while the agent runs and a
+  status-matched start prompt otherwise, carries the decided note that chat
+  and terminal are separate processes sharing files but not the
+  conversation, and mounts the stream only while selected. The agent store
+  polls every 500 ms (was five seconds) so a status change is visible within
+  a second, and the session tier clears again if a write lands after its
+  channel has gone. The temporary `/agents/:id/chat` route is removed.
+  The OSC and manifest tiers keep their writers and stamps; the PG cases run in CI.
+
+- feat(chat): inline approvals in the conversation (#360, M24) —
+  `chat/ApprovalPrompt.tsx` renders a harness permission request with one
+  button per offered option (`allow_once`/`allow_session`/`deny`, no
+  fourth option or remember control), sends the choice once and waits for
+  the stream's `decided` event instead of rendering optimistically (a 409
+  shows the already-answered copy, a timeout renders as expired). Pending
+  network rules render in the same list
+  through the Configuration tab's own polled path (now
+  `lib/useNetworkRequests.ts`, shared with `NetworkRequestsList`): the
+  server-computed blocked/unsupported/unapprovable states gate Approve
+  exactly as on the tab, an admin-only ceiling is reflected from the
+  session flag; a pending API-origin proposal carries the Administration
+  advisory wording (upstream ai-openshell/openshell#6212); after a decision
+  one shared note distinguishes the two approvals — an advisor proposal is
+  approved and recorded but does not take effect (the proposed host stays
+  denied), while a denial draft on a ceiling-blocked host keeps the
+  Configuration tab's "rule is live now, the next apply closes it again"
+  advisory; and the empty-state copy never renders beside a pending
+  approval. `lib/sessionApi.ts` gains
+  `decidePermission`; the chat list takes the agent and session ids it
+  needs. A 409 `permission_already_decided` reconnects the event stream
+  from the last seq so the winner's `decided` event arrives, and a decided
+  request names the deciding user's username (subject fallback on
+  pre-existing events). Vitest only — live and both-theme rows belong to
+  the #363 gate.
+- feat(chat): the chat view streams a session and sends messages (#359, M24) —
+  `lib/sessionApi.ts` wraps the six session routes through `apiJson` with one
+  error mapper; `chat/useSessionStream.ts` follows the event stream from a
+  `seq` cursor (dedupe, `?after=` reconnect, 1 s→15 s backoff, five attempts,
+  manual reconnect) behind an injectable `EventSource` factory; the view folds
+  the seven shared event kinds into messages, in-place tool activity and an
+  approval placeholder (#360), renders agent Markdown through
+  `react-markdown`+`remark-gfm`+`rehype-sanitize` with raw HTML dropped and
+  safe links, and covers empty, connecting, waking and error states with a
+  keyboard- and screen-reader-usable composer. No message text enters browser
+  storage or the URL. Mounted only behind the temporary `/agents/:id/chat`
+  route until #361; Vitest only — browser rows are the verifier's.
+- docs(sessions): the M23 session layer is documented (#358, M23) — the
+  architecture overview now carries the in-sandbox session host (ACP
+  ownership, dial-out channel, journal and replay), the `sessions/` module
+  and its stores, the 29-event audit table and the `/agent-channel/`
+  authentication and endpoint-exclusivity rules; `api.md` documents the
+  seven routes with their authorization matrix and the catalog
+  `interfaces`/`sessionCommand`/`sessionResume` fields; `deployment.md`
+  the three new values; `agent-profile.md` and `apps/backend/AGENTS.md`
+  the new workspace, hard triggers and session test matrix; `AGENTS.md`
+  gains invariant 9 (owner wording, D8) and an ADR-016 index row; the
+  harness-image contract's shifted references are corrected. Live facts
+  are the gate's; the permission rows and the console-restart row are
+  unit-tested, not live.
+- feat(sessions): hold, decide and expire permission requests (#356, M23) —
+  one `POST /api/agents/:id/sessions/:sid/permissions/:requestId` route
+  (`{ decision }` of `allow_once`/`allow_session`/`deny`) decides a pending
+  harness approval for the owner or a shared principal; an administrator
+  who is not the owner answers `403 admin_metadata_only` (D-F). The first
+  decision wins through ONE conditional update (one `200`, one `409`), and
+  exactly one `decided` event, one `permission_decision` command and one
+  `session.permission` audit line (ids + option only) are committed per
+  accepted decision. Unanswered requests expire to `deny` after
+  `sessions.permissionTimeoutSeconds` (default 300, new chart key →
+  `SESSION_PERMISSION_TIMEOUT_S`): the sweeper appends `expired`, queues the
+  deny and audits `option: 'expired'`, while the sandbox's own backstop
+  denies at the setting + 30 s. The OpenCode adapter now maps `always` to
+  the host-owned `allow_session` scope (never a permanent grant), only
+  offers it when a one-shot option exists, synthesizes `deny` as a cancel
+  when the harness has no reject path, and the host no longer duplicates a
+  console decision with a second `decided` event.
+- feat(images): ocbox at terminal parity plus the session host (#357, M23) —
+  the in-repo ocbox image installs OpenCode 1.19.3 with the npm SRI and the
+  version guard, creates the four state dirs, and copies
+  `/usr/local/bin/jukebox-session-host` plus its published SHA-256 from
+  the digest-pinned #352 OCI image; the build verifies the checksum and
+  the contract's `session_host` entry. The catalog pin moves to the
+  in-repo digest; the chat row stays behind the M23 gate.
+- feat(sessions): the session API and the SSE event stream (#355, M23) —
+  six authenticated routes under `/api/agents/:id` (list/create sessions,
+  stored events, the live stream, messages and cancel) with the agent
+  access matrix (owner/shared read and write; administrators see session
+  metadata only) and one `404 session_not_found` body for unknown, foreign
+  and malformed session ids. A message appends the user event and its
+  `prompt` command in one transaction, publishes the event before the
+  `202` and sets `delivered_at` only on the host's `command_ack`, so a
+  channel-down prompt is replayed exactly once. The stream is server-sent
+  events with `Last-Event-ID`/`?after=` resume, `seq` de-duplication, a
+  15 s keep-alive and a final `event: revoked` frame on share removal or
+  shutdown; open streams are bounded by
+  `consoleLimits.sessionMaxStreamsPerAgent` (default 3) and
+  `consoleLimits.sessionMaxStreamsPerUser` (default 8, admins exempt from
+  the per-user bound only). Three new audit events (`session.create`,
+  `session.message`, `session.cancel`) carry ids and the text's byte
+  length only, never conversation content.
+- feat(sessions): the session host in the sandbox (#352, M23) — a new
+  `apps/session-host` workspace that owns the harness over ACP (stdio
+  JSON-RPC), maps OpenCode notifications to the shared seven-kind event
+  model, journals unacked events and executed command ids in
+  `$HOME/.jukebox/session-host/`, and dials out to the console channel with
+  hello/ack/command_ack, a 20 s ping and 1 s→15 s reconnect backoff. It holds
+  no credential (the supervisor substitutes it in the handshake), splits
+  oversized agent text at the payload bound (D-A), suppresses `session/load`
+  replay, owns `allow_session` scope and the permission backstop, and logs
+  ids/types/sizes/codes only. CI publishes a digest-pinned OCI image with
+  `/jukebox-session-host` and its SHA-256 for the ocbox image to copy.
+- feat(sessions): session composition and the harness chat catalog fields
+  (#354, M23) — a catalog row can declare `interfaces` (`chat`, `terminal`,
+  `web`), its `sessionCommand` argv (≤ 8 tokens, 64 bytes each, 256 total)
+  and `sessionResume` (migration `022`; ocbox seeded as `chat`). A
+  chat-declared harness composes the `aj-channel-<agentId>` provider, four
+  non-secret env values (`JUKEBOX_CHANNEL_URL`, `JUKEBOX_AGENT_ID`,
+  `JUKEBOX_SESSION_COMMAND` as a JSON argv, `JUKEBOX_PERMISSION_TIMEOUT_S`
+  from `SESSION_PERMISSION_TIMEOUT_S`, default 300) and exactly one
+  platform rule for the console host, restricted to the session-host binary
+  (the channel provider's own `/agent-channel/**` path scope belongs to
+  #353). Every
+  other source naming that host is refused at write time
+  (`console_host_reserved` on agent config hosts, shared-provider attach and
+  approval) and dropped at compose time; a chat agent's start runs an
+  idempotent `tmux -L jukebox-session-host has-session || new-session`.
+  The admin catalog UI shows the declaration and edits it, with a
+  server-mirrored chat↔command cross-field rule.
+- feat(sessions): the session channel endpoint and per-agent credential
+  (#353, M23) — `/agent-channel/<agentId>` joins the one raw upgrade
+  dispatcher; the session host's bearer is verified as `sha256` against
+  `agent_channel_keys` (migration `021`) before the handshake, then hello
+  protocol 1, one live channel per agent (4414), a foreign agent `hello`
+  (4413; a session this agent does not have answers a per-session `revoked`
+  frame, #362), 256 KiB frame and token-bucket caps (4411/4412), resume acks
+  and the at-least-once outbox flush. The `aj-channel-<agentId>` provider
+  authorizes only the console host and port with `/agent-channel/**` for
+  `SESSION_CHANNEL_BINARIES`, is minted on create, reused on start and
+  rotated on recreate; only the hash is stored. The agent DELETE releases
+  it and the orphan sweep recognises it. No session API or UI yet.
+- feat(sessions): the shared session contract and its schema (#351, M23) —
+  `packages/shared/src/sessions.ts` defines the seven event kinds, the
+  channel frames (`hello`/`event`/`ack`/`command`/`command_ack`), the five
+  commands, the 240 KiB payload / 256 KiB frame / 32 KiB message caps,
+  protocol 1, the channel constants and the console-host-only predicate.
+  Migrations `018`–`020` add `sessions` (with `last_event_at` and
+  `content_deleted_at` for retention), `session_events` (payload is the only
+  conversation content; unique `(session_id, host_event_id)`) and
+  `session_outbox` (delivered only on `command_ack`); the three stores make
+  the append gap-free under concurrency and idempotent on a replay.
+- feat(images): the ompbox browser variant (#415, M32) — a
+  harness-agnostic layer built FROM the plain ompbox digest of the same
+  workflow run and published as the second tag
+  `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<plain tag>-browser`.
+  It installs Chromium (EPEL 10), the DejaVu Sans font (BaseOS) and
+  Playwright 1.65.2 under `/usr/local/lib/jukebox-browser` — the sandbox
+  filesystem policy grants `/usr`, not `/opt` — and launches the packaged
+  Chromium with an explicit `executablePath` because Playwright does not
+  read `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`. The workflow builds the
+  plain ompbox image in its own job so the variant can extend that run's
+  pushed digest, and the new `browser` contract stage proves Chromium,
+  Playwright, the env and a real headless screenshot before the push;
+  the plain image stays browser-free (`browser_absent`). No catalog
+  default changes: an administrator opts in by pinning the ompbox row.
+- feat(images): ompbox pre-bakes Oh My Pi's tree-sitter grammars
+  (#117, M32). The build runs `images/ompbox/prebake-grammars.mjs`
+  against the installed natives addon: it fetches the
+  `stencil-hq/wasm-grammars` release named by `GRAMMARS_RELEASE`
+  (default `v1`), requires every manifest entry to match the addon's
+  own `{file,size,sha256,release}` pin, verifies each decompressed
+  `.wasm` and writes it atomically into `<PI_NATIVES_DIR>/grammars`.
+  `/etc/codebox/omp-grammars.txt` records the 39 files (84,091,954
+  bytes); the natives tree stays root-owned `a+rX,go-w`, and omp needs
+  no network access for a grammar at run time. Contract entry 10
+  (`check_grammars`, ompbox only) verifies the list, the file hashes
+  and the addon's `installed` view offline. The ompbox catalog pin moves
+  to the run-5 digest (run 47378143726, whose contract passed including
+  `PASS grammars`); no other harness image changes.
+- feat(images): the four coding harness images — ccbox (Claude Code
+  2.1.303), qcbox (Qwen Code 0.25.3), cxbox (Codex CLI 0.163.0) and
+  ompbox (Oh My Pi 18.12.2) — each one directory on the harness base
+  (#397), with a required `HARNESS_VERSION` and a build-time `--version`
+  guard. Integrity: Claude Code's versioned `manifest.json` SHA-256 and
+  size, the npm registry SRI for Qwen and Codex, and omp's
+  `SHA256SUMS.txt`; the ompbox build pre-extracts the natives addon into
+  `/usr/local/lib/omp/natives` and makes it read-only for the sandbox
+  uid. The image contract's filesystem credential marker is now
+  assignment-shaped (`_authToken` followed by `=` or `:`), because the
+  released Claude Code and Oh My Pi binaries legitimately contain the
+  bare npm config key. The catalog pins switch to the built digests in
+  the same item (#398, M32).
+- feat(images): a written harness image contract, a CentOS Stream 10 base
+  image built from a digest-pinned `BASE_IMAGE`, the stage-aware
+  `images/contract-check.sh` and the harness-images workflow that
+  publishes `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` with
+  the `tag@sha256:<digest>` pin in the job summary (#397, M32). No catalog
+  pin changes: the five harnesses keep their current images until
+  #398/#357.
+- docs: spike S20 finds standard token exchange works on the dev Keycloak
+  (RHBK 26.4.18, no preview feature): a confidential client exchanges a
+  user's access token for one whose only audience is `agents-jukebox-api`,
+  with the same `sub`, full-path `groups` and a 900 s lifetime, and the
+  console's `jose` verification accepts it. The realm change (a
+  `record-store-artie` client, an `agents-jukebox-api` audience and an
+  optional audience scope) is recorded as a diff, and the fallback (an
+  audience mapper on the login client) as the degraded option (#347, M22).
+- docs(spikes): S19 records OpenCode's ACP wire — a dependency-free
+  client drove `opencode acp` 1.19.3 in the pinned ocbox image through
+  initialize, session/new, tool turns, permissions (allow once, always,
+  reject), mid-turn cancel, usage and same-pod `session/load`; a
+  trivial skill is discovered from `.opencode/skills`. The session host
+  must implement `fs/write_text_file` (withheld capability is ignored),
+  own permission scope and timeout (`always` is in-process and per
+  tool), keep the ACP pipe open (stdin EOF exits the harness and kills
+  the turn), and build with the Node 26 SEA tool (`--build-sea` plus an
+  esbuild CJS bundle, 152,862,304-byte executable). Resume works after a
+  same-pod restart and after Stop/Start on the surviving home volume
+  (new pod, same SQLite store); `lessons.md` and
+  `docs/project/spikes/S19-acp-session-host.md` carry the facts (#346,
+  M22).
+- docs: ADR-016 decides the session layer — a TypeScript session host in
+  the sandbox (`apps/session-host`), dial-out over a WebSocket with a
+  per-agent OpenShell provider credential, the seven-kind event model, SSE
+  plus POST for the browser, Node 26 SEA packaging, image-entrypoint
+  start-up, checksum distribution and versioned hello. It complements
+  ADR-004, which is unchanged apart from an amendment note. Evidence: S18
+  and S19 (#349, M22).
+- docs: spike S18 records that a sandbox can hold an authenticated
+  WebSocket to the console's edge-TLS Route through the supervisor proxy, that
+  a provider substitutes the per-agent bearer credential in the upgrade
+  handshake (`protocol: websocket`, host+path scoped), and that substitution
+  is endpoint-scoped rather than binary-scoped — the channel host and path
+  must therefore be unreachable by every other rule. Verdict: dial-out; exec
+  stays for control frames only (latency 58 ms/frame). (#345, M22).
+- docs: ADR-017 moves into M25 as a new item 25.9 (#417), written with
+  the code for offerings and delegated identity; item 25.8 (#371), in
+  M33, now adds skill delivery and first-task semantics to it. The M25
+  gate is confirmed by the owner (`docs/project/plans/phase-5.md`).
+- docs: desk research ahead of the Phase 5 live spikes
+  (`docs/project/spikes/phase-5-desk-research.md`) — what the
+  documentation establishes for S22, S18, S19 and S20, and what only the
+  live runs can tell. Nothing was run; these are not spike findings. The
+  headline: OpenShell documents a `github-app-installation` credential
+  refresh strategy, which may reduce item 28.4 (#389) to configuration.
+- docs: a readiness review of the Phase 5 issues for the coding orchestra
+  (`docs/project/plans/phase-5-orchestra-readiness.md`, M29) — a desk
+  review of the 69 planned issues against one-issue-per-fresh-session
+  work: twelve findings for items 29.4 to 29.7 (#402 to #405), the waves
+  per milestone, the open questions sorted by who can answer them, and
+  draft loop prompts for the pilot and the implementers, and the seven
+  decisions the owner took on them the same day (an ompbox pilot, what
+  the pilot may do alone, three milestone re-cuts). `phase-5.md`,
+  `overall-plan.md` and `AGENTS.md` follow: milestones M32 (*Harness
+  images*: #397, #398, #117) and M33 (*Offerings on sessions*: #368 to
+  #371) are added, #274 moves to M31, and M25 keeps #364 to #367. The
+  owner's answers to the specs' open questions are recorded too, with a
+  new item 32.1 (#415), a browser variant of the coding images.
+- docs: the target architecture, or north star
+  (`docs/architecture/target-architecture.md`), and the Phase 5 plan,
+  M22–M31 (`docs/project/plans/phase-5.md`) — the move from a terminal
+  console to an agent session platform: a session layer with a chat
+  interface, provisioning from an offering document with delegated
+  identity, a declarative lifecycle, harness images built in this
+  repository, and a team of coding agents running on Jukebox itself. The
+  plan was revised with the owner on 2026-12-03, records his decisions,
+  and is mirrored to GitHub as milestones M22 to M31 with one issue per
+  item (#345 to #391, #397 to #405, #408 to #412, and the earlier issues #117, #135,
+  #271, #274, #275, #323, #342 and #343, scheduled into the phase). Indexed from
+  `AGENTS.md`, `docs/README.md` and `docs/project/overall-plan.md`.
+- feat(dev-install): converge the gateway-global policy-advisor settings
+  (#112, M21). A new `settings` step (after `console`, before `profiles`)
+  runs an ids-only `ops settings` command inside the console pod: it reads
+  `agent_policy_proposals_enabled` and `proposal_approval_mode` through the
+  gateway facade, writes only missing/drifted values globally (`true` /
+  `manual`; no sandbox scope, no chart key, no UI/API toggle, no other
+  approval mode), reads back, and exits 1 on residual drift; `settings
+  --check` is the read-only mode. A second run prints `unchanged` with an
+  equal settings revision (the ADR-014 twice test). The Administration
+  advisor card now states the 0.1.11 truth: proposals are drafted and
+  held for manual approval, and the in-sandbox guide is not installed on
+  this gateway (#335, upstream #3698).
+
+### Changed
+
+- chore(harness): the repository is profile-agnostic — `.omp/config.yml`
+  no longer sets `modelRoles` or a fallback policy, and the agent
+  profile's *Models* section, the `implement-milestone` skill and
+  `AGENTS.md` name role aliases only; which model serves a role belongs
+  to the launch profile, outside the repository. The implementer's
+  default role moves from `slow` to `task`, so the writer, reviewer and
+  judgment tiers are three aliases. New under `scripts/harness/`: a
+  dependency-free guard test (`profile-agnostic.test.sh`) and two
+  preflight scripts (`check-models.sh`, `probe-agent.sh`). The Phase 5
+  plan and the orchestra readiness review record the decision of
+  2026-12-06 (item 29.6: profiles are mounted read-only, not committed);
+  the gateway facts that left the profile are in `lessons.md`; stale
+  milestone and count references in the agent profile now point at
+  `status.md`; the block `turbo` appended to `AGENTS.md` is switched off
+  (`"agentGuidance": false`).
+
+- docs(status): record M23 merged into `dev` (PR #435), the permission-ask
+  fix (PR #436), and the M24 plan awaiting approval.
+
+- feat(harness-catalog): pin ccbox, qcbox, cxbox and ompbox to the images
+  built in this repository (#398, M32). The four catalog refs (the final
+  Node-pinned rebuild, run 47372660738):
+  - ccbox `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b`
+  - qcbox `quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.25.3-4@sha256:25b10dcb7441b0abd7bc6c9401099d9ea6abf4434296063efaff0187789fc912`
+  - cxbox `quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061`
+  - ompbox `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-4@sha256:8528a01e8af2aee0336633f3924a41f72dc54f49e382168564547a06a102cfff`
+  ocbox keeps `quay.io/guimou/ocbox:1.19.3-1@sha256:da104761057380af557dd4c36b8bac52045b07486e8adf012d1cfe1a01583e95`
+  until #357. The invariant-5 test asserts the shared
+  `HARNESS_IMAGE_PATTERN` (registry-agnostic) instead of a
+  `quay.io/guimou` regex, the admin test derives the expected tag from
+  the pin, and the fixture-only registry strings and the four profile
+  descriptions are updated.
+- docs(preflight): the sandbox-egress preflight policy now lists both
+  `/bin/bash` and `/usr/bin/bash` (#398, M32). On the 0.1.11 image the
+  exec shell resolves to `/usr/bin/bash`; a policy naming only
+  `/bin/bash` denied the allowed host (verified 2026-12-04:
+  `example.com:443` `Permission denied` with `policy.local` connected;
+  with both paths `CONNECTED` + `POLICY_LOCAL`, no panic). `lessons.md`
+  records the fact and the Node minor incompatibility.
+- chore(toolchain): move the console and its toolchain from Node 22 to
+  Node 26 in one change — both `Dockerfile` stages pin `node:26-slim` by
+  manifest-list digest, `.nvmrc` and the root `engines` range name 26.14.0,
+  `@types/node` moves to ^26.6.11 with the lockfile, and the README,
+  CONTRIBUTING and backend AGENTS notes follow. Dependabot ignores major
+  bumps of the base image and of the types; CI's Node 26 jobs are the
+  evidence for typecheck, lint and dedupe (#408, M22).
+- docs(status): `status.md` now reflects the Phase 5 re-cut — `dev` at
+  `cb0e50f7`, the merges since #395 (#406 the only code), a section on
+  where the plan stands (M22 to M33, M32 and M33 added, items 32.1 #415
+  and 25.9 #417 still without a spec comment, what can start with no
+  spike), and the open owner points.
+- docs(advisor): record that OpenShell 0.1.11's in-sandbox policy-advisor
+  guide files are not installed in any mode (#335, M21; upstream
+  ai-openshell/openshell#3698). The advisor API and manual denial drafts
+  work (`policy.local` 200; pending L4 `UNSPECIFIED` chunks held by
+  `manual`), so #112 ships the enablement and the manual-only guarantee
+  without a guide-presence row; ADR-012 § Amendment 2026-12-03, the
+  deployment known-limit note and `lessons.md` carry the split.
+
+### Fixed
+
+- fix(session-host): stream assistant text as it arrives (#438, M24) — the
+  adapter coalesces ACP message chunks per console session and flushes at most
+  every 250 ms, holding back the trailing code point so every started message
+  ends with exactly one non-empty `final: true` slice; a tool call, a permission
+  ask, a message-id change and the turn end flush immediately, a failed prompt
+  or harness exit finalizes the held tail before its status/ended event, and a
+  chunk that arrives after the turn ended is dropped instead of reopening the
+  run; the 240 KiB payload bound still splits before the cap. The chat view now
+  shows a tool-free answer streaming in; no console, backend, shared or
+  frontend change.
+
+- fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
+  `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
+  'ask' }`; without it OpenCode auto-approves every tool call, so no
+  `permission` event ever reached the console and the approval UI had nothing
+  to show. `webfetch` stays auto-approved (the S19-proven minimum); the filter
+  is the harness's per-create env, so the terminal TUI asks too and an
+  existing agent picks it up on recreate.
+
+- fix(sessions): three defects found by the M23 gate (#352/#353/#357, M23) —
+  the ocbox image installs `libatomic` (the Node SEA session host failed to
+  exec without it, and the build now fails on any unresolved library); the
+  host sends the supervisor's `openshell:resolve:env:` placeholder as the
+  WebSocket handshake bearer (the egress proxy substitutes the real secret;
+  without the header the console answered 401 and the host reconnected
+  forever); and the resume ack's empty `hostEventId` is accepted (the host
+  rejected it as `channel_invalid_frame`, so the outbox never flushed after a
+  reconnect). Images: ocbox `1.19.3-13`, session-host `0.1.0-8`.
+
+- fix(dev-install): with `MAAS_PROXY_ENABLED=true`, `install.sh profiles`
+  now also points the cxbox Codex profile (`m8-cxbox-codex-maas`) at the
+  proxy host with `/maas/v1/**`, matching the console's existing cxbox
+  credential path and the codex shim's preference for
+  `JUKEBOX_ANTHROPIC_BASE_URL` (#424). The other three inference profiles
+  keep MaaS `/v1/**`; with the proxy off both profiles stay on MaaS. No
+  image, catalog pin or chart-value change.
+- fix(credentials): match the Node tarball path in the qcbox profile
+  (#398, M32). The official Node tarball runs qwen's egress as
+  `/usr/local/bin/node`, but the profile only named the
+  `/usr/bin/node-24` symlink, so the supervisor denied the MaaS call
+  (`connect EACCES 198.18.0.4:443`). `HARNESS_BINARIES.qcbox` and
+  `qcbox-qwen.yaml` now list both paths; the drift test pins the equality
+  and the egress preflight passes.
+- fix(images): pin Node 24.18.0 in the harness base (#398, M32). Stream's
+  floating `nodejs24` resolved to 24.22.3, which segfaults qwen 0.25.3's
+  TUI native module (`qwen --auth-type openai`, status 139); the owner's
+  image on Node 24.18.0 runs the same qwen version. The base now installs
+  the checksum-verified official `node-v24.18.0-linux-x64.tar.xz` under
+  `/usr/local` and keeps `/usr/bin/node-24`, `/usr/bin/node`,
+  `/usr/bin/npm` and `/usr/bin/npx` symlinks; the contract asserts both
+  node symlinks resolve to `/usr/local/bin/node` and `node --version` is
+  exactly v24.18.0. The final rebuild (run 47372660738, commit E included)
+  republished all four; the catalog refs above are its digests. The live
+  rows ran on the run-3 images, whose only difference from run 4 is the
+  embedded contract-check script (no runtime path); the qcbox MaaS row was
+  re-proven after the live profile update.
+- fix(credentials): refuse a relayed credential whose env var the ccbox
+  harness consumes for its own auth path (#394, M21).
+  `POST /api/agents/:id/credentials` answers the same typed
+  `400 credential_env_var_conflict` for `ANTHROPIC_API_KEY` on ccbox —
+  Claude Code presents it as `x-api-key`, overriding the platform
+  provider's bearer `ANTHROPIC_AUTH_TOKEN` and failing the turn — with a
+  message naming the harness behaviour, before any row, secret registration
+  or provider write. The new `HARNESS_CONSUMED_ENV` table is harness
+  behaviour, not a profile declaration, so it is not YAML-pinned; the check
+  keeps the #334 ordering, the fail-closed profile read and the
+  empty-`LAUNCH_PROVIDER_<HARNESS>` skip. A row created before this guard
+  is not auto-detected: its turn fails with the model provider's `403`, and
+  the remedy is delete + recreate with a non-consumed name. No new error
+  code, no frontend change; shared providers remain #342.
+- docs(advisor): record that approving an **API proposal** merges an inert
+  rule (no `binaries`/`any_binary`; upstream
+  ai-openshell/openshell#6212) while denial drafts take effect (#393, M21).
+  The `deployment.md` known-limit note and the Administration copy say so.
+- fix(credentials): reject a relayed credential whose env var the agent
+  harness's platform provider already supplies (#334, M21).
+  `POST /api/agents/:id/credentials` answers a typed
+  `400 credential_env_var_conflict` naming the variable and the conflicting
+  platform provider before any row, secret registration or provider write;
+  the env-key authority is the committed `HARNESS_PLATFORM_ENV` table pinned
+  to `infra/openshell/profiles/*.yaml` by the consistency test, with the
+  matching live profile unioned in. A profile-read failure fails closed
+  (`502 credential_env_check_unavailable`), and an empty
+  `LAUNCH_PROVIDER_<HARNESS>` disables the check. A collision that still
+  reaches sandbox create (a pre-existing row, or a provider lagging a
+  committed profile rename) answers `502 credential_env_var_conflict` on
+  start/recreate with a fixed delete-and-recreate remedy instead of the
+  opaque `agent_runtime_failed`; the SPA's lifecycle and credential error
+  maps show the backend copy and the credential form no longer suggests
+  `ANTHROPIC_AUTH_TOKEN`. Shared providers are #342.
+
 ## [0.6.0] — 2026-12-02
 
 The Phase 4 release: identity/session security with PostgreSQL-backed `/term`

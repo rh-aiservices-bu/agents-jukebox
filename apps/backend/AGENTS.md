@@ -2,7 +2,7 @@
 
 ## Context
 
-- Node 22 + TypeScript (ESM, `module: NodeNext`) + Fastify 5.
+- Node 26 + TypeScript (ESM, `module: NodeNext`) + Fastify 5.
 - `src/app.ts` exports `createApp()` (the injection point for all routes);
   `src/index.ts` is the only file that calls `.listen()`.
 - **Gotcha:** NodeNext ESM requires the `.js` extension on relative
@@ -195,9 +195,77 @@
   the agent id plus a snapshot of the minting principal (`sub`, groups,
   admin flag) for the upgrade's re-authorization.
 
+## Sessions
+
+- Tables and stores: `sessions` (`018`), `session_events` (`019`; the payload
+  is the only place conversation content lives), `session_outbox` (`020`;
+  delivered only on `command_ack`), `agent_channel_keys` (`021`; SHA-256
+  only) and `session_permission_requests` (`023`). Bind them once in
+  `src/sessions/index.ts` (`bindSessionStores`, `bindSessionApiStores`,
+  `bindSessionPermissionStore`); a route never opens a pool.
+- The channel (`sessions/channel.ts`) owns `/agent-channel/<agentId>` on the
+  ONE raw upgrade table (`upgrade.ts`, installed once by `registerRoutes`).
+  Hash the bearer and compare it with the key row before the handshake; one
+  live channel per agent (4414), a `hello` naming another agent closes 4413,
+  an event for a session this agent does not have (deleted, or another
+  agent's) answers a per-session `revoked` frame and is never stored, acked
+  or published (#362), frame and token-bucket caps close 4411/4412.
+  `channel-credential.ts` mints the
+  `aj-channel-<agentId>` provider (hash-only row, reused on start, rotated on
+  recreate, released by the agent DELETE and the orphan sweep).
+- Endpoint exclusivity is load-bearing (S18): the console host is a
+  `platform` network rule for the session-host binary only, emitted after the
+  ceiling and blocklist; every other rule source naming it is refused
+  (`400 console_host_reserved`) or dropped at compose. Never put the host in
+  a user rule, an approved rule or the MaaS profile.
+- The API and stream (`routes.ts`, `stream.ts`, `service.ts`, `bus.ts`,
+  `permissions.ts`): eight routes under `/api/agents/:id` through
+  `loadAgentForUser`, admin metadata-only with `title: ''` in the list,
+  one `session_not_found` body; SSE with `Last-Event-ID`/`after`, `seq`
+  de-duplication and a 15 s heartbeat; caps
+  `SESSION_MAX_STREAMS_PER_AGENT`/`_USER`; revocation and the `preClose`
+  drain close every stream. Permission decisions are owner/shared only
+  (D-F), one conditional update; the sweeper owns `expired`. The session
+  DELETE is the family's one owner-only route (`requireOwner: true`, then
+  `role === 'admin'` ⇒ `admin_metadata_only`): the agent-scoped row delete,
+  `204`, the schema's cascade for events/outbox/permission rows, a
+  per-session stream revocation (`closeSession`, the existing `revoked`
+  frame), a per-session `revoked` channel frame so the host drops that
+  session's unacknowledged journal events (no replay loop; other sessions
+  stay live) and exactly one `session.delete` audit line with ids only; no
+  age recheck (the owner may delete at any time). A host event for a session
+  whose row is gone answers the same `revoked` frame (`session_not_found`),
+  and a message whose append races the delete answers `404
+  session_not_found`.
+- Retention (`retention.ts`): hourly in bounded batches (20 × 500 ids), one
+  replica at a time under the `'ajrt'` advisory lock (the pool needs ≥ 2
+  clients; boot fails loud when retention is enabled with
+  `DATABASE_POOL_MAX < 2`), `0` = keep everything. It deletes a session's
+  content in one transaction per session via `deleteSessionContent` (event
+  rows in bounded chunks, then outbox + permission rows) and keeps the row
+  and `next_seq` while clearing the title; the cutoff is re-checked inside
+  that transaction, so a message accepted after the candidate selection
+  keeps the content. One session's failure is counted, its id excluded for
+  the rest of the tick (so it cannot hide later rows) and retried next
+  tick — never an aborted tick. The log line carries
+  `{deleted,failed,batches}` only, plus a code-and-counts warn for
+  failures. The first user message titles an untitled session inside the
+  message transaction (never overwrites a supplied title), and the message
+  append re-checks `state = 'active'` under the row lock. The production
+  append wrappers also default `requireContent`: a late host event on a
+  content-deleted session is refused (`SessionContentDeletedError`) and
+  the channel drops the frame (ids/code only) without closing; the
+  permission store's own transactions call `appendSessionEventTo` directly
+  and stay tolerant.
+- Hard rule (invariant 9): no message text, tool input/output or file content
+  in a log line, an audit line or a non-session column — ids, types, sizes,
+  `seq` and the actor only. Each unsafe route audits exactly once
+  (`session.create|message|cancel|delete|permission`;
+  `audit-coverage.test.ts`).
+
 ## Ops CLI, term bootstrap, harness wiring
 
-- `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles`) is a
+- `src/ops/` (`cli.ts profiles|status|orphans|credential-profiles|settings [--check]`) is a
   one-shot operator CLI run inside the console pod by `infra/dev-install`.
   It never starts the HTTP server or runs migrations, and it prints ids
   and counts only: never a profile body, config value or env value; errors

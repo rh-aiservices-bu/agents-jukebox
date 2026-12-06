@@ -17,8 +17,10 @@
  *   - no session ⇒ null (session end is a `clear`, never an `idle`
  *     write); pod-phase ≠ running ⇒ read-time null.
  *
- * Precedence (12.3's guard, read-time): a FRESH reported tier wins; a
- * stale or absent reported tier falls through to the manifest tier
+ * Precedence (12.3's guard, read-time, #361 adds the session tier): a
+ * present session tier (its lifetime is the channel, not the clock) wins;
+ * otherwise a FRESH reported tier wins; a stale or absent reported tier
+ * falls through to the manifest tier
  * (#202 fills it — today the manifest columns are NULL, so the
  * fall-through reads null).
  *
@@ -73,6 +75,21 @@ export function resolvePresence(
   }
   if (row === undefined) {
     return null;
+  }
+
+  // #361 (24.3) — the session tier: written from the host's `status` events
+  // while its channel is connected, cleared on close and on console start.
+  // It outranks both screen-derived tiers and is NOT aged: its lifetime is
+  // the connection, and ageing would falsely expire a long turn or a long
+  // blocked hold (the "unknown, not falsely idle" rule below).
+  const sessionState = row.sessionState === null ? undefined : allowedState(row.sessionState);
+  if (sessionState !== undefined) {
+    const presence: AgentPresence = {
+      state: sessionState,
+      lastActivityAt: row.lastActivityAt ?? now.toISOString(),
+    };
+    if (row.sessionKind === 'permission') presence.kind = 'permission';
+    return presence;
   }
 
   const reported = row.reportedState === null ? undefined : allowedState(row.reportedState);
