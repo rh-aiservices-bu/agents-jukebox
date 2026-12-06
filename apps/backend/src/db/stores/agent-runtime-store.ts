@@ -11,7 +11,10 @@
 // DURABLE composition a create/recreate recorded (written only by the create
 // step's two markers below, never by an intent, a claim or a finish), and
 // `channel_state` is the resettable supervision PHASE (grace/recheck/bound).
-// `stop_reason` remains reserved (#374).
+// #374 adds the idle projection: `stop_reason` (reserved by migration 026;
+// `'idle'` only from the guarded system stop) and `idle_stop_at` (the
+// published warning deadline), with the owner switch on
+// `agents.keep_running_until`.
 //
 // Composition rule (fail-closed, #373): the marker always describes the
 // sandbox the row currently observes. Because the gateway accept is an
@@ -65,6 +68,36 @@ export interface LifecycleState {
    *  the attempt bound; `none` = not a chat composition. An intent resets
    *  it; it is not the composition. */
   channelState: string | null;
+  /** #374 — `'idle'` after a platform idle stop; NULL for a user stop/start
+   *  (closed vocabulary, written by the intent path only). */
+  stopReason: 'idle' | null;
+  /** #374 — the projected stop deadline (ISO) while running; NULL otherwise. */
+  idleStopAt: string | null;
+  /** #374 — the owner switch's expiry (ISO); NULL/expired = off. */
+  keepRunningUntil: string | null;
+}
+
+/** #374 — the guarded system stop's volatile re-check (D7). */
+export interface IdleStopGuard {
+  /** The sweep's idle-since stamp: `agent_status.last_activity_at` must
+   *  still be at or before it, i.e. no state-word change since the read. */
+  idleSince: Date;
+  /** #374 fix r1 — the delivered-prompt grace: a prompt the host ACKED
+   *  (`session_outbox.delivered_at`) after this instant blocks the stop.
+   *  The ack lands a channel round-trip before the turn's first `working`
+   *  status event, so without the grace the guard sees no queued prompt and
+   *  a quiet stamp and stops a just-delivered turn. */
+  promptGraceSince: Date;
+  /** #374 fix r1 — the sweep's in-process terminal evidence, re-read here
+   *  under the lock: the sweep's snapshot predates the hold exec (up to 5 s)
+   *  and a socket attached in that window must abort the stop. Synchronous
+   *  by contract — it runs inside the open transaction. */
+  attached: () => boolean;
+}
+
+export interface DesiredStateResult extends LifecycleState {
+  /** false = a guarded system stop found the row moved and wrote nothing. */
+  committed: boolean;
 }
 
 /** #375 — the wake intent's outcome. `wrote` is true only when THIS call
@@ -85,7 +118,12 @@ export interface AgentRuntimeStore {
     agentId: string,
     desired: LifecycleDesiredState,
     actor: LifecycleActor,
-  ): Promise<LifecycleState | undefined>;
+    guard?: IdleStopGuard,
+  ): Promise<DesiredStateResult | undefined>;
+  /** #374 — the owner keep-running switch: 0 clears; > 0 sets
+   *  `now() + minutes`. undefined = no agent row. The route clamps the
+   *  minutes against the admin cap before calling. */
+  setKeepRunningUntil(agentId: string, minutes: number): Promise<string | null | undefined>;
   /** #375 — the message wake. Writes `desired_state = 'running'` only when
    *  the intent is not already current (`desired_state <> 'running'`, a
    *  missing runtime row, or an exhausted failure budget), so a burst of
@@ -146,6 +184,9 @@ interface LifecycleRow {
   last_error: string | null;
   chat_composed: boolean;
   channel_state: string | null;
+  stop_reason: string | null;
+  idle_stop_at: Date | null;
+  keep_running_until: Date | null;
 }
 
 function toLifecycleState(row: LifecycleRow): LifecycleState {
@@ -159,6 +200,11 @@ function toLifecycleState(row: LifecycleRow): LifecycleState {
     lastError: row.last_error,
     chatComposed: row.chat_composed,
     channelState: row.channel_state,
+    // #374 — a closed vocabulary: a future word degrades to null rather
+    // than reaching the wire.
+    stopReason: row.stop_reason === 'idle' ? 'idle' : null,
+    idleStopAt: row.idle_stop_at === null ? null : row.idle_stop_at.toISOString(),
+    keepRunningUntil: row.keep_running_until === null ? null : row.keep_running_until.toISOString(),
   };
 }
 
@@ -171,7 +217,10 @@ const LIFECYCLE_SELECT = `
          COALESCE(ar.attempts, 0) AS attempts,
          ar.last_error,
          COALESCE(ar.chat_composed, false) AS chat_composed,
-         ar.channel_state
+         ar.channel_state,
+         ar.stop_reason,
+         ar.idle_stop_at,
+         a.keep_running_until
     FROM agents a
     LEFT JOIN agent_runtime ar ON ar.agent_id = a.id`;
 
@@ -182,8 +231,12 @@ const LIFECYCLE_SELECT = `
  *  which is what makes its step a recreate. The conflict branch resets the
  *  PHASE only: a composed row goes back to NULL (a fresh absence, so the next
  *  evaluation spends its grace before an ensure) and a terminal-only row to
- *  `'none'`; `chat_composed` is never written here. The inserted row's phase
- *  is NULL (no composition recorded yet; the create writes both). */
+ *  `'none'`; `chat_composed` is never written here. The wake/recreate
+ *  branches also clear the idle projection (#374: `stop_reason`/`idle_stop_at`
+ *  — any intent wakes the agent out of "Sleeping"; `setDesiredState` writes
+ *  the markers in its own statement and the sweep republishes the deadline).
+ *  The inserted row's phase is NULL (no composition recorded yet; the create
+ *  writes both). */
 const INTENT_UPSERT_HEAD = `
   INSERT INTO agent_runtime (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)`;
 
@@ -230,29 +283,101 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       );
     },
 
-    // The signature takes the actor for #374/#375's reuse (ADR-015 system
-    // actors); #372 persists nothing from it — the route audits the intent.
-    // Lock order: the agents row first, then the runtime upsert. The
-    // single-statement CTE this replaced locked the runtime row before the
-    // agents row, which deadlocked a concurrent requestRecreate (agents →
-    // runtime) on the same agent.
-    async setDesiredState(agentId, desired, _actor) {
+    // The intent write (#372; #374's guarded system stop). Lock order: the
+    // agents row first, then the runtime upsert. The single-statement CTE
+    // this replaced locked the runtime row before the agents row, which
+    // deadlocked a concurrent requestRecreate (agents → runtime) on the same
+    // agent. A guarded call (only a system stop) re-checks the volatile
+    // conditions under the agents lock — the delivered-prompt grace and the
+    // in-process terminal attachment included (#374 fix r1) — and writes
+    // nothing when the row moved: one commit across sweeps/replicas
+    // (ADR-018 amendment #374).
+    async setDesiredState(agentId, desired, actor, guard) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return undefined;
       }
+      const guarded = desired === 'stopped' && actor.type === 'system' && guard !== undefined;
+      const stopReason =
+        actor.type === 'system' && desired === 'stopped' && actor.reason === 'idle' ? 'idle' : null;
       const client = await db.connect();
       let destroy = false;
       try {
         await client.query('BEGIN');
         try {
-          const locked = await client.query<{ generation: number }>(
-            'SELECT generation FROM agents WHERE id = $1 FOR UPDATE',
-            [agentId],
-          );
-          const agent = locked.rows[0];
-          if (agent === undefined) {
-            await client.query('ROLLBACK');
-            return undefined;
+          let generation: number;
+          if (guarded) {
+            const checked = await client.query<{
+              generation: number;
+              desired_state: string;
+              keep_running: boolean;
+              has_prompt: boolean;
+              recent_prompt: boolean;
+              has_permission: boolean;
+              quiet: boolean;
+            }>(
+              `SELECT a.generation, a.desired_state,
+                      (a.keep_running_until IS NOT NULL AND a.keep_running_until > now())
+                        AS keep_running,
+                      EXISTS (SELECT 1 FROM session_outbox o
+                               WHERE o.agent_id = a.id AND o.delivered_at IS NULL
+                                 AND o.kind = 'prompt') AS has_prompt,
+                      -- #374 fix r1 — a prompt the host acked inside the grace
+                      -- window may be mid-turn: its first working status
+                      -- event has not moved the activity stamp yet.
+                      EXISTS (SELECT 1 FROM session_outbox o
+                               WHERE o.agent_id = a.id AND o.kind = 'prompt'
+                                 AND o.delivered_at IS NOT NULL
+                                 AND o.delivered_at > $3::timestamptz) AS recent_prompt,
+                      EXISTS (SELECT 1 FROM session_permission_requests p
+                               WHERE p.agent_id = a.id AND p.state = 'requested')
+                        AS has_permission,
+                      EXISTS (SELECT 1 FROM agent_status s
+                               WHERE s.agent_id = a.id AND s.last_activity_at <= $2::timestamptz)
+                        AS quiet
+                 FROM agents a
+                WHERE a.id = $1
+                  FOR UPDATE OF a`,
+              [agentId, guard.idleSince, guard.promptGraceSince],
+            );
+            const row = checked.rows[0];
+            if (row === undefined) {
+              await client.query('ROLLBACK');
+              return undefined;
+            }
+            // The in-process attachment predicate runs last, under the lock
+            // and immediately before the write: a terminal attached during
+            // the sweep's gateway hold read aborts the stop (fix r1).
+            if (
+              row.desired_state !== 'running' ||
+              row.keep_running ||
+              row.has_prompt ||
+              row.recent_prompt ||
+              row.has_permission ||
+              !row.quiet ||
+              guard.attached()
+            ) {
+              await client.query('ROLLBACK');
+              const current = await client.query<LifecycleRow>(
+                `${LIFECYCLE_SELECT} WHERE a.id = $1`,
+                [agentId],
+              );
+              const stale = current.rows[0];
+              return stale === undefined
+                ? undefined
+                : { ...toLifecycleState(stale), committed: false };
+            }
+            generation = row.generation;
+          } else {
+            const locked = await client.query<{ generation: number }>(
+              'SELECT generation FROM agents WHERE id = $1 FOR UPDATE',
+              [agentId],
+            );
+            const agent = locked.rows[0];
+            if (agent === undefined) {
+              await client.query('ROLLBACK');
+              return undefined;
+            }
+            generation = agent.generation;
           }
           const upserted = await client.query<{
             observed_state: string;
@@ -261,6 +386,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             last_error: string | null;
             chat_composed: boolean;
             channel_state: string | null;
+            stop_reason: string | null;
+            idle_stop_at: Date | null;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
@@ -272,16 +399,34 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                    intent_version = agent_runtime.intent_version + 1,
                    updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error,
-                       chat_composed, channel_state`,
-            [agentId, agent.generation],
+                       chat_composed, channel_state,
+                       stop_reason, idle_stop_at`,
+            [agentId, generation],
           );
-          const updated = await client.query<{ generation: number }>(
-            'UPDATE agents SET desired_state = $2 WHERE id = $1 RETURNING generation',
+          const updated = await client.query<{
+            generation: number;
+            keep_running_until: Date | null;
+          }>(
+            `UPDATE agents SET desired_state = $2 WHERE id = $1
+             RETURNING generation, keep_running_until`,
             [agentId, desired],
+          );
+          // #374 — the closed stop_reason vocabulary: 'idle' only from the
+          // guarded system stop; every user intent clears it. The warning
+          // deadline is always cleared (the sweep republishes it).
+          const runtimeState = await client.query<{
+            stop_reason: string | null;
+            idle_stop_at: Date | null;
+          }>(
+            `UPDATE agent_runtime SET stop_reason = $2, idle_stop_at = NULL
+              WHERE agent_id = $1
+              RETURNING stop_reason, idle_stop_at`,
+            [agentId, stopReason],
           );
           const runtime = upserted.rows[0];
           const row = updated.rows[0];
-          if (runtime === undefined || row === undefined) {
+          const markers = runtimeState.rows[0];
+          if (runtime === undefined || row === undefined || markers === undefined) {
             await client.query('ROLLBACK');
             return undefined;
           }
@@ -296,6 +441,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             lastError: runtime.last_error,
             chatComposed: runtime.chat_composed,
             channelState: runtime.channel_state,
+            stopReason: markers.stop_reason === 'idle' ? 'idle' : null,
+            idleStopAt: markers.idle_stop_at === null ? null : markers.idle_stop_at.toISOString(),
+            keepRunningUntil:
+              row.keep_running_until === null ? null : row.keep_running_until.toISOString(),
+            committed: true,
           };
         } catch (err) {
           try {
@@ -308,6 +458,29 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       } finally {
         client.release(destroy ? true : undefined);
       }
+    },
+
+    // #374 — the owner keep-running switch. Clamped in SQL so the route and
+    // the store share the clock (`now() + make_interval`); 0 clears. The
+    // date is semantic (an expired value is off), so it serializes as ISO.
+    async setKeepRunningUntil(agentId, minutes) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return undefined;
+      }
+      const result = await db.query<{ keep_running_until: Date | null }>(
+        `UPDATE agents
+            SET keep_running_until = CASE WHEN $2::int > 0
+                  THEN now() + make_interval(mins => $2::int) ELSE NULL END,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING keep_running_until`,
+        [agentId, minutes],
+      );
+      const row = result.rows[0];
+      if (row === undefined) {
+        return undefined;
+      }
+      return row.keep_running_until === null ? null : row.keep_running_until.toISOString();
     },
 
     async ensureRunning(agentId, _actor, opts) {
@@ -327,6 +500,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                     ar.last_error,
                     COALESCE(ar.chat_composed, false) AS chat_composed,
                     ar.channel_state,
+                    ar.stop_reason,
+                    ar.idle_stop_at,
+                    a.keep_running_until,
                     (ar.agent_id IS NOT NULL) AS has_runtime
                FROM agents a
                LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
@@ -351,7 +527,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           }
           // The same upsert/update as setDesiredState, under the already-held
           // agents lock: insert a baseline row or reset the budget, then set
-          // the intent.
+          // the intent. #374 — a wake clears the sleeping markers (a
+          // user-visible wake is never still "Sleeping").
           const upserted = await client.query<{
             observed_state: string;
             applied_generation: number | null;
@@ -368,6 +545,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                      WHEN agent_runtime.chat_composed THEN NULL ELSE 'none'
                    END,
                    intent_version = agent_runtime.intent_version + 1,
+                   stop_reason = NULL, idle_stop_at = NULL,
                    updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error,
                        chat_composed, channel_state`,
@@ -393,6 +571,12 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               lastError: runtime.last_error,
               chatComposed: runtime.chat_composed,
               channelState: runtime.channel_state,
+              stopReason: null,
+              idleStopAt: null,
+              keepRunningUntil:
+                current.keep_running_until === null
+                  ? null
+                  : current.keep_running_until.toISOString(),
             },
             wrote: true,
           };
@@ -437,15 +621,16 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                        WHEN agent_runtime.chat_composed THEN NULL ELSE 'none'
                      END,
                      intent_version = agent_runtime.intent_version + 1,
+                     stop_reason = NULL, idle_stop_at = NULL,
                      updated_at = now()
                RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
-                         chat_composed, channel_state
+                         chat_composed, channel_state, stop_reason, idle_stop_at
              )
              UPDATE agents a SET desired_state = 'running'
                FROM upsert u WHERE a.id = u.agent_id
              RETURNING a.id AS agent_id, a.desired_state, a.generation, u.observed_state,
                        u.applied_generation, u.attempts, u.last_error, u.chat_composed,
-                       u.channel_state`,
+                       u.channel_state, u.stop_reason, u.idle_stop_at, a.keep_running_until`,
             [agentId, bumped.generation - 1],
           );
           const row = result.rows[0];
@@ -517,11 +702,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
         `WITH del AS (
            DELETE FROM agent_runtime WHERE agent_id = $1
            RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
-                     chat_composed, channel_state
+                     chat_composed, channel_state, stop_reason, idle_stop_at
          )
          SELECT a.id AS agent_id, a.desired_state, a.generation, d.observed_state,
                 d.applied_generation, d.attempts, d.last_error, d.chat_composed,
-                d.channel_state
+                d.channel_state, d.stop_reason, d.idle_stop_at, a.keep_running_until
            FROM del d JOIN agents a ON a.id = d.agent_id`,
         [agentId],
       );
@@ -553,7 +738,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           // Neither the composition marker nor the channel phase is restored:
           // the sandbox was removed, so the row starts `chat_composed = false`
           // (the insert's default — fail-closed, no exec) with a NULL phase;
-          // the next create/recreate records what it actually composes.
+          // the next create/recreate records what it actually composes. #374 —
+          // the insert omits `stop_reason`/`idle_stop_at` too: a failed delete
+          // restores `off` and drops the idle reason (the sandbox is gone).
           await client.query(
             `INSERT INTO agent_runtime
                (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)

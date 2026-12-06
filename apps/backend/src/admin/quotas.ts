@@ -47,6 +47,9 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
       maxAgentsPerUser: quotas.maxAgentsPerUser,
       maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,
       maxKeptVolumesPerUser: quotas.maxKeptVolumesPerUser,
+      idleStopMinutes: quotas.idleStopMinutes,
+      idleStopTerminalMinutes: quotas.idleStopTerminalMinutes,
+      maxKeepRunningMinutes: quotas.maxKeepRunningMinutes,
       ownedAgents: owned.length,
       runningAgents: countActiveAgents(owned, states),
       keptVolumes,
@@ -71,6 +74,9 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
         maxAgentsPerUser: quotas.maxAgentsPerUser,
         maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,
         maxKeptVolumesPerUser: quotas.maxKeptVolumesPerUser,
+        idleStopMinutes: quotas.idleStopMinutes,
+        idleStopTerminalMinutes: quotas.idleStopTerminalMinutes,
+        maxKeepRunningMinutes: quotas.maxKeepRunningMinutes,
       };
       return reply.code(200).send(settings);
     },

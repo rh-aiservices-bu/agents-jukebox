@@ -3924,6 +3924,9 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
           lastError: 'agent_runtime_failed',
           chatComposed: false,
           channelState: null,
+          stopReason: null,
+          idleStopAt: null,
+          keepRunningUntil: null,
         },
       });
       const app = await createApp({
@@ -10126,5 +10129,329 @@ describe('#113 appPath is server-owned', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).not.toHaveProperty('appPath');
+  });
+});
+
+// #374 — the idle-stop projection extras and the owner keep-running switch.
+describe('idle stop (#374)', () => {
+  async function setupWithQuotas(opts?: {
+    logStream?: Writable;
+    maxKeepRunningMinutes?: number;
+  }): Promise<{
+    app: FastifyInstance;
+    store: MemoryAgentStore;
+    runtime: ReturnType<typeof createFakeAgentRuntime>;
+    quotas: MemoryQuotasStore;
+    agentA: Agent;
+  }> {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    const quotas = createMemoryQuotasStore(
+      opts?.maxKeepRunningMinutes === undefined
+        ? undefined
+        : { maxKeepRunningMinutes: opts.maxKeepRunningMinutes },
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas,
+      },
+      logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
+    });
+    return { app, store, runtime, quotas, agentA };
+  }
+
+  it('the owner turns the switch on, off, and the admin cap clamps the value', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas({ maxKeepRunningMinutes: 120 });
+    try {
+      const on = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 60 },
+      });
+      expect(on.statusCode).toBe(200);
+      expect(on.json()).toEqual({
+        keepRunningUntil: '2026-01-01T01:00:00.000Z',
+        maxKeepRunningMinutes: 120,
+      });
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning')).toEqual([
+        { op: 'requestKeepRunning', agentId: agentA.id, minutes: 60 },
+      ]);
+
+      // Over the cap: stored value is the cap, not the request.
+      const clamped = await withSession(
+        app,
+        ADMIN,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 10_000 },
+      });
+      expect(clamped.statusCode).toBe(200);
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning').at(-1)?.minutes).toBe(120);
+
+      // 0 turns it off (null expiry).
+      const off = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 0 },
+      });
+      expect(off.statusCode).toBe(200);
+      expect(off.json()).toEqual({ keepRunningUntil: null, maxKeepRunningMinutes: 120 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the keep-running switch carries the lifecycle 10/60 s rate limit (fix r1)', async () => {
+    const { app, agentA } = await setupWithQuotas();
+    try {
+      const put = () =>
+        withSession(
+          app,
+          OWNER,
+        )({
+          method: 'PUT',
+          url: `/api/agents/${agentA.id}/keep-running`,
+          payload: { minutes: 0 },
+        });
+      for (let i = 0; i < 10; i++) {
+        expect((await put()).statusCode, `request ${i}`).toBe(200);
+      }
+      const over = await put();
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+      expect(over.headers['retry-after']).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a shared user gets 403 agent_owner_required and a stranger 404', async () => {
+    const { app, agentA } = await setupWithQuotas();
+    try {
+      const shared = await withSession(
+        app,
+        SHARED_USER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 30 },
+      });
+      expect(shared.statusCode).toBe(403);
+      expectErrorBody(shared.json(), 'agent_owner_required');
+      const stranger = await withSession(
+        app,
+        STRANGER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 30 },
+      });
+      expect(stranger.statusCode).toBe(404);
+      expectErrorBody(stranger.json(), 'agent_not_found');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses a bad body (400) before writing', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas();
+    try {
+      for (const [payload, code] of [
+        [{ minutes: 'soon' }, 'invalid_minutes'],
+        [{ minutes: -1 }, 'invalid_minutes'],
+        [{ minutes: 10, extra: true }, 'invalid_body'],
+        [{}, 'invalid_minutes'],
+      ] as const) {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'PUT',
+          url: `/api/agents/${agentA.id}/keep-running`,
+          payload,
+        });
+        expect(res.statusCode).toBe(400);
+        expectErrorBody(res.json(), code);
+      }
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning')).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a 0 admin cap forbids the switch (403) and audits nothing', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas({ maxKeepRunningMinutes: 0 });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 30 },
+      });
+      expect(res.statusCode).toBe(403);
+      expectErrorBody(res.json(), 'keep_running_forbidden');
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning')).toEqual([]);
+      // 0 (off) is still accepted at a 0 cap: only turning it ON is forbidden.
+      const off = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 0 },
+      });
+      expect(off.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('audits one agent.keep-running line with the effective minutes', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app, agentA } = await setupWithQuotas({
+      logStream: stream,
+      maxKeepRunningMinutes: 120,
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 10_000 },
+      });
+      expect(res.statusCode).toBe(200);
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = lines.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.keep-running',
+        agentId: agentA.id,
+        minutes: 120,
+        enabled: true,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('list and get carry the idle-stop extras; idleStopAt is null while stopped', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas();
+    try {
+      const deadline = '2026-01-01T00:30:00.000Z';
+      const until = '2026-01-01T02:00:00.000Z';
+      const running = {
+        ...lifecycleStateFor(agentA, 'running'),
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      };
+      runtime.setLifecycleStates(new Map([[agentA.id, running]]));
+
+      const list = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+      expect(list.statusCode).toBe(200);
+      const listed = must(
+        (list.json() as { agents: Array<Record<string, unknown>> }).agents.find(
+          (a) => a.id === agentA.id,
+        ),
+        'agentA is listed',
+      );
+      expect(listed).toMatchObject({
+        stopReason: null,
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      });
+
+      const detail = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json()).toMatchObject({
+        stopReason: null,
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      });
+
+      // A stale deadline on a stopped row never rides the wire; the idle
+      // reason does.
+      const stopped = {
+        ...lifecycleStateFor(agentA, 'off'),
+        stopReason: 'idle' as const,
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      };
+      runtime.setLifecycleStates(new Map([[agentA.id, stopped]]));
+      const slept = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(slept.json()).toMatchObject({
+        status: 'off',
+        stopReason: 'idle',
+        idleStopAt: null,
+        keepRunningUntil: until,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a degraded list read keeps its 200, the status error and no extras', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ lifecycleStatesThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const listed = must(
+        (res.json() as { agents: Array<Record<string, unknown>> }).agents.find(
+          (a) => a.id === agentA.id,
+        ),
+        'agentA is listed',
+      );
+      expect(listed.status).toBe('error');
+      expect(listed).not.toHaveProperty('stopReason');
+      expect(listed).not.toHaveProperty('idleStopAt');
+      expect(listed).not.toHaveProperty('keepRunningUntil');
+    } finally {
+      await app.close();
+    }
   });
 });

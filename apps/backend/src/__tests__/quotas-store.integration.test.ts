@@ -5,7 +5,11 @@
 // schema, the 8.1 rule).
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-
+import {
+  DEFAULT_IDLE_STOP_MINUTES,
+  DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+  DEFAULT_MAX_KEEP_RUNNING_MINUTES,
+} from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
@@ -59,6 +63,9 @@ describeWithDatabase('quotas store (integration)', () => {
         maxAgentsPerUser: DEFAULT_MAX_AGENTS_PER_USER,
         maxRunningAgentsPerUser: DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
         maxKeptVolumesPerUser: DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
+        idleStopMinutes: DEFAULT_IDLE_STOP_MINUTES,
+        idleStopTerminalMinutes: DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+        maxKeepRunningMinutes: DEFAULT_MAX_KEEP_RUNNING_MINUTES,
         updatedBy: null,
         updatedAt: null,
       });
@@ -72,6 +79,10 @@ describeWithDatabase('quotas store (integration)', () => {
       expect(row.maxRunningAgentsPerUser).toBe(DEFAULT_MAX_RUNNING_AGENTS_PER_USER);
       // #143 — the 014 column's SQL DEFAULT pins the compiled constant.
       expect(row.maxKeptVolumesPerUser).toBe(DEFAULT_MAX_KEPT_VOLUMES_PER_USER);
+      // #374 — the idle periods and the keep-running cap, on by default.
+      expect(row.idleStopMinutes).toBe(DEFAULT_IDLE_STOP_MINUTES);
+      expect(row.idleStopTerminalMinutes).toBe(DEFAULT_IDLE_STOP_TERMINAL_MINUTES);
+      expect(row.maxKeepRunningMinutes).toBe(DEFAULT_MAX_KEEP_RUNNING_MINUTES);
       expect(row.updatedBy).toBeNull();
       expect(row.updatedAt).not.toBeNull();
     });
@@ -192,6 +203,52 @@ describeWithDatabase('quotas store (integration)', () => {
         maxAgentsPerUser: DEFAULT_MAX_AGENTS_PER_USER,
         maxRunningAgentsPerUser: 1,
         updatedBy: 'admin-sub',
+      });
+    });
+  });
+});
+
+describeWithDatabase('quotas store — idle settings (#374)', () => {
+  it('the SQL defaults for the idle columns equal the compiled constants', async () => {
+    await withSchema(async (pool) => {
+      await pool.query('DELETE FROM quotas');
+      const res = await pool.query<{
+        idle_stop_minutes: number;
+        idle_stop_terminal_minutes: number;
+        max_keep_running_minutes: number;
+      }>(
+        `INSERT INTO quotas (id) VALUES (1)
+         RETURNING idle_stop_minutes, idle_stop_terminal_minutes, max_keep_running_minutes`,
+      );
+      expect(res.rows[0]?.idle_stop_minutes).toBe(DEFAULT_IDLE_STOP_MINUTES);
+      expect(res.rows[0]?.idle_stop_terminal_minutes).toBe(DEFAULT_IDLE_STOP_TERMINAL_MINUTES);
+      expect(res.rows[0]?.max_keep_running_minutes).toBe(DEFAULT_MAX_KEEP_RUNNING_MINUTES);
+    });
+  });
+
+  it('updateQuotas writes the three idle settings and a partial patch keeps the rest', async () => {
+    await withSchema(async (pool) => {
+      const first = await updateQuotas(
+        pool,
+        { idleStopMinutes: 0, idleStopTerminalMinutes: 45, maxKeepRunningMinutes: 120 },
+        'admin-sub',
+      );
+      expect(first).toMatchObject({
+        idleStopMinutes: 0,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+        maxAgentsPerUser: DEFAULT_MAX_AGENTS_PER_USER,
+      });
+      const second = await updateQuotas(pool, { idleStopMinutes: 15 }, 'admin-2');
+      expect(second).toMatchObject({
+        idleStopMinutes: 15,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+      await expect(getQuotas(pool)).resolves.toMatchObject({
+        idleStopMinutes: 15,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
       });
     });
   });

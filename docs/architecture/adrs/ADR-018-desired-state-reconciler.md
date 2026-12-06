@@ -271,3 +271,26 @@ answers 409 `running_limit_reached` without a wake. The 202 is
 that renders the waking state; the server never expires the stored message.
 The reconciler is unchanged: the wake only calls the existing `notify` signal.
 No migration, route or command kind is added.
+
+## Amendment (2026-12-06, #374 — the idle path)
+
+Idle stop is the loop's **third path**, after the lifecycle step and #373's
+session-host supervision. Every 30 s the tick sweeps the agents whose durable
+row is desired `running`, observed `running`, applied at the current
+generation and not at the attempt bound, and decides per agent from one
+cached catalog read (class), the administrator's period shortened only by the
+offering, the stored idle evidence, and the two holds (the owner's
+`agents.keep_running_until` switch and the agent-side `aj-hold` file).
+
+The sweep takes **no lease**: its evidence read is read-only and its write is
+the guarded system form of `setDesiredState` (same `agents` row lock as every
+intent), which re-checks the desired state, the keep-running expiry, a queued
+prompt, a requested permission and the activity stamp. A message wake, a
+keep-running switch or an activity change therefore serializes on the row and
+no intent is clobbered; one writer commits across sweeps and replicas. The
+terminal-attachment registry and the hold cache are in-process (one replica,
+residual). The warning deadline (`agent_runtime.idle_stop_at`) is republished
+by the sweep and cleared by every intent. The audit line is the committed
+intent's, never a retry's (ADR-015 amendment 2026-12-06). No env knob, no
+chart value: the cadence, the 24 h hold cap and the 5 s hold-exec bound are
+compiled constants with test seams.

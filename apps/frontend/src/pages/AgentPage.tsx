@@ -32,6 +32,7 @@ import {
   Label,
   PageSection,
   Spinner,
+  Stack,
   Tab,
   Tabs,
   TabTitleText,
@@ -49,11 +50,12 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Chat } from '../chat/Chat';
 import { AgentConfigTab } from '../components/AgentConfigTab';
+import { AgentKeepRunningSection } from '../components/AgentKeepRunningSection';
 import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
 import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
 import { AgentSharingTab } from '../components/AgentSharingTab';
-import { AgentStatusLabel } from '../components/AgentStatusLabel';
+import { AgentStatusLabel, SLEEPING_COPY } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
@@ -431,6 +433,23 @@ export function AgentPage() {
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
+  // #374 — the idle-stop projection follows the polled list when it carries
+  // the fields (the detail is the fallback). An explicit null from the list
+  // is authoritative: no stale "Sleeping" or warning from a lagging detail.
+  const stopReason =
+    storeSummary !== undefined && storeSummary.stopReason !== undefined
+      ? storeSummary.stopReason
+      : agent.stopReason;
+  const idleStopAt =
+    storeSummary !== undefined && storeSummary.idleStopAt !== undefined
+      ? storeSummary.idleStopAt
+      : (agent.idleStopAt ?? null);
+  const keepRunningUntil =
+    storeSummary !== undefined && storeSummary.keepRunningUntil !== undefined
+      ? storeSummary.keepRunningUntil
+      : (agent.keepRunningUntil ?? null);
+  const idleStopDue =
+    status === 'running' && idleStopAt !== null && new Date(idleStopAt).getTime() > Date.now();
 
   return (
     <>
@@ -452,7 +471,7 @@ export function AgentPage() {
           <div>
             <Title headingLevel="h2">{agent.name}</Title>
             <Flex gap={{ default: 'gapSm' }}>
-              <AgentStatusLabel status={status} errorCode={errorCode} />
+              <AgentStatusLabel status={status} errorCode={errorCode} stopReason={stopReason} />
               {/* #361 — the page's agent-level presence, outside the selected
                   conversation: a chat-declared agent's header follows the
                   session tier on the same 500 ms poll as the cards. A
@@ -522,6 +541,19 @@ export function AgentPage() {
             )}
           </Flex>
         </Flex>
+        {/* #374 — the idle-stop copy: a sleeping agent wakes on a message;
+            a running agent publishes its warning deadline (≤ 30 s stale). */}
+        {status === 'off' && stopReason === 'idle' && (
+          <Alert variant="info" isInline isLiveRegion title={`${SLEEPING_COPY}.`} />
+        )}
+        {idleStopDue && idleStopAt !== null && (
+          <Alert
+            variant="info"
+            isInline
+            isLiveRegion
+            title={`Sleeps at ${new Date(idleStopAt).toLocaleString()} unless it gets a message.`}
+          />
+        )}
       </PageSection>
       <PageSection isFilled>
         {chatResolved ? (
@@ -638,12 +670,21 @@ export function AgentPage() {
               config GET lazy; the per-agent reset above unmounts the tab
               on id change. */}
             <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
-              <AgentConfigTab
-                agent={agent}
-                status={status}
-                canManage={canManage}
-                isAdmin={isAdmin}
-              />
+              <Stack hasGutter>
+                <AgentKeepRunningSection
+                  agent={{ ...agent, keepRunningUntil }}
+                  canManage={canManage}
+                  onChanged={(until) =>
+                    setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
+                  }
+                />
+                <AgentConfigTab
+                  agent={agent}
+                  status={status}
+                  canManage={canManage}
+                  isAdmin={isAdmin}
+                />
+              </Stack>
             </Tab>
             {/* #93 — the admin-only advanced policy panel. Session-gated
               (presentation only); the backend re-decides on every call

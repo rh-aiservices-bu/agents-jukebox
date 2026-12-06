@@ -1,0 +1,541 @@
+// #374 — the idle rule and the sweep shell, over in-memory fakes. The pure
+// timing contract (`effectiveIdleMinutes`, `idleSinceOf`, `decideIdleStop`)
+// and the sweep's ordering/counters are pinned here; the SQL (guarded
+// intent, candidate filters, deadline idempotency) is covered against real
+// PostgreSQL in idle-store.integration.test.ts and the extended
+// agent-runtime-store.integration.test.ts.
+import type { AgentStatus, Harness } from '@agents-jukebox/shared';
+import { describe, expect, it, type Mock, vi } from 'vitest';
+import type {
+  DesiredStateResult,
+  IdleStopGuard,
+  LifecycleActor,
+} from '../db/stores/agent-runtime-store.js';
+import type { IdleCandidate } from '../db/stores/idle-store.js';
+import {
+  createIdleStopSweeper,
+  decideIdleStop,
+  effectiveIdleMinutes,
+  IDLE_PROMPT_GRACE_MS,
+  type IdleEvidence,
+  type IdleStopSweeper,
+  type IdleSweepResult,
+  idleSinceOf,
+  RECONCILE_IDLE_INTERVAL_MS,
+} from '../reconciler/idle.js';
+
+const T = new Date('2026-01-01T00:00:00.000Z');
+const MINUTE = 60_000;
+const at = (minutes: number): Date => new Date(T.getTime() + minutes * MINUTE);
+
+const AGENT_A = 'a0000000-0000-4000-8000-000000000001';
+const AGENT_B = 'b0000000-0000-4000-8000-000000000002';
+
+function evidence(over: Partial<IdleEvidence> = {}): IdleEvidence {
+  return {
+    sessionState: 'idle',
+    reportedState: null,
+    manifestState: null,
+    lastActivityAt: T,
+    terminalAttached: false,
+    pendingPermission: false,
+    undeliveredPrompt: false,
+    ...over,
+  };
+}
+
+function candidate(over: Partial<IdleCandidate> = {}): IdleCandidate {
+  return {
+    agentId: AGENT_A,
+    harness: 'ccbox',
+    observedState: 'running',
+    appliedGeneration: 1,
+    idleStopAt: null,
+    keepRunningUntil: null,
+    offeringIdleStopMinutes: null,
+    sessionState: 'idle',
+    reportedState: null,
+    manifestState: null,
+    lastActivityAt: T,
+    hasPendingPermission: false,
+    hasUndeliveredPrompt: false,
+    ...over,
+  };
+}
+
+describe('effectiveIdleMinutes (D5)', () => {
+  it('takes the admin value, shortened only by the offering', () => {
+    expect(effectiveIdleMinutes(30, 10)).toBe(10);
+    expect(effectiveIdleMinutes(30, 45)).toBe(30);
+    expect(effectiveIdleMinutes(30, null)).toBe(30);
+    expect(effectiveIdleMinutes(30, 0)).toBe(30);
+    expect(effectiveIdleMinutes(0, 10)).toBe(0);
+    expect(effectiveIdleMinutes(0, null)).toBe(0);
+  });
+});
+
+describe('idleSinceOf (D4 evidence)', () => {
+  it('chat: the session tier idle word is required', () => {
+    expect(idleSinceOf('chat', evidence({ sessionState: 'idle' }))).toEqual(T);
+    for (const state of ['working', 'blocked', 'error', null]) {
+      expect(idleSinceOf('chat', evidence({ sessionState: state }))).toBeUndefined();
+    }
+  });
+
+  it('terminal: the M12 precedence without aging', () => {
+    expect(
+      idleSinceOf('terminal', evidence({ sessionState: null, reportedState: 'idle' })),
+    ).toEqual(T);
+    // A reported working blocks even when the manifest says idle.
+    expect(
+      idleSinceOf(
+        'terminal',
+        evidence({ sessionState: null, reportedState: 'working', manifestState: 'idle' }),
+      ),
+    ).toBeUndefined();
+    // Reported absent falls through to the manifest.
+    expect(
+      idleSinceOf(
+        'terminal',
+        evidence({ sessionState: null, reportedState: null, manifestState: 'idle' }),
+      ),
+    ).toEqual(T);
+    expect(
+      idleSinceOf(
+        'terminal',
+        evidence({ sessionState: null, reportedState: null, manifestState: 'working' }),
+      ),
+    ).toBeUndefined();
+    // A stray live session tier wins over the other tiers.
+    expect(
+      idleSinceOf('terminal', evidence({ sessionState: 'working', reportedState: 'idle' })),
+    ).toBeUndefined();
+    // No row at all is not evidence.
+    expect(
+      idleSinceOf(
+        'terminal',
+        evidence({ sessionState: null, reportedState: null, manifestState: null }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('web never stops, whatever the evidence', () => {
+    expect(idleSinceOf('web', evidence())).toBeUndefined();
+  });
+
+  it.each([
+    ['terminalAttached', { terminalAttached: true }],
+    ['pendingPermission', { pendingPermission: true }],
+    ['undeliveredPrompt', { undeliveredPrompt: true }],
+  ] as const)('the exclude condition %s blocks chat and terminal', (_name, over) => {
+    for (const className of ['chat', 'terminal'] as const) {
+      expect(idleSinceOf(className, evidence(over))).toBeUndefined();
+    }
+  });
+
+  it('an idle word without the activity stamp is not evidence', () => {
+    expect(idleSinceOf('chat', evidence({ lastActivityAt: null }))).toBeUndefined();
+    expect(
+      idleSinceOf('terminal', evidence({ lastActivityAt: null, sessionState: null })),
+    ).toBeUndefined();
+  });
+});
+
+describe('decideIdleStop (the timing contract)', () => {
+  const base = {
+    className: 'chat' as const,
+    periodMinutes: 30,
+    idleSince: T,
+    keepRunningUntil: null,
+    holdUntil: null,
+  };
+
+  it('stops exactly at the period', () => {
+    expect(decideIdleStop({ ...base, now: at(30) })).toEqual({ action: 'stop', idleStopAt: null });
+  });
+
+  it('waits one millisecond before the period, publishing the deadline', () => {
+    expect(decideIdleStop({ ...base, now: new Date(at(30).getTime() - 1) })).toEqual({
+      action: 'wait',
+      idleStopAt: at(30),
+    });
+  });
+
+  it('stops past the period', () => {
+    expect(decideIdleStop({ ...base, now: at(31) })).toEqual({ action: 'stop', idleStopAt: null });
+  });
+
+  it('period 0 disables the class (none, no deadline)', () => {
+    expect(decideIdleStop({ ...base, now: at(31), periodMinutes: 0 })).toEqual({
+      action: 'none',
+      idleStopAt: null,
+    });
+  });
+
+  it('keep-running waits at the switch expiry', () => {
+    expect(decideIdleStop({ ...base, now: at(31), keepRunningUntil: at(40) })).toEqual({
+      action: 'wait',
+      idleStopAt: at(40),
+    });
+  });
+
+  it('a hold waits at the hold expiry; exact expiry stops', () => {
+    expect(decideIdleStop({ ...base, now: at(31), holdUntil: at(35) })).toEqual({
+      action: 'hold',
+      idleStopAt: at(35),
+    });
+    expect(decideIdleStop({ ...base, now: at(31), holdUntil: at(31) })).toEqual({
+      action: 'stop',
+      idleStopAt: null,
+    });
+  });
+
+  it('no evidence or web -> none', () => {
+    expect(decideIdleStop({ ...base, now: at(31), idleSince: undefined })).toEqual({
+      action: 'none',
+      idleStopAt: null,
+    });
+    expect(decideIdleStop({ ...base, now: at(31), className: 'web' })).toEqual({
+      action: 'none',
+      idleStopAt: null,
+    });
+  });
+});
+
+function committedState(agentId: string): DesiredStateResult {
+  return {
+    agentId,
+    desiredState: 'stopped',
+    observedState: 'running',
+    appliedGeneration: 1,
+    generation: 1,
+    attempts: 0,
+    lastError: null,
+    chatComposed: false,
+    channelState: null,
+    stopReason: 'idle',
+    idleStopAt: null,
+    keepRunningUntil: null,
+    committed: true,
+  };
+}
+
+interface Setup {
+  sweeper: IdleStopSweeper;
+  sweep: () => Promise<IdleSweepResult>;
+  setDeadline: Mock;
+  intent: Mock;
+  audit: Mock;
+  readHold: Mock;
+  classRead: Mock;
+  warn: Mock;
+  /** The deadline WRITES the fake store actually performed (idempotent). */
+  deadlineWrites: Array<{ agentId: string; at: Date | null }>;
+  lastDeadline(agentId: string): Date | null | undefined;
+  setNow(now: Date): void;
+}
+
+function setup(
+  candidates: readonly IdleCandidate[],
+  opts: {
+    now?: Date;
+    hold?: Date | Error;
+    /** Per-harness class, or a thrower for the catalog-failure case. */
+    idleClass?: (harness: Harness) => 'chat' | 'terminal' | 'web';
+    idleClassError?: string;
+    quotas?: { idleStopMinutes: number; idleStopTerminalMinutes: number };
+    attached?: boolean;
+    /** #374 fix r1 — flips the registry on while the hold exec runs: the
+     *  attach lands after the sweep's evidence snapshot (the race the guard
+     *  must catch). */
+    attachDuringHold?: boolean;
+    lastDetach?: Date;
+    intent?: (
+      agentId: string,
+      desired: string,
+      actor: LifecycleActor,
+      guard?: IdleStopGuard,
+    ) => DesiredStateResult | undefined;
+  } = {},
+): Setup {
+  let now = opts.now ?? at(31);
+  let attached = opts.attached === true;
+  const deadlines = new Map<string, Date | null>();
+  for (const c of candidates) {
+    deadlines.set(c.agentId, c.idleStopAt);
+  }
+  const deadlineWrites: Array<{ agentId: string; at: Date | null }> = [];
+  const same = (a: Date | null | undefined, b: Date | null): boolean =>
+    a === null || a === undefined ? b === null : b !== null && a.getTime() === b.getTime();
+  const setDeadline = vi.fn(async (agentId: string, value: Date | null) => {
+    if (same(deadlines.get(agentId), value)) {
+      return;
+    }
+    deadlines.set(agentId, value);
+    deadlineWrites.push({ agentId, at: value });
+  });
+  const intent = vi.fn(
+    async (agentId: string, _desired: string, _actor: LifecycleActor, _guard?: IdleStopGuard) =>
+      opts.intent === undefined
+        ? committedState(agentId)
+        : opts.intent(agentId, _desired, _actor, _guard),
+  );
+  const audit = vi.fn();
+  const readHold = vi.fn(async () => {
+    if (opts.attachDuringHold === true) {
+      attached = true;
+    }
+    if (opts.hold instanceof Error) {
+      throw opts.hold;
+    }
+    return opts.hold;
+  });
+  const classRead = vi.fn(async (harness: Harness) => {
+    if (opts.idleClassError !== undefined) {
+      throw new Error(opts.idleClassError);
+    }
+    return opts.idleClass?.(harness) ?? 'chat';
+  });
+  const warn = vi.fn();
+  const sweeper = createIdleStopSweeper({
+    store: {
+      listIdleCandidates: async () => [...candidates],
+      setDeadline,
+    },
+    runtime: { idleClass: classRead, readIdleHold: readHold },
+    intents: { setDesiredState: intent },
+    quotas: {
+      getQuotas: async () => ({
+        maxAgentsPerUser: 0,
+        maxRunningAgentsPerUser: 0,
+        maxKeptVolumesPerUser: 0,
+        idleStopMinutes: opts.quotas?.idleStopMinutes ?? 30,
+        idleStopTerminalMinutes: opts.quotas?.idleStopTerminalMinutes ?? 120,
+        maxKeepRunningMinutes: 480,
+        updatedBy: null,
+        updatedAt: null,
+      }),
+    },
+    attachments: {
+      count: () => (attached ? 1 : 0),
+      lastDetachedAt: () => opts.lastDetach,
+    },
+    audit,
+    log: { info: vi.fn(), warn },
+    attemptBound: 8,
+    now: () => now,
+  });
+  return {
+    sweeper,
+    sweep: () => sweeper.sweep(),
+    setDeadline,
+    intent,
+    audit,
+    readHold,
+    classRead,
+    warn,
+    deadlineWrites,
+    lastDeadline: (agentId) => deadlines.get(agentId),
+    setNow: (next) => {
+      now = next;
+    },
+  };
+}
+
+describe('the sweep shell', () => {
+  it('a due chat agent commits one guarded system stop and one audit line', async () => {
+    const s = setup([candidate()]);
+    const result = await s.sweep();
+    expect(result).toEqual({
+      candidates: 1,
+      stopped: 1,
+      waiting: 0,
+      held: 0,
+      cleared: 0,
+      failed: 0,
+    });
+    expect(s.intent).toHaveBeenCalledTimes(1);
+    expect(s.intent).toHaveBeenCalledWith(
+      AGENT_A,
+      'stopped',
+      { type: 'system', reason: 'idle' },
+      {
+        idleSince: T,
+        // #374 fix r1 — two sweeps of delivered-prompt grace.
+        promptGraceSince: new Date(at(31).getTime() - IDLE_PROMPT_GRACE_MS),
+        attached: expect.any(Function),
+      },
+    );
+    const guard = s.intent.mock.calls[0]?.[3] as IdleStopGuard;
+    expect(guard.attached()).toBe(false);
+    // The grace must never be narrower than one sweep interval (fix r1: a
+    // delivered prompt always gets at least one full cadence to report).
+    expect(IDLE_PROMPT_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
+    expect(s.audit).toHaveBeenCalledTimes(1);
+    expect(s.audit).toHaveBeenCalledWith({ agentId: AGENT_A, status: 'stopping' });
+  });
+
+  it('an attach during the hold exec aborts at the guarded write (fix r1)', async () => {
+    const s = setup([candidate()], {
+      attachDuringHold: true,
+      // The store re-reads the attachment predicate under its lock; here the
+      // fake commits only when the guard still sees no socket.
+      intent: (agentId, _desired, _actor, guard) => ({
+        ...committedState(agentId),
+        committed: guard?.attached() !== true,
+      }),
+    });
+    const result = await s.sweep();
+    expect(s.intent).toHaveBeenCalledTimes(1);
+    const guard = s.intent.mock.calls[0]?.[3] as IdleStopGuard;
+    expect(guard.attached()).toBe(true);
+    expect(s.audit).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ candidates: 1, stopped: 0, waiting: 0, failed: 0 });
+  });
+
+  it('a second sweep whose guarded write did not commit audits nothing', async () => {
+    let commits = true;
+    const s = setup([candidate()], {
+      intent: (agentId) =>
+        commits ? committedState(agentId) : { ...committedState(agentId), committed: false },
+    });
+    await s.sweep();
+    commits = false;
+    await s.sweep();
+    expect(s.intent).toHaveBeenCalledTimes(2);
+    expect(s.audit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['terminal socket attached', candidate({ idleStopAt: at(30) }), { attached: true }],
+    ['pending permission', candidate({ idleStopAt: at(30), hasPendingPermission: true }), {}],
+    ['undelivered prompt', candidate({ idleStopAt: at(30), hasUndeliveredPrompt: true }), {}],
+  ] as const)(
+    'the exclude condition %s writes no intent and clears the deadline',
+    async (_n, c, o) => {
+      const s = setup([c], o);
+      const result = await s.sweep();
+      expect(s.intent).not.toHaveBeenCalled();
+      expect(s.audit).not.toHaveBeenCalled();
+      expect(s.deadlineWrites).toEqual([{ agentId: AGENT_A, at: null }]);
+      expect(result.cleared).toBe(1);
+    },
+  );
+
+  it('a working word clears a stale deadline', async () => {
+    const s = setup([candidate({ sessionState: 'working', idleStopAt: at(30) })]);
+    await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.deadlineWrites).toEqual([{ agentId: AGENT_A, at: null }]);
+  });
+
+  it('holds: an active hold suppresses the stop and publishes its expiry', async () => {
+    const s = setup([candidate()], { hold: at(35) });
+    const result = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(result.held).toBe(1);
+    expect(s.lastDeadline(AGENT_A)).toEqual(at(35));
+  });
+
+  it('a hold read failure defers, warns with a code and retries next sweep', async () => {
+    const s = setup([candidate()], { hold: new Error('gateway down') });
+    await s.sweep();
+    await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.readHold).toHaveBeenCalledTimes(2);
+    expect(s.warn).toHaveBeenCalledWith(
+      expect.stringContaining('idle hold read failed (unexpected_error)'),
+      { agentId: AGENT_A },
+    );
+  });
+
+  it('an expired/absent hold stops normally', async () => {
+    const s = setup([candidate()]);
+    await s.sweep();
+    expect(s.intent).toHaveBeenCalledTimes(1);
+  });
+
+  it('terminal-only agents use the terminal period, not the chat one', async () => {
+    const notDue = setup([candidate({ harness: 'qcbox' })], {
+      idleClass: () => 'terminal',
+      quotas: { idleStopMinutes: 30, idleStopTerminalMinutes: 120 },
+      now: new Date(at(120).getTime() - 1),
+    });
+    await notDue.sweep();
+    expect(notDue.intent).not.toHaveBeenCalled();
+    expect(notDue.lastDeadline(AGENT_A)).toEqual(at(120));
+
+    const due = setup([candidate({ harness: 'qcbox' })], {
+      idleClass: () => 'terminal',
+      quotas: { idleStopMinutes: 30, idleStopTerminalMinutes: 120 },
+      now: at(120),
+    });
+    await due.sweep();
+    expect(due.intent).toHaveBeenCalledTimes(1);
+  });
+
+  it('web-only agents never stop and never read the hold', async () => {
+    const s = setup([candidate()], { idleClass: () => 'web', now: at(10 * 120) });
+    const result = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.readHold).not.toHaveBeenCalled();
+    expect(result.cleared).toBe(1);
+  });
+
+  it('an admin period of 0 disables the class: no stop, no hold read', async () => {
+    const s = setup([candidate()], { quotas: { idleStopMinutes: 0, idleStopTerminalMinutes: 0 } });
+    const result = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.readHold).not.toHaveBeenCalled();
+    expect(result.cleared).toBe(1);
+  });
+
+  it('publishes the warning deadline and does not churn an unchanged one', async () => {
+    const s = setup([candidate({ idleStopAt: at(30) })], { now: T });
+    await s.sweep();
+    expect(s.deadlineWrites).toEqual([]);
+    const fresh = setup([candidate()], { now: T });
+    await fresh.sweep();
+    expect(fresh.deadlineWrites).toEqual([{ agentId: AGENT_A, at: at(30) }]);
+    await fresh.sweep();
+    expect(fresh.deadlineWrites).toHaveLength(1);
+    expect(fresh.lastDeadline(AGENT_A)).toEqual(at(30));
+  });
+
+  it('a keep-running switch publishes its expiry instead of the period deadline', async () => {
+    const s = setup([candidate({ keepRunningUntil: at(40) })]);
+    const result = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(result.waiting).toBe(1);
+    expect(s.lastDeadline(AGENT_A)).toEqual(at(40));
+  });
+
+  it('the last terminal detach pushes the deadline past the activity stamp', async () => {
+    const s = setup([candidate()], { lastDetach: at(10), now: at(20) });
+    await s.sweep();
+    expect(s.lastDeadline(AGENT_A)).toEqual(at(40));
+  });
+
+  it('a catalog read failure skips one agent and evaluates the rest', async () => {
+    const s = setup([candidate(), candidate({ agentId: AGENT_B, harness: 'qcbox' })], {
+      idleClass: (harness) => {
+        if (harness === 'qcbox') {
+          throw new Error('catalog down');
+        }
+        return 'chat';
+      },
+    });
+    const result = await s.sweep();
+    expect(result.failed).toBe(1);
+    expect(result.stopped).toBe(1);
+    expect(s.audit).toHaveBeenCalledTimes(1);
+    expect(s.audit).toHaveBeenCalledWith({ agentId: AGENT_A, status: 'stopping' as AgentStatus });
+  });
+
+  it('a vanished row counts failed and writes nothing', async () => {
+    const s = setup([candidate()], { intent: () => undefined });
+    const result = await s.sweep();
+    expect(result.failed).toBe(1);
+    expect(s.audit).not.toHaveBeenCalled();
+  });
+});

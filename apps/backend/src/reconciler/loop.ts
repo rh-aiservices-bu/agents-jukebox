@@ -35,6 +35,14 @@
 // projection is `error`; the phase (`channel_state`) and `next_attempt_at`
 // carry the schedule, so a console restart resumes it. No readiness poll:
 // the loop's observation is the readiness signal.
+//
+// #374 — idle stop is the THIRD path: once per RECONCILE_IDLE_INTERVAL_MS the
+// tick sweeps the running/current rows after the upgrade seed and BEFORE the
+// claim (so a stop intent committed by the sweep is claimed and stepped in
+// the same tick). The sweep takes no lease (read-only evidence); its write is
+// the guarded system `setDesiredState`, so a message wake, a keep-running
+// switch or an activity change serializes on the agents row. A sweep failure
+// never fails the tick.
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 
@@ -51,6 +59,7 @@ import type { AgentRuntimeStore, LifecycleDesiredState } from '../db/stores/agen
 import { AgentNotFoundError } from '../db/stores/agent-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import type { ChannelRegistry } from '../sessions/registry.js';
+import { type IdleStopSweeper, RECONCILE_IDLE_INTERVAL_MS } from './idle.js';
 import {
   type ClaimedRuntime,
   type ClaimIntent,
@@ -113,6 +122,12 @@ export interface ReconcileLoopDeps {
   >;
   /** #373 — the live-channel read; index.ts passes the one registry instance. */
   channels: Pick<ChannelRegistry, 'connectedSince'>;
+  /** #374 — the idle rule; the loop gates its cadence and calls it after
+   *  the seed, before the claim (a committed stop intent is claimed in the
+   *  same tick). */
+  idle: Pick<IdleStopSweeper, 'sweep'>;
+  /** #374 — test seam (compiled default, D15). */
+  idleIntervalMs?: number;
   log: ReconcileLogger;
   /** The three lease functions from ./lease.js (the `statusMapCacheMs`
    *  test-seam shape). Production never passes it. */
@@ -217,6 +232,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   const observeIntervalMs = deps.observeIntervalMs ?? RECONCILE_OBSERVE_INTERVAL_MS;
   const channelGraceMs = deps.channelGraceMs ?? RECONCILE_CHANNEL_GRACE_MS;
   const channelRecheckMs = deps.channelRecheckMs ?? RECONCILE_CHANNEL_RECHECK_MS;
+  const idleIntervalMs = deps.idleIntervalMs ?? RECONCILE_IDLE_INTERVAL_MS;
   const lease: LeaseFns = deps.lease ?? {
     claim: claimDueAgents,
     renew: renewLease,
@@ -229,6 +245,9 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   let busy = false;
   let wake = false;
   let seeded = false;
+  // #374 — 0 = sweep on the first tick (and every tick when the test seam is
+  // 0); the compiled 30 s otherwise.
+  let nextIdleSweepAt = 0;
 
   /** The upgrade seed (ADR-018 § Upgrade): no SQL can know a sandbox phase,
    *  so the sweep reads the gateway and writes `observed = desired = the
@@ -590,6 +609,17 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   async function runTick(): Promise<void> {
     if (!seeded && !(await seed())) {
       return;
+    }
+    // #374 — the idle sweep runs after the upgrade seed and BEFORE the claim,
+    // so a stop intent it commits (`next_attempt_at = now()`) is claimed and
+    // stepped in this same tick. A sweep failure never fails the tick (D14).
+    if (Date.now() >= nextIdleSweepAt) {
+      nextIdleSweepAt = Date.now() + idleIntervalMs;
+      try {
+        await deps.idle.sweep();
+      } catch (err) {
+        deps.log.warn(`reconciler: idle sweep failed (${codeOf(err) ?? 'unexpected_error'})`);
+      }
     }
     const claimed = await lease.claim(deps.db, { holder, limit: RECONCILE_BATCH, leaseTtlMs });
     if (claimed.length === 0) {

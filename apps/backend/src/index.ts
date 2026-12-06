@@ -21,7 +21,7 @@ import { loadPresencePacks } from './agents/presence/index.js';
 import { createRecompose } from './agents/recompose.js';
 import { createApp } from './app.js';
 import { createAppExposure } from './apps/exposure.js';
-import { AUDIT_EVENTS, auditLog } from './audit.js';
+import { AUDIT_EVENTS, auditLog, auditSystem } from './audit.js';
 import {
   bindAuthStores,
   createOidcClient,
@@ -45,6 +45,7 @@ import {
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
   bindAgentRuntimeStore,
+  bindIdleStore,
   clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
@@ -88,6 +89,7 @@ import {
 } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
+import { createTermAttachments } from './term/attachments.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
@@ -147,6 +149,9 @@ async function run(): Promise<void> {
   const sessionPermissions = bindSessionPermissionStore(db);
   const sessionBus = createSessionBus();
   const channelRegistry = createChannelRegistry();
+  // #374 — the one in-process terminal-attachment registry: the term routes'
+  // per-agent cap/bookkeeping and the idle sweep's evidence read.
+  const termAttachments = createTermAttachments();
   // #92 — the shared registries: one bound store shared by the admin routes,
   // the agent routes and the runtime read.
   const sharedRegistryStore = bindSharedRegistryStore(db);
@@ -298,7 +303,7 @@ async function run(): Promise<void> {
   const credentialEndpointPathFor = (harness: Harness): string =>
     relayEndpointPath(harness, credentialSharedEnv);
   const app = await createApp({
-    term: { gateway, config },
+    term: { gateway, config, attachments: termAttachments },
     agents: {
       store: agentStore,
       volumes: agentVolumes,
@@ -510,6 +515,14 @@ async function run(): Promise<void> {
     // #373 — the same registry the channel endpoint writes; supervision reads
     // a live channel as proof that no exec is needed (in-process read).
     channels: channelRegistry,
+    // #374 — the idle rule's inputs and its ONE system-actor line (ADR-015
+    // amendment): `auditSystem` writes `actor: 'system'` last, once per
+    // committed guarded stop, never on a retry or an observation.
+    idleStore: bindIdleStore(db),
+    termAttachments,
+    quotasStore,
+    auditIdleStop: (fields) =>
+      auditSystem(app.log, AUDIT_EVENTS.agentStop, { ...fields, reason: 'idle' }),
     log: {
       info: (message, fields) => app.log.info(fields ?? {}, message),
       warn: (message, fields) => app.log.warn(fields ?? {}, message),

@@ -172,6 +172,19 @@ function makeLoop(
     // Supervision reads the in-process registry; an integration test has no
     // socket, so absent = undefined (the "channel absent" branch).
     channels: opts?.channels ?? { connectedSince: () => undefined },
+    // #374 — this suite covers the lifecycle/lease SQL; the idle sweep's own
+    // SQL and rule are covered by idle*.test.ts. A no-op keeps every tick
+    // fast and side-effect free.
+    idle: {
+      sweep: async () => ({
+        candidates: 0,
+        stopped: 0,
+        waiting: 0,
+        held: 0,
+        cleared: 0,
+        failed: 0,
+      }),
+    },
     log: {
       info: (msg) => {
         logs.push(msg);

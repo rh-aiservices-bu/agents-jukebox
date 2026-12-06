@@ -17,6 +17,7 @@ import {
   adminQuotasPath,
   agentApprovedRuleRevokePath,
   agentApprovedRulesPath,
+  agentKeepRunningPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentPolicyOverridePath,
@@ -26,6 +27,8 @@ import {
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
+  type KeepRunningRequest,
+  type KeepRunningResponse,
   type KeptVolumeListResponse,
   keptVolumePath,
   keptVolumesPath,
@@ -130,6 +133,13 @@ export function recreateAgent(id: string): Promise<AgentDetail> {
     `/api/agents/${encodeURIComponent(id)}/recreate`,
     jsonRequest('POST', {}),
   );
+}
+
+// #374 — the owner keep-running switch (owner/admin; the backend clamps to
+// the admin cap and answers 403 keep_running_forbidden at a 0 cap).
+export function putKeepRunning(id: string, minutes: number): Promise<KeepRunningResponse> {
+  const req: KeepRunningRequest = { minutes };
+  return apiJson<KeepRunningResponse>(agentKeepRunningPath(id), jsonRequest('PUT', req));
 }
 
 // #89 — the Configuration tab's read/write surfaces (#85 config, #86

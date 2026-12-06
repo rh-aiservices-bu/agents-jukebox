@@ -235,6 +235,9 @@ describe('countActiveAgents (running cap)', () => {
     lastError: null,
     chatComposed: false,
     channelState: null,
+    stopReason: null,
+    idleStopAt: null,
+    keepRunningUntil: null,
     ...over,
   });
 
@@ -596,6 +599,9 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     lastError: null,
     chatComposed: false,
     channelState: null,
+    stopReason: null,
+    idleStopAt: null,
+    keepRunningUntil: null,
   });
   const store: AgentRuntimeStore = {
     async get(agentId) {
@@ -625,9 +631,21 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         lastError: null,
         // #373 — an intent resets the PHASE only, never the composition.
         channelState: prior.chatComposed ? null : 'none',
+        stopReason: desired === 'stopped' && actor.type === 'system' ? 'idle' : null,
+        idleStopAt: null,
       };
       states.set(agentId, next);
-      return next;
+      return { ...next, committed: true };
+    },
+    async setKeepRunningUntil(agentId, minutes) {
+      const current = states.get(agentId) ?? baseline(agentId);
+      const next: LifecycleState = {
+        ...current,
+        keepRunningUntil:
+          minutes > 0 ? new Date(Date.now() + minutes * 60_000).toISOString() : null,
+      };
+      states.set(agentId, next);
+      return next.keepRunningUntil;
     },
     async ensureRunning(agentId, _actor, opts2) {
       const current = states.get(agentId);
@@ -1541,6 +1559,9 @@ describe('session composition record and error code (#373)', () => {
     lastError: null,
     chatComposed: false,
     channelState: null,
+    stopReason: null,
+    idleStopAt: null,
+    keepRunningUntil: null,
   });
 
   it('a chat-composed create records its composition; a terminal one records none', async () => {
@@ -2308,6 +2329,9 @@ describe('intent methods (#372)', () => {
             lastError: null,
             chatComposed: false,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),
@@ -2371,6 +2395,9 @@ describe('intent methods (#372)', () => {
             lastError: 'agent_runtime_failed',
             chatComposed: false,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),
@@ -2433,6 +2460,9 @@ describe('intent methods (#372)', () => {
             lastError: null,
             chatComposed: false,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),
@@ -2463,6 +2493,9 @@ describe('intent methods (#372)', () => {
             lastError: null,
             chatComposed: false,
             channelState: null,
+            stopReason: null,
+            idleStopAt: null,
+            keepRunningUntil: null,
           },
         ],
       ]),

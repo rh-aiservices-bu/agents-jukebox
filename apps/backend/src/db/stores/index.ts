@@ -110,6 +110,11 @@ export {
   updateHarness,
 } from './harness-store.js';
 export {
+  bindIdleStore,
+  type IdleCandidate,
+  type IdleStore,
+} from './idle-store.js';
+export {
   countKeptVolumes,
   deleteKeptVolume,
   getKeptVolume,
