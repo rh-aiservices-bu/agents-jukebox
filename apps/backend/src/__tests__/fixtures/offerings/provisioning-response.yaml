@@ -1,0 +1,11 @@
+# Fictional successful response for the request in provisioning-request.yaml.
+# Only the connections that still need setup are listed; no credential value.
+agent:
+  id: 5c1d7e2a-0b4f-4a6e-8d3c-9f2e1b7a6c50
+  name: lisa-paul
+  offering:
+    id: paul
+    version: 1.3.1
+setup:
+  - connection: github
+    state: action-required

@@ -503,3 +503,92 @@ describe('#113 APP_PROXY_* bounds', () => {
     );
   });
 });
+
+describe('#365 offerings settings', () => {
+  it('defaults to no approved sources and the compiled fetch bounds', async () => {
+    const config = await loadWith({});
+    expect(config.offerings).toEqual({
+      sources: [],
+      discovery: undefined,
+      tokenPath: undefined,
+      fetchTimeoutMs: 10_000,
+      maxDocumentBytes: 262_144,
+      cacheEntries: 64,
+      cacheMaxBytes: 8_388_608,
+    });
+  });
+
+  it('parses sources, discovery and the token PATH through the shared form', async () => {
+    const config = await loadWith({
+      OFFERING_SOURCES: JSON.stringify([
+        { repository: 'https://github.com/rh-aiservices-bu/record-store.git' },
+        {
+          repository: 'https://github.com/example-org/skills',
+          tokenPath: '/etc/offerings/skills-token',
+        },
+      ]),
+      OFFERING_DISCOVERY: JSON.stringify({
+        repository: 'https://github.com/rh-aiservices-bu/record-store',
+        path: 'examples/catalog.yaml',
+      }),
+      OFFERING_SOURCE_TOKEN_PATH: '/etc/offerings/default-token',
+      OFFERING_FETCH_TIMEOUT_MS: '5000',
+      OFFERING_MAX_DOCUMENT_BYTES: '4096',
+      OFFERING_CACHE_ENTRIES: '8',
+      OFFERING_CACHE_MAX_BYTES: '1048576',
+    });
+    expect(config.offerings).toEqual({
+      sources: [
+        { repository: 'https://github.com/rh-aiservices-bu/record-store' },
+        {
+          repository: 'https://github.com/example-org/skills',
+          tokenPath: '/etc/offerings/skills-token',
+        },
+      ],
+      discovery: {
+        repository: 'https://github.com/rh-aiservices-bu/record-store',
+        path: 'examples/catalog.yaml',
+      },
+      tokenPath: '/etc/offerings/default-token',
+      fetchTimeoutMs: 5000,
+      maxDocumentBytes: 4096,
+      cacheEntries: 8,
+      cacheMaxBytes: 1_048_576,
+    });
+  });
+
+  it('refuses a non-github source, a relative token path and a duplicate source', async () => {
+    await expect(
+      loadWith({ OFFERING_SOURCES: JSON.stringify([{ repository: 'https://gitlab.com/x/y' }]) }),
+    ).rejects.toThrow('must be https://github.com/<owner>/<repo>');
+    await expect(loadWith({ OFFERING_SOURCE_TOKEN_PATH: 'relative/token' })).rejects.toThrow(
+      'must be an absolute file path',
+    );
+    await expect(
+      loadWith({
+        OFFERING_SOURCES: JSON.stringify([
+          { repository: 'https://github.com/rh-aiservices-bu/record-store' },
+          { repository: 'https://github.com/rh-aiservices-bu/record-store.git/' },
+        ]),
+      }),
+    ).rejects.toThrow('duplicates');
+  });
+
+  it('remains fail-loud outside the accepted fetch bounds', async () => {
+    await expect(loadWith({ OFFERING_MAX_DOCUMENT_BYTES: '99999999' })).rejects.toThrow(
+      'OFFERING_MAX_DOCUMENT_BYTES',
+    );
+    await expect(loadWith({ OFFERING_FETCH_TIMEOUT_MS: '999' })).rejects.toThrow(
+      'OFFERING_FETCH_TIMEOUT_MS',
+    );
+    await expect(loadWith({ OFFERING_CACHE_ENTRIES: '2048' })).rejects.toThrow(
+      'OFFERING_CACHE_ENTRIES',
+    );
+    await expect(loadWith({ OFFERING_CACHE_MAX_BYTES: '1024' })).rejects.toThrow(
+      'OFFERING_CACHE_MAX_BYTES',
+    );
+    await expect(loadWith({ OFFERING_SOURCES: 'not json' })).rejects.toThrow(
+      'OFFERING_SOURCES is not valid JSON',
+    );
+  });
+});

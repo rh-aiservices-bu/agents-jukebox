@@ -347,6 +347,43 @@ sessions:
   # schema rejects it.
   retentionDays: 90
 
+# Offerings (M25 item 25.2, #365). The approved Record Store source
+# repositories and the trusted discovery location are PLATFORM configuration:
+# a request can reference a document only in one of these repositories, at a
+# full 40-character commit, and can never add a repository or name a host.
+# No approved source = every reference is refused `source_not_approved`; a
+# document supplied directly still validates (owner decision 2026-12-03).
+# The private-source token is NEVER a value (invariant 3): point
+# `sourceToken.secretName` at an existing Secret in the release namespace and
+# the backend reads `mountPath`/`secretKey` as a file PATH — the
+# `console.auth.clientSecret` pattern. `sources[].tokenPath` may name another
+# mounted file for a per-source token. M25 adds no console egress restriction
+# (decision 2026-12-06); an operator who adds a NetworkPolicy must allow
+# raw.githubusercontent.com for the approved sources (see
+# docs/architecture/deployment.md § Offerings).
+offerings:
+  sources: []
+  # - repository: https://github.com/rh-aiservices-bu/record-store
+  #   tokenPath: /etc/agents-jukebox-offerings/source-token
+  # The trusted discovery location (repository + repository-relative path).
+  # Published for #367/#368; M25 itself reads no catalogue.
+  discovery:
+    repository: ""
+    path: ""
+  sourceToken:
+    secretName: ""
+    secretKey: source-token
+    mountPath: /etc/agents-jukebox-offerings
+  # Bounds of the one outbound fetch and of the pinned-document cache. The
+  # backend fails loud outside these ranges, and values.schema.json rejects
+  # them before render. `cacheMaxBytes` is the real memory bound: an entry
+  # larger than the budget is served but never retained, and the coldest
+  # entries are evicted when either bound is exceeded.
+  fetchTimeoutMs: 10000
+  maxDocumentBytes: 262144
+  cacheEntries: 64
+  cacheMaxBytes: 8388608
+
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under
 # Administration (#91, 10.2) supersedes this value once an admin saves

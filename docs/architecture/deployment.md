@@ -670,6 +670,55 @@ candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
 
+### Offerings (#365, M25)
+
+The console validates every Record Store offering definition itself, whether
+the caller supplies the document or a reference to an approved repository at
+a pinned commit. The approved repositories and the discovery location are
+platform configuration; **nothing in a request can add a repository, change
+the fetch host or name a credential**. The contract is v0.2
+(`record-store/v1alpha2`); the four schemas are vendored at commit
+`df1085a36595f14b98504a726b39d13dceebbc75` (see
+`apps/backend/src/offerings/schemas/README.md` for provenance and the
+rule-to-refusal checklist).
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `offerings.sources` | `OFFERING_SOURCES` | `[]` | Approved source repositories as JSON `[{"repository":"https://github.com/<owner>/<repo>","tokenPath":"/mounted/file"}]`; `tokenPath` is optional. Only `https://github.com/<owner>/<repo>` is accepted; the backend canonicalises it (lower-case host/path, no `.git`, slash, port, query, credentials) and refuses any other host at boot. An empty list means every reference answers `source_not_approved`; a directly supplied document still validates. |
+| `offerings.discovery.repository` / `.path` | `OFFERING_DISCOVERY` | unset | The trusted discovery location (repository + repository-relative catalogue path), published as configuration. M25 reads no catalogue (owner decision 2026-12-03); both keys must be set for the env entry to render. |
+| `offerings.sourceToken.secretName` / `.secretKey` / `.mountPath` | `OFFERING_SOURCE_TOKEN_PATH` | unset | The optional private-source token. An existing Secret in the release namespace is mounted read-only at `mountPath`, and the backend env carries the **file PATH only** (the `console.auth.clientSecret` pattern; invariant 3). The token is read per fetch, registered with the credential log scrubber for the request's lifetime and never logged. A source entry's own `tokenPath` overrides the deployment-wide path. |
+| `offerings.fetchTimeoutMs` | `OFFERING_FETCH_TIMEOUT_MS` | `10000` | Wall-clock bound of one fetch; a timeout is `offering_source_unavailable` (retryable). Accepted 1000-120000; the backend fails loud outside it. |
+| `offerings.maxDocumentBytes` | `OFFERING_MAX_DOCUMENT_BYTES` | `262144` | Size cap applied before parsing a supplied document and to a fetched response (streamed and declared `content-length`). A larger document is `offering_invalid` with rule `document_too_large`. Accepted 1024-4194304 (the `kube/request.ts` 4 MiB ceiling); the backend fails loud outside it. |
+| `offerings.cacheEntries` | `OFFERING_CACHE_ENTRIES` | `64` | Bound of the in-memory cache keyed by repository, commit and path. A pinned commit is immutable, so entries never expire; the least recently used is evicted past the bound. Accepted 1-1024. |
+| `offerings.cacheMaxBytes` | `OFFERING_CACHE_MAX_BYTES` | `8388608` (8 MiB) | The total retained document bytes — the cache's real memory bound; the coldest entries are evicted when either this or `cacheEntries` is exceeded, and a single document larger than the budget is served but never retained. Accepted 65536-67108864; the backend fails loud outside it. |
+
+Fetch behaviour: one HTTPS GET to `raw.githubusercontent.com` (the fixed raw
+host mapped from an approved `github.com` repository — the caller never names
+a host), no redirects followed, a branch or tag is refused before any network
+call (`revision_pin`), a path with `..` or a leading slash is refused
+(`source_path`), and a 404 is `offering_not_found`. The configured timeout
+bounds both socket inactivity and the whole request (an `AbortController`
+deadline, so a slow-drip response cannot hold the socket), and at most four
+fetches run at once — a fifth is `offering_source_unavailable` (retryable).
+Upstream status text and response bodies never reach an error body or a log
+line. A task-input `pattern` inside a supplied document is run against its
+declared default, so the validator accepts only a backtracking-free subset
+(no lookarounds, backreferences, named/atomic groups, repeat bounds over
+1000, or a quantified group that contains a quantifier or an alternation),
+bounds the pattern's independent choice points at 16 (`?`/`*`/`+` count one,
+`{m,n}` counts n-m), caps a pattern-matched default at 256 characters (2048
+without a pattern), and caps the summed `2^choicePoints × length` matching
+work at 1,000,000 per document. Anything outside that is refused as
+`unsafe_pattern` / `input_schema_default` before compiling or matching — the
+contract examples' `^https://` passes.
+
+**Console egress (decision 2026-12-06).** M25 adds **no** console egress
+restriction and no NetworkPolicy: the console pod carries none on the dev
+cluster, and an offering fetch from an approved source works without one. An
+operator who restricts console egress must allow the approved source hosts —
+today, `raw.githubusercontent.com` — or every reference answers
+`offering_source_unavailable`.
+
 ### Session channel bound (#353)
 
 `SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's

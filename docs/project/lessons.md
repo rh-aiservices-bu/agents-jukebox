@@ -1698,6 +1698,12 @@ model serves which role is the launch profile's business
   chart never lints clean; the gate command names a tag, and
   `infra/dev-install/lib/chart-lint.test.sh` encodes both directions
   (measured on Helm 4.2.2, #267, 2026-11-27).
+- Helm 4.2.2 validates a `values.schema.json` `pattern` with RE2, which
+  has no lookahead: a regex using `(?!...)` fails `helm lint` with
+  "not valid regex … invalid or unsupported Perl syntax". Keep shape-only
+  expressions in the chart schema and put exclusion rules (`..` segments,
+  leading slash) in the backend loader that reads the same value
+  (measured with the #365 discovery path, 2026-12-06).
 - A StatefulSet's `volumeClaimTemplates` are immutable: any label that
   changes per release (chart version, `app.kubernetes.io/version`) placed
   there makes every `helm upgrade` fail. Keep only stable selector labels

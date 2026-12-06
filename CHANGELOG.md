@@ -10,6 +10,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(offerings): resolve and validate offering documents (#365, M25) — the
+  console validates a Record Store v0.2 offering definition itself, whether
+  the caller supplies the document or a reference to one in an approved
+  repository at a full 40-character commit. The vendored schemas
+  (`agent`, `catalog` and the two provisioning schemas) are loaded and
+  compiled at boot and paired with the contract's cross-field rules, so a
+  branch or tag pin, an escaping path, an unknown `apiVersion`, an example
+  catalogue, duplicate ids, a broken task-input schema (including a `pattern`
+  outside a backtracking-free, choice-point-bounded subset, refused before it
+  is compiled or run),
+  a dropped organization `bindingRef` or a policy baseline outside the
+  contract is refused with named rules rather than trusted. A reference is
+  fetched only from the approved source list (`offerings.sources`), only over
+  HTTPS to a fixed raw host, with a size cap, an inactivity timeout and a
+  wall-clock deadline, no redirects, at most four concurrent fetches and a
+  repository+commit+path cache bounded by entries and total bytes; a private
+  source's token is read from a mounted-Secret PATH (0400) and scrubbed from
+  logs. Refusals carry the shared
+  offering error codes (`source_not_approved`, `offering_not_found`,
+  `offering_invalid`, `offering_unsupported`, `offering_source_unavailable`)
+  and never an upstream response body. The trusted discovery location is
+  platform configuration (`offerings.discovery`); M25 reads no catalogue and
+  adds no console egress restriction. No route yet: the module is the surface
+  #366/#367 call.
+
 - feat(auth): delegated bearer authentication (#364, M25) — a trusted
   client (the realm's `record-store-artie` test client; #370's reference
   client is the first real one) may call a fixed, reviewed route list
