@@ -549,7 +549,12 @@ a half-provisioned agent; a `created` replay is a pure read; a deleted
 agent's key answers "use a new key"; a failed pre-create attempt may be
 taken over by exactly one retry; a `pending` row whose heartbeat is older
 than the lease is a crashed winner and may be taken over the same way, while
-a fresh `pending` answers in-progress. The provider attach takes the per-agent
+a fresh `pending` answers in-progress. A `holder` fencing token makes publish
+and rollback compare-and-set on the attempt, so a stalled original cannot
+publish or delete over a takeover; adopted agents are allowed only on the
+same ledger row, and a failed provider/gateway step marks the row failed
+(with a same-key retry) while a cap refusal keeps `created` plus a `start`
+setup entry. The provider attach takes the per-agent
 lock (the shared-providers PUT's discipline), saving the last required
 credential restarts a ready stopped offering agent (cap-aware), and an
 unresolved required binding answers the spec's `binding_unresolved` code.

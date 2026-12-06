@@ -29,7 +29,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   winner's — it returns the winner's agent or 409
   `provisioning_in_progress`; a pending row carries a heartbeat and a retry
   may take over a crashed winner once the lease (3x the poll window) expired,
-  while a fresh pending stays in-progress; the winner publishes the agent id together with
+  with a per-step heartbeat during long binds and a `holder` fencing token so
+  a stalled attempt can never publish or delete over the takeover, while a
+  fresh pending stays in-progress and cross-key name reuse answers
+  `agent_name_taken`; a post-commit provider/gateway failure marks the row
+  failed for a same-key retry, and a running-cap refusal keeps `created` with
+  a `start` setup entry; the winner publishes the agent id together with
   `created` only after every durable step and the start attempt (a duplicate
   never sees a half-provisioned agent, and a completed replay is a pure
   read); the ledger's `pending|created|failed` state

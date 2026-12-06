@@ -134,6 +134,8 @@ export interface CreateAppOptions {
       provisionPollMs?: number;
       /** #367 r3 — the pending-claim lease (ms); absent = 3x the poll. */
       provisionLeaseMs?: number;
+      /** #367 r4 — the heartbeat timer (ms); absent = 1000. */
+      provisionHeartbeatMs?: number;
     };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
@@ -676,6 +678,9 @@ export async function registerRoutes(
           : {}),
         ...(options.agents.provisioning.provisionLeaseMs !== undefined
           ? { provisionLeaseMs: options.agents.provisioning.provisionLeaseMs }
+          : {}),
+        ...(options.agents.provisioning.provisionHeartbeatMs !== undefined
+          ? { provisionHeartbeatMs: options.agents.provisioning.provisionHeartbeatMs }
           : {}),
         lockWaitMs: options.agents.lockWaitMs,
       });

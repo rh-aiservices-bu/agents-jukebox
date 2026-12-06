@@ -75,6 +75,7 @@ describeWithDatabase('provision request ledger (integration)', () => {
         ownerSub: 'owner-a',
         idempotencyKey: 'key-0001',
         requestHash: HASH,
+        holder: 'holder-1',
       });
       expect(winner.inserted).toBe(true);
       expect(winner.row.state).toBe('pending');
@@ -82,6 +83,7 @@ describeWithDatabase('provision request ledger (integration)', () => {
         ownerSub: 'owner-a',
         idempotencyKey: 'key-0001',
         requestHash: OTHER_HASH,
+        holder: 'holder-2',
       });
       expect(loser.inserted).toBe(false);
       expect(loser.row.requestHash).toBe(HASH);
@@ -91,6 +93,7 @@ describeWithDatabase('provision request ledger (integration)', () => {
         ownerSub: 'owner-b',
         idempotencyKey: 'key-0001',
         requestHash: HASH,
+        holder: 'holder-1',
       });
       expect(otherOwner.inserted).toBe(true);
     });
@@ -103,8 +106,9 @@ describeWithDatabase('provision request ledger (integration)', () => {
         ownerSub: 'owner-a',
         idempotencyKey: 'key-0002',
         requestHash: HASH,
+        holder: 'holder-1',
       });
-      await recordProvisionAgent(pool, 'owner-a', 'key-0002', agentId);
+      await recordProvisionAgent(pool, 'owner-a', 'key-0002', agentId, 'holder-1');
       const published = await getProvisionRequest(pool, 'owner-a', 'key-0002');
       expect(published?.state).toBe('created');
       expect(published?.agentId).toBe(agentId);
@@ -121,20 +125,21 @@ describeWithDatabase('provision request ledger (integration)', () => {
         ownerSub: 'owner-a',
         idempotencyKey: 'key-0004',
         requestHash: HASH,
+        holder: 'holder-1',
       });
       const freshCutoff = new Date(Date.now() - 60_000);
       await expect(
-        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff),
+        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff, 'holder-2'),
       ).resolves.toBe(false);
       await pool.query(
         `UPDATE provision_requests SET updated_at = now() - interval '1 hour'
           WHERE owner_sub = 'owner-a' AND idempotency_key = 'key-0004'`,
       );
       await expect(
-        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff),
+        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff, 'holder-2'),
       ).resolves.toBe(true);
       await expect(
-        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff),
+        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff, 'holder-2'),
       ).resolves.toBe(false);
     });
   });
@@ -145,13 +150,16 @@ describeWithDatabase('provision request ledger (integration)', () => {
         ownerSub: 'owner-a',
         idempotencyKey: 'key-0003',
         requestHash: HASH,
+        holder: 'holder-1',
       });
-      await markProvisionRequestFailed(pool, 'owner-a', 'key-0003');
+      await markProvisionRequestFailed(pool, 'owner-a', 'key-0003', 'holder-1');
       expect((await getProvisionRequest(pool, 'owner-a', 'key-0003'))?.state).toBe('failed');
-      await expect(takeOverFailedProvisionRequest(pool, 'owner-a', 'key-0003')).resolves.toBe(true);
-      await expect(takeOverFailedProvisionRequest(pool, 'owner-a', 'key-0003')).resolves.toBe(
-        false,
-      );
+      await expect(
+        takeOverFailedProvisionRequest(pool, 'owner-a', 'key-0003', 'holder-2'),
+      ).resolves.toBe(true);
+      await expect(
+        takeOverFailedProvisionRequest(pool, 'owner-a', 'key-0003', 'holder-2'),
+      ).resolves.toBe(false);
       expect((await getProvisionRequest(pool, 'owner-a', 'key-0003'))?.state).toBe('pending');
       await expect(
         pool.query(

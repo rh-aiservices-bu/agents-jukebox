@@ -35,7 +35,6 @@ import {
 import type { AgentErrorBody } from '../agents/access.js';
 import { computeOfferingSetup } from '../agents/offering-setup.js';
 import { AgentRuntimeError } from '../agents/runtime.js';
-import { SharedProviderAttachRefusal } from '../agents/shared-provider-attach.js';
 import type { AgentStore } from '../agents/store.js';
 import { AgentVolumeError, agentVolumeName } from '../agents/volumes.js';
 import {
@@ -60,17 +59,30 @@ export interface ProvisionRequestStore {
     ownerSub: string,
     idempotencyKey: string,
     requestHash: string,
+    holder: string,
   ): Promise<{ row: ProvisionRequestView; inserted: boolean }>;
-  /** Records the agent AND moves the row to `created`. */
-  recordAgent(ownerSub: string, idempotencyKey: string, agentId: string): Promise<void>;
-  /** Work stopped before an agent existed: the same key may take over. */
-  markFailed(ownerSub: string, idempotencyKey: string): Promise<void>;
-  /** Atomically failed → pending; exactly one retry wins. */
-  takeOverFailed(ownerSub: string, idempotencyKey: string): Promise<boolean>;
-  /** Heartbeat for a live winner (best-effort at each durable step). */
-  touch(ownerSub: string, idempotencyKey: string): Promise<void>;
-  /** Atomically take over a `pending` row whose lease expired. */
-  takeOverStale(ownerSub: string, idempotencyKey: string, staleBefore: Date): Promise<boolean>;
+  /** Fenced publish: records the agent and moves the row to `created` only
+   *  when this attempt still holds the row. False = a takeover happened. */
+  recordAgent(
+    ownerSub: string,
+    idempotencyKey: string,
+    agentId: string,
+    holder: string,
+  ): Promise<boolean>;
+  /** Fenced failure mark: false = this attempt no longer holds the row. */
+  markFailed(ownerSub: string, idempotencyKey: string, holder: string): Promise<boolean>;
+  /** Atomically failed → pending with a new holder; exactly one retry wins. */
+  takeOverFailed(ownerSub: string, idempotencyKey: string, holder: string): Promise<boolean>;
+  /** Fenced heartbeat. */
+  touch(ownerSub: string, idempotencyKey: string, holder: string): Promise<void>;
+  /** Atomically take over a `pending` row whose lease expired, replacing the
+   *  holder (the previous attempt's CAS updates then no-op). */
+  takeOverStale(
+    ownerSub: string,
+    idempotencyKey: string,
+    staleBefore: Date,
+    holder: string,
+  ): Promise<boolean>;
 }
 
 export type ProvisionRequestState = 'pending' | 'created' | 'failed';
@@ -127,6 +139,8 @@ export interface ProvisionDeps {
   /** The pending-claim lease (#367 r3): a row whose heartbeat is older than
    *  this may be taken over. Absent = 3x the poll window. */
   provisionLeaseMs?: number;
+  /** The heartbeat timer during long steps (#367 r4); absent = 1000 ms. */
+  provisionHeartbeatMs?: number;
   /** The per-user cap already resolved by the route (0 = no cap). Admins
    *  pass 0; the cap itself is never reimplemented here. */
   cap: number;
@@ -540,25 +554,6 @@ async function applyAllowedHosts(
   return refused;
 }
 
-function withAttachFailure(
-  setup: AgentSetupResponse,
-  providerNames: readonly string[],
-  code: string,
-): AgentSetupResponse {
-  return {
-    ready: false,
-    missing: [
-      ...setup.missing,
-      {
-        kind: 'shared-provider',
-        name: providerNames[0] ?? 'offering',
-        code,
-        state: 'failed',
-      },
-    ],
-  };
-}
-
 /** Pending network openings (recorded, never composed) and a start failure
  *  are setup entries too; neither one turns a satisfied connection into a
  *  missing one, but a start failure keeps `ready` false until it clears. */
@@ -589,15 +584,15 @@ function withStartError(setup: AgentSetupResponse, code: string | undefined): Ag
   };
 }
 
-/** The remaining steps after the row exists: providers, hosts, setup.
- *  A refused attach does not delete the agent; it becomes a failed setup
- *  entry and blocks the start until the same key retries. */
+/** The remaining steps after the row exists: providers, hosts, setup. A
+ *  provider/gateway refusal after the commit is a provisioning FAILURE
+ *  (#367 r4): it propagates, the winner marks the row failed and the same
+ *  key retries — never a silent partial success. */
 async function finishProvisioning(
   deps: ProvisionDeps,
   agent: Agent,
   offering: Offering,
 ): Promise<AgentSetupResponse> {
-  let attached = true;
   const providerNames: string[] = [];
   for (const connection of offering.configuration.connections) {
     if (connection.source === 'organization' && connection.bindingRef !== undefined) {
@@ -607,23 +602,11 @@ async function finishProvisioning(
       }
     }
   }
-  let refusalCode = 'shared_provider_attach_failed';
-  try {
-    await deps.attachSharedProviders(agent.id, [...new Set(providerNames)]);
-  } catch (err) {
-    // The refusal is rendered through the setup list below (state
-    // 'failed', the typed code, no values); the agent stays. Never
-    // swallow into a silent success.
-    attached = false;
-    if (err instanceof SharedProviderAttachRefusal) {
-      refusalCode = err.body.error.code;
-    }
-  }
+  await deps.attachSharedProviders(agent.id, [...new Set(providerNames)]);
   const refused = await applyAllowedHosts(deps, agent.id, offering);
   await deps.recordPendingOpenings(agent.id, refused);
   const computed = await setupForAgent(deps, agent, offering.configuration.connections);
-  const withAttach = attached ? computed : withAttachFailure(computed, providerNames, refusalCode);
-  return withProvisioningEntries(withAttach, refused);
+  return withProvisioningEntries(computed, refused);
 }
 
 /** Start when the setup is complete; a cap refusal propagates (the route
@@ -640,9 +623,16 @@ async function startProvision(
     return { setup, outcome: 'provisioned' };
   } catch (err) {
     if (err instanceof ProvisionStartCapRefused) {
-      // The agent row (and its PVC/providers) committed; the route answers
-      // the start route's 409 after auditing this committed outcome.
-      return { setup, outcome: 'running-cap-refused', refusal: err.body };
+      // Creation succeeded; only the start is deferred. Keep `created` and
+      // surface the refusal as a `start` setup entry (the route also answers
+      // the start route's 409).
+      const code = err.body.error.code;
+      await deps.recordStartError(agent.id, code);
+      return {
+        setup: withStartError(setup, code),
+        outcome: 'running-cap-refused',
+        refusal: err.body,
+      };
     }
     const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
     await deps.recordStartError(agent.id, code);
@@ -665,8 +655,26 @@ async function heartbeat(
   deps: ProvisionDeps,
   ownerSub: string,
   idempotencyKey: string,
+  holder: string,
 ): Promise<void> {
-  await deps.requests.touch(ownerSub, idempotencyKey).catch(() => undefined);
+  await deps.requests.touch(ownerSub, idempotencyKey, holder).catch(() => undefined);
+}
+
+/** Keep a long step inside the lease (#367 r4): a 60 s PVC bind heartbeats
+ *  well inside the default 21 s lease. Fenced by the attempt's holder. */
+function startHeartbeat(
+  deps: ProvisionDeps,
+  ownerSub: string,
+  idempotencyKey: string,
+  holder: string,
+): () => void {
+  const timer = setInterval(() => {
+    void heartbeat(deps, ownerSub, idempotencyKey, holder);
+  }, deps.provisionHeartbeatMs ?? 1000);
+  timer.unref?.();
+  return () => {
+    clearInterval(timer);
+  };
 }
 
 /** Bounded wait for a pending claim to settle (#367 r2). Returns the last
@@ -745,7 +753,12 @@ export async function executeProvision(
   request: FromOfferingRequest,
 ): Promise<ProvisionResult> {
   const requestHash = provisionRequestHash(request);
-  const claim = await deps.requests.insert(ownerSub, request.idempotencyKey, requestHash);
+  // The fencing token for THIS attempt (#367 r4): every ledger mutation is a
+  // compare-and-set on it, so an attempt that lost the lease can neither
+  // publish nor delete over the takeover.
+  const attempt = randomUUID();
+  const claim = await deps.requests.insert(ownerSub, request.idempotencyKey, requestHash, attempt);
+  let resumedExistingRow = false;
   if (!claim.inserted) {
     if (claim.row.requestHash !== requestHash) {
       throw new IdempotencyConflictError();
@@ -754,138 +767,192 @@ export async function executeProvision(
       return readCompleted(deps, claim.row);
     }
     if (claim.row.state === 'failed') {
-      if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
+      if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey, attempt))) {
         throw new ProvisionInProgressError();
       }
+      resumedExistingRow = true;
     } else if (new Date(claim.row.updatedAt).getTime() < staleBefore(deps).getTime()) {
       // A crashed winner: the lease expired, take the pending claim over
-      // exactly once (the atomic compare-and-set decides among retries).
+      // exactly once (the atomic CAS decides among retries).
       if (
-        !(await deps.requests.takeOverStale(ownerSub, request.idempotencyKey, staleBefore(deps)))
+        !(await deps.requests.takeOverStale(
+          ownerSub,
+          request.idempotencyKey,
+          staleBefore(deps),
+          attempt,
+        ))
       ) {
         throw new ProvisionInProgressError();
       }
+      resumedExistingRow = true;
     } else {
       const settled = await waitForSettled(deps, ownerSub, request.idempotencyKey, requestHash);
       if (settled.state === 'created') {
         return readCompleted(deps, settled);
       }
       if (settled.state === 'failed') {
-        if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
+        if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey, attempt))) {
           throw new ProvisionInProgressError();
         }
+        resumedExistingRow = true;
       } else if (settled.agentId !== null) {
         // Defensive: an id without `created` is not a publishable agent.
         throw new ProvisionInProgressError();
       } else if (
         new Date(settled.updatedAt).getTime() < staleBefore(deps).getTime() &&
-        (await deps.requests.takeOverStale(ownerSub, request.idempotencyKey, staleBefore(deps)))
+        (await deps.requests.takeOverStale(
+          ownerSub,
+          request.idempotencyKey,
+          staleBefore(deps),
+          attempt,
+        ))
       ) {
         // The winner died during our poll: the expired lease lets this retry
         // continue below on the same row.
+        resumedExistingRow = true;
       } else {
         throw new ProvisionInProgressError();
       }
     }
   }
 
-  // This request owns the claim (insert winner, or the single failed→pending
-  // takeover). Refusals before an agent exists mark the row failed.
-  let resolved: ResolvedOffering;
+  // Keep the lease alive across long steps (a 60 s PVC bind, a gateway call).
+  const stopHeartbeat = startHeartbeat(deps, ownerSub, request.idempotencyKey, attempt);
   try {
-    resolved = await deps.offerings.resolveOffering(offeringInputOf(request));
-    const unsupported = await collectUnsupported(deps, resolved.offering);
-    if (unsupported.unresolvedBindings.length > 0) {
-      throw new ProvisionBindingUnresolvedError(unsupported.unresolvedBindings);
-    }
-    if (unsupported.requirements.length > 0) {
-      throw new ProvisionUnsupportedError(unsupported.requirements);
-    }
-    applyTaskInputs(resolved.offering, request.taskInputs);
-    await heartbeat(deps, ownerSub, request.idempotencyKey);
-  } catch (err) {
-    await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
-    throw err;
-  }
-
-  // Adopt a row a previous attempt of THIS request created and crashed
-  // before rollback/publication; never create a duplicate name.
-  const owned = await deps.store.listOwnedAgents(ownerSub);
-  const survivor = owned.find(
-    (candidate) =>
-      candidate.name === request.name &&
-      candidate.offering?.id === resolved.offering.metadata.id &&
-      candidate.offering?.version === resolved.offering.release.version,
-  );
-  let agent: Agent;
-  let created: boolean;
-  if (survivor !== undefined) {
-    agent = survivor;
-    created = false;
-  } else {
+    // Refusals before an agent exists mark the row failed (fenced).
+    let resolved: ResolvedOffering;
     try {
-      const row = await createAgentRow(
-        deps,
-        ownerSub,
-        request.name,
-        resolved.offering,
-        releaseFor(resolved),
-      );
-      agent = row.agent;
-      created = row.created;
+      resolved = await deps.offerings.resolveOffering(offeringInputOf(request));
+      const unsupported = await collectUnsupported(deps, resolved.offering);
+      const requirements = [...unsupported.requirements];
+      if (unsupported.unresolvedBindings.length > 0) {
+        requirements.push('binding_unresolved');
+      }
+      if (requirements.length > 0) {
+        if (requirements.every((requirement) => requirement === 'binding_unresolved')) {
+          throw new ProvisionBindingUnresolvedError(unsupported.unresolvedBindings);
+        }
+        throw new ProvisionUnsupportedError(requirements);
+      }
+      applyTaskInputs(resolved.offering, request.taskInputs);
+      await heartbeat(deps, ownerSub, request.idempotencyKey, attempt);
     } catch (err) {
-      await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
+      await deps.requests.markFailed(ownerSub, request.idempotencyKey, attempt).catch(() => false);
       throw err;
     }
-  }
 
-  try {
-    await heartbeat(deps, ownerSub, request.idempotencyKey);
-    // Ensure the PVC on the resume path too: a crash after the agent row but
-    // before the provision leaves the claim absent (the start route's heal,
-    // applied here). An already-Existing claim is success.
-    try {
-      await deps.provisionVolume({
-        agentId: agent.id,
-        volumeName: agent.volumeName,
-        size: resolved.offering.runtime.volumeSize,
-      });
-    } catch (err) {
-      const alreadyExists =
-        err instanceof AgentVolumeError && err.code === 'create_failed' && err.httpStatus === 409;
-      if (!alreadyExists) {
+    // A cross-request name collision is the create route's 409, never an
+    // adoption: adoption is allowed only on a row this SAME attempt resumed.
+    let agent: Agent;
+    let created: boolean;
+    if (resumedExistingRow) {
+      const owned = await deps.store.listOwnedAgents(ownerSub);
+      const survivor = owned.find(
+        (candidate) =>
+          candidate.name === request.name &&
+          candidate.offering?.id === resolved.offering.metadata.id &&
+          candidate.offering?.version === resolved.offering.release.version,
+      );
+      if (survivor !== undefined) {
+        agent = survivor;
+        created = false;
+      } else {
+        const row = await createAgentRow(
+          deps,
+          ownerSub,
+          request.name,
+          resolved.offering,
+          releaseFor(resolved),
+        );
+        agent = row.agent;
+        created = row.created;
+      }
+    } else {
+      try {
+        const row = await createAgentRow(
+          deps,
+          ownerSub,
+          request.name,
+          resolved.offering,
+          releaseFor(resolved),
+        );
+        agent = row.agent;
+        created = row.created;
+      } catch (err) {
+        await deps.requests
+          .markFailed(ownerSub, request.idempotencyKey, attempt)
+          .catch(() => false);
         throw err;
       }
     }
-    await heartbeat(deps, ownerSub, request.idempotencyKey);
-    const setupBase = await finishProvisioning(deps, agent, resolved.offering);
-    await heartbeat(deps, ownerSub, request.idempotencyKey);
-    let setup = setupBase;
-    let outcome: ProvisionOutcome = 'provisioned';
-    let refusal: AgentErrorBody | undefined;
-    if (setupBase.ready) {
-      const started = await startProvision(deps, agent, setupBase);
-      setup = started.setup;
-      outcome = started.outcome;
-      refusal = started.refusal;
+
+    try {
+      // Ensure the PVC on the resume path too. An already-Existing claim is
+      // success; every other volume error is mapped to the shipped 507/502.
+      try {
+        await deps.provisionVolume({
+          agentId: agent.id,
+          volumeName: agent.volumeName,
+          size: resolved.offering.runtime.volumeSize,
+        });
+      } catch (err) {
+        const alreadyExists =
+          err instanceof AgentVolumeError && err.code === 'create_failed' && err.httpStatus === 409;
+        if (!alreadyExists) {
+          throw err;
+        }
+      }
+      const setupBase = await finishProvisioning(deps, agent, resolved.offering);
+      let setup = setupBase;
+      let outcome: ProvisionOutcome = 'provisioned';
+      let refusal: AgentErrorBody | undefined;
+      if (setupBase.ready) {
+        const started = await startProvision(deps, agent, setupBase);
+        setup = started.setup;
+        outcome = started.outcome;
+        refusal = started.refusal;
+      }
+      // Fenced publication: only the attempt that still holds the row may
+      // publish it. A takeover that landed during our work wins.
+      const published = await deps.requests.recordAgent(
+        ownerSub,
+        request.idempotencyKey,
+        agent.id,
+        attempt,
+      );
+      if (!published) {
+        const row = await deps.requests.get(ownerSub, request.idempotencyKey);
+        if (row?.state === 'created' && row.agentId !== null) {
+          return readCompleted(deps, row);
+        }
+        throw new ProvisionInProgressError();
+      }
+      return {
+        agent,
+        setup,
+        created,
+        outcome,
+        ...(refusal !== undefined ? { refusal } : {}),
+      };
+    } catch (err) {
+      // Fenced failure: mark the row first. Only the attempt that still owns
+      // it may roll back, and only an agent THIS attempt created. A lost
+      // lease means the takeover owns the row (and any survivor agent).
+      const stillOwner = await deps.requests
+        .markFailed(ownerSub, request.idempotencyKey, attempt)
+        .catch(() => false);
+      if (stillOwner && created) {
+        await deps.store.deleteAgent(agent.id, ownerSub).catch(() => undefined);
+        await deps.removeVolume(agent.volumeName).catch(() => undefined);
+      }
+      if (err instanceof AgentVolumeError) {
+        throw new ProvisionVolumeError(
+          err.code === 'quota_exceeded' ? 'quota_exceeded' : 'provision_failed',
+        );
+      }
+      throw err;
     }
-    // Publication boundary: the agent id becomes visible together with the
-    // completed state, never earlier.
-    await deps.requests.recordAgent(ownerSub, request.idempotencyKey, agent.id);
-    return {
-      agent,
-      setup,
-      created,
-      outcome,
-      ...(refusal !== undefined ? { refusal } : {}),
-    };
-  } catch (err) {
-    // The ledger row is never deleted; only this request's agent/PVC is
-    // rolled back (a duplicate never saw it: it is unpublished until the
-    // `created` update).
-    await deps.store.deleteAgent(agent.id, ownerSub).catch(() => undefined);
-    await deps.removeVolume(agent.volumeName).catch(() => undefined);
-    await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
-    throw err;
+  } finally {
+    stopHeartbeat();
   }
 }

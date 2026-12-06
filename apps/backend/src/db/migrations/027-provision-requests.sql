@@ -18,6 +18,11 @@
 -- old way has no offering at all, and migration 025's completion CHECK is
 -- unchanged (the seven release columns stay all-null or all-set).
 --
+-- Round 4: `holder` is the fencing token of the attempt currently allowed to
+-- heartbeat, publish or roll back this row. A takeover replaces it atomically;
+-- the previous attempt's CAS updates then no-op, so a stalled original can
+-- never delete or publish over the takeover.
+--
 -- Round 1: `state` distinguishes a resumed pending row from a created one
 -- after the agent FK nulls `agent_id` (ON DELETE SET NULL): created + NULL
 -- means the agent was deleted and the key must not provision a new one.
@@ -29,6 +34,7 @@ CREATE TABLE IF NOT EXISTS provision_requests (
   idempotency_key text NOT NULL,
   request_hash text NOT NULL,
   state text NOT NULL DEFAULT 'pending',
+  holder text,
   agent_id uuid,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),

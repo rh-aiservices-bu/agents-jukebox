@@ -111,18 +111,18 @@ async function run(): Promise<void> {
   const provisionRequests = {
     get: (ownerSub: string, idempotencyKey: string) =>
       getProvisionRequest(db, ownerSub, idempotencyKey),
-    insert: (ownerSub: string, idempotencyKey: string, requestHash: string) =>
-      insertProvisionRequestIfAbsent(db, { ownerSub, idempotencyKey, requestHash }),
-    recordAgent: (ownerSub: string, idempotencyKey: string, agentId: string) =>
-      recordProvisionAgent(db, ownerSub, idempotencyKey, agentId),
-    markFailed: (ownerSub: string, idempotencyKey: string) =>
-      markProvisionRequestFailed(db, ownerSub, idempotencyKey),
-    takeOverFailed: (ownerSub: string, idempotencyKey: string) =>
-      takeOverFailedProvisionRequest(db, ownerSub, idempotencyKey),
-    touch: (ownerSub: string, idempotencyKey: string) =>
-      touchProvisionRequest(db, ownerSub, idempotencyKey),
-    takeOverStale: (ownerSub: string, idempotencyKey: string, staleBefore: Date) =>
-      takeOverStaleProvisionRequest(db, ownerSub, idempotencyKey, staleBefore),
+    insert: (ownerSub: string, idempotencyKey: string, requestHash: string, holder: string) =>
+      insertProvisionRequestIfAbsent(db, { ownerSub, idempotencyKey, requestHash, holder }),
+    recordAgent: (ownerSub: string, idempotencyKey: string, agentId: string, holder: string) =>
+      recordProvisionAgent(db, ownerSub, idempotencyKey, agentId, holder),
+    markFailed: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      markProvisionRequestFailed(db, ownerSub, idempotencyKey, holder),
+    takeOverFailed: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      takeOverFailedProvisionRequest(db, ownerSub, idempotencyKey, holder),
+    touch: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      touchProvisionRequest(db, ownerSub, idempotencyKey, holder),
+    takeOverStale: (ownerSub: string, idempotencyKey: string, staleBefore: Date, holder: string) =>
+      takeOverStaleProvisionRequest(db, ownerSub, idempotencyKey, staleBefore, holder),
   };
   await verifyConnection(db, dbConfig.target);
   // #181 round-1 review — migrations run on a dedicated pool with the

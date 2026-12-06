@@ -305,10 +305,18 @@ with a NULL id and answers 409 `provisioning_agent_deleted`. A `failed` row
 existed only before any agent was published; exactly one same-key retry may
 take it over, adopt an agent its crashed predecessor left, ensure the PVC
 and finish. A `pending` row carries a heartbeat (`updated_at`, touched at
-each durable step); a retry whose row is older than the lease (3× the poll
-window) takes a crashed winner over exactly once through the same
-adopt/PVC/hosts/start path, while a fresh `pending` still answers
-`provisioning_in_progress`. The credential-save route rechecks an offering agent's setup
+each durable step and by a timer during long binds); a retry whose row is
+older than the lease (3× the poll window) takes a crashed winner over
+exactly once through the same adopt/PVC/hosts/start path, while a fresh
+`pending` still answers `provisioning_in_progress`. Each attempt carries a
+`holder` fencing token: publish, rollback and heartbeats are compare-and-set
+on it, so a stalled original that lost the lease can neither delete nor
+publish over the takeover. Adoption of an existing agent is allowed only on
+the SAME ledger row (resume/takeover); a different key using a taken name
+answers 409 `agent_name_taken` before any write. A provider/gateway failure
+after the agent row commits marks the row `failed` (same-key retry resumes);
+a running-cap refusal keeps the row `created` and records the refusal as a
+`start` setup entry. The credential-save route rechecks an offering agent's setup
 and starts it cap-aware when the last required credential made it complete
 (the credential response is unchanged).
 

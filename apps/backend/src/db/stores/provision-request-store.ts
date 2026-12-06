@@ -14,6 +14,7 @@ export interface ProvisionRequestRow {
   idempotencyKey: string;
   requestHash: string;
   state: ProvisionRequestState;
+  holder: string | null;
   agentId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -24,6 +25,7 @@ interface ProvisionRequestDbRow {
   idempotency_key: string;
   request_hash: string;
   state: ProvisionRequestState;
+  holder: string | null;
   agent_id: string | null;
   created_at: Date;
   updated_at: Date;
@@ -35,6 +37,7 @@ function toRow(row: ProvisionRequestDbRow): ProvisionRequestRow {
     idempotencyKey: row.idempotency_key,
     requestHash: row.request_hash,
     state: row.state,
+    holder: row.holder,
     agentId: row.agent_id,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -59,14 +62,14 @@ export async function getProvisionRequest(
  *  the row and compares hashes. */
 export async function insertProvisionRequestIfAbsent(
   db: Queryable,
-  input: { ownerSub: string; idempotencyKey: string; requestHash: string },
+  input: { ownerSub: string; idempotencyKey: string; requestHash: string; holder: string },
 ): Promise<{ row: ProvisionRequestRow; inserted: boolean }> {
   const inserted = await db.query<ProvisionRequestDbRow>(
-    `INSERT INTO provision_requests (owner_sub, idempotency_key, request_hash)
-     VALUES ($1, $2, $3)
+    `INSERT INTO provision_requests (owner_sub, idempotency_key, request_hash, holder)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (owner_sub, idempotency_key) DO NOTHING
      RETURNING *`,
-    [input.ownerSub, input.idempotencyKey, input.requestHash],
+    [input.ownerSub, input.idempotencyKey, input.requestHash, input.holder],
   );
   const insertedRow = inserted.rows[0];
   if (insertedRow !== undefined) {
@@ -87,13 +90,15 @@ export async function recordProvisionAgent(
   ownerSub: string,
   idempotencyKey: string,
   agentId: string,
-): Promise<void> {
-  await db.query(
+  holder: string,
+): Promise<boolean> {
+  const result = await db.query(
     `UPDATE provision_requests
         SET agent_id = $3, state = 'created', updated_at = now()
-      WHERE owner_sub = $1 AND idempotency_key = $2`,
-    [ownerSub, idempotencyKey, agentId],
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $4 AND state = 'pending'`,
+    [ownerSub, idempotencyKey, agentId, holder],
   );
+  return (result.rowCount ?? 0) > 0;
 }
 
 /** Mark work that stopped before an agent existed. The same key may take the
@@ -103,14 +108,15 @@ export async function markProvisionRequestFailed(
   db: Queryable,
   ownerSub: string,
   idempotencyKey: string,
-): Promise<void> {
-  await db.query(
+  holder: string,
+): Promise<boolean> {
+  const result = await db.query(
     `UPDATE provision_requests
         SET state = 'failed', updated_at = now()
-      WHERE owner_sub = $1 AND idempotency_key = $2
-        AND state IN ('pending', 'created') AND agent_id IS NULL`,
-    [ownerSub, idempotencyKey],
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $3 AND state = 'pending'`,
+    [ownerSub, idempotencyKey, holder],
   );
+  return (result.rowCount ?? 0) > 0;
 }
 
 /** Atomically flip a failed row back to pending: exactly one retry wins the
@@ -119,12 +125,13 @@ export async function takeOverFailedProvisionRequest(
   db: Queryable,
   ownerSub: string,
   idempotencyKey: string,
+  holder: string,
 ): Promise<boolean> {
   const result = await db.query(
     `UPDATE provision_requests
-        SET state = 'pending', updated_at = now()
+        SET state = 'pending', holder = $3, updated_at = now()
       WHERE owner_sub = $1 AND idempotency_key = $2 AND state = 'failed'`,
-    [ownerSub, idempotencyKey],
+    [ownerSub, idempotencyKey, holder],
   );
   return (result.rowCount ?? 0) > 0;
 }
@@ -135,12 +142,13 @@ export async function touchProvisionRequest(
   db: Queryable,
   ownerSub: string,
   idempotencyKey: string,
+  holder: string,
 ): Promise<void> {
   await db.query(
     `UPDATE provision_requests
         SET updated_at = now()
-      WHERE owner_sub = $1 AND idempotency_key = $2 AND state = 'pending'`,
-    [ownerSub, idempotencyKey],
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND holder = $3 AND state = 'pending'`,
+    [ownerSub, idempotencyKey, holder],
   );
 }
 
@@ -152,13 +160,14 @@ export async function takeOverStaleProvisionRequest(
   ownerSub: string,
   idempotencyKey: string,
   staleBefore: Date,
+  holder: string,
 ): Promise<boolean> {
   const result = await db.query(
     `UPDATE provision_requests
-        SET state = 'pending', updated_at = now()
+        SET state = 'pending', holder = $4, updated_at = now()
       WHERE owner_sub = $1 AND idempotency_key = $2
         AND state = 'pending' AND updated_at < $3`,
-    [ownerSub, idempotencyKey, staleBefore],
+    [ownerSub, idempotencyKey, staleBefore, holder],
   );
   return (result.rowCount ?? 0) > 0;
 }

@@ -93,6 +93,8 @@ export interface ProvisionRouteDeps {
   provisionPollMs?: number;
   /** The pending-claim lease (#367 r3); absent = 3x the poll window. */
   provisionLeaseMs?: number;
+  /** The heartbeat timer during long steps (#367 r4); absent = 1000 ms. */
+  provisionHeartbeatMs?: number;
   /** The per-agent lock's bounded wait for the provider-attach span
    *  (#367 r2); absent = the compiled 30 s default. */
   lockWaitMs?: number;
@@ -327,6 +329,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     requests,
     provisionPollMs,
     provisionLeaseMs,
+    provisionHeartbeatMs,
   } = deps;
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
@@ -432,6 +435,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         clearStartError: (agentId) => store.setOfferingStartError(agentId, null),
         ...(provisionPollMs !== undefined ? { provisionPollMs } : {}),
         ...(provisionLeaseMs !== undefined ? { provisionLeaseMs } : {}),
+        ...(provisionHeartbeatMs !== undefined ? { provisionHeartbeatMs } : {}),
         cap,
       };
       try {
