@@ -1,14 +1,7 @@
-# Non-secret orchestration defaults for this repository. Provider keys live in
-# the user's omp credential configuration, never here.
-modelRoles:
-  default: openai/gpt-6.1-sol:high
-  plan: openai/gpt-6.1-sol:high
-  slow: anthropic/claude-opus-5-5:high
-  smol: enmaas-glm-5-3/rits/zai-org/glm-5-3:low
-
+# Non-secret, profile-agnostic orchestration defaults for this repository.
+# Model routing (roles, per-agent overrides, thinking levels, fallback chains)
+# belongs to the OMP profile the user launches with, never here: this file
+# names no model and no provider. Provider keys live in the user's omp
+# credential configuration.
 task:
   enableEffort: true
-
-# A failed role must not silently turn into a different review or auth seat.
-retry:
-  modelFallback: false

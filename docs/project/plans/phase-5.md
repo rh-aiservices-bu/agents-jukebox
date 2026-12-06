@@ -171,11 +171,13 @@ decision comment.
 
 #### Coding orchestra (M29)
 
-- One pilot and four implementers, all ompbox: the pilot on Claude Opus
-  with the standard profile, three implementers on the free self-hosted
-  models, one strong implementer on the paid models (standard profile)
-  for issues labelled `security` and for escalations. A second strong
-  seat is added only if the measured queue justifies it.
+- One pilot and four implementers, all ompbox, each started with the
+  model profile of its seat: the pilot and one strong implementer on the
+  paid profile, three implementers on the free profile. The strong seat
+  takes issues labelled `security` and escalations. A second strong seat
+  is added only if the measured queue justifies it. Which models a
+  profile maps is not written in this repository (see *Model profiles*
+  below).
 - The pilot is the orchestrator of `implement-milestone`; GitHub is the
   bus; one issue is one fresh session.
 - The owner approves each milestone plan and merges each milestone into
@@ -209,7 +211,7 @@ Seven decisions taken on the evening of 2026-12-03, on the findings of
 [`phase-5-orchestra-readiness.md`](phase-5-orchestra-readiness.md), and
 applied in this file and in the issues:
 
-- The pilot is an ompbox on Claude Opus, not a ccbox: the milestone
+- The pilot is an ompbox on the paid profile, not a ccbox: the milestone
   skills and their role agents are used as written.
 - The pilot builds, deploys and cleans up on the development namespace
   as described under *Coding orchestra*.
@@ -218,11 +220,34 @@ applied in this file and in the issues:
 - Re-cut: M32 *Harness images* takes 23.9, 24.6 and 24.7; 24.8 moves to
   M31; M25 keeps 25.1 to 25.4 and M33 *Offerings on sessions* takes
   25.5 to 25.8, with stable step 0.8.0.
-- One strong seat on the standard profile; its queue is measured before
-  a second one is added.
+- One strong seat on the paid profile; its queue is measured before a
+  second one is added.
 - Item 22.6 is done from the workstation, outside the orchestra: it
   lands in `rh-aiservices-bu/record-store`, where the orchestra's Apps
   are not installed.
+
+#### Model profiles
+
+Decided by the owner on 2026-12-06; it replaces "Profiles committed" in
+item 29.6 and every model name in the decisions above.
+
+- **The repository is profile-agnostic.** Skills, agent definitions and
+  the agent profile name role aliases only (`default`, `smol`, `task`,
+  `plan`, `slow`); `.omp/config.yml` holds no `modelRoles`.
+  `docs/development/agent-profile.md` § Models is the contract a profile
+  honours: what each role means and which tiers it keeps apart.
+- **Profiles live outside the repository.** A seat's profile is the main
+  configuration of its harness, mounted read-only by the platform when
+  the container starts. A file in the agent's own clone could be edited
+  by the agent; a read-only mount cannot, which is what 29.6 asks for.
+  `.omp/profiles` stays ignored.
+- **A seat proves its profile before it works.** The loop runs
+  `scripts/harness/check-models.sh` and `scripts/harness/probe-agent.sh`
+  at start and stops on a failure instead of changing its configuration.
+- **The writer and the acceptance gate no longer share an alias.** The
+  implementer moved from `slow` to `task`; a profile maps the writer,
+  reviewer and judgment tiers to different models where its lineup
+  allows.
 
 #### Product defaults
 
@@ -289,7 +314,7 @@ one small milestone ready for the owner to merge into `dev`.
 | 29.3 | **Agent home volumes on single-attach storage.** [infrastructure, cross-service] Access mode becomes a setting with single-attach as default; create works on classes that bind on first consumer; stop, start and recreate never leave two pods on one volume. | Jukebox installs and runs with no shared (RWX) storage; existing agents unaffected. | Unit; real gateway on a single-attach class. |
 | 29.4 | **GitHub Apps, labels and branch rules.** [security] Two Apps with the smallest permissions, routing labels per implementer seat, rules that let the pilot merge into `milestone/*` only. | An implementer App opens a pull request, the pilot App approves and merges it; the same merge into `dev` is refused. | Dry run. |
 | 29.5 | **Distributed mode for the milestone skills.** `implement-milestone` across sandboxes with GitHub as the bus, an implementer loop with a fresh session per issue, rules for the changelog, reserved numbers and shared tables, the live-row lock as a cluster object, `.omp/RULES.md` amended. | A test milestone of two unrelated and two related issues runs end to end; the workstation mode still works. | Dry run. |
-| 29.6 | **Model profiles for free and paid implementers.** Profiles committed, the loop always starts with the seat's profile, the model configuration read-only for the agent. | A free seat resolves every role to a free model and stops on a model error instead of editing its configuration. | Dry run. |
+| 29.6 | **Model profiles for free and paid seats.** The repository names no model (decision of 2026-12-06): a seat's profile is mounted read-only as the main configuration of its harness, the loop always starts with it and runs the preflight (`scripts/harness/`) first. | A free seat resolves every role to a model of its profile, passes the preflight and stops on a model error instead of editing its configuration; `bash scripts/harness/profile-agnostic.test.sh` passes. | Dry run. |
 | 29.7 | **Orchestra bring-up and first autonomous milestone.** Five agents in the stable instance with exactly the access each role needs; one small milestone planned, implemented, reviewed and merged by the orchestra. | 24 hours with no agent losing access and no context carried from one issue to the next; the milestone's pull request into `dev` is ready. | Live. |
 | 29.8 | **dev-install: `helm_converge` and failed revisions (#323).** [infrastructure] The install scripts compare against the deployed revision, not the latest one, so a failed upgrade is never reported as `unchanged`. First in the milestone: 29.2 and the pilot's own deployments rely on it. | A failed latest revision triggers a converge; a healthy second run still prints `unchanged`. | Shell test suite. |
 
