@@ -1425,10 +1425,10 @@ Errors (check order): 401; 403 `origin_mismatch`; 404 `agent_not_found`;
 403 `agent_owner_required`; 503 `shared_registry_unavailable`; 400
 `invalid_shared_providers`; 409 `agent_busy` (the lock wait); 404
 `agent_not_found` (the in-lock liveness re-check); 400
-`shared_provider_not_registered` /
-`shared_provider_harness_mismatch` / `shared_provider_env_var_conflict`;
-502 `shared_provider_env_check_unavailable` (the live env-var read —
-fail-closed, nothing written); 400 `console_host_reserved`; 409
+`shared_provider_not_registered` / `shared_provider_harness_mismatch`;
+502 `shared_provider_env_check_unavailable` (the live env-var read runs
+before the conflict check — fail-closed, nothing written); 400
+`shared_provider_env_var_conflict`; 400 `console_host_reserved`; 409
 `shared_provider_rule_budget_exceeded`; 400
 `shared_provider_not_registered` (the RESTRICT-FK race); 500.
 
