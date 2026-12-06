@@ -9,12 +9,13 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   AgentRuntimeError,
+  loadAgentRuntimeConfig,
   projectAgentStatus,
   RECONCILE_MAX_ATTEMPTS,
   SESSION_CHANNEL_UNAVAILABLE,
 } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
-import type { TransactionalDb } from '../db/connection.js';
+import { loadDatabaseConfig, type TransactionalDb } from '../db/connection.js';
 import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import {
@@ -22,10 +23,15 @@ import {
   type ClaimIntent,
   deriveReconcileLeaseTtlMs,
   RECONCILE_LEASE_TTL_MS,
+  RECONCILE_STEP_BOUNDS_FALLBACK,
   RECONCILE_STEP_CREATE_RPC_CALLS,
-  RECONCILE_STEP_DB_MARGIN_MS,
+  RECONCILE_STEP_DB_CHECKOUTS,
+  RECONCILE_STEP_DB_STATEMENTS,
   RECONCILE_STEP_ENVELOPE_MS,
   RECONCILE_STEP_READ_RPC_CALLS,
+  RECONCILE_STEP_SHARED_ENV_READ_MS,
+  RECONCILE_STEP_SLACK_MS,
+  type ReconcileStepBounds,
   reconcileStepEnvelopeMs,
 } from '../reconciler/lease.js';
 import {
@@ -1013,42 +1019,152 @@ describe('reconciler loop (unit)', () => {
   });
 
   it('the lease TTL covers the whole supported step envelope without a heartbeat', async () => {
-    // The supported worst case is a chat-declared recreate: both delete legs
-    // (2 x the 80 s loader maximum), seven create-class deadlines (two
-    // createAgentSandbox calls — the D5 stale-replay one included — with
-    // the facade's bump-once retry each, the profile update/import and
+    // The supported worst case is a chat-declared recreate plus its
+    // finishClaim write: both delete legs (the 80 s loader maximum for the
+    // admission, the ceil for waitDeleted), seven create-class deadlines
+    // (two createAgentSandbox calls — the D5 stale-replay one included —
+    // with the facade's bump-once retry each, the profile update/import and
     // createProvider's collision retry), six read-class calls (two sandbox
     // reads, the rotation's two provider deletes, the cleanup's provider +
     // profile delete), the paginated listPlatformProfiles at one deadline
-    // per page up to its 100-page cap, and the database/scheduling margin.
+    // per page up to its 100-page cap, the awaited ConfigMap GET, 17
+    // database statements priced by both the server statement timer and the
+    // client query timer, 14 pool checkouts, and the fixed slack.
     expect(RECONCILE_STEP_CREATE_RPC_CALLS).toBe(7);
     expect(RECONCILE_STEP_READ_RPC_CALLS).toBe(6);
+    expect(RECONCILE_STEP_DB_STATEMENTS).toBe(17);
+    expect(RECONCILE_STEP_DB_CHECKOUTS).toBe(14);
     expect(RECONCILE_STEP_ENVELOPE_MS).toBe(
-      2 * 80_000 +
+      80_000 +
+        80_000 +
         RECONCILE_STEP_CREATE_RPC_CALLS * 30_000 +
         (100 + RECONCILE_STEP_READ_RPC_CALLS) * 15_000 +
-        RECONCILE_STEP_DB_MARGIN_MS,
+        RECONCILE_STEP_SHARED_ENV_READ_MS +
+        RECONCILE_STEP_DB_STATEMENTS * (10_000 + 30_000) +
+        RECONCILE_STEP_DB_CHECKOUTS * 10_000 +
+        RECONCILE_STEP_SLACK_MS,
     );
-    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_140_000);
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_850_000);
     // The next whole minute strictly above it: a supported step cannot
     // outlive this lease without any renewal, and the crash window is it.
-    expect(RECONCILE_LEASE_TTL_MS).toBe(2_160_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBe(2_880_000);
     expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_ENVELOPE_MS);
     // The derivation scales with the deployment's configured create bound.
-    expect(
-      deriveReconcileLeaseTtlMs({
-        deleteTimeoutMs: 80_000,
-        rpcTimeoutMs: 15_000,
-        rpcCreateTimeoutMs: 240_000,
-      }),
-    ).toBe(3_660_000);
-    expect(
-      reconcileStepEnvelopeMs({
-        deleteTimeoutMs: 45_000,
-        rpcTimeoutMs: 15_000,
-        rpcCreateTimeoutMs: 30_000,
-      }),
-    ).toBe(2_070_000);
+    const raisedCreate = deriveReconcileLeaseTtlMs({
+      ...RECONCILE_STEP_BOUNDS_FALLBACK,
+      rpcCreateTimeoutMs: 240_000,
+    });
+    expect(raisedCreate).toBe(4_380_000); // 7 × 240 000 replaces 7 × 30 000
+    expect(raisedCreate).toBeGreaterThan(RECONCILE_LEASE_TTL_MS);
+  });
+
+  it('the derived TTL exceeds the envelope at every supported config bound', () => {
+    // The config loaders bound only the delete timeout (1–80 s); the RPC and
+    // database loaders accept any positive integer, so the table covers the
+    // compiled defaults, the documented loader maximum, the acceptance
+    // counterexample (raised 120 s database deadlines under 1 s RPC bounds)
+    // and a large accepted value for every knob. The derivation must stay
+    // strictly above each envelope: that is the no-takeover guarantee.
+    const rows: Array<{ name: string; bounds: ReconcileStepBounds }> = [
+      {
+        name: 'compiled defaults',
+        bounds: {
+          deleteTimeoutMs: 45_000,
+          rpcTimeoutMs: 15_000,
+          rpcCreateTimeoutMs: 30_000,
+          dbStatementTimeoutMs: 10_000,
+          dbQueryTimeoutMs: 30_000,
+          dbConnectTimeoutMs: 10_000,
+        },
+      },
+      {
+        name: 'delete loader maximum at the compiled RPC/DB defaults',
+        bounds: RECONCILE_STEP_BOUNDS_FALLBACK,
+      },
+      {
+        name: 'acceptance counterexample: 1 s RPC bounds, 120 s DB bounds',
+        bounds: {
+          deleteTimeoutMs: 1_000,
+          rpcTimeoutMs: 1_000,
+          rpcCreateTimeoutMs: 1_000,
+          dbStatementTimeoutMs: 120_000,
+          dbQueryTimeoutMs: 120_000,
+          dbConnectTimeoutMs: 10_000,
+        },
+      },
+      {
+        name: 'every knob at a large accepted value',
+        bounds: {
+          deleteTimeoutMs: 80_000,
+          rpcTimeoutMs: 240_000,
+          rpcCreateTimeoutMs: 240_000,
+          dbStatementTimeoutMs: 120_000,
+          dbQueryTimeoutMs: 120_000,
+          dbConnectTimeoutMs: 60_000,
+        },
+      },
+    ];
+    for (const { name, bounds } of rows) {
+      const envelope = reconcileStepEnvelopeMs(bounds);
+      const ttl = deriveReconcileLeaseTtlMs(bounds);
+      expect(ttl, name).toBeGreaterThan(envelope);
+      // Whole minutes, with at most the one documented slack minute added
+      // above the envelope (which already prices a minute of slack).
+      expect(ttl % 60_000, name).toBe(0);
+      expect(ttl - envelope, name).toBeGreaterThan(0);
+      expect(ttl - envelope, name).toBeLessThanOrEqual(60_000);
+    }
+    // Every configurable field enters the sum with its own coefficient and
+    // call count — a deadline added to the path cannot be silently omitted.
+    const base = reconcileStepEnvelopeMs(rows[0]?.bounds as ReconcileStepBounds);
+    const defaults = rows[0]?.bounds as ReconcileStepBounds;
+    expect(reconcileStepEnvelopeMs({ ...defaults, dbStatementTimeoutMs: 120_000 })).toBe(
+      base + RECONCILE_STEP_DB_STATEMENTS * (120_000 - 10_000),
+    );
+    expect(reconcileStepEnvelopeMs({ ...defaults, dbQueryTimeoutMs: 120_000 })).toBe(
+      base + RECONCILE_STEP_DB_STATEMENTS * (120_000 - 30_000),
+    );
+    expect(reconcileStepEnvelopeMs({ ...defaults, dbConnectTimeoutMs: 60_000 })).toBe(
+      base + RECONCILE_STEP_DB_CHECKOUTS * (60_000 - 10_000),
+    );
+    expect(reconcileStepEnvelopeMs({ ...defaults, rpcTimeoutMs: 240_000 })).toBe(
+      base + (RECONCILE_STEP_READ_RPC_CALLS + 100) * (240_000 - 15_000),
+    );
+    expect(reconcileStepEnvelopeMs({ ...defaults, rpcCreateTimeoutMs: 240_000 })).toBe(
+      base + RECONCILE_STEP_CREATE_RPC_CALLS * (240_000 - 30_000),
+    );
+    // The wait leg rounds up to the SDK's whole seconds.
+    expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 80_000 })).toBe(
+      base + (80_000 + 80_000) - (45_000 + 45_000),
+    );
+    expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 45_500 })).toBe(
+      base + (45_500 + 46_000) - (45_000 + 45_000),
+    );
+    // The acceptance counterexample: 4 405 000 ms envelope → 4 440 000 ms,
+    // far above the superseded three-minute window.
+    const counterexample = rows[2]?.bounds as ReconcileStepBounds;
+    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_405_000);
+    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(4_440_000);
+  });
+
+  it('the compiled fallback prices the loaders’ compiled defaults and delete maximum', () => {
+    // index.ts builds the same bounds object from the loaded config; this
+    // pins the fallback to the loader values so a default change cannot
+    // leave a loop built without them underpriced.
+    const db = loadDatabaseConfig({ DATABASE_URL: 'postgresql://u:p@db:5432/app' });
+    const runtime = loadAgentRuntimeConfig({ AGENT_SANDBOX_DELETE_TIMEOUT_MS: '80000' });
+    expect(RECONCILE_STEP_BOUNDS_FALLBACK).toEqual({
+      deleteTimeoutMs: runtime.deleteTimeoutMs,
+      rpcTimeoutMs: 15_000, // GATEWAY_RPC_TIMEOUT_MS compiled default
+      rpcCreateTimeoutMs: 30_000, // GATEWAY_RPC_CREATE_TIMEOUT_MS compiled default
+      dbStatementTimeoutMs: db.statementTimeoutMs,
+      dbQueryTimeoutMs: db.queryTimeoutMs,
+      dbConnectTimeoutMs: db.connectTimeoutMs,
+    });
+    expect(loadAgentRuntimeConfig({}).deleteTimeoutMs).toBe(45_000);
+  });
+
+  it('a claimed step renews twice and settles without a heartbeat', async () => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, { desired: 'running', observed: 'off' });
     harness.setPhase(A, 'absent');

@@ -17,7 +17,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a time
   lease derived at boot above the full supported step envelope — both delete
   legs, the create chain with its bump-once retries, the chat-provider
-  rotation and the paginated profile read — so a failed heartbeat cannot let
+  rotation, the paginated profile read, the awaited ConfigMap read and the
+  database statement/query/pool deadlines — so a failed heartbeat cannot let
   a second replica claim a step still inside its own deadlines (a heartbeat
   extends the lease only for pathological scheduling), observes the sandbox
   and runs one existing gateway step toward the intent, retrying with an

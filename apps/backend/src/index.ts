@@ -511,14 +511,18 @@ async function run(): Promise<void> {
       warn: (message, fields) => app.log.warn(fields ?? {}, message),
     },
     // #372 — the lease TTL covers the whole supported step envelope from
-    // THIS deployment's loaded deadlines (lease.ts's arithmetic), so a
-    // failed heartbeat cannot let a second replica claim a step that is
-    // still inside its own RPC deadlines. No knobs: derived, like the
-    // DELETE budget.
+    // THIS deployment's loaded deadlines (lease.ts's arithmetic: gateway
+    // read/create, the two delete legs, the awaited ConfigMap read and the
+    // database statement/query/pool timers), so a failed heartbeat cannot
+    // let a second replica claim a step that is still inside its own
+    // deadlines. No knobs: derived, like the DELETE budget.
     leaseTtlMs: deriveReconcileLeaseTtlMs({
       deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
       rpcTimeoutMs: config.rpcTimeoutMs,
       rpcCreateTimeoutMs: config.rpcCreateTimeoutMs,
+      dbStatementTimeoutMs: dbConfig.statementTimeoutMs,
+      dbQueryTimeoutMs: dbConfig.queryTimeoutMs,
+      dbConnectTimeoutMs: dbConfig.connectTimeoutMs,
     }),
     pollMs: RECONCILE_POLL_MS,
   });

@@ -3,19 +3,58 @@
 // LOCKED` claims a due row, the time-based lease fences every later write,
 // and an expired lease is claimable by anyone.
 //
-// The TTL is the step's own ENVELOPE plus slack, derived at boot from the
-// deployment's configured RPC deadlines (`deriveReconcileLeaseTtlMs`), so a
-// second loop cannot claim the row before the step's own deadlines even if
-// every heartbeat renewal fails: every awaited RPC is bounded by its
-// per-call deadline and the TTL is strictly above their sum. The heartbeat
-// (loop.ts) only extends the lease beyond that envelope for pathological
-// scheduling — a stalled database call or a long process pause. A crashed
-// worker strands its agent for at most one TTL (the claim parks
-// `next_attempt_at` at the expiry); the value grows with the configured
-// deadlines by construction. No abort is threaded through the gateway
-// calls: the facade exposes per-call deadlines only (and the SDK's
-// `waitDeleted` has no signal option), so the envelope — not cancellation —
-// is the exclusivity guarantee.
+// The TTL is the step's own ENVELOPE plus slack, derived at boot from EVERY
+// deadline the worst supported step can consume (`deriveReconcileLeaseTtlMs`),
+// so a second loop cannot claim the row before the step's own deadlines even
+// if every heartbeat renewal fails. The enumeration is exhaustive rather than
+// a margin: the worst supported step is a chat-declared recreate (with a
+// rotating channel key and the D5 stale-replay + collision retries) followed
+// by its `finishClaim` write, and each awaited call on that path is priced as
+// one of the classes below:
+//
+//   gateway read/delete RPC       `GATEWAY_RPC_TIMEOUT_MS` per call — the two
+//                                 sandbox reads, the rotation's provider
+//                                 delete, the collision delete, the cleanup's
+//                                 provider + profile delete, and the
+//                                 paginated `listPlatformProfiles` at one
+//                                 deadline per page (its cap);
+//   gateway create RPC            `GATEWAY_RPC_CREATE_TIMEOUT_MS` per call —
+//                                 profile update/import, `createProvider`
+//                                 (with its `already_exists` retry) and
+//                                 `createAgentSandbox` twice (the D5 replay)
+//                                 with the facade's bump-once retry each;
+//   delete legs                   `AGENT_SANDBOX_DELETE_TIMEOUT_MS` for the
+//                                 admission RPC plus the `waitDeleted` leg
+//                                 (the SDK takes whole seconds, so the wait
+//                                 is the ceil);
+//   shared-env read               `KUBERNETES_TIMEOUT_MS` for the ConfigMap
+//                                 GET `createSandbox` awaits;
+//   database statements           each awaited statement is bounded by both
+//                                 `DATABASE_STATEMENT_TIMEOUT_MS` (server
+//                                 timer) and `DATABASE_QUERY_TIMEOUT_MS`
+//                                 (client timer) — independent timers, each
+//                                 priced — and each pool checkout by
+//                                 `DATABASE_CONNECT_TIMEOUT_MS`;
+//   slack                         a fixed minute for the unpriced parts
+//                                 (file reads, parsing, event-loop dispatch).
+//
+// A configurable deadline added to this path must be added to
+// `ReconcileStepBounds` and priced in `reconcileStepEnvelopeMs`; a bound the
+// step does NOT consume (the per-agent `AGENT_LOCK_WAIT_TIMEOUT_MS` — the
+// reconciler takes no in-process lock, the lease is the serialization) is
+// deliberately absent. The loop's separate session-host supervision path
+// awaits at most one sandbox read, one harness read, the fixed 5 s exec and
+// the same finish write — all below this envelope; a supervision deadline
+// that ever becomes configurable belongs here too. Production passes the
+// loaded values (index.ts); a loop
+// built without them uses the compiled fallback. The heartbeat (loop.ts) only
+// extends the lease beyond the envelope for pathological scheduling — a
+// stalled database call or a long process pause. A crashed worker strands its
+// agent for at most one TTL (the claim parks `next_attempt_at` at the expiry);
+// the value grows with the configured deadlines by construction. No abort is
+// threaded through the gateway calls: the facade exposes per-call deadlines
+// only (and the SDK's `waitDeleted` has no signal option), so the envelope —
+// not cancellation — is the exclusivity guarantee.
 //
 // The claim PARKS `next_attempt_at` at the lease expiry: a worker that dies
 // mid-step leaves the row due again at that point. `finishClaim` re-locks
@@ -33,19 +72,34 @@ import type { AgentStatus } from '@agents-jukebox/shared';
 import type { Queryable, TransactionalDb } from '../db/connection.js';
 import type { LifecycleDesiredState } from '../db/stores/agent-runtime-store.js';
 import { PROFILE_LIST_MAX_PAGES } from '../gateway/bounds.js';
+import { KUBERNETES_TIMEOUT_MS } from '../kube/request.js';
 
 /** The deployment bounds the step envelope is priced from; production
- *  passes the loaded config (index.ts). */
+ *  passes the loaded config (index.ts). A configurable deadline the step can
+ *  wait on belongs here — see the enumeration in the module comment. */
 export interface ReconcileStepBounds {
   /** `AGENT_SANDBOX_DELETE_TIMEOUT_MS`: 1–80 s (the loader's documented
-   *  range, runtime.ts). */
+   *  range, runtime.ts). Bounds the delete admission and, rounded up to whole
+   *  seconds, the `waitDeleted` leg. */
   deleteTimeoutMs: number;
-  /** `GATEWAY_RPC_TIMEOUT_MS`: the facade's read/delete per-call deadline. */
+  /** `GATEWAY_RPC_TIMEOUT_MS`: the facade's read/delete per-call deadline —
+   *  also the per-page deadline of the paginated `listPlatformProfiles`. */
   rpcTimeoutMs: number;
   /** `GATEWAY_RPC_CREATE_TIMEOUT_MS`: the facade's create/import/update
    *  per-call deadline; the loader accepts any positive value, so the TTL
    *  scales with a raised one at boot. */
   rpcCreateTimeoutMs: number;
+  /** `DATABASE_STATEMENT_TIMEOUT_MS`: the server-side per-statement timer
+   *  (it also bounds a statement's lock wait). */
+  dbStatementTimeoutMs: number;
+  /** `DATABASE_QUERY_TIMEOUT_MS`: the client-side per-query timer — an
+   *  independent bound (a query that never reaches the server is bounded by
+   *  this one only), so the envelope prices it as its own term. */
+  dbQueryTimeoutMs: number;
+  /** `DATABASE_CONNECT_TIMEOUT_MS`: the pool checkout bound every query and
+   *  the finish transaction's `connect()` can wait on (pg-pool applies it to
+   *  both a new connection and a queued checkout). */
+  dbConnectTimeoutMs: number;
 }
 
 /** Create-class facade calls on the worst supported step, a chat-declared
@@ -61,31 +115,60 @@ export const RECONCILE_STEP_CREATE_RPC_CALLS = 7;
  *  `listPlatformProfiles` is priced per page below. */
 export const RECONCILE_STEP_READ_RPC_CALLS = 6;
 
-/** The step's database legs and scheduling slack: its statements are each
- *  bounded by `DATABASE_STATEMENT_TIMEOUT_MS` (10 s compiled default), and
- *  this margin covers them at that default (a dozen-plus round trips) plus
- *  pool/dispatch slack. A deployment that raises the database bound far
- *  above its default is the heartbeat's pathological case. */
-export const RECONCILE_STEP_DB_MARGIN_MS = 180_000;
+/** Awaited database statements on that step and its outcome write: 13 step
+ *  statements (the recreate's fresh-agent read, the two config reads, the
+ *  harness/shared-provider/ceiling/approved-rule/override/credential reads,
+ *  the channel key read + upsert and `markConfigApplied`; the ceiling read is
+ *  counted twice — a cold load racing an admin invalidate re-reads once) plus
+ *  `finishClaim`'s BEGIN/SELECT/UPDATE/COMMIT = 17. */
+export const RECONCILE_STEP_DB_STATEMENTS = 17;
 
-/** The supported worst-case step in milliseconds:
+/** Pool checkouts those statements wait on: one per step query (13) plus
+ *  `finishClaim`'s single `connect()` — its four statements share the held
+ *  client = 14. */
+export const RECONCILE_STEP_DB_CHECKOUTS = 14;
+
+/** The one awaited non-gateway call in `createSandbox`: the shared-env
+ *  ConfigMap GET, bounded by the Kubernetes client's compiled timeout. A
+ *  fixed term (not a deployment knob) priced so the enumeration stays
+ *  complete. */
+export const RECONCILE_STEP_SHARED_ENV_READ_MS = KUBERNETES_TIMEOUT_MS;
+
+/** The unpriced tail of a step: SA-token/CA file reads, JSON parsing, crypto
+ *  and event-loop dispatch around the priced awaits. Kept small and named so
+ *  the TTL derivation never silently absorbs a new call. */
+export const RECONCILE_STEP_SLACK_MS = 60_000;
+
+/** The supported worst-case step in milliseconds — the complete sum of the
+ *  deadlines enumerated in the module comment:
  *
- *    2 × deleteTimeoutMs                    both `deleteAndWait` legs
- *  + 7 × rpcCreateTimeoutMs                 create chain + rotation (above)
- *  + 6 × rpcTimeoutMs                       reads/deletes (above)
- *  + PROFILE_LIST_MAX_PAGES × rpcTimeoutMs  the rotation's profile list,
- *                                           one per-page deadline per page
- *  + RECONCILE_STEP_DB_MARGIN_MS            database legs + slack
+ *    deleteTimeoutMs                       delete admission RPC
+ *  + ceil(deleteTimeoutMs / 1000) × 1000   the `waitDeleted` leg (seconds)
+ *  + 7 × rpcCreateTimeoutMs                create chain + rotation
+ *  + (6 + PROFILE_LIST_MAX_PAGES) ×
+ *      rpcTimeoutMs                        reads/deletes + the profile list,
+ *                                          one per-page deadline per page
+ *  + RECONCILE_STEP_SHARED_ENV_READ_MS     the awaited ConfigMap GET
+ *  + 17 × (dbStatementTimeoutMs +
+ *          dbQueryTimeoutMs)               every awaited statement, both
+ *                                          independent timers
+ *  + 14 × dbConnectTimeoutMs               every pool checkout
+ *  + RECONCILE_STEP_SLACK_MS               unpriced dispatch/file/parsing
  *
- *  Every term is an actual `CallOptions.timeoutMs` bound the step awaits
- *  (gateway/client.ts), not an observed latency; the delete legs use the
- *  caller's own bound (client.ts's `deleteAndWait`, #236). */
+ *  Every term is an actual deadline the step awaits (gateway/client.ts,
+ *  `deleteAndWait`, `KUBERNETES_TIMEOUT_MS`, pg's statement/query/pool
+ *  timers), not an observed latency. */
 export function reconcileStepEnvelopeMs(bounds: ReconcileStepBounds): number {
+  const deleteWaitMs = Math.ceil(bounds.deleteTimeoutMs / 1000) * 1000;
   return (
-    2 * bounds.deleteTimeoutMs +
+    bounds.deleteTimeoutMs +
+    deleteWaitMs +
     RECONCILE_STEP_CREATE_RPC_CALLS * bounds.rpcCreateTimeoutMs +
-    (PROFILE_LIST_MAX_PAGES + RECONCILE_STEP_READ_RPC_CALLS) * bounds.rpcTimeoutMs +
-    RECONCILE_STEP_DB_MARGIN_MS
+    (RECONCILE_STEP_READ_RPC_CALLS + PROFILE_LIST_MAX_PAGES) * bounds.rpcTimeoutMs +
+    RECONCILE_STEP_SHARED_ENV_READ_MS +
+    RECONCILE_STEP_DB_STATEMENTS * (bounds.dbStatementTimeoutMs + bounds.dbQueryTimeoutMs) +
+    RECONCILE_STEP_DB_CHECKOUTS * bounds.dbConnectTimeoutMs +
+    RECONCILE_STEP_SLACK_MS
   );
 }
 
@@ -95,14 +178,25 @@ export function deriveReconcileLeaseTtlMs(bounds: ReconcileStepBounds): number {
   return Math.floor(reconcileStepEnvelopeMs(bounds) / 60_000) * 60_000 + 60_000;
 }
 
+/** The delete loader's documented maximum (`DELETE_TIMEOUT_MS_MAX`,
+ *  agents/runtime.ts) — the largest accepted value the compiled fallback can
+ *  prove. Exported so the bounds test stays pinned to the loader. */
+export const RECONCILE_STEP_DELETE_TIMEOUT_MAX_MS = 80_000;
+
 /** The compiled fallback (production passes the deployment's derived TTL):
- *  the delete loader's documented maximum (80 s), so a loop built without
- *  the deployment values is still safe for any accepted delete bound, plus
- *  the compiled RPC defaults. 2 140 000 ms → a 2 160 000 ms (36 min) TTL. */
-const RECONCILE_STEP_BOUNDS_FALLBACK: ReconcileStepBounds = {
-  deleteTimeoutMs: 80_000,
+ *  the delete maximum above, the compiled RPC defaults (15 s/30 s) and the
+ *  compiled database defaults (10 s statement / 30 s query / 10 s connect,
+ *  db/connection.ts). A loop built without the deployment values is therefore
+ *  safe for the compiled configuration; any raised knob is safe only through
+ *  the production wiring (index.ts), which is where the loader value enters
+ *  the sum. 2 850 000 ms → a 2 880 000 ms (48 min) TTL. */
+export const RECONCILE_STEP_BOUNDS_FALLBACK: ReconcileStepBounds = {
+  deleteTimeoutMs: RECONCILE_STEP_DELETE_TIMEOUT_MAX_MS,
   rpcTimeoutMs: 15_000,
   rpcCreateTimeoutMs: 30_000,
+  dbStatementTimeoutMs: 10_000,
+  dbQueryTimeoutMs: 30_000,
+  dbConnectTimeoutMs: 10_000,
 };
 export const RECONCILE_STEP_ENVELOPE_MS = reconcileStepEnvelopeMs(RECONCILE_STEP_BOUNDS_FALLBACK);
 export const RECONCILE_LEASE_TTL_MS = deriveReconcileLeaseTtlMs(RECONCILE_STEP_BOUNDS_FALLBACK);

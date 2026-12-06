@@ -26,7 +26,7 @@ export interface ReconcilerDeps {
   channels: Pick<ChannelRegistry, 'connectedSince'>;
   log: ReconcileLogger;
   /** The deployment's lease TTL (`deriveReconcileLeaseTtlMs` over the loaded
-   *  RPC/delete bounds); omitted = the compiled fallback. */
+   *  gateway/delete/database bounds); omitted = the compiled fallback. */
   leaseTtlMs?: number;
   pollMs?: number;
 }

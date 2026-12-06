@@ -68,31 +68,58 @@ operation toward the intent, and records the outcome with backoff.
    its own (holder-checked `finishClaim`). The TTL is derived at boot from
    the deployment's configured deadlines (`reconciler/lease.ts`) and covers
    the FULL supported step envelope without any renewal: the supported worst
-   case is one chat-declared recreate — both `deleteAndWait` legs
-   (2 × `AGENT_SANDBOX_DELETE_TIMEOUT_MS`); seven create-class deadlines
-   (`GATEWAY_RPC_CREATE_TIMEOUT_MS` each: the two `createAgentSandbox`
-   calls, the D5 stale-replay one included, with the facade's bump-once
-   retry each; the profile update/import; and `createProvider`'s
-   `already_exists` retry); six read-class deadlines
-   (`GATEWAY_RPC_TIMEOUT_MS` each: the two sandbox reads, the rotation's two
-   provider deletes and the credential cleanup's two deletes); the paginated
-   `listPlatformProfiles` at one per-page deadline up to its 100-page cap;
-   and a database/scheduling margin. The TTL is the next whole minute
-   strictly above that sum (2 160 000 ms at the compiled fallback bounds;
-   it scales with any raised bound at boot). The guarantee: no second actor
-   before the step's own deadlines, even if every heartbeat renewal fails.
-   The heartbeat remains as a second line for pathological scheduling only —
-   a stalled DB call or a long process pause — renewing every TTL/3 and
-   discarding the step's outcome on the first failed renewal (holder lost or
-   DB error): no finish write, the lease is left to expire for the next
-   claim. No abort is threaded into the in-flight gateway calls: the facade
-   exposes per-call deadlines only and the SDK's `waitDeleted` has no signal
-   option, so the envelope, not cancellation, is what prevents an overlap.
-   Renew is also the fencing check, run once before the observation and
-   again immediately before a mutating step. An expired lease is claimable
-   by any loop: a crashed worker strands an agent for at most one TTL (the
-   derived envelope plus slack; longer when the operator raises a deadline
-   bound). The claim parks `next_attempt_at` at
+   case is one chat-declared recreate, with its outcome write, and the sum
+   prices EVERY awaited call on that path, not a margin:
+   - both `deleteAndWait` legs — the delete admission
+     (`AGENT_SANDBOX_DELETE_TIMEOUT_MS`) and the `waitDeleted` leg (the SDK
+     takes whole seconds, so the ceil);
+   - seven create-class deadlines (`GATEWAY_RPC_CREATE_TIMEOUT_MS` each: the
+     two `createAgentSandbox` calls, the D5 stale-replay one included, with
+     the facade's bump-once retry each; the profile update/import; and
+     `createProvider`'s `already_exists` retry);
+   - six read-class deadlines (`GATEWAY_RPC_TIMEOUT_MS` each: the two
+     sandbox reads, the rotation's two provider deletes and the credential
+     cleanup's two deletes), plus the paginated `listPlatformProfiles` at
+     one per-page `GATEWAY_RPC_TIMEOUT_MS` deadline up to its 100-page cap;
+   - the awaited shared-env ConfigMap GET (`KUBERNETES_TIMEOUT_MS`, a
+     compiled 10 s bound);
+   - seventeen awaited database statements — the 13 step statements (the
+     fresh-agent and two config reads, the harness/shared-provider/ceiling/
+     approved-rule/override/credential reads, the channel key read + upsert
+     and `markConfigApplied`; the ceiling read counted twice for its cold
+     re-read race) plus `finishClaim`'s BEGIN/SELECT/UPDATE/COMMIT — each
+     bounded by BOTH `DATABASE_STATEMENT_TIMEOUT_MS` (the server timer,
+     which also bounds lock waits) and `DATABASE_QUERY_TIMEOUT_MS` (the
+     independent client timer), and fourteen pool checkouts bounded by
+     `DATABASE_CONNECT_TIMEOUT_MS`;
+   - a fixed one-minute slack for the unpriced tail (SA-token/CA file reads,
+     JSON parsing, crypto, event-loop dispatch).
+
+   A configurable deadline added to this path must be added to
+   `ReconcileStepBounds` and priced there. A bound the step does NOT await —
+   `AGENT_LOCK_WAIT_TIMEOUT_MS`, since the reconciler takes no in-process
+   lock — is deliberately absent. The loop's separate session-host
+   supervision path awaits at most one sandbox read, one harness read, the
+   fixed 5 s exec and the same finish write — all below this envelope; a
+   supervision deadline that ever becomes configurable belongs in the same
+   sum. The TTL is the next whole minute strictly
+   above that sum (2 880 000 ms at the compiled fallback bounds: the delete
+   loader maximum plus the compiled RPC and database defaults; it scales
+   with any raised bound at boot, including the database timeouts the
+   workload pool applies to the step's own queries). The guarantee: no
+   second actor before the step's own deadlines, even if every heartbeat
+   renewal fails. The heartbeat remains as a second line for pathological
+   scheduling only — a stalled DB call or a long process pause — renewing
+   every TTL/3 and discarding the step's outcome on the first failed renewal
+   (holder lost or DB error): no finish write, the lease is left to expire
+   for the next claim. No abort is threaded into the in-flight gateway
+   calls: the facade exposes per-call deadlines only and the SDK's
+   `waitDeleted` has no signal option, so the envelope, not cancellation, is
+   what prevents an overlap. Renew is also the fencing check, run once before
+   the observation and again immediately before a mutating step. An expired
+   lease is claimable by any loop: a crashed worker strands an agent for at
+   most one TTL (the derived envelope plus slack; longer when the operator
+   raises a deadline bound). The claim parks `next_attempt_at` at
    the lease expiry (a crashed worker's row is due again there);
    `finishClaim` re-locks the row and re-reads the intent
    in one transaction: only an unchanged intent (desired state, generation
