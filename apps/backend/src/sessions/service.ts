@@ -46,6 +46,16 @@ import type { ChannelRegistry } from './registry.js';
 /** Console session ids are UUIDs; a malformed one is normalized to
  *  `session_not_found` before any store call (Postgres would cast-fail). */
 const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** #362 — validates a session id and returns its stored canonical form. The
+ *  pattern is case-insensitive (a valid upper-case spelling must still work)
+ *  while PostgreSQL accepts upper-case UUID input and returns the lower-case
+ *  standard form; SSE registrations, bus keys, revocation frames and audit
+ *  lines all use that form. `undefined` keeps the family's one 404. */
+export function canonicalSessionId(raw: string): string | undefined {
+  return SESSION_ID_PATTERN.test(raw) ? raw.toLowerCase() : undefined;
+}
+
 /** `POST /api/agents/:id/sessions` title bound (characters, not bytes). */
 export const SESSION_TITLE_MAX_LENGTH = 200;
 
@@ -249,9 +259,17 @@ export function createSessionService(deps: {
     }
   }
 
-  async function loadSession(agentId: string, sessionId: string): Promise<SessionRow | undefined> {
-    if (!SESSION_ID_PATTERN.test(sessionId)) return undefined;
-    return stores.get(agentId, sessionId);
+  /** The stored row plus the canonical spelling of the id (the row's own id
+   *  in production; the validated lower-case form keeps the memory doubles
+   *  and every later write on the same key). */
+  async function loadSession(
+    agentId: string,
+    sessionId: string,
+  ): Promise<{ row: SessionRow; sessionId: string } | undefined> {
+    const canonical = canonicalSessionId(sessionId);
+    if (canonical === undefined) return undefined;
+    const row = await stores.get(agentId, canonical);
+    return row === undefined ? undefined : { row, sessionId: canonical };
   }
 
   async function requireRunning(
@@ -298,25 +316,26 @@ export function createSessionService(deps: {
     },
 
     async get(agentId, sessionId) {
-      return loadSession(agentId, sessionId);
+      return (await loadSession(agentId, sessionId))?.row;
     },
 
     async events(input) {
-      const session = await loadSession(input.agentId, input.sessionId);
-      if (session === undefined) {
+      const found = await loadSession(input.agentId, input.sessionId);
+      if (found === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
       // History stays readable on an ended session: no status read here.
-      const events = await stores.listEvents(input.sessionId, input.after, input.limit);
+      const events = await stores.listEvents(found.sessionId, input.after, input.limit);
       const nextSeq = events.at(-1)?.seq ?? input.after ?? 0;
       return { ok: true, value: { events, nextSeq } };
     },
 
     async message(input) {
-      const session = await loadSession(input.agent.id, input.sessionId);
-      if (session === undefined) {
+      const found = await loadSession(input.agent.id, input.sessionId);
+      if (found === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
+      const { row: session, sessionId } = found;
       if (session.state !== 'active') {
         return failure(409, SESSION_ENDED);
       }
@@ -325,7 +344,7 @@ export function createSessionService(deps: {
         return failure(running.status, running.body);
       }
       const draft: SessionEventDraft = {
-        sessionId: input.sessionId,
+        sessionId,
         hostEventId: `console:${randomUUID()}`,
         type: 'message',
         at: new Date().toISOString(),
@@ -339,11 +358,11 @@ export function createSessionService(deps: {
       const outbox = {
         id: randomUUID(),
         agentId: input.agent.id,
-        sessionId: input.sessionId,
+        sessionId,
         kind: 'prompt',
         payload: {
           kind: 'prompt',
-          sessionId: input.sessionId,
+          sessionId,
           text: input.text,
           ...(session.harnessSessionId !== null
             ? { harnessSessionId: session.harnessSessionId }
@@ -381,7 +400,7 @@ export function createSessionService(deps: {
       }
       if (!appended.duplicate) {
         // Before the 202 reaches the caller, so a live stream sees it first.
-        bus.publish(input.sessionId, { ...draft, seq: appended.seq } as SessionEvent);
+        bus.publish(sessionId, { ...draft, seq: appended.seq } as SessionEvent);
         flushCommand(input.agent.id, outbox);
       }
       return {
@@ -391,10 +410,11 @@ export function createSessionService(deps: {
     },
 
     async cancel(input) {
-      const session = await loadSession(input.agent.id, input.sessionId);
-      if (session === undefined) {
+      const found = await loadSession(input.agent.id, input.sessionId);
+      if (found === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
+      const { row: session, sessionId } = found;
       if (session.state !== 'active') {
         return failure(409, SESSION_ENDED);
       }
@@ -407,9 +427,9 @@ export function createSessionService(deps: {
       const outbox = {
         id: randomUUID(),
         agentId: input.agent.id,
-        sessionId: input.sessionId,
+        sessionId,
         kind: 'cancel',
-        payload: { kind: 'cancel', sessionId: input.sessionId },
+        payload: { kind: 'cancel', sessionId },
         createdBy: input.createdBy,
       } satisfies EnqueueOutboxInput;
       // #362 — the state above is the fast path only: an expiry tick or the
@@ -426,23 +446,25 @@ export function createSessionService(deps: {
           : failure(409, SESSION_ENDED);
       }
       flushCommand(input.agent.id, queued.row);
-      return { ok: true, value: { sessionId: input.sessionId } };
+      return { ok: true, value: { sessionId } };
     },
 
     async delete(input) {
       // A malformed id is normalized to the family's one 404 before SQL
       // (PostgreSQL would cast-fail); the row write is agent-scoped, so even
-      // a race with an ownership change cannot cross agents. Deliberately
+      // a race with an ownership change cannot cross agents. The canonical
+      // spelling is what the caller must then revoke and audit. Deliberately
       // unconditional: the owner may delete any of the agent's sessions at
       // any time, including one whose content retention already deleted.
-      if (!SESSION_ID_PATTERN.test(input.sessionId)) {
+      const sessionId = canonicalSessionId(input.sessionId);
+      if (sessionId === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
-      const removed = await stores.remove(input.agentId, input.sessionId);
+      const removed = await stores.remove(input.agentId, sessionId);
       if (!removed) {
         return failure(404, SESSION_NOT_FOUND);
       }
-      return { ok: true, value: { sessionId: input.sessionId } };
+      return { ok: true, value: { sessionId } };
     },
   };
 }

@@ -298,8 +298,8 @@ async function createSession(
   memory: MemorySessions,
   agentId: string,
   createdBy = OWNER.sub,
+  id = randomUUID(),
 ): Promise<SessionIds> {
-  const id = randomUUID();
   await memory.api.create(
     { id, agentId, createdBy },
     {
@@ -665,6 +665,51 @@ describe('#355 session stream', () => {
     }
   });
 
+  it('an upper-case id spelling reaches the canonical stream and revocation (#362 acceptance fix)', async () => {
+    const f = await createStreamFixture();
+    try {
+      const session = await createSession(
+        f.memory,
+        f.agentA.id,
+        OWNER.sub,
+        'ab12cd34-0000-4000-8000-00000000abcd',
+      );
+      const upper = session.id.toUpperCase();
+      expect(upper).not.toBe(session.id);
+      const conn = await openSse(streamUrl(f.base, f.agentA.id, session.id), f.cookieFor(OWNER));
+
+      // The message route publishes on the stored spelling, so this stream
+      // (subscribed with the canonical id) receives it.
+      const sent = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${f.agentA.id}/sessions/${upper}/messages`,
+        payload: { text: 'canonical-hello' },
+      });
+      expect(sent.statusCode).toBe(202);
+      expect(sent.json()).toMatchObject({ sessionId: session.id, seq: 1 });
+      await conn.waitFor((frames) => frames.join('\n').includes('canonical-hello'));
+
+      const deleted = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${f.agentA.id}/sessions/${upper}`,
+      });
+      expect(deleted.statusCode).toBe(204);
+      await conn.waitFor((frames) => frames.some((frame) => /^event: revoked$/m.test(frame)));
+      const frame = conn.frames.find((candidate) => /^event: revoked$/m.test(candidate));
+      expect(frame).toContain(`"sessionId":"${session.id}"`);
+      expect(frame).toContain('"reason":"revoked"');
+      await conn.ended;
+    } finally {
+      await f.close();
+    }
+  });
+
   it('shutdown closes every open stream with reason shutdown and lets app.close() resolve', async () => {
     const f = await createStreamFixture();
     try {
@@ -888,6 +933,32 @@ describe('#355 session stream teardown bounds (unit)', () => {
     const frames = raw.write.mock.calls.map(([frame]) => frame).join('\n');
     expect(frames).toContain('event: revoked');
     expect(frames).toContain('"reason":"revoked"');
+
+    // maxPerAgent is 1: a leaked entry would answer 429 here.
+    const reopened = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(reopened)))).resolves.toEqual({ ok: true });
+    expect(reopened.writableEnded).toBe(false);
+    streams.closeAll('shutdown');
+  });
+
+  it('a rejected existence re-check tears the stream down without a revoked frame and frees the slot (#362 acceptance fix)', async () => {
+    const warn = vi.fn();
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus: createSessionBus(),
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn },
+      sessionExists: async () => {
+        throw new Error('db unavailable');
+      },
+    });
+    const raw = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(raw)))).resolves.toEqual({ ok: true });
+    // Fail closed: the socket is destroyed and no protocol frame claims a
+    // deletion (a transient read error is not a revoke).
+    expect(raw.destroyed).toBe(true);
+    expect(raw.write.mock.calls.some(([frame]) => frame.includes('revoked'))).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
 
     // maxPerAgent is 1: a leaked entry would answer 429 here.
     const reopened = new FakeRaw();

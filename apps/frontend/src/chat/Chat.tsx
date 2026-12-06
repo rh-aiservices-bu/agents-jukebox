@@ -35,6 +35,7 @@ import {
   cancelTurn,
   createSession,
   deleteSession as deleteSessionApi,
+  listEvents,
   listSessions,
   mapSessionError,
   sendMessage,
@@ -420,6 +421,16 @@ export function Chat({
   const restoredRef = useRef<CreatedSession | undefined>(
     restoredSessionId === undefined ? undefined : { agentId, sessionId: restoredSessionId },
   );
+  // #362 — the bounded list (newest 500) may simply not show a restored id;
+  // absence is therefore not proof the session is gone. The id-scoped events
+  // route can still read it, so one probe per restored id decides: `200`
+  // keeps it selected, the family's `session_not_found` falls back, any
+  // other failure leaves the selection and the URL alone.
+  const probedRestoredIdsRef = useRef(new Set<string>());
+  // #362 — the live active session at a delete's completion: the DELETE
+  // await must not read a render-snapshot, or a session selected while it
+  // was in flight loses the URL parameter.
+  const activeSessionIdRef = useRef<string | undefined>(undefined);
   // Sessions already refreshed after a successful send: one list refresh per
   // session per page load is enough to show the backend-written title.
   const titledRef = useRef(new Set<string>());
@@ -453,6 +464,7 @@ export function Chat({
     autoSelectedRef.current = false;
     chosenRef.current = restored !== undefined;
     titledRef.current.clear();
+    probedRestoredIdsRef.current.clear();
   }, [agentId]);
 
   // The session list, newest first (the route's order). The URL's id is the
@@ -497,6 +509,29 @@ export function Chat({
           restored.agentId === forAgent &&
           !merged.some((session) => session.id === restored.sessionId)
         ) {
+          if (probedRestoredIdsRef.current.has(restored.sessionId)) {
+            return;
+          }
+          // The list is bounded (newest 500), so absence is not proof the
+          // session is gone: the id-scoped events route can still read an
+          // older one. Probe the id once; only the family's
+          // `session_not_found` falls back to the newest — a transient error
+          // must not overwrite a valid link.
+          probedRestoredIdsRef.current.add(restored.sessionId);
+          try {
+            await listEvents(forAgent, restored.sessionId, undefined, 1);
+            // The id is valid: keep it selected and leave the URL alone. A
+            // user selection made while the probe ran wins.
+            if (isCurrent() && restoredRef.current?.sessionId === restored.sessionId) {
+              restoredRef.current = undefined;
+            }
+            return;
+          } catch (err) {
+            if (!isCurrent() || restoredRef.current?.sessionId !== restored.sessionId) return;
+            if (!(err instanceof ApiError && err.code === 'session_not_found')) {
+              return;
+            }
+          }
           // The URL id is not one of this agent's sessions (deleted
           // elsewhere, another agent's link, or gone with expired content):
           // fall back to the newest, as a load without an id does.
@@ -536,6 +571,7 @@ export function Chat({
     sessionId ??
     (selected !== undefined && selected.agentId === agentId ? selected.sessionId : undefined) ??
     (created !== undefined && created.agentId === agentId ? created.sessionId : undefined);
+  activeSessionIdRef.current = activeSessionId;
 
   const activeSummary = sessions.find((session) => session.id === activeSessionId);
   const activeEnded = activeSummary?.state === 'ended';
@@ -627,8 +663,10 @@ export function Chat({
       setSelected((current) =>
         current?.agentId === forAgent && current.sessionId === id ? undefined : current,
       );
-      // The URL must not keep pointing at a row this page just deleted.
-      if (activeSessionId === id) {
+      // The URL must not keep pointing at a row this page just deleted — but
+      // only if it still points there: the user may have selected another
+      // session while the DELETE was in flight.
+      if (activeSessionIdRef.current === id) {
         writeSessionParamRef.current(undefined);
       }
     }

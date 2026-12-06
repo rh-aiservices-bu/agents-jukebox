@@ -106,7 +106,7 @@ interface RouteFixture {
   memory: MemorySessions;
   live: Set<string>;
   sent: Array<{ agentId: string; frame: SessionFrame }>;
-  publishes: Array<{ event: SessionEvent; beforeResponse: boolean }>;
+  publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }>;
   timing: { responseSeen: boolean };
   logs: CapturedLogs;
   agentA: Agent;
@@ -134,10 +134,10 @@ async function createRouteFixture(opts?: {
   const memory = createMemorySessions({ now: () => (nowMs += 1000) });
   const busImpl = createSessionBus();
   const timing = { responseSeen: false };
-  const publishes: Array<{ event: SessionEvent; beforeResponse: boolean }> = [];
+  const publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }> = [];
   const bus: SessionBus = {
     publish(sessionId, event) {
-      publishes.push({ event, beforeResponse: !timing.responseSeen });
+      publishes.push({ sessionId, event, beforeResponse: !timing.responseSeen });
       busImpl.publish(sessionId, event);
     },
     subscribe: (sessionId, listener) => busImpl.subscribe(sessionId, listener),
@@ -219,6 +219,23 @@ async function seedEvents(
       },
     );
   }
+}
+
+async function seedSessionWithId(
+  memory: MemorySessions,
+  agentId: string,
+  sessionId: string,
+): Promise<void> {
+  await memory.api.create(
+    { id: sessionId, agentId, createdBy: OWNER.sub },
+    {
+      agentId,
+      sessionId,
+      kind: 'session_new',
+      payload: { kind: 'session_new', sessionId },
+      createdBy: OWNER.sub,
+    },
+  );
 }
 
 describe('#355 session API authorization', () => {
@@ -1403,6 +1420,74 @@ describe('#355 session API authorization', () => {
       expect(audits).toHaveLength(1);
       expect(audits[0]).toMatchObject({ audit: true, agentId: f.agentA.id, sessionId });
       expect(JSON.stringify(audits[0])).not.toContain(sentinel);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a message POST with an upper-case id spelling stores and publishes under the canonical id (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const sessionId = 'ab12cd34-0000-4000-8000-00000000abcd';
+      const upper = sessionId.toUpperCase();
+      expect(upper).not.toBe(sessionId);
+      await seedSessionWithId(f.memory, f.agentA.id, sessionId);
+
+      const res = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, upper, '/messages'),
+        payload: { text: 'canonical message' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({ sessionId, seq: 1 });
+      // The event, the store row and the bus key all use the stored spelling,
+      // so a stream opened on the canonical id receives the message.
+      expect(f.publishes).toHaveLength(1);
+      expect(f.publishes[0]).toMatchObject({ sessionId });
+      expect(f.publishes[0]?.event).toMatchObject({ sessionId, seq: 1 });
+      const stored = await f.memory.api.listEvents(sessionId);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ sessionId, seq: 1 });
+      expect(f.memory.outbox.some((row) => row.sessionId === upper)).toBe(false);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE an upper-case id spelling revokes and audits the canonical id (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const sessionId = 'ab12cd34-0000-4000-8000-00000000abcd';
+      const upper = sessionId.toUpperCase();
+      expect(upper).not.toBe(sessionId);
+      await seedSessionWithId(f.memory, f.agentA.id, sessionId);
+
+      f.live.add(f.agentA.id);
+      const res = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: sessionUrl(f.agentA.id, upper, ''),
+      });
+      expect(res.statusCode).toBe(204);
+      // The host's per-session revocation and the audit line carry the
+      // stored spelling, never the caller's raw path segment.
+      expect(f.sent).toEqual([
+        {
+          agentId: f.agentA.id,
+          frame: { type: 'revoked', sessionId, reason: 'session_deleted' },
+        },
+      ]);
+      expect(f.memory.rows.has(sessionId)).toBe(false);
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.delete');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ audit: true, agentId: f.agentA.id, sessionId });
     } finally {
       await f.app.close();
     }

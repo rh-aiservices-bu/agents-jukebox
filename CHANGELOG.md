@@ -17,7 +17,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the URL (`?session=<id>`, ids only), so selecting another switches the
   conversation and a reload keeps it, while a link without the parameter
   opens the newest session (an id that is not the agent's falls back to the
-  newest and rewrites the parameter).
+  newest and rewrites the parameter; a valid id just outside the bounded
+  newest list is verified by id and kept).
   An untitled session takes its title from its first accepted user message
   (whitespace-collapsed, first 200 code points) in the same transaction, and
   the sidebar refreshes once after that send so the title appears without a
@@ -42,10 +43,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   channel, keeping the agent's other sessions live. A cancel re-checks the
   session under its row lock with the outbox insert, so an expiry or owner
   delete that wins the race answers `409 session_ended` / `404
-  session_not_found` and queues nothing. Only the owner sees the Delete
-  control. The sidebar merges a stale list
-  snapshot newest-first, so a new session's row cannot vanish, two creates
-  cannot flip order, and a deleted row cannot come back.
+  session_not_found` and queues nothing. A session id is matched in its
+  stored form, so an upper-case spelling of a live session's id revokes that
+  same session with the canonical id in the host frame and the audit line.
+  Only the owner sees the Delete control, and a delete that completes after
+  another session was selected leaves the new selection's link alone. The
+  sidebar merges a stale list snapshot newest-first, so a new session's row
+  cannot vanish, two creates cannot flip order, and a deleted row cannot
+  come back.
 
 - chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
   session host built from milestone `45b6cf2f` is pinned

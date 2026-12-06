@@ -166,6 +166,7 @@ export {
 } from './retention.js';
 export { registerSessionRoutes, type SessionRouteDeps } from './routes.js';
 export {
+  canonicalSessionId,
   createSessionService,
   INVALID_AFTER,
   INVALID_MESSAGE,

@@ -757,6 +757,12 @@ describe('Chat', () => {
     stubApi(
       handlers({
         [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        // The id-scoped probe confirms the id is gone (the family's one
+        // 404), so the bounded-list fallback runs exactly as before.
+        [`GET ${SESSIONS_PATH}/ghost/events?limit=1`]: {
+          status: 404,
+          body: { error: { code: 'session_not_found', message: 'session not found' } },
+        },
         [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
           status: 200,
           body: { events: [], nextSeq: 0 },
@@ -772,6 +778,66 @@ describe('Chat', () => {
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
     // The dead id is replaced (ids only), so the next reload is not broken.
     await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`));
+  });
+
+  it('a valid deep link outside the bounded newest list keeps its session and URL (#362 acceptance fix)', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    let listCalls = 0;
+    let probeCalls = 0;
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest] } },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=1`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`POST ${SESSIONS_PATH}/s1/messages`]: {
+          status: 202,
+          body: { sessionId: 's1', seq: 1 },
+        },
+      }),
+    );
+    const base = mock.getMockImplementation();
+    if (base === undefined) {
+      throw new Error('stubApi returned no stub implementation');
+    }
+    mock.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && path === SESSIONS_PATH) {
+        listCalls += 1;
+      }
+      if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=1`) {
+        probeCalls += 1;
+      }
+      return base(input, init);
+    });
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+
+    // The list is bounded: absence from it is not absence from the agent, so
+    // the id-scoped probe keeps the link instead of rewriting it.
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    await waitFor(() => expect(probeCalls).toBe(1));
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
+
+    // A later list refresh (the first accepted message bumps it) never
+    // re-probes and never moves the selection.
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'still here' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(listCalls).toBe(2));
+    expect(probeCalls).toBe(1);
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
   });
 
   it('new session is created, selected and its title refreshes after the first send', async () => {
@@ -1060,6 +1126,59 @@ describe('Chat', () => {
     await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
     expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
     expect(streams.sources.every((source) => source.closed)).toBe(true);
+  });
+
+  it('a DELETE completing after another session is selected keeps that selection and the URL (#362 acceptance fix)', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    const removing = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          return Promise.resolve(jsonResponse(200, { sessions: [newest, older] }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s2`) {
+          return removing.promise;
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Newest topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    // While the DELETE is in flight the user selects the older session.
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`));
+
+    await act(async () => {
+      removing.resolve(jsonResponse(204, undefined));
+    });
+
+    // A's row goes, but the completion must not clear the URL of the newly
+    // selected B.
+    await waitFor(() => expect(screen.queryByText('Newest topic')).toBeNull());
+    expect(screen.getByText('Older topic')).toBeInTheDocument();
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
+    const current = screen
+      .getAllByRole('button')
+      .find((button) => button.getAttribute('aria-current') === 'page');
+    expect(current?.textContent).toContain('Older topic');
   });
 
   it('a stale list refresh never resurrects a deleted row', async () => {

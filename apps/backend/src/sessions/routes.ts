@@ -46,6 +46,7 @@ import {
 } from './permissions.js';
 import type { ChannelRegistry } from './registry.js';
 import {
+  canonicalSessionId,
   createSessionService,
   parseAfterValue,
   parseSessionCreateBody,
@@ -181,9 +182,13 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (!limit.ok) {
         return reply.code(400).send(limit.body);
       }
+      const sessionId = canonicalSessionId(req.params.sid);
+      if (sessionId === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
       const result = await service.events({
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
         after: after.value,
         limit: limit.value,
       });
@@ -214,7 +219,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (!after.ok) {
         return reply.code(after.status).send(after.body);
       }
-      const session = await service.get(lookup.agent.id, req.params.sid);
+      const sessionId = canonicalSessionId(req.params.sid);
+      if (sessionId === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
+      const session = await service.get(lookup.agent.id, sessionId);
       if (session === undefined) {
         return reply.code(404).send(SESSION_NOT_FOUND);
       }
@@ -256,9 +265,13 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (!parsed.ok) {
         return reply.code(parsed.status).send(parsed.body);
       }
+      const sessionId = canonicalSessionId(req.params.sid);
+      if (sessionId === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
       const result = await service.message({
         agent: lookup.agent,
-        sessionId: req.params.sid,
+        sessionId,
         text: parsed.value.text,
         author: { sub: req.user.sub, name: req.user.username },
       });
@@ -267,10 +280,10 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       }
       auditWrite(req, AUDIT_EVENTS.sessionMessage, {
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
         textBytes: result.value.textBytes,
       });
-      return reply.code(202).send({ sessionId: req.params.sid, seq: result.value.seq });
+      return reply.code(202).send({ sessionId, seq: result.value.seq });
     },
   );
 
@@ -289,9 +302,13 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (lookup.role === 'admin') {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
+      const sessionId = canonicalSessionId(req.params.sid);
+      if (sessionId === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
       const result = await service.cancel({
         agent: lookup.agent,
-        sessionId: req.params.sid,
+        sessionId,
         createdBy: req.user.sub,
       });
       if (!result.ok) {
@@ -299,9 +316,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       }
       auditWrite(req, AUDIT_EVENTS.sessionCancel, {
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
       });
-      return reply.code(202).send({ sessionId: req.params.sid });
+      return reply.code(202).send({ sessionId });
     },
   );
 
@@ -329,16 +346,23 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (lookup.role === 'admin') {
         return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
+      // #362 — the stored row and every revocation key use the canonical
+      // spelling: PostgreSQL accepts an upper-case UUID but returns the
+      // lower-case standard form, while `closeSession` matches by equality.
+      const sessionId = canonicalSessionId(req.params.sid);
+      if (sessionId === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
       const result = await service.delete({
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
       });
       if (!result.ok) {
         return reply.code(result.status).send(result.body);
       }
       // Every open stream for this session gets the final `revoked` frame and
       // a terminal close (never `closeAll`: the agent's other sessions stay).
-      deps.streams.closeSession(lookup.agent.id, req.params.sid);
+      deps.streams.closeSession(lookup.agent.id, sessionId);
       // #362 — the host is told the session is terminal, so it drops that
       // session's unacknowledged journal events and never replays them. A
       // channel that is down at delete time learns the same from the
@@ -346,7 +370,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       try {
         deps.channels.send(lookup.agent.id, {
           type: 'revoked',
-          sessionId: req.params.sid,
+          sessionId,
           reason: 'session_deleted',
         });
       } catch (err) {
@@ -357,7 +381,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       }
       auditWrite(req, AUDIT_EVENTS.sessionDelete, {
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
       });
       return reply.code(204).send();
     },
@@ -388,7 +412,11 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       if (!parsed.ok) {
         return reply.code(parsed.status).send(parsed.body);
       }
-      const session = await service.get(lookup.agent.id, req.params.sid);
+      const sessionId = canonicalSessionId(req.params.sid);
+      if (sessionId === undefined) {
+        return reply.code(404).send(SESSION_NOT_FOUND);
+      }
+      const session = await service.get(lookup.agent.id, sessionId);
       if (session === undefined) {
         return reply.code(404).send(SESSION_NOT_FOUND);
       }
@@ -400,7 +428,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       }
       const result = await permissions.decide({
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
         requestId,
         option: parsed.value.decision,
         decidedBy: req.user.sub,
@@ -411,7 +439,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       }
       auditWrite(req, AUDIT_EVENTS.sessionPermission, {
         agentId: lookup.agent.id,
-        sessionId: req.params.sid,
+        sessionId,
         requestId,
         option: parsed.value.decision,
       });

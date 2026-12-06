@@ -331,10 +331,12 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       // closes that window: a session already gone terminates here exactly
       // like a revoke (frame + FIN + slot release), and a delete arriving
       // after this read finds the entry in `openStreams`. A failed re-check
-      // keeps the stream: the caller was just authorized and the delete
-      // path remains the authority for a later commit.
+      // fails closed: a transient read error is not proof of deletion, so no
+      // `revoked` frame, but the stream is released like a failed backlog
+      // (a kept entry could hold a deleted session's heartbeat slot until
+      // disconnect) and the client reconnects and re-checks.
       if (deps.sessionExists !== undefined) {
-        let exists = true;
+        let exists: boolean;
         try {
           exists = await deps.sessionExists(agentId, sessionId);
         } catch (err) {
@@ -342,6 +344,8 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
             { sessionId, code: (err as NodeJS.ErrnoException).code ?? null },
             'session stream existence re-check failed',
           );
+          destroy(entry);
+          return { ok: true };
         }
         if (entry.closed) return { ok: true };
         if (!exists) {
