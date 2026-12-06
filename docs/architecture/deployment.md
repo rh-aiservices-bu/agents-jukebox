@@ -1527,13 +1527,15 @@ committed table `HARNESS_PLATFORM_ENV`
 `infra/openshell/profiles/*.yaml` and pinned by
 `profiles-consistency.test.ts`; the live profile that matches the
 configured provider name (`LAUNCH_PROVIDER_<HARNESS>`) contributes its
-declared env vars additively. The create judges the committed table
-first, before any gateway call; only when the name is not statically
-taken does it perform one paginated platform-profile list before the row
-insert. An unreadable list fails closed (`502
+declared env vars additively. The create first refuses a variable already
+held by an existing relayed credential or by an attached shared provider,
+naming that row and without any gateway call; otherwise, when a platform
+provider is attached, it performs one paginated platform-profile list
+before the row insert and refuses a collision with the committed table or
+the matching live profile. An unreadable list fails closed (`502
 credential_env_check_unavailable`, retry, nothing written), and an empty
-`LAUNCH_PROVIDER_<HARNESS>` disables both the check and the read (no
-platform provider is attached).
+`LAUNCH_PROVIDER_<HARNESS>` disables both the platform check and the read
+(no platform provider is attached).
 
 Harness-consumed names (#394): the same guard has a second source that is
 harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in
@@ -1541,8 +1543,8 @@ the same module. For ccbox it is `ANTHROPIC_API_KEY`, which Claude Code
 presents as `x-api-key` and which overrides the platform provider's bearer
 `ANTHROPIC_AUTH_TOKEN`; the create refuses it with the same `400
 credential_env_var_conflict` and a message naming the harness behaviour,
-in the static pass (before any profile read, row, secret registration or
-provider write). It is
+inside the platform check (after the fail-closed live read, before any
+row, secret registration or provider write). It is
 deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
 before this guard is not auto-detected at runtime: its turn fails with the
 model provider's `403 ... Credential is not authorized for this request

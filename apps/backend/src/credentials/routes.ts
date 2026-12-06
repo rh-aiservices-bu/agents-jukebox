@@ -17,9 +17,11 @@ import { randomUUID } from 'node:crypto';
 
 import {
   type AgentCredential,
+  HARNESS_CONSUMED_ENV,
   type Harness,
   type HarnessCatalogEntry,
   isChatCatalogDeclared,
+  SESSION_CHANNEL_TOKEN_ENV,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
@@ -41,10 +43,15 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
+import { effectivePlatformEnv } from './platform-env.js';
 import { credentialProviderName, regenerateCredentialProfile } from './profiles.js';
 import { registerSecret } from './scrub.js';
 import type { CredentialStore } from './store.js';
-import { type TakenEnvVarSource, takenEnvVars } from './taken-env-vars.js';
+import {
+  type AttachedSharedProvider,
+  type TakenEnvVarSource,
+  takenEnvVars,
+} from './taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
 
@@ -167,6 +174,9 @@ function credentialEnvVarConflict(envVar: string, source: EnvVarConflictSource):
       break;
     case 'platform-provider':
       message = `${envVar} is already provided by the platform provider ${source.providerName}; choose a different environment variable name`;
+      break;
+    case 'shared-provider':
+      message = `${envVar} is already provided by the shared provider ${source.providerName}; choose a different environment variable name`;
       break;
     case 'channel':
       message = `${envVar} is reserved by the console for this agent's session channel; choose a different environment variable name`;
@@ -335,39 +345,45 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           }
           // #343 (M30 30.2) — a relayed credential whose env var is already
           // taken on this agent can never attach (the gateway refuses the
-          // sandbox create with a duplicate-env error). Two passes over the
-          // same composed set: the existing relayed credentials' variables,
-          // the session channel's reserved variable for a chat-declared
-          // harness, and the platform provider's set (#334/#394). Every
-          // refusal precedes randomUUID()/registerSecret(): nothing is
-          // written and no secret is registered.
-          // Pass 1 judges the committed profile table only
-          // (liveProfiles: []): a statically-taken variable is refused here
-          // with NO gateway call — an unreadable live profile can never mask
-          // a certain static refusal, and the #334 table stays the
-          // authority. Pass 2 runs only when pass 1 misses AND a platform
-          // provider is attached: it reads the live profile list once
-          // (additive, fail-closed — an unreadable list is a typed 502,
-          // never an accept) and refuses a variable only the live profile
-          // adds. An empty LAUNCH_PROVIDER_<HARNESS> means no platform
-          // provider is attached: pass 2 is skipped (pass 1 still carries
-          // the existing credentials and the channel). The row set is read
-          // once so both passes judge the same rows; the catalog row is
-          // read once here and reused for the profile template below.
+          // sandbox create with a duplicate-env error). Three steps, in
+          // order, each before randomUUID()/registerSecret(): nothing is
+          // written and no secret is registered on a refusal.
+          // 1. Row sources first, needing no gateway read: a variable held
+          //    by an existing relayed credential or by an attached shared
+          //    provider is refused naming that row — a pre-existing row is
+          //    never masked by a committed platform/harness key. (#342
+          //    wires the attached shared-provider rows; this tree has no
+          //    shared-provider source yet, so the pass carries the relayed
+          //    rows.)
+          // 2. The #334 platform check keeps its pre-#343 position and
+          //    fail-closed live read: when a platform provider is attached,
+          //    an unreadable profile list is a typed 502, never an accept;
+          //    otherwise the committed HARNESS_PLATFORM_ENV/
+          //    HARNESS_CONSUMED_ENV table composed with the matching live
+          //    profile decides, and a harness-consumed name keeps its
+          //    harness sentence.
+          // 3. The channel reservation needs no gateway read and answers
+          //    last: a chat-declared harness reserves the session-channel
+          //    variable (validation's JUKEBOX_ prefix already refuses it at
+          //    the boundary; this is defence in depth).
+          // The row set and the catalog row are read once and reused; the
+          // catalog row also feeds the profile template below.
           const platformProviderName = platformProviders[lookup.agent.harness];
           const harnessRow = await getHarness?.(lookup.agent.harness);
           const channelReserved = harnessRow !== undefined && isChatCatalogDeclared(harnessRow);
           const existingCredentials = await store.list(req.params.id);
-          const staticTaken = takenEnvVars({
+          const sharedProviders: readonly AttachedSharedProvider[] = [];
+          const rowTaken = takenEnvVars({
             harness: lookup.agent.harness,
-            platformProviderName,
+            platformProviderName: '',
             liveProfiles: [],
             existingCredentials,
-            channelReserved,
+            channelReserved: false,
+            sharedProviders,
           });
-          let conflict = staticTaken.get(fields.envVar);
-          if (conflict !== undefined) {
-            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
+          const rowConflict = rowTaken.get(fields.envVar);
+          if (rowConflict !== undefined) {
+            return reply.code(400).send(credentialEnvVarConflict(fields.envVar, rowConflict));
           }
           if (platformProviderName !== '') {
             let liveProfiles: ProfileLive[];
@@ -380,18 +396,28 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               );
               return reply.code(502).send(CREDENTIAL_ENV_CHECK_UNAVAILABLE);
             }
-            // The requested variable already missed pass 1, so any conflict
-            // found here is a live-only extra.
-            conflict = takenEnvVars({
+            const platformEnv = effectivePlatformEnv({
               harness: lookup.agent.harness,
-              platformProviderName,
+              providerName: platformProviderName,
               liveProfiles,
-              existingCredentials,
-              channelReserved,
-            }).get(fields.envVar);
-            if (conflict !== undefined) {
-              return reply.code(400).send(credentialEnvVarConflict(fields.envVar, conflict));
+            });
+            if (platformEnv.has(fields.envVar)) {
+              return reply
+                .code(400)
+                .send(
+                  credentialEnvVarConflict(
+                    fields.envVar,
+                    HARNESS_CONSUMED_ENV[lookup.agent.harness].includes(fields.envVar)
+                      ? { kind: 'harness', harness: lookup.agent.harness }
+                      : { kind: 'platform-provider', providerName: platformProviderName },
+                  ),
+                );
             }
+          }
+          if (channelReserved && fields.envVar === SESSION_CHANNEL_TOKEN_ENV) {
+            return reply
+              .code(400)
+              .send(credentialEnvVarConflict(fields.envVar, { kind: 'channel' }));
           }
           // Row-before-gateway ordering is deliberate: a row without a provider
           // is recoverable by DELETE; a provider without a row would be an

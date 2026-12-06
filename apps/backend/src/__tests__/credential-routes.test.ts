@@ -579,9 +579,9 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
       expect(guarded.gateway.imports).toEqual([]);
       expect(guarded.gateway.creates).toEqual([]);
-      // #343 r1 — the committed table is judged first, so the refusal needs
-      // no live profile read: no gateway call at all.
-      expect(guarded.gateway.calls).toEqual([]);
+      // The one optional read is the only gateway call a refusal makes; its
+      // failure is the fail-closed 502 (pinned by the test below).
+      expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
       const config = await guarded.store.getConfig(guarded.agentA.id);
       expect(config.configVersion).toBe(0);
     } finally {
@@ -611,15 +611,40 @@ describe('POST platform-env / harness-consumed env guard (#334, #394)', () => {
       expect(await guarded.credStore.list(guarded.agentA.id)).toEqual([]);
       expect(guarded.gateway.imports).toEqual([]);
       expect(guarded.gateway.creates).toEqual([]);
-      // #343 r1 — the harness-consumed row is committed data too: refused in
-      // pass 1, so the live read is never made.
-      expect(guarded.gateway.calls).toEqual([]);
+      expect(guarded.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
       const config = await guarded.store.getConfig(guarded.agentA.id);
       expect(config.configVersion).toBe(0);
     } finally {
       await guarded.app.close();
     }
   });
+
+  it.each(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'])(
+    'a failed profile read answers the fail-closed 502 before the platform/harness refusal (%s)',
+    async (envVar) => {
+      // The #334 order: when a platform provider is attached, the live read
+      // runs before the committed table is judged, so an unreadable list is
+      // a typed 502 for a statically-taken name too — never an accept.
+      const failed = await setup({ gateway: { failListPlatformProfiles: true } });
+      try {
+        const res = await withSession(
+          failed.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(failed.agentA),
+          payload: { ...VALID_BODY, envVar },
+        });
+        expect(res.statusCode).toBe(502);
+        expectErrorBody(res.json(), 'credential_env_check_unavailable');
+        expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+        expect(await failed.credStore.list(failed.agentA.id)).toEqual([]);
+        expect(failed.gateway.calls.map((c) => c.op)).toEqual(['listPlatformProfiles']);
+      } finally {
+        await failed.app.close();
+      }
+    },
+  );
 
   it('JUKEBOX_CHANNEL_TOKEN -> 400 even with no platform provider and no gateway call', async () => {
     const guarded = await setup({
@@ -936,6 +961,53 @@ describe('POST taken env vars (#343, M30 30.2)', () => {
     }
   });
 
+  it('a pre-existing row on a committed platform/harness key is refused naming the credential, no gateway call', async () => {
+    const overlapped = await setup();
+    try {
+      for (const [name, envVar] of [
+        ['legacy-auth-token', 'ANTHROPIC_AUTH_TOKEN'],
+        ['legacy-api-key', 'ANTHROPIC_API_KEY'],
+      ] as const) {
+        const seededId = randomUUID();
+        await overlapped.credStore.insert({
+          id: seededId,
+          agentId: overlapped.agentA.id,
+          name,
+          providerName: credentialProviderName(seededId),
+          hosts: ['maas.example.com'],
+          envVar,
+        });
+      }
+      for (const [credentialName, envVar, requestName] of [
+        ['legacy-auth-token', 'ANTHROPIC_AUTH_TOKEN', 'new-auth-token'],
+        ['legacy-api-key', 'ANTHROPIC_API_KEY', 'new-api-key'],
+      ] as const) {
+        const res = await withSession(
+          overlapped.app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: credUrl(overlapped.agentA),
+          payload: { ...VALID_BODY, name: requestName, envVar },
+        });
+        expect(res.statusCode).toBe(400);
+        expectErrorBody(res.json(), 'credential_env_var_conflict');
+        // The row source wins over the committed platform/harness entry:
+        // the refusal names the existing credential, never the provider.
+        expect(res.json().error.message).toBe(
+          `${envVar} is already used by the agent credential ${credentialName}; choose a different environment variable name`,
+        );
+      }
+      // Row sources are judged before any gateway read.
+      expect(overlapped.gateway.calls).toEqual([]);
+      expect(
+        (await overlapped.credStore.list(overlapped.agentA.id)).map((row) => row.name),
+      ).toEqual(['legacy-auth-token', 'legacy-api-key']);
+    } finally {
+      await overlapped.app.close();
+    }
+  });
+
   it('with no platform provider the credential source refuses with no profile read', async () => {
     const detached = await setup({
       platformProviders: { ...DEFAULT_PROVIDERS, ccbox: '' },
@@ -1032,6 +1104,7 @@ describe('takenEnvVars (#343, M30 30.2)', () => {
     harness: 'ccbox' as const,
     platformProviderName: 'platform-ccbox',
     liveProfiles: [] as ProfileLive[],
+    sharedProviders: [{ providerName: 'shared-maas', envVar: 'SHARED_KEY' }],
     existingCredentials: [
       { name: 'first-key', envVar: 'ANTHROPIC_AUTH_TOKEN' },
       { name: 'my-key', envVar: 'MY_KEY' },
@@ -1040,18 +1113,45 @@ describe('takenEnvVars (#343, M30 30.2)', () => {
     channelReserved: true,
   };
 
-  it('composes all four sources with harness > platform-provider > channel > credential', () => {
+  it('composes all sources with credential > shared-provider > harness > platform-provider > channel', () => {
     const taken = takenEnvVars(base);
     expect(taken.get('MY_KEY')).toEqual({ kind: 'credential', credentialName: 'my-key' });
-    // A channel reservation overrides a credential row reusing its name.
-    expect(taken.get(SESSION_CHANNEL_TOKEN_ENV)).toEqual({ kind: 'channel' });
+    // A pre-existing row is never masked by a committed platform key: the
+    // refusal names the existing credential.
     expect(taken.get('ANTHROPIC_AUTH_TOKEN')).toEqual({
-      kind: 'platform-provider',
-      providerName: 'platform-ccbox',
+      kind: 'credential',
+      credentialName: 'first-key',
+    });
+    // ... a row also wins over the channel reservation.
+    expect(taken.get(SESSION_CHANNEL_TOKEN_ENV)).toEqual({
+      kind: 'credential',
+      credentialName: 'channel-key',
     });
     // The harness-consumed name keeps its harness sentence over the
     // platform-provider source.
     expect(taken.get('ANTHROPIC_API_KEY')).toEqual({ kind: 'harness', harness: 'ccbox' });
+    expect(taken.get('SHARED_KEY')).toEqual({
+      kind: 'shared-provider',
+      providerName: 'shared-maas',
+    });
+  });
+
+  it('places shared providers between the platform sources and the rows', () => {
+    const taken = takenEnvVars({
+      ...base,
+      existingCredentials: [{ name: 'row-key', envVar: 'SHARED_KEY' }],
+      sharedProviders: [
+        { providerName: 'shared-maas', envVar: 'SHARED_KEY' },
+        { providerName: 'shared-platform', envVar: 'ANTHROPIC_API_KEY' },
+      ],
+    });
+    // A row wins over a shared provider declaring the same variable.
+    expect(taken.get('SHARED_KEY')).toEqual({ kind: 'credential', credentialName: 'row-key' });
+    // A shared provider wins over the platform/harness source.
+    expect(taken.get('ANTHROPIC_API_KEY')).toEqual({
+      kind: 'shared-provider',
+      providerName: 'shared-platform',
+    });
   });
 
   it('reserves the channel token only when the catalog row declares chat', () => {
