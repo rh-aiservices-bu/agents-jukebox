@@ -1,6 +1,7 @@
 import net from 'node:net';
 import Fastify, { type FastifyServerOptions } from 'fastify';
 import { describe, expect, it } from 'vitest';
+import type { AgentRuntime } from '../agents/runtime.js';
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
@@ -338,7 +339,11 @@ describe('delegated bearer authentication (#364)', () => {
     return { authorization: `Bearer ${token}` };
   }
 
-  async function bearerAgentsApp(auth: TestAuthDeps, logger?: FastifyServerOptions['logger']) {
+  async function bearerAgentsApp(
+    auth: TestAuthDeps,
+    logger?: FastifyServerOptions['logger'],
+    runtime: AgentRuntime = createFakeAgentRuntime(),
+  ) {
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
     const app = await createApp({
@@ -348,7 +353,7 @@ describe('delegated bearer authentication (#364)', () => {
         store,
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
-        runtime: createFakeAgentRuntime(),
+        runtime,
       },
     });
     return { app, agentA, agentB };
@@ -426,6 +431,44 @@ describe('delegated bearer authentication (#364)', () => {
     }
   });
 
+  it('rejects a body that names an owner on a listed unsafe route (400 owner_not_allowed)', async () => {
+    const auth = await bearerAuth();
+    const runtime = createFakeAgentRuntime();
+    let starts = 0;
+    const realStart = runtime.start.bind(runtime);
+    runtime.start = async (agent) => {
+      starts += 1;
+      return realStart(agent);
+    };
+    const { app, agentA } = await bearerAgentsApp(auth, undefined, runtime);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      for (const payload of [{ owner: 'someone-else' }, { ownerSub: 'someone-else' }]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: `/api/agents/${agentA.id}/start`,
+          headers: bearer(token),
+          payload,
+        });
+        expect(res.statusCode, JSON.stringify(payload)).toBe(400);
+        expect(res.json().error.code, JSON.stringify(payload)).toBe('owner_not_allowed');
+      }
+      expect(starts).toBe(0);
+
+      // A body without an owner field keeps today's behaviour.
+      const ok = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+        headers: bearer(token),
+        payload: { reason: 'delegated start' },
+      });
+      expect(ok.statusCode).toBe(202);
+      expect(starts).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('refuses a wrong audience, the fallback login-token shape, an unknown azp, an expired, foreign-key or foreign-issuer token (401)', async () => {
     const auth = await bearerAuth();
     const { app, agentA } = await bearerAgentsApp(auth);
@@ -438,6 +481,14 @@ describe('delegated bearer authentication (#364)', () => {
         [
           'fallback login token (aud also carries account)',
           await auth.idp.signAccessToken(bearerClaims({ aud: [BEARER_AUDIENCE, 'account'] })),
+        ],
+        [
+          'audience array with a trailing non-string member',
+          await auth.idp.signAccessToken(bearerClaims({ aud: [BEARER_AUDIENCE, 123] })),
+        ],
+        [
+          'audience array with a leading non-string member',
+          await auth.idp.signAccessToken(bearerClaims({ aud: [123, BEARER_AUDIENCE] })),
         ],
         ['unknown azp', await auth.idp.signAccessToken(bearerClaims({ azp: 'some-other-client' }))],
         ['missing azp', await auth.idp.signAccessToken(bearerClaims({ azp: undefined }))],
@@ -491,6 +542,45 @@ describe('delegated bearer authentication (#364)', () => {
         expect(res.json().error.code, `${method} ${url}`).toBe('route_not_delegable');
       }
       expect(upserted).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses percent-encoded dot segments in the :id position over a raw socket (403)', async () => {
+    const auth = await bearerAuth();
+    const { app } = await bearerAgentsApp(auth);
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = Number(address.split(':').pop());
+    const token = await auth.idp.signAccessToken(bearerClaims());
+    const send = (method: string, path: string): Promise<string> =>
+      new Promise<string>((resolve, reject) => {
+        const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          socket.write(
+            `${method} ${path} HTTP/1.1\r\n` +
+              'Host: 127.0.0.1\r\n' +
+              `Authorization: Bearer ${token}\r\n` +
+              'Content-Length: 0\r\n' +
+              'Connection: close\r\n\r\n',
+          );
+        });
+        const chunks: Buffer[] = [];
+        socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+        socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        socket.on('error', reject);
+      });
+    try {
+      // light-my-request (inject) normalizes the request target before the
+      // app sees it; over a real socket the bytes reach the gate unchanged.
+      for (const [method, path] of [
+        ['GET', '/api/agents/%2e'],
+        ['GET', '/api/agents/%2E'],
+        ['POST', '/api/agents/%2e%2E/start'],
+      ] as const) {
+        const response = await send(method, path);
+        expect(response, `${method} ${path}`).toMatch(/^HTTP\/1\.1 403/);
+        expect(response, `${method} ${path}`).toContain('route_not_delegable');
+      }
     } finally {
       await app.close();
     }

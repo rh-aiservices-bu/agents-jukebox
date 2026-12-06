@@ -298,11 +298,15 @@ degraded fallback S20 §7 records and #364 refuses (the token's extra
 `infra/dev-install/lib/keycloak.sh` reconciles the scope and its mappers by
 name (`_realm_reconcile_client_scope`,
 `_realm_reconcile_client_scope_mapper` — the client-scope twin of the
-client reconcile, S20 §8) **before** the clients, and unions each client's
-`optionalClientScopes` rather than replacing them, so a re-run adds
-`agents-jukebox-api-audience` to `record-store-artie` without pruning an
-optional scope the realm already carries. Like the client mappers, a
-re-run never prunes an admin-added scope mapper.
+client reconcile, S20 §8) **before** the clients, and then attaches each
+template client's `optionalClientScopes` through Keycloak's dedicated
+`PUT /clients/{id}/optional-client-scopes/{scopeId}` endpoint
+(`_realm_attach_optional_client_scopes`): a client PUT's scope name arrays
+do not attach a scope to an EXISTING client (Keycloak 26.4 ignores them on
+update). The attach is additive only — it never removes a scope the client
+already carries, and the client reconcile unions the name arrays for
+versions that honor them. Like the client mappers, a re-run never prunes an
+admin-added scope mapper.
 
 The console accepts such a token only with both
 `console.auth.delegatedAudience` and `console.auth.delegatedClients` set

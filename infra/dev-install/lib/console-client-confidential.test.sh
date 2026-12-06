@@ -481,6 +481,10 @@ redirect_union_case() {
     }
     # shellcheck disable=SC2329
     _realm_reconcile_mapper() { return 1; }
+    # #364 round 2 — the optional-scope attachment is covered by
+    # keycloak-client-scopes.test.sh; this case pins the redirect union only.
+    # shellcheck disable=SC2329
+    _realm_attach_optional_client_scopes() { return 1; }
     _realm_reconcile_client "$(jq -c --arg id "$id" '.clients[] | select(.clientId==$id)' "$REALM_TPL")"
   )
 }

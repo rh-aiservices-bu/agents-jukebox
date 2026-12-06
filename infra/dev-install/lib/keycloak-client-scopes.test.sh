@@ -65,13 +65,14 @@ bad() {
 reset_case() {
   CASE="$STATE/case"
   rm -rf -- "$CASE"
-  mkdir -p -- "$CASE/scopes" "$CASE/clients"
+  mkdir -p -- "$CASE/scopes" "$CASE/clients" "$CASE/client-scopes"
 }
 
 # --- file-backed Keycloak admin API stub ------------------------------------
 
 scope_file() { printf '%s/scopes/%s.json' "$CASE" "$1"; }
 client_file() { printf '%s/clients/%s.json' "$CASE" "$1"; }
+client_scopes_file() { printf '%s/client-scopes/%s.json' "$CASE" "$1"; }
 calls() { printf '%s/calls.log' "$CASE"; }
 
 # Prints the JSON array of every stored scope (each file is a full
@@ -97,9 +98,11 @@ store_scope() {
 }
 
 # Seeds one client per template entry; record-store-artie starts WITHOUT the
-# new optional scope but WITH an older one the reconcile must not prune.
+# new optional scope but WITH an older one the reconcile must not prune. The
+# client representation carries no scope names (Keycloak reports the actual
+# assignments from the dedicated endpoint, which is what the stub models).
 seed_clients() {
-  local c cid body
+  local c cid body scopes
   while IFS= read -r c; do
     [ -z "$c" ] && continue
     cid=$(jq -r '.clientId' <<<"$c")
@@ -107,7 +110,9 @@ seed_clients() {
     if [ "$cid" = "record-store-artie" ]; then
       body=$(jq -c '.optionalClientScopes = ["offline_access"]' <<<"$body")
     fi
-    printf '%s' "$body" >"$(client_file "$cid")"
+    scopes=$(jq -c '.optionalClientScopes // []' <<<"$body")
+    printf '%s' "$scopes" >"$(client_scopes_file "$cid")"
+    jq -c 'del(.optionalClientScopes)' <<<"$body" >"$(client_file "$cid")"
   done < <(jq -c '.clients[]' "$TPL")
 }
 
@@ -181,7 +186,10 @@ kc_api() {
     "GET /clients?clientId="*)
       local cid=${path#/clients?clientId=}
       if [ -f "$(client_file "$cid")" ]; then
-        printf '[%s]\n' "$(cat "$(client_file "$cid")")"
+        local scopes='[]'
+        [ -f "$(client_scopes_file "$cid")" ] && scopes=$(cat "$(client_scopes_file "$cid")")
+        printf '[%s]\n' "$(jq -c --argjson scopes "$scopes" '.optionalClientScopes = $scopes' \
+          "$(client_file "$cid")")"
       else
         printf '[]\n'
       fi
@@ -203,7 +211,11 @@ kc_api() {
         . + {id:$id}
         | .protocolMappers = ((.protocolMappers // [])
             | map(if .id then . else . + {id:("mapper-" + .name)} end))
+        | del(.optionalClientScopes)
       ' <<<"$body" >"$(client_file "$cid")"
+      # Keycloak's create/PUT scope name arrays do not attach scopes; the
+      # dedicated endpoint does (acceptance #364 round 2).
+      printf '[]' >"$(client_scopes_file "$cid")"
       printf 'POST client %s\n' "$cid" >>"$(calls)"
       ;;
     "GET /clients/"*"/protocol-mappers/models")
@@ -232,6 +244,26 @@ kc_api() {
         <"$(client_file "${sid#client-}")" >"$(client_file "${sid#client-}").tmp"
       mv "$(client_file "${sid#client-}").tmp" "$(client_file "${sid#client-}")"
       printf 'PUT client-mapper %s\n' "$mid" >>"$(calls)"
+      ;;
+    "GET /clients/"*"/optional-client-scopes")
+      sid=${path#/clients/}
+      sid=${sid%/optional-client-scopes}
+      if [ -f "$(client_scopes_file "${sid#client-}")" ]; then
+        jq -c '[.[] | {id: ("scope-" + .), name: .}]' "$(client_scopes_file "${sid#client-}")"
+      else
+        printf '[]\n'
+      fi
+      ;;
+    "PUT /clients/"*"/optional-client-scopes/"*)
+      sid=${path#/clients/}
+      scope_id=${sid##*/}
+      sid=${sid%%/*}
+      cid=${sid#client-}
+      printf 'PUT client-optional-scope %s %s\n' "$cid" "${scope_id#scope-}" >>"$(calls)"
+      local current='[]'
+      [ -f "$(client_scopes_file "$cid")" ] && current=$(cat "$(client_scopes_file "$cid")")
+      jq -c --arg n "${scope_id#scope-}" '. + (if index($n) then [] else [$n] end)' \
+        <<<"$current" >"$(client_scopes_file "$cid")"
       ;;
     "PUT /clients/"*)
       sid=${path#/clients/}
@@ -291,14 +323,21 @@ else
 fi
 
 artie="$CASE/clients/record-store-artie.json"
-if jq -e '
-    .attributes["standard.token.exchange.enabled"] == "true"
-    and (.optionalClientScopes | index("agents-jukebox-api-audience")) != null
-    and (.optionalClientScopes | index("offline_access")) != null
-  ' "$artie" >/dev/null 2>&1; then
+artie_scopes="$CASE/client-scopes/record-store-artie.json"
+if jq -e '.attributes["standard.token.exchange.enabled"] == "true"' "$artie" >/dev/null 2>&1 &&
+  jq -e '
+    index("agents-jukebox-api-audience") != null
+    and index("offline_access") != null
+  ' "$artie_scopes" >/dev/null 2>&1; then
   ok "record-store-artie carries the exchange switch; optional scopes are UNIONED (live offline_access kept)"
 else
-  bad "record-store-artie's attributes/optionalClientScopes are wrong: $(cat "$artie" 2>/dev/null)"
+  bad "record-store-artie's attributes/optionalClientScopes are wrong: $(cat "$artie" 2>/dev/null) / $(cat "$artie_scopes" 2>/dev/null)"
+fi
+
+if grep -q '^PUT client-optional-scope record-store-artie agents-jukebox-api-audience$' "$(calls)"; then
+  ok "an EXISTING record-store-artie gained the audience scope through the dedicated scope endpoint"
+else
+  bad "the audience scope was not attached to the existing record-store-artie through the dedicated endpoint: $(cat "$(calls)")"
 fi
 
 if grep -q 'ORDER-VIOLATION' "$(calls)"; then

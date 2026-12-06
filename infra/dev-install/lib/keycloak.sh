@@ -148,7 +148,12 @@ _realm_reconcile_client() {
         | del(.secret)
         | .id = $live.id
       ')
-    if [ "$(jq -S -c . <<<"$existing" | jq -S -c 'del(.secret)')" = "$(jq -S -c . <<<"$merged")" ]; then
+    # #364 round 2 — Keycloak reports the attached optional scopes in its own
+    # order, so the convergence check treats that list as a set: only a
+    # membership change is a change (the merged body above still writes the
+    # sorted union).
+    if [ "$(jq -S -c 'del(.secret) | .optionalClientScopes = ((.optionalClientScopes // []) | sort)' <<<"$existing")" = \
+      "$(jq -S -c '.optionalClientScopes = ((.optionalClientScopes // []) | sort)' <<<"$merged")" ]; then
       client_changed=0
     else
       printf '%s' "$merged" | kc_api PUT "/clients/${id}" --data-binary @- ||
@@ -165,7 +170,12 @@ _realm_reconcile_client() {
     fi
   done < <(jq -c '.protocolMappers[]? // empty' <<<"$tpl_client")
 
-  [ "$client_changed" = "1" ] || [ "$mapper_changed" = "1" ]
+  local scope_changed=0
+  if _realm_attach_optional_client_scopes "$id" "$tpl_client"; then
+    scope_changed=1
+  fi
+
+  [ "$client_changed" = "1" ] || [ "$mapper_changed" = "1" ] || [ "$scope_changed" = "1" ]
 }
 
 # Reconciles one protocol mapper by name under client id $1. Returns 0 if
@@ -277,6 +287,45 @@ _realm_reconcile_client_scope_mapper() {
   fi
   printf '%s' "$merged" | kc_api PUT "/client-scopes/${scope_id}/protocol-mappers/models/${id}" --data-binary @- ||
     die "failed to update protocol mapper $name on client scope $scope_id"
+}
+
+# --- optional client-scope attachments (#364) ------------------------------
+
+# Resolves a client scope id by name; the client-scopes reconcile runs first.
+_client_scope_id() {
+  local name="$1" id
+  id=$(kc_api GET '/client-scopes' |
+    jq -r --arg n "$name" '[.[] | select(.name==$n) | .id][0] // empty') ||
+    die "failed to look up client scope $name"
+  [ -n "$id" ] || die "client scope $name not found; run the client-scopes reconcile first"
+  printf '%s' "$id"
+}
+
+# Attaches a template client's `optionalClientScopes` through Keycloak's
+# dedicated endpoint. A client PUT's scope name arrays do not attach a scope
+# to an EXISTING client (Keycloak 26.4 ignores them on update — acceptance
+# #364 round 2), so this is the load-bearing call for a realm that already
+# has the client. Additive only: never removes an assigned scope. Returns 0
+# if it attached one (changed), 1 if all were already assigned. Called from
+# inside _realm_reconcile_client's own `if`, so (review finding B4) every
+# call needs its own `|| die` too.
+_realm_attach_optional_client_scopes() {
+  local client_id="$1" tpl_client="$2" name scope_id
+  local assigned changed=1
+  assigned=$(kc_api GET "/clients/${client_id}/optional-client-scopes" | jq -r '.[].name') ||
+    die "failed to list optional client scopes on client $client_id"
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    if grep -qxF "$name" <<<"$assigned"; then
+      continue
+    fi
+    scope_id=$(_client_scope_id "$name")
+    kc_api PUT "/clients/${client_id}/optional-client-scopes/${scope_id}" --data-binary '{}' ||
+      die "failed to attach optional client scope $name to client $client_id"
+    assigned=$(printf '%s\n%s\n' "$assigned" "$name")
+    changed=0
+  done < <(jq -r '.optionalClientScopes[]? // empty' <<<"$tpl_client")
+  return "$changed"
 }
 
 # --- groups --------------------------------------------------------------

@@ -45,7 +45,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   verify against the realm JWKS with the configured issuer, carry EXACTLY
   the `agents-jukebox-api` audience (the fallback login token's extra
   `account` audience is refused), name an allowed `azp`, and be unexpired;
-  the subject is `sub`, the `users` row is upserted, every audit line
+  the subject is `sub` (a body naming an `owner`/`ownerSub` is refused 400
+  `owner_not_allowed`), the `users` row is upserted, every audit line
   carries the calling client as `via`, and a delegated caller is never an
   administrator even with the admin group. Off-list routes answer 403
   `route_not_delegable`; cookie callers are unchanged and the bearer path

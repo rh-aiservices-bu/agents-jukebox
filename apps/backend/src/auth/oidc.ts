@@ -266,16 +266,17 @@ export function createOidcClient(cfg: AuthConfig, deps?: { fetch?: typeof fetch 
         throw new OidcError('access_token_invalid', 'access token failed verification');
       }
       // S20 §4/§9 — Keycloak emits a bare string for a single audience, and
-      // the exchanged token's `aud` is EXACTLY the API audience. A login
-      // token minted through the fallback mapper carries `account` beside
-      // it, so a "contains" check would accept it (Decision 2026-12-06).
-      const aud =
-        typeof payload.aud === 'string'
-          ? [payload.aud]
-          : Array.isArray(payload.aud)
-            ? payload.aud.filter((value): value is string => typeof value === 'string')
-            : [];
-      if (aud.length !== 1 || aud[0] !== delegatedAudience) {
+      // the exchanged token's `aud` is EXACTLY the API audience. Only the
+      // singleton-string representation is normalized; an array must be
+      // exactly one string equal to it (a non-string member or any extra
+      // member — the fallback login token's `account` — is refused; Decision
+      // 2026-12-06 + acceptance #364 round 2).
+      const aud = payload.aud;
+      const audienceOk =
+        typeof aud === 'string'
+          ? aud === delegatedAudience
+          : Array.isArray(aud) && aud.length === 1 && aud[0] === delegatedAudience;
+      if (!audienceOk) {
         throw new OidcError(
           'access_token_invalid',
           'access token audience is not the Jukebox API audience',

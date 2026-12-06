@@ -118,6 +118,10 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   const routeTable: Array<{ method: string; url: string }> = [];
   app.decorate('authRouteTable', routeTable);
 
+  // #364 round 2 — requests admitted by the delegated bearer path on an
+  // allow-listed unsafe route, for the preValidation owner guard below.
+  const delegatedUnsafe = new WeakSet<FastifyRequest>();
+
   app.addHook('onRoute', (route) => {
     const methods = Array.isArray(route.method) ? route.method : [route.method];
     for (const method of methods) {
@@ -171,28 +175,43 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   });
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-    // Decide "is this an API request" fail-closed from THREE signals, any
-    // one of which is enough: the raw path, the percent-decoded path, and
-    // (authoritative — it is what will actually run) the matched route's
-    // pattern. find-my-way decodes percent-escapes and accepts absolute-
-    // form request targets (`GET http://host/api/x`) when matching, so a
-    // raw-url-only check here could see a non-"/api" path while the
+    // Two path views, each with one job:
+    //
+    // - `rawPath` is the INCOMING request-target pathname: the raw target
+    //   split at "?", with NO URL normalization. It is the byte-level
+    //   contract for the public-route and bearer-allow-list equality checks:
+    //   the WHATWG URL parser folds percent-encoded dot segments (`%2e%2e`)
+    //   while find-my-way matches from the target itself, so a normalized
+    //   pathname could equal a route the target's own bytes do not name
+    //   (acceptance #364 round 2).
+    // - `normalizedPath` is the URL-parsed pathname, used ONLY to keep the
+    //   `isApi` decision fail-closed (it resolves absolute-form targets and
+    //   folds dot segments). It is authoritative for nothing else.
+    //
+    // "Is this an API request" is decided fail-closed from any one of four
+    // signals: the raw target path, its percent-decoded form, the
+    // normalized path and (authoritative — it is what will actually run)
+    // the matched route's pattern. find-my-way decodes percent-escapes and
+    // accepts absolute-form request targets (`GET http://host/api/x`) when
+    // matching, so a raw-only check could see a non-"/api" path while the
     // handler that is about to run is a protected /api/* route
-    // (`GET /%61pi/auth/me`, `GET http://host/api/auth/me`). Matching on the
-    // raw path alone is still required for 404s, where no route (and so no
-    // routeOptions.url) exists yet.
-    let rawPath: string;
-    try {
-      rawPath = new URL(request.url, 'http://localhost').pathname;
-    } catch {
-      rawPath = request.url.split('?')[0] ?? '/';
-    }
+    // (`GET /%61pi/auth/me`, `GET http://host/api/auth/me`). The raw path
+    // is still required for 404s, where no routeOptions.url exists yet.
+    const rawTarget = request.raw.url ?? request.url;
+    const rawPath = rawTarget.split('?')[0] ?? '/';
     const decodedPath = tryDecode(rawPath);
+    let normalizedPath: string;
+    try {
+      normalizedPath = new URL(rawTarget, 'http://localhost').pathname;
+    } catch {
+      normalizedPath = rawPath;
+    }
     const routeUrl = request.routeOptions?.url;
 
     const isApi =
       isApiPath(rawPath) ||
       isApiPath(decodedPath) ||
+      isApiPath(normalizedPath) ||
       (routeUrl !== undefined && isApiPath(routeUrl));
     if (!isApi) {
       return;
@@ -245,6 +264,9 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
           },
         });
         return;
+      }
+      if (UNSAFE_METHODS.has(request.method)) {
+        delegatedUnsafe.add(request);
       }
       try {
         await deps.stores.upsertUser({
@@ -324,6 +346,33 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
           .send({ error: { code: 'origin_mismatch', message: 'origin check failed' } });
         return;
       }
+    }
+  });
+
+  // #364 round 2 — the owner-field rejection (spec: "Reject any request body
+  // that carries an owner field"). A delegated unsafe route reaches this hook
+  // with Fastify's body already parsed (body-limit-bounded; a body parser
+  // failure keeps its own 400/413/415 answer). An own top-level `owner` or
+  // `ownerSub` key answers the unified 400 `owner_not_allowed` before the
+  // handler; a non-object body (string, array, Buffer, undefined) keeps
+  // today's behaviour. Only bearer-admitted unsafe requests are marked, so
+  // cookie routes are unchanged.
+  app.addHook('preValidation', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!delegatedUnsafe.has(request)) {
+      return;
+    }
+    const body = request.body;
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return;
+    }
+    const record = body as Record<string, unknown>;
+    if (Object.hasOwn(record, 'owner') || Object.hasOwn(record, 'ownerSub')) {
+      reply.code(400).send({
+        error: {
+          code: 'owner_not_allowed',
+          message: 'the owner is the verified token subject; a request body cannot name it',
+        },
+      });
     }
   });
 

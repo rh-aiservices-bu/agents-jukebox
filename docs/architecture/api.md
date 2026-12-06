@@ -31,14 +31,22 @@ allowed). The subject is `sub`; `groups` are full Keycloak paths and
 authorize exactly as a session cookie's groups do. A delegated caller is
 **never** an administrator, whatever groups its token carries, so the admin
 branch of `GET /api/agents` and the non-owner-admin role are unreachable
-for it. An invalid token answers 401 `unauthenticated`; a valid token on
-any other route answers 403 `route_not_delegable` — a path that matches no
-route is that same 403, never a 404, and an encoded path the router would
-otherwise match is refused too. A bearer request carries no ambient
-credential, so the Origin rule does not apply to it; when a request carries
-both the session cookie and an `Authorization` header, the bearer token
-wins and the cookie is ignored. With the two settings unset the bearer path
-is off: every `Authorization` header is ignored, exactly as before.
+for it. The owner of anything a delegated route creates or acts on is the
+token's `sub`: a delegated unsafe request whose JSON body carries an own
+top-level `owner` or `ownerSub` key answers 400 `owner_not_allowed` before
+the handler runs. An invalid token answers 401 `unauthenticated`; a valid
+token on a non-public route that is not on the list answers 403
+`route_not_delegable` — a path that matches no route is that same 403,
+never a 404, and an encoded path the router would otherwise match is
+refused too. The public routes listed in
+[`overview.md`](overview.md#console-authentication) keep their public
+behaviour whatever header they carry and never reach the bearer path. A
+bearer request carries no ambient credential, so the Origin rule does not
+apply to it — the Origin check continues to apply to cookie-authenticated
+unsafe requests. When a request carries both the session cookie and an
+`Authorization: Bearer` header, the bearer token wins and the cookie is
+ignored. With the two settings unset the bearer path is off: every
+`Authorization: Bearer` header is ignored, exactly as before.
 
 ## Conventions
 
