@@ -630,7 +630,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         current.attempts < opts2.attemptBound
       ) {
         wakes.push({ agentId, wrote: false });
-        return current;
+        return { state: current, wrote: false };
       }
       wakes.push({ agentId, wrote: true });
       const next: LifecycleState = {
@@ -641,7 +641,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         channelState: null,
       };
       states.set(agentId, next);
-      return next;
+      return { state: next, wrote: true };
     },
     async requestRecreate(agentId, actor) {
       writes.push({ agentId, desired: 'running', actor });
@@ -665,6 +665,12 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     },
     async restore(state) {
       states.set(state.agentId, state);
+    },
+    async setChannelState(agentId, channelState) {
+      const current = states.get(agentId);
+      if (current !== undefined) {
+        states.set(agentId, { ...current, channelState });
+      }
     },
     async seed() {
       return 0;
@@ -1505,32 +1511,74 @@ describe('ensureSessionHost (#373)', () => {
   });
 });
 
-describe('chatCapable (#373)', () => {
-  it('the channel dep absent → false without a catalog read', async () => {
-    const getHarness = vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE));
-    const { runtime } = makeRuntimeDeps({ getHarness });
-    await expect(runtime.chatCapable(makeAgent({ harness: 'ocbox' }))).resolves.toBe(false);
-    expect(getHarness).not.toHaveBeenCalled();
+describe('session composition record and error code (#373)', () => {
+  const lifecycleRow = (): LifecycleState => ({
+    agentId: AGENT_ID,
+    desiredState: 'running',
+    observedState: 'off',
+    appliedGeneration: 1,
+    generation: 1,
+    attempts: 0,
+    lastError: null,
+    channelState: null,
   });
 
-  it('a chat row → true, a terminal row and a missing row → false', async () => {
-    const chat = makeRuntimeDeps({
+  it('a chat-composed create records the waiting phase; a terminal one records none', async () => {
+    const chat = makeRuntimeStore();
+    chat.states.set(AGENT_ID, lifecycleRow());
+    const chatDeps = makeRuntimeDeps({
+      runtimeStore: chat.store,
       channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
       getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
     });
-    await expect(chat.runtime.chatCapable(makeAgent({ harness: 'ocbox' }))).resolves.toBe(true);
-    expect(chat.getHarness).toHaveBeenCalledTimes(1);
+    await expect(chatDeps.runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
+    // The sandbox's composition is a property of the create, recorded so the
+    // reconciler never re-derives it from a later catalog edit.
+    expect(chat.states.get(AGENT_ID)?.channelState).toBe('connecting');
 
-    const terminal = makeRuntimeDeps({
+    const terminal = makeRuntimeStore();
+    terminal.states.set(AGENT_ID, lifecycleRow());
+    const terminalDeps = makeRuntimeDeps({
+      runtimeStore: terminal.store,
       channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
       getHarness: vi.fn(async () => makeCatalogRow('ccbox')),
     });
-    await expect(terminal.runtime.chatCapable(makeAgent())).resolves.toBe(false);
+    await expect(terminalDeps.runtime.start(makeAgent())).resolves.toBe('starting');
+    expect(terminal.states.get(AGENT_ID)?.channelState).toBe('none');
+  });
 
-    const missing = makeRuntimeDeps({
+  it('a create the gateway did not accept (already_exists) records no composition', async () => {
+    const fake = makeRuntimeStore();
+    fake.states.set(AGENT_ID, lifecycleRow());
+    let calls = 0;
+    const { runtime } = makeRuntimeDeps({
+      runtimeStore: fake.store,
       channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          throw new SdkError('already_exists', 'foreign sandbox');
+        }),
+        getSandbox: vi.fn(async () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new SdkError('not_found', 'no sandbox');
+          }
+          return sandbox({ phase: 'ready' });
+        }),
+      },
     });
-    await expect(missing.runtime.chatCapable(makeAgent())).resolves.toBe(false);
+    await runtime.start(makeAgent({ harness: 'ocbox' }));
+    // The existing sandbox may not have our composition: never claim one.
+    expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+  });
+
+  it('errorCodeOf reads the stored fixed code; a missing row is null', async () => {
+    const fake = makeRuntimeStore();
+    fake.states.set(AGENT_ID, { ...lifecycleRow(), lastError: 'session_channel_unavailable' });
+    const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store });
+    await expect(runtime.errorCodeOf(AGENT_ID)).resolves.toBe('session_channel_unavailable');
+    await expect(runtime.errorCodeOf('b0000000-0000-4000-8000-000000000002')).resolves.toBeNull();
   });
 });
 
@@ -2077,8 +2125,16 @@ describe('intent methods (#372)', () => {
     const notify = vi.fn();
     const { runtime } = makeRuntimeDeps({ runtimeStore: fake.store, notify });
     const actor = { type: 'user' as const, sub: 'owner-sub' };
-    expect(await runtime.requestWake(makeAgent(), actor)).toBe('starting');
-    expect(await runtime.requestWake(makeAgent(), actor)).toBe('starting');
+    expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
+      status: 'starting',
+      wrote: true,
+    });
+    // The burst guard's no-op reports no write: the route cannot claim a
+    // transition this call did not commit (#375 acceptance).
+    expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
+      status: 'starting',
+      wrote: false,
+    });
     // One intent write (the second is the store's current-intent no-op) and
     // one signal per call: the loop must be woken even mid-tick.
     expect(fake.wakes).toEqual([
@@ -2115,10 +2171,16 @@ describe('intent methods (#372)', () => {
     // The observation is still the errored sandbox: the projection keeps
     // `error` until the reconciler observes the start (the message route
     // answers `starting` from its own path regardless).
-    expect(await runtime.requestWake(makeAgent(), actor)).toBe('error');
+    expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
+      status: 'error',
+      wrote: true,
+    });
     expect(fake.states.get(AGENT_ID)?.attempts).toBe(0);
     expect(fake.states.get(AGENT_ID)?.lastError).toBeNull();
-    expect(await runtime.requestWake(makeAgent(), actor)).toBe('error');
+    expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
+      status: 'error',
+      wrote: false,
+    });
     expect(fake.wakes).toEqual([
       { agentId: AGENT_ID, wrote: true },
       { agentId: AGENT_ID, wrote: false },

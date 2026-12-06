@@ -133,6 +133,12 @@ export const AGENTS_LIST_MAX = 500;
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
+  // #373 — the durable failure code behind the projected `error` (the
+  // `agent_runtime.last_error` word, e.g. `session_channel_unavailable`), so
+  // the UI can show the actionable remedy instead of a bare "Error". A fixed
+  // code ONLY — never gateway text, never a path or a secret. Absent = no
+  // recorded failure.
+  errorCode?: string | null;
   // #111 — pending network requests badge count. Optional: absent = no
   // badge (the counts dep is not wired or the read failed).
   pendingNetworkRequests?: number;
@@ -148,6 +154,14 @@ export interface AgentSummary extends Agent {
   // list route and the lifecycle responses deliberately omit it — the rule
   // lives server-side (`isExposureDeclared`), the SPA never derives it.
   appPath?: string | null;
+}
+
+/** #373 — the only `last_error` shape that may ride the agent wire: one
+ *  lowercase code word. Anything else (a legacy text row, a gateway message
+ *  that escaped its map) is dropped to `null` by the read routes, so the
+ *  wire can never carry content even if the column is corrupted. */
+export function wireErrorCode(lastError: string | null | undefined): string | null {
+  return typeof lastError === 'string' && /^[a-z][a-z0-9_]*$/.test(lastError) ? lastError : null;
 }
 
 // #183 — the GET /api/agents envelope (decision 2026-11-12): `agents` is

@@ -90,6 +90,12 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       send() {
         return false;
       },
+      markReady() {
+        return false;
+      },
+      takeQueued() {
+        return false;
+      },
     },
   };
 }

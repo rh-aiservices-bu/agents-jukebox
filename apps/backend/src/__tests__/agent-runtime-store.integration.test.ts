@@ -57,9 +57,10 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
     try {
       const store = bindAgentRuntimeStore(pool);
       const first = await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
-      expect(first?.desiredState).toBe('running');
-      expect(first?.observedState).toBe('off');
-      expect(first?.attempts).toBe(0);
+      expect(first?.state.desiredState).toBe('running');
+      expect(first?.state.observedState).toBe('off');
+      expect(first?.state.attempts).toBe(0);
+      expect(first?.wrote).toBe(true);
       expect(await desiredState(pool, agentId)).toBe('running');
       const inserted = await runtimeRow(pool, agentId);
       expect(inserted).toBeDefined();
@@ -68,7 +69,9 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
 
       const before = await runtimeRow(pool, agentId);
       const second = await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
-      expect(second?.desiredState).toBe('running');
+      expect(second?.state.desiredState).toBe('running');
+      // #375 — the burst guard's no-op: no write, so no audit marker.
+      expect(second?.wrote).toBe(false);
       // The burst guard: no intent write, no budget/timestamp touch.
       const after = await runtimeRow(pool, agentId);
       expect(after?.attempts).toBe(before?.attempts);
@@ -94,8 +97,9 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
         [agentId],
       );
       const first = await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
-      expect(first?.attempts).toBe(0);
-      expect(first?.lastError).toBeNull();
+      expect(first?.state.attempts).toBe(0);
+      expect(first?.state.lastError).toBeNull();
+      expect(first?.wrote).toBe(true);
       const reset = await runtimeRow(pool, agentId);
       expect(reset?.attempts).toBe(0);
       expect(reset?.last_error).toBeNull();
@@ -103,7 +107,8 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
 
       const before = await runtimeRow(pool, agentId);
       const second = await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
-      expect(second?.attempts).toBe(0);
+      expect(second?.state.attempts).toBe(0);
+      expect(second?.wrote).toBe(false);
       const after = await runtimeRow(pool, agentId);
       expect(after?.attempts).toBe(before?.attempts);
       expect(after?.next_attempt_at).toEqual(before?.next_attempt_at);
@@ -137,7 +142,9 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
         store.ensureRunning(agentId, ACTOR, { attemptBound: 8 }),
         store.ensureRunning(agentId, ACTOR, { attemptBound: 8 }),
       ]);
-      expect(results.every((state) => state?.desiredState === 'running')).toBe(true);
+      expect(results.every((result) => result?.state.desiredState === 'running')).toBe(true);
+      // #375 — exactly one of the two racing calls committed the intent.
+      expect(results.filter((result) => result?.wrote === true)).toHaveLength(1);
       expect(await desiredState(pool, agentId)).toBe('running');
       const rows = await pool.query<{ attempts: number }>(
         'SELECT attempts FROM agent_runtime WHERE agent_id = $1',

@@ -104,6 +104,12 @@ function createFakeRegistry(order: string[]): {
         sent.push({ agentId, frame });
         return true;
       },
+      markReady() {
+        return false;
+      },
+      takeQueued() {
+        return false;
+      },
     },
   };
 }

@@ -425,8 +425,11 @@ export function AgentPage() {
 
   const { agent } = view;
   // Same projection as `liveStatus` above (which the pane-title effect
-  // reads); `view.kind` is `ready` past the early returns.
+  // reads); `view.kind` is `ready` past the early returns. #373 — the code
+  // follows its status source: the polled summary's when it exists (beyond
+  // the list cap the detail's own read stands in).
   const status = liveStatus ?? agent.status;
+  const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
 
   return (
@@ -449,7 +452,7 @@ export function AgentPage() {
           <div>
             <Title headingLevel="h2">{agent.name}</Title>
             <Flex gap={{ default: 'gapSm' }}>
-              <AgentStatusLabel status={status} />
+              <AgentStatusLabel status={status} errorCode={errorCode} />
               {/* #361 — the page's agent-level presence, outside the selected
                   conversation: a chat-declared agent's header follows the
                   session tier on the same 500 ms poll as the cards. A

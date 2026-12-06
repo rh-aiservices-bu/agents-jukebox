@@ -27,6 +27,7 @@ import {
   isChatCatalogDeclared,
   isConsoleChannelHost,
   isExposureDeclared,
+  wireErrorCode,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
@@ -393,8 +394,16 @@ function sendRuntimeError(
 // never a gateway call in the read path. Every call site passes the status it
 // already has (lifecycleStates for the list/cap, projectionOf for get/patch,
 // the intent writes' own projection for create/start/stop/recreate).
-function toAgentSummary(agent: Agent, role: AgentRole, status: AgentStatus): AgentSummary {
-  return { ...agent, status, role };
+// #373 — `errorCode` is the stored fixed code word behind a projected
+// `error` (never text); the two aggregate reads pass it, the lifecycle
+// answers omit it (the UI reads the page from GET).
+function toAgentSummary(
+  agent: Agent,
+  role: AgentRole,
+  status: AgentStatus,
+  errorCode: string | null = null,
+): AgentSummary {
+  return { ...agent, status, role, errorCode };
 }
 
 function toAgentDetail(
@@ -402,8 +411,25 @@ function toAgentDetail(
   role: AgentRole,
   shares: AgentDetail['shares'],
   status: AgentStatus,
+  errorCode: string | null = null,
 ): AgentDetail {
-  return { ...toAgentSummary(agent, role, status), shares };
+  return { ...toAgentSummary(agent, role, status, errorCode), shares };
+}
+
+/** #373 — the durable failure code for the read wire; a failed read omits it
+ *  (the detail still answers with its degraded status, like the projection
+ *  read above). */
+async function errorCodeOfOrNull(
+  log: FastifyRequest['log'],
+  runtime: Pick<AgentRuntime, 'errorCodeOf'>,
+  agentId: string,
+): Promise<string | null> {
+  try {
+    return wireErrorCode(await runtime.errorCodeOf(agentId));
+  } catch (err) {
+    log.warn({ agentId, err }, 'agent status: error code read failed; omitting it');
+    return null;
+  }
 }
 
 /** #372 — the durable projection for one agent; a failed read or a vanished
@@ -665,7 +691,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       agents: agents.map((agent) => {
         const status = statusOfAgent(agent);
         return {
-          ...toAgentSummary(agent, agent.ownerSub === caller.sub ? 'owner' : otherRole, status),
+          ...toAgentSummary(
+            agent,
+            agent.ownerSub === caller.sub ? 'owner' : otherRole,
+            status,
+            // #373 — the stored fixed code word behind a projected `error`
+            // (never text; `wireErrorCode` drops anything that is not one).
+            // A degraded projection read above already shows `error`; with
+            // no state the code is null.
+            wireErrorCode(states?.get(agent.id)?.lastError),
+          ),
           ...(pendingCounts?.has(agent.id)
             ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
             : {}),
@@ -900,6 +935,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         return reply.code(lookup.status).send(lookup.body);
       }
       const status = await projectionOfOrDegraded(req.log, runtime, lookup.agent.id);
+      // #373 — the fixed code behind a projected `error`, so the page can
+      // render the actionable remedy (`session_channel_unavailable`). Codes
+      // only; a failed read omits the field.
+      const errorCode = await errorCodeOfOrNull(req.log, runtime, lookup.agent.id);
       // #201 — one presence read for the detail view; a failed read omits
       // the field and keeps the 200 (the list route's degradation
       // pattern). The three-state wire contract: object = live presence,
@@ -945,7 +984,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           ? appPathFor(lookup.agent.id)
           : null;
       return reply.code(200).send({
-        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status),
+        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status, errorCode),
         appPath: detailAppPath,
         ...(presence !== undefined ? { presence } : {}),
       });
@@ -1063,11 +1102,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           return reply.code(404).send(AGENT_NOT_FOUND);
         }
         const status = await projectionOfOrDegraded(req.log, runtime, agent.id);
+        const errorCode = await errorCodeOfOrNull(req.log, runtime, agent.id);
         auditWrite(req, AUDIT_EVENTS.agentUpdate, {
           agentId: agent.id,
           fields: Object.keys(v.value),
         });
-        return reply.code(200).send(toAgentDetail(agent, lookup.role, lookup.shares, status));
+        return reply
+          .code(200)
+          .send(toAgentDetail(agent, lookup.role, lookup.shares, status, errorCode));
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
           return reply.code(409).send(AGENT_NAME_TAKEN);

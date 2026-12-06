@@ -37,6 +37,7 @@ import {
   routeErrorHandlerFor,
 } from '../agents/access.js';
 import type { PvcHealOutcome } from '../agents/pvc-heal.js';
+import type { WakeIntent } from '../agents/runtime.js';
 import { parseListLimit } from '../agents/validation.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
@@ -66,8 +67,9 @@ export interface SessionRouteDeps {
   adminGroup: string | undefined;
   /** #375 — the durable projection (runtime.projectionOf). */
   projectionOf(agentId: string): Promise<AgentStatus | undefined>;
-  /** #375 — the wake intent (runtime.requestWake). */
-  wakeAgent(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  /** #375 — the wake intent (runtime.requestWake); `wrote` is the transition
+   *  the one `session.message` line's marker records. */
+  wakeAgent(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined>;
   /** #375 — the start route's #180 PVC self-heal (healAgentPvc), bound in
    *  app.ts with the agent volumes + catalog reader. */
   healAgentPvc?: (agent: Agent) => Promise<PvcHealOutcome>;

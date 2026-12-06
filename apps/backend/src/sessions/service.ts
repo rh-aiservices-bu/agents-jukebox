@@ -31,6 +31,7 @@ import {
   INVALID_BODY,
 } from '../agents/access.js';
 import type { PvcHealOutcome } from '../agents/pvc-heal.js';
+import type { WakeIntent } from '../agents/runtime.js';
 import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
 import {
   type AppendSessionEventResult,
@@ -212,7 +213,7 @@ export interface MessageAccepted {
   textBytes: number;
   agentStatus: AgentStatus;
   wakeTimeoutMs?: number;
-  /** #375 — present only when this message committed (or found current) the
+  /** #375 — present only when this message itself wrote/reset the
    *  `desired_state = 'running'` intent. The route writes it on the one
    *  `session.message` audit line, so the wake needs no second event. */
   woke?: true;
@@ -270,8 +271,9 @@ export function createSessionService(deps: {
   channels: Pick<ChannelRegistry, 'has' | 'send'>;
   /** #375 — the durable projection (one DB read; no gateway call). */
   projectionOf(agentId: string): Promise<AgentStatus | undefined>;
-  /** #375 — the wake intent (runtime.requestWake). */
-  wakeAgent(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  /** #375 — the wake intent (runtime.requestWake); `wrote` is the transition
+   *  the audit marker records. */
+  wakeAgent(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined>;
   /** #375 — the owner's running cap for a wakeable message; absent in
    *  DB-free apps (the start route's optional `quotas` precedent). */
   checkWakeCap?: (agent: Agent, caller: AgentCaller) => Promise<AgentErrorBody | undefined>;
@@ -486,13 +488,15 @@ export function createSessionService(deps: {
       let woke = false;
       if (!healFailed) {
         try {
-          const state = await wakeAgent(input.agent, { type: 'user', sub: input.author.sub });
-          if (state === undefined) {
+          const intent = await wakeAgent(input.agent, { type: 'user', sub: input.author.sub });
+          if (intent === undefined) {
             // The row vanished between the append and the intent; its cascade
             // removed the session content too. No committed ref, no audit.
             return failure(404, AGENT_NOT_FOUND);
           }
-          woke = true;
+          // The locked transaction's outcome, not "a wake was attempted": the
+          // burst guard's no-op wrote nothing, so it carries no marker.
+          woke = intent.wrote;
         } catch (err) {
           // D5: the message is durable and queued; the UI's wait surfaces a
           // retry. Codes only (invariant 3).

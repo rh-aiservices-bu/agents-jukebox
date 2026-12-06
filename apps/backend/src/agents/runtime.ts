@@ -27,6 +27,7 @@ import {
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
+  SESSION_CHANNEL_UNAVAILABLE_CODE,
   SESSION_ENV_NAMES,
 } from '@agents-jukebox/shared';
 import type { AppExposure } from '../apps/exposure.js';
@@ -512,10 +513,10 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
     'the agent started but its session service did not connect; try Recreate',
 };
 
-/** #373 — the named `last_error` at the supervision bound. Server-side only
- *  (never on the wire); the fixed message above is the copy the frontend map
- *  mirrors. */
-export const SESSION_CHANNEL_UNAVAILABLE: AgentRuntimeErrorCode = 'session_channel_unavailable';
+/** #373 — the named `last_error` at the supervision bound. The fixed message
+ *  above is the copy the frontend mirrors; the code word also rides the
+ *  agent read wire as `AgentSummary.errorCode`. */
+export const SESSION_CHANNEL_UNAVAILABLE: AgentRuntimeErrorCode = SESSION_CHANNEL_UNAVAILABLE_CODE;
 
 export class AgentRuntimeError extends Error {
   readonly code: AgentRuntimeErrorCode;
@@ -611,6 +612,14 @@ export type AgentRuntimeGateway = Pick<
   | 'execStream'
 >;
 
+/** #375 — one wake call's outcome. `wrote` is false for the burst guard's
+ *  no-op (the intent was already current and the budget intact), so the
+ *  session route cannot claim a transition it did not commit. */
+export interface WakeIntent {
+  status: AgentStatus;
+  wrote: boolean;
+}
+
 export interface AgentRuntime {
   // reads (existing meanings)
   statusOf(agent: Agent): Promise<AgentStatus>; // live observed phase
@@ -621,22 +630,25 @@ export interface AgentRuntime {
   projectionOf(agentId: string): Promise<AgentStatus | undefined>;
   // #372 — the durable projection inputs for the list/cap/quotas read path.
   lifecycleStates(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
-  // #373 — the reconciler's supervision inputs. `chatCapable` is one catalog
-  // read, evaluated once per supervision phase (the channel env is composed
-  // at create, so a later catalog edit must not start a host in a sandbox
-  // that lacks it).
-  chatCapable(agent: Agent): Promise<boolean>;
+  // #373 — the reconciler's supervision input. The sandbox's composition is
+  // recorded in `agent_runtime.channel_state` by the create/recreate step
+  // (`setChannelState`), never re-derived from the live catalog row.
   // #373 — ONE bounded ensure-running exec in a running sandbox (see the
   // implementation comment). true = exit 0, false = the sandbox is gone,
   // throws AgentRuntimeError on any other failure.
   ensureSessionHost(agent: Agent): Promise<boolean>;
+  // #373 — the durable failure code for the read wire: the stored
+  // `last_error` (a fixed code word, never gateway text) or null. One row
+  // read; the detail route projects status and code from the same table.
+  errorCodeOf(agentId: string): Promise<string | null>;
   // #372 — intents: written by the routes, signalled to the reconciler. The
   // routes never call the gateway; 0 ms is the only wait (ADR-018 D5).
   requestStart(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
   // #375 — the message wake: idempotent running intent (see
-  // AgentRuntimeStore.ensureRunning). Returns the durable projection;
-  // undefined = the agent row vanished.
-  requestWake(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  // AgentRuntimeStore.ensureRunning). Returns the durable projection and
+  // whether THIS call wrote the intent (the audit marker); undefined = the
+  // agent row vanished.
+  requestWake(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined>;
   requestStop(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
   requestRecreate(
     agent: Agent,
@@ -692,7 +704,15 @@ export function createAgentRuntime(deps: {
   // intent through these methods; the reconciler's lease lives beside it.
   runtimeStore: Pick<
     AgentRuntimeStore,
-    'get' | 'list' | 'setDesiredState' | 'ensureRunning' | 'requestRecreate' | 'discard' | 'restore'
+    | 'get'
+    | 'list'
+    | 'setDesiredState'
+    | 'ensureRunning'
+    | 'requestRecreate'
+    | 'discard'
+    | 'restore'
+    // #373 — the create step records the composition it composed.
+    | 'setChannelState'
   >;
   // #372 — the loop's wake signal, late-bound in index.ts (the #148
   // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
@@ -846,17 +866,13 @@ export function createAgentRuntime(deps: {
     return true;
   }
 
-  // #373 — the sandbox's composition decides chat capability, not the
-  // current catalog row (a later admin edit must not exec a host binary into
-  // a sandbox that was created without it). One read, only when the
-  // reconciler has no persisted phase yet; the optional `channel` dep is the
-  // same gate #354 used.
-  async function chatCapable(agent: Agent): Promise<boolean> {
-    if (channel === undefined) {
-      return false;
-    }
-    const row = await getHarness(agent.harness);
-    return row !== undefined && isChatCatalogDeclared(row);
+  // #373 — the durable failure code for the detail/read wire. `last_error`
+  // is written only as a fixed code word (#372 `codeOf`/the named bound), so
+  // exposing it as `errorCode` carries no content: no gateway text, no
+  // request target, no secret. null = no row or no recorded failure.
+  async function errorCodeOf(agentId: string): Promise<string | null> {
+    const state = await runtimeStore.get(agentId);
+    return state?.lastError ?? null;
   }
 
   // #372 — the reconciler's lease serializes lifecycle across replicas; no
@@ -1179,6 +1195,21 @@ export function createAgentRuntime(deps: {
       }
     }
     if (specApplied) {
+      // #373 — record what this create ACTUALLY composed, in the runtime
+      // row: `connecting` (the supervision waiting phase) when the chat
+      // channel env/provider was composed, `none` for a terminal-only
+      // sandbox. The reconciler's supervision decides from this record, so a
+      // later admin catalog edit (enabling Chat) can never exec the host into
+      // a sandbox that was created without it — the edit applies to the next
+      // create/recreate. Only a create the gateway ACCEPTED records a
+      // composition (`already_exists` above may be a foreign sandbox). A
+      // failed record fails the step: without it the sandbox is
+      // intentionally unsupervised (a NULL phase never execs).
+      try {
+        await runtimeStore.setChannelState(agent.id, session !== undefined ? 'connecting' : 'none');
+      } catch (err) {
+        throw new AgentRuntimeError('agent_runtime_failed', err);
+      }
       // TOCTOU guard: the env above was composed from the config version
       // read at the top of this function. The re-read below narrows the
       // window; the conditional write (issue #169) closes it — the marker
@@ -1545,18 +1576,15 @@ export function createAgentRuntime(deps: {
   // already-current intent (the store's guard): a burst of messages wakes
   // once. `notify()` is unconditional so a message that lands while the
   // loop is mid-tick still reschedules it.
-  async function requestWake(
-    agent: Agent,
-    actor: LifecycleActor,
-  ): Promise<AgentStatus | undefined> {
-    const state = await runtimeStore.ensureRunning(agent.id, actor, {
+  async function requestWake(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined> {
+    const intent = await runtimeStore.ensureRunning(agent.id, actor, {
       attemptBound: RECONCILE_MAX_ATTEMPTS,
     });
-    if (state === undefined) {
+    if (intent === undefined) {
       return undefined;
     }
     notify();
-    return projectAgentStatus(state);
+    return { status: projectAgentStatus(intent.state), wrote: intent.wrote };
   }
 
   async function requestStop(
@@ -1599,8 +1627,8 @@ export function createAgentRuntime(deps: {
       return state === undefined ? undefined : projectAgentStatus(state);
     },
     lifecycleStates: (agentIds) => runtimeStore.list(agentIds),
-    chatCapable,
     ensureSessionHost,
+    errorCodeOf,
     requestStart,
     requestWake,
     requestStop,

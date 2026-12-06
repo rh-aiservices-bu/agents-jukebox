@@ -51,8 +51,8 @@ interface StepInterval {
 
 /** A fake runtime over the durable rows: `observe` reads a test-set phase
  *  map, the steps record intervals (and may await a gate) without a gateway.
- *  #373 adds `chatCapable`/`ensureSessionHost`: the supervision path must be
- *  provable without a gateway. */
+ *  #373 adds `ensureSessionHost`: the supervision path must be provable
+ *  without a gateway. */
 function makeFakeRuntime(
   phases: Map<string, AgentStatus> = new Map(),
   gate?: Promise<void>,
@@ -88,7 +88,6 @@ function makeFakeRuntime(
       await record(agent, 'recreate');
       return { agent, status: 'starting' };
     },
-    chatCapable: async () => false,
     ensureSessionHost: async (agent: Agent) => {
       ensures.push(agent.id);
       return true;
@@ -375,6 +374,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         desiredState: claim.desiredState,
         generation: claim.generation,
         attempts: claim.attempts,
+        intentVersion: claim.intentVersion,
       };
       expect(await renewLease(pool, agentId, 'holder-b')).toBe(false);
       expect(
@@ -867,6 +867,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         desiredState: claim.desiredState,
         generation: claim.generation,
         attempts: claim.attempts,
+        intentVersion: claim.intentVersion,
       };
       expect(
         await finishClaim(pool, agentId, 'phase-holder', intent, {
@@ -909,6 +910,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         desiredState: claim.desiredState,
         generation: claim.generation,
         attempts: claim.attempts,
+        intentVersion: claim.intentVersion,
       };
       // The user clicks Start while the claim is out: the intent resets the
       // budget and the phase and bumps the generation.
@@ -943,32 +945,138 @@ describeWithDatabase('reconciler (integration, #372)', () => {
     }
   });
 
-  it('#373: an absent channel gets one grace, then exactly one ensure against real rows', async () => {
+  it('#373: the recorded composition decides supervision; NULL and none never exec', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      const actor = { type: 'user' as const, sub: 'alice' };
+      await runtimeStore.setDesiredState(agentId, 'running', actor);
+      const fake = makeFakeRuntime(new Map<string, AgentStatus>([[agentId, 'running']]));
+      const { loop } = makeLoop(pool, fake.runtime, { channelGraceMs: 0, channelRecheckMs: 0 });
+      const dueNow = async (): Promise<void> => {
+        await pool.query(
+          "UPDATE agent_runtime SET next_attempt_at = now() - interval '1 second' WHERE agent_id = $1",
+          [agentId],
+        );
+      };
+
+      // A desired-running row the seed/intent created: NULL phase = no
+      // recorded composition. Observation only, the NULL survives.
+      await loop.tickOnce();
+      let after = await row(pool, agentId);
+      expect(after?.channel_state).toBeNull();
+      expect(fake.ensures).toEqual([]);
+      expect(after?.attempts).toBe(0);
+
+      // A terminal-only create records `none`: never exec either.
+      await runtimeStore.setChannelState(agentId, 'none');
+      await dueNow();
+      await loop.tickOnce();
+      after = await row(pool, agentId);
+      expect(fake.ensures).toEqual([]);
+      expect(after?.channel_state).toBe('none');
+
+      // A chat-composed create records `connecting`: one exec, then the
+      // recheck phase.
+      await runtimeStore.setChannelState(agentId, 'connecting');
+      await dueNow();
+      await loop.tickOnce();
+      after = await row(pool, agentId);
+      expect(fake.ensures).toEqual([agentId]);
+      expect(after?.channel_state).toBe('disconnected');
+      expect(after?.attempts).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('#373: a same-state Start during an in-flight ensure keeps attempts 0, the NULL reset and a fresh due time', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      const actor = { type: 'user' as const, sub: 'alice' };
+      await runtimeStore.setDesiredState(agentId, 'running', actor);
+      // The create recorded a chat composition and the first ensure failed
+      // into the recheck phase with the budget at 0.
+      await runtimeStore.setChannelState(agentId, 'disconnected');
+      const claimed = await claimDueAgents(pool, { holder: 'same-state-holder' });
+      const claim = claimed[0] as ClaimedRuntime;
+      const intent = {
+        desiredState: claim.desiredState,
+        generation: claim.generation,
+        attempts: claim.attempts,
+        intentVersion: claim.intentVersion,
+      };
+
+      // Start on the already-running agent: desired_state stays `running`,
+      // the generation does not move, attempts are already 0 — only
+      // `intent_version`, the reset phase/due time and the budget reset
+      // move. The old three-field guard could not see this.
+      const reset = await runtimeStore.setDesiredState(agentId, 'running', actor);
+      expect(reset?.channelState).toBeNull();
+
+      expect(
+        await finishClaim(pool, agentId, 'same-state-holder', intent, {
+          observedState: 'running',
+          attempts: 'increment',
+          lastError: 'agent_runtime_failed',
+          nextAttemptAt: new Date(Date.now() + 10_000),
+          channelState: 'disconnected',
+        }),
+      ).toBe(true);
+      const after = await row(pool, agentId);
+      // The stale finish (attempt 1, `disconnected`, +10 s) does not undo
+      // the reset: attempts stay 0, the phase stays NULL (unknown
+      // composition — never exec), the code is cleared and the intent's
+      // due-now survives.
+      expect(after?.attempts).toBe(0);
+      expect(after?.channel_state).toBeNull();
+      expect(after?.last_error).toBeNull();
+      expect(new Date(after?.next_attempt_at as string).getTime()).toBeLessThanOrEqual(
+        Date.now() + 1_000,
+      );
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('#373: a finish that has no phase outcome keeps the recorded composition', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
     const agentId = agentIds[0] as string;
     try {
       const runtimeStore = bindAgentRuntimeStore(pool);
       await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
-      const fake = makeFakeRuntime(new Map<string, AgentStatus>([[agentId, 'running']]));
-      fake.runtime.chatCapable = async () => true;
-      const { loop } = makeLoop(pool, fake.runtime, { channelGraceMs: 0, channelRecheckMs: 0 });
-      await loop.tickOnce();
-      let after = await row(pool, agentId);
-      expect(after?.channel_state).toBe('connecting');
-      expect(fake.ensures).toEqual([]);
-      expect(after?.attempts).toBe(0);
-
-      // Grace elapsed: one exec, the phase records the pending recheck.
-      await pool.query(
-        "UPDATE agent_runtime SET next_attempt_at = now() - interval '1 second' WHERE agent_id = $1",
-        [agentId],
-      );
-      await loop.tickOnce();
-      after = await row(pool, agentId);
-      expect(fake.ensures).toEqual([agentId]);
-      expect(after?.channel_state).toBe('disconnected');
-      expect(after?.attempts).toBe(1);
+      await runtimeStore.setChannelState(agentId, 'connecting');
+      const claimed = await claimDueAgents(pool, { holder: 'keep-phase-holder' });
+      const claim = claimed[0] as ClaimedRuntime;
+      expect(
+        await finishClaim(
+          pool,
+          agentId,
+          'keep-phase-holder',
+          {
+            desiredState: claim.desiredState,
+            generation: claim.generation,
+            attempts: claim.attempts,
+            intentVersion: claim.intentVersion,
+          },
+          {
+            observedState: 'starting',
+            attempts: 'reset',
+            lastError: null,
+            nextAttemptAt: new Date(Date.now() + 2_000),
+            channelState: undefined,
+          },
+        ),
+      ).toBe(true);
+      // A lifecycle step (a start on a stopped sandbox) does not clobber the
+      // composition the create recorded.
+      expect((await row(pool, agentId))?.channel_state).toBe('connecting');
     } finally {
       await s.drop();
     }

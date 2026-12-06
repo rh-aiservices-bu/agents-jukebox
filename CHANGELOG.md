@@ -39,22 +39,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   projects `error` (#373's `session_channel_unavailable`), so a display
   error never releases a physical slot.
 - feat(lifecycle): supervised session-host start (#373, M26) — the session
-  host now starts from the reconciler instead of the create path: a
-  converged agent whose sandbox is observed ready, whose harness is
-  chat-declared and whose channel has been absent past a 20 s grace gets one
-  bounded 5 s `has-session || new-session` exec, rechecked every 10 s. A
-  connected channel is proof and executes nothing, so a console restart or a
-  network blip is absorbed by the grace (the host reconnects with its own
-  ≤15 s backoff) and a healthy sandbox is never touched. Ensures share the
+  host now starts from the reconciler instead of the create path: the
+  create/recreate step records the composition it actually composed in
+  `agent_runtime.channel_state` (`connecting` for a chat-composed sandbox,
+  `none` for a terminal-only one) and supervision decides from that record,
+  never from the live catalog row — an admin enabling Chat later applies to
+  the next create/recreate. A recorded chat composition whose channel is
+  absent gets one bounded 5 s `has-session || new-session` exec, rechecked
+  every 10 s (a previously connected channel that dropped first gets a 20 s
+  grace for the host's own ≤15 s reconnect backoff). A connected channel is
+  proof and executes nothing: the pre-exec check is re-sampled after the
+  lease renewal, so a hello landing during that await skips the exec and its
+  attempt charge, and a healthy sandbox is never touched. Ensures share the
   lifecycle 8-attempt budget: at the bound the server-side
   `last_error = session_channel_unavailable` makes the agent project `error`
-  until the next lifecycle intent re-arms supervision, while observation-only
-  rechecks let a late-connecting host heal. A terminal-only agent is
-  evaluated once (`channel_state = 'none'`) and never executed, and a slow
-  cold pull burns no attempt because the loop's observation is the only
-  readiness signal — the old 30 s poll and its stranded host are gone. The
-  durable phase lives in `agent_runtime.channel_state` (reserved by #372; no
-  migration), so a restarted or second replica resumes the same schedule.
+  and surfaces as the `errorCode` on the agent read wire (codes only), where
+  the UI shows the "try Recreate" remedy, while observation-only rechecks
+  let a late-connecting host heal. A NULL phase (an intent reset, a seeded
+  legacy row, a restore) or an unknown value records no composition and is
+  never executed — an intent reset invents no capability; the next
+  create/recreate re-arms supervision. A slow cold pull burns no attempt
+  because the loop's observation is the only readiness signal — the old
+  30 s poll and its stranded host are gone. `channel_state` stays the
+  durable phase (reserved by #372); migration 027 adds the per-row
+  `intent_version` marker, so a stale finish can no longer undo a same-state
+  Start's budget/phase/due reset.
 
 - feat(chat): wake a stopped agent from a message or by opening its chat
   (#375, M26) — a message to an agent whose durable projection is `off`,

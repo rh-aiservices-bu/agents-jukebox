@@ -1038,6 +1038,9 @@ export function createFakeAgentRuntime(opts?: {
   // projected status, or a thrown AgentRuntimeError.
   requestWakeUndefined?: boolean;
   wakeStatus?: AgentStatus;
+  /** #375 — the store's write outcome: false models the burst guard's no-op
+   *  (the intent was already current), so the route must not mark `woke`. */
+  wakeWrote?: boolean;
   wakeThrows?: AgentRuntimeErrorCode;
   // #372 — the fake's `observe` answer (the reconciler's read).
   observeStatus?: AgentStatus;
@@ -1065,6 +1068,7 @@ export function createFakeAgentRuntime(opts?: {
       | 'observe'
       | 'projectionOf'
       | 'lifecycleStates'
+      | 'errorCodeOf'
       | 'requestStart'
       | 'requestWake'
       | 'requestStop'
@@ -1095,6 +1099,7 @@ export function createFakeAgentRuntime(opts?: {
       | 'observe'
       | 'projectionOf'
       | 'lifecycleStates'
+      | 'errorCodeOf'
       | 'requestStart'
       | 'requestWake'
       | 'requestStop'
@@ -1164,6 +1169,10 @@ export function createFakeAgentRuntime(opts?: {
       }
       return projectAgentStatus(stateFor(agentId));
     },
+    async errorCodeOf(agentId) {
+      calls.push({ op: 'errorCodeOf', agentId });
+      return stateFor(agentId).lastError;
+    },
     async lifecycleStates(agentIds) {
       calls.push({ op: 'lifecycleStates' });
       if (opts?.lifecycleStatesThrows) {
@@ -1190,7 +1199,7 @@ export function createFakeAgentRuntime(opts?: {
       if (opts?.requestWakeUndefined) {
         return undefined;
       }
-      return opts?.wakeStatus ?? 'starting';
+      return { status: opts?.wakeStatus ?? 'starting', wrote: opts?.wakeWrote ?? true };
     },
     async requestStop(agent) {
       calls.push({ op: 'requestStop', agentId: agent.id });
@@ -1256,9 +1265,6 @@ export function createFakeAgentRuntime(opts?: {
     },
     // #373 — the reconciler's supervision methods. Routes never call them;
     // the fake only has to satisfy the type contract.
-    async chatCapable() {
-      return false;
-    },
     async ensureSessionHost() {
       return true;
     },

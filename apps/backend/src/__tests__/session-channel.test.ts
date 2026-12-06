@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 import {
+  type Agent,
+  type AgentStatus,
   SESSION_CLOSE_FRAME_TOO_LARGE,
   SESSION_CLOSE_PROTOCOL,
   SESSION_CLOSE_RATE_LIMIT,
@@ -28,13 +30,17 @@ import {
 } from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
+import { createSessionBus } from '../sessions/bus.js';
 import {
   type ChannelKeyStore,
   type ChannelLog,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
+  type SessionOutboxStore,
   type SessionStore,
 } from '../sessions/index.js';
+import { createChannelRegistry } from '../sessions/registry.js';
+import { createSessionService } from '../sessions/service.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from '../upgrade.js';
 import {
   createFakeAgentRuntime,
@@ -44,7 +50,8 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_PUBLIC_URL } from './helpers/auth.js';
-import { permissionsStub } from './helpers/sessions.js';
+import { deferred } from './helpers/deferred.js';
+import { createMemorySessions, permissionsStub } from './helpers/sessions.js';
 
 const SECRET = 'channel-secret-9f8e7d6c5b4a';
 
@@ -911,5 +918,223 @@ describe('session presence tier (#361, M24 24.3)', () => {
     expect(cleared).toEqual([]);
     second.close();
     await vi.waitFor(() => expect(cleared).toEqual([fixture?.agentA.agent.id]));
+  });
+});
+
+// #375 acceptance round 2 — the replay/live handoff. A prompt A committed
+// while the agent was stopped is pending when the socket registers; the
+// hello replay is held while a second prompt B commits. B must not be sent
+// directly (the host would run it before A): it stays in the outbox and the
+// drain delivers A then B, once each.
+describe('session channel — replay/live ordering (#375)', () => {
+  interface OrderingFixture {
+    app: FastifyInstance;
+    service: ReturnType<typeof createSessionService>;
+    memory: ReturnType<typeof createMemorySessions>;
+    agent: Agent;
+    agentId: string;
+    sessionId: string;
+    url: string;
+    registry: ReturnType<typeof createChannelRegistry>;
+    /** Resolves when the hello's first outbox read starts (and is held). */
+    firstRead: Promise<void>;
+    release(): void;
+    setProjection(status: AgentStatus): void;
+    message(text: string): ReturnType<ReturnType<typeof createSessionService>['message']>;
+  }
+
+  const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+  const SESSION_ID = '11111111-1111-4111-8111-111111111111';
+
+  async function createOrderingFixture(): Promise<OrderingFixture> {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    let clock = Date.parse('2026-12-04T00:00:00.000Z');
+    const memory = createMemorySessions({ now: () => (clock += 1000) });
+    await memory.api.create(
+      { id: SESSION_ID, agentId: AGENT_ID, createdBy: 'owner-sub' },
+      {
+        agentId: AGENT_ID,
+        sessionId: SESSION_ID,
+        kind: 'session_new',
+        payload: { kind: 'session_new', sessionId: SESSION_ID },
+        createdBy: 'owner-sub',
+      },
+    );
+    // The session's own create command is delivered; this fixture tests
+    // prompts only.
+    for (const row of memory.outbox) {
+      memory.markDelivered(AGENT_ID, row.id);
+    }
+
+    let projection: AgentStatus = 'off';
+    const firstReadStarted = deferred<void>();
+    const gate = deferred<void>();
+    let reads = 0;
+    const outboxStore: SessionOutboxStore = {
+      async listUndelivered(agentId, limit) {
+        // Snapshot BEFORE the gate: the prompt committed while it is held is
+        // not in this pass and must arrive through the drain's retry.
+        const rows = memory.listUndelivered(agentId).slice(0, limit);
+        reads += 1;
+        if (reads === 1) {
+          firstReadStarted.resolve();
+          await gate.promise;
+        }
+        return rows;
+      },
+      async markDelivered(agentId, id) {
+        return memory.markDelivered(agentId, id);
+      },
+    };
+
+    const registry = createChannelRegistry();
+    const service = createSessionService({
+      stores: memory.api,
+      bus: createSessionBus(),
+      channels: registry,
+      projectionOf: async () => projection,
+      wakeAgent: async () => ({ status: 'starting', wrote: true }),
+      wakeTimeoutMs: 60_000,
+      log: { warn() {} },
+    });
+
+    const deps: SessionChannelDeps = {
+      store,
+      keyStore: {
+        async get(agentId: string): Promise<ChannelKeyRow | undefined> {
+          if (agentId !== AGENT_ID) return undefined;
+          return {
+            agentId,
+            keySha256: sha256(SECRET),
+            generation: 1,
+            createdAt: '2026-12-04T00:00:00.000Z',
+            updatedAt: '2026-12-04T00:00:00.000Z',
+          };
+        },
+        async upsert(): Promise<ChannelKeyRow> {
+          throw new Error('not used by the endpoint');
+        },
+      },
+      sessionStore: memory.sessionStore,
+      eventStore: memory.eventStore,
+      outboxStore,
+      frameRate: 1000,
+      permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
+      upgradeRoutes: [] as UpgradeRoute[],
+      log: { info() {}, warn() {}, error() {} } satisfies ChannelLog,
+      registry,
+    };
+
+    const app = Fastify();
+    registerSessionChannelRoutes(deps);
+    installUpgradeDispatcher(app, deps.upgradeRoutes, { allowedOrigin: TEST_PUBLIC_URL });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+    return {
+      app,
+      service,
+      memory,
+      agent: agentA,
+      agentId: agentA.id,
+      sessionId: SESSION_ID,
+      url: `ws://127.0.0.1:${port}/agent-channel/${AGENT_ID}`,
+      registry,
+      firstRead: firstReadStarted.promise,
+      release: () => gate.resolve(),
+      setProjection(status) {
+        projection = status;
+      },
+      message: (text) =>
+        service.message({
+          agent: agentA,
+          sessionId: SESSION_ID,
+          text,
+          author: { sub: 'owner-sub', name: 'owner' },
+          caller: { sub: 'owner-sub', groups: [], admin: false },
+        }),
+    };
+  }
+
+  const commandsOf = (messages: Array<Record<string, unknown>>) =>
+    messages.filter((message) => message.type === 'command');
+
+  it('delivers A then B exactly once when B commits during the hello replay', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // A: committed while stopped — a durable outbox row, no channel.
+      const a = await f.message('one');
+      expect(a.ok).toBe(true);
+      expect(f.registry.has(f.agentId)).toBe(false);
+
+      socket.send(hello(f.agentId));
+      await f.firstRead; // registered, first backlog read held
+      expect(f.registry.has(f.agentId)).toBe(true);
+
+      // B: commits in the replay window. The flush path must queue it (the
+      // channel is not ready) instead of sending it ahead of A.
+      f.setProjection('starting');
+      const b = await f.message('two');
+      expect(b.ok).toBe(true);
+      expect(commandsOf(messages)).toEqual([]);
+
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(2));
+      const commands = commandsOf(messages);
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      expect(commands.map((command) => command.id)).toEqual([prompts[0]?.id, prompts[1]?.id]);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual(['one', 'two']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(2);
+
+      for (const command of commands) {
+        socket.send(JSON.stringify({ type: 'command_ack', id: command.id }));
+      }
+      await vi.waitFor(() => expect(prompts.every((row) => row.deliveredAt !== null)).toBe(true));
+      // The prompt rows committed before their first send and the ack is
+      // agent-scoped: the same one-shot flip the host retries against.
+      expect(f.memory.markDelivered(f.agentId, prompts[0]?.id ?? '')).toBe(false);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('keeps a burst committed during the replay in commit order', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      expect((await f.message('one')).ok).toBe(true);
+      socket.send(hello(f.agentId));
+      await f.firstRead;
+      f.setProjection('starting');
+      for (const text of ['two', 'three']) {
+        expect((await f.message(text)).ok).toBe(true);
+      }
+      expect(commandsOf(messages)).toEqual([]);
+
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(3));
+      const commands = commandsOf(messages);
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      expect(commands.map((command) => command.id)).toEqual(prompts.map((row) => row.id));
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual(['one', 'two', 'three']);
+      // Exactly once each: the retry pass re-listed the unacked rows and
+      // skipped every id it had already sent.
+      expect(new Set(commands.map((command) => command.id)).size).toBe(3);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
   });
 });

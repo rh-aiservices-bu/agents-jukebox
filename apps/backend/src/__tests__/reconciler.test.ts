@@ -112,6 +112,8 @@ interface Row {
   attempts: number;
   lastError: string | null;
   channelState: string | null;
+  /** The migration-027 intent marker: only intent writes bump it. */
+  intentVersion: number;
   nextAt: number;
   holder: string | null;
   leaseExpiresAt: number | null;
@@ -123,7 +125,6 @@ interface Harness {
   rows: Map<string, Row>;
   stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }>;
   ensureCalls: string[];
-  chatCapableCalls: number;
   observeCalls: string[];
   logs: string[];
   seedCalls: Array<ReadonlyArray<{ agentId: string; observedState: AgentStatus }>>;
@@ -133,7 +134,7 @@ interface Harness {
     outcome: {
       attempts: string;
       lastError: string | null;
-      channelState: string | null;
+      channelState: string | null | undefined;
       nextAttemptAt: Date;
     };
   }>;
@@ -143,14 +144,16 @@ interface Harness {
   control: {
     renewResult: (() => boolean) | undefined;
     renewError: { onCall: number; error: unknown } | undefined;
+    /** Runs inside a renew (after the fencing check) — the "host connects
+     *  during the renewal await" interleaving. */
+    onRenew: ((call: number) => void) | undefined;
     failObserve: boolean;
     failSeedSweep: boolean;
     getAgentError: unknown;
     stepError: unknown;
     stepGate: Deferred | undefined;
+    ensureGate: Deferred | undefined;
     afterClaim: (() => void) | undefined;
-    chatCapable: boolean;
-    chatCapableError: unknown;
     ensureResult: 'ok' | 'failed' | 'absent';
     ensureError: unknown;
   };
@@ -187,19 +190,18 @@ function makeHarness(opts?: {
   const events: string[] = [];
   const connected = new Set<string>();
   let renewCalls = 0;
-  let chatCapableCalls = 0;
   const seedState = { marked: false };
   const control: Harness['control'] = {
     renewResult: undefined,
     renewError: undefined,
+    onRenew: undefined,
     failObserve: false,
     failSeedSweep: opts?.seedStatusMapThrows ?? false,
     getAgentError: opts?.getAgentError,
     stepError: opts?.stepError,
     stepGate: undefined,
+    ensureGate: undefined,
     afterClaim: undefined,
-    chatCapable: false,
-    chatCapableError: undefined,
     ensureResult: 'ok',
     ensureError: undefined,
   };
@@ -237,6 +239,7 @@ function makeHarness(opts?: {
           attempts: 0,
           lastError: null,
           channelState: null,
+          intentVersion: 0,
           nextAt: Date.now() - 1,
           holder: null,
           leaseExpiresAt: null,
@@ -309,15 +312,12 @@ function makeHarness(opts?: {
       }
       return { agent, status: 'starting' as const };
     }),
-    chatCapable: vi.fn(async () => {
-      chatCapableCalls += 1;
-      if (control.chatCapableError !== undefined) {
-        throw control.chatCapableError;
-      }
-      return control.chatCapable;
-    }),
     ensureSessionHost: vi.fn(async (agent: Agent) => {
       ensureCalls.push(agent.id);
+      events.push('ensure');
+      if (control.ensureGate !== undefined) {
+        await control.ensureGate.promise;
+      }
       if (control.ensureResult === 'absent') {
         return false;
       }
@@ -356,6 +356,7 @@ function makeHarness(opts?: {
           attempts: row.attempts,
           lastError: row.lastError,
           channelState: row.channelState,
+          intentVersion: row.intentVersion,
         });
       }
       control.afterClaim?.();
@@ -379,6 +380,7 @@ function makeHarness(opts?: {
       const expiresAt = Date.now() + (ttlMs ?? RECONCILE_LEASE_TTL_MS);
       row.leaseExpiresAt = expiresAt;
       row.nextAt = Math.min(row.nextAt, expiresAt);
+      control.onRenew?.(renewCalls);
       return true;
     }) as LeaseFns['renew'],
     finish: (async (_db, agentId, holder, intent, outcome) => {
@@ -392,11 +394,13 @@ function makeHarness(opts?: {
       // The production merge (lease.ts finishClaim): only an unchanged
       // intent takes the outcome's budget/code/next due time; the applied
       // generation names the step's own generation and is recorded
-      // monotonically even when the intent moved.
+      // monotonically even when the intent moved. `channelState: undefined`
+      // keeps the stored phase (the create's composition record).
       const intentUnchanged =
         row.desired === intent.desiredState &&
         row.generation === intent.generation &&
-        row.attempts === intent.attempts;
+        row.attempts === intent.attempts &&
+        row.intentVersion === intent.intentVersion;
       if (outcome.appliedGeneration !== undefined && outcome.appliedGeneration !== null) {
         row.applied =
           row.applied === null
@@ -410,7 +414,9 @@ function makeHarness(opts?: {
           row.attempts += 1;
         }
         row.lastError = outcome.lastError;
-        row.channelState = outcome.channelState;
+        if (outcome.channelState !== undefined) {
+          row.channelState = outcome.channelState;
+        }
         row.nextAt = outcome.nextAttemptAt.getTime();
       }
       finishCalls.push({ agentId, intent, outcome });
@@ -449,9 +455,6 @@ function makeHarness(opts?: {
     rows,
     stepCalls,
     ensureCalls,
-    get chatCapableCalls() {
-      return chatCapableCalls;
-    },
     observeCalls,
     logs,
     seedCalls,
@@ -477,6 +480,7 @@ function makeHarness(opts?: {
       row.attempts = 0;
       row.lastError = null;
       row.channelState = null;
+      row.intentVersion += 1;
       row.nextAt = Date.now() - 1;
     },
     due(agentId) {
@@ -492,6 +496,9 @@ function makeHarness(opts?: {
         row.attempts = 0;
         row.lastError = null;
         row.channelState = null;
+        // Every intent write bumps the migration-027 marker, even when
+        // desired/generation/attempts do not move (the same-state Start).
+        row.intentVersion += 1;
         row.nextAt = Date.now() - 1;
       }
     },
@@ -546,6 +553,7 @@ function addRow(
     attempts: 0,
     lastError: null,
     channelState: null,
+    intentVersion: 0,
     nextAt: Date.now() - 1,
     holder: null,
     leaseExpiresAt: null,
@@ -630,76 +638,57 @@ describe('selectAction (the decision table)', () => {
 
 describe('selectSessionHostAction (the supervision table)', () => {
   it('a live channel is proof regardless of the persisted phase', () => {
-    for (const channelState of [null, 'none', 'connected', 'connecting', 'unavailable', 'x']) {
-      expect(
-        selectSessionHostAction({ channelConnected: true, chatCapable: false, channelState }),
-      ).toBe('converged');
+    for (const channelState of [
+      null,
+      'none',
+      'connected',
+      'connecting',
+      'disconnected',
+      'unavailable',
+      'weird',
+    ]) {
+      expect(selectSessionHostAction({ channelConnected: true, channelState })).toBe('converged');
     }
   });
 
-  it('maps every persisted phase to its action', () => {
-    expect(
-      selectSessionHostAction({ channelConnected: false, chatCapable: true, channelState: null }),
-    ).toBe('grace');
-    expect(
-      selectSessionHostAction({ channelConnected: false, chatCapable: false, channelState: null }),
-    ).toBe('unsupervised');
-    expect(
-      selectSessionHostAction({
-        channelConnected: false,
-        chatCapable: false,
-        channelState: 'none',
-      }),
-    ).toBe('unsupervised');
-    expect(
-      selectSessionHostAction({
-        channelConnected: false,
-        chatCapable: false,
-        channelState: 'connected',
-      }),
-    ).toBe('grace');
-    expect(
-      selectSessionHostAction({
-        channelConnected: false,
-        chatCapable: false,
-        channelState: 'connecting',
-      }),
-    ).toBe('ensure');
-    expect(
-      selectSessionHostAction({
-        channelConnected: false,
-        chatCapable: false,
-        channelState: 'disconnected',
-      }),
-    ).toBe('ensure');
-    expect(
-      selectSessionHostAction({
-        channelConnected: false,
-        chatCapable: false,
-        channelState: 'unavailable',
-      }),
-    ).toBe('exhausted');
+  it('maps the recorded composition/phase to its action', () => {
+    expect(selectSessionHostAction({ channelConnected: false, channelState: 'none' })).toBe(
+      'unsupervised',
+    );
+    expect(selectSessionHostAction({ channelConnected: false, channelState: 'connected' })).toBe(
+      'grace',
+    );
+    expect(selectSessionHostAction({ channelConnected: false, channelState: 'connecting' })).toBe(
+      'ensure',
+    );
+    expect(selectSessionHostAction({ channelConnected: false, channelState: 'disconnected' })).toBe(
+      'ensure',
+    );
+    expect(selectSessionHostAction({ channelConnected: false, channelState: 'unavailable' })).toBe(
+      'exhausted',
+    );
   });
 
-  it('an unknown phase degrades to one ensure, never to an endless wait', () => {
-    expect(
-      selectSessionHostAction({
-        channelConnected: false,
-        chatCapable: false,
-        channelState: 'weird',
-      }),
-    ).toBe('ensure');
+  it('a NULL or unknown phase never execs: no composition was recorded', () => {
+    expect(selectSessionHostAction({ channelConnected: false, channelState: null })).toBe(
+      'unknown',
+    );
+    expect(selectSessionHostAction({ channelConnected: false, channelState: 'weird' })).toBe(
+      'unknown',
+    );
   });
 });
 
 describe('session host supervision (#373)', () => {
   const A = 'a0000000-0000-4000-8000-000000000001';
 
-  const runningHarness = (opts?: { chatCapable?: boolean }) => {
+  /** A converged, observed-ready row. `phase` is the composition the create
+   *  recorded (`connecting` for a chat-composed sandbox, `none` for a
+   *  terminal one, NULL for a row whose composition is unknown). */
+  const runningHarness = (phase: string | null = 'connecting') => {
     const harness = makeHarness({ agentIds: [A] });
-    addRow(harness, A, { desired: 'running', observed: 'running' });
+    addRow(harness, A, { desired: 'running', observed: 'running', channelState: phase });
     harness.setPhase(A, 'ready');
-    harness.control.chatCapable = opts?.chatCapable ?? true;
     return harness;
   };
 
@@ -709,54 +698,48 @@ describe('session host supervision (#373)', () => {
     expect(delta).toBeLessThanOrEqual(expected + 250);
   };
 
-  it('grace → exactly one ensure → connected resets and execs nothing', async () => {
-    const harness = runningHarness();
+  it('a recorded chat composition gets one ensure, then the recheck; a connect resets', async () => {
+    const harness = runningHarness('connecting');
     await harness.loop.tickOnce();
-    // Absence inside the grace: no exec, attempts untouched, scheduled for
-    // the grace in `next_attempt_at`.
-    expect(harness.ensureCalls).toEqual([]);
-    expect(harness.rows.get(A)?.channelState).toBe('connecting');
-    expect(harness.rows.get(A)?.attempts).toBe(0);
-    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
-
-    // Grace elapsed: one ensure, the phase moves to 'disconnected', the
-    // retry is spaced by the recheck.
-    harness.due(A);
-    await harness.loop.tickOnce();
+    // The create recorded the composition: the first ready observation runs
+    // the single ensure and moves to the recheck phase.
     expect(harness.ensureCalls).toEqual([A]);
     expect(harness.rows.get(A)?.channelState).toBe('disconnected');
     expect(harness.rows.get(A)?.attempts).toBe(1);
     dueIn(harness.rows.get(A), RECONCILE_CHANNEL_RECHECK_MS);
 
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A, A]);
+    expect(harness.rows.get(A)?.attempts).toBe(2);
+
     // The channel connects: the next observation resets the budget and
-    // issues no second exec.
+    // issues no further exec.
     harness.setChannel(A, true);
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.rows.get(A)?.channelState).toBe('connected');
     expect(harness.rows.get(A)?.attempts).toBe(0);
-    expect(harness.ensureCalls).toHaveLength(1);
+    expect(harness.ensureCalls).toHaveLength(2);
     expect(harness.stepCalls).toEqual([]);
   });
 
-  it('a connected channel is proof: no catalog read, no ensure', async () => {
-    const harness = runningHarness({ chatCapable: true });
+  it('a connected channel is proof: no exec, even with an unknown phase', async () => {
+    const harness = runningHarness(null);
     harness.setChannel(A, true);
     await harness.loop.tickOnce();
-    expect(harness.chatCapableCalls).toBe(0);
     expect(harness.ensureCalls).toEqual([]);
     expect(harness.rows.get(A)?.channelState).toBe('connected');
     expect(harness.rows.get(A)?.attempts).toBe(0);
   });
 
   it('a prior connect whose channel dropped enters the grace before one ensure', async () => {
-    const harness = runningHarness();
-    harness.setChannelState(A, 'connected');
+    const harness = runningHarness('connected');
     await harness.loop.tickOnce();
     // The console-restart case: the host is reconnecting on its own.
     expect(harness.ensureCalls).toEqual([]);
-    expect(harness.chatCapableCalls).toBe(0);
     expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
 
     // It reconnects inside the grace: no exec ever happened.
     harness.setChannel(A, true);
@@ -767,8 +750,57 @@ describe('session host supervision (#373)', () => {
     expect(harness.ensureCalls).toEqual([]);
   });
 
-  it('the bound names the state, stops execs, and a new intent recovers', async () => {
-    const harness = runningHarness();
+  it('a terminal-only composition is never exec’d, whatever the live catalog says', async () => {
+    // `'none'` is what the create recorded for a terminal-only sandbox. The
+    // loop has no catalog input at all: an admin enabling Chat later cannot
+    // change this row — it applies to the next create/recreate.
+    const harness = runningHarness('none');
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('none');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.ensureCalls).toEqual([]);
+    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
+
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('none');
+  });
+
+  it('a NULL phase observes only, keeps NULL and burns nothing (an intent reset invents no capability)', async () => {
+    const harness = runningHarness(null);
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'running',
+      attempts: 2,
+      lastError: 'agent_runtime_failed',
+      channelState: null,
+    });
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    // The reset is kept: no `none` is invented for a composition the row
+    // never proved, and no attempt is charged.
+    expect(harness.rows.get(A)?.channelState).toBeNull();
+    expect(harness.rows.get(A)?.attempts).toBe(2);
+    expect(harness.rows.get(A)?.lastError).toBe('agent_runtime_failed');
+    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
+
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBeNull();
+  });
+
+  it('an unknown phase observes only, never execs', async () => {
+    const harness = runningHarness('weird');
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('weird');
+    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
+  });
+
+  it('the bound names the state, stops execs; a new create/recreate re-arms supervision', async () => {
+    const harness = runningHarness('disconnected');
     addRow(harness, A, {
       desired: 'running',
       observed: 'running',
@@ -790,71 +822,85 @@ describe('session host supervision (#373)', () => {
     expect(harness.rows.get(A)?.channelState).toBe('unavailable');
     expect(harness.projectionOf(A)).toBe('error');
 
-    // A new start intent re-arms supervision: the grace, then a fresh ensure.
+    // A new Start intent resets the budget AND clears the phase: the cleared
+    // phase is "unknown composition", so it observes only — supervision is
+    // re-armed by the next create/recreate, not by the intent.
     harness.setDesiredState(A, 'running');
     await harness.loop.tickOnce();
-    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.channelState).toBeNull();
     expect(harness.rows.get(A)?.attempts).toBe(0);
     expect(harness.ensureCalls).toHaveLength(1);
+
+    // The create/recreate records the composition it composed.
+    harness.setChannelState(A, 'connecting');
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toHaveLength(2);
     expect(harness.rows.get(A)?.attempts).toBe(1);
   });
 
-  it('a terminal-only sandbox is evaluated once, then never exec’d', async () => {
-    const harness = runningHarness({ chatCapable: false });
-    await harness.loop.tickOnce();
-    expect(harness.rows.get(A)?.channelState).toBe('none');
-    expect(harness.rows.get(A)?.attempts).toBe(0);
-    expect(harness.ensureCalls).toEqual([]);
-
-    harness.due(A);
-    await harness.loop.tickOnce();
-    expect(harness.chatCapableCalls).toBe(1);
-    expect(harness.ensureCalls).toEqual([]);
-    expect(harness.rows.get(A)?.channelState).toBe('none');
-  });
-
-  it('an unknown phase degrades to one ensure', async () => {
-    const harness = runningHarness();
-    harness.setChannelState(A, 'weird');
-    await harness.loop.tickOnce();
-    expect(harness.ensureCalls).toEqual([A]);
-    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
-  });
-
   it('a slow provisioning sandbox burns no attempt and triggers no exec', async () => {
     const harness = makeHarness({ agentIds: [A] });
-    addRow(harness, A, { desired: 'running', observed: 'starting' });
+    // The create recorded the composition while the sandbox was still
+    // provisioning: transitional observations must preserve it.
+    addRow(harness, A, { desired: 'running', observed: 'starting', channelState: 'connecting' });
     harness.setPhase(A, 'starting');
-    harness.control.chatCapable = true;
     // As many ticks as a 85 s cold pull wants: every one is `pending`.
     for (let i = 0; i < 3; i += 1) {
       harness.due(A);
       await harness.loop.tickOnce();
       expect(harness.rows.get(A)?.observed).toBe('starting');
       expect(harness.rows.get(A)?.attempts).toBe(0);
+      expect(harness.rows.get(A)?.channelState).toBe('connecting');
       expect(harness.ensureCalls).toEqual([]);
       dueIn(harness.rows.get(A), RECONCILE_PENDING_INTERVAL_MS);
     }
-    // Ready now: the grace starts, still no exec and no attempt.
+    // Ready now: the recorded composition earns its one ensure.
     harness.setPhase(A, 'ready');
-    harness.due(A);
-    await harness.loop.tickOnce();
-    expect(harness.rows.get(A)?.channelState).toBe('connecting');
-    expect(harness.rows.get(A)?.attempts).toBe(0);
-    expect(harness.ensureCalls).toEqual([]);
-    // Grace elapsed: the first and only ensure.
     harness.due(A);
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toEqual([A]);
     expect(harness.rows.get(A)?.attempts).toBe(1);
   });
 
+  it('the host connects during the lease-renew await: no exec, no attempt charge', async () => {
+    const harness = runningHarness('disconnected');
+    // Renewal #1 is the claim pickup; renewal #2 is the pre-exec fencing
+    // renew. The hello lands while that await is in flight.
+    harness.control.onRenew = (call) => {
+      if (call === 2) {
+        harness.setChannel(A, true);
+      }
+    };
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.lastError).toBeNull();
+    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
+  });
+
+  it('a same-state Start during an in-flight ensure keeps its reset (attempts 0, NULL phase, fresh due)', async () => {
+    const harness = runningHarness('disconnected');
+    harness.control.ensureGate = deferred();
+    const pending = harness.loop.tickOnce();
+    await vi.waitFor(() => expect(harness.ensureCalls).toEqual([A]));
+    // Start on an already-running agent: desired_state stays `running`, the
+    // generation does not move and attempts are already 0 — only the intent
+    // marker and the reset phase/due time change.
+    harness.setDesiredState(A, 'running');
+    harness.control.ensureGate.resolve();
+    await pending;
+    const row = harness.rows.get(A);
+    // The stale finish (attempt 1, `disconnected`, +10 s) must not undo the
+    // reset.
+    expect(row).toMatchObject({ attempts: 0, channelState: null, lastError: null });
+    expect((row?.nextAt ?? Number.POSITIVE_INFINITY) - Date.now()).toBeLessThanOrEqual(0);
+    expect(harness.projectionOf(A)).toBe('running');
+  });
+
   it('a sandbox gone during the ensure burns nothing and returns to the lifecycle step', async () => {
-    const harness = runningHarness();
-    harness.setChannelState(A, 'disconnected');
+    const harness = runningHarness('disconnected');
     harness.control.ensureResult = 'absent';
     await harness.loop.tickOnce();
     expect(harness.ensureCalls).toEqual([A]);
@@ -866,8 +912,7 @@ describe('session host supervision (#373)', () => {
   });
 
   it('an exec failure is recorded as a code, never as text', async () => {
-    const harness = runningHarness();
-    harness.setChannelState(A, 'disconnected');
+    const harness = runningHarness('disconnected');
     harness.control.ensureResult = 'failed';
     harness.control.ensureError = new AgentRuntimeError('agent_runtime_failed');
     await harness.loop.tickOnce();
@@ -881,26 +926,14 @@ describe('session host supervision (#373)', () => {
     expect(line).not.toContain('the agent runtime operation failed');
   });
 
-  it('a chat capability read failure burns nothing and keeps the phase', async () => {
-    const harness = runningHarness();
-    harness.control.chatCapableError = new Error('db down');
-    await harness.loop.tickOnce();
-    expect(harness.chatCapableCalls).toBe(1);
-    expect(harness.ensureCalls).toEqual([]);
-    expect(harness.rows.get(A)?.attempts).toBe(0);
-    expect(harness.rows.get(A)?.channelState).toBeNull();
-    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_RETRY_MS);
-    expect(harness.logs.some((line) => line.includes('chat capability read failed'))).toBe(true);
-  });
-
   it('lifecycle steps still win: stop and recreate never reach supervision', async () => {
     const stopping = makeHarness({ agentIds: [A] });
-    addRow(stopping, A, { desired: 'stopped', observed: 'running' });
+    addRow(stopping, A, { desired: 'stopped', observed: 'running', channelState: 'connected' });
     stopping.setPhase(A, 'ready');
-    stopping.control.chatCapable = true;
     await stopping.loop.tickOnce();
     expect(stopping.stepCalls).toEqual([{ op: 'stop', agentId: A }]);
     expect(stopping.ensureCalls).toEqual([]);
+    // A stop has no channel to keep: the phase is cleared.
     expect(stopping.rows.get(A)?.channelState).toBeNull();
 
     const recreating = makeHarness({ agents: [makeAgent({ id: A, generation: 2 })] });
@@ -909,12 +942,15 @@ describe('session host supervision (#373)', () => {
       observed: 'running',
       applied: 1,
       generation: 2,
+      channelState: 'connected',
     });
     recreating.setPhase(A, 'ready');
-    recreating.control.chatCapable = true;
     await recreating.loop.tickOnce();
     expect(recreating.stepCalls).toEqual([{ op: 'recreate', agentId: A }]);
     expect(recreating.ensureCalls).toEqual([]);
+    // The step does not clobber the composition record; the create inside
+    // the real step writes the new one.
+    expect(recreating.rows.get(A)?.channelState).toBe('connected');
   });
 
   it('the projection: attempts 8 is error; the same code alone is not', () => {

@@ -21,7 +21,7 @@ export interface ReconcilerDeps {
   runtimeStore: AgentRuntimeStore;
   runtime: Pick<
     AgentRuntime,
-    'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'chatCapable' | 'ensureSessionHost'
+    'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'ensureSessionHost'
   >;
   channels: Pick<ChannelRegistry, 'connectedSince'>;
   log: ReconcileLogger;

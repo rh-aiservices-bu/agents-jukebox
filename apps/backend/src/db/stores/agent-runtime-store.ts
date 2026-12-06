@@ -42,6 +42,15 @@ export interface LifecycleState {
   channelState: string | null;
 }
 
+/** #375 — the wake intent's outcome. `wrote` is true only when THIS call
+ *  wrote/reset the running intent inside the locked transaction; the
+ *  session's `woke` audit marker keys on it (ADR-015: the marker means the
+ *  message committed the intent, not that it found one current). */
+export interface WakeIntentState {
+  state: LifecycleState;
+  wrote: boolean;
+}
+
 export interface AgentRuntimeStore {
   get(agentId: string): Promise<LifecycleState | undefined>;
   list(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
@@ -58,18 +67,26 @@ export interface AgentRuntimeStore {
    *  messages writes/reset-attempts at most once. One transaction; the
    *  `agents` row is locked first (the module's lock order). `attemptBound`
    *  is passed by the lifecycle layer (`RECONCILE_MAX_ATTEMPTS`) so this
-   *  store never imports the runtime. Returns the joined state; undefined =
-   *  no agent row. `actor` is the #372 reuse contract (#374's audit), unused
-   *  here. */
+   *  store never imports the runtime. Returns the joined state plus whether
+   *  this call wrote/reset the intent; undefined = no agent row. `actor` is
+   *  the #372 reuse contract (#374's audit), unused here. */
   ensureRunning(
     agentId: string,
     actor: LifecycleActor,
     opts: { attemptBound: number },
-  ): Promise<LifecycleState | undefined>;
+  ): Promise<WakeIntentState | undefined>;
   requestRecreate(
     agentId: string,
     actor: LifecycleActor,
   ): Promise<{ agent: Agent; state: LifecycleState } | undefined>;
+  /** #373 — record the composition the sandbox was created/recreated with:
+   *  `'connecting'` (the supervision waiting phase) when the create composed
+   *  the chat channel environment, `'none'` when it composed a terminal-only
+   *  sandbox. Written by the create step (the one place that knows the
+   *  composition); the intent writes deliberately do NOT set it — a cleared
+   *  phase means "unknown composition" and the supervision never execs on
+   *  one. Not an intent: it does not bump `intent_version`. */
+  setChannelState(agentId: string, channelState: string | null): Promise<void>;
   discard(agentId: string): Promise<LifecycleState | undefined>;
   restore(state: LifecycleState): Promise<void>;
   seed(
@@ -203,7 +220,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
                SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                   channel_state = NULL, updated_at = now()
+                   channel_state = NULL, intent_version = agent_runtime.intent_version + 1,
+                   updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
             [agentId, agent.generation],
           );
@@ -277,7 +295,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             current.attempts < opts.attemptBound
           ) {
             await client.query('ROLLBACK');
-            return toLifecycleState(current);
+            return { state: toLifecycleState(current), wrote: false };
           }
           // The same upsert/update as setDesiredState, under the already-held
           // agents lock: insert a baseline row or reset the budget, then set
@@ -293,7 +311,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
                SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                   channel_state = NULL, updated_at = now()
+                   channel_state = NULL, intent_version = agent_runtime.intent_version + 1,
+                   updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
             [agentId, current.generation],
           );
@@ -307,14 +326,17 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           }
           await client.query('COMMIT');
           return {
-            agentId,
-            desiredState: 'running',
-            observedState: runtime.observed_state as AgentStatus,
-            appliedGeneration: runtime.applied_generation,
-            generation: current.generation,
-            attempts: runtime.attempts,
-            lastError: runtime.last_error,
-            channelState: runtime.channel_state,
+            state: {
+              agentId,
+              desiredState: 'running',
+              observedState: runtime.observed_state as AgentStatus,
+              appliedGeneration: runtime.applied_generation,
+              generation: current.generation,
+              attempts: runtime.attempts,
+              lastError: runtime.last_error,
+              channelState: runtime.channel_state,
+            },
+            wrote: true,
           };
         } catch (err) {
           try {
@@ -353,7 +375,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                VALUES ($1, 'off', $2, now(), now())
                ON CONFLICT (agent_id) DO UPDATE
                  SET next_attempt_at = now(), attempts = 0, last_error = NULL,
-                     channel_state = NULL, updated_at = now()
+                     channel_state = NULL, intent_version = agent_runtime.intent_version + 1,
+                     updated_at = now()
                RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
                          channel_state
              )
@@ -381,6 +404,21 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       } finally {
         client.release(destroy ? true : undefined);
       }
+    },
+
+    async setChannelState(agentId, channelState) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return;
+      }
+      // One statement, no transaction: the create step holds the reconciler
+      // lease that fences every other writer, and the write is not an intent
+      // (no `intent_version` bump, so the finish's intent guard ignores it).
+      await db.query(
+        `UPDATE agent_runtime
+            SET channel_state = $2, updated_at = now()
+          WHERE agent_id = $1`,
+        [agentId, channelState],
+      );
     },
 
     async discard(agentId) {

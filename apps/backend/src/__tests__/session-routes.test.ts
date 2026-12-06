@@ -103,6 +103,12 @@ function createFakeRegistry(): {
         sent.push({ agentId, frame });
         return true;
       },
+      markReady() {
+        return false;
+      },
+      takeQueued() {
+        return false;
+      },
     },
   };
 }
@@ -131,6 +137,9 @@ async function createRouteFixture(opts?: {
   /** #375 — the #180 heal's store (a fake that can answer exists:false or
    *  throw); defaults to the healthy fake. */
   volumes?: AgentVolumes;
+  /** #375 — the wake intent's write outcome (false = the burst guard's
+   *  no-op; the message must carry no `woke` marker). */
+  wakeWrote?: boolean;
 }): Promise<RouteFixture> {
   const store = createMemoryAgentStore();
   const { agentA, agentB } = await seedAgentFixture(store);
@@ -162,6 +171,7 @@ async function createRouteFixture(opts?: {
     statusOf: opts?.statusOf ?? 'running',
     ...(opts?.lifecycleStates === undefined ? {} : { lifecycleStates: opts.lifecycleStates }),
     ...(opts?.projectionThrows === undefined ? {} : { projectionThrows: opts.projectionThrows }),
+    ...(opts?.wakeWrote === undefined ? {} : { wakeWrote: opts.wakeWrote }),
   });
   const app = await createApp({
     auth: await testAuthDeps(),
@@ -954,6 +964,32 @@ describe('#355 session API authorization', () => {
     }
   });
 
+  it('a wake no-op (another message won the intent) adds no marker (#375)', async () => {
+    const f = await createRouteFixture({ statusOf: 'off', wakeWrote: false });
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'lost the race' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({ sessionId, seq: 1, agentStatus: 'starting' });
+      // The message took the wake path, but its locked transaction wrote
+      // nothing: ADR-015's marker means this message committed the intent.
+      expect(f.runtime.calls.filter((call) => call.op === 'requestWake')).toHaveLength(1);
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.woke).toBeUndefined();
+    } finally {
+      await f.app.close();
+    }
+  });
+
   it('a wake heals a missing agent PVC before the intent (#375/#180)', async () => {
     const volumes = createFakeAgentVolumes({ missingAgentPvc: true });
     const f = await createRouteFixture({ statusOf: 'off', volumes });
@@ -1030,6 +1066,12 @@ describe('#355 session API authorization', () => {
       });
       expect(f.runtime.calls.some((call) => call.op === 'requestWake')).toBe(false);
       expect(f.runtime.calls.some((call) => call.op === 'lifecycleStates')).toBe(false);
+      // #375 — no wake call means no transition to claim: no marker.
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.woke).toBeUndefined();
     } finally {
       await f.app.close();
     }
@@ -1118,6 +1160,12 @@ describe('#355 session API authorization', () => {
       expect(prompts.map((row) => (row.payload.kind === 'prompt' ? row.payload.text : ''))).toEqual(
         ['one', 'two', 'three'],
       );
+      // #375 — exactly the message that committed the intent carries the
+      // marker; the burst's followers found it current.
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.message');
+      expect(audits.map((line) => line.woke)).toEqual([true, undefined, undefined]);
     } finally {
       await f.app.close();
     }

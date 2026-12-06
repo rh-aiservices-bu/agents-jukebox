@@ -126,10 +126,14 @@ operation toward the intent, and records the outcome with backoff.
    raises a deadline bound). The claim parks `next_attempt_at` at
    the lease expiry (a crashed worker's row is due again there);
    `finishClaim` re-locks the row and re-reads the intent
-   in one transaction: only an unchanged intent (desired state, generation
-   and attempt budget) takes the step's attempts/`last_error`/next due time,
-   while a route write landing mid-step has already reset the budget and set
-   the row due now — the finish keeps that reset. The observed state is
+   in one transaction: only an unchanged intent takes the step's
+   attempts/`last_error`/next due time. The intent is the desired state, the
+   generation, the attempt budget **and `intent_version`** (migration 027) —
+   every intent upsert bumps the marker, which is what catches the
+   same-state Start (desired already running, generation unchanged, attempts
+   already 0) that the first three fields cannot see. A route write landing
+   mid-step has already reset the budget and set the row due now — the
+   finish keeps that reset. The observed state is
    recorded either way. The applied-generation marker names the generation
    the step actually ran at (a recreate's fresh, possibly newer generation)
    and is recorded monotonically even when the intent moved mid-step:

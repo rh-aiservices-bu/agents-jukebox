@@ -463,6 +463,12 @@ export const SESSION_ENV_NAMES = {
 export const SESSION_CHANNEL_TOKEN_ENV = 'JUKEBOX_CHANNEL_TOKEN';
 export const OPENSHELL_ENV_PLACEHOLDER_PREFIX = 'openshell:resolve:env:';
 
+/** #373 — the durable `agent_runtime.last_error` code of the session-host
+ *  supervision bound (8 failed ensures). The code WORD is the wire contract
+ *  (`AgentSummary.errorCode`); the UI maps it to the "try Recreate" copy.
+ *  Never carries content: it is a fixed identifier, not gateway text. */
+export const SESSION_CHANNEL_UNAVAILABLE_CODE = 'session_channel_unavailable';
+
 /** One argv token of `JUKEBOX_SESSION_COMMAND`: a bare word, or a flag with an
  *  optional value (`-x`, `--model`, `--flag=value`); no whitespace/shell chars. */
 export const SESSION_COMMAND_TOKEN_PATTERN =

@@ -39,6 +39,7 @@ import {
   type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
   type RevokeApprovedRuleResponse,
+  SESSION_CHANNEL_UNAVAILABLE_CODE,
   type SharedVolumeSummary,
   type ShareGrantRequest,
   sharedVolumesPath,
@@ -328,7 +329,7 @@ export function mapLifecycleError(err: unknown): string {
       return AGENT_BUSY_MESSAGE;
     }
     // #373 — a supervision-bound answer on any lifecycle surface.
-    if (err.status === 502 && err.code === 'session_channel_unavailable') {
+    if (err.status === 502 && err.code === SESSION_CHANNEL_UNAVAILABLE_CODE) {
       return SESSION_CHANNEL_UNAVAILABLE_MESSAGE;
     }
     // #94 — the max-running cap: the backend's fixed copy names the limit and

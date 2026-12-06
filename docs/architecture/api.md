@@ -93,7 +93,11 @@ Who: any session. Returns the agents the caller may see as the
 `AgentListResponse` envelope (`packages/shared/src/agents.ts`):
 `{ agents, total, truncated }` (200). `agents` is the same
 `AgentSummary[]` as before — every per-item field is unchanged
-(`status`, `role`, `pendingNetworkRequests?`, `presence?` included).
+(`status`, `role`, `pendingNetworkRequests?`, `presence?` included), plus
+`errorCode?` (#373): the durable `last_error` word behind a projected
+`error` (e.g. `session_channel_unavailable`, the session-host supervision
+bound). A fixed lowercase code only — a stored value that is not one is
+dropped (`null`), so no content ever rides the wire.
 An admin sees every agent (`listAllAgents`), role `owner` on their own
 agents and `admin` on the rest; anyone else sees their own and
 shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
@@ -197,7 +201,9 @@ storage `ResourceQuota` is full; the agent row is rolled back — #139);
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
 
 Success: 200 `AgentDetail`. The detail may also carry `presence`
-(M12 #201, the same three-state contract as the list above). The
+(M12 #201, the same three-state contract as the list above) and `errorCode`
+(#373, the durable fixed code word behind a projected `error`, as on the
+list). The
 `shares` list is returned in full
 (every principal's `sub` or full group path and `grantedBy`) to every
 role that can read it, owner and admin and shared alike — a shared
@@ -523,7 +529,10 @@ message. The user event (`role: 'user'`, `final: true`, `author: { sub,
 name }`, `hostEventId: console:<uuid>`) and the prompt outbox command commit
 in one transaction. A live channel is flushed immediately; a channel-down
 prompt stays queued and is replayed after the next `hello`, the host
-de-duplicating by command id, so it is delivered exactly once. `delivered_at`
+de-duplicating by command id, so it is delivered exactly once. Until that
+hello replay finishes the socket is not usable for direct sends: a prompt
+committed in the window stays queued and the drain retries, so the host sees
+the older prompt first — a wake never reorders prompts. `delivered_at`
 flips only on the host's `command_ack`, never on write-to-socket. The stored
 event is published on the in-process bus before the `202` reaches the caller,
 and the cap refusal's commit is published and audited too (one
@@ -2209,7 +2218,8 @@ one `lifecycleStates` query for their page.
 as well as "the user asked for running and the sandbox is not there yet";
 `stopping` is the reverse. A stop of an already-stopped sandbox answers
 `stopping` for at most one reconcile tick (the stale no-op, ADR-018 D5).
-`last_error` never rides the wire.
+`last_error`'s fixed code word rides the agent read wire as `errorCode`
+(#373) — never as text.
 
 **Running-slot accounting.** The running cap and `GET /api/quotas` count a
 slot while the projected status is `running`/`starting` **or** the observed
@@ -2224,11 +2234,12 @@ already occupies its slot, so the intent adds no new one.
 
 The 8-attempt failure budget is shared by lifecycle steps and session-host
 supervision (#373): an agent whose chat channel never connects records
-`last_error = session_channel_unavailable` (a fixed code, never on the
-wire), projects `error`, and is retried only after the next lifecycle
-intent (which resets the budget and the supervision phase in the same
-upsert); a connected channel resets it. Terminal-only agents are not
-supervised.
+`last_error = session_channel_unavailable` (a fixed code that also reaches
+the read wire as `errorCode`), projects `error`, and is retried only after
+the next lifecycle intent (which resets the budget and the supervision phase
+in the same upsert); a connected channel resets it. The composition is
+recorded at create/recreate, so a NULL/unknown phase — an intent reset
+included — never execs. Terminal-only agents are not supervised.
 
 Freshness: the reconciler observes due rows every ~3 s poll and re-observes
 converged/transitional rows every ~5 s / ~2 s, so a listed status is at most

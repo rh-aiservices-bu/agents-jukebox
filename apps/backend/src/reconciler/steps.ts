@@ -57,41 +57,47 @@ export interface StepOutcome {
 
 export type SessionHostAction =
   | 'converged' // channel connected: proof enough, reset the budget
-  | 'unsupervised' // not chat-capable: record 'none', never exec
-  | 'grace' // an absence began (or a new sandbox): wait out the settle window
-  | 'ensure' // absence past the window: one exec
+  | 'unsupervised' // recorded terminal-only composition: never exec
+  | 'unknown' // no recorded composition (NULL/unknown): never exec
+  | 'grace' // a prior connect's channel dropped: wait out the settle window
+  | 'ensure' // recorded chat composition, absence past the window: one exec
   | 'exhausted'; // attempt bound reached: observe only, no exec
 
 /** #373 — the supervision decision, evaluated only for a `converged` row
  *  whose observed state is `running` (desired running + sandbox ready +
- *  generation current). `chatCapable` is consulted only when the phase was
- *  never evaluated (`NULL`) and no channel is live; a live channel is proof
- *  (§ D10). `'connecting'` is normally readable only after its grace (the
- *  row was scheduled for then), so it means "ensure now"; a route intent that
- *  made the row due early takes the same branch, which is the wanted
- *  immediate retry for an explicit start. An unknown value (a future writer,
- *  a downgrade) degrades to one ensure, never to an endless wait. */
+ *  generation current). The stored phase IS the sandbox's recorded
+ *  composition: the create/recreate step writes `'connecting'` when it
+ *  composed the chat channel and `'none'` when it composed a terminal-only
+ *  sandbox. A live channel is proof regardless (§ D10). The live catalog row
+ *  is never consulted — an admin enabling Chat later applies to the next
+ *  create/recreate, never to an existing sandbox. `NULL` (and any value this
+ *  table does not know) records no composition: the intent writes clear the
+ *  phase and a cleared phase must never invent chat capability, so it
+ *  observes only. `'connecting'` means "ensure now" (the row was scheduled
+ *  for its grace); `'connected'` means a channel existed and dropped, so the
+ *  host's own reconnect gets the grace first. */
 export function selectSessionHostAction(input: {
   channelConnected: boolean;
-  chatCapable: boolean;
   channelState: string | null;
 }): SessionHostAction {
   if (input.channelConnected) {
     return 'converged';
   }
-  if (input.channelState === 'none') {
-    return 'unsupervised';
+  switch (input.channelState) {
+    case 'none':
+      return 'unsupervised';
+    case 'connected':
+      return 'grace';
+    case 'connecting':
+    case 'disconnected':
+      return 'ensure';
+    case 'unavailable':
+      return 'exhausted';
+    default:
+      // NULL (an intent reset, a seeded legacy row, a restore) or a value
+      // this version does not know: no composition recorded, never exec.
+      return 'unknown';
   }
-  if (input.channelState === null) {
-    return input.chatCapable ? 'grace' : 'unsupervised';
-  }
-  if (input.channelState === 'connected') {
-    return 'grace';
-  }
-  if (input.channelState === 'unavailable') {
-    return 'exhausted';
-  }
-  return 'ensure'; // 'connecting' | 'disconnected' | an unknown value
 }
 
 /** Runs one existing runtime step and maps its answer to the observed row.

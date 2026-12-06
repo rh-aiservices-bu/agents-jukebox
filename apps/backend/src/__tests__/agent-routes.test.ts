@@ -3672,6 +3672,93 @@ describe('GET /api/agents status projection (#80/#372)', () => {
     expect(res.json().status).toBe('error');
     await app.close();
   });
+
+  it('#373: the list exposes the durable code word only — never last_error text', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([
+      { agent: agentA, status: 'running' },
+      { agent: agentB, status: 'running' },
+    ]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
+    // A corrupted/legacy row carrying text must be dropped, not echoed.
+    states.set(agentB.id, {
+      ...lifecycleStateFor(agentB, 'running'),
+      lastError: 'gateway said: boom at /tmp/secret',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const body = res.json().agents as Array<{ id: string; status: string; errorCode: unknown }>;
+      const bound = body.find((a) => a.id === agentA.id);
+      expect(bound?.status).toBe('error');
+      expect(bound?.errorCode).toBe(SESSION_CHANNEL_UNAVAILABLE);
+      const text = body.find((a) => a.id === agentB.id);
+      expect(text?.errorCode).toBeNull();
+      expect(JSON.stringify(body)).not.toContain('boom');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#373: the detail exposes the durable code word only — never last_error text', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([{ agent: agentA, status: 'running' }]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().status).toBe('error');
+      expect(res.json().errorCode).toBe(SESSION_CHANNEL_UNAVAILABLE);
+      // Codes only: the fixed human message never rides the wire.
+      expect(JSON.stringify(res.json())).not.toContain('did not connect');
+
+      // The same route drops a legacy text value.
+      states.set(agentA.id, {
+        ...lifecycleStateFor(agentA, 'running'),
+        lastError: 'gateway said: boom at /tmp/secret',
+      });
+      const textRes = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(textRes.statusCode).toBe(200);
+      expect(textRes.json().errorCode).toBeNull();
+      expect(JSON.stringify(textRes.json())).not.toContain('boom');
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {

@@ -6,8 +6,11 @@
 // are logged — never a frame, a header or a payload (invariant 9).
 //
 // The handler owns one frame pipeline per channel: hello (5 s) → resume acks
-// + outbox flush → events (stored, acked) / command_ack. A second valid
-// channel replaces the first (4414). A foreign agent `hello` closes 4413; an
+// + ordered outbox drain → events (stored, acked) / command_ack. Registration
+// is replay-pending until that drain finishes (#375): a command committed in
+// the window stays in the outbox and the drain retries, so a wake can never
+// deliver a live prompt ahead of the queued backlog. A second valid channel
+// replaces the first (4414). A foreign agent `hello` closes 4413; an
 // event for a session this agent does not have (deleted, another agent's) or
 // whose content retention already deleted answers a per-session `revoked`
 // frame and is never stored, acked or published — the channel stays open for
@@ -314,11 +317,34 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           hostEventId: '',
         });
       }
-      const pending = await deps.outboxStore.listUndelivered(agentId, OUTBOX_FLUSH_LIMIT);
-      for (const row of pending) {
-        send(ws, { type: 'command', id: row.id, command: row.payload });
-        state.commands += 1;
+    };
+
+    // #375 — the ordered outbox drain. The socket registered before this ran
+    // is replay-pending: the registry refuses command sends and records a
+    // nudge instead, so a prompt committed mid-drain cannot overtake the
+    // backlog. Each pass re-lists oldest-first and skips ids already sent (a
+    // row stays undelivered until its `command_ack`); the nudge loop closes
+    // the commit-after-the-last-read window. Only when no nudge is pending
+    // does the channel turn ready — that check and `markReady` run without an
+    // await between them, so a send either lands in this drain or starts
+    // after it.
+    const drainOutbox = async (): Promise<void> => {
+      const sent = new Set<string>();
+      for (;;) {
+        const pending = await deps.outboxStore.listUndelivered(agentId, OUTBOX_FLUSH_LIMIT);
+        for (const row of pending) {
+          if (sent.has(row.id)) {
+            continue;
+          }
+          sent.add(row.id);
+          send(ws, { type: 'command', id: row.id, command: row.payload });
+          state.commands += 1;
+        }
+        if (!registry.takeQueued(agentId, ws)) {
+          break;
+        }
       }
+      registry.markReady(agentId, ws);
     };
 
     const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
@@ -346,6 +372,12 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       deps.log.info({ agentId }, 'session channel open');
       try {
         await flushResume();
+        // #375 — a replacement during the resume reads owns the next drain;
+        // this socket must not keep draining or turn anything ready.
+        if (!registry.isCurrent(agentId, ws)) {
+          return;
+        }
+        await drainOutbox();
       } catch (err) {
         deps.log.error(
           { agentId, code: (err as NodeJS.ErrnoException).code ?? null },

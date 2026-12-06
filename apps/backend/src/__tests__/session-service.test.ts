@@ -20,6 +20,7 @@ import {
   RUNNING_LIMIT_REACHED,
 } from '../agents/access.js';
 import type { PvcHealOutcome } from '../agents/pvc-heal.js';
+import type { WakeIntent } from '../agents/runtime.js';
 import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import { createSessionBus } from '../sessions/bus.js';
@@ -82,7 +83,10 @@ async function makeHarness(opts?: {
     async (_agentId: string): Promise<AgentStatus | undefined> => projection,
   );
   const wakeAgent = vi.fn(
-    async (_agent: Agent, _actor: LifecycleActor): Promise<AgentStatus | undefined> => 'starting',
+    async (_agent: Agent, _actor: LifecycleActor): Promise<WakeIntent | undefined> => ({
+      status: 'starting',
+      wrote: true,
+    }),
   );
   const checkWakeCap = vi.fn(
     async (_agent: Agent, _caller: unknown): Promise<AgentErrorBody | undefined> => undefined,
@@ -172,7 +176,7 @@ describe('#375 session message wake', () => {
       // The durable write precedes the wake: the spine the UI relies on.
       expect(h.memory.eventsBySession.get(h.sessionId)).toHaveLength(1);
       expect(prompts(h)).toHaveLength(1);
-      return 'starting';
+      return { status: 'starting', wrote: true };
     });
     const result = await message(h, 'wake me');
     expect(result).toEqual({
@@ -256,6 +260,30 @@ describe('#375 session message wake', () => {
       expect(h.memory.markDelivered(h.agent.id, row.id)).toBe(true);
       expect(h.memory.markDelivered(h.agent.id, row.id)).toBe(false);
     }
+  });
+
+  it('a no-op wake (the intent was already current) carries no marker', async () => {
+    const h = await makeHarness({ projection: 'off', wakeTimeoutMs: 60_000 });
+    h.wakeAgent.mockResolvedValue({ status: 'starting', wrote: false });
+    const result = await message(h, 'lost the race');
+    expect(result).toEqual({
+      ok: true,
+      value: { seq: 1, textBytes: 13, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+    });
+    expect(h.wakeAgent).toHaveBeenCalledTimes(1);
+    expect(prompts(h)).toHaveLength(1);
+  });
+
+  it('a live, ready channel receives the prompt immediately', async () => {
+    const h = await makeHarness({ projection: 'running', live: true });
+    const result = await message(h, 'live');
+    expect(result.ok).toBe(true);
+    expect(h.sends).toHaveLength(1);
+    expect(h.sends[0]?.frame).toMatchObject({
+      type: 'command',
+      command: { kind: 'prompt', sessionId: h.sessionId, text: 'live' },
+    });
+    expect(prompts(h)[0]?.deliveredAt).toBeNull();
   });
 
   it('the cap refusal commits the message undelivered, writes no wake and never flushes', async () => {

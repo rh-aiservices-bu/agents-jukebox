@@ -66,12 +66,16 @@
 // the row and re-reads the intent before writing: only an unchanged intent
 // takes the step's attempts/`last_error`/next due time; a route intent that
 // landed mid-step reset the budget and set `next_attempt_at = now()`, and
-// the finish keeps that reset. The applied-generation marker is recorded
-// monotonically even when the intent changed — it names the generation the
-// step actually ran at, so a completed replacement is never replayed.
-// `channel_state` (#373) follows the same intent-merge rule: a finish whose
-// claimed intent moved keeps the row's phase, so a detected intent's `NULL`
-// reset survives.
+// the finish keeps that reset. The intent is the (desired_state, generation,
+// attempts, intent_version) tuple: `intent_version` (migration 027) catches
+// the same-state Start that moves none of the other three. The
+// applied-generation marker is recorded monotonically even when the intent
+// changed — it names the generation the step actually ran at, so a completed
+// replacement is never replayed. `channel_state` (#373) follows the same
+// intent-merge rule: a finish whose claimed intent moved keeps the row's
+// phase, so a detected intent's `NULL` reset survives; an `undefined`
+// outcome phase leaves the stored value (a lifecycle step does not clobber
+// the composition the create recorded).
 import type { AgentStatus } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../db/connection.js';
@@ -217,6 +221,9 @@ export interface ClaimedRuntime {
   attempts: number;
   lastError: string | null;
   channelState: string | null;
+  /** The intent marker at claim time (migration 027): bumped by every intent
+   *  write, never by the claim, a renewal or the composition write. */
+  intentVersion: number;
 }
 
 interface ClaimRow {
@@ -226,6 +233,7 @@ interface ClaimRow {
   attempts: number;
   last_error: string | null;
   channel_state: string | null;
+  intent_version: string;
   desired_state: string;
   generation: number;
 }
@@ -258,7 +266,8 @@ export async function claimDueAgents(
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
-               ar.last_error, ar.channel_state, a.desired_state, a.generation`,
+               ar.last_error, ar.channel_state, ar.intent_version, a.desired_state,
+               a.generation`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -270,6 +279,9 @@ export async function claimDueAgents(
     attempts: row.attempts,
     lastError: row.last_error,
     channelState: row.channel_state,
+    // pg returns bigint as a string (precision guard); the marker is a small
+    // counter, so Number() is exact.
+    intentVersion: Number(row.intent_version),
   }));
 }
 
@@ -315,12 +327,16 @@ function attemptsAfter(policy: AttemptPolicy, current: number): number {
 /** The intent the claim saw. `finishClaim` writes the failure budget, the
  *  code and the next due time only while these still match: a route intent
  *  landing mid-step either changes `desired_state`, bumps the generation
- *  (recreate) or resets the attempt budget, and the stale finish must keep
- *  that reset instead of projecting the old failures onto the new intent. */
+ *  (recreate), resets the attempt budget, or — the same-state Start case —
+ *  only bumps `intent_version` (migration 027). The stale finish then keeps
+ *  that reset instead of projecting the old failures/timeout onto the new
+ *  intent. */
 export interface ClaimIntent {
   desiredState: LifecycleDesiredState;
   generation: number;
   attempts: number;
+  /** `agent_runtime.intent_version` as the claim read it. */
+  intentVersion: number;
 }
 
 interface FinishRow {
@@ -330,6 +346,7 @@ interface FinishRow {
   last_error: string | null;
   next_attempt_at: Date | null;
   channel_state: string | null;
+  intent_version: string;
 }
 
 /** Holder-checked: clears the lease, records the observed outcome and the
@@ -349,7 +366,10 @@ export async function finishClaim(
     attempts: AttemptPolicy;
     lastError: string | null;
     nextAttemptAt: Date;
-    channelState: string | null;
+    /** `undefined` = leave the stored phase unchanged: a lifecycle step that
+     *  did not recompose the sandbox keeps the composition recorded by the
+     *  create that composed it (#373). `null` clears it; a string writes it. */
+    channelState: string | null | undefined;
   },
 ): Promise<boolean> {
   const client = await db.connect();
@@ -359,7 +379,7 @@ export async function finishClaim(
     try {
       const current = await client.query<FinishRow>(
         `SELECT a.desired_state, a.generation, ar.attempts, ar.last_error,
-                ar.next_attempt_at, ar.channel_state
+                ar.next_attempt_at, ar.channel_state, ar.intent_version
            FROM agent_runtime ar
            JOIN agents a ON a.id = ar.agent_id
           WHERE ar.agent_id = $1 AND ar.lease_holder = $2
@@ -374,8 +394,11 @@ export async function finishClaim(
       const intentUnchanged =
         row.desired_state === intent.desiredState &&
         row.generation === intent.generation &&
-        row.attempts === intent.attempts;
-      const channelState = intentUnchanged ? outcome.channelState : row.channel_state;
+        row.attempts === intent.attempts &&
+        Number(row.intent_version) === intent.intentVersion;
+      // undefined = no phase from this outcome; keep whatever the step wrote
+      // (the create's composition record) or the intent's own reset.
+      const writeChannelState = intentUnchanged && outcome.channelState !== undefined;
       const result = await client.query(
         `UPDATE agent_runtime
             SET lease_holder = NULL,
@@ -385,7 +408,7 @@ export async function finishClaim(
                 attempts = $5,
                 last_error = $6,
                 next_attempt_at = $7,
-                channel_state = $8,
+                channel_state = CASE WHEN $9::boolean THEN $8::text ELSE channel_state END,
                 updated_at = now()
           WHERE agent_id = $1 AND lease_holder = $2`,
         [
@@ -403,7 +426,8 @@ export async function finishClaim(
           intentUnchanged ? attemptsAfter(outcome.attempts, row.attempts) : row.attempts,
           intentUnchanged ? outcome.lastError : row.last_error,
           intentUnchanged ? outcome.nextAttemptAt : row.next_attempt_at,
-          channelState,
+          outcome.channelState ?? null,
+          writeChannelState,
         ],
       );
       await client.query('COMMIT');

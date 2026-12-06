@@ -9,14 +9,22 @@
 // its durable marker is set and writes nothing to a sandbox.
 //
 // #373 — session-host supervision is the loop's second path, beside the
-// lifecycle step: only a `converged` row observed `running` is eligible. A
-// live channel is proof (nothing is exec'd); an absence waits one grace
+// lifecycle step: only a `converged` row observed `running` is eligible. The
+// create/recreate step records the sandbox's composition in
+// `agent_runtime.channel_state` (`connecting` = chat env composed, `none` =
+// terminal-only); supervision never reads the live catalog, so a later admin
+// edit applies to the NEXT create/recreate. A live channel is proof (nothing
+// is exec'd) and is re-sampled after the pre-exec lease renewal, so a hello
+// that lands during that await suppresses the exec and its attempt charge. A
+// recorded `connected` phase whose channel dropped waits one grace
 // (absorbing the host's own reconnect backoff) before one bounded ensure,
-// then rechecks. Ensures share the lifecycle failure budget (8 attempts), so
-// the bound names `session_channel_unavailable` and the projection is
-// `error`; the phase (`channel_state`) and `next_attempt_at` carry the
-// schedule, so a console restart resumes it. No readiness poll: the loop's
-// observation is the readiness signal.
+// then rechecks. A NULL phase — an intent reset, a seeded legacy row, a
+// restore — or an unknown value records no composition and never execs.
+// Ensures share the lifecycle failure budget (8 attempts), so the bound
+// names `session_channel_unavailable` and the projection is `error`; the
+// phase (`channel_state`) and `next_attempt_at` carry the schedule, so a
+// console restart resumes it. No readiness poll: the loop's observation is
+// the readiness signal.
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 
@@ -86,7 +94,7 @@ export interface ReconcileLoopDeps {
   runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'>;
   runtime: Pick<
     AgentRuntime,
-    'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'chatCapable' | 'ensureSessionHost'
+    'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'ensureSessionHost'
   >;
   /** #373 — the live-channel read; index.ts passes the one registry instance. */
   channels: Pick<ChannelRegistry, 'connectedSince'>;
@@ -252,6 +260,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       desiredState: row.desiredState,
       generation: row.generation,
       attempts: row.attempts,
+      intentVersion: row.intentVersion,
     };
     if (!(await lease.renew(deps.db, row.agentId, holder, leaseTtlMs))) {
       deps.log.warn(`reconciler: lease lost for ${row.agentId}; outcome discarded`);
@@ -312,7 +321,9 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         observedState: observed,
         attempts: 'keep',
         lastError: row.lastError,
-        channelState: null,
+        // A transitional observation (starting/stopping) must not erase the
+        // composition the create recorded: preserve the stored phase.
+        channelState: undefined,
         nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
       });
       return;
@@ -378,7 +389,11 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       appliedGeneration: settled.outcome.appliedGeneration,
       attempts: 'reset',
       lastError: null,
-      channelState: null,
+      // A start/recreate keeps the composition the create just recorded in
+      // `channel_state`; a stop has no channel to keep and clears it. The
+      // delete a recreate performs makes the old phase stale, so the
+      // create's write (or a failed create leaving NULL) is the truth.
+      channelState: action === 'stop' ? null : undefined,
       nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
     });
   }
@@ -399,29 +414,8 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     // plain converged path. NULL on every other row means "no marker from
     // this outcome" (finishClaim leaves the marker unchanged).
     const appliedGeneration = row.appliedGeneration === null ? agent.generation : null;
-    let chatCapable = false;
-    if (!connected && row.channelState === null) {
-      try {
-        chatCapable = await deps.runtime.chatCapable(agent);
-      } catch (err) {
-        // A catalog read failure is an observation failure: no attempt burned.
-        deps.log.warn(
-          `reconciler: chat capability read failed for ${agent.id} (${codeOf(err) ?? 'unexpected_error'})`,
-        );
-        await lease.finish(deps.db, agent.id, holder, intent, {
-          observedState: 'running',
-          appliedGeneration,
-          attempts: 'keep',
-          lastError: codeOf(err) ?? 'unexpected_error',
-          channelState: row.channelState,
-          nextAttemptAt: new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
-        });
-        return;
-      }
-    }
     const hostAction = selectSessionHostAction({
       channelConnected: connected,
-      chatCapable,
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
@@ -431,6 +425,23 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         attempts: 'reset',
         lastError: null,
         channelState: 'connected',
+        nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+      });
+      return;
+    }
+    if (hostAction === 'unknown') {
+      // No recorded composition (NULL after an intent reset, a seeded legacy
+      // row, a restore) or a phase this version does not know: observation
+      // only, never an exec. The stored NULL is kept — recording `none` here
+      // would claim a terminal composition the row never proved. A catalog
+      // edit cannot rearm supervision either; the next create/recreate
+      // records the composition it actually composes.
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'keep',
+        lastError: row.lastError,
+        channelState: undefined,
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
       return;
@@ -480,6 +491,20 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       deps.log.warn(
         `reconciler: lease lost for ${agent.id} before session host; outcome discarded`,
       );
+      return;
+    }
+    // Re-sample AFTER the renewal await: the host may have completed its
+    // hello while the PostgreSQL round-trip was in flight. A connected
+    // channel is proof — skip the exec and charge no attempt.
+    if (deps.channels.connectedSince(agent.id) !== undefined) {
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'reset',
+        lastError: null,
+        channelState: 'connected',
+        nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+      });
       return;
     }
     let executed = false;
