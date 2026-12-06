@@ -542,9 +542,15 @@ the sandbox needs one, and the composer never grants a refused host.
 kind, binding ref and refused host — never a value. Both routes are on the
 delegated-bearer allow-list; an unsupported offering answers 422 with every
 refused requirement named. The idempotency ledger row is `pending`,
-`created` or `failed`: a concurrent duplicate waits or returns the winner's
-agent, a deleted agent's key answers "use a new key", and a failed
-pre-create attempt may be taken over by exactly one retry.
+`created` or `failed`: the winner publishes `created` with the agent id only
+after every durable step and the start attempt, so a concurrent duplicate
+waits (bounded) and then answers `provisioning_in_progress`, never a read of
+a half-provisioned agent; a `created` replay is a pure read; a deleted
+agent's key answers "use a new key"; a failed pre-create attempt may be
+taken over by exactly one retry. The provider attach takes the per-agent
+lock (the shared-providers PUT's discipline), saving the last required
+credential restarts a ready stopped offering agent (cap-aware), and an
+unresolved required binding answers the spec's `binding_unresolved` code.
 
 ## Audit logging
 

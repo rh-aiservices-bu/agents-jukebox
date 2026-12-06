@@ -34,7 +34,9 @@ import {
   routeErrorHandlerFor,
   STORAGE_QUOTA_EXCEEDED,
 } from '../agents/access.js';
+import { withAgentLock } from '../agents/agent-lock.js';
 import type { AgentLimits } from '../agents/limits.js';
+import { computeOfferingSetup } from '../agents/offering-setup.js';
 import { type AgentRuntime, AgentRuntimeError } from '../agents/runtime.js';
 import {
   checkSharedProviderAttach,
@@ -50,6 +52,7 @@ import {
   executeProvision,
   IdempotencyConflictError,
   ProvisionAgentDeletedError,
+  ProvisionBindingUnresolvedError,
   type ProvisionDeps,
   ProvisionInProgressError,
   type ProvisionRequestStore,
@@ -88,6 +91,9 @@ export interface ProvisionRouteDeps {
   requests: ProvisionRequestStore;
   /** The bounded concurrent-winner wait (#367 r1); absent = 7000 ms. */
   provisionPollMs?: number;
+  /** The per-agent lock's bounded wait for the provider-attach span
+   *  (#367 r2); absent = the compiled 30 s default. */
+  lockWaitMs?: number;
 }
 
 const provisionRouteErrorHandler = routeErrorHandlerFor('provision', INVALID_BODY);
@@ -246,6 +252,12 @@ function sendRefusal(req: FastifyRequest, reply: FastifyReply, err: unknown): Fa
   if (err instanceof ProvisionStartCapRefused) {
     return reply.code(409).send(err.body);
   }
+  if (err instanceof ProvisionBindingUnresolvedError) {
+    return reply.code(422).send({
+      error: { code: 'binding_unresolved', message: err.message },
+      requirements: ['binding_unresolved'],
+    });
+  }
   if (err instanceof ProvisionUnsupportedError) {
     return reply.code(422).send({
       error: {
@@ -313,6 +325,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     requests,
     provisionPollMs,
   } = deps;
+  const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
   async function resolveBinding(bindingRef: string): Promise<string | undefined> {
     if (sharedRegistry === undefined) {
@@ -349,18 +362,10 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
             : (await quotas.getQuotas()).maxAgentsPerUser;
       }
       const ceiling = await resolveCeiling(networkCeiling, networkGlobalAllow);
-      const supportedHarnesses =
-        harnessStore === undefined
-          ? []
-          : (await harnessStore.listEnabledHarnesses()).map((row) => row.key);
       const provisionDeps: ProvisionDeps = {
         store,
         requests,
         offerings,
-        supported: {
-          harnesses: supportedHarnesses,
-          interfaces: ['chat', 'terminal', 'web'],
-        },
         approvedRegistries: offerings.config.approvedRegistries,
         platformDefaultPolicy: composeAgentPolicy({}),
         getHarness: (harness) =>
@@ -376,22 +381,27 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
           if (sharedRegistry === undefined) {
             return;
           }
-          await checkSharedProviderAttach(
-            {
-              sharedRegistry,
-              harnessStore,
-              platformProviders,
-              providerEnvVars,
-              listCredentialEnvVars,
-              store,
-              sessionChannel,
-              logError: (obj, message) => req.log.error(obj, message),
-            },
-            row.agent,
-            providerNames,
-          );
-          await sharedRegistry.replaceAgentSharedProviders(agentId, providerNames);
-          await store.bumpConfigVersion(agentId);
+          // The PUT's lock discipline (#342): guard + replace in one span, so
+          // a concurrent credential write cannot validate against the state
+          // this replace is about to change.
+          await withAgentLock(agentId, lockWaitMs, async () => {
+            await checkSharedProviderAttach(
+              {
+                sharedRegistry,
+                harnessStore,
+                platformProviders,
+                providerEnvVars,
+                listCredentialEnvVars,
+                store,
+                sessionChannel,
+                logError: (obj, message) => req.log.error(obj, message),
+              },
+              row.agent,
+              providerNames,
+            );
+            await sharedRegistry.replaceAgentSharedProviders(agentId, providerNames);
+            await store.bumpConfigVersion(agentId);
+          });
         },
         listAttachedProviderNames,
         listCredentialNames: async (agentId) =>
@@ -422,12 +432,20 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
       };
       try {
         const result = await executeProvision(provisionDeps, req.user.sub, parsed.value);
-        auditWrite(req, AUDIT_EVENTS.agentProvision, {
-          agentId: result.agent.id,
-          offeringId: result.agent.offering?.id ?? '',
-          offeringVersion: result.agent.offering?.version ?? '',
-          outcome: 'provisioned',
-        });
+        // Committed-then-error (#275): a cap refusal or start failure after
+        // the agent row committed still emits exactly one line. A completed
+        // replay is a read and emits none.
+        if (result.outcome !== undefined) {
+          auditWrite(req, AUDIT_EVENTS.agentProvision, {
+            agentId: result.agent.id,
+            offeringId: result.agent.offering?.id ?? '',
+            offeringVersion: result.agent.offering?.version ?? '',
+            outcome: result.outcome,
+          });
+        }
+        if (result.refusal !== undefined) {
+          return reply.code(409).send(result.refusal);
+        }
         // A replay answers 200 (the same body shape); a first provision 201.
         return reply
           .code(result.created ? 201 : 200)
@@ -448,52 +466,26 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         return reply.code(lookup.status).send(lookup.body);
       }
       const connections = lookup.agent.offering?.connections ?? [];
-      const attached = new Set(await listAttachedProviderNames(lookup.agent.id));
-      const credentials = new Set(
-        listCredentialEnvVars === undefined
-          ? []
-          : (await listCredentialEnvVars(lookup.agent.id)).map((row) => row.name),
-      );
-      const missing: AgentSetupResponse['missing'] = [];
-      for (const connection of connections) {
-        if (!connection.required) {
-          continue;
-        }
-        if (connection.source === 'organization') {
-          const bindingRef = connection.bindingRef;
-          const provider = bindingRef === undefined ? undefined : await resolveBinding(bindingRef);
-          if (provider === undefined) {
-            missing.push({
-              kind: 'shared-provider',
-              name: bindingRef ?? connection.id,
-              ...(bindingRef !== undefined ? { bindingRef } : {}),
-            });
-          } else if (!attached.has(provider)) {
-            missing.push({
-              kind: 'connection',
-              name: connection.id,
-              bindingRef: bindingRef ?? '',
-              sharedProvider: provider,
-            });
-          }
-        } else if (!credentials.has(connection.id)) {
-          missing.push({ kind: 'connection', name: connection.id });
-        }
-      }
+      const setup = await computeOfferingSetup({
+        connections,
+        resolveBinding,
+        attachedProviderNames: await listAttachedProviderNames(lookup.agent.id),
+        credentialNames:
+          listCredentialEnvVars === undefined
+            ? []
+            : (await listCredentialEnvVars(lookup.agent.id)).map((row) => row.name),
+      });
       for (const host of lookup.agent.offeringPendingOpenings ?? []) {
-        missing.push({ kind: 'network-opening', name: host, host });
+        setup.missing.push({ kind: 'network-opening', name: host, host });
       }
       if (lookup.agent.offeringStartError !== undefined) {
-        missing.push({
+        setup.missing.push({
           kind: 'start',
           name: 'start',
           code: lookup.agent.offeringStartError,
         });
       }
-      const setup: AgentSetupResponse = {
-        ready: !missing.some((entry) => entry.kind !== 'network-opening'),
-        missing,
-      };
+      setup.ready = !setup.missing.some((entry) => entry.kind !== 'network-opening');
       return reply.code(200).send(setup);
     },
   );

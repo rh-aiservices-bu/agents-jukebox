@@ -128,17 +128,3 @@ export async function takeOverFailedProvisionRequest(
   );
   return (result.rowCount ?? 0) > 0;
 }
-
-/** Every request row for one agent — the setup route does not need it
- *  (the agent row carries the connection declarations), but a failed
- *  create whose row must be resumed is found by (owner, key) only. */
-export async function deleteProvisionRequest(
-  db: Queryable,
-  ownerSub: string,
-  idempotencyKey: string,
-): Promise<void> {
-  await db.query('DELETE FROM provision_requests WHERE owner_sub = $1 AND idempotency_key = $2', [
-    ownerSub,
-    idempotencyKey,
-  ]);
-}

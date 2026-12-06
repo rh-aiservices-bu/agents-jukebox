@@ -292,19 +292,21 @@ body (M33).
 
 Idempotency is per owner: the request hash covers the offering form, name,
 inputs and first task, never the key. The insert-or-conflict IS the claim:
-the same owner + key with the same hash returns the recorded agent (200); a
-different hash is 409 `idempotency_conflict`; a concurrent duplicate whose
-winner has not recorded its agent yet waits a bounded window, then answers
-409 `provisioning_in_progress` (or adopts the winner's agent row after a
-crash-before-record). A loser never runs the create path and never rolls
-back an agent it did not create. The ledger row is `pending` while the
-winner works, `created` once the agent id is recorded (a deleted agent
-leaves the row `created` with a NULL id, answering the 409 above) and
-`failed` when a refusal stopped it before any agent existed — exactly one
-same-key retry may take a failed row over. A resume re-applies the
-ceiling-filtered hosts, re-attaches the providers, records the pending
-openings and starts the agent (cap-checked) when its setup is complete, so
-a crash after the attach still converges.
+the same owner + key with the same hash returns the recorded result; a
+different hash is 409 `idempotency_conflict`. The winner publishes the
+ledger as `created` together with the agent id only after EVERY durable
+step (agent row, PVC, provider attach, allowed hosts) and the start attempt
+finished, so a concurrent duplicate seeing `pending` waits a bounded window
+and then answers 409 `provisioning_in_progress` — it never reads or mutates
+a half-provisioned agent. A `created` row is a pure read: the recorded
+agent and its stored setup state are returned with 200, no re-attach, no
+host write and no second start. A deleted agent leaves the row `created`
+with a NULL id and answers 409 `provisioning_agent_deleted`. A `failed` row
+existed only before any agent was published; exactly one same-key retry may
+take it over, adopt an agent its crashed predecessor left, ensure the PVC
+and finish. The credential-save route rechecks an offering agent's setup
+and starts it cap-aware when the last required credential made it complete
+(the credential response is unchanged).
 
 Steps, in order: validate and accept the offering (harness enabled, image
 from an approved registry with a digest pin, interface supported, the
@@ -350,9 +352,11 @@ owner's max-running cap; the agent stays created and stopped, exactly the
 start route's 409) / `agent_limit_reached` / `agent_name_taken`; 422
 `offering_unsupported` with a top-level `requirements` array naming every
 refused requirement (a harness disabled in the live catalogue, an image
-outside the approved registries, an interface this console does not serve,
-a baseline that weakens the platform policy, a required binding with no
-registered provider) — nothing is created; 502
+outside the approved registries, an interface the selected harness row does
+not declare,
+a baseline that weakens the platform policy) — nothing is created; 422
+`binding_unresolved` with the logical binding names when a required
+organization binding has no registered provider; 502
 `offering_source_unavailable` (retryable) / `volume_provision_failed`;
 507 `storage_quota_exceeded`; 500. Audit: one `agent.provision` line
 (`agentId`, `offeringId`, `offeringVersion`, `outcome`) — never the

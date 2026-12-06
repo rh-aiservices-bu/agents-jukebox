@@ -125,7 +125,6 @@ export {
   putPolicyOverride,
 } from './policy-override-store.js';
 export {
-  deleteProvisionRequest,
   getProvisionRequest,
   insertProvisionRequestIfAbsent,
   markProvisionRequestFailed,

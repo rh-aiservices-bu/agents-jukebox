@@ -27,7 +27,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   its hosts and starting it when its setup is complete); a concurrent
   duplicate of the same key never creates a second agent or rolls back the
   winner's — it returns the winner's agent or 409
-  `provisioning_in_progress`; the ledger's `pending|created|failed` state
+  `provisioning_in_progress`; the winner publishes the agent id together with
+  `created` only after every durable step and the start attempt (a duplicate
+  never sees a half-provisioned agent, and a completed replay is a pure
+  read); the ledger's `pending|created|failed` state
   makes a deleted agent's key answer `provisioning_agent_deleted` and lets
   one retry take over a failed pre-create attempt. The auto-start runs the
   start route's `checkRunningCap` (cap → that route's 409, agent created and

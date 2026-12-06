@@ -17,6 +17,7 @@ import {
   registerQuotaRoutes,
   registerSharedRegistryRoutes,
 } from './admin/index.js';
+import type { AgentCaller } from './agents/access.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -30,6 +31,8 @@ import {
   registerNetworkRequestRoutes,
   registerProvisionRoutes,
 } from './agents/index.js';
+import { computeOfferingSetup } from './agents/offering-setup.js';
+import { checkRunningCap } from './agents/routes.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
@@ -669,6 +672,7 @@ export async function registerRoutes(
         ...(options.agents.provisioning.provisionPollMs !== undefined
           ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
           : {}),
+        lockWaitMs: options.agents.lockWaitMs,
       });
     }
     // #94 — the quotas routes ride the same store the caps read (one wiring
@@ -774,8 +778,61 @@ export async function registerRoutes(
               ),
             );
           };
+    // #367 r2 — saving the last required credential completes an offering
+    // agent's setup: recheck it and start cap-aware (the spec's creation
+    // semantics). Runs after the credential lock; failures are logged and
+    // never change the credential POST's answer.
+    const afterCredentialCreated =
+      agents.store === undefined
+        ? undefined
+        : async (agentId: string, caller: AgentCaller) => {
+            const row = await agents.store.getAgentWithShares(agentId);
+            if (row?.agent.offering === undefined) {
+              return;
+            }
+            const setup = await computeOfferingSetup({
+              connections: row.agent.offering.connections ?? [],
+              resolveBinding: async (bindingRef) => {
+                if (sharedRegistryStore === undefined) {
+                  return undefined;
+                }
+                const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
+                return providers[0]?.providerName;
+              },
+              attachedProviderNames:
+                sharedRegistryStore === undefined
+                  ? []
+                  : (await sharedRegistryStore.listAttachedSharedProviders(agentId)).map(
+                      (provider) => provider.providerName,
+                    ),
+              credentialNames: (await credentials.store.list(agentId)).map((entry) => entry.name),
+            });
+            if (!setup.ready) {
+              return;
+            }
+            const status = await agents.runtime.statusOf(row.agent);
+            if (status === 'running' || status === 'starting' || status === 'stopping') {
+              return;
+            }
+            if (agents.quotas !== undefined) {
+              const refusal = await checkRunningCap({
+                agent: row.agent,
+                caller,
+                quotas: agents.quotas,
+                store: agents.store,
+                runtime: agents.runtime,
+              });
+              if (refusal !== undefined) {
+                return;
+              }
+            }
+            await agents.runtime.start(row.agent);
+            await agents.store.setOfferingStartError(agentId, null);
+          };
     registerCredentialRoutes(app, {
       store: credentials.store,
+      adminGroup,
+      ...(afterCredentialCreated !== undefined ? { afterCredentialCreated } : {}),
       gateway: credentials.gateway,
       // #176 — the create's in-lock liveness check (a store read, never an
       // auth re-run: ADR-011 order is unchanged) and the same lock bound the

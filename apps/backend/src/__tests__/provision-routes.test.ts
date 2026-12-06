@@ -24,13 +24,16 @@ import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
+  GROUP_MEMBER,
   type MemoryAgentStore,
   NO_AGENT_LIMIT,
   OWNER,
   SHARED_USER,
   STRANGER,
 } from './helpers/agents.js';
-import { sessionHeaders, TEST_ADMIN, testAuthDeps } from './helpers/auth.js';
+import { sessionHeaders, TEST_ADMIN, type TestAuthDeps, testAuthDeps } from './helpers/auth.js';
+import { createFakeCredentialGateway, createMemoryCredentialStore } from './helpers/credentials.js';
+import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
@@ -123,6 +126,12 @@ async function buildApp(deps: {
   networkGlobalAllow?: readonly string[];
   provisionPollMs?: number;
   quotas?: ReturnType<typeof createMemoryQuotasStore>;
+  auth?: TestAuthDeps;
+  credentials?: {
+    store: ReturnType<typeof createMemoryCredentialStore>;
+    gateway: ReturnType<typeof createFakeCredentialGateway>;
+  };
+  harnessStore?: ReturnType<typeof createMemoryHarnessStore>;
   lines: string[];
 }): Promise<FastifyInstance> {
   const stream = new Writable({
@@ -132,14 +141,23 @@ async function buildApp(deps: {
     },
   });
   return createApp({
-    auth: await testAuthDeps(),
+    auth: deps.auth ?? (await testAuthDeps()),
     agents: {
       store: deps.store,
       volumes: deps.volumes,
       limits: NO_AGENT_LIMIT,
       runtime: deps.runtime,
       ...(deps.quotas !== undefined ? { quotas: deps.quotas } : {}),
-      harnessStore: createMemoryHarnessStore(),
+      ...(deps.credentials !== undefined
+        ? {
+            credentials: {
+              store: deps.credentials.store,
+              gateway: deps.credentials.gateway,
+              credentialMaxPerAgent: 20,
+            },
+          }
+        : {}),
+      harnessStore: deps.harnessStore ?? createMemoryHarnessStore(),
       sharedRegistry: deps.registry,
       networkGlobalAllow: deps.networkGlobalAllow ?? ['*'],
       provisioning: {
@@ -195,6 +213,21 @@ async function setup(opts?: {
   return { app, store, volumes, runtime, registry, requests, log: lines };
 }
 
+async function releaseFromFixture(document = OFFERING_DOCKUMENT) {
+  const resolved = await provisioningOfferings().resolveOffering({ document });
+  return {
+    ...resolved.provenance,
+    runtime: {
+      cpu: resolved.offering.runtime.cpu,
+      memory: resolved.offering.runtime.memory,
+      volumeSize: resolved.offering.runtime.volumeSize,
+      interface: resolved.offering.runtime.interface,
+    },
+    policyBaseline: resolved.offering.openshell.policy,
+    connections: resolved.offering.configuration.connections,
+  };
+}
+
 function body(name: string, key: string): Record<string, unknown> {
   return {
     offering: { document: OFFERING_DOCKUMENT },
@@ -244,10 +277,10 @@ describe('#367 provisioning and setup', () => {
     ]);
     expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
     expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
-    const audit = ctx.log.find((line) => line.includes('"event":"agent.provision"'));
-    expect(audit).toBeDefined();
-    expect(audit).toContain('"offeringId":"paul"');
-    expect(audit).toContain('"outcome":"provisioned"');
+    const audits = ctx.log.filter((line) => line.includes('"event":"agent.provision"'));
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toContain('"offeringId":"paul"');
+    expect(audits[0]).toContain('"outcome":"provisioned"');
     // No document content or task input reaches the log.
     expect(ctx.log.join('\n')).not.toContain('repositoryUrl');
   });
@@ -306,8 +339,8 @@ describe('#367 provisioning and setup', () => {
     });
     expect(res.statusCode).toBe(422);
     const payload = res.json() as { error: { code: string }; requirements: string[] };
-    expect(payload.error.code).toBe('offering_unsupported');
-    expect(payload.requirements).toContain('configuration.connections');
+    expect(payload.error.code).toBe('binding_unresolved');
+    expect(payload.requirements).toEqual(['binding_unresolved']);
     expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
     expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
     await app.close();
@@ -386,7 +419,10 @@ describe('#367 provisioning and setup', () => {
     const id = (created.json() as { agent: { id: string } }).agent.id;
     await ctx.store.replaceShares(
       id,
-      [{ principalType: 'user', principal: SHARED_USER.sub }],
+      [
+        { principalType: 'user', principal: SHARED_USER.sub },
+        { principalType: 'group', principal: '/team-a' },
+      ],
       OWNER.sub,
       OWNER.sub,
     );
@@ -397,8 +433,14 @@ describe('#367 provisioning and setup', () => {
         headers: sessionHeaders(ctx.app, user),
       });
     expect((await as(SHARED_USER)).statusCode).toBe(200);
+    expect((await as(GROUP_MEMBER)).statusCode).toBe(200);
     expect((await as(TEST_ADMIN)).statusCode).toBe(200);
     expect((await as(STRANGER)).statusCode).toBe(404);
+    const anonymousGet = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/agents/${id}/setup`,
+    });
+    expect(anonymousGet.statusCode).toBe(401);
     const setupBody = (await as(OWNER)).json() as { ready: boolean; missing: unknown[] };
     expect(setupBody).toEqual({ ready: true, missing: [] });
     expect(JSON.stringify(setupBody)).not.toContain('ORG_MODEL_KEY');
@@ -515,62 +557,394 @@ describe('#367 provisioning and setup', () => {
     }
   });
 
-  it('resume after a crash past the attach re-applies the hosts and starts', async () => {
-    const first = await setup({ failStart: 'agent_runtime_failed' });
-    let agentId = '';
-    try {
-      const failed = await first.app.inject({
-        method: 'POST',
-        url: '/api/agents/from-offering',
-        headers: sessionHeaders(first.app, OWNER),
-        payload: body('paul-agent', 'idem-key-0010'),
-      });
-      expect(failed.statusCode).toBe(201);
-      const failedBody = failed.json() as {
-        agent: { id: string };
-        setup: { ready: boolean; missing: Array<{ kind: string }> };
-      };
-      agentId = failedBody.agent.id;
-      expect(failedBody.setup.ready).toBe(false);
-      expect(failedBody.setup.missing.some((entry) => entry.kind === 'start')).toBe(true);
-      // The recorded start failure is visible from the setup read.
-      const setupRead = await first.app.inject({
-        method: 'GET',
-        url: `/api/agents/${agentId}/setup`,
-        headers: sessionHeaders(first.app, OWNER),
-      });
-      expect(setupRead.json()).toMatchObject({
-        ready: false,
-        missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
-      });
-      // Simulate the crash window: the hosts have not landed yet.
-      await first.store.replaceConfig(agentId, { allowedHosts: [], env: {} });
-    } finally {
-      await first.app.close();
-    }
-    const retryRuntime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
-    const retryApp = await buildApp({
-      store: first.store,
-      volumes: first.volumes,
-      runtime: retryRuntime,
-      registry: first.registry,
-      requests: first.requests,
+  it('a failed row is taken over once, adopts its agent, ensures the PVC and starts', async () => {
+    const resolved = await provisioningOfferings().resolveOffering({
+      document: OFFERING_DOCKUMENT,
+    });
+    const seeded = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: {
+        ...resolved.provenance,
+        runtime: {
+          cpu: resolved.offering.runtime.cpu,
+          memory: resolved.offering.runtime.memory,
+          volumeSize: resolved.offering.runtime.volumeSize,
+          interface: resolved.offering.runtime.interface,
+        },
+        policyBaseline: resolved.offering.openshell.policy,
+        connections: resolved.offering.configuration.connections,
+      },
+    });
+    let seenHash = '';
+    let takenOver = 0;
+    const state = { value: 'failed' as 'failed' | 'pending' | 'created' };
+    const failedRequests: ProvisionRequestStore = {
+      async get() {
+        return { requestHash: seenHash, state: state.value, agentId: null };
+      },
+      async insert(_owner, _key, requestHash) {
+        seenHash = requestHash;
+        return { row: { requestHash, state: state.value, agentId: null }, inserted: false };
+      },
+      async recordAgent(_owner, _key) {
+        state.value = 'created';
+      },
+      async markFailed() {
+        state.value = 'failed';
+      },
+      async takeOverFailed() {
+        takenOver += 1;
+        state.value = 'pending';
+        return true;
+      },
+    };
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: failedRequests,
       lines: [],
     });
     try {
-      const retried = await retryApp.inject({
+      const res = await app.inject({
         method: 'POST',
         url: '/api/agents/from-offering',
-        headers: sessionHeaders(retryApp, OWNER),
+        headers: sessionHeaders(app, OWNER),
         payload: body('paul-agent', 'idem-key-0010'),
       });
-      expect(retried.statusCode).toBe(200);
-      expect(retryRuntime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
-      const config = await first.store.getConfig(agentId);
+      expect(res.statusCode).toBe(200);
+      expect((res.json() as { agent: { id: string } }).agent.id).toBe(seeded.id);
+      expect(takenOver).toBe(1);
+      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      const config = await ctx.store.getConfig(seeded.id);
       expect(config.allowedHosts).toContain('allowed.example');
-      expect(await first.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+      expect(state.value).toBe('created');
     } finally {
-      await retryApp.close();
+      await app.close();
+    }
+  });
+
+  it('interleaves a duplicate while the winner is still provisioning', async () => {
+    const base = createFakeAgentVolumes();
+    const entered = deferred();
+    const releaseGate = deferred();
+    const gatedVolumes = {
+      ...base,
+      async provision(input: { agentId: string; volumeName: string; size?: string }) {
+        entered.resolve();
+        await releaseGate.promise;
+        return base.provision(input);
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: gatedVolumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      provisionPollMs: 300,
+      lines: [],
+    });
+    try {
+      const winnerP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0012'),
+      });
+      await entered.promise;
+      const loser = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0012'),
+      });
+      expect(loser.statusCode).toBe(409);
+      expect(loser.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      releaseGate.resolve();
+      const winner = await winnerP;
+      expect(winner.statusCode).toBe(201);
+      const id = (winner.json() as { agent: { id: string } }).agent.id;
+      const replay = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0012'),
+      });
+      expect(replay.statusCode).toBe(200);
+      expect((replay.json() as { agent: { id: string } }).agent.id).toBe(id);
+      expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(base.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a duplicate returns the winner once the claim completes during its poll', async () => {
+    const base = createFakeAgentVolumes();
+    const entered = deferred();
+    const releaseGate = deferred();
+    const gatedVolumes = {
+      ...base,
+      async provision(input: { agentId: string; volumeName: string; size?: string }) {
+        entered.resolve();
+        await releaseGate.promise;
+        return base.provision(input);
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: gatedVolumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      provisionPollMs: 5000,
+      lines: [],
+    });
+    try {
+      const winnerP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0013'),
+      });
+      await entered.promise;
+      const loserP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0013'),
+      });
+      releaseGate.resolve();
+      const [winner, loser] = await Promise.all([winnerP, loserP]);
+      expect(winner.statusCode).toBe(201);
+      expect(loser.statusCode).toBe(200);
+      expect((loser.json() as { agent: { id: string } }).agent.id).toBe(
+        (winner.json() as { agent: { id: string } }).agent.id,
+      );
+      expect(base.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('saving the last required credential starts the ready offering agent', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const credentialStore = createMemoryCredentialStore();
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: credentialStore, gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect((await credentialStore.list(agent.id)).map((row) => row.name)).toEqual(['github']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the owned-agent cap refuses before any volume with 409 agent_limit_reached', async () => {
+    await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'existing-one',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+    });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      quotas: createMemoryQuotasStore({ maxAgentsPerUser: 1 }),
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0014'),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'agent_limit_reached' } });
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a delegated bearer provisions and reads setup; only the two routes delegate', async () => {
+    const auth = await testAuthDeps({
+      config: {
+        delegatedAudience: 'agents-jukebox-api',
+        delegatedClients: ['record-store-artie'],
+      },
+    });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      auth,
+      lines: [],
+    });
+    try {
+      const token = await auth.idp.signAccessToken({
+        sub: OWNER.sub,
+        preferred_username: 'owner',
+        email: 'owner@example.com',
+        groups: [],
+        aud: 'agents-jukebox-api',
+        azp: 'record-store-artie',
+      });
+      const headers = { authorization: `Bearer ${token}` };
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers,
+        payload: body('paul-agent', 'idem-key-0015'),
+      });
+      expect(created.statusCode).toBe(201);
+      const id = (created.json() as { agent: { id: string } }).agent.id;
+      const setup = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${id}/setup`,
+        headers,
+      });
+      expect(setup.statusCode).toBe(200);
+      // A route outside the allow-list stays non-delegable.
+      const notDelegable = await app.inject({
+        method: 'PATCH',
+        url: `/api/agents/${id}`,
+        headers,
+        payload: { description: 'changed' },
+      });
+      expect(notDelegable.statusCode).toBe(403);
+      expect(notDelegable.json()).toMatchObject({ error: { code: 'route_not_delegable' } });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a post-commit start failure is one audited provision line and a setup entry', async () => {
+    const lines: string[] = [];
+    const runtime = createFakeAgentRuntime({
+      startStatus: 'running',
+      statusOf: 'off',
+      failStart: 'agent_runtime_failed',
+    });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      lines,
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0016'),
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        setup: { ready: boolean; missing: Array<{ kind: string; code?: string }> };
+      };
+      expect(payload.setup.missing).toContainEqual({
+        kind: 'start',
+        name: 'start',
+        code: 'agent_runtime_failed',
+      });
+      const audits = lines.filter((line) => line.includes('"event":"agent.provision"'));
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toContain('"outcome":"start-failed"');
+      expect(lines.join('\n')).not.toContain('repositoryUrl');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an interface the harness catalog does not declare is refused as unsupported', async () => {
+    const harnessStore = createMemoryHarnessStore();
+    await harnessStore.updateHarness('ocbox', { interfaces: ['terminal'] });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      harnessStore,
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0017'),
+      });
+      expect(res.statusCode).toBe(422);
+      const payload = res.json() as { error: { code: string }; requirements: string[] };
+      expect(payload.error.code).toBe('offering_unsupported');
+      expect(payload.requirements).toContain('runtime.interface.supported');
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
+    } finally {
+      await app.close();
     }
   });
 
@@ -590,6 +964,7 @@ describe('#367 provisioning and setup', () => {
       statusOf: 'off',
       statusMap: agentStatusMap([{ agent: seeded, phase: 'ready' }]),
     });
+    const lines: string[] = [];
     const app = await buildApp({
       store: ctx.store,
       volumes: ctx.volumes,
@@ -597,7 +972,7 @@ describe('#367 provisioning and setup', () => {
       registry: ctx.registry,
       requests: memoryRequests(),
       quotas: createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 }),
-      lines: [],
+      lines,
     });
     try {
       const res = await app.inject({
@@ -610,6 +985,10 @@ describe('#367 provisioning and setup', () => {
       expect(res.json()).toMatchObject({ error: { code: 'running_limit_reached' } });
       expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(2);
+      const audits = lines.filter((line) => line.includes('"event":"agent.provision"'));
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toContain('"outcome":"running-cap-refused"');
+      expect(audits[0]).not.toContain('repositoryUrl');
     } finally {
       await app.close();
     }

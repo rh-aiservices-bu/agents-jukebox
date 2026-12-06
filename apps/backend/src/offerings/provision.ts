@@ -22,7 +22,6 @@ import {
   type Agent,
   type AgentConfig,
   type AgentOfferingRelease,
-  type AgentSetupMissingItem,
   type AgentSetupResponse,
   type AgentStatus,
   type FromOfferingRequest,
@@ -34,6 +33,7 @@ import {
 } from '@agents-jukebox/shared';
 
 import type { AgentErrorBody } from '../agents/access.js';
+import { computeOfferingSetup } from '../agents/offering-setup.js';
 import { AgentRuntimeError } from '../agents/runtime.js';
 import { SharedProviderAttachRefusal } from '../agents/shared-provider-attach.js';
 import type { AgentStore } from '../agents/store.js';
@@ -50,12 +50,7 @@ import {
   validateOfferingImage,
   validateOfferingRuntime,
 } from './accept.js';
-import {
-  OfferingError,
-  type OfferingInput,
-  type ResolvedOffering,
-  type SupportedOfferingRequirements,
-} from './types.js';
+import { OfferingError, type OfferingInput, type ResolvedOffering } from './types.js';
 import { unsupportedOfferingRequirements } from './validate.js';
 
 /** The idempotency ledger the route binds (SQL store or a test fake). */
@@ -96,12 +91,13 @@ export interface ProvisionDeps {
   requests: ProvisionRequestStore;
   /** Only the resolver: the route owns parsing and the size cap. */
   offerings: { resolveOffering(input: OfferingInput): Promise<ResolvedOffering> };
-  supported: SupportedOfferingRequirements;
   approvedRegistries: readonly string[];
   /** The policy the sandbox receives, for the baseline check (offering
    *  agents are private-mode, so no shared mount). */
   platformDefaultPolicy: AgentPolicy;
-  getHarness(harness: Harness): Promise<{ enabled: boolean } | undefined>;
+  getHarness(
+    harness: Harness,
+  ): Promise<{ enabled: boolean; interfaces?: readonly string[] } | undefined>;
   /** Logical bindingRef -> registered provider name, or undefined. */
   resolveBinding(bindingRef: string): Promise<string | undefined>;
   /** Attach through the #342 guard (throws SharedProviderAttachRefusal). */
@@ -126,12 +122,21 @@ export interface ProvisionDeps {
   cap: number;
 }
 
+export type ProvisionOutcome = 'provisioned' | 'start-failed' | 'running-cap-refused';
+
 export interface ProvisionResult {
   agent: Agent;
   setup: AgentSetupResponse;
   /** true = the request created the agent; false = an idempotent replay or
    *  a crash resume (the 200 path). */
   created: boolean;
+  /** Present only when THIS request performed the provisioning work: the
+   *  route writes exactly one `agent.provision` line with it (a completed
+   *  replay is a read and emits nothing). */
+  outcome?: ProvisionOutcome;
+  /** The start route's own cap-refusal body (route answers 409 after the
+   *  committed agent's audit line). */
+  refusal?: AgentErrorBody;
 }
 
 export class IdempotencyConflictError extends Error {
@@ -166,6 +171,15 @@ export class ProvisionStartCapRefused extends Error {
   constructor(readonly body: AgentErrorBody) {
     super(body.error.message);
     this.name = 'ProvisionStartCapRefused';
+  }
+}
+
+/** A required organization binding has no registered provider (#367 r2):
+ *  the spec's own `binding_unresolved` code, never a generic requirement. */
+export class ProvisionBindingUnresolvedError extends Error {
+  constructor(readonly bindings: readonly string[]) {
+    super(`required organization bindings are not registered: ${[...bindings].sort().join(', ')}`);
+    this.name = 'ProvisionBindingUnresolvedError';
   }
 }
 
@@ -346,11 +360,19 @@ function requiredConnections(connections: readonly OfferingConnection[]): Offeri
 }
 
 /** Every requirement this deployment cannot serve, collected so the 422
- *  names all of them (never the first only). */
-async function collectUnsupported(deps: ProvisionDeps, offering: Offering): Promise<string[]> {
+ *  names all of them (never the first only), plus the required logical
+ *  bindings with no registered provider. Interface support comes from the
+ *  offering's selected harness catalog row (its declared `interfaces`),
+ *  never a hardcoded all-supported list. */
+async function collectUnsupported(
+  deps: ProvisionDeps,
+  offering: Offering,
+): Promise<{ requirements: string[]; unresolvedBindings: string[] }> {
   const requirements: string[] = [];
+  const harness = offering.runtime.harness as Harness;
+  const row = await deps.getHarness(harness);
   try {
-    assertOfferingHarnessEnabled(await deps.getHarness(offering.runtime.harness as Harness));
+    assertOfferingHarnessEnabled(row);
   } catch (err) {
     requirements.push(
       err instanceof OfferingError && err.requirement !== undefined
@@ -388,17 +410,26 @@ async function collectUnsupported(deps: ProvisionDeps, offering: Offering): Prom
         : 'openshell.policy',
     );
   }
-  for (const requirement of unsupportedOfferingRequirements(offering, deps.supported)) {
+  for (const requirement of unsupportedOfferingRequirements(offering, {
+    harnesses: row?.enabled === true ? [harness] : [],
+    interfaces: row?.enabled === true ? (row.interfaces ?? []) : [],
+  })) {
     requirements.push(requirement.requirement);
   }
+  const unresolvedBindings: string[] = [];
   for (const connection of requiredConnections(offering.configuration.connections)) {
-    if (connection.source === 'organization' && connection.bindingRef !== undefined) {
-      if ((await deps.resolveBinding(connection.bindingRef)) === undefined) {
-        requirements.push('configuration.connections');
-      }
+    if (
+      connection.source === 'organization' &&
+      connection.bindingRef !== undefined &&
+      (await deps.resolveBinding(connection.bindingRef)) === undefined
+    ) {
+      unresolvedBindings.push(connection.bindingRef);
     }
   }
-  return [...new Set(requirements)];
+  return {
+    requirements: [...new Set(requirements)],
+    unresolvedBindings: [...new Set(unresolvedBindings)],
+  };
 }
 
 async function setupForAgent(
@@ -406,35 +437,12 @@ async function setupForAgent(
   agent: Agent,
   connections: readonly OfferingConnection[],
 ): Promise<AgentSetupResponse> {
-  const attached = new Set(await deps.listAttachedProviderNames(agent.id));
-  const credentials = new Set(await deps.listCredentialNames(agent.id));
-  const missing: AgentSetupMissingItem[] = [];
-  for (const connection of requiredConnections(connections)) {
-    if (connection.source === 'organization') {
-      const bindingRef = connection.bindingRef;
-      const provider = bindingRef === undefined ? undefined : await deps.resolveBinding(bindingRef);
-      if (provider === undefined) {
-        missing.push({
-          kind: 'shared-provider',
-          name: bindingRef ?? connection.id,
-          ...(bindingRef !== undefined ? { bindingRef } : {}),
-        });
-      } else if (!attached.has(provider)) {
-        missing.push({
-          kind: 'connection',
-          name: connection.id,
-          bindingRef: bindingRef ?? '',
-          sharedProvider: provider,
-        });
-      }
-    } else if (!credentials.has(connection.id)) {
-      // The relayed-credential table has no connectionId column; the
-      // documented convention is a credential whose name is the connection
-      // id (the reference client follows it).
-      missing.push({ kind: 'connection', name: connection.id });
-    }
-  }
-  return { ready: missing.length === 0, missing };
+  return computeOfferingSetup({
+    connections,
+    resolveBinding: deps.resolveBinding,
+    attachedProviderNames: await deps.listAttachedProviderNames(agent.id),
+    credentialNames: await deps.listCredentialNames(agent.id),
+  });
 }
 
 function releaseFor(resolved: ResolvedOffering): AgentOfferingRelease {
@@ -615,18 +623,20 @@ async function startProvision(
   deps: ProvisionDeps,
   agent: Agent,
   setup: AgentSetupResponse,
-): Promise<AgentSetupResponse> {
+): Promise<{ setup: AgentSetupResponse; outcome: ProvisionOutcome; refusal?: AgentErrorBody }> {
   try {
     await deps.start(agent);
     await deps.clearStartError(agent.id);
-    return setup;
+    return { setup, outcome: 'provisioned' };
   } catch (err) {
     if (err instanceof ProvisionStartCapRefused) {
-      throw err;
+      // The agent row (and its PVC/providers) committed; the route answers
+      // the start route's 409 after auditing this committed outcome.
+      return { setup, outcome: 'running-cap-refused', refusal: err.body };
     }
     const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
     await deps.recordStartError(agent.id, code);
-    return withStartError(setup, code);
+    return { setup: withStartError(setup, code), outcome: 'start-failed' };
   }
 }
 
@@ -636,16 +646,16 @@ function offeringInputOf(request: FromOfferingRequest): OfferingInput {
     : { reference: request.offering.reference };
 }
 
-/** Bounded wait for a concurrent winner to publish its agent id (#367 r1).
- *  Returns null only when the row stayed NULL for the whole window: the
- *  caller then attempts crash-before-record recovery or answers
- *  `provisioning_in_progress`, never a second create. */
-async function waitForAgentId(
+/** Bounded wait for a pending claim to settle (#367 r2). Returns null while
+ *  the winner is still provisioning — the caller answers
+ *  `provisioning_in_progress`, never a second create or a read of a partially
+ *  provisioned agent (the agent id is published only with `created`). */
+async function waitForSettled(
   deps: ProvisionDeps,
   ownerSub: string,
   idempotencyKey: string,
   requestHash: string,
-): Promise<string | null> {
+): Promise<ProvisionRequestView | null> {
   const deadline = Date.now() + (deps.provisionPollMs ?? 7000);
   for (;;) {
     const row = await deps.requests.get(ownerSub, idempotencyKey);
@@ -655,8 +665,8 @@ async function waitForAgentId(
     if (row.requestHash !== requestHash) {
       throw new IdempotencyConflictError();
     }
-    if (row.agentId !== null) {
-      return row.agentId;
+    if (row.state !== 'pending' || row.agentId !== null) {
+      return row;
     }
     if (Date.now() >= deadline) {
       return null;
@@ -667,51 +677,45 @@ async function waitForAgentId(
   }
 }
 
-/** Re-run the remaining provisioning steps on an agent this request (or its
- *  crashed predecessor) already created: re-apply the ceiling-filtered
- *  hosts, re-attach the providers, recompute setup and start when ready. */
-async function resumeProvision(
-  deps: ProvisionDeps,
-  agentId: string,
-  resolved: ResolvedOffering,
-): Promise<ProvisionResult> {
-  const found = await deps.store.getAgentWithShares(agentId);
-  if (found === undefined) {
-    // The row vanished after the ledger recorded it (the FK would normally
-    // null it): the same key cannot create a second row, so fail closed.
-    throw new ProvisionInProgressError();
-  }
-  const setup = await finishProvisioning(deps, found.agent, resolved.offering);
-  if (!setup.ready) {
-    return {
-      agent: found.agent,
-      setup: withStartError(setup, found.agent.offeringStartError),
-      created: false,
-    };
-  }
-  const status = await deps.statusOf(found.agent);
-  if (status === 'running' || status === 'starting' || status === 'stopping') {
-    return {
-      agent: found.agent,
-      setup: withStartError(setup, found.agent.offeringStartError),
-      created: false,
-    };
-  }
+/** A completed replay is a READ: return the recorded agent and its stored
+ *  setup state; never attach, write hosts or start again. */
+async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<ProvisionResult> {
+  const base = await setupForAgent(deps, agent, agent.offering?.connections ?? []);
   return {
-    agent: found.agent,
-    setup: await startProvision(deps, found.agent, setup),
+    agent,
+    setup: withStartError(
+      withProvisioningEntries(base, agent.offeringPendingOpenings ?? []),
+      agent.offeringStartError,
+    ),
     created: false,
   };
+}
+
+async function readCompleted(
+  deps: ProvisionDeps,
+  row: ProvisionRequestView,
+): Promise<ProvisionResult> {
+  if (row.agentId === null) {
+    throw new ProvisionAgentDeletedError();
+  }
+  const found = await deps.store.getAgentWithShares(row.agentId);
+  if (found === undefined) {
+    throw new ProvisionAgentDeletedError();
+  }
+  return readProvision(deps, found.agent);
 }
 
 /** Provision (or resume) one request. Throws the typed refusals; the route
  *  maps them to HTTP.
  *
- *  The claim is insert-first (#367 r1): the UNIQUE (owner, key) row decides
- *  the winner in one statement. A loser never runs the create path — it
- *  re-reads the winner's row (bounded poll for the agent id), returns the
- *  winner's agent, or answers `provisioning_in_progress`; it can never roll
- *  back an agent it did not create. */
+ *  The claim is insert-first (#367 r1/r2): the UNIQUE (owner, key) row decides
+ *  the winner in one statement, and the winner publishes `state='created'`
+ *  with the agent id only after EVERY durable step (agent row, PVC, provider
+ *  attach, allowed hosts) and the start attempt finished. A duplicate seeing
+ *  `pending` waits bounded and then answers `provisioning_in_progress`; it
+ *  never reads or mutates a half-provisioned agent. A failed row may be taken
+ *  over exactly once. Rollback deletes only an agent this request created (or
+ *  adopted from its own crashed attempt). */
 export async function executeProvision(
   deps: ProvisionDeps,
   ownerSub: string,
@@ -724,54 +728,41 @@ export async function executeProvision(
       throw new IdempotencyConflictError();
     }
     if (claim.row.state === 'created') {
-      if (claim.row.agentId === null) {
-        throw new ProvisionAgentDeletedError();
-      }
-      const resolved = await deps.offerings.resolveOffering(offeringInputOf(request));
-      return resumeProvision(deps, claim.row.agentId, resolved);
+      return readCompleted(deps, claim.row);
     }
     if (claim.row.state === 'failed') {
-      // A previous attempt stopped before an agent existed. Exactly one
-      // retry flips the row back to pending and runs; a concurrent retry
-      // loses that compare-and-set and waits.
       if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
         throw new ProvisionInProgressError();
       }
     } else {
-      const pendingAgentId =
-        claim.row.agentId ??
-        (await waitForAgentId(deps, ownerSub, request.idempotencyKey, requestHash));
-      const resolved = await deps.offerings.resolveOffering(offeringInputOf(request));
-      if (pendingAgentId !== null) {
-        return resumeProvision(deps, pendingAgentId, resolved);
-      }
-      // Crash before `recordAgent`: the winner's agent row may exist under
-      // this request's name and offering. Adopt it; never create a second.
-      const owned = await deps.store.listOwnedAgents(ownerSub);
-      const survivor = owned.find(
-        (candidate) =>
-          candidate.name === request.name &&
-          candidate.offering?.id === resolved.offering.metadata.id &&
-          candidate.offering?.version === resolved.offering.release.version,
-      );
-      if (survivor === undefined) {
+      const settled = await waitForSettled(deps, ownerSub, request.idempotencyKey, requestHash);
+      if (settled === null) {
         throw new ProvisionInProgressError();
       }
-      await deps.requests.recordAgent(ownerSub, request.idempotencyKey, survivor.id);
-      return resumeProvision(deps, survivor.id, resolved);
+      if (settled.state === 'created') {
+        return readCompleted(deps, settled);
+      }
+      if (settled.state === 'pending' && settled.agentId !== null) {
+        // Defensive: an id without `created` is not a publishable agent.
+        throw new ProvisionInProgressError();
+      }
+      if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
+        throw new ProvisionInProgressError();
+      }
     }
   }
 
-  // This request owns the claim (either it inserted it, or it won the
-  // failed→pending takeover). Any refusal before an agent exists marks the
-  // row failed so the same key can retry; after `recordAgent` the row is
-  // `created` and a retry resumes instead.
+  // This request owns the claim (insert winner, or the single failed→pending
+  // takeover). Refusals before an agent exists mark the row failed.
   let resolved: ResolvedOffering;
   try {
     resolved = await deps.offerings.resolveOffering(offeringInputOf(request));
     const unsupported = await collectUnsupported(deps, resolved.offering);
-    if (unsupported.length > 0) {
-      throw new ProvisionUnsupportedError(unsupported);
+    if (unsupported.unresolvedBindings.length > 0) {
+      throw new ProvisionBindingUnresolvedError(unsupported.unresolvedBindings);
+    }
+    if (unsupported.requirements.length > 0) {
+      throw new ProvisionUnsupportedError(unsupported.requirements);
     }
     applyTaskInputs(resolved.offering, request.taskInputs);
   } catch (err) {
@@ -779,45 +770,81 @@ export async function executeProvision(
     throw err;
   }
 
+  // Adopt a row a previous attempt of THIS request created and crashed
+  // before rollback/publication; never create a duplicate name.
+  const owned = await deps.store.listOwnedAgents(ownerSub);
+  const survivor = owned.find(
+    (candidate) =>
+      candidate.name === request.name &&
+      candidate.offering?.id === resolved.offering.metadata.id &&
+      candidate.offering?.version === resolved.offering.release.version,
+  );
   let agent: Agent;
   let created: boolean;
-  try {
-    ({ agent, created } = await createAgentRow(
-      deps,
-      ownerSub,
-      request.name,
-      resolved.offering,
-      releaseFor(resolved),
-    ));
-  } catch (err) {
-    await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
-    throw err;
-  }
-  await deps.requests.recordAgent(ownerSub, request.idempotencyKey, agent.id);
-
-  try {
-    await deps.provisionVolume({
-      agentId: agent.id,
-      volumeName: agent.volumeName,
-      size: resolved.offering.runtime.volumeSize,
-    });
-  } catch (err) {
-    if (created) {
-      // Roll back ONLY an agent this request created; a recovered agent's
-      // PVC may already be Bound (the winner's), so its failure is a start
-      // error later, never a delete of someone else's row.
-      const code =
-        err instanceof AgentVolumeError && err.code === 'quota_exceeded'
-          ? 'quota_exceeded'
-          : 'provision_failed';
-      await deps.store.deleteAgent(agent.id, ownerSub).catch(() => undefined);
-      await deps.removeVolume(agent.volumeName).catch(() => undefined);
+  if (survivor !== undefined) {
+    agent = survivor;
+    created = false;
+  } else {
+    try {
+      const row = await createAgentRow(
+        deps,
+        ownerSub,
+        request.name,
+        resolved.offering,
+        releaseFor(resolved),
+      );
+      agent = row.agent;
+      created = row.created;
+    } catch (err) {
       await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
-      throw new ProvisionVolumeError(code);
+      throw err;
     }
   }
 
-  const setup = await finishProvisioning(deps, agent, resolved.offering);
-  const finalSetup = setup.ready ? await startProvision(deps, agent, setup) : setup;
-  return { agent, setup: finalSetup, created };
+  try {
+    // Ensure the PVC on the resume path too: a crash after the agent row but
+    // before the provision leaves the claim absent (the start route's heal,
+    // applied here). An already-Existing claim is success.
+    try {
+      await deps.provisionVolume({
+        agentId: agent.id,
+        volumeName: agent.volumeName,
+        size: resolved.offering.runtime.volumeSize,
+      });
+    } catch (err) {
+      const alreadyExists =
+        err instanceof AgentVolumeError && err.code === 'create_failed' && err.httpStatus === 409;
+      if (!alreadyExists) {
+        throw err;
+      }
+    }
+    const setupBase = await finishProvisioning(deps, agent, resolved.offering);
+    let setup = setupBase;
+    let outcome: ProvisionOutcome = 'provisioned';
+    let refusal: AgentErrorBody | undefined;
+    if (setupBase.ready) {
+      const started = await startProvision(deps, agent, setupBase);
+      setup = started.setup;
+      outcome = started.outcome;
+      refusal = started.refusal;
+    }
+    // Publication boundary: the agent id becomes visible together with the
+    // completed state, never earlier.
+    await deps.requests.recordAgent(ownerSub, request.idempotencyKey, agent.id);
+    return {
+      agent,
+      setup,
+      created,
+      outcome,
+      ...(refusal !== undefined ? { refusal } : {}),
+    };
+  } catch (err) {
+    // The ledger row is never deleted; only this request's agent/PVC is
+    // rolled back (a duplicate never saw it: it is unpublished until the
+    // `created` update).
+    await deps.store.deleteAgent(agent.id, ownerSub).catch(() => undefined);
+    await deps.removeVolume(agent.volumeName).catch(() => undefined);
+    await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
+    throw err;
+  }
 }

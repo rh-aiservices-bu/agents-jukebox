@@ -1739,6 +1739,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (replied) return; // the ensure already answered (500/502/507)
       try {
         const status = await runtime.start(lookup.agent);
+        // #367 r2 — a successful start clears the offering auto-start's
+        // recorded failure, so the setup read no longer reports it.
+        if (lookup.agent.offering !== undefined) {
+          await store.setOfferingStartError(lookup.agent.id, null).catch((err) => {
+            req.log.warn(
+              { agentId: lookup.agent.id, err },
+              'agent start: start-error clear failed',
+            );
+          });
+        }
         // #224 — stamp the attempt BEFORE the post-lock re-read so the 202
         // body carries the new `updatedAt`.
         await stampUpdatedAt(req, req.params.id);
