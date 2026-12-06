@@ -54,6 +54,17 @@ export interface IdleStopGuard {
   /** The sweep's idle-since stamp: `agent_status.last_activity_at` must
    *  still be at or before it, i.e. no state-word change since the read. */
   idleSince: Date;
+  /** #374 fix r1 — the delivered-prompt grace: a prompt the host ACKED
+   *  (`session_outbox.delivered_at`) after this instant blocks the stop.
+   *  The ack lands a channel round-trip before the turn's first `working`
+   *  status event, so without the grace the guard sees no queued prompt and
+   *  a quiet stamp and stops a just-delivered turn. */
+  promptGraceSince: Date;
+  /** #374 fix r1 — the sweep's in-process terminal evidence, re-read here
+   *  under the lock: the sweep's snapshot predates the hold exec (up to 5 s)
+   *  and a socket attached in that window must abort the stop. Synchronous
+   *  by contract — it runs inside the open transaction. */
+  attached: () => boolean;
 }
 
 export interface DesiredStateResult extends LifecycleState {
@@ -208,8 +219,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
     // this replaced locked the runtime row before the agents row, which
     // deadlocked a concurrent requestRecreate (agents → runtime) on the same
     // agent. A guarded call (only a system stop) re-checks the volatile
-    // conditions under the agents lock and writes nothing when the row
-    // moved: one commit across sweeps/replicas (ADR-018 amendment #374).
+    // conditions under the agents lock — the delivered-prompt grace and the
+    // in-process terminal attachment included (#374 fix r1) — and writes
+    // nothing when the row moved: one commit across sweeps/replicas
+    // (ADR-018 amendment #374).
     async setDesiredState(agentId, desired, actor, guard) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return undefined;
@@ -229,6 +242,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               desired_state: string;
               keep_running: boolean;
               has_prompt: boolean;
+              recent_prompt: boolean;
               has_permission: boolean;
               quiet: boolean;
             }>(
@@ -238,6 +252,13 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       EXISTS (SELECT 1 FROM session_outbox o
                                WHERE o.agent_id = a.id AND o.delivered_at IS NULL
                                  AND o.kind = 'prompt') AS has_prompt,
+                      -- #374 fix r1 — a prompt the host acked inside the grace
+                      -- window may be mid-turn: its first working status
+                      -- event has not moved the activity stamp yet.
+                      EXISTS (SELECT 1 FROM session_outbox o
+                               WHERE o.agent_id = a.id AND o.kind = 'prompt'
+                                 AND o.delivered_at IS NOT NULL
+                                 AND o.delivered_at > $3::timestamptz) AS recent_prompt,
                       EXISTS (SELECT 1 FROM session_permission_requests p
                                WHERE p.agent_id = a.id AND p.state = 'requested')
                         AS has_permission,
@@ -247,19 +268,24 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                  FROM agents a
                 WHERE a.id = $1
                   FOR UPDATE OF a`,
-              [agentId, guard.idleSince],
+              [agentId, guard.idleSince, guard.promptGraceSince],
             );
             const row = checked.rows[0];
             if (row === undefined) {
               await client.query('ROLLBACK');
               return undefined;
             }
+            // The in-process attachment predicate runs last, under the lock
+            // and immediately before the write: a terminal attached during
+            // the sweep's gateway hold read aborts the stop (fix r1).
             if (
               row.desired_state !== 'running' ||
               row.keep_running ||
               row.has_prompt ||
+              row.recent_prompt ||
               row.has_permission ||
-              !row.quiet
+              !row.quiet ||
+              guard.attached()
             ) {
               await client.query('ROLLBACK');
               const current = await client.query<LifecycleRow>(

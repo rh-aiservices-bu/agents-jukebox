@@ -29,6 +29,14 @@ import type { ReconcileLogger } from './loop.js';
 
 export const RECONCILE_IDLE_INTERVAL_MS = 30_000;
 
+/** #374 fix r1 — the delivered-prompt grace: a prompt the host ACKED within
+ *  two sweeps of the commit blocks the stop. The ack (`delivered_at`) lands
+ *  a channel round-trip before the turn's first `working` status event, so
+ *  without it the guarded stop can kill a just-delivered turn. Two sweeps
+ *  keep the grace at least one full cadence wide; the bound stops a host
+ *  that acked and then died from pinning the agent running forever. */
+export const IDLE_PROMPT_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
+
 export interface IdleEvidence {
   sessionState: string | null;
   reportedState: string | null;
@@ -306,6 +314,13 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
     const actor: LifecycleActor = { type: 'system', reason: 'idle' };
     const stopped = await deps.intents.setDesiredState(candidate.agentId, 'stopped', actor, {
       idleSince: since as Date,
+      // #374 fix r1 — the volatile evidence the sweep's snapshot cannot
+      // cover: a prompt acked since the read (the turn's first `working`
+      // event may not have landed yet) and a terminal attached during the
+      // hold exec. The store re-checks both under the agents row lock;
+      // either one aborts the write and the next sweep re-decides.
+      promptGraceSince: new Date(now.getTime() - IDLE_PROMPT_GRACE_MS),
+      attached: () => deps.attachments.count(candidate.agentId) > 0,
     });
     if (stopped === undefined) {
       return 'failed';

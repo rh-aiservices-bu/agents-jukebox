@@ -16,10 +16,12 @@ import {
   createIdleStopSweeper,
   decideIdleStop,
   effectiveIdleMinutes,
+  IDLE_PROMPT_GRACE_MS,
   type IdleEvidence,
   type IdleStopSweeper,
   type IdleSweepResult,
   idleSinceOf,
+  RECONCILE_IDLE_INTERVAL_MS,
 } from '../reconciler/idle.js';
 
 const T = new Date('2026-01-01T00:00:00.000Z');
@@ -242,6 +244,10 @@ function setup(
     idleClassError?: string;
     quotas?: { idleStopMinutes: number; idleStopTerminalMinutes: number };
     attached?: boolean;
+    /** #374 fix r1 — flips the registry on while the hold exec runs: the
+     *  attach lands after the sweep's evidence snapshot (the race the guard
+     *  must catch). */
+    attachDuringHold?: boolean;
     lastDetach?: Date;
     intent?: (
       agentId: string,
@@ -252,6 +258,7 @@ function setup(
   } = {},
 ): Setup {
   let now = opts.now ?? at(31);
+  let attached = opts.attached === true;
   const deadlines = new Map<string, Date | null>();
   for (const c of candidates) {
     deadlines.set(c.agentId, c.idleStopAt);
@@ -274,6 +281,9 @@ function setup(
   );
   const audit = vi.fn();
   const readHold = vi.fn(async () => {
+    if (opts.attachDuringHold === true) {
+      attached = true;
+    }
     if (opts.hold instanceof Error) {
       throw opts.hold;
     }
@@ -306,7 +316,7 @@ function setup(
       }),
     },
     attachments: {
-      count: () => (opts.attached === true ? 1 : 0),
+      count: () => (attached ? 1 : 0),
       lastDetachedAt: () => opts.lastDetach,
     },
     audit,
@@ -348,10 +358,38 @@ describe('the sweep shell', () => {
       AGENT_A,
       'stopped',
       { type: 'system', reason: 'idle' },
-      { idleSince: T },
+      {
+        idleSince: T,
+        // #374 fix r1 — two sweeps of delivered-prompt grace.
+        promptGraceSince: new Date(at(31).getTime() - IDLE_PROMPT_GRACE_MS),
+        attached: expect.any(Function),
+      },
     );
+    const guard = s.intent.mock.calls[0]?.[3] as IdleStopGuard;
+    expect(guard.attached()).toBe(false);
+    // The grace must never be narrower than one sweep interval (fix r1: a
+    // delivered prompt always gets at least one full cadence to report).
+    expect(IDLE_PROMPT_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
     expect(s.audit).toHaveBeenCalledTimes(1);
     expect(s.audit).toHaveBeenCalledWith({ agentId: AGENT_A, status: 'stopping' });
+  });
+
+  it('an attach during the hold exec aborts at the guarded write (fix r1)', async () => {
+    const s = setup([candidate()], {
+      attachDuringHold: true,
+      // The store re-reads the attachment predicate under its lock; here the
+      // fake commits only when the guard still sees no socket.
+      intent: (agentId, _desired, _actor, guard) => ({
+        ...committedState(agentId),
+        committed: guard?.attached() !== true,
+      }),
+    });
+    const result = await s.sweep();
+    expect(s.intent).toHaveBeenCalledTimes(1);
+    const guard = s.intent.mock.calls[0]?.[3] as IdleStopGuard;
+    expect(guard.attached()).toBe(true);
+    expect(s.audit).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ candidates: 1, stopped: 0, waiting: 0, failed: 0 });
   });
 
   it('a second sweep whose guarded write did not commit audits nothing', async () => {

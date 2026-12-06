@@ -1125,7 +1125,8 @@ idle sweep (≤ 30 s) reads it and moves the warning deadline.
 
 Errors (check order): 401; 403 `origin_mismatch`; 403
 `agent_owner_required`; 404 `agent_not_found`; 400 `invalid_body` /
-`invalid_minutes`; 403 `keep_running_forbidden`; 500.
+`invalid_minutes`; 403 `keep_running_forbidden`; 429 `rate_limited` (the
+same 10/60 s sub-keyed bucket as the lifecycle routes, #184); 500.
 
 ### `POST /api/agents/:id/recreate`
 
@@ -2329,12 +2330,16 @@ settings; `0` disables a class). Web-only agents never stop.
 | terminal attached | the in-process attachment registry (one console replica) | any socket = no stop |
 | pending permission | `session_permission_requests.state = 'requested'` | any = no stop |
 | queued prompt | `session_outbox` `kind = 'prompt'` with `delivered_at IS NULL` | any = no stop |
+| delivered prompt | `session_outbox` `kind = 'prompt'` the host acked (`delivered_at`) within two sweeps of the commit (60 s at the current 30 s cadence) | any = no stop — the turn's first `working` status event may still be in flight |
 | keep-running | `agents.keep_running_until > now()` | suppresses the stop until the expiry |
 | hold | `$HOME/.jukebox/idle-hold` in the sandbox, read by ONE bounded exec only when the deadline is due (`aj-hold`, 24 h cap; a missing/expired/unparsable value is no hold; a read failure defers) | suppresses the stop |
 
 The stop is the guarded system form of `setDesiredState`: under the `agents`
 row lock it re-checks the intent, the keep-running expiry, the queued
-prompt, the requested permission and the activity stamp, then writes
+prompt, a prompt the host acked inside the delivered-prompt grace, the
+requested permission and the activity stamp, and re-reads the in-process
+terminal attachment registry immediately before the write (a socket attached
+during the sweep's hold exec aborts the stop); it then writes
 `desired_state = 'stopped'`, `stop_reason = 'idle'`, clears `idle_stop_at`
 and zeroes the failure budget. Exactly one audit line follows a commit:
 `agent.stop` `{ agentId, status, reason: 'idle' }` with `actor: 'system'`
@@ -2345,5 +2350,7 @@ agent (#375).
 The warning deadline is `idleSince + period` while waiting, the keep-running
 expiry while the switch is on, the hold expiry while held, and `null`
 otherwise. The sweep cadence makes the wall-clock stop up to 30 s later than
-the deadline; the guard re-reads the activity stamp, so a warning that is up
-to 30 s stale cannot cause a stop during a just-started turn.
+the deadline; the guard re-reads the activity stamp, the delivered-prompt
+ack and the attachment registry under the lock, so a warning that is up to
+30 s stale cannot cause a stop during a just-started turn or a just-attached
+terminal.

@@ -80,8 +80,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   default after upgrade, `0` disables a class, and a per-agent offering
   default can only shorten the period. Web-only agents never stop. The stop
   is a guarded system intent (re-checked under the agents row lock against
-  the keep-running switch, a queued prompt, a pending permission and the
-  activity stamp), writes exactly one `agent.stop` audit line with
+  the keep-running switch, a queued or just-delivered prompt, a pending
+  permission, the activity stamp and the terminal attachment registry),
+  writes exactly one `agent.stop` audit line with
   `reason: 'idle'` and `actor: 'system'`, and leaves the agent volume and
   session history untouched. The API projects `stopReason: 'idle'`,
   `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a

@@ -10126,6 +10126,30 @@ describe('idle stop (#374)', () => {
     }
   });
 
+  it('the keep-running switch carries the lifecycle 10/60 s rate limit (fix r1)', async () => {
+    const { app, agentA } = await setupWithQuotas();
+    try {
+      const put = () =>
+        withSession(
+          app,
+          OWNER,
+        )({
+          method: 'PUT',
+          url: `/api/agents/${agentA.id}/keep-running`,
+          payload: { minutes: 0 },
+        });
+      for (let i = 0; i < 10; i++) {
+        expect((await put()).statusCode, `request ${i}`).toBe(200);
+      }
+      const over = await put();
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+      expect(over.headers['retry-after']).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('a shared user gets 403 agent_owner_required and a stranger 404', async () => {
     const { app, agentA } = await setupWithQuotas();
     try {

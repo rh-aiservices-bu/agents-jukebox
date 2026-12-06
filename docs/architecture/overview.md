@@ -128,9 +128,10 @@ channel is absent past its grace; a connected channel suppresses execs) and
 never starts or stops a sandbox for it. Its third path is the idle stop
 (#374): every 30 s it sweeps running agents and writes the stopped intent
 as a system actor once the class period has elapsed with no terminal
-socket, pending permission, queued prompt, keep-running switch or
-`aj-hold` hold; the sandbox stops, the agent volume and session history
-stay, and the next message wakes the agent (#375).
+socket (re-checked under the row lock), pending permission, queued or
+freshly delivered prompt, keep-running switch or `aj-hold` hold; the
+sandbox stops, the agent volume and session history stay, and the next
+message wakes the agent (#375).
 
 When the OSC tier is stale or absent, the collector falls back to a
 screen-manifest capture (one `sh -c` exec: pane titles + the bottom 25

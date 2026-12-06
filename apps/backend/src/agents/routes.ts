@@ -1879,7 +1879,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     const quotasStore = quotas;
     app.put<{ Params: { id: string }; Body: unknown }>(
       '/api/agents/:id/keep-running',
-      { errorHandler: agentRouteErrorHandler },
+      // #374 fix r1 — the same 10/60 s sub-keyed bucket as the lifecycle
+      // siblings (#184): the switch is an intent write, not a read.
+      {
+        errorHandler: agentRouteErrorHandler,
+        config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+      },
       async (req, reply) => {
         const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
         if (!lookup.ok) {

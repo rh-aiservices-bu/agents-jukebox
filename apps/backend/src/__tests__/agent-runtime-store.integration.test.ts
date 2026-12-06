@@ -158,7 +158,13 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
 describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
   const IDLE_SINCE = new Date(Date.now() - 60_000);
   const SYSTEM = { type: 'system', reason: 'idle' } as const;
-  const GUARD = { idleSince: IDLE_SINCE };
+  // The grace threshold is an hour back: no prompt ack can sit inside it in
+  // the ordinary cases; a case that wants the grace arranges its own ack.
+  const GUARD = {
+    idleSince: IDLE_SINCE,
+    promptGraceSince: new Date(Date.now() - 3_600_000),
+    attached: () => false,
+  };
 
   async function runningQuiet(pool: Pool, agentId: string): Promise<void> {
     const store = bindAgentRuntimeStore(pool);
@@ -261,6 +267,64 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       } finally {
         await s.drop();
       }
+    }
+  });
+
+  it('a prompt acked inside the grace window aborts; an aged ack still stops (fix r1)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const sessionId = await sessionRow(pool, agentId);
+      const promptId = randomUUID();
+      // The host acked the prompt five seconds ago: its first `working`
+      // status event may still be in flight, so the stop must abort.
+      await pool.query(
+        `INSERT INTO session_outbox
+           (id, agent_id, session_id, kind, payload, created_by, delivered_at)
+         VALUES ($1, $2, $3, 'prompt', '{}'::jsonb, 'alice', now() - interval '5 seconds')`,
+        [promptId, agentId, sessionId],
+      );
+      const store = bindAgentRuntimeStore(pool);
+      const guard = { ...GUARD, promptGraceSince: new Date(Date.now() - 60_000) };
+      const fresh = await store.setDesiredState(agentId, 'stopped', SYSTEM, guard);
+      expect(fresh?.committed).toBe(false);
+      expect(await desiredState(pool, agentId)).toBe('running');
+      expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+
+      // The same ack aged out of the twice-per-sweep window without any
+      // state-word change: a genuinely abandoned turn still stops.
+      await pool.query(
+        "UPDATE session_outbox SET delivered_at = now() - interval '2 hours' WHERE id = $1",
+        [promptId],
+      );
+      const aged = await store.setDesiredState(agentId, 'stopped', SYSTEM, guard);
+      expect(aged?.committed).toBe(true);
+      expect(aged?.stopReason).toBe('idle');
+      expect(await desiredState(pool, agentId)).toBe('stopped');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an in-process terminal attach at the guard aborts the write (fix r1)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      let calls = 0;
+      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, {
+        ...GUARD,
+        attached: () => {
+          calls += 1;
+          return true;
+        },
+      });
+      expect(result?.committed).toBe(false);
+      expect(calls).toBe(1);
+      expect(await desiredState(pool, agentId)).toBe('running');
+      expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+    } finally {
+      await s.drop();
     }
   });
 
