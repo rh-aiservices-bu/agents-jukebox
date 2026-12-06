@@ -488,9 +488,9 @@ credentials' `aj-*` platform profiles; sandbox templates no longer exist (#80, A
 ## Audit logging
 
 Every audited route writes exactly one structured `audit` line after its
-commit — on the success path, or on a committed-then-502 path below
-(ADR-015, #194). A post-commit failure that pre-empts the line is a bug
-(#275), not a sanctioned exception:
+commit — on the success path, or on a committed-then-error path (502 or
+500, below; ADR-015, #194, #275). A post-commit failure that pre-empts the
+line is a bug (#275), not a sanctioned exception:
 `{ audit: true, event, …target fields }` at `info` with `msg: 'audit'`. The
 actor rides the auth gate's child-logger binding (§ Console authentication
 below): every line a
