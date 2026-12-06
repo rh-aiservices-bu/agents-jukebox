@@ -982,6 +982,79 @@ describe('Chat', () => {
     await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`));
   });
 
+  it('a selection made before the URL commits beats a late probe 404 (#362 acceptance fix)', async () => {
+    const newest: SessionSummary = {
+      ...SESSION,
+      id: 's3',
+      title: 'Newest topic',
+      createdAt: '2026-12-05T00:00:02.000Z',
+    };
+    const older: SessionSummary = {
+      ...SESSION,
+      id: 's2',
+      title: 'Older topic',
+      createdAt: '2026-12-05T00:00:01.000Z',
+    };
+    const probe = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=1`) {
+          return probe.promise;
+        }
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          return Promise.resolve(jsonResponse(200, { sessions: [newest, older] }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s3/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      // The `sessionId` prop holds the selection at B: the user's click is the
+      // only thing that writes the URL, and the render under test must not
+      // let the probe's 404 rewrite it.
+      <Chat agentId={AGENT_ID} sessionId="s2" streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+
+    // The restored id is outside the list, so its id-scoped probe is parked.
+    // The sidebar row B is the user's explicit choice; dispatching the click
+    // outside `act` leaves React Router's startTransition location update
+    // pending, exactly as it can be in the browser, so the rendered URL still
+    // names the old session when the probe answers.
+    const row = screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement;
+    row.click();
+    probe.resolve(
+      jsonResponse(404, { error: { code: 'session_not_found', message: 'session not found' } }),
+    );
+    // Microtasks run before the transition's render task; no act() wrapper
+    // here, because entering act() flushes the transition first.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    await act(async () => {});
+
+    // The choice owns the view: B keeps the conversation and its URL, and the
+    // parked 404 never falls back to the newest session.
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`);
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`);
+    const current = screen
+      .getAllByRole('button')
+      .find((button) => button.getAttribute('aria-current') === 'page');
+    expect(current?.textContent).toContain('Older topic');
+  });
+
   it('an upper-case URL session id selects its canonical row and DELETE clears it (#362 acceptance fix)', async () => {
     const sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     const existing: SessionSummary = { ...SESSION, id: sessionId, title: 'Restored topic' };
@@ -1695,6 +1768,123 @@ describe('Chat', () => {
     await waitFor(() => expect(probeCalls).toBe(1));
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
     await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s2`));
+  });
+
+  it('a failed DELETE never releases a newer claim for the same session (#362 acceptance fix)', async () => {
+    const active: SessionSummary = {
+      ...SESSION,
+      id: 's1',
+      title: 'Active topic',
+      createdAt: '2026-12-05T00:00:02.000Z',
+    };
+    const other: SessionSummary = {
+      ...SESSION,
+      id: 's2',
+      title: 'Other topic',
+      createdAt: '2026-12-05T00:00:01.000Z',
+    };
+    let listCalls = 0;
+    let probeCalls = 0;
+    let activeDeleteCalls = 0;
+    const refresh = deferred<Response>();
+    const firstDelete = deferred<Response>();
+    const backgroundDelete = deferred<Response>();
+    const secondDelete = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          listCalls += 1;
+          if (listCalls === 1) {
+            return Promise.resolve(jsonResponse(200, { sessions: [active, other] }));
+          }
+          return refresh.promise;
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s1/events?limit=1`) {
+          // Had the failed first request dropped the second's claim, this
+          // refresh would probe, and the family's 404 would auto-open the
+          // other session and rewrite the URL.
+          probeCalls += 1;
+          return Promise.resolve(
+            jsonResponse(404, {
+              error: { code: 'session_not_found', message: 'session not found' },
+            }),
+          );
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'POST' && path === `${SESSIONS_PATH}/s1/messages`) {
+          return Promise.resolve(jsonResponse(202, { sessionId: 's1', seq: 2 }));
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s1`) {
+          activeDeleteCalls += 1;
+          return activeDeleteCalls === 1 ? firstDelete.promise : secondDelete.promise;
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/s2`) {
+          return backgroundDelete.promise;
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=s1`,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+
+    // Start a list refresh and hold its snapshot (the first accepted message
+    // bumps the list version).
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'title me' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await waitFor(() => expect(listCalls).toBe(2));
+
+    // First confirmation of the active session: its DELETE stays pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    // A background delete takes the spinner, which re-enables the active
+    // row's button while its first DELETE is still pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Other topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    // A second confirmation of the active session takes over the claim.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    expect(activeDeleteCalls).toBe(2);
+
+    // The first request fails: it must release only its own claim, never the
+    // second request's.
+    await act(async () => {
+      firstDelete.resolve(
+        jsonResponse(500, { error: { code: 'internal', message: 'delete failed' } }),
+      );
+    });
+    // The held refresh no longer shows the active row (the server can commit
+    // before the response lands). The second claim holds: no probe, no
+    // fallback, no URL rewrite.
+    await act(async () => {
+      refresh.resolve(jsonResponse(200, { sessions: [other] }));
+    });
+    expect(probeCalls).toBe(0);
+    expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
+
+    // The second DELETE settles the view: empty state, cleared URL, row gone.
+    await act(async () => {
+      secondDelete.resolve(jsonResponse(204, undefined));
+    });
+    expect(await screen.findByText('Start a conversation')).toBeInTheDocument();
+    await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}`));
+    expect(screen.queryByText('Active topic')).toBeNull();
   });
 
   it('a DELETE 404 session_not_found removes the row (it is already gone)', async () => {
