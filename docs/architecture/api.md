@@ -706,9 +706,11 @@ request wrote (#169, compare-and-set): a `config_version` bump landing
 between the write and the stamp — e.g. a shared-providers replace, which
 takes no agent lock — refuses the stamp, so the response reports
 `restartRequired: true` instead of silently clearing it. The audit line
-survives a post-commit failure — the applied branch's re-read/stamp, the
-pending bump or the final read: the committed host count is already in
-hand, so `agent.config` is emitted and the request still answers 500 (#275).
+survives a post-commit failure of the applied branch's re-read/stamp or
+the final response read: the committed host count is already in hand, so
+`agent.config` is emitted and the request still answers today's 500 (#275).
+The pending-bump leg keeps its log-and-continue: it cannot throw, so it
+neither loses the line nor changes the answer.
 
 Errors (check order): 401; 403 `origin_mismatch`; 404
 `agent_not_found` (malformed id, unknown agent, stranger, or the agent

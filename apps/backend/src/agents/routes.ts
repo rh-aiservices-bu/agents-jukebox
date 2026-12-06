@@ -1266,12 +1266,13 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             return sendRuntimeError(req, reply, outcome.error);
           }
           // #275 — exactly one `agent.config` line for the committed write,
-          // never before it: the applied branch's re-read/stamp, the pending
-          // bump and the response read all run inside this one guard. A throw
-          // anywhere there emits the line with the committed host count
-          // already in hand (`replaceConfig`'s RETURNING) and rethrows — the
-          // caller's answer stays today's 500 — while the success path emits
-          // after the guard, so no path can write the line twice.
+          // never before it: the applied branch's re-read/stamp and the
+          // response read run inside this one guard (the pending bump keeps
+          // its own log-and-continue and cannot throw). A throw in the guard
+          // emits the line with the committed host count already in hand
+          // (`replaceConfig`'s RETURNING) and rethrows — the caller's answer
+          // stays today's 500 — while the success path emits after the
+          // guard, so no path can write the line twice.
           let current: AgentConfig;
           try {
             if (outcome.kind === 'applied') {

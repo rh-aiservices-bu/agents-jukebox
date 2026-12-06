@@ -508,10 +508,11 @@ still holds the rule; `applied` names the outcome), `agent.config` with
 committed, so a failed delete, a lock-wait expiry, an ownership conflict or
 a vanished row emits nothing. Two post-commit steps that could pre-empt a
 line are ordered or guarded so they cannot (#275): the config PUT's
-post-commit legs — the applied branch's re-read/stamp, the pending bump and
-the final response read — run inside one guard that emits `agent.config`
-with the committed host count before rethrowing (the answer stays today's
-500), and the shared-providers PUT
+applied branch (the re-read and stamp) and its final response read run
+inside one guard that emits `agent.config` with the committed host count
+before rethrowing (the answer stays today's 500), while the pending
+`config_version` bump keeps its log-and-continue and cannot lose the line;
+and the shared-providers PUT
 writes `agent.shared-providers` immediately after the committed replace,
 before the `config_version` bump whose failure is likewise an unchanged 500.
 
