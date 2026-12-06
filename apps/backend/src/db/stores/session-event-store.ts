@@ -169,8 +169,10 @@ export async function appendSessionEventTo(
 
 /** The one transaction body. `afterInsert` runs only in the new-row branch,
  *  between the INSERT and the COMMIT — #355's prompt command and #356's
- *  permission row ride there so the event and its side row are atomic. The
- *  duplicate branch rolls the counter bump back and never calls it.
+ *  permission row ride there so the event and its side row are atomic. It
+ *  receives the append result: #375's outbox write takes the event's `seq` as
+ *  its per-session acceptance number. The duplicate branch rolls the counter
+ *  bump back and never calls it.
  *  `requireContent` defaults ON here (and in both other production
  *  wrappers): a host replay after reconnect may not repopulate a
  *  content-deleted session. The permission store's own transactions call
@@ -178,7 +180,7 @@ export async function appendSessionEventTo(
 export async function appendSessionEventWithEffect(
   db: TransactionalDb,
   draft: SessionEventDraft,
-  afterInsert?: (client: Queryable) => Promise<void>,
+  afterInsert?: (client: Queryable, appended: AppendSessionEventResult) => Promise<void>,
   options?: AppendSessionOptions,
 ): Promise<AppendSessionEventResult> {
   const guarded: AppendSessionOptions = { requireContent: true, ...options };
@@ -189,7 +191,7 @@ export async function appendSessionEventWithEffect(
     try {
       const appended = await appendSessionEventTo(client, draft, guarded);
       if (!appended.duplicate) {
-        await afterInsert?.(client);
+        await afterInsert?.(client, appended);
         await client.query('COMMIT');
         return appended;
       }
@@ -216,10 +218,14 @@ export async function appendSessionEvent(
 }
 
 /** #355 — the user message event and its prompt command commit in one
- *  transaction (exactly-once delivery starts at the durable write). #362's
- *  title rides the same `afterInsert`, so a duplicate `hostEventId` (which
- *  rolls the transaction back without running it) can never title a
- *  session; the content guard is inherited from
+ *  transaction (exactly-once delivery starts at the durable write). The
+ *  prompt's acceptance number is the event's `seq` (assigned under the
+ *  session row lock by the same append, #375; the session's outbox counter
+ *  keeps it monotone when a command without an event went first), so
+ *  acceptance order is commit order and the outbox write needs no second
+ *  lock. #362's title rides the same `afterInsert`, so a duplicate
+ *  `hostEventId` (which rolls the transaction back without running it) can
+ *  never title a session; the content guard is inherited from
  *  `appendSessionEventWithEffect` (a late host replay is refused). */
 export async function appendSessionEventWithOutbox(
   db: TransactionalDb,
@@ -231,8 +237,8 @@ export async function appendSessionEventWithOutbox(
   return appendSessionEventWithEffect(
     db,
     draft,
-    async (client) => {
-      await enqueueOutbox(client, outbox);
+    async (client, appended) => {
+      await enqueueOutbox(client, outbox, appended.seq);
       if (effects?.sessionTitle !== undefined) {
         await setSessionTitleIfEmpty(client, draft.sessionId, effects.sessionTitle);
       }

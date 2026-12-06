@@ -532,15 +532,16 @@ prompt stays queued and is replayed after the next `hello`, the host
 de-duplicating by command id, so it is delivered exactly once. Until that
 hello replay finishes the socket is not usable for direct sends: a prompt
 committed in the window stays queued and the drain walks the durable outbox
-page by page in per-agent acceptance order — `session_outbox.accept_seq`
-(migration `029`), taken from the `session_outbox_acceptance` counter row
-inside the accepting transaction, whose lock is held to commit, so the
-sequence is the accepting transaction's commit order — the `202` is
-answered only after that commit — and the transaction-start `created_at`
-(which a late-committing row can sort behind the cursor on) never decides
-delivery. A nudge restarts the walk from the oldest row — so
-the host sees the older prompts first however large the backlog, and a wake
-never reorders prompts. `delivered_at` flips only on the host's
+one session at a time, page by page, in that session's acceptance order —
+`session_outbox.accept_seq` (migration `029`): the accepting event's `seq`,
+or the next number of the session's own counter (`sessions.outbox_seq`) for
+a command without an event, both assigned under the session row lock inside
+the accepting transaction, so the sequence is that transaction's commit order
+and the write adds no second lock — the `202` is answered only after that
+commit — and the transaction-start `created_at` (which a late-committing row
+can sort behind the cursor on) never decides delivery. A nudge restarts the
+walk from the oldest pending session — so the host sees the older prompts
+first however large the backlog, and a wake never reorders prompts. `delivered_at` flips only on the host's
 `command_ack`, never on write-to-socket. The stored
 event is published on the in-process bus before the `202` reaches the caller,
 and the cap refusal's commit is published and audited too (one

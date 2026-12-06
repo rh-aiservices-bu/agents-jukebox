@@ -157,6 +157,7 @@ export {
   enqueueOutbox,
   enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
+  listUndeliveredOutboxSessions,
   markOutboxDelivered,
   type OutboxRow,
 } from './session-outbox-store.js';

@@ -87,9 +87,19 @@ export interface SessionEventStore {
 }
 
 export interface SessionOutboxStore {
-  /** Acceptance order (#375); `after` is the previous page's last
-   *  `acceptSeq` (a monotone number, migration `029`). */
-  listUndelivered(agentId: string, limit: number, after?: number): Promise<OutboxRow[]>;
+  /** #375 — the sessions with at least one undelivered command; the drain
+   *  walks each session's keyset separately because acceptance order is per
+   *  session. */
+  listPendingSessions(agentId: string): Promise<string[]>;
+  /** Acceptance order within the session (#375); `after` is the previous
+   *  page's last `acceptSeq` (a monotone number unique per session,
+   *  migration `029`). */
+  listUndelivered(
+    agentId: string,
+    sessionId: string,
+    limit: number,
+    after?: number,
+  ): Promise<OutboxRow[]>;
   markDelivered(agentId: string, id: string): Promise<boolean>;
 }
 
@@ -324,44 +334,49 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     // #375 — the ordered outbox drain. The socket registered before this ran
     // is replay-pending: the registry refuses command sends and records a
     // nudge instead, so a prompt committed mid-drain cannot overtake the
-    // backlog. The walk is keyset-paged over the durable outbox in per-agent
-    // acceptance order (`accept_seq`, migration `029`: assigned under the
-    // counter row's lock inside the accepting transaction, so it is the
-    // accepting transaction's commit order — the `202` is answered after
-    // that commit — not the transaction-start `created_at`).
+    // backlog. The walk is per session — acceptance order is per session —
+    // and keyset-paged over the durable outbox in that session's acceptance
+    // order (`accept_seq`, migration `029`: the accepting event's `seq` or
+    // the session counter's next number, both assigned under the session row
+    // lock inside the accepting transaction, so it is the accepting
+    // transaction's commit order — the `202` is answered after that commit —
+    // not the transaction-start `created_at`).
     // A row that commits late can therefore never sort behind the cursor —
-    // its number is taken only after the earlier acceptance ended — which is
+    // no higher number can commit before it within the session — which is
     // the ordering a `created_at` cursor could not give. A full page asks
     // for the rows after its last acceptance number, so a backlog larger
     // than one page is fully sent before the socket may turn ready. Ids
     // already sent are skipped (a row stays undelivered until its
-    // `command_ack`). A nudge restarts the walk from the oldest row, so a
-    // row accepted after the last read still goes out before the socket
-    // turns ready. Only when no nudge is pending does the channel turn
-    // ready — that check and `markReady` run without an await between them,
-    // so a send either lands in this drain or starts after it.
+    // `command_ack`). A nudge restarts the walk from the oldest pending
+    // session, so a row accepted after the last read still goes out before
+    // the socket turns ready. Only when no nudge is pending does the channel
+    // turn ready — that check and `markReady` run without an await between
+    // them, so a send either lands in this drain or starts after it.
     const drainOutbox = async (): Promise<void> => {
       const sent = new Set<string>();
       for (;;) {
-        let after: number | undefined;
-        for (;;) {
-          const pending = await deps.outboxStore.listUndelivered(
-            agentId,
-            OUTBOX_FLUSH_LIMIT,
-            after,
-          );
-          for (const row of pending) {
-            if (sent.has(row.id)) {
-              continue;
+        for (const sessionId of await deps.outboxStore.listPendingSessions(agentId)) {
+          let after: number | undefined;
+          for (;;) {
+            const pending = await deps.outboxStore.listUndelivered(
+              agentId,
+              sessionId,
+              OUTBOX_FLUSH_LIMIT,
+              after,
+            );
+            for (const row of pending) {
+              if (sent.has(row.id)) {
+                continue;
+              }
+              sent.add(row.id);
+              send(ws, { type: 'command', id: row.id, command: row.payload });
+              state.commands += 1;
             }
-            sent.add(row.id);
-            send(ws, { type: 'command', id: row.id, command: row.payload });
-            state.commands += 1;
+            if (pending.length < OUTBOX_FLUSH_LIMIT) {
+              break;
+            }
+            after = pending.at(-1)?.acceptSeq;
           }
-          if (pending.length < OUTBOX_FLUSH_LIMIT) {
-            break;
-          }
-          after = pending.at(-1)?.acceptSeq;
         }
         if (!registry.takeQueued(agentId, ws)) {
           break;

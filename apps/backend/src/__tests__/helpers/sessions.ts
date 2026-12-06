@@ -62,9 +62,9 @@ export interface MemorySessions {
   outbox: OutboxRow[];
   /** Flips `delivered_at` at most once; true only for the flipping call. */
   markDelivered(agentId: string, id: string): boolean;
-  /** Acceptance order, keyset-paged: `after` is the previous page's last
-   *  `acceptSeq` (the SQL store's `ORDER BY accept_seq`, #375). */
-  listUndelivered(agentId: string, after?: number): OutboxRow[];
+  /** The agent's pending commands, grouped by session (acceptance order is
+   *  per session; the SQL store's `ORDER BY accept_seq`, #375). */
+  listUndelivered(agentId: string): OutboxRow[];
   /** The next `appendEvent` waits for this before it writes (race tests). */
   deferNextAppend(wait: Promise<void>): void;
   /** Resolves when a deferred `appendEvent` reaches its gate. */
@@ -96,17 +96,26 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   const outboxStarted = deferred<void>();
   let outboxStartedResolved = false;
 
-  // The SQL store takes the number from a per-agent counter at acceptance;
-  // the double's monotone per-agent counter mirrors that (#375).
-  const acceptSeqByAgent = new Map<string, number>();
+  // The SQL store bumps the session's acceptance counter at acceptance and
+  // numbers the row `GREATEST(counter + 1, <the event's seq>)`; the double
+  // mirrors that per session (#375).
+  const outboxSeqBySession = new Map<string, number>();
 
-  function buildOutbox(input: EnqueueOutboxInput): OutboxRow {
+  /** The double's acceptance write: assign the per-session number (the
+   *  accepting event's `seq` when the command rode one, else the counter's
+   *  next) and build the row. The command id is validated first so a
+   *  duplicate throws before any memory write. */
+  function newOutboxId(input: EnqueueOutboxInput): string {
     const id = input.id ?? randomUUID();
     if (outbox.some((row) => row.id === id)) {
       throw new Error(`duplicate outbox id: ${id}`);
     }
-    const acceptSeq = (acceptSeqByAgent.get(input.agentId) ?? 0) + 1;
-    acceptSeqByAgent.set(input.agentId, acceptSeq);
+    return id;
+  }
+
+  function buildOutbox(input: EnqueueOutboxInput, id: string, eventSeq: number): OutboxRow {
+    const acceptSeq = Math.max((outboxSeqBySession.get(input.sessionId) ?? 0) + 1, eventSeq);
+    outboxSeqBySession.set(input.sessionId, acceptSeq);
     return {
       id,
       agentId: input.agentId,
@@ -163,9 +172,9 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     if (existing !== undefined) {
       return { seq: existing.seq, duplicate: true };
     }
-    // Build the outbox row first: a duplicate id throws before any write,
-    // so the memory "transaction" leaves neither row behind.
-    const outboxRow = outboxInput === undefined ? undefined : buildOutbox(outboxInput);
+    // Validate the command id first: a duplicate throws before any write, so
+    // the memory "transaction" leaves neither row behind.
+    const outboxId = outboxInput === undefined ? undefined : newOutboxId(outboxInput);
     const gate = appendGate;
     appendGate = undefined;
     if (gate !== undefined) {
@@ -196,7 +205,9 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     current.nextSeq = seq + 1;
     current.lastSeq = seq;
     current.lastEventAt = new Date(now()).toISOString();
-    if (outboxRow !== undefined) outbox.push(outboxRow);
+    if (outboxInput !== undefined && outboxId !== undefined) {
+      outbox.push(buildOutbox(outboxInput, outboxId, seq));
+    }
     // #362 — the title rides the same atomic append; a session that already
     // has one is never overwritten (the SQL `WHERE title = ''`).
     if (effects?.sessionTitle !== undefined && current.title === '') {
@@ -364,21 +375,32 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     },
   };
 
-  // The SQL read is `ORDER BY accept_seq` with a keyset cursor (#375).
-  // Tests may rewrite `createdAt` on a row to model a transaction that began
-  // early but accepted late; delivery order must follow `acceptSeq`.
-  const listPending = (agentId: string, after?: number): OutboxRow[] => {
-    const ordered = outbox
-      .filter((row) => row.agentId === agentId)
+  // The SQL read is `ORDER BY accept_seq` within a session, keyset-paged
+  // (#375). Tests may rewrite `createdAt` on a row to model a transaction
+  // that began early but accepted late; delivery order must follow the
+  // per-session `acceptSeq`.
+  const pendingFor = (agentId: string, sessionId: string, after?: number): OutboxRow[] =>
+    outbox
+      .filter(
+        (row) =>
+          row.agentId === agentId &&
+          row.sessionId === sessionId &&
+          row.deliveredAt === null &&
+          (after === undefined || row.acceptSeq > after),
+      )
       .sort((a, b) => a.acceptSeq - b.acceptSeq);
-    return ordered.filter(
-      (row) => row.deliveredAt === null && (after === undefined || row.acceptSeq > after),
-    );
-  };
 
   const outboxStore: SessionOutboxStore = {
-    async listUndelivered(agentId, limit, after) {
-      return listPending(agentId, after).slice(0, limit);
+    async listPendingSessions(agentId) {
+      const sessions = new Set(
+        outbox
+          .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+          .map((row) => row.sessionId),
+      );
+      return [...sessions].sort();
+    },
+    async listUndelivered(agentId, sessionId, limit, after) {
+      return pendingFor(agentId, sessionId, after).slice(0, limit);
     },
     async markDelivered(agentId, id) {
       return markDelivered(agentId, id);
@@ -387,9 +409,9 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
 
   const api: SessionApiStores = {
     async create(input, outboxInput) {
-      const outboxRow = buildOutbox(outboxInput);
+      const outboxId = newOutboxId(outboxInput);
       const row = insertRow(input);
-      outbox.push(outboxRow);
+      outbox.push(buildOutbox(outboxInput, outboxId, 0));
       return row;
     },
     async get(agentId, sessionId) {
@@ -428,7 +450,8 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       if (row.state !== 'active' || row.contentDeletedAt !== null) {
         return { ok: false, reason: 'ended' as const };
       }
-      const outboxRow = buildOutbox(input);
+      const outboxId = newOutboxId(input);
+      const outboxRow = buildOutbox(input, outboxId, 0);
       outbox.push(outboxRow);
       return { ok: true as const, row: outboxRow };
     },
@@ -458,8 +481,16 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     eventsBySession,
     outbox,
     markDelivered,
-    listUndelivered(agentId, after) {
-      return listPending(agentId, after);
+    listUndelivered(agentId) {
+      return outbox
+        .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+        .sort((a, b) =>
+          a.sessionId === b.sessionId
+            ? a.acceptSeq - b.acceptSeq
+            : a.sessionId < b.sessionId
+              ? -1
+              : 1,
+        );
     },
     deferNextAppend(wait) {
       appendGate = wait;
@@ -516,6 +547,9 @@ export function channelStubs(): {
       },
     },
     outboxStore: {
+      async listPendingSessions() {
+        return [];
+      },
       async listUndelivered() {
         return [];
       },
