@@ -4,11 +4,12 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionCommand, SessionEventDraft } from '@agents-jukebox/shared';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { expect, it } from 'vitest';
 
 import {
   appendSessionEvent,
+  appendSessionEventTo,
   appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   createAgent,
@@ -23,6 +24,7 @@ import {
   insertPermissionRequest,
   listSessionEvents,
   listUndeliveredOutbox,
+  listUndeliveredOutboxSessions,
   markOutboxDelivered,
   SessionContentDeletedError,
   SessionEndedError,
@@ -48,8 +50,8 @@ function messageDraft(sessionId: string, text = 'hello'): SessionEventDraft {
   };
 }
 
-/** Poll `pg_stat_activity` until the backend owns a lock wait (the #375
- *  acceptance counter row); a timeout means the second write never blocked. */
+/** Poll `pg_stat_activity` until the backend owns a lock wait (the session
+ *  row lock); a timeout means the second write never blocked. */
 async function waitForLockWait(pool: Pool, pid: number): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const state = await pool.query<{ wait_event_type: string | null }>(
@@ -59,7 +61,24 @@ async function waitForLockWait(pool: Pool, pid: number): Promise<void> {
     if (state.rows[0]?.wait_event_type === 'Lock') return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error('the second acceptance never blocked on the counter row');
+  throw new Error('the second acceptance never blocked on the session row lock');
+}
+
+/** A concurrency test must fail, not hang, when a lock regression reappears.
+ *  Real time is the only bound available: the alternative is the suite
+ *  timeout, which cannot say which side stalled. Executor form because the
+ *  repo's ES2022 lib predates `Promise.withResolvers`. */
+async function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let rejectTimeout: (reason: Error) => void = () => undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
+  const timer = setTimeout(() => rejectTimeout(new Error(`${what} did not finish: deadlock`)), ms);
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function withAgentDb(
@@ -277,7 +296,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
       expect(deleted?.nextSeq).toBe(3);
       expect(deleted?.title).toBe('');
       expect(await listSessionEvents(pool, sessionId)).toEqual([]);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toEqual([]);
       // 023's contract: retention removes the session's requests too.
       expect(await permissionRows()).toBe(0);
 
@@ -345,7 +364,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
       );
       expect(row.id).toBe(sessionId);
       expect((await getSessionForAgent(pool, agentId, sessionId))?.title).toBe('atomic');
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((r) => r.id)).toContain(outboxId);
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((r) => r.id),
+      ).toContain(outboxId);
 
       // A colliding outbox id rolls the session insert back.
       const colliding = randomUUID();
@@ -390,7 +411,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
           createdBy: 'alice',
         }),
       ).resolves.toEqual({ seq: 1, duplicate: false });
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((r) => r.id)).toEqual([outboxId]);
+      expect((await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((r) => r.id)).toEqual([
+        outboxId,
+      ]);
 
       // A failing outbox insert rolls the event and the next_seq bump back.
       const colliding = randomUUID();
@@ -428,9 +451,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
           createdBy: 'alice',
         }),
       ).resolves.toEqual({ seq: 1, duplicate: true });
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((r) => r.id)).not.toContain(
-        secondOutbox,
-      );
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((r) => r.id),
+      ).not.toContain(secondOutbox);
     });
   });
 
@@ -526,11 +549,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
       ).rejects.toBeInstanceOf(SessionEndedError);
       expect((await getSessionForAgent(pool, agentId, ended))?.nextSeq).toBe(2);
       expect(await listSessionEvents(pool, ended)).toEqual([]);
-      // Agent-scoped list: the earlier `untitled` outbox rows are still
-      // undelivered, so scope this check to the ended session.
-      expect(
-        (await listUndeliveredOutbox(pool, agentId, 10)).filter((r) => r.sessionId === ended),
-      ).toEqual([]);
+      // Per-session list: the earlier `untitled` outbox rows are still
+      // undelivered and do not belong to this session.
+      expect(await listUndeliveredOutbox(pool, agentId, ended, 10)).toEqual([]);
 
       // A late host event is refused by the default-on content guard: no
       // event, no counter bump, no outbox row (#362 acceptance fix).
@@ -548,9 +569,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
       // is due and no `expired` event or deny command is written.
       await expect(expireDuePermissionRequests(pool, 10)).resolves.toEqual([]);
       expect(await listSessionEvents(pool, ended)).toEqual([]);
-      expect(
-        (await listUndeliveredOutbox(pool, agentId, 10)).filter((r) => r.sessionId === ended),
-      ).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, ended, 10)).toEqual([]);
     });
   });
 
@@ -594,7 +613,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
-  it('outbox lists in acceptance order, stays undelivered until markOutboxDelivered, and cascades with the session', async () => {
+  it('outbox lists per session in acceptance order, stays undelivered until markOutboxDelivered, and cascades with the session', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
       const first = await enqueueOutbox(pool, {
         agentId,
@@ -611,95 +630,167 @@ describeWithDatabase('session stores (integration, #351)', () => {
         createdBy: 'alice',
       });
 
-      const pending = await listUndeliveredOutbox(pool, agentId, 10);
+      expect(await listUndeliveredOutboxSessions(pool, agentId)).toEqual([sessionId]);
+      const pending = await listUndeliveredOutbox(pool, agentId, sessionId, 10);
       expect(pending.map((row) => row.id)).toEqual([first.id, second.id]);
+      expect(pending.map((row) => row.acceptSeq)).toEqual([1, 2]);
       expect(pending[0]?.payload).toEqual({ kind: 'prompt', sessionId, text: 'first' });
 
       await expect(markOutboxDelivered(pool, first.id)).resolves.toBe(true);
       await expect(markOutboxDelivered(pool, first.id)).resolves.toBe(false);
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.id)).toEqual([
-        second.id,
-      ]);
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((row) => row.id),
+      ).toEqual([second.id]);
 
       await pool.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toEqual([]);
+      expect(await listUndeliveredOutboxSessions(pool, agentId)).toEqual([]);
     });
   });
 
-  it('orders the outbox by the acceptance sequence, not the transaction-start timestamp (#375)', async () => {
+  it('delivers a prompt accepted first but committed after the first-page snapshot before the later one (#375)', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
-      // `startedFirst` begins its transaction first, so its rows carry the
-      // earlier `created_at` (`DEFAULT now()` is the transaction start); it
-      // takes its acceptance number last. The older (created_at, id) key
-      // would list it first.
-      const startedFirst = await pool.connect();
-      const acceptedFirst = await pool.connect();
-      try {
-        await startedFirst.query('BEGIN');
-        await startedFirst.query('SELECT pg_sleep(0.01)');
-        await acceptedFirst.query('BEGIN');
-        const a = await enqueueOutbox(acceptedFirst, {
-          agentId,
-          sessionId,
-          kind: 'prompt',
-          payload: { kind: 'prompt', sessionId, text: 'a' },
-          createdBy: 'alice',
-        });
-        await acceptedFirst.query('COMMIT');
-        const b = await enqueueOutbox(startedFirst, {
-          agentId,
-          sessionId,
-          kind: 'prompt',
-          payload: { kind: 'prompt', sessionId, text: 'b' },
-          createdBy: 'alice',
-        });
-        await startedFirst.query('COMMIT');
+      // Two committed prompts fill page one.
+      const seed = async (text: string): Promise<void> => {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const appended = await appendSessionEventTo(client, messageDraft(sessionId, text));
+          await enqueueOutbox(
+            client,
+            {
+              agentId,
+              sessionId,
+              kind: 'prompt',
+              payload: { kind: 'prompt', sessionId, text },
+              createdBy: 'alice',
+            },
+            appended.seq,
+          );
+          await client.query('COMMIT');
+        } finally {
+          client.release();
+        }
+      };
+      await seed('q1');
+      await seed('q2');
 
+      // A: accepted first — its event seq and outbox number are assigned —
+      // but still uncommitted when the drain reads its first page.
+      const acceptedFirst = await pool.connect();
+      const acceptedLater = await pool.connect();
+      try {
+        await acceptedFirst.query('BEGIN');
+        const aSeq = (await appendSessionEventTo(acceptedFirst, messageDraft(sessionId, 'a'))).seq;
+        const a = await enqueueOutbox(
+          acceptedFirst,
+          {
+            agentId,
+            sessionId,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId, text: 'a' },
+            createdBy: 'alice',
+          },
+          aSeq,
+        );
+
+        // The first page (the two committed seeds) is read here: A committed
+        // after this snapshot, exactly the late-commit timeline the ordering
+        // key must survive.
+        const page1 = await listUndeliveredOutbox(pool, agentId, sessionId, 2);
+        expect(page1.map((row) => row.acceptSeq)).toEqual([1, 2]);
+        const cursor = page1.at(-1)?.acceptSeq;
+        if (cursor === undefined) throw new Error('page one is empty');
+
+        // B: accepted second; the session row lock parks it behind A.
+        const pid = (await acceptedLater.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))
+          .rows[0]?.pid;
+        if (pid === undefined) throw new Error('second connection has no backend pid');
+        await acceptedLater.query('BEGIN');
+        const pending = (async () => {
+          const seq = (await appendSessionEventTo(acceptedLater, messageDraft(sessionId, 'b'))).seq;
+          return enqueueOutbox(
+            acceptedLater,
+            {
+              agentId,
+              sessionId,
+              kind: 'prompt',
+              payload: { kind: 'prompt', sessionId, text: 'b' },
+              createdBy: 'alice',
+            },
+            seq,
+          );
+        })();
+        await waitForLockWait(pool, pid);
+
+        // The first-page snapshot was taken before A committed: neither A
+        // nor B is visible behind its cursor yet.
+        expect(await listUndeliveredOutbox(pool, agentId, sessionId, 2, cursor)).toEqual([]);
+
+        await acceptedFirst.query('COMMIT');
+        const b = await pending;
+        await acceptedLater.query('COMMIT');
+
+        // A committed behind the snapshot and is still delivered, ahead of
+        // the later acceptance B: the keyset is the per-session acceptance
+        // number, which A already held under the session row lock.
         expect(a.acceptSeq).toBeLessThan(b.acceptSeq);
-        expect(Date.parse(b.createdAt)).toBeLessThan(Date.parse(a.createdAt));
-        expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.id)).toEqual([
-          a.id,
-          b.id,
-        ]);
-        // The keyset cursor is the acceptance number itself.
+        expect(b.acceptSeq).toBe(a.acceptSeq + 1);
         expect(
-          (await listUndeliveredOutbox(pool, agentId, 10, a.acceptSeq)).map((row) => row.id),
-        ).toEqual([b.id]);
+          (await listUndeliveredOutbox(pool, agentId, sessionId, 2, cursor)).map(
+            (row) => row.payload,
+          ),
+        ).toEqual([
+          { kind: 'prompt', sessionId, text: 'a' },
+          { kind: 'prompt', sessionId, text: 'b' },
+        ]);
       } finally {
-        await startedFirst.query('ROLLBACK');
         await acceptedFirst.query('ROLLBACK');
-        startedFirst.release();
+        await acceptedLater.query('ROLLBACK');
         acceptedFirst.release();
+        acceptedLater.release();
       }
     });
   });
 
-  it('serialises acceptance per agent: a later prompt cannot take its number before the earlier one ends (#375)', async () => {
+  it('serialises acceptance on the session row: a later prompt cannot take its number before the earlier commits (#375)', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
       const first = await pool.connect();
       const second = await pool.connect();
       try {
         await first.query('BEGIN');
-        const a = await enqueueOutbox(first, {
-          agentId,
-          sessionId,
-          kind: 'prompt',
-          payload: { kind: 'prompt', sessionId, text: 'a' },
-          createdBy: 'alice',
-        });
+        const aSeq = (await appendSessionEventTo(first, messageDraft(sessionId, 'a'))).seq;
+        const a = await enqueueOutbox(
+          first,
+          {
+            agentId,
+            sessionId,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId, text: 'a' },
+            createdBy: 'alice',
+          },
+          aSeq,
+        );
         const pid = (await second.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
           ?.pid;
         if (pid === undefined) throw new Error('second connection has no backend pid');
 
         await second.query('BEGIN');
-        const pending = enqueueOutbox(second, {
-          agentId,
-          sessionId,
-          kind: 'prompt',
-          payload: { kind: 'prompt', sessionId, text: 'b' },
-          createdBy: 'alice',
-        });
-        // The counter row's lock is held to commit: the second acceptance
+        const pending = (async () => {
+          const seq = (await appendSessionEventTo(second, messageDraft(sessionId, 'b'))).seq;
+          return enqueueOutbox(
+            second,
+            {
+              agentId,
+              sessionId,
+              kind: 'prompt',
+              payload: { kind: 'prompt', sessionId, text: 'b' },
+              createdBy: 'alice',
+            },
+            seq,
+          );
+        })();
+        // The session row's lock is held to commit: the second acceptance
         // waits instead of taking a number whose earlier row is invisible.
         await waitForLockWait(pool, pid);
 
@@ -707,12 +798,11 @@ describeWithDatabase('session stores (integration, #351)', () => {
         const b = await pending;
         await second.query('COMMIT');
         expect(b.acceptSeq).toBe(a.acceptSeq + 1);
-        expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.id)).toEqual([
-          a.id,
-          b.id,
-        ]);
+        expect(
+          (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((row) => row.id),
+        ).toEqual([a.id, b.id]);
       } finally {
-        // Release the counter row's holder first: a failed run may still
+        // Release the session row's holder first: a failed run may still
         // have the second acceptance queued behind it.
         await first.query('ROLLBACK');
         await second.query('ROLLBACK');
@@ -722,7 +812,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
-  it('migration 029 backfills per-agent acceptance order and the counter continues it (#375)', async () => {
+  it('migration 029 backfills per-session acceptance order, drops the counter and continues above it (#375)', async () => {
     const s = await createTestSchema();
     const dir = await mkdtemp(join(tmpdir(), 'mig-029-'));
     try {
@@ -749,13 +839,20 @@ describeWithDatabase('session stores (integration, #351)', () => {
         title: 'backlog',
         createdBy: 'alice',
       });
+      const other = await createSession(pool, {
+        id: randomUUID(),
+        agentId,
+        title: 'other',
+        createdBy: 'alice',
+      });
       // Pre-029 rows: no accept_seq column exists yet. Explicit timestamps
       // put the third row's transaction start first; the backfill must keep
-      // the historical (created_at, id) drain order.
+      // the historical (created_at, id) drain order within each session.
       const inserted = [
-        { id: randomUUID(), at: '2026-01-01T00:00:02.000Z' },
-        { id: randomUUID(), at: '2026-01-01T00:00:03.000Z' },
-        { id: randomUUID(), at: '2026-01-01T00:00:01.000Z' },
+        { sessionId: session.id, id: randomUUID(), at: '2026-01-01T00:00:02.000Z' },
+        { sessionId: session.id, id: randomUUID(), at: '2026-01-01T00:00:03.000Z' },
+        { sessionId: session.id, id: randomUUID(), at: '2026-01-01T00:00:01.000Z' },
+        { sessionId: other.id, id: randomUUID(), at: '2026-01-01T00:00:01.000Z' },
       ];
       for (const [index, row] of inserted.entries()) {
         await pool.query(
@@ -765,53 +862,79 @@ describeWithDatabase('session stores (integration, #351)', () => {
           [
             row.id,
             agentId,
-            session.id,
-            JSON.stringify({ kind: 'prompt', sessionId: session.id, text: `p${index}` }),
+            row.sessionId,
+            JSON.stringify({ kind: 'prompt', sessionId: row.sessionId, text: `p${index}` }),
             row.at,
           ],
         );
       }
 
       await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
-      const backfilled = await pool.query<{ id: string; seq: string }>(
-        `SELECT id, accept_seq AS seq FROM session_outbox
-          WHERE agent_id = $1 ORDER BY accept_seq`,
-        [agentId],
+      const backfilled = await pool.query<{ id: string; session_id: string; seq: string }>(
+        `SELECT id, session_id, accept_seq AS seq FROM session_outbox
+          ORDER BY session_id, accept_seq`,
       );
-      expect(backfilled.rows.map((row) => row.id)).toEqual([
-        inserted[2]?.id,
-        inserted[0]?.id,
-        inserted[1]?.id,
-      ]);
-      expect(backfilled.rows.map((row) => row.seq)).toEqual(['1', '2', '3']);
-      const counter = await pool.query<{ next_seq: string }>(
-        'SELECT next_seq FROM session_outbox_acceptance WHERE agent_id = $1',
-        [agentId],
+      expect(
+        backfilled.rows.filter((row) => row.session_id === session.id).map((row) => row.id),
+      ).toEqual([inserted[2]?.id, inserted[0]?.id, inserted[1]?.id]);
+      expect(
+        backfilled.rows.filter((row) => row.session_id === session.id).map((row) => row.seq),
+      ).toEqual(['1', '2', '3']);
+      // Numbering is per session: the other session starts at 1 too.
+      expect(
+        backfilled.rows.filter((row) => row.session_id === other.id).map((row) => row.seq),
+      ).toEqual(['1']);
+      const counters = await pool.query<{ id: string; outbox_seq: string }>(
+        'SELECT id, outbox_seq FROM sessions ORDER BY id',
       );
-      expect(counter.rows[0]?.next_seq).toBe('3');
+      expect(counters.rows.find((row) => row.id === session.id)?.outbox_seq).toBe('3');
+      expect(counters.rows.find((row) => row.id === other.id)?.outbox_seq).toBe('1');
+      // The unreleased per-agent counter table is gone.
+      const dropped = await pool.query<{ reg: string | null }>(
+        "SELECT to_regclass('session_outbox_acceptance') AS reg",
+      );
+      expect(dropped.rows[0]?.reg).toBeNull();
 
-      // The next acceptance continues the counter, and a hand re-run of the
-      // shipped text (the project's re-runnability convention) changes
-      // neither the existing numbers nor the counter.
-      const next = await enqueueOutbox(pool, {
-        agentId,
-        sessionId: session.id,
-        kind: 'prompt',
-        payload: { kind: 'prompt', sessionId: session.id, text: 'next' },
-        createdBy: 'alice',
-      });
-      expect(next.acceptSeq).toBe(4);
+      // The next acceptance continues above the backfill even though this
+      // session's first event carries seq 1: a session with more commands
+      // than events must never reuse a historical number.
+      const client = await pool.connect();
+      let nextAccept: number | undefined;
+      try {
+        await client.query('BEGIN');
+        const seq = (await appendSessionEventTo(client, messageDraft(session.id, 'next'))).seq;
+        const next = await enqueueOutbox(
+          client,
+          {
+            agentId,
+            sessionId: session.id,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId: session.id, text: 'next' },
+            createdBy: 'alice',
+          },
+          seq,
+        );
+        await client.query('COMMIT');
+        expect(seq).toBe(1);
+        nextAccept = next.acceptSeq;
+      } finally {
+        client.release();
+      }
+      expect(nextAccept).toBe(4);
+
+      // A hand re-run of the shipped text (the project's re-runnability
+      // convention) changes neither the existing numbers nor the counter.
       const sql = readFileSync(join(MIGRATIONS_DIR, '029-session-outbox-accept-seq.sql'), 'utf8');
       await expect(pool.query(sql)).resolves.toBeDefined();
       await expect(pool.query(sql)).resolves.toBeDefined();
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.acceptSeq)).toEqual([
-        1, 2, 3, 4,
-      ]);
-      const again = await pool.query<{ next_seq: string }>(
-        'SELECT next_seq FROM session_outbox_acceptance WHERE agent_id = $1',
-        [agentId],
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, session.id, 10)).map((row) => row.acceptSeq),
+      ).toEqual([1, 2, 3, 4]);
+      const again = await pool.query<{ outbox_seq: string }>(
+        'SELECT outbox_seq FROM sessions WHERE id = $1',
+        [session.id],
       );
-      expect(again.rows[0]?.next_seq).toBe('4');
+      expect(again.rows[0]?.outbox_seq).toBe('4');
     } finally {
       await s.drop();
       await rm(dir, { recursive: true, force: true });
@@ -829,9 +952,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
       };
       const queued = await enqueueOutboxForActiveSession(pool, input);
       expect(queued.ok).toBe(true);
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.kind)).toEqual([
-        'cancel',
-      ]);
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((row) => row.kind),
+      ).toEqual(['cancel']);
 
       // Retention commits first: the row stays (FK intact) but is terminal.
       await pool.query(
@@ -842,9 +965,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
         ok: false,
         reason: 'ended',
       });
-      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.kind)).toEqual([
-        'cancel',
-      ]);
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((row) => row.kind),
+      ).toEqual(['cancel']);
 
       // The owner DELETE commits first: no row to attach the command to.
       await expect(deleteSession(pool, agentId, sessionId)).resolves.toBe(true);
@@ -885,7 +1008,149 @@ describeWithDatabase('session stores (integration, #351)', () => {
       expect(first).not.toBeNull();
       await expect(markOutboxDelivered(pool, row.id, agentId)).resolves.toBe(false);
       expect(await deliveredAt()).toEqual(first);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toEqual([]);
     });
   });
+
+  it('a message and the permission sweep never deadlock on acceptance (two pools) (#375)', async () => {
+    const s = await createTestSchema();
+    const setupPool = s.createPool(4);
+    const sweepPool = s.createPool(1);
+    const messagePool = s.createPool(1);
+    let holder: PoolClient | undefined;
+    let sweepWork: Promise<unknown> | undefined;
+    let messageWork: Promise<unknown> | undefined;
+    try {
+      await runMigrations(setupPool, { dir: MIGRATIONS_DIR, log: () => {} });
+      await upsertUser(setupPool, { sub: 'alice', username: 'alice', groups: [] });
+      const agentId = randomUUID();
+      await createAgent(setupPool, {
+        id: agentId,
+        name: `agent-${agentId.slice(0, 8)}`,
+        description: '',
+        ownerSub: 'alice',
+        harness: 'ccbox',
+        storageMode: 'private',
+        volumeName: `agent-${agentId}`,
+        sharedVolumeName: null,
+      });
+      const firstSession = randomUUID();
+      const secondSession = randomUUID();
+      await createSession(setupPool, {
+        id: firstSession,
+        agentId,
+        title: '',
+        createdBy: 'alice',
+      });
+      await createSession(setupPool, {
+        id: secondSession,
+        agentId,
+        title: '',
+        createdBy: 'alice',
+      });
+      const firstRequest = `req-${randomUUID()}`;
+      const secondRequest = `req-${randomUUID()}`;
+      await insertPermissionRequest(setupPool, {
+        sessionId: firstSession,
+        agentId,
+        requestId: firstRequest,
+        options: ['deny'],
+        timeoutS: 300,
+      });
+      await insertPermissionRequest(setupPool, {
+        sessionId: secondSession,
+        agentId,
+        requestId: secondRequest,
+        options: ['deny'],
+        timeoutS: 300,
+      });
+      // Both due; the first session is the sweep's first candidate.
+      await setupPool.query(
+        `UPDATE session_permission_requests SET expires_at = now() - interval '2 seconds'
+          WHERE session_id = $1 AND request_id = $2`,
+        [firstSession, firstRequest],
+      );
+      await setupPool.query(
+        `UPDATE session_permission_requests SET expires_at = now() - interval '1 second'
+          WHERE session_id = $1 AND request_id = $2`,
+        [secondSession, secondRequest],
+      );
+
+      // The sweep processes the first candidate, then parks on the second
+      // request's row while still holding the first session.
+      const holderClient = await setupPool.connect();
+      holder = holderClient;
+      await holderClient.query('BEGIN');
+      await holderClient.query(
+        'SELECT 1 FROM session_permission_requests WHERE session_id = $1 AND request_id = $2 FOR UPDATE',
+        [secondSession, secondRequest],
+      );
+      const sweepPid = (await sweepPool.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))
+        .rows[0]?.pid;
+      if (sweepPid === undefined) throw new Error('sweep pool has no backend pid');
+      const sweep = expireDuePermissionRequests(sweepPool, 10);
+      sweepWork = sweep;
+      await waitForLockWait(setupPool, sweepPid);
+
+      // A message on the session the sweep will take second: it locks that
+      // session's row and takes its outbox number on the same row. With the
+      // earlier per-agent counter this write waited on the sweep (which held
+      // the counter) while the sweep waited on this session — a deadlock;
+      // here it commits while the sweep is still parked.
+      const message = (async () => {
+        const client = await messagePool.connect();
+        try {
+          await client.query('BEGIN');
+          const seq = (await appendSessionEventTo(client, messageDraft(secondSession, 'hello')))
+            .seq;
+          const row = await enqueueOutbox(
+            client,
+            {
+              agentId,
+              sessionId: secondSession,
+              kind: 'prompt',
+              payload: { kind: 'prompt', sessionId: secondSession, text: 'hello' },
+              createdBy: 'alice',
+            },
+            seq,
+          );
+          await client.query('COMMIT');
+          return row;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw err;
+        } finally {
+          client.release();
+        }
+      })();
+      messageWork = message;
+      await withTimeout(message, 5_000, 'the message transaction');
+
+      await holderClient.query('COMMIT');
+      const expired = await withTimeout(sweep, 5_000, 'the permission sweep');
+      expect(expired.map((row) => row.sessionId).sort()).toEqual(
+        [firstSession, secondSession].sort(),
+      );
+
+      // The prompt was accepted before the sweep's deny command, so the
+      // per-session acceptance order delivers it first — and nothing was
+      // lost behind a lock wait.
+      const second = await listUndeliveredOutbox(setupPool, agentId, secondSession, 10);
+      expect(second.map((row) => row.kind)).toEqual(['prompt', 'permission_decision']);
+      expect(second.map((row) => row.acceptSeq)).toEqual([1, 2]);
+      expect((await listSessionEvents(setupPool, secondSession)).map((event) => event.seq)).toEqual(
+        [1, 2],
+      );
+      const first = await listUndeliveredOutbox(setupPool, agentId, firstSession, 10);
+      expect(first.map((row) => row.kind)).toEqual(['permission_decision']);
+    } finally {
+      // Release the holder first so a failed run cannot wedge the pools in
+      // `drop()`; then let both racing transactions settle.
+      await holder?.query('COMMIT').catch(() => undefined);
+      holder?.release();
+      await sweepWork?.catch(() => undefined);
+      await messageWork?.catch(() => undefined);
+      await s.drop();
+    }
+  }, 15_000);
 });

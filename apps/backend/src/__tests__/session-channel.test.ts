@@ -196,9 +196,25 @@ async function createFixture(opts?: {
       },
     },
     outboxStore: {
-      async listUndelivered(agentId, limit) {
+      async listPendingSessions(agentId) {
+        return [
+          ...new Set(
+            outbox
+              .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+              .map((row) => row.sessionId),
+          ),
+        ].sort();
+      },
+      async listUndelivered(agentId, sessionId, limit, after) {
         return outbox
-          .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+          .filter(
+            (row) =>
+              row.agentId === agentId &&
+              row.sessionId === sessionId &&
+              row.deliveredAt === null &&
+              (after === undefined || row.acceptSeq > after),
+          )
+          .sort((a, b) => a.acceptSeq - b.acceptSeq)
           .slice(0, limit);
       },
       async markDelivered(agentId, id) {
@@ -708,6 +724,9 @@ describe('session channel endpoint', () => {
           },
         },
         outboxStore: {
+          async listPendingSessions() {
+            return [];
+          },
           async listUndelivered() {
             return [];
           },
@@ -973,11 +992,14 @@ describe('session channel — replay/live ordering (#375)', () => {
     const gate = deferred<void>();
     let reads = 0;
     const outboxStore: SessionOutboxStore = {
-      async listUndelivered(agentId, limit, after) {
-        // Snapshot BEFORE the gate: the prompt committed while it is held is
+      async listPendingSessions(agentId) {
+        return memory.outboxStore.listPendingSessions(agentId);
+      },
+      async listUndelivered(agentId, sessionId, limit, after) {
+        // Snapshot BEFORE the gate: a command committed while it is held is
         // not in this pass and must arrive through the drain's retry. `after`
         // is the page keyset the channel walked to.
-        const rows = memory.listUndelivered(agentId, after).slice(0, limit);
+        const rows = await memory.outboxStore.listUndelivered(agentId, sessionId, limit, after);
         reads += 1;
         if (reads === 1) {
           firstReadStarted.resolve();
@@ -1218,56 +1240,8 @@ describe('session channel — replay/live ordering (#375)', () => {
     }
   });
 
-  it('delivers in acceptance order when an earlier prompt committed behind the cursor', async () => {
-    const f = await createOrderingFixture();
-    const socket = await open(f.url, { secret: SECRET });
-    const messages: Array<Record<string, unknown>> = [];
-    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
-    try {
-      // Exactly one full page, so a row whose ordering key sits behind the
-      // cursor is unreachable on the forward page.
-      for (let i = 1; i <= 1000; i += 1) {
-        expect((await f.message(`q${i}`)).ok).toBe(true);
-      }
-      // 'one' is accepted first (its 202 is answered before 'two's) but its
-      // transaction started last. 'two' began first — the earliest
-      // created_at among the undelivered rows, behind the page-one cursor —
-      // and accepted second: the interleaving migration 029's counter row
-      // serialises in production, and the one a (created_at, id) cursor
-      // delivers as 'two' first. Delivery must follow acceptSeq.
-      expect((await f.message('one')).ok).toBe(true);
-      expect((await f.message('two')).ok).toBe(true);
-      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
-      const one = prompts.find(
-        (row) => row.payload.kind === 'prompt' && row.payload.text === 'one',
-      );
-      const two = prompts.find(
-        (row) => row.payload.kind === 'prompt' && row.payload.text === 'two',
-      );
-      const firstQueued = prompts[0];
-      if (one === undefined || two === undefined || firstQueued === undefined) {
-        throw new Error('seeded prompt rows missing');
-      }
-      expect(one.acceptSeq).toBeLessThan(two.acceptSeq);
-      two.createdAt = new Date(Date.parse(firstQueued.createdAt) - 1000).toISOString();
-
-      socket.send(hello(f.agentId));
-      await f.firstRead; // page one (q1…q1000) is held from here
-      f.release();
-      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1002), { timeout: 10_000 });
-
-      // A prompt accepted after the drain follows both, as a direct send.
-      expect((await f.message('after')).ok).toBe(true);
-      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1003), { timeout: 10_000 });
-
-      const commands = commandsOf(messages);
-      expect(
-        commands.map((command) => (command.command as { kind: string; text?: string }).text),
-      ).toEqual([...Array.from({ length: 1000 }, (_, i) => `q${i + 1}`), 'one', 'two', 'after']);
-      expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
-    } finally {
-      socket.close();
-      await f.app.close();
-    }
-  });
+  // The late-commit interleaving (a prompt accepted first whose transaction
+  // commits behind the first-page snapshot, with the later acceptance
+  // queued on the session row lock) needs two live PostgreSQL transactions;
+  // it lives in `session-store.integration.test.ts` (#375 acceptance fix).
 });

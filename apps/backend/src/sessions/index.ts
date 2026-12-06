@@ -17,6 +17,7 @@ import {
 import {
   enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
+  listUndeliveredOutboxSessions,
   markOutboxDelivered,
 } from '../db/stores/session-outbox-store.js';
 import {
@@ -71,7 +72,9 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
         appendSessionEventWithEffect(db, draft, (client) => insertPermissionRequest(client, input)),
     },
     outboxStore: {
-      listUndelivered: (agentId, limit, after) => listUndeliveredOutbox(db, agentId, limit, after),
+      listPendingSessions: (agentId) => listUndeliveredOutboxSessions(db, agentId),
+      listUndelivered: (agentId, sessionId, limit, after) =>
+        listUndeliveredOutbox(db, agentId, sessionId, limit, after),
       markDelivered: (agentId, id) => markOutboxDelivered(db, id, agentId),
     },
   };
