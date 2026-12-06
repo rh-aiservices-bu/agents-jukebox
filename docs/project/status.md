@@ -4,24 +4,23 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-06 (**M24 — Chat interface is merged into `dev`**; the
-0.7.0 stable step follows). `dev` = `eaa4a5ae` = `origin/dev` (PR #441);
-`main` = `d010411d` with tag **`v0.6.0`** until the 0.7.0 release PR. The
-version surfaces on `dev` are 0.7.0; `aj-dev` runs the M24 gate console
-image (`86cb9f5`, rev 26), gateway **OpenShell 0.1.11**.
+Updated: 2026-12-06 (**0.7.0 is released** — M23's session layer and
+M24's chat interface). `main` = `a17e7d129` with annotated tag **`v0.7.0`**
+(release console image `0.7.0@sha256:0f5cb6bf…`); `dev` = `0d44156bf`
+(the back-merge). `aj-dev` runs the release image, chart 0.7.0, helm
+rev 28, gateway **OpenShell 0.1.11**.
 
 ## Repository
 
-- `dev` = `eaa4a5ae` = `origin/dev` — PR #441 merged
-  `milestone/m24-chat-interface` (`86cb9f57`; base `9bdd01d3`), 2026-12-06,
-  CI green (Quality + Test incl. the `postgres:16` job). Earlier Phase 5
-  merges: M23 PR #435 (`ec06dda4`) + #436, M22 (`6cf3395f`), M32
-  (`7e8247ef`).
-- `milestone/m24-chat-interface` — #359–#363 + #438; the five feature
-  issues closed with the merge, #363 closes with the stable step.
-  Milestone #28.
-- `main` = `d010411d`, annotated tag `v0.6.0`. The 0.7.0 release PR
-  (`dev` → `main`), tag and back-merge are the remaining release steps.
+- `dev` = `0d44156bf` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`)
+  plus the release docs (#446, `3972a962`) and the `main` back-merge
+  (PR #449). CI green throughout.
+- `main` = `a17e7d129` — the 0.7.0 release merge (PR #447) with annotated
+  tag `v0.7.0`; the tag built the release console image
+  (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`) and
+  the release session host.
+- `milestone/m24-chat-interface` — #359–#363 + #438; merged by PR #441.
+  Milestone #28: all issues closed.
 
 ## M24 — Chat interface (delivered)
 
@@ -85,22 +84,28 @@ ADR-016 and S18/S19.
 
 ## Live state (`aj-dev`)
 
-- Console runs the M24 gate image
-  (`quay.io/rh-aiservices-bu/agents-jukebox:milestone-m24-chat-interface-86cb9f5@sha256:afa1d72c…`,
-  helm rev 26); `/api/health` and `/api/ready` 200; the boot log shows
-  `session presence tiers cleared`.
-- The ocbox catalog row was updated through the admin API (audited):
-  `ocbox:1.19.3-15@sha256:0a7c6a09…` with the chat interface and the
-  session command; the previous row is saved in the gate evidence.
-- Gate agents: `a-m24-ocbox` (stopped; kept as the demo agent), the
-  qcbox test agent deleted, the egress probe deleted. No `m32-*` agents
-  remain.
+- Console runs the **0.7.0 release image**
+  (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`, chart
+  0.7.0, helm rev 28); `/api/health` and `/api/ready` 200; the boot log
+  shows `session presence tiers cleared`; `SESSION_RETENTION_DAYS=90` and
+  `SESSION_PERMISSION_TIMEOUT_S=300` render.
+- The 0.7.0 demonstration passed on this deploy: open the ocbox agent,
+  talk, approve once, reload, find the history (session `b928e279…`, seq
+  1–18 before and after).
+- The ocbox catalog row is `ocbox:1.19.3-15@sha256:0a7c6a09…` with the
+  chat interface and the session command; the session-host pin is
+  `0.1.0-10`. The previous row is saved in the gate evidence.
+- Gate agents: `a-m24-ocbox` (the demo agent); the qcbox test agent and
+  the egress probe were deleted.
 - Gateway **OpenShell 0.1.11**, `maasProxy` enabled; the `aj-dev`
   registration and port-forward are session artifacts of the ephemeral
   container.
 
 ## Known limitations and open work
 
+- **#450** — the first message of a brand-new session can fail with
+  `session_not_loaded` (the outbox can deliver before the host loads the
+  session; a resend works) — seen once in the 0.7.0 demo.
 - **#373** — declarative lifecycle/reconciler: the M24 gate's cold start
   (image pull > 30 s) left the session host unstarted until a recreate;
   also the console-restart-during-host-start window.
@@ -118,9 +123,7 @@ ADR-016 and S18/S19.
 
 ## Owner actions
 
-1. **0.7.0 stable step** — dev → main PR, tag `v0.7.0`, release image,
-   deploy and the demonstration scenario (open an agent, talk, approve,
-   reload, find the history). Lane A holds the owner's 2026-12-06 grant
-   for this run.
-2. Nothing else outstanding; the next milestones are M26 (lane A) and
-   M30/M25/M33 (lane B).
+None outstanding for 0.7.0 — the release is tagged, deployed and
+demonstrated. The next milestones are M26 (declarative lifecycle) and the
+M30 → M25 → M33 track; the gate findings #445 (sidebar layout), #450
+(first-message race) and the #373 supervision gap are backlog.
