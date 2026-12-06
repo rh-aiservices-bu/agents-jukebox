@@ -91,6 +91,8 @@ export interface ProvisionRouteDeps {
   requests: ProvisionRequestStore;
   /** The bounded concurrent-winner wait (#367 r1); absent = 7000 ms. */
   provisionPollMs?: number;
+  /** The pending-claim lease (#367 r3); absent = 3x the poll window. */
+  provisionLeaseMs?: number;
   /** The per-agent lock's bounded wait for the provider-attach span
    *  (#367 r2); absent = the compiled 30 s default. */
   lockWaitMs?: number;
@@ -324,6 +326,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     offerings,
     requests,
     provisionPollMs,
+    provisionLeaseMs,
   } = deps;
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
@@ -428,6 +431,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         recordStartError: (agentId, code) => store.setOfferingStartError(agentId, code),
         clearStartError: (agentId) => store.setOfferingStartError(agentId, null),
         ...(provisionPollMs !== undefined ? { provisionPollMs } : {}),
+        ...(provisionLeaseMs !== undefined ? { provisionLeaseMs } : {}),
         cap,
       };
       try {

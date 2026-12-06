@@ -16,6 +16,7 @@ import {
   markProvisionRequestFailed,
   recordProvisionAgent,
   takeOverFailedProvisionRequest,
+  takeOverStaleProvisionRequest,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -111,6 +112,30 @@ describeWithDatabase('provision request ledger (integration)', () => {
       const tombstone = await getProvisionRequest(pool, 'owner-a', 'key-0002');
       expect(tombstone?.state).toBe('created');
       expect(tombstone?.agentId).toBeNull();
+    });
+  });
+
+  it('a stale pending row is taken over once; a fresh one is refused', async () => {
+    await withSchema(async (pool) => {
+      await insertProvisionRequestIfAbsent(pool, {
+        ownerSub: 'owner-a',
+        idempotencyKey: 'key-0004',
+        requestHash: HASH,
+      });
+      const freshCutoff = new Date(Date.now() - 60_000);
+      await expect(
+        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff),
+      ).resolves.toBe(false);
+      await pool.query(
+        `UPDATE provision_requests SET updated_at = now() - interval '1 hour'
+          WHERE owner_sub = 'owner-a' AND idempotency_key = 'key-0004'`,
+      );
+      await expect(
+        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff),
+      ).resolves.toBe(true);
+      await expect(
+        takeOverStaleProvisionRequest(pool, 'owner-a', 'key-0004', freshCutoff),
+      ).resolves.toBe(false);
     });
   });
 

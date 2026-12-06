@@ -304,7 +304,11 @@ host write and no second start. A deleted agent leaves the row `created`
 with a NULL id and answers 409 `provisioning_agent_deleted`. A `failed` row
 existed only before any agent was published; exactly one same-key retry may
 take it over, adopt an agent its crashed predecessor left, ensure the PVC
-and finish. The credential-save route rechecks an offering agent's setup
+and finish. A `pending` row carries a heartbeat (`updated_at`, touched at
+each durable step); a retry whose row is older than the lease (3× the poll
+window) takes a crashed winner over exactly once through the same
+adopt/PVC/hosts/start path, while a fresh `pending` still answers
+`provisioning_in_progress`. The credential-save route rechecks an offering agent's setup
 and starts it cap-aware when the last required credential made it complete
 (the credential response is unchanged).
 

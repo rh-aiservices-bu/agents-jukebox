@@ -117,12 +117,19 @@ export async function createEnumerationApp(deps?: {
         requests: {
           get: async () => undefined,
           insert: async () => ({
-            row: { requestHash: '', state: 'pending', agentId: null },
+            row: {
+              requestHash: '',
+              state: 'pending',
+              agentId: null,
+              updatedAt: new Date().toISOString(),
+            },
             inserted: true,
           }),
           recordAgent: async () => undefined,
           markFailed: async () => undefined,
           takeOverFailed: async () => false,
+          touch: async () => undefined,
+          takeOverStale: async () => false,
         },
       },
       // #87 — the credential routes register with stub deps so the

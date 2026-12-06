@@ -46,7 +46,13 @@ const DOCUMENT = readFileSync(
 function memoryRequests(): ProvisionRequestStore {
   const rows = new Map<
     string,
-    { requestHash: string; state: 'pending' | 'created' | 'failed'; agentId: string | null }
+    {
+      requestHash: string;
+      state: 'pending' | 'created' | 'failed';
+      agentId: string | null;
+      updatedAt: string;
+      insertedAt: string;
+    }
   >();
   const key = (owner: string, id: string): string => `${owner}\u0000${id}`;
   return {
@@ -54,7 +60,12 @@ function memoryRequests(): ProvisionRequestStore {
       const row = rows.get(key(ownerSub, idempotencyKey));
       return row === undefined
         ? undefined
-        : { requestHash: row.requestHash, state: row.state, agentId: row.agentId };
+        : {
+            requestHash: row.requestHash,
+            state: row.state,
+            agentId: row.agentId,
+            updatedAt: row.updatedAt,
+          };
     },
     async insert(ownerSub, idempotencyKey, requestHash) {
       const existing = rows.get(key(ownerSub, idempotencyKey));
@@ -64,18 +75,30 @@ function memoryRequests(): ProvisionRequestStore {
             requestHash: existing.requestHash,
             state: existing.state,
             agentId: existing.agentId,
+            updatedAt: existing.updatedAt,
           },
           inserted: false,
         };
       }
-      rows.set(key(ownerSub, idempotencyKey), { requestHash, state: 'pending', agentId: null });
-      return { row: { requestHash, state: 'pending', agentId: null }, inserted: true };
+      const insertedAt = new Date().toISOString();
+      rows.set(key(ownerSub, idempotencyKey), {
+        requestHash,
+        state: 'pending',
+        agentId: null,
+        updatedAt: insertedAt,
+        insertedAt,
+      });
+      return {
+        row: { requestHash, state: 'pending', agentId: null, updatedAt: insertedAt },
+        inserted: true,
+      };
     },
     async recordAgent(ownerSub, idempotencyKey, agentId) {
       const row = rows.get(key(ownerSub, idempotencyKey));
       if (row !== undefined) {
         row.agentId = agentId;
         row.state = 'created';
+        row.updatedAt = new Date().toISOString();
       }
     },
     async markFailed(ownerSub, idempotencyKey) {
@@ -90,6 +113,25 @@ function memoryRequests(): ProvisionRequestStore {
         return false;
       }
       row.state = 'pending';
+      row.updatedAt = new Date().toISOString();
+      return true;
+    },
+    async touch(ownerSub, idempotencyKey) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      if (row !== undefined && row.state === 'pending') {
+        row.updatedAt = new Date().toISOString();
+      }
+    },
+    async takeOverStale(ownerSub, idempotencyKey, staleBefore) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      if (
+        row === undefined ||
+        row.state !== 'pending' ||
+        new Date(row.updatedAt).getTime() >= staleBefore.getTime()
+      ) {
+        return false;
+      }
+      row.updatedAt = new Date().toISOString();
       return true;
     },
   };
@@ -125,6 +167,7 @@ async function buildApp(deps: {
   requests: ProvisionRequestStore;
   networkGlobalAllow?: readonly string[];
   provisionPollMs?: number;
+  provisionLeaseMs?: number;
   quotas?: ReturnType<typeof createMemoryQuotasStore>;
   auth?: TestAuthDeps;
   credentials?: {
@@ -164,6 +207,7 @@ async function buildApp(deps: {
         offerings: provisioningOfferings(),
         requests: deps.requests,
         ...(deps.provisionPollMs !== undefined ? { provisionPollMs: deps.provisionPollMs } : {}),
+        ...(deps.provisionLeaseMs !== undefined ? { provisionLeaseMs: deps.provisionLeaseMs } : {}),
       },
     },
     logger: buildLoggerOptions('info', stream),
@@ -480,15 +524,27 @@ describe('#367 provisioning and setup', () => {
     let seenHash = '';
     const loserRequests: ProvisionRequestStore = {
       async get() {
-        return { requestHash: seenHash, state: 'created', agentId: winnerId };
+        return {
+          requestHash: seenHash,
+          state: 'created',
+          agentId: winnerId,
+          updatedAt: new Date().toISOString(),
+        };
       },
       async insert(_owner, _key, requestHash) {
         seenHash = requestHash;
-        return { row: { requestHash, state: 'pending', agentId: null }, inserted: false };
+        return {
+          row: { requestHash, state: 'pending', agentId: null, updatedAt: '' },
+          inserted: false,
+        };
       },
       async recordAgent() {},
       async markFailed() {},
       async takeOverFailed() {
+        return false;
+      },
+      async touch() {},
+      async takeOverStale() {
         return false;
       },
     };
@@ -520,15 +576,32 @@ describe('#367 provisioning and setup', () => {
     let seenHash = '';
     const inProgressRequests: ProvisionRequestStore = {
       async get() {
-        return { requestHash: seenHash, state: 'pending', agentId: null };
+        return {
+          requestHash: seenHash,
+          state: 'pending',
+          agentId: null,
+          updatedAt: new Date().toISOString(),
+        };
       },
       async insert(_owner, _key, requestHash) {
         seenHash = requestHash;
-        return { row: { requestHash, state: 'pending', agentId: null }, inserted: false };
+        return {
+          row: {
+            requestHash,
+            state: 'pending',
+            agentId: null,
+            updatedAt: new Date().toISOString(),
+          },
+          inserted: false,
+        };
       },
       async recordAgent() {},
       async markFailed() {},
       async takeOverFailed() {
+        return false;
+      },
+      async touch() {},
+      async takeOverStale() {
         return false;
       },
     };
@@ -587,11 +660,24 @@ describe('#367 provisioning and setup', () => {
     const state = { value: 'failed' as 'failed' | 'pending' | 'created' };
     const failedRequests: ProvisionRequestStore = {
       async get() {
-        return { requestHash: seenHash, state: state.value, agentId: null };
+        return {
+          requestHash: seenHash,
+          state: state.value,
+          agentId: null,
+          updatedAt: new Date().toISOString(),
+        };
       },
       async insert(_owner, _key, requestHash) {
         seenHash = requestHash;
-        return { row: { requestHash, state: state.value, agentId: null }, inserted: false };
+        return {
+          row: {
+            requestHash,
+            state: state.value,
+            agentId: null,
+            updatedAt: new Date().toISOString(),
+          },
+          inserted: false,
+        };
       },
       async recordAgent(_owner, _key) {
         state.value = 'created';
@@ -603,6 +689,10 @@ describe('#367 provisioning and setup', () => {
         takenOver += 1;
         state.value = 'pending';
         return true;
+      },
+      async touch() {},
+      async takeOverStale() {
+        return false;
       },
     };
     const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
@@ -879,6 +969,141 @@ describe('#367 provisioning and setup', () => {
     }
   });
 
+  it('takes over a stale pending claim (crashed winner) and completes it', async () => {
+    const release = await releaseFromFixture();
+    const seeded = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    let seenHash = '';
+    let state: 'pending' | 'created' = 'pending';
+    let staleTakeovers = 0;
+    const staleAt = new Date(Date.now() - 60_000).toISOString();
+    const staleRequests: ProvisionRequestStore = {
+      async get() {
+        return { requestHash: seenHash, state, agentId: null, updatedAt: staleAt };
+      },
+      async insert(_owner, _key, requestHash) {
+        seenHash = requestHash;
+        return {
+          row: { requestHash, state: 'pending', agentId: null, updatedAt: staleAt },
+          inserted: false,
+        };
+      },
+      async recordAgent() {
+        state = 'created';
+      },
+      async markFailed() {},
+      async takeOverFailed() {
+        return false;
+      },
+      async touch() {},
+      async takeOverStale() {
+        staleTakeovers += 1;
+        state = 'pending';
+        return true;
+      },
+    };
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: staleRequests,
+      provisionPollMs: 10,
+      provisionLeaseMs: 1000,
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0018'),
+      });
+      expect(res.statusCode).toBe(200);
+      expect((res.json() as { agent: { id: string } }).agent.id).toBe(seeded.id);
+      expect(staleTakeovers).toBe(1);
+      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+      expect((await ctx.store.getConfig(seeded.id)).allowedHosts).toContain('allowed.example');
+      expect(state).toBe('created');
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a fresh pending claim stays in progress and is not taken over', async () => {
+    let seenHash = '';
+    let staleAttempts = 0;
+    const freshRequests: ProvisionRequestStore = {
+      async get() {
+        return {
+          requestHash: seenHash,
+          state: 'pending',
+          agentId: null,
+          updatedAt: new Date().toISOString(),
+        };
+      },
+      async insert(_owner, _key, requestHash) {
+        seenHash = requestHash;
+        return {
+          row: {
+            requestHash,
+            state: 'pending',
+            agentId: null,
+            updatedAt: new Date().toISOString(),
+          },
+          inserted: false,
+        };
+      },
+      async recordAgent() {},
+      async markFailed() {},
+      async takeOverFailed() {
+        return false;
+      },
+      async touch() {},
+      async takeOverStale() {
+        staleAttempts += 1;
+        return false;
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: freshRequests,
+      provisionPollMs: 0,
+      provisionLeaseMs: 60_000,
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0019'),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      expect(staleAttempts).toBe(0);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('a post-commit start failure is one audited provision line and a setup entry', async () => {
     const lines: string[] = [];
     const runtime = createFakeAgentRuntime({
@@ -1020,6 +1245,8 @@ describe('#367 provisioning and setup', () => {
       recordAgent: (owner, key, agentId) => ctx.requests.recordAgent(owner, key, agentId),
       markFailed: (owner, key) => ctx.requests.markFailed(owner, key),
       takeOverFailed: (owner, key) => ctx.requests.takeOverFailed(owner, key),
+      touch: (owner, key) => ctx.requests.touch(owner, key),
+      takeOverStale: (owner, key, before) => ctx.requests.takeOverStale(owner, key, before),
     };
     const app = await buildApp({
       store: ctx.store,

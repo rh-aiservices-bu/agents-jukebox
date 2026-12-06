@@ -60,6 +60,8 @@ import {
   seedHarnessCatalog,
   seedQuotasFromEnv,
   takeOverFailedProvisionRequest,
+  takeOverStaleProvisionRequest,
+  touchProvisionRequest,
   upsertManifest,
   upsertReported,
   upsertSession,
@@ -117,6 +119,10 @@ async function run(): Promise<void> {
       markProvisionRequestFailed(db, ownerSub, idempotencyKey),
     takeOverFailed: (ownerSub: string, idempotencyKey: string) =>
       takeOverFailedProvisionRequest(db, ownerSub, idempotencyKey),
+    touch: (ownerSub: string, idempotencyKey: string) =>
+      touchProvisionRequest(db, ownerSub, idempotencyKey),
+    takeOverStale: (ownerSub: string, idempotencyKey: string, staleBefore: Date) =>
+      takeOverStaleProvisionRequest(db, ownerSub, idempotencyKey, staleBefore),
   };
   await verifyConnection(db, dbConfig.target);
   // #181 round-1 review — migrations run on a dedicated pool with the

@@ -128,3 +128,37 @@ export async function takeOverFailedProvisionRequest(
   );
   return (result.rowCount ?? 0) > 0;
 }
+
+/** Heartbeat: a live winner stamps `updated_at` between durable steps so a
+ *  retry cannot mistake a long-running provision for a crashed one. */
+export async function touchProvisionRequest(
+  db: Queryable,
+  ownerSub: string,
+  idempotencyKey: string,
+): Promise<void> {
+  await db.query(
+    `UPDATE provision_requests
+        SET updated_at = now()
+      WHERE owner_sub = $1 AND idempotency_key = $2 AND state = 'pending'`,
+    [ownerSub, idempotencyKey],
+  );
+}
+
+/** Take over a `pending` row whose lease expired (a crashed winner). One
+ *  atomic compare-and-set: exactly one retry wins, and the heartbeat reset
+ *  makes the winner's own subsequent steps legitimate. */
+export async function takeOverStaleProvisionRequest(
+  db: Queryable,
+  ownerSub: string,
+  idempotencyKey: string,
+  staleBefore: Date,
+): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE provision_requests
+        SET state = 'pending', updated_at = now()
+      WHERE owner_sub = $1 AND idempotency_key = $2
+        AND state = 'pending' AND updated_at < $3`,
+    [ownerSub, idempotencyKey, staleBefore],
+  );
+  return (result.rowCount ?? 0) > 0;
+}

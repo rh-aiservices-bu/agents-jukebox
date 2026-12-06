@@ -27,7 +27,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   its hosts and starting it when its setup is complete); a concurrent
   duplicate of the same key never creates a second agent or rolls back the
   winner's — it returns the winner's agent or 409
-  `provisioning_in_progress`; the winner publishes the agent id together with
+  `provisioning_in_progress`; a pending row carries a heartbeat and a retry
+  may take over a crashed winner once the lease (3x the poll window) expired,
+  while a fresh pending stays in-progress; the winner publishes the agent id together with
   `created` only after every durable step and the start attempt (a duplicate
   never sees a half-provisioned agent, and a completed replay is a pure
   read); the ledger's `pending|created|failed` state

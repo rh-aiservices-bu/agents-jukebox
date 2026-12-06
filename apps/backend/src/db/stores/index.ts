@@ -132,6 +132,8 @@ export {
   type ProvisionRequestState,
   recordProvisionAgent,
   takeOverFailedProvisionRequest,
+  takeOverStaleProvisionRequest,
+  touchProvisionRequest,
 } from './provision-request-store.js';
 export {
   DEFAULT_MAX_RUNNING_AGENTS_PER_USER,

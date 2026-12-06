@@ -67,6 +67,10 @@ export interface ProvisionRequestStore {
   markFailed(ownerSub: string, idempotencyKey: string): Promise<void>;
   /** Atomically failed → pending; exactly one retry wins. */
   takeOverFailed(ownerSub: string, idempotencyKey: string): Promise<boolean>;
+  /** Heartbeat for a live winner (best-effort at each durable step). */
+  touch(ownerSub: string, idempotencyKey: string): Promise<void>;
+  /** Atomically take over a `pending` row whose lease expired. */
+  takeOverStale(ownerSub: string, idempotencyKey: string, staleBefore: Date): Promise<boolean>;
 }
 
 export type ProvisionRequestState = 'pending' | 'created' | 'failed';
@@ -75,6 +79,9 @@ export interface ProvisionRequestView {
   requestHash: string;
   state: ProvisionRequestState;
   agentId: string | null;
+  /** The lease heartbeat (ISO); a pending row older than the lease is a
+   *  crashed winner and may be taken over exactly once. */
+  updatedAt: string;
 }
 
 export interface ProvisionDeps {
@@ -117,6 +124,9 @@ export interface ProvisionDeps {
   /** Bounded wait for a concurrent winner to record its agent (#367 r1):
    *  default 7000 ms; tests set 0 to exercise the in-progress answer. */
   provisionPollMs?: number;
+  /** The pending-claim lease (#367 r3): a row whose heartbeat is older than
+   *  this may be taken over. Absent = 3x the poll window. */
+  provisionLeaseMs?: number;
   /** The per-user cap already resolved by the route (0 = no cap). Admins
    *  pass 0; the cap itself is never reimplemented here. */
   cap: number;
@@ -646,16 +656,29 @@ function offeringInputOf(request: FromOfferingRequest): OfferingInput {
     : { reference: request.offering.reference };
 }
 
-/** Bounded wait for a pending claim to settle (#367 r2). Returns null while
- *  the winner is still provisioning — the caller answers
- *  `provisioning_in_progress`, never a second create or a read of a partially
- *  provisioned agent (the agent id is published only with `created`). */
+function staleBefore(deps: ProvisionDeps): Date {
+  const leaseMs = deps.provisionLeaseMs ?? 3 * (deps.provisionPollMs ?? 7000);
+  return new Date(Date.now() - leaseMs);
+}
+
+async function heartbeat(
+  deps: ProvisionDeps,
+  ownerSub: string,
+  idempotencyKey: string,
+): Promise<void> {
+  await deps.requests.touch(ownerSub, idempotencyKey).catch(() => undefined);
+}
+
+/** Bounded wait for a pending claim to settle (#367 r2). Returns the last
+ *  read whenever the row is still `pending` — the caller then checks the
+ *  lease (#367 r3) and either takes over a crashed winner or answers
+ *  `provisioning_in_progress`, never a second create while the lease lives. */
 async function waitForSettled(
   deps: ProvisionDeps,
   ownerSub: string,
   idempotencyKey: string,
   requestHash: string,
-): Promise<ProvisionRequestView | null> {
+): Promise<ProvisionRequestView> {
   const deadline = Date.now() + (deps.provisionPollMs ?? 7000);
   for (;;) {
     const row = await deps.requests.get(ownerSub, idempotencyKey);
@@ -669,7 +692,7 @@ async function waitForSettled(
       return row;
     }
     if (Date.now() >= deadline) {
-      return null;
+      return row;
     }
     await new Promise((resolve) => {
       setTimeout(resolve, 250);
@@ -734,19 +757,33 @@ export async function executeProvision(
       if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
         throw new ProvisionInProgressError();
       }
-    } else {
-      const settled = await waitForSettled(deps, ownerSub, request.idempotencyKey, requestHash);
-      if (settled === null) {
+    } else if (new Date(claim.row.updatedAt).getTime() < staleBefore(deps).getTime()) {
+      // A crashed winner: the lease expired, take the pending claim over
+      // exactly once (the atomic compare-and-set decides among retries).
+      if (
+        !(await deps.requests.takeOverStale(ownerSub, request.idempotencyKey, staleBefore(deps)))
+      ) {
         throw new ProvisionInProgressError();
       }
+    } else {
+      const settled = await waitForSettled(deps, ownerSub, request.idempotencyKey, requestHash);
       if (settled.state === 'created') {
         return readCompleted(deps, settled);
       }
-      if (settled.state === 'pending' && settled.agentId !== null) {
+      if (settled.state === 'failed') {
+        if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
+          throw new ProvisionInProgressError();
+        }
+      } else if (settled.agentId !== null) {
         // Defensive: an id without `created` is not a publishable agent.
         throw new ProvisionInProgressError();
-      }
-      if (!(await deps.requests.takeOverFailed(ownerSub, request.idempotencyKey))) {
+      } else if (
+        new Date(settled.updatedAt).getTime() < staleBefore(deps).getTime() &&
+        (await deps.requests.takeOverStale(ownerSub, request.idempotencyKey, staleBefore(deps)))
+      ) {
+        // The winner died during our poll: the expired lease lets this retry
+        // continue below on the same row.
+      } else {
         throw new ProvisionInProgressError();
       }
     }
@@ -765,6 +802,7 @@ export async function executeProvision(
       throw new ProvisionUnsupportedError(unsupported.requirements);
     }
     applyTaskInputs(resolved.offering, request.taskInputs);
+    await heartbeat(deps, ownerSub, request.idempotencyKey);
   } catch (err) {
     await deps.requests.markFailed(ownerSub, request.idempotencyKey).catch(() => undefined);
     throw err;
@@ -802,6 +840,7 @@ export async function executeProvision(
   }
 
   try {
+    await heartbeat(deps, ownerSub, request.idempotencyKey);
     // Ensure the PVC on the resume path too: a crash after the agent row but
     // before the provision leaves the claim absent (the start route's heal,
     // applied here). An already-Existing claim is success.
@@ -818,7 +857,9 @@ export async function executeProvision(
         throw err;
       }
     }
+    await heartbeat(deps, ownerSub, request.idempotencyKey);
     const setupBase = await finishProvisioning(deps, agent, resolved.offering);
+    await heartbeat(deps, ownerSub, request.idempotencyKey);
     let setup = setupBase;
     let outcome: ProvisionOutcome = 'provisioned';
     let refusal: AgentErrorBody | undefined;

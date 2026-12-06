@@ -132,6 +132,8 @@ export interface CreateAppOptions {
       requests: ProvisionRequestStore;
       /** #367 r1 — the bounded concurrent-winner wait (ms); absent = 7000. */
       provisionPollMs?: number;
+      /** #367 r3 — the pending-claim lease (ms); absent = 3x the poll. */
+      provisionLeaseMs?: number;
     };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
@@ -671,6 +673,9 @@ export async function registerRoutes(
         requests: options.agents.provisioning.requests,
         ...(options.agents.provisioning.provisionPollMs !== undefined
           ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
+          : {}),
+        ...(options.agents.provisioning.provisionLeaseMs !== undefined
+          ? { provisionLeaseMs: options.agents.provisioning.provisionLeaseMs }
           : {}),
         lockWaitMs: options.agents.lockWaitMs,
       });
