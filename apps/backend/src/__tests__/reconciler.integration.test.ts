@@ -704,12 +704,12 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const tick = loop.tickOnce();
       await vi.waitFor(() => expect(fake.intervals).toHaveLength(1), { timeout: 5_000 });
       // The claim's own window is 2 s (the TTL is stored in whole seconds).
-      const claimed = await pool.query<{ expires: number }>(
+      const claimed = await pool.query<{ expires: string }>(
         `SELECT EXTRACT(EPOCH FROM (lease_expires_at - now())) * 1000 AS expires
            FROM agent_runtime WHERE agent_id = $1`,
         [agentId],
       );
-      expect(claimed.rows[0]?.expires).toBeGreaterThan(1_500);
+      expect(Number(claimed.rows[0]?.expires)).toBeGreaterThan(1_500);
       // Real time on purpose: the lease is a wall-clock SQL fact, so a fake
       // timer cannot drive it. Outlive the claim's window; every heartbeat
       // renewal (TTL/3 = 400 ms) extends it again.
