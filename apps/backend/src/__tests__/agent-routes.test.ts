@@ -8952,6 +8952,254 @@ describe('#194 audit lines', () => {
     }
   });
 
+  // #275 — a committed config PUT whose final read (the response body's
+  // source) fails still emits its one success-shaped line, with the
+  // committed count already in hand, and answers today's 500.
+  it('a config PUT whose final read fails after the commit emits one agent.config line and keeps the 500', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const realGetConfig = store.getConfig.bind(store);
+    // Call 1 is the pre-write `before` read; call 2 is the response read.
+    vi.spyOn(store, 'getConfig')
+      .mockImplementationOnce((id) => realGetConfig(id))
+      .mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com', 'api.example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The write committed: the row carries the request's hosts.
+      expect((await realGetConfig(agentA.id)).allowedHosts).toEqual([
+        'api.example.com',
+        'example.com',
+      ]);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.config',
+        agentId: agentA.id,
+        allowedHosts: 2,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      // The success shape, not the committed-then-502 shape.
+      expect(audit[0]).not.toHaveProperty('outcome');
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #275 review r1 — the running (applied) branch's re-read and conditional
+  // stamp run after the commit too: a failed stamp emits the same single
+  // success-shaped line with the committed count and keeps today's 500.
+  it('a config PUT whose applied-branch stamp fails after the commit emits one agent.config line and keeps the 500', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    // The applied baseline: config_version 1, applied 1, restartRequired
+    // false, so the route's successful live apply reaches the stamp.
+    await store.replaceConfig(agentA.id, { allowedHosts: ['old.example.com'], env: {} });
+    await store.markConfigApplied(agentA.id, agentA.generation, 1);
+    vi.spyOn(store, 'markConfigApplied').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ statusOf: 'running' }),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com', 'api.example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The write committed before the stamp failed.
+      expect((await store.getConfig(agentA.id)).allowedHosts).toEqual([
+        'api.example.com',
+        'example.com',
+      ]);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.config',
+        agentId: agentA.id,
+        allowedHosts: 2,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      expect(audit[0]).not.toHaveProperty('outcome');
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #275 review r1 — the guard starts after the commit: a throw from the
+  // committing write itself is not an audit event.
+  it('a config PUT whose replace fails before the commit emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    vi.spyOn(store, 'replaceConfig').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // Nothing committed.
+      expect((await store.getConfig(agentA.id)).allowedHosts).toEqual([]);
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #275 — the shared-providers line follows the committed replace and
+  // precedes the `config_version` bump, so a failed bump cannot pre-empt it;
+  // the answer is today's 500.
+  it('a shared-providers PUT whose bump fails after the commit emits one agent.shared-providers line and keeps the 500', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['ocbox.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    vi.spyOn(store, 'bumpConfigVersion').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/shared-providers`,
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The replace committed before the bump failed.
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.shared-providers',
+        agentId: agentA.id,
+        count: 1,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      // Invariant 3: the count only — never the names or the request body.
+      expect(audit[0]).not.toHaveProperty('providerNames');
+      expect(audit[0]).not.toHaveProperty('body');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a shared-providers PUT whose replace fails before the commit emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['ocbox.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    vi.spyOn(registry, 'replaceAgentSharedProviders').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/shared-providers`,
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // Nothing committed.
+      expect(registry.agentSharedProviders.get(agentA.id)).toBeUndefined();
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('a recreate create failure after the bump emits one agent.recreate line with the committed generation', async () => {
     const { stream, lines } = capture();
     const store = createMemoryAgentStore();

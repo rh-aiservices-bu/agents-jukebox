@@ -705,7 +705,10 @@ writer's row. The live-apply stamp is conditional on the version this
 request wrote (#169, compare-and-set): a `config_version` bump landing
 between the write and the stamp — e.g. a shared-providers replace, which
 takes no agent lock — refuses the stamp, so the response reports
-`restartRequired: true` instead of silently clearing it.
+`restartRequired: true` instead of silently clearing it. The audit line
+survives a post-commit failure — the applied branch's re-read/stamp, the
+pending bump or the final read: the committed host count is already in
+hand, so `agent.config` is emitted and the request still answers 500 (#275).
 
 Errors (check order): 401; 403 `origin_mismatch`; 404
 `agent_not_found` (malformed id, unknown agent, stranger, or the agent
@@ -1343,7 +1346,10 @@ one transaction; a provider deleted between the validation and the write
 route ALWAYS bumps `config_version` (a provider reference is a
 launch-composition input: providers attach at create/recreate, never
 live), so `restartRequired` becomes true until the next recreate. The
-admin registry writes themselves never bump agent config rows.
+route's one `agent.shared-providers` line follows the committed replace
+and precedes the bump, so a failed bump still audits before the unchanged
+500 (#275). The admin registry writes themselves never bump agent config
+rows.
 
 The attach cannot pre-flight the gateway's credential admission: a
 declared host that is also credentialed and that the gateway has not

@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Agent,
+  AgentConfig,
   AgentDetail,
   AgentListResponse,
   AgentPresence,
@@ -1264,88 +1265,104 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             });
             return sendRuntimeError(req, reply, outcome.error);
           }
-          if (outcome.kind === 'applied') {
-            // Success: stamp the config applied ONLY when the write left
-            // nothing pending. #179 fix round 1 (boundary M3): the gate
-            // re-reads the config row IMMEDIATELY before the stamp (#171's
-            // re-check-before-write pattern, network-requests.ts) — the
-            // replaceConfig snapshot above predates the live apply and the
-            // drift loop (which add up to two extra apply RPCs to this
-            // span). The re-read is the cheap first-line guard; #169's
-            // conditional write closes the residual window: the stamp is a
-            // compare-and-set on the version this request wrote
-            // (replaceConfig's RETURNING), so a `config_version` bump
-            // landing between the re-read and the stamp is refused —
-            // nothing written, no compensating bump, `restartRequired`
-            // stays true. The lockless bumper that makes the window real is
-            // `PUT /api/agents/:id/shared-providers` (no withAgentLock; the
-            // credential routes join the lock, #235); withAgentLock is
-            // per-process (agent-lock.ts:106, the chart ships one replica),
-            // so the CAS — not the lock — keeps the marker honest. Locking
-            // that route is out of scope here.
-            const freshConfig = await store.getConfig(req.params.id);
-            if (freshConfig.restartRequired === false) {
-              const outcome = await store.markConfigApplied(
-                fresh.agent.id,
-                fresh.agent.generation,
-                config.configVersion,
-              );
-              if (outcome !== undefined && !outcome.applied) {
-                req.log.warn(
-                  { agentId: req.params.id, composedVersion: config.configVersion },
-                  'agent config PUT: applied marker skipped — the config version moved after the re-read; restartRequired stays true',
+          // #275 — exactly one `agent.config` line for the committed write,
+          // never before it: the applied branch's re-read/stamp, the pending
+          // bump and the response read all run inside this one guard. A throw
+          // anywhere there emits the line with the committed host count
+          // already in hand (`replaceConfig`'s RETURNING) and rethrows — the
+          // caller's answer stays today's 500 — while the success path emits
+          // after the guard, so no path can write the line twice.
+          let current: AgentConfig;
+          try {
+            if (outcome.kind === 'applied') {
+              // Success: stamp the config applied ONLY when the write left
+              // nothing pending. #179 fix round 1 (boundary M3): the gate
+              // re-reads the config row IMMEDIATELY before the stamp (#171's
+              // re-check-before-write pattern, network-requests.ts) — the
+              // replaceConfig snapshot above predates the live apply and the
+              // drift loop (which add up to two extra apply RPCs to this
+              // span). The re-read is the cheap first-line guard; #169's
+              // conditional write closes the residual window: the stamp is a
+              // compare-and-set on the version this request wrote
+              // (replaceConfig's RETURNING), so a `config_version` bump
+              // landing between the re-read and the stamp is refused —
+              // nothing written, no compensating bump, `restartRequired`
+              // stays true. The lockless bumper that makes the window real is
+              // `PUT /api/agents/:id/shared-providers` (no withAgentLock; the
+              // credential routes join the lock, #235); withAgentLock is
+              // per-process (agent-lock.ts:106, the chart ships one replica),
+              // so the CAS — not the lock — keeps the marker honest. Locking
+              // that route is out of scope here.
+              const freshConfig = await store.getConfig(req.params.id);
+              if (freshConfig.restartRequired === false) {
+                const outcome = await store.markConfigApplied(
+                  fresh.agent.id,
+                  fresh.agent.generation,
+                  config.configVersion,
                 );
+                if (outcome !== undefined && !outcome.applied) {
+                  req.log.warn(
+                    { agentId: req.params.id, composedVersion: config.configVersion },
+                    'agent config PUT: applied marker skipped — the config version moved after the re-read; restartRequired stays true',
+                  );
+                }
+              }
+            } else {
+              // The live apply did not happen (off/starting/stopping/error).
+              // Order-insensitive hosts compare (the store canonicalizes to the
+              // same sorted array): when the hosts did not change the stored row
+              // already matches the sandbox's create-time policy and nothing is
+              // pending. When they DID change, the honest pending signal must
+              // fire: a stopped sandbox is RESUMED by `start()` via
+              // `startSandbox`, NOT recreated, so it keeps its create-time
+              // policy until a recreate — and `projectAgentStatus` maps phase
+              // `stopped` to `'off'`, the same bucket as an absent sandbox (for
+              // which the next start's `createSandbox` DOES compose the new
+              // hosts and clears the flag via `markConfigApplied`, so the bump
+              // is harmless there). A fresh row's first write is excluded (its
+              // insert leg is version 1 over applied 0 — already pending).
+              // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
+              // without this a stopped sandbox would run old rules behind
+              // `restartRequired: false` — a silent drift.
+              // Sets, not arrays: a duplicated input would otherwise report a
+              // change the store's de-dup will not record (the parser already
+              // de-duplicates, so this mirrors its canonical shape). Both
+              // sides are already normalized (lowercase) by the parser.
+              const beforeSet = new Set(before.allowedHosts);
+              const nextSet = new Set(v.value.allowedHosts);
+              const hostsChanged =
+                beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
+              if (hostsChanged && before.updatedAt !== null) {
+                if (outcome.status === 'error') {
+                  // The degraded-projection (gateway unreachable) and errored
+                  // cases keep their own warning: the sandbox state is unknown.
+                  req.log.warn(
+                    { agentId: req.params.id },
+                    'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
+                  );
+                } else {
+                  req.log.warn(
+                    { agentId: req.params.id, status: outcome.status },
+                    'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
+                  );
+                }
+                await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
+                  req.log.error(
+                    { agentId: req.params.id, err: bumpErr },
+                    'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
+                  );
+                });
               }
             }
-          } else {
-            // The live apply did not happen (off/starting/stopping/error).
-            // Order-insensitive hosts compare (the store canonicalizes to the
-            // same sorted array): when the hosts did not change the stored row
-            // already matches the sandbox's create-time policy and nothing is
-            // pending. When they DID change, the honest pending signal must
-            // fire: a stopped sandbox is RESUMED by `start()` via
-            // `startSandbox`, NOT recreated, so it keeps its create-time
-            // policy until a recreate — and `projectAgentStatus` maps phase
-            // `stopped` to `'off'`, the same bucket as an absent sandbox (for
-            // which the next start's `createSandbox` DOES compose the new
-            // hosts and clears the flag via `markConfigApplied`, so the bump
-            // is harmless there). A fresh row's first write is excluded (its
-            // insert leg is version 1 over applied 0 — already pending).
-            // Hosts-only writes do not bump on their own (CONFIG_CHANGED), so
-            // without this a stopped sandbox would run old rules behind
-            // `restartRequired: false` — a silent drift.
-            // Sets, not arrays: a duplicated input would otherwise report a
-            // change the store's de-dup will not record (the parser already
-            // de-duplicates, so this mirrors its canonical shape). Both
-            // sides are already normalized (lowercase) by the parser.
-            const beforeSet = new Set(before.allowedHosts);
-            const nextSet = new Set(v.value.allowedHosts);
-            const hostsChanged =
-              beforeSet.size !== nextSet.size || [...nextSet].some((h) => !beforeSet.has(h));
-            if (hostsChanged && before.updatedAt !== null) {
-              if (outcome.status === 'error') {
-                // The degraded-projection (gateway unreachable) and errored
-                // cases keep their own warning: the sandbox state is unknown.
-                req.log.warn(
-                  { agentId: req.params.id },
-                  'agent config PUT: status error (degraded projection or errored sandbox); marking the config change pending',
-                );
-              } else {
-                req.log.warn(
-                  { agentId: req.params.id, status: outcome.status },
-                  'agent config PUT: hosts changed without a live apply (sandbox not running); marking the config change pending',
-                );
-              }
-              await store.bumpConfigVersion(req.params.id).catch((bumpErr) => {
-                req.log.error(
-                  { agentId: req.params.id, err: bumpErr },
-                  'agent config PUT: bumpConfigVersion after a non-running hosts change failed',
-                );
-              });
-            }
+            // Step 4/5 — not running (or the apply succeeded): the shipped body.
+            current = await store.getConfig(req.params.id);
+          } catch (err) {
+            auditWrite(req, AUDIT_EVENTS.agentConfig, {
+              agentId: req.params.id,
+              allowedHosts: config.allowedHosts.length,
+            });
+            throw err;
           }
-          // Step 4/5 — not running (or the apply succeeded): the shipped body.
-          const current = await store.getConfig(req.params.id);
           auditWrite(req, AUDIT_EVENTS.agentConfig, {
             agentId: req.params.id,
             allowedHosts: current.allowedHosts.length,
@@ -2016,15 +2033,19 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         }
         throw err;
       }
+      // #275 — the line follows the commit and precedes every remaining
+      // step: the bump below can fail (the caller's 500 is unchanged), but
+      // the committed replace is already recorded. Count only, never the
+      // names (invariant 3).
+      auditWrite(req, AUDIT_EVENTS.agentSharedProviders, {
+        agentId: lookup.agent.id,
+        count: v.value.providerNames.length,
+      });
       // ALWAYS bump (the #172 discipline): `restartRequired` becomes true
       // (derived config_version > applied_config_version); a fresh row's
       // insert leg lands at v1 over applied 0 — already pending, no
       // double-count (the PUT-config comment above).
       await store.bumpConfigVersion(lookup.agent.id);
-      auditWrite(req, AUDIT_EVENTS.agentSharedProviders, {
-        agentId: lookup.agent.id,
-        count: v.value.providerNames.length,
-      });
       return reply.code(200).send(await readSharedProviders(sharedRegistry, lookup.agent));
     },
   );

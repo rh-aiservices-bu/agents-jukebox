@@ -308,6 +308,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(audit): the two committed-then-500 paths keep their audit line (#275,
+  M30) — the config PUT's whole post-commit span (the applied re-read and
+  stamp, the pending `config_version` bump, the final read) now emits the
+  committed host count exactly once when any of it throws, and the
+  shared-providers PUT's line is written immediately after the committed
+  replace, before its bump. Both answers are unchanged (the route error
+  handler's 500), and the event vocabulary and coverage totals do not move.
+
 - fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
   `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
   'ask' }`; without it OpenCode auto-approves every tool call, so no
