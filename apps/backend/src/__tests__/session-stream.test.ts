@@ -84,6 +84,9 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       has(agentId) {
         return live.has(agentId);
       },
+      connectedSince() {
+        return undefined;
+      },
       send() {
         return false;
       },

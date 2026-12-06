@@ -18,6 +18,7 @@ import {
   OWNER_REQUIRED_MESSAGE,
   recreateAgent,
   replaceShares,
+  SESSION_CHANNEL_UNAVAILABLE_MESSAGE,
   startAgent,
   stopAgent,
   UNEXPECTED_ERROR_MESSAGE,
@@ -150,6 +151,11 @@ describe('mapLifecycleError', () => {
   it('a 502 agent_runtime_failed still returns the generic message', () => {
     expect(mapLifecycleError(new ApiError(502, 'agent_runtime_failed', 'refused'))).toBe(
       UNEXPECTED_ERROR_MESSAGE,
+    );
+  });
+  it('a 502 session_channel_unavailable returns the actionable supervision copy', () => {
+    expect(mapLifecycleError(new ApiError(502, 'session_channel_unavailable', 'server copy'))).toBe(
+      SESSION_CHANNEL_UNAVAILABLE_MESSAGE,
     );
   });
   it('maps any other ApiError to the generic message', () => {

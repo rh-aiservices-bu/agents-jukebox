@@ -7,7 +7,8 @@
 //
 // Invariant 3: `last_error` holds an `AgentRuntimeErrorCode` word | the two
 // store-local words (`agent_not_found`, `unexpected_error`) — never gateway
-// text. `channel_state`/`stop_reason` are reserved (#373/#374) and unused.
+// text. `channel_state` is written by the reconciler (#373): the durable
+// session-host supervision phase; `stop_reason` remains reserved (#374).
 //
 // Lock order — one order everywhere so concurrent intents cannot deadlock:
 // the `agents` row FIRST, then its `agent_runtime` row. `setDesiredState`
@@ -38,6 +39,7 @@ export interface LifecycleState {
   generation: number;
   attempts: number;
   lastError: string | null;
+  channelState: string | null;
 }
 
 export interface AgentRuntimeStore {
@@ -73,6 +75,7 @@ interface LifecycleRow {
   applied_generation: number | null;
   attempts: number;
   last_error: string | null;
+  channel_state: string | null;
 }
 
 function toLifecycleState(row: LifecycleRow): LifecycleState {
@@ -84,6 +87,7 @@ function toLifecycleState(row: LifecycleRow): LifecycleState {
     generation: row.generation,
     attempts: row.attempts,
     lastError: row.last_error,
+    channelState: row.channel_state,
   };
 }
 
@@ -94,7 +98,8 @@ const LIFECYCLE_SELECT = `
          COALESCE(ar.observed_state, 'off') AS observed_state,
          ar.applied_generation,
          COALESCE(ar.attempts, 0) AS attempts,
-         ar.last_error
+         ar.last_error,
+         ar.channel_state
     FROM agents a
     LEFT JOIN agent_runtime ar ON ar.agent_id = a.id`;
 
@@ -178,12 +183,14 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             applied_generation: number | null;
             attempts: number;
             last_error: string | null;
+            channel_state: string | null;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
              ON CONFLICT (agent_id) DO UPDATE
-               SET next_attempt_at = now(), attempts = 0, last_error = NULL, updated_at = now()
-             RETURNING observed_state, applied_generation, attempts, last_error`,
+               SET next_attempt_at = now(), attempts = 0, last_error = NULL,
+                   channel_state = NULL, updated_at = now()
+             RETURNING observed_state, applied_generation, attempts, last_error, channel_state`,
             [agentId, agent.generation],
           );
           const updated = await client.query<{ generation: number }>(
@@ -205,6 +212,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             generation: row.generation,
             attempts: runtime.attempts,
             lastError: runtime.last_error,
+            channelState: runtime.channel_state,
           };
         } catch (err) {
           try {
@@ -242,13 +250,15 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                ${INTENT_UPSERT_HEAD}
                VALUES ($1, 'off', $2, now(), now())
                ON CONFLICT (agent_id) DO UPDATE
-                 SET next_attempt_at = now(), attempts = 0, last_error = NULL, updated_at = now()
-               RETURNING agent_id, observed_state, applied_generation, attempts, last_error
+                 SET next_attempt_at = now(), attempts = 0, last_error = NULL,
+                     channel_state = NULL, updated_at = now()
+               RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
+                         channel_state
              )
              UPDATE agents a SET desired_state = 'running'
                FROM upsert u WHERE a.id = u.agent_id
              RETURNING a.id AS agent_id, a.desired_state, a.generation, u.observed_state,
-                       u.applied_generation, u.attempts, u.last_error`,
+                       u.applied_generation, u.attempts, u.last_error, u.channel_state`,
             [agentId, bumped.generation - 1],
           );
           const row = result.rows[0];
@@ -278,10 +288,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       const result = await db.query<LifecycleRow>(
         `WITH del AS (
            DELETE FROM agent_runtime WHERE agent_id = $1
-           RETURNING agent_id, observed_state, applied_generation, attempts, last_error
+           RETURNING agent_id, observed_state, applied_generation, attempts, last_error,
+                     channel_state
          )
          SELECT a.id AS agent_id, a.desired_state, a.generation, d.observed_state,
-                d.applied_generation, d.attempts, d.last_error
+                d.applied_generation, d.attempts, d.last_error, d.channel_state
            FROM del d JOIN agents a ON a.id = d.agent_id`,
         [agentId],
       );
@@ -310,6 +321,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             await client.query('ROLLBACK');
             return;
           }
+          // The channel phase is deliberately not restored: the sandbox was
+          // removed, so the row starts as NULL ("evaluate on the next running
+          // observation"), never as its pre-delete phase.
           await client.query(
             `INSERT INTO agent_runtime
                (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)

@@ -503,6 +503,9 @@ async function run(): Promise<void> {
     agentStore,
     runtimeStore: agentRuntimeStore,
     runtime: agentRuntime,
+    // #373 — the same registry the channel endpoint writes; supervision reads
+    // a live channel as proof that no exec is needed (in-process read).
+    channels: channelRegistry,
     log: {
       info: (message, fields) => app.log.info(fields ?? {}, message),
       warn: (message, fields) => app.log.warn(fields ?? {}, message),

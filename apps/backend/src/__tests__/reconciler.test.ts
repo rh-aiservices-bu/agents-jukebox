@@ -11,6 +11,7 @@ import {
   AgentRuntimeError,
   projectAgentStatus,
   RECONCILE_MAX_ATTEMPTS,
+  SESSION_CHANNEL_UNAVAILABLE,
 } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TransactionalDb } from '../db/connection.js';
@@ -30,7 +31,10 @@ import {
 import {
   createReconcileLoop,
   type LeaseFns,
+  RECONCILE_CHANNEL_GRACE_MS,
+  RECONCILE_CHANNEL_RECHECK_MS,
   RECONCILE_EXHAUSTED_RETRY_MS,
+  RECONCILE_OBSERVE_INTERVAL_MS,
   RECONCILE_OBSERVE_RETRY_MS,
   RECONCILE_PENDING_INTERVAL_MS,
   RECONCILE_STEP_BACKOFF_MS,
@@ -38,7 +42,7 @@ import {
   type ReconcileLoop,
   type ReconcileLoopDeps,
 } from '../reconciler/loop.js';
-import { selectAction } from '../reconciler/steps.js';
+import { selectAction, selectSessionHostAction } from '../reconciler/steps.js';
 import { type Deferred, deferred } from './helpers/deferred.js';
 
 function makeAgent(overrides: Partial<Agent> = {}): Agent {
@@ -101,6 +105,7 @@ interface Row {
   generation: number;
   attempts: number;
   lastError: string | null;
+  channelState: string | null;
   nextAt: number;
   holder: string | null;
   leaseExpiresAt: number | null;
@@ -111,13 +116,20 @@ interface Harness {
   agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
   rows: Map<string, Row>;
   stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }>;
+  ensureCalls: string[];
+  chatCapableCalls: number;
   observeCalls: string[];
   logs: string[];
   seedCalls: Array<ReadonlyArray<{ agentId: string; observedState: AgentStatus }>>;
   finishCalls: Array<{
     agentId: string;
     intent: ClaimIntent;
-    outcome: { attempts: string; lastError: string | null; nextAttemptAt: Date };
+    outcome: {
+      attempts: string;
+      lastError: string | null;
+      channelState: string | null;
+      nextAttemptAt: Date;
+    };
   }>;
   stats: { claims: number };
   events: string[];
@@ -131,12 +143,18 @@ interface Harness {
     stepError: unknown;
     stepGate: Deferred | undefined;
     afterClaim: (() => void) | undefined;
+    chatCapable: boolean;
+    chatCapableError: unknown;
+    ensureResult: 'ok' | 'failed' | 'absent';
+    ensureError: unknown;
   };
   due(agentId: string): void;
   setDesiredState(agentId: string, desired: 'running' | 'stopped'): void;
+  setChannelState(agentId: string, value: string | null): void;
+  setChannel(agentId: string, connected: boolean): void;
   bumpGeneration(agentId: string): void;
   addAgent(agent: Agent): void;
-  newLoop(): ReconcileLoop;
+  newLoop(opts?: { channelGraceMs?: number; channelRecheckMs?: number }): ReconcileLoop;
   setPhase(agentId: string, phase: SandboxSummary['phase'] | 'absent'): void;
   projectionOf(agentId: string): AgentStatus;
 }
@@ -155,12 +173,15 @@ function makeHarness(opts?: {
   const sandboxes = new Map<string, SandboxSummary>();
   const logs: string[] = [];
   const stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }> = [];
+  const ensureCalls: string[] = [];
   const observeCalls: string[] = [];
   const seedCalls: Harness['seedCalls'] = [];
   const finishCalls: Harness['finishCalls'] = [];
   const stats = { claims: 0 };
   const events: string[] = [];
+  const connected = new Set<string>();
   let renewCalls = 0;
+  let chatCapableCalls = 0;
   const seedState = { marked: false };
   const control: Harness['control'] = {
     renewResult: undefined,
@@ -171,6 +192,10 @@ function makeHarness(opts?: {
     stepError: opts?.stepError,
     stepGate: undefined,
     afterClaim: undefined,
+    chatCapable: false,
+    chatCapableError: undefined,
+    ensureResult: 'ok',
+    ensureError: undefined,
   };
 
   const log: ReconcileLogger = {
@@ -205,6 +230,7 @@ function makeHarness(opts?: {
           generation: agent.generation,
           attempts: 0,
           lastError: null,
+          channelState: null,
           nextAt: Date.now() - 1,
           holder: null,
           leaseExpiresAt: null,
@@ -277,6 +303,23 @@ function makeHarness(opts?: {
       }
       return { agent, status: 'starting' as const };
     }),
+    chatCapable: vi.fn(async () => {
+      chatCapableCalls += 1;
+      if (control.chatCapableError !== undefined) {
+        throw control.chatCapableError;
+      }
+      return control.chatCapable;
+    }),
+    ensureSessionHost: vi.fn(async (agent: Agent) => {
+      ensureCalls.push(agent.id);
+      if (control.ensureResult === 'absent') {
+        return false;
+      }
+      if (control.ensureResult === 'failed') {
+        throw control.ensureError ?? new AgentRuntimeError('agent_runtime_failed');
+      }
+      return true;
+    }),
   };
 
   const lease: LeaseFns = {
@@ -306,6 +349,7 @@ function makeHarness(opts?: {
           generation: row.generation,
           attempts: row.attempts,
           lastError: row.lastError,
+          channelState: row.channelState,
         });
       }
       control.afterClaim?.();
@@ -360,6 +404,7 @@ function makeHarness(opts?: {
           row.attempts += 1;
         }
         row.lastError = outcome.lastError;
+        row.channelState = outcome.channelState;
         row.nextAt = outcome.nextAttemptAt.getTime();
       }
       finishCalls.push({ agentId, intent, outcome });
@@ -367,16 +412,28 @@ function makeHarness(opts?: {
     }) as LeaseFns['finish'],
   };
 
-  const buildLoop = (): ReconcileLoop =>
+  const buildLoop = (loopOpts?: {
+    channelGraceMs?: number;
+    channelRecheckMs?: number;
+  }): ReconcileLoop =>
     createReconcileLoop({
       db,
       agentStore,
       runtimeStore,
       runtime,
+      channels: {
+        connectedSince: (agentId: string) => (connected.has(agentId) ? Date.now() : undefined),
+      },
       log,
       lease,
       holder: 'test-holder',
       ...(opts?.leaseTtlMs !== undefined ? { leaseTtlMs: opts.leaseTtlMs } : {}),
+      ...(loopOpts?.channelGraceMs !== undefined
+        ? { channelGraceMs: loopOpts.channelGraceMs }
+        : {}),
+      ...(loopOpts?.channelRecheckMs !== undefined
+        ? { channelRecheckMs: loopOpts.channelRecheckMs }
+        : {}),
     });
   const loop = buildLoop();
 
@@ -385,6 +442,10 @@ function makeHarness(opts?: {
     agentStore,
     rows,
     stepCalls,
+    ensureCalls,
+    get chatCapableCalls() {
+      return chatCapableCalls;
+    },
     observeCalls,
     logs,
     seedCalls,
@@ -409,6 +470,7 @@ function makeHarness(opts?: {
       row.desired = 'running';
       row.attempts = 0;
       row.lastError = null;
+      row.channelState = null;
       row.nextAt = Date.now() - 1;
     },
     due(agentId) {
@@ -423,7 +485,21 @@ function makeHarness(opts?: {
         row.desired = desired;
         row.attempts = 0;
         row.lastError = null;
+        row.channelState = null;
         row.nextAt = Date.now() - 1;
+      }
+    },
+    setChannelState(agentId, value) {
+      const row = rows.get(agentId);
+      if (row !== undefined) {
+        row.channelState = value;
+      }
+    },
+    setChannel(agentId, isConnected) {
+      if (isConnected) {
+        connected.add(agentId);
+      } else {
+        connected.delete(agentId);
       }
     },
     setPhase(agentId, phase) {
@@ -463,6 +539,7 @@ function addRow(
     generation: 1,
     attempts: 0,
     lastError: null,
+    channelState: null,
     nextAt: Date.now() - 1,
     holder: null,
     leaseExpiresAt: null,
@@ -542,6 +619,307 @@ describe('selectAction (the decision table)', () => {
     expect(selectAction({ ...base, desiredState: 'stopped', observedState: 'starting' })).toBe(
       'stop',
     );
+  });
+});
+
+describe('selectSessionHostAction (the supervision table)', () => {
+  it('a live channel is proof regardless of the persisted phase', () => {
+    for (const channelState of [null, 'none', 'connected', 'connecting', 'unavailable', 'x']) {
+      expect(
+        selectSessionHostAction({ channelConnected: true, chatCapable: false, channelState }),
+      ).toBe('converged');
+    }
+  });
+
+  it('maps every persisted phase to its action', () => {
+    expect(
+      selectSessionHostAction({ channelConnected: false, chatCapable: true, channelState: null }),
+    ).toBe('grace');
+    expect(
+      selectSessionHostAction({ channelConnected: false, chatCapable: false, channelState: null }),
+    ).toBe('unsupervised');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatCapable: false,
+        channelState: 'none',
+      }),
+    ).toBe('unsupervised');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatCapable: false,
+        channelState: 'connected',
+      }),
+    ).toBe('grace');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatCapable: false,
+        channelState: 'connecting',
+      }),
+    ).toBe('ensure');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatCapable: false,
+        channelState: 'disconnected',
+      }),
+    ).toBe('ensure');
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatCapable: false,
+        channelState: 'unavailable',
+      }),
+    ).toBe('exhausted');
+  });
+
+  it('an unknown phase degrades to one ensure, never to an endless wait', () => {
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatCapable: false,
+        channelState: 'weird',
+      }),
+    ).toBe('ensure');
+  });
+});
+
+describe('session host supervision (#373)', () => {
+  const A = 'a0000000-0000-4000-8000-000000000001';
+
+  const runningHarness = (opts?: { chatCapable?: boolean }) => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'running', observed: 'running' });
+    harness.setPhase(A, 'ready');
+    harness.control.chatCapable = opts?.chatCapable ?? true;
+    return harness;
+  };
+
+  const dueIn = (row: Row | undefined, expected: number) => {
+    const delta = (row?.nextAt ?? 0) - Date.now();
+    expect(delta).toBeGreaterThanOrEqual(expected - 250);
+    expect(delta).toBeLessThanOrEqual(expected + 250);
+  };
+
+  it('grace → exactly one ensure → connected resets and execs nothing', async () => {
+    const harness = runningHarness();
+    await harness.loop.tickOnce();
+    // Absence inside the grace: no exec, attempts untouched, scheduled for
+    // the grace in `next_attempt_at`.
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    // Grace elapsed: one ensure, the phase moves to 'disconnected', the
+    // retry is spaced by the recheck.
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_RECHECK_MS);
+
+    // The channel connects: the next observation resets the budget and
+    // issues no second exec.
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.ensureCalls).toHaveLength(1);
+    expect(harness.stepCalls).toEqual([]);
+  });
+
+  it('a connected channel is proof: no catalog read, no ensure', async () => {
+    const harness = runningHarness({ chatCapable: true });
+    harness.setChannel(A, true);
+    await harness.loop.tickOnce();
+    expect(harness.chatCapableCalls).toBe(0);
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+  });
+
+  it('a prior connect whose channel dropped enters the grace before one ensure', async () => {
+    const harness = runningHarness();
+    harness.setChannelState(A, 'connected');
+    await harness.loop.tickOnce();
+    // The console-restart case: the host is reconnecting on its own.
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.chatCapableCalls).toBe(0);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+
+    // It reconnects inside the grace: no exec ever happened.
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.ensureCalls).toEqual([]);
+  });
+
+  it('the bound names the state, stops execs, and a new intent recovers', async () => {
+    const harness = runningHarness();
+    addRow(harness, A, {
+      desired: 'running',
+      observed: 'running',
+      attempts: RECONCILE_MAX_ATTEMPTS - 1,
+      channelState: 'disconnected',
+    });
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.attempts).toBe(RECONCILE_MAX_ATTEMPTS);
+    expect(harness.rows.get(A)?.channelState).toBe('unavailable');
+    expect(harness.rows.get(A)?.lastError).toBe(SESSION_CHANNEL_UNAVAILABLE);
+    expect(harness.projectionOf(A)).toBe('error');
+    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_INTERVAL_MS);
+
+    // Observation-only afterwards: no second exec at the bound.
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toHaveLength(1);
+    expect(harness.rows.get(A)?.channelState).toBe('unavailable');
+    expect(harness.projectionOf(A)).toBe('error');
+
+    // A new start intent re-arms supervision: the grace, then a fresh ensure.
+    harness.setDesiredState(A, 'running');
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.ensureCalls).toHaveLength(1);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toHaveLength(2);
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+  });
+
+  it('a terminal-only sandbox is evaluated once, then never exec’d', async () => {
+    const harness = runningHarness({ chatCapable: false });
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('none');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.ensureCalls).toEqual([]);
+
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.chatCapableCalls).toBe(1);
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('none');
+  });
+
+  it('an unknown phase degrades to one ensure', async () => {
+    const harness = runningHarness();
+    harness.setChannelState(A, 'weird');
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+  });
+
+  it('a slow provisioning sandbox burns no attempt and triggers no exec', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'running', observed: 'starting' });
+    harness.setPhase(A, 'starting');
+    harness.control.chatCapable = true;
+    // As many ticks as a 85 s cold pull wants: every one is `pending`.
+    for (let i = 0; i < 3; i += 1) {
+      harness.due(A);
+      await harness.loop.tickOnce();
+      expect(harness.rows.get(A)?.observed).toBe('starting');
+      expect(harness.rows.get(A)?.attempts).toBe(0);
+      expect(harness.ensureCalls).toEqual([]);
+      dueIn(harness.rows.get(A), RECONCILE_PENDING_INTERVAL_MS);
+    }
+    // Ready now: the grace starts, still no exec and no attempt.
+    harness.setPhase(A, 'ready');
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.ensureCalls).toEqual([]);
+    // Grace elapsed: the first and only ensure.
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+  });
+
+  it('a sandbox gone during the ensure burns nothing and returns to the lifecycle step', async () => {
+    const harness = runningHarness();
+    harness.setChannelState(A, 'disconnected');
+    harness.control.ensureResult = 'absent';
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.observed).toBe('off');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.channelState).toBeNull();
+    expect(harness.rows.get(A)?.lastError).toBeNull();
+    dueIn(harness.rows.get(A), RECONCILE_PENDING_INTERVAL_MS);
+  });
+
+  it('an exec failure is recorded as a code, never as text', async () => {
+    const harness = runningHarness();
+    harness.setChannelState(A, 'disconnected');
+    harness.control.ensureResult = 'failed';
+    harness.control.ensureError = new AgentRuntimeError('agent_runtime_failed');
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    expect(harness.rows.get(A)?.lastError).toBe('agent_runtime_failed');
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+    const line = harness.logs.find((entry) => entry.includes('session host ensure failed'));
+    expect(line).toContain(A);
+    expect(line).toContain('agent_runtime_failed');
+    // Invariant 3: the fixed message text never reaches a log line.
+    expect(line).not.toContain('the agent runtime operation failed');
+  });
+
+  it('a chat capability read failure burns nothing and keeps the phase', async () => {
+    const harness = runningHarness();
+    harness.control.chatCapableError = new Error('db down');
+    await harness.loop.tickOnce();
+    expect(harness.chatCapableCalls).toBe(1);
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.channelState).toBeNull();
+    dueIn(harness.rows.get(A), RECONCILE_OBSERVE_RETRY_MS);
+    expect(harness.logs.some((line) => line.includes('chat capability read failed'))).toBe(true);
+  });
+
+  it('lifecycle steps still win: stop and recreate never reach supervision', async () => {
+    const stopping = makeHarness({ agentIds: [A] });
+    addRow(stopping, A, { desired: 'stopped', observed: 'running' });
+    stopping.setPhase(A, 'ready');
+    stopping.control.chatCapable = true;
+    await stopping.loop.tickOnce();
+    expect(stopping.stepCalls).toEqual([{ op: 'stop', agentId: A }]);
+    expect(stopping.ensureCalls).toEqual([]);
+    expect(stopping.rows.get(A)?.channelState).toBeNull();
+
+    const recreating = makeHarness({ agents: [makeAgent({ id: A, generation: 2 })] });
+    addRow(recreating, A, {
+      desired: 'running',
+      observed: 'running',
+      applied: 1,
+      generation: 2,
+    });
+    recreating.setPhase(A, 'ready');
+    recreating.control.chatCapable = true;
+    await recreating.loop.tickOnce();
+    expect(recreating.stepCalls).toEqual([{ op: 'recreate', agentId: A }]);
+    expect(recreating.ensureCalls).toEqual([]);
+  });
+
+  it('the projection: attempts 8 is error; the same code alone is not', () => {
+    const base = {
+      desiredState: 'running' as const,
+      observedState: 'running' as const,
+      appliedGeneration: 1,
+      generation: 1,
+    };
+    expect(projectAgentStatus({ ...base, attempts: RECONCILE_MAX_ATTEMPTS })).toBe('error');
+    expect(projectAgentStatus({ ...base, attempts: RECONCILE_MAX_ATTEMPTS - 1 })).toBe('running');
   });
 });
 

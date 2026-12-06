@@ -3833,6 +3833,7 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
           generation: agentA.generation,
           attempts: 3,
           lastError: 'agent_runtime_failed',
+          channelState: null,
         },
       });
       const app = await createApp({

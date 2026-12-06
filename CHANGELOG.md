@@ -31,6 +31,23 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   gateway request-id recipes are unchanged (ADR-009), and the lifecycle
   routes audit their one committed intent while the reconciler emits nothing
   (ADR-018, ADR-015 amendment).
+- feat(lifecycle): supervised session-host start (#373, M26) — the session
+  host now starts from the reconciler instead of the create path: a
+  converged agent whose sandbox is observed ready, whose harness is
+  chat-declared and whose channel has been absent past a 20 s grace gets one
+  bounded 5 s `has-session || new-session` exec, rechecked every 10 s. A
+  connected channel is proof and executes nothing, so a console restart or a
+  network blip is absorbed by the grace (the host reconnects with its own
+  ≤15 s backoff) and a healthy sandbox is never touched. Ensures share the
+  lifecycle 8-attempt budget: at the bound the server-side
+  `last_error = session_channel_unavailable` makes the agent project `error`
+  until the next lifecycle intent re-arms supervision, while observation-only
+  rechecks let a late-connecting host heal. A terminal-only agent is
+  evaluated once (`channel_state = 'none'`) and never executed, and a slow
+  cold pull burns no attempt because the loop's observation is the only
+  readiness signal — the old 30 s poll and its stranded host are gone. The
+  durable phase lives in `agent_runtime.channel_state` (reserved by #372; no
+  migration), so a restarted or second replica resumes the same schedule.
 
 ## [0.7.0] — 2026-12-06
 

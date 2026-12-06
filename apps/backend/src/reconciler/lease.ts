@@ -25,6 +25,9 @@
 // the finish keeps that reset. The applied-generation marker is recorded
 // monotonically even when the intent changed — it names the generation the
 // step actually ran at, so a completed replacement is never replayed.
+// `channel_state` (#373) follows the same intent-merge rule: a finish whose
+// claimed intent moved keeps the row's phase, so a detected intent's `NULL`
+// reset survives.
 import type { AgentStatus } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../db/connection.js';
@@ -113,6 +116,7 @@ export interface ClaimedRuntime {
   generation: number;
   attempts: number;
   lastError: string | null;
+  channelState: string | null;
 }
 
 interface ClaimRow {
@@ -121,6 +125,7 @@ interface ClaimRow {
   applied_generation: number | null;
   attempts: number;
   last_error: string | null;
+  channel_state: string | null;
   desired_state: string;
   generation: number;
 }
@@ -153,7 +158,7 @@ export async function claimDueAgents(
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
-               ar.last_error, a.desired_state, a.generation`,
+               ar.last_error, ar.channel_state, a.desired_state, a.generation`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -164,6 +169,7 @@ export async function claimDueAgents(
     generation: row.generation,
     attempts: row.attempts,
     lastError: row.last_error,
+    channelState: row.channel_state,
   }));
 }
 
@@ -223,6 +229,7 @@ interface FinishRow {
   attempts: number;
   last_error: string | null;
   next_attempt_at: Date | null;
+  channel_state: string | null;
 }
 
 /** Holder-checked: clears the lease, records the observed outcome and the
@@ -242,6 +249,7 @@ export async function finishClaim(
     attempts: AttemptPolicy;
     lastError: string | null;
     nextAttemptAt: Date;
+    channelState: string | null;
   },
 ): Promise<boolean> {
   const client = await db.connect();
@@ -250,7 +258,8 @@ export async function finishClaim(
     await client.query('BEGIN');
     try {
       const current = await client.query<FinishRow>(
-        `SELECT a.desired_state, a.generation, ar.attempts, ar.last_error, ar.next_attempt_at
+        `SELECT a.desired_state, a.generation, ar.attempts, ar.last_error,
+                ar.next_attempt_at, ar.channel_state
            FROM agent_runtime ar
            JOIN agents a ON a.id = ar.agent_id
           WHERE ar.agent_id = $1 AND ar.lease_holder = $2
@@ -266,6 +275,7 @@ export async function finishClaim(
         row.desired_state === intent.desiredState &&
         row.generation === intent.generation &&
         row.attempts === intent.attempts;
+      const channelState = intentUnchanged ? outcome.channelState : row.channel_state;
       const result = await client.query(
         `UPDATE agent_runtime
             SET lease_holder = NULL,
@@ -275,6 +285,7 @@ export async function finishClaim(
                 attempts = $5,
                 last_error = $6,
                 next_attempt_at = $7,
+                channel_state = $8,
                 updated_at = now()
           WHERE agent_id = $1 AND lease_holder = $2`,
         [
@@ -292,6 +303,7 @@ export async function finishClaim(
           intentUnchanged ? attemptsAfter(outcome.attempts, row.attempts) : row.attempts,
           intentUnchanged ? outcome.lastError : row.last_error,
           intentUnchanged ? outcome.nextAttemptAt : row.next_attempt_at,
+          channelState,
         ],
       );
       await client.query('COMMIT');

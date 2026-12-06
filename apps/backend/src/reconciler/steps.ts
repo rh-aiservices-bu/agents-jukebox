@@ -1,6 +1,8 @@
 // Pure reconcile decision + the one wrapper that calls the existing runtime
 // steps (#372, M26 26.1; ADR-018 § Decision). No SQL, no gateway reads of its
 // own: the loop observes, this decides one step toward the desired state.
+// #373 adds the session-host supervision table beside the lifecycle table:
+// steps stay lifecycle-only; supervision is the loop's second, separate path.
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 
 import type { AgentRuntime } from '../agents/runtime.js';
@@ -51,6 +53,45 @@ export function selectAction(input: {
 export interface StepOutcome {
   observedState: AgentStatus;
   appliedGeneration: number | null;
+}
+
+export type SessionHostAction =
+  | 'converged' // channel connected: proof enough, reset the budget
+  | 'unsupervised' // not chat-capable: record 'none', never exec
+  | 'grace' // an absence began (or a new sandbox): wait out the settle window
+  | 'ensure' // absence past the window: one exec
+  | 'exhausted'; // attempt bound reached: observe only, no exec
+
+/** #373 — the supervision decision, evaluated only for a `converged` row
+ *  whose observed state is `running` (desired running + sandbox ready +
+ *  generation current). `chatCapable` is consulted only when the phase was
+ *  never evaluated (`NULL`) and no channel is live; a live channel is proof
+ *  (§ D10). `'connecting'` is normally readable only after its grace (the
+ *  row was scheduled for then), so it means "ensure now"; a route intent that
+ *  made the row due early takes the same branch, which is the wanted
+ *  immediate retry for an explicit start. An unknown value (a future writer,
+ *  a downgrade) degrades to one ensure, never to an endless wait. */
+export function selectSessionHostAction(input: {
+  channelConnected: boolean;
+  chatCapable: boolean;
+  channelState: string | null;
+}): SessionHostAction {
+  if (input.channelConnected) {
+    return 'converged';
+  }
+  if (input.channelState === 'none') {
+    return 'unsupervised';
+  }
+  if (input.channelState === null) {
+    return input.chatCapable ? 'grace' : 'unsupervised';
+  }
+  if (input.channelState === 'connected') {
+    return 'grace';
+  }
+  if (input.channelState === 'unavailable') {
+    return 'exhausted';
+  }
+  return 'ensure'; // 'connecting' | 'disconnected' | an unknown value
 }
 
 /** Runs one existing runtime step and maps its answer to the observed row.

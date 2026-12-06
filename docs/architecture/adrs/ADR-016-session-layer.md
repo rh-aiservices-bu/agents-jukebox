@@ -174,3 +174,15 @@ in `docs/project/plans/phase-5.md` § Decisions.
 - **Protocol downgrade.** The hello version check refuses an old host by
   name; there is no negotiated downgrade, and the console must keep a minimum
   version per release.
+
+## Amendment (2026-12-06, #373 — supervised start)
+
+§7's image-entrypoint start remains unimplemented (audit 2026-12-06: the
+ocbox image has no CMD/entrypoint for the host). The console's fixed literal
+is the only start path and is owned by the reconciler (ADR-018): one
+idempotent `has-session || new-session` exec when the observed sandbox is
+ready, the harness is chat-declared and the channel has been absent past a
+20 s grace; a connected channel is proof and executes nothing; the shared
+8-attempt budget names `session_channel_unavailable` at its bound; there is
+no readiness poll inside the step (the loop's observation is the readiness
+signal), and the create/start/recreate paths never exec the host.

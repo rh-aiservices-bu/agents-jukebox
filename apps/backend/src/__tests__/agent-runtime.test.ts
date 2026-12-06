@@ -52,6 +52,7 @@ import {
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import type { ChannelKeyStore } from '../sessions/index.js';
+import { deferred } from './helpers/deferred.js';
 
 const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
 const SANDBOX_NAME = agentSandboxName(AGENT_ID);
@@ -510,7 +511,7 @@ function makeGateway(overrides: Partial<AgentRuntimeGateway> = {}): AgentRuntime
     createProvider: vi.fn(async () => {}),
     deleteProvider: vi.fn(async () => {}),
     deleteProviderProfile: vi.fn(async () => {}),
-    // #354 — the session-host start's one bounded exec.
+    // #373 — the supervision step's one bounded exec.
     execStream: vi.fn(async function* () {
       yield { type: 'exit' as const, exitCode: 0 };
     }),
@@ -540,6 +541,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     generation: 1,
     attempts: 0,
     lastError: null,
+    channelState: null,
   });
   const store: AgentRuntimeStore = {
     async get(agentId) {
@@ -645,8 +647,8 @@ function makeRuntimeDeps(opts?: {
   warn?: (message: string) => void;
   // #113 — the exposure instance seam (index.ts's one shared object).
   appExposure?: { ensure: Mock; forget: Mock };
-  // #353/#354 — the session channel wiring. Absent = pre-#354 (no
-  // provider, no session env, no host start).
+  // #353/#373 — the session channel wiring. Absent = pre-#354 (no provider,
+  // no session env, no supervised start).
   channel?: {
     keyStore: ChannelKeyStore;
     publicOrigin: string;
@@ -1235,9 +1237,10 @@ describe('start', () => {
     await expect(runtime.start(makeAgent())).rejects.toThrow('db down');
   });
 
-  // #354 — a chat-declared harness composes the channel provider and the
-  // four env values, then runs ONE fixed-literal host start.
-  it('create on a chat row composes the channel provider/env and execs the fixed host start', async () => {
+  // #354/#373 — a chat-declared harness composes the channel provider and
+  // the four env values; the reconciler owns the supervised host start, so
+  // the create path execs nothing.
+  it('create on a chat row composes the channel provider/env and execs nothing', async () => {
     let calls = 0;
     const { runtime, gateway } = makeRuntimeDeps({
       channel: {
@@ -1271,17 +1274,8 @@ describe('start', () => {
     expect(Object.hasOwn(env, 'JUKEBOX_CHANNEL_TOKEN')).toBe(false);
     // The platform console-channel rule rides the create spec.
     expect(JSON.stringify(req.spec.policy.networkPolicies)).toContain('console.test');
-    await vi.waitFor(() =>
-      expect(gateway.execStream).toHaveBeenCalledWith(
-        SANDBOX_NAME,
-        ['sh', '-c', SESSION_HOST_START_SCRIPT],
-        expect.anything(),
-      ),
-    );
-    const argv = (gateway.execStream as Mock).mock.calls[0]?.[1] as string[];
-    // Compile-time literal: no agent/catalog value is interpolated.
-    expect(argv.join(' ')).not.toContain(AGENT_ID);
-    expect(argv.join(' ')).not.toContain('opencode');
+    // #373 — no exec on the create path.
+    expect(gateway.execStream).not.toHaveBeenCalled();
   });
 
   it('create on a terminal-only row attaches nothing and execs nothing', async () => {
@@ -1325,19 +1319,15 @@ describe('start', () => {
     expect(gateway.execStream).not.toHaveBeenCalled();
   });
 
-  it('start on a ready chat agent execs the idempotent tmux command once', async () => {
+  it('start on a ready chat agent returns running and execs nothing', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
       channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
       getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
       gateway: { getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })) },
     });
     await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('running');
-    await vi.waitFor(() => expect(gateway.execStream).toHaveBeenCalledTimes(1));
-    expect(gateway.execStream).toHaveBeenCalledWith(
-      SANDBOX_NAME,
-      ['sh', '-c', SESSION_HOST_START_SCRIPT],
-      expect.anything(),
-    );
+    // #373 — the reconciler's supervision step is the only exec path.
+    expect(gateway.execStream).not.toHaveBeenCalled();
   });
 
   it('start on a ready terminal agent execs no host start', async () => {
@@ -1349,41 +1339,127 @@ describe('start', () => {
     await expect(runtime.start(makeAgent())).resolves.toBe('running');
     expect(gateway.execStream).not.toHaveBeenCalled();
   });
+});
 
-  it.each([
-    [
-      'a non-zero exit',
-      async function* () {
-        yield { type: 'exit' as const, exitCode: 1 };
-      },
-    ],
-    [
-      'a thrown stream',
-      async function* () {
-        yield { stream: 'stdout' as const, data: Buffer.from('') };
-        throw new Error('gateway down');
-      },
-    ],
-  ])('a host exec failure (%s) is warned and never fails the start', async (_label, impl) => {
-    const warn = vi.fn();
+describe('ensureSessionHost (#373)', () => {
+  it('exit 0 → true: one fixed-literal exec and the abort timer cleared', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime, gateway } = makeRuntimeDeps();
+      await expect(runtime.ensureSessionHost(makeAgent())).resolves.toBe(true);
+      expect(gateway.execStream).toHaveBeenCalledTimes(1);
+      const [name, argv, opts] = (gateway.execStream as Mock).mock.calls[0] as [
+        string,
+        string[],
+        { signal: AbortSignal },
+      ];
+      expect(name).toBe(SANDBOX_NAME);
+      expect(argv).toEqual(['sh', '-c', SESSION_HOST_START_SCRIPT]);
+      // Compile-time literal: no agent/catalog value is interpolated.
+      expect(argv.join(' ')).not.toContain(AGENT_ID);
+      expect(argv.join(' ')).not.toContain('opencode');
+      // The 5 s timer is cleared on success: a late advance aborts nothing.
+      expect(opts.signal.aborted).toBe(false);
+      vi.advanceTimersByTime(10_000);
+      expect(opts.signal.aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a non-zero exit rejects agent_runtime_failed', async () => {
     const { runtime } = makeRuntimeDeps({
-      warn,
-      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
-      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
       gateway: {
-        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
-        execStream: vi.fn(impl),
+        execStream: vi.fn(async function* () {
+          yield { type: 'exit' as const, exitCode: 1 };
+        }),
       },
     });
-    await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('running');
-    await vi.waitFor(() =>
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('session_host_exec_failed')),
-    );
-    // Invariant 3: the warn carries the agent id and the code only.
-    const line = (warn as Mock).mock.calls.find((c) =>
-      String(c[0]).includes('session_host_exec_failed'),
-    )?.[0] as string;
-    expect(line).not.toContain('gateway down');
+    await expect(runtime.ensureSessionHost(makeAgent())).rejects.toMatchObject({
+      code: 'agent_runtime_failed',
+    });
+  });
+
+  it('a thrown stream rejects the mapped code and never leaks the message', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        execStream: vi.fn(async function* () {
+          yield { stream: 'stdout' as const, data: Buffer.from('') };
+          throw new Error('gateway down');
+        }),
+      },
+    });
+    const err = await runtime.ensureSessionHost(makeAgent()).catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(AgentRuntimeError);
+    expect((err as AgentRuntimeError).code).toBe('agent_runtime_failed');
+    expect((err as Error).message).not.toContain('gateway down');
+  });
+
+  it('a vanished sandbox (not_found) answers false, not a throw', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        execStream: vi.fn(async function* () {
+          yield { stream: 'stdout' as const, data: Buffer.from('') };
+          throw new SdkError('not_found', 'no sandbox');
+        }),
+      },
+    });
+    await expect(runtime.ensureSessionHost(makeAgent())).resolves.toBe(false);
+  });
+
+  it('the 5 s abort bound rejects a hung stream', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime } = makeRuntimeDeps({
+        gateway: {
+          execStream: vi.fn(async function* (
+            _name: string,
+            _argv: string[],
+            opts?: { signal?: AbortSignal },
+          ) {
+            const pending = deferred<void>();
+            opts?.signal?.addEventListener('abort', () => pending.reject(new Error('aborted')));
+            await pending.promise;
+          }),
+        },
+      });
+      const rejection = expect(runtime.ensureSessionHost(makeAgent())).rejects.toMatchObject({
+        code: 'agent_runtime_failed',
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('chatCapable (#373)', () => {
+  it('the channel dep absent → false without a catalog read', async () => {
+    const getHarness = vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE));
+    const { runtime } = makeRuntimeDeps({ getHarness });
+    await expect(runtime.chatCapable(makeAgent({ harness: 'ocbox' }))).resolves.toBe(false);
+    expect(getHarness).not.toHaveBeenCalled();
+  });
+
+  it('a chat row → true, a terminal row and a missing row → false', async () => {
+    const chat = makeRuntimeDeps({
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ocbox', CHAT_ROW_OVERRIDE)),
+    });
+    await expect(chat.runtime.chatCapable(makeAgent({ harness: 'ocbox' }))).resolves.toBe(true);
+    expect(chat.getHarness).toHaveBeenCalledTimes(1);
+
+    const terminal = makeRuntimeDeps({
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+      getHarness: vi.fn(async () => makeCatalogRow('ccbox')),
+    });
+    await expect(terminal.runtime.chatCapable(makeAgent())).resolves.toBe(false);
+
+    const missing = makeRuntimeDeps({
+      channel: { keyStore: makeChannelKeyStore(), publicOrigin: 'https://console.test' },
+    });
+    await expect(missing.runtime.chatCapable(makeAgent())).resolves.toBe(false);
   });
 });
 
@@ -1903,6 +1979,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 0,
             lastError: null,
+            channelState: null,
           },
         ],
       ]),
@@ -1948,6 +2025,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 0,
             lastError: null,
+            channelState: null,
           },
         ],
       ]),
@@ -1976,6 +2054,7 @@ describe('intent methods (#372)', () => {
             generation: 1,
             attempts: 0,
             lastError: null,
+            channelState: null,
           },
         ],
       ]),

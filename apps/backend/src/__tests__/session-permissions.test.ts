@@ -95,6 +95,9 @@ function createFakeRegistry(order: string[]): {
       has(agentId) {
         return live.has(agentId);
       },
+      connectedSince() {
+        return undefined;
+      },
       send(agentId, frame) {
         if (!live.has(agentId)) return false;
         order.push(`send:${frame.type}`);

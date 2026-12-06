@@ -312,6 +312,13 @@ export const NETWORK_REQUEST_STALE_MESSAGE =
 export const NETWORK_REQUEST_UNAPPROVED_MESSAGE =
   'This request cannot be approved: its proposal carries network-policy fields the console cannot represent.';
 
+// #373 — the reconcile bound for a chat agent whose session service never
+// connected. No lifecycle route returns it today (the route answers the
+// projected `error` status); the mapping keeps the actionable copy ready for
+// any surface that does, and pins the backend's fixed message.
+export const SESSION_CHANNEL_UNAVAILABLE_MESSAGE =
+  'The agent started, but its session service did not connect. Try Recreate.';
+
 export function mapLifecycleError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 404) {
@@ -319,6 +326,10 @@ export function mapLifecycleError(err: unknown): string {
     }
     if (err.status === 409 && err.code === 'agent_busy') {
       return AGENT_BUSY_MESSAGE;
+    }
+    // #373 — a supervision-bound answer on any lifecycle surface.
+    if (err.status === 502 && err.code === 'session_channel_unavailable') {
+      return SESSION_CHANNEL_UNAVAILABLE_MESSAGE;
     }
     // #94 — the max-running cap: the backend's fixed copy names the limit and
     // the remedy (stop an agent); it also covers a shared user's start, which

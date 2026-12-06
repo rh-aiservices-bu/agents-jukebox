@@ -326,6 +326,12 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_env_invalid: AGENT_ENV_INVALID,
   credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
   credential_env_var_conflict: CREDENTIAL_ENV_VAR_CONFLICT,
+  // #373 — the supervision bound's code; no route path throws it today (the
+  // projection answers `error`), the map stays exhaustive.
+  session_channel_unavailable: agentError(
+    'session_channel_unavailable',
+    'the agent started but its session service did not connect; try Recreate',
+  ),
 };
 
 // D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent

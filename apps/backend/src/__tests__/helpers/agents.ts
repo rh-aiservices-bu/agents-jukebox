@@ -949,6 +949,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        channelState: null,
       };
     case 'starting':
       return {
@@ -959,6 +960,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        channelState: null,
       };
     case 'stopping':
       return {
@@ -969,6 +971,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        channelState: null,
       };
     case 'error':
       return {
@@ -979,6 +982,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        channelState: null,
       };
     case 'off':
       return {
@@ -989,6 +993,7 @@ export function lifecycleStateFor(
         generation: agent.generation,
         attempts: 0,
         lastError: null,
+        channelState: null,
       };
   }
 }
@@ -1231,6 +1236,14 @@ export function createFakeAgentRuntime(opts?: {
       if (opts?.failApplyNetworkPolicy !== undefined) {
         throw new AgentRuntimeError(opts.failApplyNetworkPolicy, opts.failCause);
       }
+    },
+    // #373 — the reconciler's supervision methods. Routes never call them;
+    // the fake only has to satisfy the type contract.
+    async chatCapable() {
+      return false;
+    },
+    async ensureSessionHost() {
+      return true;
     },
   };
   return runtime;

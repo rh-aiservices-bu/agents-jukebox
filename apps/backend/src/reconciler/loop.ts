@@ -7,16 +7,32 @@
 // Invariant 3: every log line carries ids, codes and counts only — never a
 // gateway message. The upgrade seed sweeps the gateway on every tick until
 // its durable marker is set and writes nothing to a sandbox.
+//
+// #373 — session-host supervision is the loop's second path, beside the
+// lifecycle step: only a `converged` row observed `running` is eligible. A
+// live channel is proof (nothing is exec'd); an absence waits one grace
+// (absorbing the host's own reconnect backoff) before one bounded ensure,
+// then rechecks. Ensures share the lifecycle failure budget (8 attempts), so
+// the bound names `session_channel_unavailable` and the projection is
+// `error`; the phase (`channel_state`) and `next_attempt_at` carry the
+// schedule, so a console restart resumes it. No readiness poll: the loop's
+// observation is the readiness signal.
 import { randomUUID } from 'node:crypto';
-import type { AgentStatus } from '@agents-jukebox/shared';
+import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 
 import type { AgentRuntime } from '../agents/runtime.js';
-import { AgentRuntimeError, observedStateOf, RECONCILE_MAX_ATTEMPTS } from '../agents/runtime.js';
+import {
+  AgentRuntimeError,
+  observedStateOf,
+  RECONCILE_MAX_ATTEMPTS,
+  SESSION_CHANNEL_UNAVAILABLE,
+} from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import type { TransactionalDb } from '../db/connection.js';
 import type { AgentRuntimeStore, LifecycleDesiredState } from '../db/stores/agent-runtime-store.js';
 import { AgentNotFoundError } from '../db/stores/agent-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
+import type { ChannelRegistry } from '../sessions/registry.js';
 import {
   type ClaimedRuntime,
   type ClaimIntent,
@@ -26,7 +42,7 @@ import {
   RECONCILE_LEASE_TTL_MS,
   renewLease,
 } from './lease.js';
-import { runStep, type StepOutcome, selectAction } from './steps.js';
+import { runStep, type StepOutcome, selectAction, selectSessionHostAction } from './steps.js';
 
 export const RECONCILE_POLL_MS = 3_000;
 /** Converged/pending re-observation: an out-of-band sandbox death surfaces
@@ -41,6 +57,14 @@ export const RECONCILE_PENDING_INTERVAL_MS = 2_000;
 export const RECONCILE_STEP_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000];
 /** After the attempt bound: one retry per hour (the projection is `error`). */
 export const RECONCILE_EXHAUSTED_RETRY_MS = 3_600_000;
+/** #373 — settle window before the first ensure for an absent channel. The
+ *  host reconnects by itself with a 1 s → 15 s exponential backoff and ×1.2
+ *  jitter (session-host channel/client.ts), so 20 s absorbs a console restart
+ *  or a blip without an exec into a healthy sandbox. */
+export const RECONCILE_CHANNEL_GRACE_MS = 20_000;
+/** #373 — re-observe window after an ensure: the host connects within a
+ *  couple of seconds; 10 s spaces the bounded retries (8 × 10 s ≈ 80 s). */
+export const RECONCILE_CHANNEL_RECHECK_MS = 10_000;
 export const RECONCILE_CONCURRENCY = 4;
 
 export interface ReconcileLogger {
@@ -60,7 +84,12 @@ export interface ReconcileLoopDeps {
   db: TransactionalDb;
   agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
   runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'>;
-  runtime: Pick<AgentRuntime, 'observe' | 'statusMap' | 'start' | 'stop' | 'recreate'>;
+  runtime: Pick<
+    AgentRuntime,
+    'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'chatCapable' | 'ensureSessionHost'
+  >;
+  /** #373 — the live-channel read; index.ts passes the one registry instance. */
+  channels: Pick<ChannelRegistry, 'connectedSince'>;
   log: ReconcileLogger;
   /** The three lease functions from ./lease.js (the `statusMapCacheMs`
    *  test-seam shape). Production never passes it. */
@@ -68,6 +97,9 @@ export interface ReconcileLoopDeps {
   pollMs?: number;
   leaseTtlMs?: number;
   observeIntervalMs?: number;
+  /** Test seams only (compiled defaults; the #372 D12 pattern). */
+  channelGraceMs?: number;
+  channelRecheckMs?: number;
   holder?: string;
 }
 
@@ -160,6 +192,8 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   const pollMs = deps.pollMs ?? RECONCILE_POLL_MS;
   const leaseTtlMs = deps.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
   const observeIntervalMs = deps.observeIntervalMs ?? RECONCILE_OBSERVE_INTERVAL_MS;
+  const channelGraceMs = deps.channelGraceMs ?? RECONCILE_CHANNEL_GRACE_MS;
+  const channelRecheckMs = deps.channelRecheckMs ?? RECONCILE_CHANNEL_RECHECK_MS;
   const lease: LeaseFns = deps.lease ?? {
     claim: claimDueAgents,
     renew: renewLease,
@@ -244,6 +278,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         observedState: row.observedState,
         attempts: 'keep',
         lastError: codeOf(err) ?? 'unexpected_error',
+        channelState: row.channelState,
         nextAttemptAt: new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
       });
       return;
@@ -255,6 +290,11 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       generation: fresh.agent.generation,
     });
     if (action === 'converged') {
+      if (observed === 'running') {
+        await superviseSessionHost(fresh.agent, row, intent);
+        return;
+      }
+      // desired stopped + off/error: nothing to supervise, no channel to keep.
       await lease.finish(deps.db, row.agentId, holder, intent, {
         observedState: observed,
         // A NULL applied generation is the baseline: record the current
@@ -262,6 +302,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         appliedGeneration: row.appliedGeneration === null ? fresh.agent.generation : null,
         attempts: 'reset',
         lastError: null,
+        channelState: null,
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
       return;
@@ -271,6 +312,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         observedState: observed,
         attempts: 'keep',
         lastError: row.lastError,
+        channelState: null,
         nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
       });
       return;
@@ -321,6 +363,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         observedState: observed,
         attempts: 'increment',
         lastError: code,
+        channelState: row.channelState,
         nextAttemptAt: new Date(
           Date.now() +
             (exhausted
@@ -335,7 +378,145 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       appliedGeneration: settled.outcome.appliedGeneration,
       attempts: 'reset',
       lastError: null,
+      channelState: null,
       nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+    });
+  }
+
+  /** #373 — the session-host supervision path for one converged, running
+   *  row. Finishes the lease exactly once (every branch) and never calls a
+   *  lifecycle step. One exec at most per call; the row is thereafter not
+   *  due for `channelRecheckMs` (or the observe interval at the bound).
+   *  Invariant 3: logs carry the agent id, a code and a count only. */
+  async function superviseSessionHost(
+    agent: Agent,
+    row: ClaimedRuntime,
+    intent: ClaimIntent,
+  ): Promise<void> {
+    const connected = deps.channels.connectedSince(agent.id) !== undefined;
+    // A NULL applied generation is the baseline (#372): record the current
+    // one so the row stops looking like a pending recreate — same as the
+    // plain converged path. NULL on every other row means "no marker from
+    // this outcome" (finishClaim leaves the marker unchanged).
+    const appliedGeneration = row.appliedGeneration === null ? agent.generation : null;
+    let chatCapable = false;
+    if (!connected && row.channelState === null) {
+      try {
+        chatCapable = await deps.runtime.chatCapable(agent);
+      } catch (err) {
+        // A catalog read failure is an observation failure: no attempt burned.
+        deps.log.warn(
+          `reconciler: chat capability read failed for ${agent.id} (${codeOf(err) ?? 'unexpected_error'})`,
+        );
+        await lease.finish(deps.db, agent.id, holder, intent, {
+          observedState: 'running',
+          appliedGeneration,
+          attempts: 'keep',
+          lastError: codeOf(err) ?? 'unexpected_error',
+          channelState: row.channelState,
+          nextAttemptAt: new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
+        });
+        return;
+      }
+    }
+    const hostAction = selectSessionHostAction({
+      channelConnected: connected,
+      chatCapable,
+      channelState: row.channelState,
+    });
+    if (hostAction === 'converged') {
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'reset',
+        lastError: null,
+        channelState: 'connected',
+        nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+      });
+      return;
+    }
+    if (hostAction === 'unsupervised') {
+      // Healthy running sandbox with no session channel (terminal-only):
+      // evaluate once per supervision re-arm, then never read the catalog for
+      // it again.
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'reset',
+        lastError: null,
+        channelState: 'none',
+        nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+      });
+      return;
+    }
+    if (hostAction === 'grace') {
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'keep',
+        lastError: row.lastError,
+        channelState: 'connecting',
+        nextAttemptAt: new Date(Date.now() + channelGraceMs),
+      });
+      return;
+    }
+    if (hostAction === 'exhausted') {
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'running',
+        appliedGeneration,
+        attempts: 'keep',
+        lastError: SESSION_CHANNEL_UNAVAILABLE,
+        channelState: 'unavailable',
+        // Keep observing: a host that connects after the last recheck must
+        // heal the projection without a lifecycle change, and no exec is
+        // issued.
+        nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+      });
+      return;
+    }
+    // 'ensure' — the exec is the destructive-ish call: renew right before it,
+    // exactly like runStep.
+    if (!(await lease.renew(deps.db, agent.id, holder, leaseTtlMs))) {
+      deps.log.warn(
+        `reconciler: lease lost for ${agent.id} before session host; outcome discarded`,
+      );
+      return;
+    }
+    let executed = false;
+    let failedCode: string | null = null;
+    try {
+      executed = await deps.runtime.ensureSessionHost(agent);
+    } catch (err) {
+      failedCode = codeOf(err) ?? 'agent_runtime_failed';
+    }
+    if (!executed && failedCode === null) {
+      // The sandbox vanished between the observation and the exec: the
+      // lifecycle step owns it; nothing was attempted, so nothing is burned.
+      await lease.finish(deps.db, agent.id, holder, intent, {
+        observedState: 'off',
+        attempts: 'keep',
+        lastError: row.lastError,
+        channelState: null,
+        nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+      });
+      return;
+    }
+    const attempts = row.attempts + 1;
+    const exhausted = attempts >= RECONCILE_MAX_ATTEMPTS;
+    if (failedCode !== null) {
+      deps.log.warn(
+        `reconciler: session host ensure failed for ${agent.id} (${failedCode}), attempt ${attempts}`,
+      );
+    } else {
+      deps.log.info(`reconciler: session host ensure for ${agent.id} (attempt ${attempts})`);
+    }
+    await lease.finish(deps.db, agent.id, holder, intent, {
+      observedState: 'running',
+      appliedGeneration,
+      attempts: 'increment',
+      lastError: exhausted ? SESSION_CHANNEL_UNAVAILABLE : failedCode,
+      channelState: exhausted ? 'unavailable' : 'disconnected',
+      nextAttemptAt: new Date(Date.now() + (exhausted ? observeIntervalMs : channelRecheckMs)),
     });
   }
 

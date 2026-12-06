@@ -2176,6 +2176,14 @@ as well as "the user asked for running and the sandbox is not there yet";
 `stopping` for at most one reconcile tick (the stale no-op, ADR-018 D5).
 `last_error` never rides the wire.
 
+The 8-attempt failure budget is shared by lifecycle steps and session-host
+supervision (#373): an agent whose chat channel never connects records
+`last_error = session_channel_unavailable` (a fixed code, never on the
+wire), projects `error`, and is retried only after the next lifecycle
+intent (which resets the budget and the supervision phase in the same
+upsert); a connected channel resets it. Terminal-only agents are not
+supervised.
+
 Freshness: the reconciler observes due rows every ~3 s poll and re-observes
 converged/transitional rows every ~5 s / ~2 s, so a listed status is at most
 roughly one poll + batch latency old; lifecycle mutations write the intent

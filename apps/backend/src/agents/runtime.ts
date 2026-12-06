@@ -202,6 +202,7 @@ export const DEFAULT_LIFECYCLE_STATE: LifecycleState = {
   generation: 0,
   attempts: 0,
   lastError: null,
+  channelState: null,
 };
 
 /** #94 — the max-running cap's count: one durable projection per agent,
@@ -460,7 +461,8 @@ export type AgentRuntimeErrorCode =
   | 'agent_runtime_timeout'
   | 'agent_env_invalid'
   | 'credential_rule_l4_only' // #212 — create legs only: start (absent) / recreate
-  | 'credential_env_var_conflict'; // #334 — create legs only: start (absent) / recreate
+  | 'credential_env_var_conflict' // #334 — create legs only: start (absent) / recreate
+  | 'session_channel_unavailable'; // #373 — the supervision bound: the session service never connected
 
 const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
   agent_busy: 409,
@@ -471,6 +473,7 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
   agent_env_invalid: 500,
   credential_rule_l4_only: 502,
   credential_env_var_conflict: 502,
+  session_channel_unavailable: 502,
 };
 
 // Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
@@ -488,7 +491,14 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
     'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
   credential_env_var_conflict:
     'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name',
+  session_channel_unavailable:
+    'the agent started but its session service did not connect; try Recreate',
 };
+
+/** #373 — the named `last_error` at the supervision bound. Server-side only
+ *  (never on the wire); the fixed message above is the copy the frontend map
+ *  mirrors. */
+export const SESSION_CHANNEL_UNAVAILABLE: AgentRuntimeErrorCode = 'session_channel_unavailable';
 
 export class AgentRuntimeError extends Error {
   readonly code: AgentRuntimeErrorCode;
@@ -594,6 +604,15 @@ export interface AgentRuntime {
   projectionOf(agentId: string): Promise<AgentStatus | undefined>;
   // #372 — the durable projection inputs for the list/cap/quotas read path.
   lifecycleStates(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
+  // #373 — the reconciler's supervision inputs. `chatCapable` is one catalog
+  // read, evaluated once per supervision phase (the channel env is composed
+  // at create, so a later catalog edit must not start a host in a sandbox
+  // that lacks it).
+  chatCapable(agent: Agent): Promise<boolean>;
+  // #373 — ONE bounded ensure-running exec in a running sandbox (see the
+  // implementation comment). true = exit 0, false = the sandbox is gone,
+  // throws AgentRuntimeError on any other failure.
+  ensureSessionHost(agent: Agent): Promise<boolean>;
   // #372 — intents: written by the routes, signalled to the reconciler. The
   // routes never call the gateway; 0 ms is the only wait (ADR-018 D5).
   requestStart(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
@@ -626,27 +645,16 @@ export interface AgentRuntime {
 // `$HOME` and the log path are expanded by the SANDBOX shell only. The tmux
 // `has-session` makes a second call a no-op (one host per sandbox); the
 // harness argv reaches the host through `JUKEBOX_SESSION_COMMAND`, never the
-// command line.
+// command line. #373 — the reconciler's one supervised start: the create
+// path and the lifecycle steps never exec it.
 const SESSION_HOST_START_SCRIPT =
   'mkdir -p "$HOME/.jukebox/session-host"; ' +
   'tmux -L jukebox-session-host has-session -t host 2>/dev/null || ' +
   'tmux -L jukebox-session-host new-session -d -s host -- /usr/local/bin/jukebox-session-host ' +
   '>>"$HOME/.jukebox/session-host/tmux.log" 2>&1';
-// The fire-and-forget start waits for `ready` this long, polling at this
-// interval; the exec itself is bounded separately. Neither gates the HTTP
-// response.
-const SESSION_HOST_READY_TIMEOUT_MS = 30_000;
-const SESSION_HOST_READY_POLL_MS = 1_000;
+// #373 — bounds ONE supervision exec. It never gates an HTTP answer: the
+// loop's observation is the readiness signal, so there is no poll here.
 const SESSION_HOST_EXEC_TIMEOUT_MS = 5_000;
-// Phases that will not become `ready` by themselves: stop polling.
-const SESSION_HOST_ABORTED_PHASES: readonly string[] = [
-  'stopped',
-  'completed',
-  'error',
-  'stopping',
-  'deleting',
-  'suspended',
-];
 
 export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
@@ -717,8 +725,8 @@ export function createAgentRuntime(deps: {
   statusMapCacheMs?: number;
   // #353 — the session channel credential: one provider per agent,
   // minted/rotated in createSandbox before composition (#354 narrows the
-  // attach and the host start to chat-declared harnesses). Optional so
-  // DB-free tests and every existing call site stay unchanged.
+  // attach to chat-declared harnesses; #373 owns the supervised host start).
+  // Optional so DB-free tests and every existing call site stay unchanged.
   channel?: {
     keyStore: ChannelKeyStore;
     publicOrigin: string;
@@ -777,69 +785,57 @@ export function createAgentRuntime(deps: {
     }
   }
 
-  // #354 — after a create/start, if this harness declares chat, run ONE
-  // fixed-literal tmux command that starts the session host (idempotent:
-  // `has-session` makes a second call a no-op). Fire-and-forget by
-  // contract: it never throws and it never gates the HTTP response; a
-  // failure surfaces as "channel not connected" (#373 names the state).
-  // Warn lines carry the agent id and a fixed code only — never gateway
-  // text, never command output (invariant 3).
-  async function maybeStartSessionHost(agent: Agent, row?: HarnessCatalogEntry): Promise<void> {
-    if (channel === undefined) {
-      return;
-    }
+  // #373 — the reconciler's supervision step. ONE fixed-literal, idempotent
+  // ensure-running exec: the caller (the loop) owns the when — observed
+  // ready, chat-capable, channel absent past its grace. No readiness poll:
+  // the loop's observation is the readiness signal, so a slow first start
+  // (cold pull, >30 s provisioning) never burns an attempt. No second
+  // ownership read either: the loop's `observedStateOf` maps a label mismatch
+  // to `error`, which routes to the lifecycle step, so a row reaching this
+  // call has already proved the sandbox is this agent's. `true` = the exec
+  // completed (exit 0); `false` = the sandbox vanished (not_found — nothing
+  // to start; the lifecycle step owns it); any other failure throws a mapped
+  // AgentRuntimeError. The tmux `has-session` makes a redundant call a no-op.
+  async function ensureSessionHost(agent: Agent): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SESSION_HOST_EXEC_TIMEOUT_MS);
+    let exitCode: number | null = null;
     try {
-      const catalogRow = row ?? (await getHarness(agent.harness));
-      if (catalogRow === undefined || !isChatCatalogDeclared(catalogRow)) {
-        return;
+      for await (const event of gateway.execStream(
+        agent.sandboxName,
+        ['sh', '-c', SESSION_HOST_START_SCRIPT],
+        { signal: controller.signal },
+      )) {
+        // Drain and discard every chunk: pane output stays in tmux.
+        if ('type' in event) {
+          exitCode = event.exitCode;
+        }
       }
-      const deadline = Date.now() + SESSION_HOST_READY_TIMEOUT_MS;
-      for (;;) {
-        let sandbox: SandboxSummary | null;
-        try {
-          sandbox = await gateway.getSandbox(agent.sandboxName);
-        } catch {
-          // Absent (not_found) or unreadable: nothing to start a host in.
-          return;
-        }
-        if (sandbox === null) {
-          return;
-        }
-        if (sandbox.phase === 'ready') {
-          break;
-        }
-        if (SESSION_HOST_ABORTED_PHASES.includes(sandbox.phase)) {
-          return;
-        }
-        if (Date.now() >= deadline) {
-          warn(`agent session host: ${agent.id}: not ready (session_host_not_ready)`);
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, SESSION_HOST_READY_POLL_MS));
+    } catch (err) {
+      if (errorCode(err) === 'not_found') {
+        return false;
       }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), SESSION_HOST_EXEC_TIMEOUT_MS);
-      let exitCode: number | null = null;
-      try {
-        for await (const event of gateway.execStream(
-          agent.sandboxName,
-          ['sh', '-c', SESSION_HOST_START_SCRIPT],
-          { signal: controller.signal },
-        )) {
-          // Drain and discard every chunk: pane output stays in tmux.
-          if ('type' in event) {
-            exitCode = event.exitCode;
-          }
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-      if (exitCode !== 0) {
-        warn(`agent session host: ${agent.id}: start failed (session_host_exec_failed)`);
-      }
-    } catch {
-      warn(`agent session host: ${agent.id}: start failed (session_host_exec_failed)`);
+      throw mapError(err);
+    } finally {
+      clearTimeout(timer);
     }
+    if (exitCode !== 0) {
+      throw new AgentRuntimeError('agent_runtime_failed');
+    }
+    return true;
+  }
+
+  // #373 — the sandbox's composition decides chat capability, not the
+  // current catalog row (a later admin edit must not exec a host binary into
+  // a sandbox that was created without it). One read, only when the
+  // reconciler has no persisted phase yet; the optional `channel` dep is the
+  // same gate #354 used.
+  async function chatCapable(agent: Agent): Promise<boolean> {
+    if (channel === undefined) {
+      return false;
+    }
+    const row = await getHarness(agent.harness);
+    return row !== undefined && isChatCatalogDeclared(row);
   }
 
   // #372 — the reconciler's lease serializes lifecycle across replicas; no
@@ -1215,13 +1211,8 @@ export function createAgentRuntime(deps: {
         );
       }
     }
-    // #354 — after the create attempts, the chat-declared harness gets its
-    // one idempotent session-host exec. Fire-and-forget: the helper polls
-    // readiness and never throws, so the HTTP answer is not gated and a
-    // failure surfaces as "channel not connected", never a failed start.
-    if (chatDeclared) {
-      void maybeStartSessionHost(agent, catalogRow);
-    }
+    // #373 — the session host is the reconciler's supervision step: the
+    // create path only asks the gateway for the sandbox.
     return 'starting';
   }
 
@@ -1240,6 +1231,8 @@ export function createAgentRuntime(deps: {
       return createSandbox(fresh.agent);
     }
     assertOwnedByAgent(sandbox, fresh.agent.id);
+    // #373 — the session host is the reconciler's supervision step; the
+    // start path only moves the sandbox.
     switch (sandbox.phase) {
       case 'stopped':
       case 'completed':
@@ -1264,18 +1257,12 @@ export function createAgentRuntime(deps: {
         } catch (err) {
           throw mapError(err);
         }
-        // #354 — idempotent, fire-and-forget: whatever path woke the
-        // sandbox, a chat-declared harness gets its host start attempted.
-        void maybeStartSessionHost(fresh.agent);
         return 'starting';
       }
       case 'provisioning':
       case 'starting':
-        void maybeStartSessionHost(fresh.agent);
         return 'starting';
       case 'ready':
-        // A second start adds no second host (tmux `has-session`).
-        void maybeStartSessionHost(fresh.agent);
         return 'running';
       case 'stopping':
       case 'deleting':
@@ -1573,6 +1560,8 @@ export function createAgentRuntime(deps: {
       return state === undefined ? undefined : projectAgentStatus(state);
     },
     lifecycleStates: (agentIds) => runtimeStore.list(agentIds),
+    chatCapable,
+    ensureSessionHost,
     requestStart,
     requestStop,
     requestRecreate,
