@@ -18,6 +18,12 @@ export interface OutboxRow {
   /** The whole command body; `kind` above mirrors `payload.kind`. */
   payload: SessionCommand;
   createdBy: string;
+  /** #375 — the per-agent acceptance order (migration `029`): assigned under
+   *  the `session_outbox_acceptance` counter row's lock inside the accepting
+   *  transaction, so it orders by the accepting commit (the `202` follows
+   *  it), not by the transaction start `createdAt` records. */
+  acceptSeq: number;
+  /** The transaction start; kept for display/tests, never the drain order. */
   createdAt: string;
   deliveredAt: string | null;
 }
@@ -39,12 +45,13 @@ interface OutboxDbRow {
   kind: SessionCommandKind;
   payload: SessionCommand;
   created_by: string;
+  accept_seq: string;
   created_at: Date;
   delivered_at: Date | null;
 }
 
 const OUTBOX_COLUMNS =
-  'id, agent_id, session_id, kind, payload, created_by, created_at, delivered_at';
+  'id, agent_id, session_id, kind, payload, created_by, accept_seq, created_at, delivered_at';
 
 function toOutbox(row: OutboxDbRow): OutboxRow {
   return {
@@ -54,15 +61,33 @@ function toOutbox(row: OutboxDbRow): OutboxRow {
     kind: row.kind,
     payload: row.payload,
     createdBy: row.created_by,
+    // `bigint` arrives as a string from `pg`; one agent would need 2^53
+    // acceptances before this conversion could lose an ordering step.
+    acceptSeq: Number(row.accept_seq),
     createdAt: row.created_at.toISOString(),
     deliveredAt: row.delivered_at === null ? null : row.delivered_at.toISOString(),
   };
 }
 
+/** #375 — one statement: take the next per-agent acceptance number (the
+ *  counter row's lock is held until this transaction commits or rolls back)
+ *  and insert the row with it. A later acceptance for the same agent cannot
+ *  take its number before an earlier one ends, so the sequence is the commit
+ *  order (the `202` is answered only after that commit) and the drain can
+ *  trust that a committed row's number is a complete prefix (see `029`).
+ *  Callers pass the accepting transaction's client, never the pool. */
 export async function enqueueOutbox(db: Queryable, input: EnqueueOutboxInput): Promise<OutboxRow> {
   const result = await db.query<OutboxDbRow>(
-    `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `WITH accept AS (
+       INSERT INTO session_outbox_acceptance (agent_id, next_seq)
+       VALUES ($2, 1)
+       ON CONFLICT (agent_id) DO UPDATE
+         SET next_seq = session_outbox_acceptance.next_seq + 1
+       RETURNING next_seq
+     )
+     INSERT INTO session_outbox
+       (id, agent_id, session_id, kind, payload, created_by, accept_seq)
+     SELECT $1, $2, $3, $4, $5, $6, accept.next_seq FROM accept
      RETURNING ${OUTBOX_COLUMNS}`,
     [
       input.id ?? randomUUID(),
@@ -131,27 +156,23 @@ export async function enqueueOutboxForActiveSession(
   }
 }
 
-/** Oldest first; the channel replays this list after every `hello`, one page
- *  at a time. `after` is the id of the previous page's last row: the keyset
- *  resolves that row's own `(created_at, id)` in SQL, so the boundary is
- *  exact (a `timestamptz` outlives the millisecond precision a JS `Date`
- *  keeps) and matches the `ORDER BY` tiebreak. A cursor row that vanished
- *  mid-walk (owner delete, retention) restarts from the oldest row — the
- *  channel skips what it already sent. */
+/** Acceptance order (#375); the channel replays this list after every
+ *  `hello`, one page at a time. `after` is the previous page's last row's
+ *  `acceptSeq` — a plain monotone number, so the boundary is exact and a row
+ *  that commits later can never sort behind the cursor (the counter row
+ *  serialises acceptance with commit, migration `029`). */
 export async function listUndeliveredOutbox(
   db: Queryable,
   agentId: string,
   limit: number,
-  after?: string,
+  after?: number,
 ): Promise<OutboxRow[]> {
   const result = await db.query<OutboxDbRow>(
-    `SELECT o.id, o.agent_id, o.session_id, o.kind, o.payload, o.created_by,
-            o.created_at, o.delivered_at
-       FROM session_outbox o
-       LEFT JOIN session_outbox c ON c.id = $3
-      WHERE o.agent_id = $1 AND o.delivered_at IS NULL
-        AND (c.id IS NULL OR (o.created_at, o.id) > (c.created_at, c.id))
-      ORDER BY o.created_at, o.id
+    `SELECT ${OUTBOX_COLUMNS}
+       FROM session_outbox
+      WHERE agent_id = $1 AND delivered_at IS NULL
+        AND ($3::bigint IS NULL OR accept_seq > $3)
+      ORDER BY accept_seq
       LIMIT $2`,
     [agentId, limit, after ?? null],
   );

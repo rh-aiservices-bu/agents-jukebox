@@ -606,6 +606,7 @@ describe('session channel endpoint', () => {
       kind: 'prompt',
       payload: { kind: 'prompt', sessionId: session.id, text: 'hello' },
       createdBy: 'owner-sub',
+      acceptSeq: 1,
       createdAt: '2026-12-04T00:00:00.000Z',
       deliveredAt: null,
     };
@@ -1210,6 +1211,59 @@ describe('session channel — replay/live ordering (#375)', () => {
       expect(
         commands.map((command) => (command.command as { kind: string; text?: string }).text),
       ).toEqual([...Array.from({ length: 1000 }, (_, i) => `q${i + 1}`), 'b1', 'b2', 'b3']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('delivers in acceptance order when an earlier prompt committed behind the cursor', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // Exactly one full page, so a row whose ordering key sits behind the
+      // cursor is unreachable on the forward page.
+      for (let i = 1; i <= 1000; i += 1) {
+        expect((await f.message(`q${i}`)).ok).toBe(true);
+      }
+      // 'one' is accepted first (its 202 is answered before 'two's) but its
+      // transaction started last. 'two' began first — the earliest
+      // created_at among the undelivered rows, behind the page-one cursor —
+      // and accepted second: the interleaving migration 029's counter row
+      // serialises in production, and the one a (created_at, id) cursor
+      // delivers as 'two' first. Delivery must follow acceptSeq.
+      expect((await f.message('one')).ok).toBe(true);
+      expect((await f.message('two')).ok).toBe(true);
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      const one = prompts.find(
+        (row) => row.payload.kind === 'prompt' && row.payload.text === 'one',
+      );
+      const two = prompts.find(
+        (row) => row.payload.kind === 'prompt' && row.payload.text === 'two',
+      );
+      const firstQueued = prompts[0];
+      if (one === undefined || two === undefined || firstQueued === undefined) {
+        throw new Error('seeded prompt rows missing');
+      }
+      expect(one.acceptSeq).toBeLessThan(two.acceptSeq);
+      two.createdAt = new Date(Date.parse(firstQueued.createdAt) - 1000).toISOString();
+
+      socket.send(hello(f.agentId));
+      await f.firstRead; // page one (q1…q1000) is held from here
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1002), { timeout: 10_000 });
+
+      // A prompt accepted after the drain follows both, as a direct send.
+      expect((await f.message('after')).ok).toBe(true);
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1003), { timeout: 10_000 });
+
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual([...Array.from({ length: 1000 }, (_, i) => `q${i + 1}`), 'one', 'two', 'after']);
       expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
     } finally {
       socket.close();
