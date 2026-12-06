@@ -121,6 +121,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   delegated clients and the audience client scope (reconciled per resource
   before the clients), with the chart values and docs updated.
 
+- docs(m25): ADR-017 and the M25 documentation (#417, M25) — the decision
+  record for provisioning from offerings and delegated identity
+  (`docs/architecture/adrs/ADR-017-offerings-and-delegated-identity.md`):
+  the bearer path and its reviewed route allow-list, why a bearer caller
+  is never an administrator, offering sources and console-side validation,
+  the release recorded on the agent, the strict policy-baseline rule, the
+  idempotency ledger and the binding mapping. ADR-010 gains the recorded
+  release amendment and ADR-011 the delegated bearer amendment, both
+  pointing at ADR-017; the API's delegated-route table, the AGENTS.md ADR
+  index and invariant 4 (the bearer credential) follow, and
+  `docs/development/m25-gate.md` is the M25 live-gate runbook (realm step,
+  egress preflight, the five rows and five negatives, cleanup).
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host

@@ -18,10 +18,11 @@ on behalf of the token's user:
 | `GET /api/agents` | list the agents the subject owns or is shared with |
 | `GET /api/agents/:id` | read one such agent |
 | `POST /api/agents/:id/start` | start one such agent |
+| `POST /api/agents/from-offering` | provision an agent from an offering document (#367) |
+| `GET /api/agents/:id/setup` | read the setup status of one such agent (#367) |
 
 Nothing else is delegable, and the list is a reviewed code change
-(`BEARER_API_ROUTES` in `auth/plugin.ts`); #367 adds the provisioning and
-setup entries. The token is accepted only when ALL hold: the signature
+(`BEARER_API_ROUTES` in `auth/plugin.ts`). The token is accepted only when ALL hold: the signature
 verifies against the realm JWKS; `iss` equals `AUTH_ISSUER`; the
 normalized `aud` is EXACTLY one entry equal to `AUTH_DELEGATED_AUDIENCE`
 (a bare string and a one-element array are the same claim shape; any extra
