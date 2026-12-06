@@ -118,6 +118,7 @@ interface Harness {
   renewCount(): number;
   control: {
     renewResult: (() => boolean) | undefined;
+    renewError: { onCall: number; error: unknown } | undefined;
     failObserve: boolean;
     failSeedSweep: boolean;
     getAgentError: unknown;
@@ -140,6 +141,7 @@ function makeHarness(opts?: {
   seedStatusMapThrows?: boolean;
   stepError?: unknown;
   getAgentError?: unknown;
+  leaseTtlMs?: number;
 }): Harness {
   const seeds = opts?.agents ?? (opts?.agentIds ?? []).map((id) => makeAgent({ id }));
   const agents = new Map(seeds.map((agent) => [agent.id, agent]));
@@ -156,6 +158,7 @@ function makeHarness(opts?: {
   const seedState = { marked: false };
   const control: Harness['control'] = {
     renewResult: undefined,
+    renewError: undefined,
     failObserve: false,
     failSeedSweep: opts?.seedStatusMapThrows ?? false,
     getAgentError: opts?.getAgentError,
@@ -273,7 +276,7 @@ function makeHarness(opts?: {
     claim: (async (_db, claimOpts) => {
       stats.claims += 1;
       const holder = claimOpts.holder;
-      const ttlMs = claimOpts.leaseTtlMs ?? 180_000;
+      const ttlMs = claimOpts.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
       const now = Date.now();
       const claimed: ClaimedRuntime[] = [];
       for (const [agentId, row] of rows) {
@@ -298,6 +301,9 @@ function makeHarness(opts?: {
     renew: (async () => {
       renewCalls += 1;
       events.push('renew');
+      if (control.renewError?.onCall === renewCalls) {
+        throw control.renewError.error;
+      }
       return control.renewResult?.() ?? true;
     }) as LeaseFns['renew'],
     finish: (async (_db, agentId, holder, intent, outcome) => {
@@ -344,6 +350,7 @@ function makeHarness(opts?: {
       log,
       lease,
       holder: 'test-holder',
+      ...(opts?.leaseTtlMs !== undefined ? { leaseTtlMs: opts.leaseTtlMs } : {}),
     });
   const loop = buildLoop();
 
@@ -600,19 +607,117 @@ describe('reconciler loop (unit)', () => {
     expect(harness.rows.has(C)).toBe(false);
   });
 
-  it('the lease TTL covers the worst-case step and the step re-fences right before it', async () => {
+  it('the lease TTL is the crash-recovery window and the step re-fences right before it', async () => {
+    // Twice the DEFAULT-envelope step (two 80 s delete budgets + one 30 s
+    // create RPC), floored to whole minutes. A supported step can exceed it
+    // (a raised GATEWAY_RPC_CREATE_TIMEOUT_MS), which is why a running step
+    // is kept exclusive by the heartbeat, not by the TTL.
     expect(RECONCILE_STEP_WORST_CASE_MS).toBe(2 * 80_000 + 30_000);
     expect(RECONCILE_LEASE_TTL_MS).toBe(360_000);
-    expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_WORST_CASE_MS);
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, { desired: 'running', observed: 'off' });
     harness.setPhase(A, 'absent');
     await harness.loop.tickOnce();
     expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
     // One renew when the claimed row is picked up, one immediately before
-    // the destructive step.
+    // the destructive step; an instant step settles before a heartbeat fires.
     expect(harness.renewCount()).toBe(2);
     expect(harness.events).toEqual(['renew', 'renew', 'step:start']);
+  });
+
+  it('the heartbeat renews a step that outlives the TTL and stops when it settles', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeHarness({ agentIds: [A], leaseTtlMs: 60 });
+      addRow(harness, A, { desired: 'running', observed: 'off' });
+      harness.setPhase(A, 'absent');
+      harness.control.stepGate = deferred();
+      const tick = harness.loop.tickOnce();
+      // Flush the claim/observe chain without advancing a timer: the two
+      // fencing renews ran and the gated step is in flight.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.stepCalls).toHaveLength(1);
+      // Three heartbeat renews (TTL/3 = 20 ms) while the step outlives the
+      // whole TTL.
+      await vi.advanceTimersByTimeAsync(60);
+      expect(harness.renewCount()).toBeGreaterThanOrEqual(5);
+      harness.control.stepGate.resolve();
+      await tick;
+      expect(harness.finishCalls).toHaveLength(1);
+      expect(harness.finishCalls[0]?.outcome.attempts).toBe('reset');
+      // Settled: the heartbeat is released and no renewal lands afterwards.
+      const settled = harness.renewCount();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(harness.renewCount()).toBe(settled);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a heartbeat renewal that loses the lease abandons the step outcome', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeHarness({ agentIds: [A], leaseTtlMs: 60 });
+      addRow(harness, A, { desired: 'running', observed: 'off' });
+      harness.setPhase(A, 'absent');
+      harness.control.stepGate = deferred();
+      // Claim pickup and the pre-step fencing renew succeed; the first
+      // heartbeat renew (call 3) finds the row stolen.
+      harness.control.renewResult = () => harness.renewCount() !== 3;
+      const tick = harness.loop.tickOnce();
+      await vi.advanceTimersByTimeAsync(21);
+      expect(harness.renewCount()).toBe(3);
+      // The step itself succeeds after the lease was lost: its outcome must
+      // still not be recorded — the row may belong to the next claimer.
+      harness.control.stepGate.resolve();
+      await tick;
+      expect(harness.stepCalls).toHaveLength(1);
+      expect(harness.finishCalls).toEqual([]);
+      const row = harness.rows.get(A);
+      expect(row?.holder).toBe('test-holder'); // left leased until it expires
+      expect(row?.observed).toBe('off'); // the step's observation was not applied
+      expect(
+        harness.logs.some(
+          (line) => line.includes('lease renewal failed') && line.includes('(lease_lost)'),
+        ),
+      ).toBe(true);
+      const after = harness.renewCount();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(harness.renewCount()).toBe(after);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a heartbeat DB error also abandons the step outcome instead of recording a failure', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeHarness({
+        agentIds: [A],
+        leaseTtlMs: 60,
+        stepError: new AgentRuntimeError('agent_runtime_failed'),
+      });
+      addRow(harness, A, { desired: 'running', observed: 'off' });
+      harness.setPhase(A, 'absent');
+      harness.control.stepGate = deferred();
+      harness.control.renewError = { onCall: 3, error: new Error('connection reset') };
+      const tick = harness.loop.tickOnce();
+      await vi.advanceTimersByTimeAsync(21);
+      expect(harness.renewCount()).toBe(3);
+      harness.control.stepGate.resolve();
+      await tick;
+      // Neither the success nor the failure budget is written: no finish
+      // call, attempts stay 0.
+      expect(harness.finishCalls).toEqual([]);
+      expect(harness.rows.get(A)?.attempts).toBe(0);
+      expect(
+        harness.logs.some(
+          (line) => line.includes('lease renewal failed') && line.includes('(unexpected_error)'),
+        ),
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a lease lost between observation and the step is fenced out of the step', async () => {

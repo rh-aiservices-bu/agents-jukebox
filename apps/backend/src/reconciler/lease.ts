@@ -2,7 +2,9 @@
 // § Leases). PostgreSQL is the cross-replica mutex: `FOR UPDATE SKIP
 // LOCKED` claims a due row, the time-based lease fences every later write,
 // and an expired lease is claimable by anyone — a crashed worker strands an
-// agent for at most one TTL.
+// agent for at most one TTL, while the loop renews a RUNNING step's lease
+// every TTL/3 (the heartbeat in loop.ts) so a supported long step never
+// loses it.
 //
 // The claim PARKS `next_attempt_at` at the lease expiry: a worker that dies
 // mid-step leaves the row due again at that point. `finishClaim` re-locks
@@ -19,17 +21,26 @@ import type { LifecycleDesiredState } from '../db/stores/agent-runtime-store.js'
 
 /** The delete leg runs two 80 s budgets — admission plus disappearance
  *  (`DELETE_TIMEOUT_MS_MAX` in runtime.ts, `deleteAndWait` in
- *  gateway/client.ts) — and the create leg one 30 s RPC (the compiled
- *  `GATEWAY_RPC_CREATE_TIMEOUT_MS` default). */
+ *  gateway/client.ts) — and the create leg one RPC bounded by
+ *  `GATEWAY_RPC_CREATE_TIMEOUT_MS` (the compiled 30 s default; the loader
+ *  accepts any positive value, so a deployment may legally raise it). */
 const RECONCILE_STEP_DELETE_BUDGET_MS = 2 * 80_000;
 const RECONCILE_STEP_CREATE_BUDGET_MS = 30_000;
-/** The longest one step can hold the gateway (reads excluded). */
+/** The DEFAULT-envelope worst case (reads, the chat-credential rotation and
+ *  the facade's bump retry excluded): two delete budgets plus one create at
+ *  the compiled RPC default. NOT an upper bound on a supported step — at
+ *  `GATEWAY_RPC_CREATE_TIMEOUT_MS=240000` the same shape is already 400 s. */
 export const RECONCILE_STEP_WORST_CASE_MS =
   RECONCILE_STEP_DELETE_BUDGET_MS + RECONCILE_STEP_CREATE_BUDGET_MS;
-/** Twice the worst-case step, floored to whole minutes (360 s): a second
- *  loop can never claim a row while any step — even one that hits every
- *  gateway deadline — is still running. The loop renews immediately before
- *  the step, so the 360 s window starts there. */
+/** The CRASH-RECOVERY window, floored to whole minutes (360 s) at twice the
+ *  default-envelope step. It does not bound a running step: a supported
+ *  recreate can legally outlive any fixed TTL (two 80 s delete budgets plus
+ *  a raised create RPC timeout does), so exclusivity comes from the step
+ *  heartbeat — loop.ts renews this holder-checked lease every TTL/3 while
+ *  the step runs and abandons the outcome (no finish write) on the first
+ *  failed renewal. The TTL itself only bounds how long a CRASHED worker
+ *  strands its agent; a claim taken over after a crash re-runs an
+ *  idempotent step. */
 export const RECONCILE_LEASE_TTL_MS =
   Math.floor((2 * RECONCILE_STEP_WORST_CASE_MS) / 60_000) * 60_000;
 export const RECONCILE_BATCH = 20;

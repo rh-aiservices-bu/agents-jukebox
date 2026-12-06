@@ -15,9 +15,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   state (`agents.desired_state`) and answer `200` with the durable projection
   (`starting`/`stopping`/`error` from desired vs observed); one console loop
   claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a 360 s
-  time lease, observes the sandbox and runs one existing gateway step toward
-  the intent, retrying with an 8-attempt bound (an exponential 2 s → 128 s
-  across attempts 1–7, then hourly) and a code-only `last_error`. The upgrade
+  time lease renewed by a heartbeat while a step runs, observes the sandbox
+  and runs one existing gateway step toward the intent, retrying with an
+  8-attempt bound (an exponential 2 s → 128 s across attempts 1–7, then
+  hourly) and a code-only `last_error`. The upgrade
   seed sweeps the gateway on every tick until its durable completion marker
   is set, inserting a runtime row for every legacy agent that still lacks
   one — so an upgrade neither starts nor stops anything, even when the first

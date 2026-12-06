@@ -50,10 +50,11 @@ export function loadShutdownConfig(env: Record<string, string | undefined>): Shu
 export function createShutdownHandler(deps: {
   app: Pick<FastifyInstance, 'close' | 'log'>;
   // #372 — the reconciler stops FIRST: its timer is cleared, so no new tick
-  // or claim starts during the drain. An in-flight tick keeps the rows it
-  // already claimed and its current step is not canceled; a step cut at pool
-  // close leaves its lease to expire for the next pod/boot (idempotent by
-  // design, ADR-018).
+  // starts during the drain. A tick already in flight still runs — it can
+  // claim one more batch before it observes the stop, and its current step
+  // is not canceled; that step's lease heartbeat stops when the process
+  // does, so a step cut at pool close leaves its lease to expire for the
+  // next pod/boot (idempotent by design, ADR-018).
   reconciler: Pick<Reconciler, 'stop'>;
   presenceCollector: Pick<PresenceCollector, 'stop'>;
   // #356 — the permission timeout sweep stops before `app.close()`, like the

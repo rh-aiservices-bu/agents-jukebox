@@ -4,8 +4,9 @@
 // evidence: the migration applies on an empty schema, `FOR UPDATE SKIP
 // LOCKED` + the time lease never let two pools step one agent concurrently,
 // an expired lease is taken over, a step outliving the old TTL stays fenced,
-// the upgrade seed runs until its durable marker, concurrent intents take the
-// agents row first without deadlocking, and the holder-checked finish /
+// the heartbeat keeps a running step exclusive past its TTL, the upgrade seed
+// runs until its durable marker, concurrent intents take the agents row first
+// without deadlocking (restore included), and the holder-checked finish /
 // discard+restore behave.
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
@@ -140,7 +141,7 @@ async function sandboxMap(
 function makeLoop(
   pool: Pool,
   runtime: ReconcileLoopDeps['runtime'],
-  opts?: { holder?: string; lease?: LeaseFns },
+  opts?: { holder?: string; lease?: LeaseFns; leaseTtlMs?: number },
 ): { loop: ReturnType<typeof createReconcileLoop>; logs: string[] } {
   const logs: string[] = [];
   const loop = createReconcileLoop({
@@ -158,6 +159,7 @@ function makeLoop(
     },
     ...(opts?.holder !== undefined ? { holder: opts.holder } : {}),
     ...(opts?.lease !== undefined ? { lease: opts.lease } : {}),
+    ...(opts?.leaseTtlMs !== undefined ? { leaseTtlMs: opts.leaseTtlMs } : {}),
   });
   return { loop, logs };
 }
@@ -487,7 +489,8 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await runtimeStore.restore({ ...(prior as LifecycleState), attempts: 0 });
       expect((await row(pool, agentId))?.attempts).toBe(3);
 
-      // A restore for a vanished agent row is silent (FK 23503 swallowed).
+      // A restore for a vanished agent row is silent (the parent KEY SHARE
+      // finds no row before any child insert).
       await pool.query('DELETE FROM agents WHERE id = $1', [agentId]);
       await runtimeStore.restore(prior as LifecycleState);
       expect(await row(pool, agentId)).toBeUndefined();
@@ -495,6 +498,64 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await s.drop();
     }
   });
+
+  it('restore takes the agents row KEY SHARE first, so a concurrent Start cannot deadlock it', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      const actor = { type: 'user' as const, sub: 'alice' };
+      await store.setDesiredState(agentId, 'stopped', actor);
+      const prior = (await store.get(agentId)) as LifecycleState;
+      expect(await store.discard(agentId)).toBeDefined();
+
+      const pool2 = s.createPool(4);
+      const restoreStore = bindAgentRuntimeStore(pool2);
+      // The failed-DELETE path: the discard committed and restore runs
+      // later. A concurrent Start holds its documented first lock — the
+      // parent agents row FOR UPDATE — before touching agent_runtime.
+      const start = await pool.connect();
+      try {
+        await start.query('BEGIN');
+        await start.query('SELECT generation FROM agents WHERE id = $1 FOR UPDATE', [agentId]);
+        const restore = restoreStore.restore(prior);
+        // Deterministic: wait until the restore backend is blocked on the
+        // parent KEY SHARE lock. With the old child-first insert the blocked
+        // query would be the INSERT (waiting on the FK's KEY SHARE) while
+        // holding the new child row — and the Start's upsert below would
+        // deadlock it (40P01).
+        await vi.waitFor(
+          async () => {
+            const waiting = await pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+                WHERE wait_event_type = 'Lock'
+                  AND query LIKE 'SELECT id FROM agents%FOR KEY SHARE%'`,
+            );
+            expect(waiting.rows[0]?.n).toBeGreaterThan(0);
+          },
+          { timeout: 5_000 },
+        );
+        await start.query(
+          `INSERT INTO agent_runtime
+             (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)
+           VALUES ($1, 'off', $2, $3, $4, now(), now())
+           ON CONFLICT (agent_id) DO UPDATE SET updated_at = now()`,
+          [agentId, prior.appliedGeneration, prior.attempts, prior.lastError],
+        );
+        await start.query('COMMIT');
+        await expect(restore).resolves.toBeUndefined();
+        const restored = await row(pool, agentId);
+        expect(restored).toBeDefined();
+        expect(restored?.attempts).toBe(prior.attempts);
+      } finally {
+        start.release();
+      }
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('the upgrade seed keeps running until its durable marker, filling agents a failed sweep left behind', async () => {
     const { s, pools, agentIds } = await setup(3);
     const pool = pools[0] as Pool;
@@ -610,6 +671,71 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const after = await row(pool, agentId);
       expect(after?.lease_holder).toBeNull();
       expect(after?.observed_state).toBe('starting');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('the step heartbeat keeps a step that outlives its TTL exclusive across two pools', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await bindAgentRuntimeStore(pool).setDesiredState(agentId, 'running', {
+        type: 'user',
+        sub: 'alice',
+      });
+      const gate = deferred();
+      const fake = makeFakeRuntime(new Map([[agentId, 'off']]), gate.promise);
+      let renewals = 0;
+      const countingLease: LeaseFns = {
+        claim: claimDueAgents,
+        renew: async (...args) => {
+          renewals += 1;
+          return renewLease(...args);
+        },
+        finish: finishClaim,
+      };
+      const { loop, logs } = makeLoop(pool, fake.runtime, {
+        holder: 'heartbeat',
+        lease: countingLease,
+        leaseTtlMs: 1_200,
+      });
+      const tick = loop.tickOnce();
+      await vi.waitFor(() => expect(fake.intervals).toHaveLength(1), { timeout: 5_000 });
+      // The claim's own window is 2 s (the TTL is stored in whole seconds).
+      const claimed = await pool.query<{ expires: number }>(
+        `SELECT EXTRACT(EPOCH FROM (lease_expires_at - now())) * 1000 AS expires
+           FROM agent_runtime WHERE agent_id = $1`,
+        [agentId],
+      );
+      expect(claimed.rows[0]?.expires).toBeGreaterThan(1_500);
+      // Real time on purpose: the lease is a wall-clock SQL fact, so a fake
+      // timer cannot drive it. Outlive the claim's window; every heartbeat
+      // renewal (TTL/3 = 400 ms) extends it again.
+      await new Promise((resolve) => setTimeout(resolve, 2_300));
+      expect(renewals).toBeGreaterThanOrEqual(5);
+      const leased = await pool.query<{ live: boolean; due: boolean }>(
+        `SELECT lease_expires_at > now() AS live, next_attempt_at <= now() AS due
+           FROM agent_runtime WHERE agent_id = $1`,
+        [agentId],
+      );
+      expect(leased.rows[0]?.live).toBe(true);
+      // The renew keeps the claim's earlier parked due time, so the live
+      // lease — not next_attempt_at — is what fences the second pool.
+      expect(leased.rows[0]?.due).toBe(true);
+      const pool2 = s.createPool(4);
+      expect(await claimDueAgents(pool2, { holder: 'second-loop' })).toEqual([]);
+      gate.resolve();
+      await tick;
+      const after = await row(pool, agentId);
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.observed_state).toBe('starting');
+      expect(logs.some((line) => line.includes('lease renewal failed'))).toBe(false);
+      // Settled: the heartbeat stops with the step (real time, as above).
+      const settled = renewals;
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      expect(renewals).toBe(settled);
     } finally {
       await s.drop();
     }

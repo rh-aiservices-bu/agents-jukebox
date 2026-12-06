@@ -65,13 +65,17 @@ operation toward the intent, and records the outcome with backoff.
    Every poll (3 s, or immediately on a route's signal) claims up to 20 due
    rows with `FOR UPDATE SKIP LOCKED` + a 360 s time lease, runs one step per
    row in a 4-worker pool, and records the outcome only if the lease is still
-   its own (holder-checked `finishClaim`). The TTL is derived from the step's
-   worst case — a recreate waits two 80 s delete budgets (admission plus
-   disappearance) and then one 30 s create RPC — doubled and floored to a
-   minute, so a step can never outlive its lease. Renew is also the fencing
-   check, run once before the observation and again immediately before a
-   mutating step. An expired lease is claimable by any loop: a crashed worker
-   strands an agent for at most one TTL. The claim parks `next_attempt_at` at
+   its own (holder-checked `finishClaim`). The 360 s TTL is a crash-recovery
+   window, not a step bound: a supported recreate can legally outlive any
+   fixed TTL (two 80 s delete budgets — admission plus disappearance — plus
+   one create at a raised `GATEWAY_RPC_CREATE_TIMEOUT_MS`). Exclusivity comes
+   from a heartbeat: while a step runs the loop renews the holder-checked
+   lease every TTL/3, and the first failed renewal (holder lost or DB error)
+   discards the step's outcome — no finish write, the lease is left to expire
+   for the next claim. Renew is also the fencing check, run once before the
+   observation and again immediately before a mutating step. An expired
+   lease is claimable by any loop: a crashed worker strands an agent for at
+   most one TTL. The claim parks `next_attempt_at` at
    the lease expiry (a crashed worker's row is due again there);
    `finishClaim` re-locks the row and re-reads the intent
    in one transaction: only an unchanged intent (desired state, generation

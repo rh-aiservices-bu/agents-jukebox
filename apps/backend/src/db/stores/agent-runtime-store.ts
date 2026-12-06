@@ -10,8 +10,10 @@
 // text. `channel_state`/`stop_reason` are reserved (#373/#374) and unused.
 //
 // Lock order — one order everywhere so concurrent intents cannot deadlock:
-// the `agents` row FIRST (FOR UPDATE), then its `agent_runtime` row.
-// `setDesiredState`, `requestRecreate` and the seed all follow it. The
+// the `agents` row FIRST, then its `agent_runtime` row. `setDesiredState`
+// and `requestRecreate` take `FOR UPDATE` on the parent, the seed takes it
+// in id order, and `restore` takes a `FOR KEY SHARE` (the same share lock
+// its insert's FK check needs, taken before the child row exists). The
 // reconciler never closes a cycle: `finishClaim` locks only the runtime row
 // while reading `agents` under MVCC, and claims take runtime rows with
 // SKIP LOCKED.
@@ -103,11 +105,6 @@ const LIFECYCLE_SELECT = `
  *  which is what makes its step a recreate. */
 const INTENT_UPSERT_HEAD = `
   INSERT INTO agent_runtime (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)`;
-
-function isForeignKeyViolation(err: unknown): boolean {
-  const e = err as { code?: unknown };
-  return e?.code === '23503';
-}
 
 export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
   return {
@@ -292,22 +289,45 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       return row === undefined ? undefined : toLifecycleState(row);
     },
 
+    // The failed-DELETE restore. Lock order: the agents row first, with the
+    // `FOR KEY SHARE` the insert's FK check itself needs — taking it before
+    // the child insert keeps a concurrent Start/Stop (agents `FOR UPDATE`,
+    // then the runtime upsert) from deadlocking: the old child-first insert
+    // held the new agent_runtime row while waiting for this share lock, and
+    // the Start's upsert then waited on that row (40P01).
     async restore(state) {
+      const client = await db.connect();
+      let destroy = false;
       try {
-        await db.query(
-          `INSERT INTO agent_runtime
-             (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)
-           VALUES ($1, 'off', $2, $3, $4, now(), now())
-           ON CONFLICT (agent_id) DO NOTHING`,
-          [state.agentId, state.appliedGeneration, state.attempts, state.lastError],
-        );
-      } catch (err) {
-        // The agent row vanished between the discard and the restore (a
-        // concurrent delete won): nothing to restore, the cascade will.
-        if (isForeignKeyViolation(err)) {
-          return;
+        await client.query('BEGIN');
+        try {
+          const parent = await client.query('SELECT id FROM agents WHERE id = $1 FOR KEY SHARE', [
+            state.agentId,
+          ]);
+          if (parent.rowCount === 0) {
+            // The agent row vanished between the discard and the restore (a
+            // concurrent delete won): nothing to restore, the cascade will.
+            await client.query('ROLLBACK');
+            return;
+          }
+          await client.query(
+            `INSERT INTO agent_runtime
+               (agent_id, observed_state, applied_generation, attempts, last_error, next_attempt_at, updated_at)
+             VALUES ($1, 'off', $2, $3, $4, now(), now())
+             ON CONFLICT (agent_id) DO NOTHING`,
+            [state.agentId, state.appliedGeneration, state.attempts, state.lastError],
+          );
+          await client.query('COMMIT');
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            destroy = true;
+          }
+          throw err;
         }
-        throw err;
+      } finally {
+        client.release(destroy ? true : undefined);
       }
     },
 

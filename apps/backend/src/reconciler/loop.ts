@@ -26,7 +26,7 @@ import {
   RECONCILE_LEASE_TTL_MS,
   renewLease,
 } from './lease.js';
-import { runStep, selectAction } from './steps.js';
+import { runStep, type StepOutcome, selectAction } from './steps.js';
 
 export const RECONCILE_POLL_MS = 3_000;
 /** Converged/pending re-observation: an out-of-band sandbox death surfaces
@@ -87,6 +87,68 @@ function codeOf(err: unknown): string | undefined {
     return 'agent_not_found';
   }
   return undefined;
+}
+
+/** Renews the lease every TTL/3 while one mutating step runs. A step can
+ *  legally outlive any fixed TTL — a supported `GATEWAY_RPC_CREATE_TIMEOUT_MS`
+ *  plus two 80 s delete budgets does — so the heartbeat, not the TTL, is what
+ *  keeps a running step exclusive. The first failed renewal (holder lost or
+ *  DB error) marks the outcome unfinishable: the caller records neither the
+ *  success nor the failure result, leaves the lease to expire and lets the
+ *  next claim re-decide from the database. Renewals are chained (never
+ *  overlapping), and `stop` awaits an in-flight one so none lands after the
+ *  finish write. */
+function startLeaseHeartbeat(opts: {
+  db: TransactionalDb;
+  renew: LeaseFns['renew'];
+  agentId: string;
+  holder: string;
+  ttlMs: number;
+}): { stop(): Promise<void>; failure(): string | undefined } {
+  const intervalMs = Math.max(1, Math.floor(opts.ttlMs / 3));
+  let timer: NodeJS.Timeout | undefined;
+  let stopped = false;
+  let inFlight: Promise<void> | undefined;
+  let failure: string | undefined;
+
+  const beat = async (): Promise<void> => {
+    if (stopped) {
+      return;
+    }
+    try {
+      if (!(await opts.renew(opts.db, opts.agentId, opts.holder, opts.ttlMs))) {
+        failure ??= 'lease_lost';
+        stopped = true;
+        return;
+      }
+    } catch (err) {
+      failure ??= codeOf(err) ?? 'unexpected_error';
+      stopped = true;
+      return;
+    }
+    if (!stopped) {
+      timer = setTimeout(() => {
+        inFlight = beat();
+      }, intervalMs);
+      timer.unref();
+    }
+  };
+  timer = setTimeout(() => {
+    inFlight = beat();
+  }, intervalMs);
+  timer.unref();
+
+  return {
+    async stop() {
+      stopped = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      await inFlight;
+    },
+    failure: () => failure,
+  };
 }
 
 export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
@@ -211,23 +273,42 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     }
     // The step is the destructive sub-operation (a recreate deletes up to
     // two gateway budgets, then creates): renew right before it, so the
-    // whole step runs inside one fresh TTL window and the fencing check
-    // still refuses a lease stolen while the observation ran.
+    // fencing check still refuses a lease stolen while the observation ran.
+    // The heartbeat then keeps the lease alive for as long as the step runs.
     if (!(await lease.renew(deps.db, row.agentId, holder, leaseTtlMs))) {
       deps.log.warn(`reconciler: lease lost for ${row.agentId} before step; outcome discarded`);
       return;
     }
+    const heartbeat = startLeaseHeartbeat({
+      db: deps.db,
+      renew: lease.renew,
+      agentId: row.agentId,
+      holder,
+      ttlMs: leaseTtlMs,
+    });
+    let settled: { ok: true; outcome: StepOutcome } | { ok: false; error: unknown };
     try {
-      const outcome = await runStep(deps.runtime, fresh.agent, action, row.appliedGeneration);
-      await lease.finish(deps.db, row.agentId, holder, intent, {
-        observedState: outcome.observedState,
-        appliedGeneration: outcome.appliedGeneration,
-        attempts: 'reset',
-        lastError: null,
-        nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
-      });
-    } catch (err) {
-      const code = codeOf(err) ?? 'unexpected_error';
+      settled = {
+        ok: true,
+        outcome: await runStep(deps.runtime, fresh.agent, action, row.appliedGeneration),
+      };
+    } catch (error) {
+      settled = { ok: false, error };
+    } finally {
+      await heartbeat.stop();
+    }
+    const renewalFailure = heartbeat.failure();
+    if (renewalFailure !== undefined) {
+      // Fenced out mid-step: the row may already belong to another loop, so
+      // neither the success nor the failure outcome is recorded. Leaving the
+      // lease alone lets it expire and the next claim re-decide from SQL.
+      deps.log.warn(
+        `reconciler: lease renewal failed for ${row.agentId} (${renewalFailure}); step outcome discarded`,
+      );
+      return;
+    }
+    if (!settled.ok) {
+      const code = codeOf(settled.error) ?? 'unexpected_error';
       const attempts = row.attempts + 1;
       const exhausted = attempts >= RECONCILE_MAX_ATTEMPTS;
       deps.log.warn(`reconciler: step failed for ${row.agentId} (${code}), attempt ${attempts}`);
@@ -242,7 +323,15 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
               : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
         ),
       });
+      return;
     }
+    await lease.finish(deps.db, row.agentId, holder, intent, {
+      observedState: settled.outcome.observedState,
+      appliedGeneration: settled.outcome.appliedGeneration,
+      attempts: 'reset',
+      lastError: null,
+      nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+    });
   }
 
   async function runTick(): Promise<void> {
