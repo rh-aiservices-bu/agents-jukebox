@@ -62,8 +62,9 @@ export interface MemorySessions {
   outbox: OutboxRow[];
   /** Flips `delivered_at` at most once; true only for the flipping call. */
   markDelivered(agentId: string, id: string): boolean;
-  /** Oldest first, keyset-paged: `after` is the previous page's last id. */
-  listUndelivered(agentId: string, after?: string): OutboxRow[];
+  /** Acceptance order, keyset-paged: `after` is the previous page's last
+   *  `acceptSeq` (the SQL store's `ORDER BY accept_seq`, #375). */
+  listUndelivered(agentId: string, after?: number): OutboxRow[];
   /** The next `appendEvent` waits for this before it writes (race tests). */
   deferNextAppend(wait: Promise<void>): void;
   /** Resolves when a deferred `appendEvent` reaches its gate. */
@@ -95,11 +96,17 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   const outboxStarted = deferred<void>();
   let outboxStartedResolved = false;
 
+  // The SQL store takes the number from a per-agent counter at acceptance;
+  // the double's monotone per-agent counter mirrors that (#375).
+  const acceptSeqByAgent = new Map<string, number>();
+
   function buildOutbox(input: EnqueueOutboxInput): OutboxRow {
     const id = input.id ?? randomUUID();
     if (outbox.some((row) => row.id === id)) {
       throw new Error(`duplicate outbox id: ${id}`);
     }
+    const acceptSeq = (acceptSeqByAgent.get(input.agentId) ?? 0) + 1;
+    acceptSeqByAgent.set(input.agentId, acceptSeq);
     return {
       id,
       agentId: input.agentId,
@@ -107,6 +114,7 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       kind: input.kind,
       payload: input.payload,
       createdBy: input.createdBy,
+      acceptSeq,
       createdAt: new Date(now()).toISOString(),
       deliveredAt: null,
     };
@@ -356,12 +364,16 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     },
   };
 
-  // The SQL read is `ORDER BY created_at, id` over the whole table with a
-  // keyset cursor; the double's insertion order is that order.
-  const listPending = (agentId: string, after?: string): OutboxRow[] => {
-    const ordered = outbox.filter((row) => row.agentId === agentId);
-    const start = after === undefined ? 0 : ordered.findIndex((row) => row.id === after) + 1;
-    return ordered.slice(start).filter((row) => row.deliveredAt === null);
+  // The SQL read is `ORDER BY accept_seq` with a keyset cursor (#375).
+  // Tests may rewrite `createdAt` on a row to model a transaction that began
+  // early but accepted late; delivery order must follow `acceptSeq`.
+  const listPending = (agentId: string, after?: number): OutboxRow[] => {
+    const ordered = outbox
+      .filter((row) => row.agentId === agentId)
+      .sort((a, b) => a.acceptSeq - b.acceptSeq);
+    return ordered.filter(
+      (row) => row.deliveredAt === null && (after === undefined || row.acceptSeq > after),
+    );
   };
 
   const outboxStore: SessionOutboxStore = {

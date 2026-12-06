@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionCommand, SessionEventDraft } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
@@ -28,7 +30,7 @@ import {
   setSessionTitleIfEmpty,
   upsertUser,
 } from '../db/index.js';
-import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { listMigrations, MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
 const MIGRATION_FILES = ['018-sessions.sql', '019-session-events.sql', '020-session-outbox.sql'];
@@ -44,6 +46,20 @@ function messageDraft(sessionId: string, text = 'hello'): SessionEventDraft {
     at: new Date().toISOString(),
     payload: { role: 'user', text, final: true },
   };
+}
+
+/** Poll `pg_stat_activity` until the backend owns a lock wait (the #375
+ *  acceptance counter row); a timeout means the second write never blocked. */
+async function waitForLockWait(pool: Pool, pid: number): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const state = await pool.query<{ wait_event_type: string | null }>(
+      'SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1',
+      [pid],
+    );
+    if (state.rows[0]?.wait_event_type === 'Lock') return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('the second acceptance never blocked on the counter row');
 }
 
 async function withAgentDb(
@@ -578,7 +594,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
-  it('outbox lists oldest-first, stays undelivered until markOutboxDelivered, and cascades with the session', async () => {
+  it('outbox lists in acceptance order, stays undelivered until markOutboxDelivered, and cascades with the session', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
       const first = await enqueueOutbox(pool, {
         agentId,
@@ -608,6 +624,198 @@ describeWithDatabase('session stores (integration, #351)', () => {
       await pool.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
       expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
     });
+  });
+
+  it('orders the outbox by the acceptance sequence, not the transaction-start timestamp (#375)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      // `startedFirst` begins its transaction first, so its rows carry the
+      // earlier `created_at` (`DEFAULT now()` is the transaction start); it
+      // takes its acceptance number last. The older (created_at, id) key
+      // would list it first.
+      const startedFirst = await pool.connect();
+      const acceptedFirst = await pool.connect();
+      try {
+        await startedFirst.query('BEGIN');
+        await startedFirst.query('SELECT pg_sleep(0.01)');
+        await acceptedFirst.query('BEGIN');
+        const a = await enqueueOutbox(acceptedFirst, {
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'a' },
+          createdBy: 'alice',
+        });
+        await acceptedFirst.query('COMMIT');
+        const b = await enqueueOutbox(startedFirst, {
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'b' },
+          createdBy: 'alice',
+        });
+        await startedFirst.query('COMMIT');
+
+        expect(a.acceptSeq).toBeLessThan(b.acceptSeq);
+        expect(Date.parse(b.createdAt)).toBeLessThan(Date.parse(a.createdAt));
+        expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.id)).toEqual([
+          a.id,
+          b.id,
+        ]);
+        // The keyset cursor is the acceptance number itself.
+        expect(
+          (await listUndeliveredOutbox(pool, agentId, 10, a.acceptSeq)).map((row) => row.id),
+        ).toEqual([b.id]);
+      } finally {
+        await startedFirst.query('ROLLBACK');
+        await acceptedFirst.query('ROLLBACK');
+        startedFirst.release();
+        acceptedFirst.release();
+      }
+    });
+  });
+
+  it('serialises acceptance per agent: a later prompt cannot take its number before the earlier one ends (#375)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      const first = await pool.connect();
+      const second = await pool.connect();
+      try {
+        await first.query('BEGIN');
+        const a = await enqueueOutbox(first, {
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'a' },
+          createdBy: 'alice',
+        });
+        const pid = (await second.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+          ?.pid;
+        if (pid === undefined) throw new Error('second connection has no backend pid');
+
+        await second.query('BEGIN');
+        const pending = enqueueOutbox(second, {
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'b' },
+          createdBy: 'alice',
+        });
+        // The counter row's lock is held to commit: the second acceptance
+        // waits instead of taking a number whose earlier row is invisible.
+        await waitForLockWait(pool, pid);
+
+        await first.query('COMMIT');
+        const b = await pending;
+        await second.query('COMMIT');
+        expect(b.acceptSeq).toBe(a.acceptSeq + 1);
+        expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.id)).toEqual([
+          a.id,
+          b.id,
+        ]);
+      } finally {
+        // Release the counter row's holder first: a failed run may still
+        // have the second acceptance queued behind it.
+        await first.query('ROLLBACK');
+        await second.query('ROLLBACK');
+        first.release();
+        second.release();
+      }
+    });
+  });
+
+  it('migration 029 backfills per-agent acceptance order and the counter continues it (#375)', async () => {
+    const s = await createTestSchema();
+    const dir = await mkdtemp(join(tmpdir(), 'mig-029-'));
+    try {
+      const pool = s.createPool();
+      for (const migration of listMigrations(MIGRATIONS_DIR).filter((m) => m.version < 29)) {
+        await copyFile(migration.path, join(dir, migration.filename));
+      }
+      await runMigrations(pool, { dir, log: () => {} });
+      await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+      const agentId = randomUUID();
+      await createAgent(pool, {
+        id: agentId,
+        name: `agent-${agentId.slice(0, 8)}`,
+        description: '',
+        ownerSub: 'alice',
+        harness: 'ccbox',
+        storageMode: 'private',
+        volumeName: `agent-${agentId}`,
+        sharedVolumeName: null,
+      });
+      const session = await createSession(pool, {
+        id: randomUUID(),
+        agentId,
+        title: 'backlog',
+        createdBy: 'alice',
+      });
+      // Pre-029 rows: no accept_seq column exists yet. Explicit timestamps
+      // put the third row's transaction start first; the backfill must keep
+      // the historical (created_at, id) drain order.
+      const inserted = [
+        { id: randomUUID(), at: '2026-01-01T00:00:02.000Z' },
+        { id: randomUUID(), at: '2026-01-01T00:00:03.000Z' },
+        { id: randomUUID(), at: '2026-01-01T00:00:01.000Z' },
+      ];
+      for (const [index, row] of inserted.entries()) {
+        await pool.query(
+          `INSERT INTO session_outbox
+             (id, agent_id, session_id, kind, payload, created_by, created_at)
+           VALUES ($1, $2, $3, 'prompt', $4, 'alice', $5)`,
+          [
+            row.id,
+            agentId,
+            session.id,
+            JSON.stringify({ kind: 'prompt', sessionId: session.id, text: `p${index}` }),
+            row.at,
+          ],
+        );
+      }
+
+      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      const backfilled = await pool.query<{ id: string; seq: string }>(
+        `SELECT id, accept_seq AS seq FROM session_outbox
+          WHERE agent_id = $1 ORDER BY accept_seq`,
+        [agentId],
+      );
+      expect(backfilled.rows.map((row) => row.id)).toEqual([
+        inserted[2]?.id,
+        inserted[0]?.id,
+        inserted[1]?.id,
+      ]);
+      expect(backfilled.rows.map((row) => row.seq)).toEqual(['1', '2', '3']);
+      const counter = await pool.query<{ next_seq: string }>(
+        'SELECT next_seq FROM session_outbox_acceptance WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(counter.rows[0]?.next_seq).toBe('3');
+
+      // The next acceptance continues the counter, and a hand re-run of the
+      // shipped text (the project's re-runnability convention) changes
+      // neither the existing numbers nor the counter.
+      const next = await enqueueOutbox(pool, {
+        agentId,
+        sessionId: session.id,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId: session.id, text: 'next' },
+        createdBy: 'alice',
+      });
+      expect(next.acceptSeq).toBe(4);
+      const sql = readFileSync(join(MIGRATIONS_DIR, '029-session-outbox-accept-seq.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.acceptSeq)).toEqual([
+        1, 2, 3, 4,
+      ]);
+      const again = await pool.query<{ next_seq: string }>(
+        'SELECT next_seq FROM session_outbox_acceptance WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(again.rows[0]?.next_seq).toBe('4');
+    } finally {
+      await s.drop();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('enqueueOutboxForActiveSession writes only for an active row and refuses ended/content-deleted/absent sessions (#362 acceptance fix)', async () => {
