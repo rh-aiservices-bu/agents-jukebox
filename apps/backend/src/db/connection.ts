@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
-import { positiveIntEnv } from '../config.js';
+import { DATABASE_POOL_MAX_DEFAULT, positiveIntEnv } from '../config.js';
 
 /** What a store or the runner needs to issue a query — a Pool or a checked-out PoolClient. */
 export type Queryable = Pick<Pool, 'query'>;
@@ -102,7 +102,7 @@ export function loadDatabaseConfig(env: Record<string, string | undefined>): Dat
     url.password = encodeURIComponent(password);
   }
 
-  const poolMax = positiveIntEnv(env, 'DATABASE_POOL_MAX', 10);
+  const poolMax = positiveIntEnv(env, 'DATABASE_POOL_MAX', DATABASE_POOL_MAX_DEFAULT);
   const connectTimeoutMs = positiveIntEnv(env, 'DATABASE_CONNECT_TIMEOUT_MS', 10_000);
   // #181 — the three pool timeouts (the same positive-integer fail-loud
   // loader as poolMax/connectTimeoutMs above).

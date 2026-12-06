@@ -7,17 +7,25 @@ import { expect, it } from 'vitest';
 
 import {
   appendSessionEvent,
+  appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
   createAgent,
   createSession,
   createSessionWithOutbox,
+  deleteSession,
   deleteSessionContent,
   enqueueOutbox,
+  enqueueOutboxForActiveSession,
+  expireDuePermissionRequests,
   getSessionForAgent,
+  insertPermissionRequest,
   listSessionEvents,
   listUndeliveredOutbox,
   markOutboxDelivered,
+  SessionContentDeletedError,
+  SessionEndedError,
   SessionNotFoundError,
+  setSessionTitleIfEmpty,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -204,7 +212,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
-  it('deleteSessionContent empties events and outbox, keeps the row and next_seq', async () => {
+  it('deleteSessionContent requires the cutoff and clears the title', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
       await appendSessionEvent(pool, messageDraft(sessionId));
       await appendSessionEvent(pool, messageDraft(sessionId));
@@ -216,21 +224,90 @@ describeWithDatabase('session stores (integration, #351)', () => {
         payload: command,
         createdBy: 'alice',
       });
+      await insertPermissionRequest(pool, {
+        sessionId,
+        agentId,
+        requestId: 'req-retention',
+        options: ['allow_once', 'deny'],
+        timeoutS: 300,
+      });
+      const permissionRows = async (): Promise<number> => {
+        const result = await pool.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM session_permission_requests WHERE session_id = $1',
+          [sessionId],
+        );
+        return result.rows[0]?.n ?? -1;
+      };
+      expect(await permissionRows()).toBe(1);
       const before = await getSessionForAgent(pool, agentId, sessionId);
       expect(before?.nextSeq).toBe(3);
+      expect(before?.title).toBe('test session');
+      // A fresh session is not authorized: the age test lives in the same
+      // statement, not only in the candidate query.
+      await expect(deleteSessionContent(pool, sessionId, 90)).resolves.toBeUndefined();
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.title).toBe('test session');
+      expect(await listSessionEvents(pool, sessionId)).toHaveLength(2);
 
-      const deleted = await deleteSessionContent(pool, sessionId);
+      await pool.query(
+        `UPDATE sessions
+            SET created_at = now() - interval '100 days',
+                last_event_at = now() - interval '100 days'
+          WHERE id = $1`,
+        [sessionId],
+      );
+      const deleted = await deleteSessionContent(pool, sessionId, 90);
       expect(deleted?.state).toBe('ended');
       expect(deleted?.contentDeletedAt).not.toBeNull();
       expect(deleted?.nextSeq).toBe(3);
+      expect(deleted?.title).toBe('');
       expect(await listSessionEvents(pool, sessionId)).toEqual([]);
       expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      // 023's contract: retention removes the session's requests too.
+      expect(await permissionRows()).toBe(0);
 
       const stored = await getSessionForAgent(pool, agentId, sessionId);
       expect(stored?.contentDeletedAt).toBe(deleted?.contentDeletedAt);
-      // Idempotent: a second call keeps the first timestamp.
-      const again = await deleteSessionContent(pool, sessionId);
-      expect(again?.contentDeletedAt).toBe(deleted?.contentDeletedAt);
+      expect(stored?.title).toBe('');
+      // A second call matches no row: a no-op that keeps the first
+      // timestamp (the sweeper never calls it twice).
+      await expect(deleteSessionContent(pool, sessionId, 90)).resolves.toBeUndefined();
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.contentDeletedAt).toBe(
+        deleted?.contentDeletedAt,
+      );
+      expect(await permissionRows()).toBe(0);
+    });
+  });
+
+  it('setSessionTitleIfEmpty writes once and never overwrites', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      // The fixture session is created with a title; clear it for the empty
+      // branch.
+      await pool.query("UPDATE sessions SET title = '' WHERE id = $1", [sessionId]);
+      await setSessionTitleIfEmpty(pool, sessionId, 'First title');
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.title).toBe('First title');
+      await setSessionTitleIfEmpty(pool, sessionId, 'Second title');
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.title).toBe('First title');
+
+      // A row created with a title is never touched.
+      const preTitled = randomUUID();
+      await createSession(pool, {
+        id: preTitled,
+        agentId,
+        title: 'Keep',
+        createdBy: 'alice',
+      });
+      await setSessionTitleIfEmpty(pool, preTitled, 'Overwrite');
+      expect((await getSessionForAgent(pool, agentId, preTitled))?.title).toBe('Keep');
+
+      // Two concurrent first titles: one wins, never concatenated.
+      const racing = randomUUID();
+      await createSession(pool, { id: racing, agentId, createdBy: 'alice' });
+      await Promise.all([
+        setSessionTitleIfEmpty(pool, racing, 'Alpha'),
+        setSessionTitleIfEmpty(pool, racing, 'Beta'),
+      ]);
+      const raced = (await getSessionForAgent(pool, agentId, racing))?.title;
+      expect(['Alpha', 'Beta']).toContain(raced);
     });
   });
 
@@ -341,6 +418,166 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
+  it('a rolled-back append never writes the derived title, requireActive refuses an ended session, and a late host append is refused (#362 review)', async () => {
+    await withAgentDb(async (pool, agentId) => {
+      // 1. The effects title rides the transaction: an outbox collision
+      //    rolls back the event, the seq bump and the title together.
+      const untitled = randomUUID();
+      await createSession(pool, { id: untitled, agentId, createdBy: 'alice' });
+      const colliding = randomUUID();
+      await enqueueOutbox(pool, {
+        id: colliding,
+        agentId,
+        sessionId: untitled,
+        kind: 'cancel',
+        payload: { kind: 'cancel', sessionId: untitled },
+        createdBy: 'alice',
+      });
+      await expect(
+        appendSessionEventWithOutbox(
+          pool,
+          messageDraft(untitled),
+          {
+            id: colliding,
+            agentId,
+            sessionId: untitled,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId: untitled, text: 'hello' },
+            createdBy: 'alice',
+          },
+          { sessionTitle: 'derived title' },
+        ),
+      ).rejects.toBeDefined();
+      let row = await getSessionForAgent(pool, agentId, untitled);
+      expect(row?.title).toBe('');
+      expect(row?.nextSeq).toBe(1);
+      expect(await listSessionEvents(pool, untitled)).toEqual([]);
+
+      // The same effects commit the title when the transaction commits.
+      await expect(
+        appendSessionEventWithOutbox(
+          pool,
+          messageDraft(untitled),
+          {
+            id: randomUUID(),
+            agentId,
+            sessionId: untitled,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId: untitled, text: 'hello' },
+            createdBy: 'alice',
+          },
+          { sessionTitle: 'derived title' },
+        ),
+      ).resolves.toEqual({ seq: 1, duplicate: false });
+      row = await getSessionForAgent(pool, agentId, untitled);
+      expect(row?.title).toBe('derived title');
+
+      // 2. `requireActive` is the message path's expiry-vs-append guard: an
+      //    ended, content-deleted session refuses under the row lock.
+      const ended = randomUUID();
+      await createSession(pool, { id: ended, agentId, createdBy: 'alice' });
+      await appendSessionEvent(pool, messageDraft(ended));
+      await insertPermissionRequest(pool, {
+        sessionId: ended,
+        agentId,
+        requestId: 'req-ended',
+        options: ['deny'],
+        timeoutS: 300,
+      });
+      await pool.query(
+        `UPDATE sessions
+            SET created_at = now() - interval '100 days',
+                last_event_at = now() - interval '100 days'
+          WHERE id = $1`,
+        [ended],
+      );
+      await deleteSessionContent(pool, ended, 90);
+      await expect(
+        appendSessionEventWithOutbox(
+          pool,
+          messageDraft(ended),
+          {
+            id: randomUUID(),
+            agentId,
+            sessionId: ended,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId: ended, text: 'late' },
+            createdBy: 'alice',
+          },
+          undefined,
+          { requireActive: true },
+        ),
+      ).rejects.toBeInstanceOf(SessionEndedError);
+      expect((await getSessionForAgent(pool, agentId, ended))?.nextSeq).toBe(2);
+      expect(await listSessionEvents(pool, ended)).toEqual([]);
+      // Agent-scoped list: the earlier `untitled` outbox rows are still
+      // undelivered, so scope this check to the ended session.
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, 10)).filter((r) => r.sessionId === ended),
+      ).toEqual([]);
+
+      // A late host event is refused by the default-on content guard: no
+      // event, no counter bump, no outbox row (#362 acceptance fix).
+      await expect(appendSessionEvent(pool, messageDraft(ended))).rejects.toBeInstanceOf(
+        SessionContentDeletedError,
+      );
+      await expect(appendSessionEventWithEffect(pool, messageDraft(ended))).rejects.toBeInstanceOf(
+        SessionContentDeletedError,
+      );
+      expect((await getSessionForAgent(pool, agentId, ended))?.nextSeq).toBe(2);
+      expect(await listSessionEvents(pool, ended)).toEqual([]);
+
+      // The permission sweep tolerates without repopulating: the content
+      // delete removed the request row in the same transaction, so nothing
+      // is due and no `expired` event or deny command is written.
+      await expect(expireDuePermissionRequests(pool, 10)).resolves.toEqual([]);
+      expect(await listSessionEvents(pool, ended)).toEqual([]);
+      expect(
+        (await listUndeliveredOutbox(pool, agentId, 10)).filter((r) => r.sessionId === ended),
+      ).toEqual([]);
+    });
+  });
+
+  it('deleteSession deletes the row, its events, outbox and permission rows and is agent-scoped', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      await appendSessionEvent(pool, messageDraft(sessionId));
+      await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'hi' },
+        createdBy: 'alice',
+      });
+      await insertPermissionRequest(pool, {
+        sessionId,
+        agentId,
+        requestId: 'req-delete',
+        options: ['deny'],
+        timeoutS: 300,
+      });
+
+      // The row write is agent-scoped: another agent id deletes nothing.
+      await expect(deleteSession(pool, randomUUID(), sessionId)).resolves.toBe(false);
+      expect(await getSessionForAgent(pool, agentId, sessionId)).toBeDefined();
+
+      await expect(deleteSession(pool, agentId, sessionId)).resolves.toBe(true);
+      expect(await getSessionForAgent(pool, agentId, sessionId)).toBeUndefined();
+      const counts = await pool.query<{
+        events: string;
+        outbox: string;
+        permissions: string;
+      }>(
+        `SELECT (SELECT count(*) FROM session_events WHERE session_id = $1)::text AS events,
+                (SELECT count(*) FROM session_outbox WHERE session_id = $1)::text AS outbox,
+                (SELECT count(*) FROM session_permission_requests WHERE session_id = $1)::text AS permissions`,
+        [sessionId],
+      );
+      expect(counts.rows[0]).toEqual({ events: '0', outbox: '0', permissions: '0' });
+      // A second delete is the same 404 leg (already gone).
+      await expect(deleteSession(pool, agentId, sessionId)).resolves.toBe(false);
+    });
+  });
+
   it('outbox lists oldest-first, stays undelivered until markOutboxDelivered, and cascades with the session', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
       const first = await enqueueOutbox(pool, {
@@ -370,6 +607,43 @@ describeWithDatabase('session stores (integration, #351)', () => {
 
       await pool.query('DELETE FROM sessions WHERE id = $1', [sessionId]);
       expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+    });
+  });
+
+  it('enqueueOutboxForActiveSession writes only for an active row and refuses ended/content-deleted/absent sessions (#362 acceptance fix)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      const input = {
+        agentId,
+        sessionId,
+        kind: 'cancel' as const,
+        payload: { kind: 'cancel' as const, sessionId },
+        createdBy: 'alice',
+      };
+      const queued = await enqueueOutboxForActiveSession(pool, input);
+      expect(queued.ok).toBe(true);
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.kind)).toEqual([
+        'cancel',
+      ]);
+
+      // Retention commits first: the row stays (FK intact) but is terminal.
+      await pool.query(
+        "UPDATE sessions SET state = 'ended', content_deleted_at = now() WHERE id = $1",
+        [sessionId],
+      );
+      await expect(enqueueOutboxForActiveSession(pool, input)).resolves.toEqual({
+        ok: false,
+        reason: 'ended',
+      });
+      expect((await listUndeliveredOutbox(pool, agentId, 10)).map((row) => row.kind)).toEqual([
+        'cancel',
+      ]);
+
+      // The owner DELETE commits first: no row to attach the command to.
+      await expect(deleteSession(pool, agentId, sessionId)).resolves.toBe(true);
+      await expect(enqueueOutboxForActiveSession(pool, input)).resolves.toEqual({
+        ok: false,
+        reason: 'not_found',
+      });
     });
   });
 

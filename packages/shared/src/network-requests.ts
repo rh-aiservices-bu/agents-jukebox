@@ -98,12 +98,18 @@ export interface NetworkRequestsResponse {
 // (S11 Q4) — the next composed apply (config PUT / recreate) closes the
 // blocked hosts again until the admin policy admits them, and the UI must
 // say so (the decided row is gone from `requests`, so it cannot be
-// inferred).
+// inferred). `decided` is also the only place the removed row's provenance
+// survives, so it carries `origin`.
 export interface NetworkRequestDecided {
   chunkId: string;
   ruleName: string;
   blockedByPolicy: boolean;
   blockedHosts: string[];
+  /** The chunk's gateway origin at decide time. An `advisor` approval is
+   *  recorded but does not take effect (`docs/architecture/deployment.md`
+   *  § Policy advisor); a `denial` approval is live at merge time. The UI's
+   *  post-decision note branches on this. */
+  origin: 'denial' | 'advisor';
 }
 
 export interface NetworkRequestDecisionResponse extends NetworkRequestsResponse {

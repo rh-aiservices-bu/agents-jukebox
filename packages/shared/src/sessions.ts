@@ -81,6 +81,10 @@ export interface SessionPermissionEvent extends SessionEventBase {
     options?: PermissionOption[];
     decision?: PermissionOption;
     decidedBy?: string;
+    /** The deciding user's display name from the authenticated session.
+     *  Absent on events stored before #360's fix, where consumers fall back
+     *  to `decidedBy` (the subject). */
+    decidedByName?: string;
     description?: string;
   };
 }
@@ -242,6 +246,7 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
           (Array.isArray(payload.options) && payload.options.every(isPermissionOption))) &&
         (payload.decision === undefined || isPermissionOption(payload.decision)) &&
         isOptionalString(payload.decidedBy) &&
+        isOptionalString(payload.decidedByName) &&
         isOptionalString(payload.description)
       );
     case 'status':
@@ -301,6 +306,16 @@ export interface SessionAckFrame {
   hostEventId: string;
 }
 
+/** Console → host: this session is terminal (the owner deleted its row, or a
+ *  connect/replay found it gone). The host drops the session's unacknowledged
+ *  journal events and forgets it; the channel stays open for every other
+ *  session (#362). */
+export interface SessionRevokedFrame {
+  type: 'revoked';
+  sessionId: string;
+  reason: 'session_deleted' | 'session_not_found';
+}
+
 export interface SessionCommandFrame {
   type: 'command';
   id: string;
@@ -317,6 +332,7 @@ export type SessionFrame =
   | SessionHelloFrame
   | SessionEventFrame
   | SessionAckFrame
+  | SessionRevokedFrame
   | SessionCommandFrame
   | SessionCommandAckFrame;
 
@@ -362,6 +378,11 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
         // The resume ack carries no host id (empty = trim nothing); an event
         // ack carries the id of the event at `upTo`.
         typeof value.hostEventId === 'string'
+      );
+    case 'revoked':
+      return (
+        isNonEmptyString(value.sessionId) &&
+        (value.reason === 'session_deleted' || value.reason === 'session_not_found')
       );
     case 'command':
       return isNonEmptyString(value.id) && isSessionCommand(value.command);

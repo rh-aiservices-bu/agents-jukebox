@@ -40,6 +40,7 @@ import {
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
+import { deferred } from './helpers/deferred.js';
 import { createMemorySessions, type MemorySessions } from './helpers/sessions.js';
 
 interface CapturedLogs {
@@ -85,6 +86,9 @@ function createFakeRegistry(): {
       remove() {
         return false;
       },
+      isCurrent() {
+        return false;
+      },
       has(agentId) {
         return live.has(agentId);
       },
@@ -102,7 +106,7 @@ interface RouteFixture {
   memory: MemorySessions;
   live: Set<string>;
   sent: Array<{ agentId: string; frame: SessionFrame }>;
-  publishes: Array<{ event: SessionEvent; beforeResponse: boolean }>;
+  publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }>;
   timing: { responseSeen: boolean };
   logs: CapturedLogs;
   agentA: Agent;
@@ -130,10 +134,10 @@ async function createRouteFixture(opts?: {
   const memory = createMemorySessions({ now: () => (nowMs += 1000) });
   const busImpl = createSessionBus();
   const timing = { responseSeen: false };
-  const publishes: Array<{ event: SessionEvent; beforeResponse: boolean }> = [];
+  const publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }> = [];
   const bus: SessionBus = {
     publish(sessionId, event) {
-      publishes.push({ event, beforeResponse: !timing.responseSeen });
+      publishes.push({ sessionId, event, beforeResponse: !timing.responseSeen });
       busImpl.publish(sessionId, event);
     },
     subscribe: (sessionId, listener) => busImpl.subscribe(sessionId, listener),
@@ -155,6 +159,8 @@ async function createRouteFixture(opts?: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
       bus,
       registry: fake.registry,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
@@ -213,6 +219,23 @@ async function seedEvents(
       },
     );
   }
+}
+
+async function seedSessionWithId(
+  memory: MemorySessions,
+  agentId: string,
+  sessionId: string,
+): Promise<void> {
+  await memory.api.create(
+    { id: sessionId, agentId, createdBy: OWNER.sub },
+    {
+      agentId,
+      sessionId,
+      kind: 'session_new',
+      payload: { kind: 'session_new', sessionId },
+      createdBy: OWNER.sub,
+    },
+  );
 }
 
 describe('#355 session API authorization', () => {
@@ -276,6 +299,58 @@ describe('#355 session API authorization', () => {
       const anonymous = await f.app.inject({ method: 'GET', url: sessionsUrl(f.agentA.id) });
       expect(anonymous.statusCode).toBe(401);
       expectError(anonymous.json(), 'unauthenticated');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it("GET /sessions: a non-owner admin sees title '' (#362)", async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const sentinel = 'adminsentinel';
+      const message = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: sentinel },
+      });
+      expect(message.statusCode).toBe(202);
+      expect(f.memory.rows.get(sessionId)?.title).toBe(sentinel);
+
+      for (const user of [OWNER, SHARED_USER]) {
+        const res = await withSession(
+          f.app,
+          user,
+        )({ method: 'GET', url: sessionsUrl(f.agentA.id) });
+        expect(res.statusCode).toBe(200);
+        const body = res.json() as { sessions: Array<{ title: string }> };
+        expect(body.sessions[0]?.title).toBe(sentinel);
+      }
+
+      const adminRes = await withSession(
+        f.app,
+        TEST_ADMIN,
+      )({ method: 'GET', url: sessionsUrl(f.agentA.id) });
+      expect(adminRes.statusCode).toBe(200);
+      const adminBody = adminRes.json() as { sessions: Array<Record<string, unknown>> };
+      // The prompt-derived title is content-derived metadata: the admin key
+      // set is unchanged, but the value is blanked at the list boundary.
+      expect(adminBody.sessions[0]?.title).toBe('');
+      expect(Object.keys(adminBody.sessions[0] ?? {}).sort()).toEqual(
+        [
+          'agentId',
+          'createdAt',
+          'createdBy',
+          'id',
+          'lastEventAt',
+          'lastSeq',
+          'state',
+          'title',
+        ].sort(),
+      );
+      expect(adminRes.body).not.toContain(sentinel);
     } finally {
       await f.app.close();
     }
@@ -627,6 +702,78 @@ describe('#355 session API authorization', () => {
     }
   });
 
+  it('the first user message titles an untitled session once', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const sentinel = 'titlesentinel';
+      const first = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: `  ${sentinel}\n\n  world  ` },
+      });
+      expect(first.statusCode).toBe(202);
+      // Whitespace collapses to one line.
+      expect(f.memory.rows.get(sessionId)?.title).toBe(`${sentinel} world`);
+
+      // A second message never re-titles.
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'second message' },
+      });
+      expect(f.memory.rows.get(sessionId)?.title).toBe(`${sentinel} world`);
+
+      // A whitespace-only first message yields no title.
+      const blank = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const blankId = (blank.json() as { id: string }).id;
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, blankId, '/messages'),
+        payload: { text: '   \n\t  ' },
+      });
+      expect(f.memory.rows.get(blankId)?.title).toBe('');
+
+      // A title supplied at creation is never overwritten.
+      const titled = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: 'Keep' },
+      });
+      const titledId = (titled.json() as { id: string }).id;
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, titledId, '/messages'),
+        payload: { text: 'new title candidate' },
+      });
+      expect(f.memory.rows.get(titledId)?.title).toBe('Keep');
+
+      // 200 code points, never a split surrogate pair (the emoji survives).
+      const long = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const longId = (long.json() as { id: string }).id;
+      await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, longId, '/messages'),
+        payload: { text: `${'a'.repeat(199)}😀${'b'.repeat(100)}` },
+      });
+      const longTitle = f.memory.rows.get(longId)?.title ?? '';
+      expect(Array.from(longTitle)).toHaveLength(200);
+      expect(longTitle.endsWith('😀')).toBe(true);
+      expect(longTitle).not.toContain('\uFFFD');
+
+      // Invariant 9: neither the message text nor a title (the derived one
+      // included) reaches a log or audit line.
+      const logged = f.logs.text();
+      expect(logged).not.toContain(sentinel);
+      expect(logged).not.toContain(`${sentinel} world`);
+      expect(logged).not.toContain('new title candidate');
+    } finally {
+      await f.app.close();
+    }
+  });
+
   it('POST …/messages, channel down: queued, replayed once on reconnect, a duplicate never inserts twice', async () => {
     const f = await createRouteFixture();
     try {
@@ -807,6 +954,141 @@ describe('#355 session API authorization', () => {
     }
   });
 
+  it('a session that ends between the read and the append answers session_ended and stores nothing (#362 review)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      // JSON boundary of the inject response; the route returns `{ id }`.
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextAppend(release.promise);
+      const pending = owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'raced' },
+      });
+      // The pre-check already passed: the append is parked at its gate, the
+      // point where the SQL bump re-checks `state` under the row lock.
+      await f.memory.appendStarted;
+      const row = f.memory.rows.get(sessionId);
+      if (row !== undefined) row.state = 'ended';
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(409);
+      expectError(res.json(), 'session_ended');
+      // No event, no prompt command (only the create's session_new row), no
+      // seq consumed, nothing published.
+      expect(f.memory.eventsBySession.get(sessionId)).toEqual([]);
+      expect(f.memory.outbox.filter((row) => row.kind === 'prompt')).toEqual([]);
+      expect(f.memory.rows.get(sessionId)?.nextSeq).toBe(1);
+      expect(f.publishes).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a message racing the owner delete answers 404 session_not_found, not 500 (#362 review)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const shared = withSession(f.app, SHARED_USER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextAppend(release.promise);
+      const pending = shared({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'raced' },
+      });
+      // The shared user's pre-check passed; the append is parked at its gate
+      // while the owner deletes the row.
+      await f.memory.appendStarted;
+      const deleted = await owner({
+        method: 'DELETE',
+        url: sessionUrl(f.agentA.id, sessionId, ''),
+      });
+      expect(deleted.statusCode).toBe(204);
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(404);
+      expectError(res.json(), 'session_not_found');
+      // The append matched no row: no event, no prompt command, nothing
+      // published.
+      expect(f.memory.eventsBySession.get(sessionId)).toBeUndefined();
+      expect(f.memory.outbox.filter((row) => row.kind === 'prompt')).toEqual([]);
+      expect(f.publishes).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a cancel racing expiry answers 409 session_ended and queues nothing (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextOutbox(release.promise);
+      const pending = owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/cancel'),
+      });
+      // The route's read and status check already passed; the guarded write
+      // is parked at the point where the SQL re-checks the row under its lock.
+      await f.memory.outboxStarted;
+      const row = f.memory.rows.get(sessionId);
+      if (row !== undefined) {
+        row.state = 'ended';
+        row.contentDeletedAt = new Date().toISOString();
+      }
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(409);
+      expectError(res.json(), 'session_ended');
+      // No queued command survives the expiry and no audit line is written
+      // for the refused cancel.
+      expect(f.memory.outbox.filter((row) => row.kind === 'cancel')).toEqual([]);
+      expect(
+        f.logs.lines().filter((line) => line.msg === 'audit' && line.event === 'session.cancel'),
+      ).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a cancel racing the owner delete answers 404 session_not_found, not 500 (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const { id: sessionId } = created.json() as { id: string };
+      const release = deferred<void>();
+      f.memory.deferNextOutbox(release.promise);
+      const pending = owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/cancel'),
+      });
+      await f.memory.outboxStarted;
+      // The owner's DELETE commits while the cancel is parked: the guarded
+      // insert finds no row instead of failing the outbox FK with a 500.
+      await expect(f.memory.api.remove(f.agentA.id, sessionId)).resolves.toBe(true);
+      release.resolve();
+
+      const res = await pending;
+      expect(res.statusCode).toBe(404);
+      expectError(res.json(), 'session_not_found');
+      expect(f.memory.outbox.filter((row) => row.kind === 'cancel')).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
   it('message validation: empty/non-string/missing/oversized 400, the exact bound passes', async () => {
     const f = await createRouteFixture();
     try {
@@ -965,6 +1247,247 @@ describe('#355 session API authorization', () => {
         url: sessionUrl(f.agentA.id, sessionId, '/events'),
       });
       expect(malformedSessionOk.statusCode).toBe(200);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE /sessions/:sid: owner 204 and the row/cascade disappear', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      await seedEvents(f.memory, f.agentA.id, sessionId, ['history']);
+      f.memory.permissions.insert({
+        sessionId,
+        agentId: f.agentA.id,
+        requestId: 'req-delete',
+        options: ['deny'],
+        timeoutS: 300,
+      });
+
+      f.live.add(f.agentA.id);
+      const res = await owner({
+        method: 'DELETE',
+        url: sessionUrl(f.agentA.id, sessionId, ''),
+      });
+      expect(res.statusCode).toBe(204);
+      expect(res.body).toBe('');
+      // The host is told the session is terminal so it drops the journal.
+      expect(f.sent).toEqual([
+        {
+          agentId: f.agentA.id,
+          frame: { type: 'revoked', sessionId, reason: 'session_deleted' },
+        },
+      ]);
+      expect(f.memory.rows.has(sessionId)).toBe(false);
+      expect(f.memory.eventsBySession.has(sessionId)).toBe(false);
+      expect(f.memory.outbox.filter((row) => row.sessionId === sessionId)).toEqual([]);
+      expect(
+        [...f.memory.permissions.rows.keys()].filter((key) => key.startsWith(`${sessionId}:`)),
+      ).toEqual([]);
+
+      const list = await owner({ method: 'GET', url: sessionsUrl(f.agentA.id) });
+      expect((list.json() as { sessions: unknown[] }).sessions).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE owner matrix: shared 403 agent_owner_required, admin 403 admin_metadata_only, stranger 404 agent_not_found, anonymous 401', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const url = sessionUrl(f.agentA.id, sessionId, '');
+      f.live.add(f.agentA.id);
+
+      for (const user of [SHARED_USER, GROUP_MEMBER]) {
+        const res = await withSession(f.app, user)({ method: 'DELETE', url });
+        expect(res.statusCode).toBe(403);
+        expectError(res.json(), 'agent_owner_required');
+      }
+      const admin = await withSession(f.app, TEST_ADMIN)({ method: 'DELETE', url });
+      expect(admin.statusCode).toBe(403);
+      expectError(admin.json(), 'admin_metadata_only');
+
+      const stranger = await withSession(f.app, STRANGER)({ method: 'DELETE', url });
+      expect(stranger.statusCode).toBe(404);
+      expectError(stranger.json(), 'agent_not_found');
+
+      const anonymous = await f.app.inject({ method: 'DELETE', url });
+      expect(anonymous.statusCode).toBe(401);
+      expectError(anonymous.json(), 'unauthenticated');
+
+      // Every refusal keeps the row and audits nothing, and the host is not
+      // told to revoke a session that still exists.
+      expect(f.memory.rows.has(sessionId)).toBe(true);
+      expect(f.sent).toEqual([]);
+      expect(
+        f.logs.lines().filter((line) => line.msg === 'audit' && line.event === 'session.delete'),
+      ).toEqual([]);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE session id errors: malformed, unknown, another agent’s, second delete → 404 session_not_found; the gate runs first', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const foreign = await owner({ method: 'POST', url: sessionsUrl(f.agentC.id) });
+      const foreignId = (foreign.json() as { id: string }).id;
+
+      const bodies = new Set<string>();
+      for (const sid of [randomUUID(), 'not-a-uuid', foreignId]) {
+        const res = await owner({ method: 'DELETE', url: sessionUrl(f.agentA.id, sid, '') });
+        expect(res.statusCode).toBe(404);
+        expectError(res.json(), 'session_not_found');
+        bodies.add(res.body);
+      }
+      // One body for every unknown/foreign/malformed id, and the foreign
+      // agent's session was never touched.
+      expect(bodies.size).toBe(1);
+      expect(f.memory.rows.has(foreignId)).toBe(true);
+
+      // The gate runs before the session lookup: a non-owner admin probing
+      // any sid still gets 403, never 404.
+      const adminProbe = await withSession(
+        f.app,
+        TEST_ADMIN,
+      )({ method: 'DELETE', url: sessionUrl(f.agentA.id, randomUUID(), '') });
+      expect(adminProbe.statusCode).toBe(403);
+      expectError(adminProbe.json(), 'admin_metadata_only');
+
+      expect(
+        (await owner({ method: 'DELETE', url: sessionUrl(f.agentA.id, sessionId, '') })).statusCode,
+      ).toBe(204);
+      const second = await owner({
+        method: 'DELETE',
+        url: sessionUrl(f.agentA.id, sessionId, ''),
+      });
+      expect(second.statusCode).toBe(404);
+      expectError(second.json(), 'session_not_found');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE a content-deleted session → 204 (the owner delete is unconditional)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+      const row = f.memory.rows.get(sessionId);
+      if (row !== undefined) {
+        row.state = 'ended';
+        row.contentDeletedAt = new Date().toISOString();
+        row.title = '';
+      }
+
+      const res = await owner({ method: 'DELETE', url: sessionUrl(f.agentA.id, sessionId, '') });
+      expect(res.statusCode).toBe(204);
+      expect(f.memory.rows.has(sessionId)).toBe(false);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE emits exactly one session.delete audit line with ids only', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const sentinel = 'deletesentinel';
+      const created = await owner({
+        method: 'POST',
+        url: sessionsUrl(f.agentA.id),
+        payload: { title: sentinel },
+      });
+      const sessionId = (created.json() as { id: string }).id;
+      await seedEvents(f.memory, f.agentA.id, sessionId, ['deletesentinel-message']);
+
+      const res = await owner({ method: 'DELETE', url: sessionUrl(f.agentA.id, sessionId, '') });
+      expect(res.statusCode).toBe(204);
+
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.delete');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ audit: true, agentId: f.agentA.id, sessionId });
+      expect(JSON.stringify(audits[0])).not.toContain(sentinel);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('a message POST with an upper-case id spelling stores and publishes under the canonical id (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const sessionId = 'ab12cd34-0000-4000-8000-00000000abcd';
+      const upper = sessionId.toUpperCase();
+      expect(upper).not.toBe(sessionId);
+      await seedSessionWithId(f.memory, f.agentA.id, sessionId);
+
+      const res = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, upper, '/messages'),
+        payload: { text: 'canonical message' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(res.json()).toMatchObject({ sessionId, seq: 1 });
+      // The event, the store row and the bus key all use the stored spelling,
+      // so a stream opened on the canonical id receives the message.
+      expect(f.publishes).toHaveLength(1);
+      expect(f.publishes[0]).toMatchObject({ sessionId });
+      expect(f.publishes[0]?.event).toMatchObject({ sessionId, seq: 1 });
+      const stored = await f.memory.api.listEvents(sessionId);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ sessionId, seq: 1 });
+      expect(f.memory.outbox.some((row) => row.sessionId === upper)).toBe(false);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('DELETE an upper-case id spelling revokes and audits the canonical id (#362 acceptance fix)', async () => {
+    const f = await createRouteFixture();
+    try {
+      const sessionId = 'ab12cd34-0000-4000-8000-00000000abcd';
+      const upper = sessionId.toUpperCase();
+      expect(upper).not.toBe(sessionId);
+      await seedSessionWithId(f.memory, f.agentA.id, sessionId);
+
+      f.live.add(f.agentA.id);
+      const res = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: sessionUrl(f.agentA.id, upper, ''),
+      });
+      expect(res.statusCode).toBe(204);
+      // The host's per-session revocation and the audit line carry the
+      // stored spelling, never the caller's raw path segment.
+      expect(f.sent).toEqual([
+        {
+          agentId: f.agentA.id,
+          frame: { type: 'revoked', sessionId, reason: 'session_deleted' },
+        },
+      ]);
+      expect(f.memory.rows.has(sessionId)).toBe(false);
+      const audits = f.logs
+        .lines()
+        .filter((line) => line.msg === 'audit' && line.event === 'session.delete');
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ audit: true, agentId: f.agentA.id, sessionId });
     } finally {
       await f.app.close();
     }

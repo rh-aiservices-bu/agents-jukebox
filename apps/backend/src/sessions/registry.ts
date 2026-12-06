@@ -13,6 +13,8 @@ export interface ChannelRegistry {
   register(agentId: string, socket: WebSocket): WebSocket | undefined;
   /** True only when `socket` is still the registered connection. */
   remove(agentId: string, socket: WebSocket): boolean;
+  /** True when `socket` is the connection the registry currently owns. */
+  isCurrent(agentId: string, socket: WebSocket): boolean;
   has(agentId: string): boolean;
   /** Serializes and sends one frame; false when no live channel accepted it. */
   send(agentId: string, frame: SessionFrame): boolean;
@@ -32,6 +34,9 @@ export function createChannelRegistry(): ChannelRegistry {
       }
       channels.delete(agentId);
       return true;
+    },
+    isCurrent(agentId, socket) {
+      return channels.get(agentId) === socket;
     },
     has(agentId) {
       return channels.get(agentId)?.readyState === 1; // WebSocket.OPEN

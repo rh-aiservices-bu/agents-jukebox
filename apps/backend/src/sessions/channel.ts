@@ -7,7 +7,11 @@
 //
 // The handler owns one frame pipeline per channel: hello (5 s) → resume acks
 // + outbox flush → events (stored, acked) / command_ack. A second valid
-// channel replaces the first (4414). Foreign sessions/agent ids close 4413.
+// channel replaces the first (4414). A foreign agent `hello` closes 4413; an
+// event for a session this agent does not have (deleted, another agent's) or
+// whose content retention already deleted answers a per-session `revoked`
+// frame and is never stored, acked or published — the channel stays open for
+// the agent's other sessions (#362).
 // Frames above the protocol cap close 4411; the token bucket closes 4412.
 
 import { createHash, timingSafeEqual } from 'node:crypto';
@@ -31,7 +35,11 @@ import { type RawData, type WebSocket, WebSocketServer } from 'ws';
 
 import type { AgentStore } from '../agents/store.js';
 import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
-import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
+import {
+  type AppendSessionEventResult,
+  SessionContentDeletedError,
+  SessionNotFoundError,
+} from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { InsertPermissionRequestInput } from '../db/stores/session-permission-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
@@ -100,10 +108,38 @@ export interface SessionChannelDeps {
   permissionTimeoutS: number;
   /** #355 wires the in-process event bus; absent is a no-op in #353. */
   publish?: (event: SessionEvent) => void;
+  /** #361 — the session presence tier: a stored `status` event writes it,
+   *  an identity-checked close clears it. Injected (the collector's
+   *  `upsertReported` pattern), never a pool. */
+  upsertSession: (
+    agentId: string,
+    input: { state: string; kind: string | null },
+  ) => Promise<unknown>;
+  clearSession: (agentId: string) => Promise<unknown>;
   /** Test seam; production uses the module constants. */
   helloTimeoutMs?: number;
   pingIntervalMs?: number;
   registry?: ChannelRegistry;
+}
+
+// #361 — one presence chain per agent: the session-tier write and the close
+// clear run in enqueue order across sockets, so a predecessor's in-flight
+// write can never commit after (and clobber) a successor's, and a clear
+// always runs after the writes enqueued before it. The queue's map entry is
+// dropped once the chain drains.
+const presenceChains = new Map<string, Promise<void>>();
+
+function enqueuePresence(agentId: string, run: () => Promise<void>): Promise<void> {
+  const next = (presenceChains.get(agentId) ?? Promise.resolve()).catch(() => undefined).then(run);
+  presenceChains.set(agentId, next);
+  void next
+    .catch(() => undefined)
+    .then(() => {
+      if (presenceChains.get(agentId) === next) {
+        presenceChains.delete(agentId);
+      }
+    });
+  return next;
 }
 
 interface ChannelState {
@@ -319,17 +355,65 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
     };
 
+    // #362 — a session whose row is gone (owner delete, or an id that never
+    // belonged to this agent) or whose content retention already deleted is
+    // terminal per session: tell the host to drop its unacknowledged events
+    // instead of closing the whole channel, so a delete/expiry that raced a
+    // disconnect cannot turn into a reconnect/replay loop and the agent's
+    // other sessions stay live. Nothing is stored, acked or published; ids
+    // only (invariant 9).
+    const revokeSession = (
+      sessionId: string,
+      reason: 'session_deleted' | 'session_not_found',
+      log: { code: string; message: string },
+    ): void => {
+      send(ws, { type: 'revoked', sessionId, reason });
+      deps.log.warn({ agentId, sessionId, code: log.code }, log.message);
+    };
+    const revokeMissing = (sessionId: string): void => {
+      revokeSession(sessionId, 'session_not_found', {
+        code: 'session_not_found',
+        message: 'session event refused: session not found',
+      });
+    };
+
     const onEvent = async (draft: SessionEventDraft): Promise<void> => {
       const session = await deps.sessionStore.getForAgent(agentId, draft.sessionId);
       if (session === undefined) {
-        close(SESSION_CLOSE_FOREIGN, 'foreign_session');
+        revokeMissing(draft.sessionId);
         return;
       }
       const permission = permissionRequestInput(draft, agentId, deps.permissionTimeoutS);
-      const appended =
-        permission === undefined
-          ? await deps.eventStore.append(draft)
-          : await deps.eventStore.appendPermissionRequested(draft, permission);
+      let appended: AppendSessionEventResult;
+      try {
+        appended =
+          permission === undefined
+            ? await deps.eventStore.append(draft)
+            : await deps.eventStore.appendPermissionRequested(draft, permission);
+      } catch (err) {
+        if (err instanceof SessionContentDeletedError) {
+          // #362 — a late host event (a replay after reconnect) for a session
+          // whose content retention deleted. The row and its next_seq stay
+          // (that is what keeps a stale resume cursor safe), so the per-session
+          // `revoked` frame is what makes the host drop its unacknowledged
+          // journal lines: without it one event per reconnect would replay
+          // forever. Nothing is stored, acked or published, and the channel
+          // stays open for every other session. Ids only: never the payload
+          // (invariant 9).
+          revokeSession(draft.sessionId, 'session_deleted', {
+            code: 'content_deleted',
+            message: 'session event refused: content deleted',
+          });
+          return;
+        }
+        if (err instanceof SessionNotFoundError) {
+          // The owner deleted the row between the check above and the
+          // append's row lock: the same per-session terminal answer.
+          revokeMissing(draft.sessionId);
+          return;
+        }
+        throw err;
+      }
       if (draft.type === 'lifecycle') {
         const harnessSessionId = draft.payload.harnessSessionId;
         if (
@@ -344,6 +428,51 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       state.events += 1;
       deps.publish?.({ ...draft, seq: appended.seq } as SessionEvent);
+      // #361 — the session presence tier: a stored `status` event is the only
+      // writer (never the payload's detail/commandId). Awaited inside the
+      // frame queue so a write still in flight at disconnect finishes before
+      // the close-path clear (security review LOW); a failed write is logged
+      // and never fails the channel.
+      if (draft.type === 'status') {
+        const { state, detail } = draft.payload;
+        await enqueuePresence(agentId, async () => {
+          // A replaced socket's queued write is dropped at its turn; a write
+          // that already passed this check still orders before a successor's
+          // (per-agent FIFO), so the live tier is never clobbered.
+          if (!registry.isCurrent(agentId, ws)) {
+            return;
+          }
+          await deps
+            .upsertSession(agentId, {
+              state,
+              kind: state === 'blocked' && detail === 'permission_requested' ? 'permission' : null,
+            })
+            .catch((err: unknown) =>
+              deps.log.warn(
+                { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                'session presence write failed',
+              ),
+            );
+          // The write may land after its channel left and after a successor's
+          // close already cleared: never leave an unaged tier with no live
+          // channel (replaced-socket sequence, acceptance review).
+          if (!registry.has(agentId)) {
+            await deps
+              .clearSession(agentId)
+              .catch((err: unknown) =>
+                deps.log.warn(
+                  { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                  'session presence clear failed',
+                ),
+              );
+          }
+        }).catch((err: unknown) =>
+          deps.log.warn(
+            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session presence chain failed',
+          ),
+        );
+      }
       send(ws, {
         type: 'ack',
         sessionId: draft.sessionId,
@@ -459,7 +588,28 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     ws.on('close', (code) => {
       clearTimeout(helloTimer);
       clearInterval(pingTimer);
-      registry.remove(agentId, ws);
+      // #361 — the session tier's lifetime is the connection. Only the socket
+      // that was still the registered one may clear it: a replaced socket's
+      // close must not clear its successor's tier. Chained onto the frame
+      // queue (prior errors swallowed) so an in-flight status write always
+      // lands before the clear — otherwise it could resurrect the tier.
+      if (registry.remove(agentId, ws)) {
+        void enqueuePresence(agentId, async () => {
+          // A successor may have registered before this clear's turn: its
+          // tier is live, so the predecessor must not clear it.
+          if (registry.has(agentId)) {
+            return;
+          }
+          await deps
+            .clearSession(agentId)
+            .catch((err: unknown) =>
+              deps.log.warn(
+                { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                'session presence clear failed',
+              ),
+            );
+        });
+      }
       deps.log.info(
         {
           agentId,

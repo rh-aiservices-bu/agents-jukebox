@@ -58,6 +58,7 @@ export function stubConfig(): BackendConfig {
     termStdinWatermarkBytes: 4_194_304,
     termIdleCloseMs: 55_000,
     presencePollMs: 5000,
+    sessionRetentionDays: 90,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,
@@ -144,6 +145,8 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
       // #356 — the route registers; the auth gate answers before any decide.
       permissions: sessions.permissions,
       permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
     },
   });
 }
@@ -187,12 +190,13 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/admin/shared-volumes/:pvcName',
   '/api/agents/:id/shared-providers',
   // #355 — the session API: list/create share one path; the four
-  // session-scoped reads/writes.
+  // session-scoped reads/writes; #362 adds the owner session DELETE.
   '/api/agents/:id/sessions',
   '/api/agents/:id/sessions/:sid/events',
   '/api/agents/:id/sessions/:sid/stream',
   '/api/agents/:id/sessions/:sid/messages',
   '/api/agents/:id/sessions/:sid/cancel',
+  '/api/agents/:id/sessions/:sid',
   // #356 — the permission decision route.
   '/api/agents/:id/sessions/:sid/permissions/:requestId',
 ];

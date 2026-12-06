@@ -78,6 +78,9 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       remove() {
         return false;
       },
+      isCurrent() {
+        return false;
+      },
       has(agentId) {
         return live.has(agentId);
       },
@@ -147,6 +150,8 @@ async function createStreamFixture(opts?: {
       api: memory.api,
       permissions: permissionsStub(),
       permissionTimeoutS: 300,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
       frameRate: 100,
       bus,
       registry: fake.registry,
@@ -293,8 +298,8 @@ async function createSession(
   memory: MemorySessions,
   agentId: string,
   createdBy = OWNER.sub,
+  id = randomUUID(),
 ): Promise<SessionIds> {
-  const id = randomUUID();
   await memory.api.create(
     { id, agentId, createdBy },
     {
@@ -593,6 +598,118 @@ describe('#355 session stream', () => {
     }
   });
 
+  it('the owner DELETE revokes only that session’s open stream through the real route (#362)', async () => {
+    const f = await createStreamFixture();
+    try {
+      const target = await createSession(f.memory, f.agentA.id);
+      const other = await createSession(f.memory, f.agentA.id);
+      const targetConn = await openSse(
+        streamUrl(f.base, f.agentA.id, target.id),
+        f.cookieFor(OWNER),
+      );
+      const otherConn = await openSse(streamUrl(f.base, f.agentA.id, other.id), f.cookieFor(OWNER));
+
+      const deleted = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${f.agentA.id}/sessions/${target.id}`,
+      });
+      expect(deleted.statusCode).toBe(204);
+      await targetConn.waitFor((frames) => frames.some((frame) => /^event: revoked$/m.test(frame)));
+      const frame = targetConn.frames.find((candidate) => /^event: revoked$/m.test(candidate));
+      expect(frame).toContain(`"sessionId":"${target.id}"`);
+      expect(frame).toContain('"reason":"revoked"');
+      await targetConn.ended;
+
+      // The other session's stream is untouched and still receives events.
+      expect(otherConn.frames.some((candidate) => /^event: revoked$/m.test(candidate))).toBe(false);
+      f.bus.publish(other.id, liveEvent(other.id, 1, 'still-live'));
+      await otherConn.waitFor((frames) => frames.join('\n').includes('still-live'));
+      otherConn.close();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('a delete committed between the route lookup and stream registration is closed by the re-check (#362 acceptance fix)', async () => {
+    const f = await createStreamFixture({ streamLimits: { maxPerAgent: 1, maxPerUser: 8 } });
+    try {
+      const session = await createSession(f.memory, f.agentA.id);
+      const original = f.memory.api.get.bind(f.memory.api);
+      let calls = 0;
+      f.memory.api.get = async (agentId, sessionId) => {
+        calls += 1;
+        if (calls === 2) {
+          // The owner DELETE committed after the route's lookup and before
+          // this stream registered: `closeSession` already ran and missed it.
+          f.memory.rows.delete(session.id);
+          return undefined;
+        }
+        return original(agentId, sessionId);
+      };
+      const conn = await openSse(streamUrl(f.base, f.agentA.id, session.id), f.cookieFor(OWNER));
+      await conn.waitFor((frames) => frames.some((frame) => /^event: revoked$/m.test(frame)));
+      const frame = conn.frames.find((candidate) => /^event: revoked$/m.test(candidate));
+      expect(frame).toContain(`"sessionId":"${session.id}"`);
+      expect(frame).toContain('"reason":"revoked"');
+      await conn.ended;
+
+      // The leaked entry would still hold the only per-agent slot (429).
+      const other = await createSession(f.memory, f.agentA.id);
+      const reopened = await openSse(streamUrl(f.base, f.agentA.id, other.id), f.cookieFor(OWNER));
+      reopened.close();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('an upper-case id spelling reaches the canonical stream and revocation (#362 acceptance fix)', async () => {
+    const f = await createStreamFixture();
+    try {
+      const session = await createSession(
+        f.memory,
+        f.agentA.id,
+        OWNER.sub,
+        'ab12cd34-0000-4000-8000-00000000abcd',
+      );
+      const upper = session.id.toUpperCase();
+      expect(upper).not.toBe(session.id);
+      const conn = await openSse(streamUrl(f.base, f.agentA.id, session.id), f.cookieFor(OWNER));
+
+      // The message route publishes on the stored spelling, so this stream
+      // (subscribed with the canonical id) receives it.
+      const sent = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${f.agentA.id}/sessions/${upper}/messages`,
+        payload: { text: 'canonical-hello' },
+      });
+      expect(sent.statusCode).toBe(202);
+      expect(sent.json()).toMatchObject({ sessionId: session.id, seq: 1 });
+      await conn.waitFor((frames) => frames.join('\n').includes('canonical-hello'));
+
+      const deleted = await withSession(
+        f.app,
+        OWNER,
+      )({
+        method: 'DELETE',
+        url: `/api/agents/${f.agentA.id}/sessions/${upper}`,
+      });
+      expect(deleted.statusCode).toBe(204);
+      await conn.waitFor((frames) => frames.some((frame) => /^event: revoked$/m.test(frame)));
+      const frame = conn.frames.find((candidate) => /^event: revoked$/m.test(candidate));
+      expect(frame).toContain(`"sessionId":"${session.id}"`);
+      expect(frame).toContain('"reason":"revoked"');
+      await conn.ended;
+    } finally {
+      await f.close();
+    }
+  });
+
   it('shutdown closes every open stream with reason shutdown and lets app.close() resolve', async () => {
     const f = await createStreamFixture();
     try {
@@ -760,6 +877,96 @@ function openInput(raw: FastifyReply) {
 }
 
 describe('#355 session stream teardown bounds (unit)', () => {
+  it('closeSession revokes only that session’s streams (#362)', async () => {
+    const bus = createSessionBus();
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus,
+      limits: { maxPerAgent: 2, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+    });
+    const rawA = new FakeRaw();
+    const rawB = new FakeRaw();
+    const inputA = openInput(fakeReply(rawA));
+    const inputB = openInput(fakeReply(rawB));
+    await expect(streams.open(inputA)).resolves.toEqual({ ok: true });
+    await expect(streams.open(inputB)).resolves.toEqual({ ok: true });
+
+    streams.closeSession(UNIT_AGENT_ID, inputA.sessionId);
+
+    expect(rawA.writableEnded).toBe(true);
+    const revoked = rawA.write.mock.calls.map(([frame]) => frame).join('\n');
+    expect(revoked).toContain('event: revoked');
+    expect(revoked).toContain('"reason":"revoked"');
+    expect(revoked).toContain(`"sessionId":"${inputA.sessionId}"`);
+    // The other session's stream is untouched and still receives its events.
+    expect(rawB.writableEnded).toBe(false);
+    expect(rawB.write.mock.calls.some(([frame]) => frame.includes('revoked'))).toBe(false);
+    bus.publish(inputB.sessionId, liveEvent(inputB.sessionId, 1, 'still-live'));
+    expect(rawB.write.mock.calls.some(([frame]) => frame.includes('still-live'))).toBe(true);
+
+    // A's agent slot was released: maxPerAgent is 2, B still holds one.
+    const rawC = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(rawC)))).resolves.toEqual({ ok: true });
+    streams.closeAll('shutdown');
+    expect(rawC.writableEnded).toBe(true);
+  });
+
+  it('a session that vanished before registration is closed by the existence re-check (#362 acceptance fix)', async () => {
+    let first = true;
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus: createSessionBus(),
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn: vi.fn() },
+      sessionExists: async () => {
+        if (first) {
+          first = false;
+          return false;
+        }
+        return true;
+      },
+    });
+    const raw = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(raw)))).resolves.toEqual({ ok: true });
+    expect(raw.writableEnded).toBe(true);
+    const frames = raw.write.mock.calls.map(([frame]) => frame).join('\n');
+    expect(frames).toContain('event: revoked');
+    expect(frames).toContain('"reason":"revoked"');
+
+    // maxPerAgent is 1: a leaked entry would answer 429 here.
+    const reopened = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(reopened)))).resolves.toEqual({ ok: true });
+    expect(reopened.writableEnded).toBe(false);
+    streams.closeAll('shutdown');
+  });
+
+  it('a rejected existence re-check tears the stream down without a revoked frame and frees the slot (#362 acceptance fix)', async () => {
+    const warn = vi.fn();
+    const streams = createSessionStreams({
+      listEvents: async () => [],
+      bus: createSessionBus(),
+      limits: { maxPerAgent: 1, maxPerUser: 8 },
+      log: { warn },
+      sessionExists: async () => {
+        throw new Error('db unavailable');
+      },
+    });
+    const raw = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(raw)))).resolves.toEqual({ ok: true });
+    // Fail closed: the socket is destroyed and no protocol frame claims a
+    // deletion (a transient read error is not a revoke).
+    expect(raw.destroyed).toBe(true);
+    expect(raw.write.mock.calls.some(([frame]) => frame.includes('revoked'))).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // maxPerAgent is 1: a leaked entry would answer 429 here.
+    const reopened = new FakeRaw();
+    await expect(streams.open(openInput(fakeReply(reopened)))).resolves.toEqual({ ok: true });
+    expect(reopened.writableEnded).toBe(false);
+    streams.closeAll('shutdown');
+  });
+
   it('a hijack failure destroys the reply and releases the admission slot', async () => {
     const streams = createSessionStreams({
       listEvents: async () => [],

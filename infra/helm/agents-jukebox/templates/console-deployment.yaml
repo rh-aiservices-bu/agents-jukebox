@@ -206,10 +206,16 @@ spec:
             # (300) applies. `| int` keeps the fail-loud positiveIntEnv
             # contract (a coerced 0 is rejected at boot, never silently
             # admitted).
-            {{- $sessions356 := .Values.sessions | default dict }}
-            {{- if not (kindIs "invalid" $sessions356.permissionTimeoutSeconds) }}
+            {{- $sessions := .Values.sessions | default dict }}
+            {{- if not (kindIs "invalid" $sessions.permissionTimeoutSeconds) }}
             - name: SESSION_PERMISSION_TIMEOUT_S
-              value: {{ $sessions356.permissionTimeoutSeconds | int | quote }}
+              value: {{ $sessions.permissionTimeoutSeconds | int | quote }}
+            {{- end }}
+            # #362 — nil-safe; 0 is VALID (keep everything), so `| int` keeps
+            # integer coercion without the positive-only contract.
+            {{- if not (kindIs "invalid" $sessions.retentionDays) }}
+            - name: SESSION_RETENTION_DAYS
+              value: {{ $sessions.retentionDays | int | quote }}
             {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).

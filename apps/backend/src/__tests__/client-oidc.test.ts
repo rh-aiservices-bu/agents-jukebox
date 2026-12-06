@@ -49,6 +49,7 @@ function makeConfig(overrides: Partial<BackendConfig>): BackendConfig {
     termStdinWatermarkBytes: 4194304,
     termIdleCloseMs: 55000,
     presencePollMs: 5000,
+    sessionRetentionDays: 90,
     rpcTimeoutMs: 15_000,
     rpcCreateTimeoutMs: 30_000,
     readyDbTimeoutMs: 2000,

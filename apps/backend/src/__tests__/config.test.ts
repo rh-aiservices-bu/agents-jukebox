@@ -93,6 +93,44 @@ describe('loadConfig (providers + shared env keys)', () => {
     expect((await loadWith({ READY_DB_TIMEOUT_MS: '4999' })).readyDbTimeoutMs).toBe(4999);
   });
 
+  it('defaults SESSION_RETENTION_DAYS to 90 when unset or empty (#362)', async () => {
+    expect((await loadWith({})).sessionRetentionDays).toBe(90);
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '' })).sessionRetentionDays).toBe(90);
+  });
+
+  it('accepts 0 (keep everything) and the 1-3650 window (#362)', async () => {
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '0' })).sessionRetentionDays).toBe(0);
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '30' })).sessionRetentionDays).toBe(30);
+    expect((await loadWith({ SESSION_RETENTION_DAYS: '3650' })).sessionRetentionDays).toBe(3650);
+  });
+
+  it.each(['-1', '1.5', 'abc', '3651', '030'])(
+    'SESSION_RETENTION_DAYS=%s fails loud (#362)',
+    async (value) => {
+      await expect(loadWith({ SESSION_RETENTION_DAYS: value })).rejects.toThrow(
+        `SESSION_RETENTION_DAYS value ${value} is not an integer between 0 and 3650`,
+      );
+    },
+  );
+
+  it('enabled retention fails loud when DATABASE_POOL_MAX < 2 (#362 review)', async () => {
+    await expect(
+      loadWith({ SESSION_RETENTION_DAYS: '30', DATABASE_POOL_MAX: '1' }),
+    ).rejects.toThrow(
+      'DATABASE_POOL_MAX value 1 is too small: SESSION_RETENTION_DAYS needs at least 2 pool clients',
+    );
+    // The floor exists because the sweep holds one client for its lock.
+    expect(
+      (await loadWith({ SESSION_RETENTION_DAYS: '30', DATABASE_POOL_MAX: '2' }))
+        .sessionRetentionDays,
+    ).toBe(30);
+    // Retention off ("keep everything") never locks: one client is fine.
+    expect(
+      (await loadWith({ SESSION_RETENTION_DAYS: '0', DATABASE_POOL_MAX: '1' }))
+        .sessionRetentionDays,
+    ).toBe(0);
+  });
+
   it('defaults providers to the five ratified D6 ids', async () => {
     const config = await loadWith({});
     expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');

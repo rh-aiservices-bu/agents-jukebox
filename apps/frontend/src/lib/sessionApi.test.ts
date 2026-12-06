@@ -1,0 +1,202 @@
+import type {
+  SessionAcceptedResponse,
+  SessionEventsResponse,
+  SessionListResponse,
+  SessionSummary,
+} from '@agents-jukebox/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { stubApi } from '../test/api';
+import { AGENT_GONE_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './agentApi';
+import { ApiError } from './api';
+import {
+  ADMIN_METADATA_ONLY_MESSAGE,
+  AGENT_NOT_RUNNING_MESSAGE,
+  cancelTurn,
+  createSession,
+  deleteSession,
+  INVALID_DECISION_MESSAGE,
+  INVALID_MESSAGE_MESSAGE,
+  INVALID_REQUEST_MESSAGE,
+  listEvents,
+  listSessions,
+  mapSessionError,
+  OWNER_REQUIRED_MESSAGE,
+  PERMISSION_DECIDED_MESSAGE,
+  PERMISSION_GONE_MESSAGE,
+  RATE_LIMITED_MESSAGE,
+  RUNTIME_FAILED_MESSAGE,
+  SESSION_ENDED_MESSAGE,
+  SESSION_EXPIRED_MESSAGE,
+  SESSION_GONE_MESSAGE,
+  STREAM_LIMIT_MESSAGE,
+  sendMessage,
+  sessionStreamUrl,
+} from './sessionApi';
+
+function summary(over: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: 's',
+    agentId: 'a',
+    title: 'Conversation',
+    state: 'active',
+    createdBy: 'user-1',
+    createdAt: '2026-12-05T00:00:00.000Z',
+    lastEventAt: null,
+    lastSeq: 0,
+    ...over,
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('sessionApi routes', () => {
+  it('listSessions GETs the collection and returns the envelope', async () => {
+    const body: SessionListResponse = { sessions: [summary()] };
+    const mock = stubApi({ 'GET /api/agents/a/sessions': { status: 200, body } });
+    const result = await listSessions('a');
+    const [url] = mock.mock.calls[0] as [string, RequestInit | undefined];
+    expect(url).toBe('/api/agents/a/sessions');
+    expect(result).toEqual(body);
+  });
+
+  it('listSessions appends ?limit=', async () => {
+    const mock = stubApi({
+      'GET /api/agents/a/sessions?limit=50': { status: 200, body: { sessions: [] } },
+    });
+    await listSessions('a', 50);
+    const [url] = mock.mock.calls[0] as [string, RequestInit | undefined];
+    expect(url).toBe('/api/agents/a/sessions?limit=50');
+  });
+
+  it('createSession POSTs an empty JSON body and returns the 201 summary', async () => {
+    const body = summary();
+    const mock = stubApi({ 'POST /api/agents/a/sessions': { status: 201, body } });
+    const result = await createSession('a');
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents/a/sessions');
+    expect(init.method).toBe('POST');
+    expect(init.body).toBe('{}');
+    expect((init.headers as Record<string, string>)['Content-Type']).toBe('application/json');
+    expect(result).toEqual(body);
+  });
+
+  it('listEvents appends after and limit after the builder query', async () => {
+    const body: SessionEventsResponse = { events: [], nextSeq: 7 };
+    const mock = stubApi({
+      'GET /api/agents/a/sessions/s/events?after=7&limit=500': { status: 200, body },
+    });
+    const result = await listEvents('a', 's', 7, 500);
+    const [url] = mock.mock.calls[0] as [string, RequestInit | undefined];
+    expect(url).toBe('/api/agents/a/sessions/s/events?after=7&limit=500');
+    expect(result).toEqual(body);
+  });
+
+  it('listEvents without a cursor sends the bare path', async () => {
+    const mock = stubApi({
+      'GET /api/agents/a/sessions/s/events': { status: 200, body: { events: [], nextSeq: 0 } },
+    });
+    await listEvents('a', 's');
+    const [url] = mock.mock.calls[0] as [string, RequestInit | undefined];
+    expect(url).toBe('/api/agents/a/sessions/s/events');
+  });
+
+  it('sendMessage POSTs { text } and returns { sessionId, seq }', async () => {
+    const body: SessionAcceptedResponse = { sessionId: 's', seq: 4 };
+    const mock = stubApi({
+      'POST /api/agents/a/sessions/s/messages': { status: 202, body },
+    });
+    const result = await sendMessage('a', 's', 'hello');
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents/a/sessions/s/messages');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({ text: 'hello' });
+    expect(result).toEqual(body);
+  });
+
+  it('cancelTurn POSTs with no body and no Content-Type', async () => {
+    const mock = stubApi({
+      'POST /api/agents/a/sessions/s/cancel': { status: 202, body: { sessionId: 's' } },
+    });
+    const result = await cancelTurn('a', 's');
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents/a/sessions/s/cancel');
+    expect(init.method).toBe('POST');
+    expect(init.body).toBeUndefined();
+    expect((init.headers as Record<string, string> | undefined)?.['Content-Type']).toBeUndefined();
+    expect(result).toEqual({ sessionId: 's' });
+  });
+
+  it('deleteSession sends a bare DELETE with no body and no Content-Type', async () => {
+    const mock = stubApi({ 'DELETE /api/agents/a/sessions/s': { status: 204 } });
+    await expect(deleteSession('a', 's')).resolves.toBeUndefined();
+    const [url, init] = mock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/agents/a/sessions/s');
+    expect(init.method).toBe('DELETE');
+    expect(init.body).toBeUndefined();
+    expect((init.headers as Record<string, string> | undefined)?.['Content-Type']).toBeUndefined();
+  });
+
+  it('sessionStreamUrl builds the same-origin stream path with an optional cursor', () => {
+    expect(sessionStreamUrl('a', 's')).toBe('/api/agents/a/sessions/s/stream');
+    expect(sessionStreamUrl('a', 's', 3)).toBe('/api/agents/a/sessions/s/stream?after=3');
+  });
+});
+
+describe('mapSessionError', () => {
+  it.each([
+    ['agent_not_running', AGENT_NOT_RUNNING_MESSAGE],
+    ['session_ended', SESSION_ENDED_MESSAGE],
+    ['session_not_found', SESSION_GONE_MESSAGE],
+    ['agent_not_found', AGENT_GONE_MESSAGE],
+    ['admin_metadata_only', ADMIN_METADATA_ONLY_MESSAGE],
+    ['agent_owner_required', OWNER_REQUIRED_MESSAGE],
+    ['rate_limited', RATE_LIMITED_MESSAGE],
+    ['stream_limit_reached', STREAM_LIMIT_MESSAGE],
+    ['invalid_message', INVALID_MESSAGE_MESSAGE],
+    ['invalid_body', INVALID_REQUEST_MESSAGE],
+    ['invalid_after', INVALID_REQUEST_MESSAGE],
+    ['invalid_limit', INVALID_REQUEST_MESSAGE],
+    ['agent_runtime_failed', RUNTIME_FAILED_MESSAGE],
+    ['unauthenticated', SESSION_EXPIRED_MESSAGE],
+    ['invalid_decision', INVALID_DECISION_MESSAGE],
+    ['permission_request_not_found', PERMISSION_GONE_MESSAGE],
+    ['permission_already_decided', PERMISSION_DECIDED_MESSAGE],
+  ] as const)('%s maps to its fixed copy', (code, message) => {
+    expect(mapSessionError(new ApiError(400, code, 'backend copy'))).toBe(message);
+  });
+
+  it('network_error keeps the wrapper message', () => {
+    expect(
+      mapSessionError(new ApiError(0, 'network_error', 'The server could not be reached.')),
+    ).toBe('The server could not be reached.');
+  });
+
+  it('an unknown ApiError code surfaces the backend message', () => {
+    expect(mapSessionError(new ApiError(500, 'mystery', 'Backend copy.'))).toBe('Backend copy.');
+  });
+
+  it('a non-ApiError is unexpected', () => {
+    expect(mapSessionError(new Error('boom'))).toBe(UNEXPECTED_ERROR_MESSAGE);
+    expect(mapSessionError('boom')).toBe(UNEXPECTED_ERROR_MESSAGE);
+  });
+});
+
+describe('sessionApi failures', () => {
+  it('a 403 admin_metadata_only surfaces as an ApiError with code and message', async () => {
+    stubApi({
+      'GET /api/agents/a/sessions/s/events': {
+        status: 403,
+        body: { error: { code: 'admin_metadata_only', message: 'admin metadata only' } },
+      },
+    });
+    const err = await listEvents('a', 's').catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({
+      status: 403,
+      code: 'admin_metadata_only',
+      message: 'admin metadata only',
+    });
+  });
+});

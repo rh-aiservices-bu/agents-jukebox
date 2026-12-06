@@ -1,0 +1,851 @@
+/**
+ * The chat view (#359, M24). `Chat` owns only "which session": without one
+ * it offers the start control; with one it renders `ConversationView`,
+ * keyed by the session id so every conversation-specific piece of state
+ * (stream, draft, notices) resets when the session changes (#362 reuses
+ * this). `ConversationView` streams a session, folds the events into
+ * messages/tool/permission items, sends and cancels turns, and renders the
+ * empty, connecting, waking and error states. The selected session's id
+ * rides the agent page's query string (`?session=<id>`), so a reload keeps
+ * the conversation; ids only — no title or message text ever enters the URL.
+ * No message text enters storage, the URL, or a log; agent output is
+ * untrusted and rendered as sanitised Markdown (`Message`).
+ */
+import type { SessionStatusEvent, SessionSummary } from '@agents-jukebox/shared';
+import {
+  Alert,
+  Button,
+  Content,
+  ContentVariants,
+  EmptyState,
+  EmptyStateActions,
+  EmptyStateBody,
+  EmptyStateFooter,
+  Flex,
+  FlexItem,
+  Label,
+  Skeleton,
+  Title,
+} from '@patternfly/react-core';
+import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router';
+import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
+import { ApiError } from '../lib/api';
+import {
+  cancelTurn,
+  createSession,
+  deleteSession as deleteSessionApi,
+  listEvents,
+  listSessions,
+  mapSessionError,
+  sendMessage,
+} from '../lib/sessionApi';
+import './chat.css';
+import { Composer } from './Composer';
+import { MessageList } from './MessageList';
+import { SessionList } from './SessionList';
+import {
+  type SessionStreamFactory,
+  type SessionStreamState,
+  useSessionStream,
+} from './useSessionStream';
+import { foldSessionEvents } from './viewModel';
+
+type AgentState = SessionStatusEvent['payload']['state'];
+
+// The status→Label presentation record (the `AgentStatusLabel` shape; no
+// icon — a live Spinner inside a label is screen-reader noise).
+const AGENT_STATE_PRESENTATION: Record<
+  AgentState,
+  { color: 'grey' | 'blue' | 'orange' | 'red'; text: string }
+> = {
+  working: { color: 'blue', text: 'Working' },
+  idle: { color: 'grey', text: 'Idle' },
+  blocked: { color: 'orange', text: 'Waiting for approval' },
+  error: { color: 'red', text: 'Error' },
+};
+
+// `live` renders no label.
+const STREAM_STATE_PRESENTATION: Record<
+  Exclude<SessionStreamState, 'live'>,
+  { color: 'grey' | 'blue' | 'orange' | 'red'; text: string }
+> = {
+  connecting: { color: 'blue', text: 'Connecting' },
+  reconnecting: { color: 'orange', text: 'Reconnecting' },
+  closed: { color: 'grey', text: 'Disconnected' },
+  error: { color: 'red', text: 'Disconnected' },
+};
+
+// The waking state (#375 brings the real behaviour): a message refused with
+// `agent_not_running` offers Start, then asks for the message again.
+function WakingNotice({
+  starting,
+  onStart,
+}: {
+  starting: boolean;
+  onStart: () => void;
+}): ReactElement {
+  return (
+    <Alert
+      variant="warning"
+      isInline
+      title="The agent is not running"
+      actionLinks={
+        <Button variant="primary" isDisabled={starting} onClick={onStart}>
+          Start the agent
+        </Button>
+      }
+    >
+      Start the agent, then send your message again.
+    </Alert>
+  );
+}
+
+export interface ChatProps {
+  agentId: string;
+  /** Absent = no session yet: the empty state with the start control. */
+  sessionId?: string;
+  /** Test seam, forwarded to the stream hook. */
+  streamFactory?: SessionStreamFactory;
+  /** Owner-only session Delete control (#362). Defaults off: the backend is
+   *  the gate, the UI never offers an action the caller cannot perform. */
+  canDelete?: boolean;
+}
+
+/** #362 — the selected session rides the URL as an id only. A reload (or a
+ *  tab switch that unmounts this component) restores the conversation; a
+ *  link without the parameter falls back to the newest session. */
+const SESSION_QUERY_PARAM = 'session';
+/** Ids only: the value becomes an API path segment, so anything outside this
+ *  shape is ignored instead of being echoed to the session API. */
+const SESSION_QUERY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The backend's stored form: a session id is a UUID accepted in any case and
+ *  read back lower-case (`canonicalSessionId` in
+ *  `apps/backend/src/sessions/service.ts`). A link may carry another spelling,
+ *  so the id that drives the selection is this canonical form; anything that
+ *  is not a UUID today is used verbatim. */
+const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The API's newest-first order, applied to the local create/merge paths so
+ *  two creates that resolve before one list snapshot keep it too. `createdAt`
+ *  is the creation time; the id is the deterministic tie-break. */
+function newestFirst(sessions: readonly SessionSummary[]): SessionSummary[] {
+  return [...sessions].sort((a, b) => {
+    if (a.createdAt !== b.createdAt) {
+      return a.createdAt < b.createdAt ? 1 : -1;
+    }
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+  });
+}
+
+interface ConversationViewProps {
+  agentId: string;
+  sessionId: string;
+  streamFactory?: SessionStreamFactory;
+  /** The list says this session has ended (its content may have expired). */
+  ended?: boolean;
+  /** Called once after a successful send, so the list can refresh the title. */
+  onMessageAccepted?: (sessionId: string) => void;
+}
+
+function ConversationView({
+  agentId,
+  sessionId,
+  streamFactory,
+  ended,
+  onMessageAccepted,
+}: ConversationViewProps): ReactElement {
+  const stream = useSessionStream({ agentId, sessionId, factory: streamFactory });
+  const view = useMemo(() => foldSessionEvents(stream.events), [stream.events]);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [waking, setWaking] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [started, setStarted] = useState(false);
+  const [endedLocally, setEndedLocally] = useState(false);
+
+  const send = async (): Promise<void> => {
+    if (draft.trim() === '') {
+      return;
+    }
+    setSending(true);
+    setActionError(null);
+    setStarted(false);
+    try {
+      await sendMessage(agentId, sessionId, draft);
+      setDraft('');
+      setWaking(false);
+      onMessageAccepted?.(sessionId);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'agent_not_running') {
+        // Keep the draft: the user sends it again once the agent runs.
+        setWaking(true);
+      } else {
+        setActionError(mapSessionError(err));
+        if (err instanceof ApiError && err.code === 'session_ended') {
+          setEndedLocally(true);
+        }
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const cancel = async (): Promise<void> => {
+    setCancelling(true);
+    setActionError(null);
+    try {
+      await cancelTurn(agentId, sessionId);
+    } catch (err) {
+      setActionError(mapSessionError(err));
+      // A 409 `session_ended` on cancel ends the conversation just like send.
+      if (err instanceof ApiError && err.code === 'session_ended') {
+        setEndedLocally(true);
+      }
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const startAgentNow = async (): Promise<void> => {
+    setStarting(true);
+    try {
+      await startAgent(agentId);
+      setWaking(false);
+      setStarted(true);
+    } catch (err) {
+      setActionError(mapLifecycleError(err));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const agentPresentation =
+    view.agentState === undefined ? undefined : AGENT_STATE_PRESENTATION[view.agentState];
+  const composerDisabled =
+    stream.state !== 'live' || view.sessionEnded || ended === true || endedLocally;
+  const showConnecting = stream.state === 'connecting' && stream.events.length === 0;
+  const showError = stream.state === 'error';
+  const showClosed = stream.state === 'closed';
+
+  return (
+    <div className="aj-chat">
+      <Flex
+        spaceItems={{ default: 'spaceItemsSm' }}
+        alignItems={{ default: 'alignItemsCenter' }}
+        className="pf-v6-u-mb-md"
+      >
+        <FlexItem>
+          <Title headingLevel="h2" size="lg">
+            Conversation
+          </Title>
+        </FlexItem>
+        {agentPresentation !== undefined ? (
+          <FlexItem>
+            <Label color={agentPresentation.color}>{agentPresentation.text}</Label>
+          </FlexItem>
+        ) : null}
+        {stream.state !== 'live' ? (
+          <FlexItem>
+            <Label color={STREAM_STATE_PRESENTATION[stream.state].color}>
+              {STREAM_STATE_PRESENTATION[stream.state].text}
+            </Label>
+          </FlexItem>
+        ) : null}
+      </Flex>
+      {showConnecting ? (
+        <div role="status" aria-label="Connecting to the session">
+          <Skeleton height="1em" screenreaderText="Loading the conversation" />
+          <Skeleton height="1em" />
+          <Skeleton height="1em" />
+          <Content component={ContentVariants.p}>Connecting to the session…</Content>
+        </div>
+      ) : showError || showClosed ? (
+        <EmptyState
+          headingLevel="h3"
+          status={showError ? 'danger' : 'warning'}
+          titleText={showError ? 'Could not load the conversation' : 'Connection lost'}
+        >
+          <EmptyStateBody>
+            {showError ? stream.error : 'Connection lost after repeated attempts.'}
+          </EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="primary" onClick={stream.reconnect}>
+                {showError ? 'Retry' : 'Reconnect'}
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      ) : (
+        <>
+          <MessageList
+            items={view.items}
+            turnRunning={view.turnRunning}
+            agentId={agentId}
+            sessionId={sessionId}
+            onPermissionConflict={stream.reconnect}
+          />
+          <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
+            {actionError !== null ? <Alert variant="danger" isInline title={actionError} /> : null}
+            {waking ? (
+              <WakingNotice starting={starting} onStart={() => void startAgentNow()} />
+            ) : null}
+            {started ? (
+              <Alert
+                variant="info"
+                isInline
+                title="The agent is starting. Send your message again when it is running."
+              />
+            ) : null}
+            {view.sessionEnded || ended === true || endedLocally ? (
+              <Alert variant="info" isInline title="This session has ended." />
+            ) : null}
+            <Composer
+              value={draft}
+              onChange={setDraft}
+              onSend={send}
+              onCancel={() => void cancel()}
+              disabled={composerDisabled}
+              sending={sending}
+              turnRunning={view.turnRunning}
+              cancelling={cancelling}
+            />
+          </Flex>
+        </>
+      )}
+    </div>
+  );
+}
+
+// A session minted by this component, tagged with the agent it belongs to:
+// the AgentPage Chat tab remounts across agents (and across tab switches),
+// so a session created for one agent must never be streamed against another
+// (the AgentPage per-agent reset lesson, quality review M2).
+interface CreatedSession {
+  agentId: string;
+  sessionId: string;
+}
+
+export function Chat({
+  agentId,
+  sessionId,
+  streamFactory,
+  canDelete = false,
+}: ChatProps): ReactElement {
+  const [created, setCreated] = useState<CreatedSession | undefined>(undefined);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState<string | undefined>(undefined);
+  // Bumped by Retry and by the first accepted message; a plain refresh keeps
+  // the rendered list (no skeleton flash).
+  const [listVersion, setListVersion] = useState(0);
+  // #362 — the selected session id in the URL is the persistence layer for
+  // "which session": a reload (or a Chat-tab remount) restores it. The refs
+  // keep the URL writer and the list effect independent of the location
+  // object, so writing a selection never refetches the list.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
+  const rawSessionParam = searchParams.get(SESSION_QUERY_PARAM);
+  // One canonical id for every selection comparison: the URL spelling must
+  // never decide whether a sidebar row is "the selected session". The
+  // parameter itself is not rewritten on load; a later select/delete writes
+  // the canonical form.
+  const restoredSessionId =
+    rawSessionParam !== null && SESSION_QUERY_PATTERN.test(rawSessionParam)
+      ? SESSION_UUID_PATTERN.test(rawSessionParam)
+        ? rawSessionParam.toLowerCase()
+        : rawSessionParam
+      : undefined;
+  const restoredSessionIdRef = useRef(restoredSessionId);
+  restoredSessionIdRef.current = restoredSessionId;
+  // #362 — the user's selection intent, which the rendered URL can lag: React
+  // Router wraps location updates in `startTransition`, so `useSearchParams`
+  // still reports the previous id while an explicit choice is on its way. A
+  // monotonic token bumped synchronously by every choice (select, create) and
+  // by the rendered URL id actually changing lets a probe started before the
+  // choice detect that its definitive 404 no longer speaks for the page.
+  const choiceTokenRef = useRef(0);
+  const previousRenderedSessionIdRef = useRef(restoredSessionId);
+  if (previousRenderedSessionIdRef.current !== restoredSessionId) {
+    previousRenderedSessionIdRef.current = restoredSessionId;
+    choiceTokenRef.current += 1;
+  }
+  // #362 — a navigation to another agent can carry the previous agent's
+  // `?session=` (the search string survives a link or a remount): that id is
+  // not a deep link for the new agent. A parameter that changed together
+  // with the agent id is a real deep link and is restored.
+  const previousRenderAgentRef = useRef(agentId);
+  const previousRenderParamRef = useRef(restoredSessionId);
+  const carriedSessionParamRef = useRef(false);
+  carriedSessionParamRef.current =
+    previousRenderAgentRef.current !== agentId &&
+    restoredSessionId !== undefined &&
+    restoredSessionId === previousRenderParamRef.current;
+  previousRenderAgentRef.current = agentId;
+  previousRenderParamRef.current = restoredSessionId;
+  const writeSessionParamRef = useRef<(id: string | undefined) => void>(() => undefined);
+  writeSessionParamRef.current = (id) => {
+    const current = searchParamsRef.current;
+    const raw = current.get(SESSION_QUERY_PARAM);
+    if (id === undefined ? raw === null : raw === id) {
+      return;
+    }
+    const next = new URLSearchParams(current);
+    if (id === undefined) {
+      next.delete(SESSION_QUERY_PARAM);
+    } else {
+      next.set(SESSION_QUERY_PARAM, id);
+    }
+    setSearchParamsRef.current(next, { replace: true });
+  };
+  // The session the user chose from the list, tagged with its agent (the
+  // `created` shape and the same cross-agent guard). A URL id is the initial
+  // choice; the list confirms it and falls back to the newest when it is
+  // gone (see the list effect).
+  const [selected, setSelected] = useState<CreatedSession | undefined>(() =>
+    restoredSessionId === undefined ? undefined : { agentId, sessionId: restoredSessionId },
+  );
+  // #362 — the delete path: which row's DELETE is in flight and its mapped
+  // failure copy (rendered above the sidebar, never replacing the row).
+  const [deletingId, setDeletingId] = useState<string | undefined>(undefined);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  // #362 — a created session's local copy and the list request in flight when
+  // it was minted. A list response keeps (`>= request`) or drops (`<`) each
+  // local entry by that stamp, so a snapshot that started before the create
+  // can never hide the row it did not see.
+  const localSessionsRef = useRef<Array<{ summary: SessionSummary; listRequest: number }>>([]);
+  // #362 — ids this page deleted: a stale snapshot must never resurrect one.
+  const deletedIdsRef = useRef(new Set<string>());
+  // #362 — the in-flight DELETE claims, counted per session id. The server can
+  // commit the deletion before the response reaches this page, so a list
+  // refresh may already show the row gone (and its probe would 404) while the
+  // DELETE is still pending. The in-flight deletes own their session: no
+  // probe, fallback or newest-session auto-open may move the view until every
+  // request for that id has settled (a count, not a token: two requests for
+  // the same id can be in flight and one failing must not release the other's
+  // claim).
+  const pendingDeleteCountsRef = useRef(new Map<string, number>());
+  // The delete request identity (the create/list guard family): only the
+  // newest delete may write the spinner and the error copy.
+  const deleteRequestRef = useRef(0);
+  // The agent a create call was issued for; a completion that lands after a
+  // navigation must not write state for the new agent.
+  const agentIdRef = useRef(agentId);
+  // The create request identity: A→B→A lets a late A1 land after A2 and the
+  // agent-only guard cannot tell them apart, so only the newest request may
+  // write the session state.
+  const createRequestRef = useRef(0);
+  // The list request identity (the same guard family as the create one).
+  const listRequestRef = useRef(0);
+  // #362 — the live list snapshot (`sessions` mirrored in a ref): a definitive
+  // deep-link 404 can land after a newer refresh superseded the request that
+  // started its probe, and the fallback must open the newest session of the
+  // list on screen, not of that abandoned response.
+  const sessionsRef = useRef<SessionSummary[]>([]);
+  // The newest session is auto-opened once, and only while the user has not
+  // chosen a session themselves.
+  const autoSelectedRef = useRef(false);
+  const chosenRef = useRef(restoredSessionId !== undefined);
+  // #362 — the URL-restored selection awaiting the list's confirmation: an
+  // id that is not one of this agent's sessions falls back to the newest.
+  const restoredRef = useRef<CreatedSession | undefined>(
+    restoredSessionId === undefined ? undefined : { agentId, sessionId: restoredSessionId },
+  );
+  // #362 — the bounded list (newest 500) may simply not show a restored id;
+  // absence is therefore not proof the session is gone. The id-scoped events
+  // route can still read it, so one probe per restored id decides: `200`
+  // keeps it selected, the family's `session_not_found` falls back, any
+  // other failure leaves the selection and the URL alone.
+  const probedRestoredIdsRef = useRef(new Set<string>());
+  // #362 — the live active session at a delete's completion: the DELETE
+  // await must not read a render-snapshot, or a session selected while it
+  // was in flight loses the URL parameter.
+  const activeSessionIdRef = useRef<string | undefined>(undefined);
+  // Sessions already refreshed after a successful send: one list refresh per
+  // session per page load is enough to show the backend-written title.
+  const titledRef = useRef(new Set<string>());
+
+  // Reset the per-agent state when the id changes (the AgentPage reset-block
+  // pattern). The tagged values keep a stale pair out of the render that
+  // precedes this effect, and bumping the request counters drops every
+  // request issued before the navigation.
+  useEffect(() => {
+    agentIdRef.current = agentId;
+    createRequestRef.current += 1;
+    listRequestRef.current += 1;
+    setCreated(undefined);
+    const carried = carriedSessionParamRef.current;
+    const restored = carried ? undefined : restoredSessionIdRef.current;
+    if (carried) {
+      writeSessionParamRef.current(undefined);
+    }
+    setSelected(restored === undefined ? undefined : { agentId, sessionId: restored });
+    restoredRef.current = restored === undefined ? undefined : { agentId, sessionId: restored };
+    setCreating(false);
+    setCreateError(null);
+    setSessions([]);
+    sessionsRef.current = [];
+    setListError(undefined);
+    setListLoading(true);
+    setDeletingId(undefined);
+    setDeleteError(null);
+    localSessionsRef.current = [];
+    deletedIdsRef.current.clear();
+    pendingDeleteCountsRef.current.clear();
+    deleteRequestRef.current += 1;
+    autoSelectedRef.current = false;
+    chosenRef.current = restored !== undefined;
+    titledRef.current.clear();
+    probedRestoredIdsRef.current.clear();
+  }, [agentId]);
+
+  // The session list, newest first (the route's order). The URL's id is the
+  // initial selection (a reload keeps that conversation); a page without one
+  // opens the newest session once. A create/select that starts before the
+  // list answers wins (`chosenRef`), and a URL id that the list does not
+  // contain falls back to the newest. A malformed body is a mapped list
+  // error, never a crash.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: listVersion is the refresh trigger — the body never reads it; Retry and the first accepted message bump it.
+  useEffect(() => {
+    const forAgent = agentId;
+    const request = ++listRequestRef.current;
+    const isCurrent = (): boolean =>
+      listRequestRef.current === request && agentIdRef.current === forAgent;
+    void (async () => {
+      try {
+        const data = await listSessions(forAgent);
+        if (!isCurrent()) return;
+        if (!Array.isArray(data.sessions)) {
+          setListError(UNEXPECTED_ERROR_MESSAGE);
+          setListLoading(false);
+          return;
+        }
+        const keptLocal = localSessionsRef.current.filter((entry) => entry.listRequest >= request);
+        localSessionsRef.current = keptLocal;
+        const serverIds = new Set(data.sessions.map((session) => session.id));
+        const missing = keptLocal
+          .map((entry) => entry.summary)
+          .filter(
+            (summary) =>
+              !serverIds.has(summary.id) &&
+              !deletedIdsRef.current.has(summary.id) &&
+              !((pendingDeleteCountsRef.current.get(summary.id) ?? 0) > 0),
+          );
+        const merged = newestFirst([
+          ...missing,
+          ...data.sessions.filter((session) => !deletedIdsRef.current.has(session.id)),
+        ]);
+        setSessions(merged);
+        sessionsRef.current = merged;
+        setListLoading(false);
+        setListError(undefined);
+        const restored = restoredRef.current;
+        // #362 — a delete in flight owns its session. The server may commit
+        // the deletion before the DELETE response lands, so this snapshot's
+        // absence of the row is not a reason to probe or fall back: the
+        // DELETE response settles the view (success → empty state, failure →
+        // unchanged). No newest-session auto-open under a pending delete
+        // either.
+        const pendingActiveId = activeSessionIdRef.current;
+        if (
+          (restored !== undefined &&
+            (pendingDeleteCountsRef.current.get(restored.sessionId) ?? 0) > 0) ||
+          (pendingActiveId !== undefined &&
+            (pendingDeleteCountsRef.current.get(pendingActiveId) ?? 0) > 0)
+        ) {
+          return;
+        }
+        if (
+          restored !== undefined &&
+          restored.agentId === forAgent &&
+          !merged.some((session) => session.id === restored.sessionId)
+        ) {
+          if (probedRestoredIdsRef.current.has(restored.sessionId)) {
+            return;
+          }
+          // The list is bounded (newest 500), so absence is not proof the
+          // session is gone: the id-scoped events route can still read an
+          // older one. Probe the id once per definitive answer; only the
+          // family's `session_not_found` falls back to the newest — a
+          // transient error must not overwrite a valid link.
+          // The selection intent at the moment the probe starts: a choice
+          // made while it runs (even one the rendered URL has not caught up
+          // with yet) owns the view, so this 404 must not fall back over it.
+          const choiceToken = choiceTokenRef.current;
+          try {
+            await listEvents(forAgent, restored.sessionId, undefined, 1);
+            // 200 is definitive: the session exists outside the list. Keep it
+            // selected and leave the URL alone; a user selection made while
+            // the probe ran wins.
+            probedRestoredIdsRef.current.add(restored.sessionId);
+            if (
+              restoredRef.current?.agentId === forAgent &&
+              restoredRef.current.sessionId === restored.sessionId
+            ) {
+              restoredRef.current = undefined;
+            }
+            return;
+          } catch (err) {
+            if (!(err instanceof ApiError && err.code === 'session_not_found')) {
+              // Not a definitive answer: the id stays eligible for the next
+              // refresh.
+              return;
+            }
+          }
+          probedRestoredIdsRef.current.add(restored.sessionId);
+          // The 404 is definitive regardless of the list generation that
+          // started the probe, and an overlapping probe's 200 does not
+          // suppress it: that 200 clears `restoredRef`, but the URL is the
+          // page's statement of which session it is waiting for (a user
+          // select/create rewrites it). The URL itself can lag an explicit
+          // choice (React Router commits location updates in a transition),
+          // so the intent token must still be the one this probe started
+          // with. A delete that already owns the id or is in flight settles
+          // the row instead. The later definitive answer is the current
+          // truth.
+          if (
+            agentIdRef.current !== forAgent ||
+            choiceTokenRef.current !== choiceToken ||
+            restoredSessionIdRef.current !== restored.sessionId ||
+            deletedIdsRef.current.has(restored.sessionId) ||
+            (pendingDeleteCountsRef.current.get(restored.sessionId) ?? 0) > 0
+          ) {
+            return;
+          }
+          // The URL id is not one of this agent's sessions (deleted
+          // elsewhere, another agent's link, or gone with expired content):
+          // fall back to the newest of the live list, as a load without an id
+          // does.
+          restoredRef.current = undefined;
+          const replacement = sessionsRef.current[0];
+          chosenRef.current = replacement !== undefined;
+          autoSelectedRef.current = true;
+          setSelected(
+            replacement === undefined
+              ? undefined
+              : { agentId: forAgent, sessionId: replacement.id },
+          );
+          writeSessionParamRef.current(replacement?.id);
+          return;
+        }
+        const newest = merged[0];
+        if (
+          sessionId === undefined &&
+          !chosenRef.current &&
+          !autoSelectedRef.current &&
+          newest !== undefined
+        ) {
+          autoSelectedRef.current = true;
+          setSelected({ agentId: forAgent, sessionId: newest.id });
+          writeSessionParamRef.current(newest.id);
+        }
+      } catch (err) {
+        if (!isCurrent()) return;
+        setListError(mapSessionError(err));
+        setListLoading(false);
+      }
+    })();
+  }, [agentId, listVersion, sessionId]);
+
+  // The prop always wins; a create clears the selected entry and vice versa.
+  const activeSessionId =
+    sessionId ??
+    (selected !== undefined && selected.agentId === agentId ? selected.sessionId : undefined) ??
+    (created !== undefined && created.agentId === agentId ? created.sessionId : undefined);
+  activeSessionIdRef.current = activeSessionId;
+
+  const activeSummary = sessions.find((session) => session.id === activeSessionId);
+  const activeEnded = activeSummary?.state === 'ended';
+
+  const select = (id: string): void => {
+    // The user's intent changes now, before the router's transition commits
+    // the URL: a parked probe must not fall back over this choice.
+    choiceTokenRef.current += 1;
+    chosenRef.current = true;
+    restoredRef.current = undefined;
+    setCreated(undefined);
+    setSelected({ agentId, sessionId: id });
+    writeSessionParamRef.current(id);
+  };
+
+  const acceptMessage = (sessionIdFromView: string): void => {
+    if (titledRef.current.has(sessionIdFromView)) {
+      return;
+    }
+    titledRef.current.add(sessionIdFromView);
+    setListVersion((version) => version + 1);
+  };
+
+  const create = async (): Promise<void> => {
+    const forAgent = agentId;
+    // The confirmed create is a choice too: a probe parked from the restored
+    // URL must not fall back over the session about to be minted.
+    choiceTokenRef.current += 1;
+    const request = ++createRequestRef.current;
+    chosenRef.current = true;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const summary = await createSession(forAgent);
+      if (createRequestRef.current === request && agentIdRef.current === forAgent) {
+        setCreated({ agentId: forAgent, sessionId: summary.id });
+        setSelected(undefined);
+        restoredRef.current = undefined;
+        // Show the new session in the sidebar immediately (the list refresh
+        // after the first send replaces this with the server's copy). The
+        // stamp is the list request in flight at this moment: a snapshot
+        // that started before it is merged with, not allowed to hide, this
+        // row (see the list effect). The local list is kept newest-first, so
+        // two creates that land before one snapshot never flip the order.
+        localSessionsRef.current.unshift({ summary, listRequest: listRequestRef.current });
+        const nextSessions = newestFirst([
+          summary,
+          ...sessionsRef.current.filter((session) => session.id !== summary.id),
+        ]);
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+        writeSessionParamRef.current(summary.id);
+      }
+    } catch (err) {
+      if (createRequestRef.current === request && agentIdRef.current === forAgent) {
+        setCreateError(mapSessionError(err));
+      }
+    } finally {
+      if (createRequestRef.current === request && agentIdRef.current === forAgent) {
+        setCreating(false);
+      }
+    }
+  };
+
+  // #362 — the owner delete. A `session_not_found` answer is success (the row
+  // is already gone); any other failure keeps the row and shows the mapped
+  // copy above the sidebar. A confirmed delete drops the id from the list and
+  // from the local created-session copies, records it in `deletedIdsRef` (a
+  // stale list snapshot must not resurrect it), and clears the view when the
+  // deleted session was the active one (the existing empty state; no
+  // auto-switch, so no surprise stream).
+  const removeSession = async (id: string): Promise<void> => {
+    const forAgent = agentId;
+    // The confirmed intent claims the id before the await (the server can
+    // commit the deletion before this response lands, and a list refresh that
+    // reads the committed state must not probe, fall back or auto-open under
+    // the in-flight DELETE). The claim is counted, so two requests for the
+    // same id can be in flight and each response releases only its own
+    // increment — a failure cannot uncover the other request's claim.
+    const request = ++deleteRequestRef.current;
+    pendingDeleteCountsRef.current.set(id, (pendingDeleteCountsRef.current.get(id) ?? 0) + 1);
+    setDeletingId(id);
+    setDeleteError(null);
+    let gone = true;
+    try {
+      await deleteSessionApi(forAgent, id);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.code === 'session_not_found')) {
+        gone = false;
+        if (deleteRequestRef.current === request && agentIdRef.current === forAgent) {
+          setDeleteError(mapSessionError(err));
+        }
+      }
+    }
+    if (agentIdRef.current !== forAgent) return;
+    // The response settles only its own claim: success moves the id to the
+    // permanent `deletedIdsRef`; a failure releases its increment (with the
+    // selection and the URL untouched, so a later refresh can probe again) —
+    // a second request for the same id keeps the id claimed until it too
+    // settles, whichever order the two responses arrive in.
+    const claims = pendingDeleteCountsRef.current.get(id) ?? 0;
+    if (claims <= 1) {
+      pendingDeleteCountsRef.current.delete(id);
+    } else {
+      pendingDeleteCountsRef.current.set(id, claims - 1);
+    }
+    if (gone) {
+      deletedIdsRef.current.add(id);
+      const remaining = sessionsRef.current.filter((session) => session.id !== id);
+      sessionsRef.current = remaining;
+      setSessions(remaining);
+      localSessionsRef.current = localSessionsRef.current.filter(
+        (entry) => entry.summary.id !== id,
+      );
+      setCreated((current) =>
+        current?.agentId === forAgent && current.sessionId === id ? undefined : current,
+      );
+      setSelected((current) =>
+        current?.agentId === forAgent && current.sessionId === id ? undefined : current,
+      );
+      // The URL must not keep pointing at a row this page just deleted — but
+      // only if it still points there: the user may have selected another
+      // session while the DELETE was in flight.
+      if (activeSessionIdRef.current === id) {
+        // Deleting the active session ends in the empty state, even if a
+        // stale list refresh (a send's title refresh) lands afterwards: the
+        // settled choice blocks the newest-session auto-open, and a pending
+        // URL confirmation no longer names a row this page deleted.
+        if (restoredRef.current?.agentId === forAgent && restoredRef.current.sessionId === id) {
+          restoredRef.current = undefined;
+        }
+        chosenRef.current = true;
+        autoSelectedRef.current = true;
+        writeSessionParamRef.current(undefined);
+      }
+    }
+    if (deleteRequestRef.current === request) {
+      setDeletingId(undefined);
+    }
+  };
+
+  return (
+    <div className="aj-chat-layout">
+      <SessionList
+        sessions={sessions}
+        selectedId={activeSessionId}
+        loading={listLoading}
+        error={listError}
+        actionError={deleteError ?? undefined}
+        creating={creating}
+        deletingId={deletingId}
+        canDelete={canDelete}
+        onSelect={select}
+        onCreate={() => void create()}
+        onRetry={() => setListVersion((version) => version + 1)}
+        onDelete={(id) => void removeSession(id)}
+      />
+      <div className="aj-chat-main">
+        {activeSessionId === undefined ? (
+          <div className="aj-chat">
+            <Title headingLevel="h2">Chat</Title>
+            <EmptyState titleText="Start a conversation" headingLevel="h3">
+              <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
+              <EmptyStateFooter>
+                <EmptyStateActions>
+                  <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
+                    Start session
+                  </Button>
+                </EmptyStateActions>
+              </EmptyStateFooter>
+            </EmptyState>
+            {createError !== null ? <Alert variant="danger" isInline title={createError} /> : null}
+          </div>
+        ) : (
+          <ConversationView
+            key={activeSessionId}
+            agentId={agentId}
+            sessionId={activeSessionId}
+            streamFactory={streamFactory}
+            ended={activeEnded}
+            onMessageAccepted={acceptMessage}
+          />
+        )}
+      </div>
+    </div>
+  );
+}

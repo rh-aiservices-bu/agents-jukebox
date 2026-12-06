@@ -471,11 +471,34 @@ describe('POST …/approve', () => {
       ruleName: 'allow_allow_github_com_80',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     // Row recorded (store assert).
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
       { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'denial' },
+    ]);
+  });
+
+  it('an advisor-origin approval carries its origin on the decided projection', async () => {
+    ctx = await setup({
+      gateway: { chunks: [draftChunk({ chunkId: 'advisor-chunk', origin: 'advisor' })] },
+    });
+    const res = await withSession(
+      ctx.app,
+      OWNER,
+    )({
+      method: 'POST',
+      url: decideUrl(ctx.agentA, 'advisor-chunk', 'approve'),
+      payload: {},
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().decided.origin).toBe('advisor');
+    // The recorded rule keeps the gateway origin, so the next composed
+    // apply still treats it as advisory.
+    const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
+    expect(rows).toEqual([
+      { host: 'example.com', port: 443, binaries: ['/usr/bin/curl'], origin: 'advisor' },
     ]);
   });
 
@@ -567,6 +590,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_blocked',
       blockedByPolicy: true,
       blockedHosts: ['api.example.com'],
+      origin: 'denial',
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
@@ -893,6 +917,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_clean-approve',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
@@ -931,6 +956,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_l4-unspecified',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     expect(body.pendingCount).toBe(0);
     const approvals = ctx.gateway.calls.filter((c) => c.op === 'approveDraftChunk');
@@ -1263,6 +1289,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_flagged-rejectable',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
   });
 
@@ -1458,6 +1485,7 @@ describe('POST …/approve', () => {
       ruleName: 'allow_blocked',
       blockedByPolicy: true,
       blockedHosts: ['api.example.com'],
+      origin: 'denial',
     });
     const rows = await ctx.store.listApprovedNetworkRules(ctx.agentA.id);
     expect(rows).toEqual([
@@ -1995,6 +2023,7 @@ describe('POST …/reject', () => {
       ruleName: 'allow_allow_github_com_80',
       blockedByPolicy: false,
       blockedHosts: [],
+      origin: 'denial',
     });
     // The request carries the reason (and the token rides the digest only).
     const rejectCall = ctx.gateway.calls.find((c) => c.op === 'rejectDraftChunk');

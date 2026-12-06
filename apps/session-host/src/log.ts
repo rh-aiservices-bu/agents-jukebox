@@ -10,6 +10,7 @@ export interface LogFields {
   sessionId?: string;
   eventType?: string;
   hostEventId?: string;
+  commandId?: string;
   seq?: number;
   bytes?: number;
   delayMs?: number;

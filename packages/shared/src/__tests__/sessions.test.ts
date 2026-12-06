@@ -73,6 +73,7 @@ describe('session event union (#351)', () => {
           options: ['allow_once', 'allow_session', 'deny'],
           decision: 'allow_once',
           decidedBy: 'alice',
+          decidedByName: 'Alice',
           description: 'write a file',
         },
       }),
@@ -93,6 +94,14 @@ describe('session event union (#351)', () => {
       expect(isSessionEvent(sample)).toBe(true);
     }
     expect(new Set(samples.map((sample) => sample.type)).size).toBe(7);
+  });
+
+  it('a decided permission without decidedByName still validates (events stored before the fix)', () => {
+    const stored = event({
+      type: 'permission',
+      payload: { requestId: 'r1', state: 'decided', decision: 'deny', decidedBy: 'alice-sub' },
+    });
+    expect(checkSessionEvent(stored).ok).toBe(true);
   });
 
   it('accepts a payload of exactly the bound and rejects one byte more', () => {
@@ -142,6 +151,8 @@ describe('session frames and commands (#351)', () => {
       { type: 'event', event: draft() },
       { type: 'ack', sessionId: 's1', upTo: 3, hostEventId: 'host-3' },
       { type: 'ack', sessionId: 's1', upTo: 0, hostEventId: '' },
+      { type: 'revoked', sessionId: 's1', reason: 'session_deleted' },
+      { type: 'revoked', sessionId: 's1', reason: 'session_not_found' },
       {
         type: 'command',
         id: '00000000-0000-4000-8000-000000000001',
@@ -160,6 +171,10 @@ describe('session frames and commands (#351)', () => {
       false,
     );
     expect(isSessionFrame({ type: 'event', event: { ...draft(), type: 'mystery' } })).toBe(false);
+    expect(isSessionFrame({ type: 'revoked', sessionId: 's1', reason: 'owner' })).toBe(false);
+    expect(isSessionFrame({ type: 'revoked', sessionId: '', reason: 'session_deleted' })).toBe(
+      false,
+    );
     expect(isSessionFrame({ type: 'mystery' })).toBe(false);
     expect(isSessionFrame(null)).toBe(false);
   });

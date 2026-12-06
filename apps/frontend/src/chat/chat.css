@@ -1,0 +1,78 @@
+/* #359 — chat geometry. PF height utilities carry no paired min-height and
+ * no scroll-pane composite, so the conversation pane needs its own class
+ * (the AgentPage.css .aj-agent-terminal-pane precedent). No colors, no
+ * tokens. */
+/* #362 — the session sidebar beside the conversation. The row wraps on a
+ * narrow pane (no drawer; the spec does not require one). */
+.aj-chat-layout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pf-t--global--spacer--md);
+}
+.aj-chat-main {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+.aj-session-nav {
+  flex: 0 1 16rem;
+  min-width: 12rem;
+}
+.aj-session-nav .pf-v6-c-button {
+  width: 100%;
+  text-align: start;
+}
+.aj-session-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--pf-t--global--spacer--xs);
+}
+/* #362 — each row is the title button plus a Delete action. The nav's
+ * full-width button rule applies to the title; the Delete keeps its own
+ * intrinsic width. */
+.aj-session-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--pf-t--global--spacer--xs);
+}
+.aj-session-row .aj-session-link {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.aj-session-row .aj-session-delete {
+  flex: 0 0 auto;
+  width: auto;
+  white-space: nowrap;
+}
+.aj-session-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.aj-session-activity {
+  display: block;
+  font-size: smaller;
+}
+.aj-chat {
+  display: flex;
+  flex-direction: column;
+  height: 70vh;
+  min-height: 24rem;
+}
+.aj-chat-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+.aj-chat-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.aj-chat-user-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

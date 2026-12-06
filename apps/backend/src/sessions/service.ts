@@ -28,8 +28,17 @@ import {
   agentError,
   INVALID_BODY,
 } from '../agents/access.js';
-import type { AppendSessionEventResult } from '../db/stores/session-event-store.js';
-import type { EnqueueOutboxInput, OutboxRow } from '../db/stores/session-outbox-store.js';
+import {
+  type AppendSessionEventResult,
+  type AppendSessionOptions,
+  type SessionAppendEffects,
+  SessionEndedError,
+  SessionNotFoundError,
+} from '../db/stores/session-event-store.js';
+import type {
+  EnqueueOutboxForActiveSessionResult,
+  EnqueueOutboxInput,
+} from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { SessionBus } from './bus.js';
 import type { ChannelRegistry } from './registry.js';
@@ -37,6 +46,16 @@ import type { ChannelRegistry } from './registry.js';
 /** Console session ids are UUIDs; a malformed one is normalized to
  *  `session_not_found` before any store call (Postgres would cast-fail). */
 const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** #362 — validates a session id and returns its stored canonical form. The
+ *  pattern is case-insensitive (a valid upper-case spelling must still work)
+ *  while PostgreSQL accepts upper-case UUID input and returns the lower-case
+ *  standard form; SSE registrations, bus keys, revocation frames and audit
+ *  lines all use that form. `undefined` keeps the family's one 404. */
+export function canonicalSessionId(raw: string): string | undefined {
+  return SESSION_ID_PATTERN.test(raw) ? raw.toLowerCase() : undefined;
+}
+
 /** `POST /api/agents/:id/sessions` title bound (characters, not bytes). */
 export const SESSION_TITLE_MAX_LENGTH = 200;
 
@@ -124,13 +143,31 @@ export function parseAfterValue(raw: unknown): SessionResult<number> {
   return { ok: true, value };
 }
 
+/** #362 — the stored title is one line, ≤ SESSION_TITLE_MAX_LENGTH code
+ *  points (`String.slice` could split a surrogate pair and store U+FFFD).
+ *  A whitespace-only message yields no title; the full text stays only in
+ *  the event payload. */
+export function sessionTitleFromMessage(text: string): string | undefined {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized === '') return undefined;
+  return Array.from(normalized).slice(0, SESSION_TITLE_MAX_LENGTH).join('');
+}
+
 /** The wire projection of a session row: exactly the contract's
- *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker). */
-export function toSessionSummary(row: SessionRow): SessionSummary {
+ *  `SessionSummary` fields (no `harnessSessionId`, no content-deleted marker).
+ *  `redactTitle` blanks the title at the list boundary for the callers this
+ *  family restricts to `admin_metadata_only` (#362, D1): the stored title is
+ *  content-derived metadata, so a non-owner administrator sees `''`. The
+ *  create route keeps the plain projection (admins are refused before it)
+ *  and owner/shared callers keep the stored value. */
+export function toSessionSummary(
+  row: SessionRow,
+  options?: { redactTitle?: boolean },
+): SessionSummary {
   return {
     id: row.id,
     agentId: row.agentId,
-    title: row.title,
+    title: options?.redactTitle === true ? '' : row.title,
     state: row.state,
     createdBy: row.createdBy,
     createdAt: row.createdAt,
@@ -151,9 +188,19 @@ export interface SessionApiStores {
   appendEvent(
     draft: SessionEventDraft,
     outbox: EnqueueOutboxInput,
+    effects?: SessionAppendEffects,
+    options?: AppendSessionOptions,
   ): Promise<AppendSessionEventResult>;
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
-  enqueueOutbox(input: EnqueueOutboxInput): Promise<OutboxRow>;
+  /** #362 — the cancel path's guarded write: the session state re-check and
+   *  the insert share one transaction under the session row lock, so an
+   *  expiry/owner delete that commits first answers ended/not_found and
+   *  never leaves a queued command behind. */
+  enqueueOutboxForActiveSession(
+    input: EnqueueOutboxInput,
+  ): Promise<EnqueueOutboxForActiveSessionResult>;
+  /** Owner delete (#362): true when the agent-scoped row was deleted. */
+  remove(agentId: string, sessionId: string): Promise<boolean>;
 }
 
 export interface SessionService {
@@ -181,6 +228,11 @@ export interface SessionService {
     sessionId: string;
     createdBy: string;
   }): Promise<SessionResult<{ sessionId: string }>>;
+  /** Owner delete (#362, D1): removes the row and its cascaded content. */
+  delete(input: {
+    agentId: string;
+    sessionId: string;
+  }): Promise<SessionResult<{ sessionId: string }>>;
 }
 
 export function createSessionService(deps: {
@@ -207,9 +259,17 @@ export function createSessionService(deps: {
     }
   }
 
-  async function loadSession(agentId: string, sessionId: string): Promise<SessionRow | undefined> {
-    if (!SESSION_ID_PATTERN.test(sessionId)) return undefined;
-    return stores.get(agentId, sessionId);
+  /** The stored row plus the canonical spelling of the id (the row's own id
+   *  in production; the validated lower-case form keeps the memory doubles
+   *  and every later write on the same key). */
+  async function loadSession(
+    agentId: string,
+    sessionId: string,
+  ): Promise<{ row: SessionRow; sessionId: string } | undefined> {
+    const canonical = canonicalSessionId(sessionId);
+    if (canonical === undefined) return undefined;
+    const row = await stores.get(agentId, canonical);
+    return row === undefined ? undefined : { row, sessionId: canonical };
   }
 
   async function requireRunning(
@@ -256,25 +316,26 @@ export function createSessionService(deps: {
     },
 
     async get(agentId, sessionId) {
-      return loadSession(agentId, sessionId);
+      return (await loadSession(agentId, sessionId))?.row;
     },
 
     async events(input) {
-      const session = await loadSession(input.agentId, input.sessionId);
-      if (session === undefined) {
+      const found = await loadSession(input.agentId, input.sessionId);
+      if (found === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
       // History stays readable on an ended session: no status read here.
-      const events = await stores.listEvents(input.sessionId, input.after, input.limit);
+      const events = await stores.listEvents(found.sessionId, input.after, input.limit);
       const nextSeq = events.at(-1)?.seq ?? input.after ?? 0;
       return { ok: true, value: { events, nextSeq } };
     },
 
     async message(input) {
-      const session = await loadSession(input.agent.id, input.sessionId);
-      if (session === undefined) {
+      const found = await loadSession(input.agent.id, input.sessionId);
+      if (found === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
+      const { row: session, sessionId } = found;
       if (session.state !== 'active') {
         return failure(409, SESSION_ENDED);
       }
@@ -283,7 +344,7 @@ export function createSessionService(deps: {
         return failure(running.status, running.body);
       }
       const draft: SessionEventDraft = {
-        sessionId: input.sessionId,
+        sessionId,
         hostEventId: `console:${randomUUID()}`,
         type: 'message',
         at: new Date().toISOString(),
@@ -297,11 +358,11 @@ export function createSessionService(deps: {
       const outbox = {
         id: randomUUID(),
         agentId: input.agent.id,
-        sessionId: input.sessionId,
+        sessionId,
         kind: 'prompt',
         payload: {
           kind: 'prompt',
-          sessionId: input.sessionId,
+          sessionId,
           text: input.text,
           ...(session.harnessSessionId !== null
             ? { harnessSessionId: session.harnessSessionId }
@@ -310,11 +371,36 @@ export function createSessionService(deps: {
         createdBy: input.author.sub,
       } satisfies EnqueueOutboxInput;
       // One transaction: the user event and the prompt command commit
-      // together, so a crash between them cannot lose the prompt.
-      const appended = await stores.appendEvent(draft, outbox);
+      // together, so a crash between them cannot lose the prompt. #362 — an
+      // untitled session takes its title from this first message in the same
+      // transaction; a supplied title is never overwritten.
+      const sessionTitle = session.title === '' ? sessionTitleFromMessage(input.text) : undefined;
+      let appended: AppendSessionEventResult;
+      try {
+        // `requireActive`: re-check the state under the append's row lock, so
+        // an expiry tick that committed between the read above and here
+        // answers session_ended instead of stranding an event on deleted
+        // content (the `state` check above stays the common-path fast no).
+        appended = await stores.appendEvent(
+          draft,
+          outbox,
+          sessionTitle === undefined ? undefined : { sessionTitle },
+          { requireActive: true },
+        );
+      } catch (err) {
+        if (err instanceof SessionEndedError) {
+          return failure(409, SESSION_ENDED);
+        }
+        // #362 — the owner deleted the row between the read above and the
+        // append's row lock: the family's one 404, never a sanitized 500.
+        if (err instanceof SessionNotFoundError) {
+          return failure(404, SESSION_NOT_FOUND);
+        }
+        throw err;
+      }
       if (!appended.duplicate) {
         // Before the 202 reaches the caller, so a live stream sees it first.
-        bus.publish(input.sessionId, { ...draft, seq: appended.seq } as SessionEvent);
+        bus.publish(sessionId, { ...draft, seq: appended.seq } as SessionEvent);
         flushCommand(input.agent.id, outbox);
       }
       return {
@@ -324,10 +410,11 @@ export function createSessionService(deps: {
     },
 
     async cancel(input) {
-      const session = await loadSession(input.agent.id, input.sessionId);
-      if (session === undefined) {
+      const found = await loadSession(input.agent.id, input.sessionId);
+      if (found === undefined) {
         return failure(404, SESSION_NOT_FOUND);
       }
+      const { row: session, sessionId } = found;
       if (session.state !== 'active') {
         return failure(409, SESSION_ENDED);
       }
@@ -340,14 +427,44 @@ export function createSessionService(deps: {
       const outbox = {
         id: randomUUID(),
         agentId: input.agent.id,
-        sessionId: input.sessionId,
+        sessionId,
         kind: 'cancel',
-        payload: { kind: 'cancel', sessionId: input.sessionId },
+        payload: { kind: 'cancel', sessionId },
         createdBy: input.createdBy,
       } satisfies EnqueueOutboxInput;
-      const row = await stores.enqueueOutbox(outbox);
-      flushCommand(input.agent.id, row);
-      return { ok: true, value: { sessionId: input.sessionId } };
+      // #362 — the state above is the fast path only: an expiry tick or the
+      // owner's DELETE can commit while the status read is in flight. The
+      // guarded write re-checks `state`/`content_deleted_at` under the
+      // session row lock and inserts in the same transaction, so the cancel
+      // can neither recreate a queued command after expiry nor 500 on the
+      // outbox FK after a delete: it answers the family's 409/404 and writes
+      // nothing.
+      const queued = await stores.enqueueOutboxForActiveSession(outbox);
+      if (!queued.ok) {
+        return queued.reason === 'not_found'
+          ? failure(404, SESSION_NOT_FOUND)
+          : failure(409, SESSION_ENDED);
+      }
+      flushCommand(input.agent.id, queued.row);
+      return { ok: true, value: { sessionId } };
+    },
+
+    async delete(input) {
+      // A malformed id is normalized to the family's one 404 before SQL
+      // (PostgreSQL would cast-fail); the row write is agent-scoped, so even
+      // a race with an ownership change cannot cross agents. The canonical
+      // spelling is what the caller must then revoke and audit. Deliberately
+      // unconditional: the owner may delete any of the agent's sessions at
+      // any time, including one whose content retention already deleted.
+      const sessionId = canonicalSessionId(input.sessionId);
+      if (sessionId === undefined) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      const removed = await stores.remove(input.agentId, sessionId);
+      if (!removed) {
+        return failure(404, SESSION_NOT_FOUND);
+      }
+      return { ok: true, value: { sessionId } };
     },
   };
 }

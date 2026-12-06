@@ -64,9 +64,11 @@ describe('App', () => {
   it('authenticated at / lands on Agents with the empty state and footer', async () => {
     stubApi(authenticatedApi());
     renderWithProviders(<App />);
-    expect(
-      await screen.findByRole('heading', { name: 'agents-jukebox', level: 1 }),
-    ).toBeInTheDocument();
+    await screen.findByRole('heading', { name: 'agents-jukebox', level: 1 });
+    // Fresh query, same tick as the assertion: the polling store re-renders
+    // this page, so a node returned by findByRole can be detached before a
+    // later assertion runs.
+    expect(screen.getByRole('heading', { name: 'agents-jukebox', level: 1 })).toBeInTheDocument();
     expect(await screen.findByText('No agents yet')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create agent' })).toBeEnabled();
     expect(screen.getByText(`Version ${__APP_VERSION__}`)).toBeInTheDocument();

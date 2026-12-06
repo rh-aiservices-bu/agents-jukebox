@@ -5,7 +5,8 @@
 // HOST-OWNED process memory keyed by harness session + tool kind — it
 // re-asks after the host restarts and is never surfaced as "always allow".
 //
-// Invariant 9: this module carries ids, option names, seqs and counts only.
+// Invariant 9: this module carries ids, option names, seqs, counts and the
+// decider's display name only.
 // The request's description (what the harness asked to do) stays in the
 // `requested` event payload — the decision route and the sweeper never read
 // it, and no log line or audit field here may carry it.
@@ -31,7 +32,7 @@ import {
 } from '../db/stores/session-permission-store.js';
 import type { SessionBus } from './bus.js';
 import type { ChannelRegistry } from './registry.js';
-import type { SessionResult } from './service.js';
+import { canonicalSessionId, type SessionResult } from './service.js';
 
 // The decision body/path errors. One body per meaning, so an unknown option,
 // a malformed body and an option the harness never offered all read the same.
@@ -73,6 +74,7 @@ export interface PermissionDecisionService {
     requestId: string;
     option: PermissionOption;
     decidedBy: string;
+    decidedByName: string;
   }): Promise<SessionResult<PermissionDecisionValue>>;
 }
 
@@ -175,8 +177,15 @@ export function createPermissionDecision(deps: {
   const { stores, bus, channels, log } = deps;
   return {
     async decide(input) {
+      // #362 — the route canonicalizes too; the service keeps the store
+      // writes, the event and the bus key on the stored spelling whatever
+      // caller it gets. A malformed id names no request.
+      const sessionId = canonicalSessionId(input.sessionId);
+      if (sessionId === undefined) {
+        return failure(404, PERMISSION_REQUEST_NOT_FOUND);
+      }
       const draft: SessionEventDraft = {
-        sessionId: input.sessionId,
+        sessionId,
         hostEventId: `console:${randomUUID()}`,
         type: 'permission',
         at: new Date().toISOString(),
@@ -185,17 +194,18 @@ export function createPermissionDecision(deps: {
           state: 'decided',
           decision: input.option,
           decidedBy: input.decidedBy,
+          decidedByName: input.decidedByName,
         },
       };
       const commandId = randomUUID();
       const payload: SessionCommand = {
         kind: 'permission_decision',
-        sessionId: input.sessionId,
+        sessionId,
         requestId: input.requestId,
         decision: input.option,
       };
       const result = await stores.decide({
-        sessionId: input.sessionId,
+        sessionId,
         requestId: input.requestId,
         option: input.option,
         decidedBy: input.decidedBy,
@@ -203,7 +213,7 @@ export function createPermissionDecision(deps: {
         outbox: {
           id: commandId,
           agentId: input.agentId,
-          sessionId: input.sessionId,
+          sessionId,
           kind: 'permission_decision',
           payload,
           createdBy: input.decidedBy,
@@ -220,7 +230,7 @@ export function createPermissionDecision(deps: {
           const event = { ...draft, seq: result.seq } as SessionEvent;
           // Before the 200 reaches the caller, so a live stream sees the
           // decision first (the #355 message order).
-          bus.publish(input.sessionId, event);
+          bus.publish(sessionId, event);
           flushCommand(channels, log, input.agentId, { id: commandId, payload });
           return {
             ok: true,

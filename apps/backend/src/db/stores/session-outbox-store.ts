@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { SessionCommand, SessionCommandKind } from '@agents-jukebox/shared';
 
-import type { Queryable } from '../connection.js';
+import type { Queryable, TransactionalDb } from '../connection.js';
 
 export interface OutboxRow {
   id: string;
@@ -78,6 +78,57 @@ export async function enqueueOutbox(db: Queryable, input: EnqueueOutboxInput): P
     throw new Error('enqueueOutbox: no row returned');
   }
   return toOutbox(row);
+}
+
+export type EnqueueOutboxForActiveSessionResult =
+  | { ok: true; row: OutboxRow }
+  | { ok: false; reason: 'not_found' | 'ended' };
+
+/** #362 — the guarded command write (the cancel path): re-read the session's
+ *  state under its row lock and insert the outbox row in the same
+ *  transaction. Retention's `UPDATE` and the owner's `DELETE` take that same
+ *  lock, so a cancel that loses the race answers `ended`/`not_found` and
+ *  leaves no queued command behind. The unguarded insert could otherwise
+ *  recreate a row after expiry (the retained parent still satisfies the FK)
+ *  or turn an owner delete into a 500 (the FK rejects the insert). */
+export async function enqueueOutboxForActiveSession(
+  db: TransactionalDb,
+  input: EnqueueOutboxInput,
+): Promise<EnqueueOutboxForActiveSessionResult> {
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      const current = await client.query<{ state: string; content_deleted_at: Date | null }>(
+        'SELECT state, content_deleted_at FROM sessions WHERE id = $1 AND agent_id = $2 FOR UPDATE',
+        [input.sessionId, input.agentId],
+      );
+      const row = current.rows[0];
+      if (row === undefined) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'not_found' };
+      }
+      // The message ladder's order: every non-active arm is the family's one
+      // 409 `session_ended`, never a separate content-deleted body.
+      if (row.state !== 'active' || row.content_deleted_at !== null) {
+        await client.query('ROLLBACK');
+        return { ok: false, reason: 'ended' };
+      }
+      const inserted = await enqueueOutbox(client, input);
+      await client.query('COMMIT');
+      return { ok: true, row: inserted };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
 }
 
 /** Oldest first; the channel replays this list after every `hello`. */
