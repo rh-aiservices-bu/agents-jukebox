@@ -214,4 +214,28 @@ expect_rejected "maasProxy.port below 1" port '([^0-9]|^)1([^0-9]|$)' \
 expect_rejected "maasProxy.host not a bare hostname" host 'pattern' \
   "the hostname pattern" --set-string maasProxy.host=bad_host
 
+# 20-24. #366 — offering image registries. The chart ships the explicit
+#        shipped default (the rendered env is auditable), an operator mirror
+#        renders, an explicit [] renders the lockdown, an explicit null omits
+#        the env (the backend applies its compiled default), and a tag-shaped
+#        entry is rejected by the values schema before render.
+if expect_renders "offerings.approvedRegistries (shipped default)"; then
+  expect_env "offerings.approvedRegistries (shipped default)" OFFERING_APPROVED_REGISTRIES \
+    '[\quay.io/rh-aiservices-bu/agents-jukebox-images\]'
+fi
+if expect_renders "an approvedRegistries mirror" \
+  --set-json 'offerings.approvedRegistries=["quay.io/mirror"]'; then
+  expect_env "an approvedRegistries mirror" OFFERING_APPROVED_REGISTRIES '[\quay.io/mirror\]'
+fi
+if expect_renders "approvedRegistries: [] (lockdown)" \
+  --set-json 'offerings.approvedRegistries=[]'; then
+  expect_env "approvedRegistries: [] (lockdown)" OFFERING_APPROVED_REGISTRIES '[]'
+fi
+if expect_renders "approvedRegistries: null (backend default)" \
+  --set offerings.approvedRegistries=null; then
+  expect_env_absent "approvedRegistries: null (backend default)" OFFERING_APPROVED_REGISTRIES
+fi
+expect_rejected "an approved registry with a tag" approvedRegistries 'pattern' \
+  "the registry pattern" --set-json 'offerings.approvedRegistries=["quay.io/repo:latest"]'
+
 exit "$fail"

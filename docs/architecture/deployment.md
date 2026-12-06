@@ -423,15 +423,20 @@ Requirements and consequences:
 
 ## Exposed app services (#113)
 
-A harness whose catalog row carries both `exposedPort` and `serviceName`
-gets that port exposed through the gateway (`ExposeService`, `STRIP`
-authorization) at create/recreate (inline `serviceExposures`, re-adopted on
-start) and served to the browser under the **console origin** at
+A harness whose catalog row carries both `exposedPort` and `serviceName` —
+or an offering agent whose recorded interface declares `web` (the recorded
+pair wins, #366) — gets that port exposed through the gateway
+(`ExposeService`, `STRIP` authorization) at create/recreate (inline
+`serviceExposures`, re-adopted on start) and served to the browser under the
+**console origin** at
 `/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
 agent authorization matrix (owner / shared / admin; a stranger gets the
-indistinguishable 404). The admin sets the pair in the harness catalog; the
-backend rejects a pair that is only half set, and a `serviceName` must be an
-RFC 1123 label (it becomes part of the service hostname).
+indistinguishable 404). For an agent created the old way the admin sets the
+pair in the harness catalog; the backend rejects a pair that is only half set,
+and a `serviceName` must be an RFC 1123 label (it becomes part of the service
+hostname). An offering agent's recorded interface list is authoritative: one
+without `web` (chat/terminal only) declares NO exposure and never inherits the
+catalog row's pair.
 
 Gateway requirements and facts:
 
@@ -559,7 +564,7 @@ breach node etiquette (see S9 §1).
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
-| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed. A running or kept volume keeps the size it was created with. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed — except that an agent created from an offering uses its recorded release's `volumeSize` first (#366), on both the create and the start-time re-provision. A running or kept volume keeps the size it was created with. |
 | `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
@@ -669,6 +674,74 @@ cutoff is re-checked inside that transaction (a message accepted after the
 candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
+
+### Offerings (#365, M25)
+
+The console validates every Record Store offering definition itself, whether
+the caller supplies the document or a reference to an approved repository at
+a pinned commit. The approved repositories and the discovery location are
+platform configuration; **nothing in a request can add a repository, change
+the fetch host or name a credential**. The contract is v0.2
+(`record-store/v1alpha2`); the four schemas are vendored at commit
+`df1085a36595f14b98504a726b39d13dceebbc75` (see
+`apps/backend/src/offerings/schemas/README.md` for provenance and the
+rule-to-refusal checklist).
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `offerings.sources` | `OFFERING_SOURCES` | `[]` | Approved source repositories as JSON `[{"repository":"https://github.com/<owner>/<repo>","tokenPath":"/mounted/file"}]`; `tokenPath` is optional. Only `https://github.com/<owner>/<repo>` is accepted; the backend canonicalises it (lower-case host/path, no `.git`, slash, port, query, credentials) and refuses any other host at boot. An empty list means every reference answers `source_not_approved`; a directly supplied document still validates. |
+| `offerings.approvedRegistries` | `OFFERING_APPROVED_REGISTRIES` | `["quay.io/rh-aiservices-bu/agents-jukebox-images"]` | #366 — the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (the image starts with `<prefix>/`). Entries are trimmed, lower-cased and must be a bare prefix (no tag); an invalid shape or a duplicate fails at boot. Three states: a list is the allow-list; omitting the key (or `null`) renders no env and the backend applies the compiled default, that same shipped registry; an explicit `[]` is a deliberate lockdown (every offering image refused `offering_unsupported`), never a fallback to the default. The digest pin is invariant 5's supply-chain guarantee; the list is the operator's registry choice (a mirror is legitimate). |
+| `offerings.discovery.repository` / `.path` | `OFFERING_DISCOVERY` | unset | The trusted discovery location (repository + repository-relative catalogue path), published as configuration. M25 reads no catalogue (owner decision 2026-12-03); both keys must be set for the env entry to render. |
+| `offerings.sourceToken.secretName` / `.secretKey` / `.mountPath` | `OFFERING_SOURCE_TOKEN_PATH` | unset | The optional private-source token. An existing Secret in the release namespace is mounted read-only at `mountPath`, and the backend env carries the **file PATH only** (the `console.auth.clientSecret` pattern; invariant 3). The token is read per fetch, registered with the credential log scrubber for the request's lifetime and never logged. A source entry's own `tokenPath` overrides the deployment-wide path. |
+| `offerings.fetchTimeoutMs` | `OFFERING_FETCH_TIMEOUT_MS` | `10000` | Wall-clock bound of one fetch; a timeout is `offering_source_unavailable` (retryable). Accepted 1000-120000; the backend fails loud outside it. |
+| `offerings.maxDocumentBytes` | `OFFERING_MAX_DOCUMENT_BYTES` | `262144` | Size cap applied before parsing a supplied document and to a fetched response (streamed and declared `content-length`). A larger document is `offering_invalid` with rule `document_too_large`. Accepted 1024-4194304 (the `kube/request.ts` 4 MiB ceiling); the backend fails loud outside it. |
+| `offerings.cacheEntries` | `OFFERING_CACHE_ENTRIES` | `64` | Bound of the in-memory cache keyed by repository, commit and path. A pinned commit is immutable, so entries never expire; the least recently used is evicted past the bound. Accepted 1-1024. |
+| `offerings.cacheMaxBytes` | `OFFERING_CACHE_MAX_BYTES` | `8388608` (8 MiB) | The total retained document bytes — the cache's real memory bound; the coldest entries are evicted when either this or `cacheEntries` is exceeded, and a single document larger than the budget is served but never retained. Accepted 65536-67108864; the backend fails loud outside it. |
+
+**Recorded release and pinned runtime (#366).** An agent created from an
+offering records that release on its row (`025-agent-offering.sql`): the
+offering id and version, the verified (`{repository, revision, path}`) or
+unverified (`{source: "unverified", sha256}`) source, the exact image pin,
+CPU/memory and the volume size, the interface declaration, the declared
+policy baseline and the skill revisions. Every start and recreate creates
+the sandbox with the recorded image and resources, so a catalog row that
+later moved on never substitutes another release; the recorded image must
+still be digest-pinned and on `offerings.approvedRegistries`, and the
+recorded baseline is re-checked against the platform composer — it may keep
+every mandatory grant, add no write path, keep
+`landlock.compatibility: hard_requirement` and carry no network policies,
+or the create is refused `offering_unsupported`. Upgrading an existing
+agent to a newer offering release is not supported in this surface (the
+contract forbids silently substituting a release). Migration `025` is
+additive: an agent created the old way carries seven NULLs and composes
+exactly as before.
+
+Fetch behaviour: one HTTPS GET to `raw.githubusercontent.com` (the fixed raw
+host mapped from an approved `github.com` repository — the caller never names
+a host), no redirects followed, a branch or tag is refused before any network
+call (`revision_pin`), a path with `..` or a leading slash is refused
+(`source_path`), and a 404 is `offering_not_found`. The configured timeout
+bounds both socket inactivity and the whole request (an `AbortController`
+deadline, so a slow-drip response cannot hold the socket), and at most four
+fetches run at once — a fifth is `offering_source_unavailable` (retryable).
+Upstream status text and response bodies never reach an error body or a log
+line. A task-input `pattern` inside a supplied document is run against its
+declared default, so the validator accepts only a backtracking-free subset
+(no alternation, lookarounds, backreferences, named/atomic groups, repeat
+bounds over 1000, or a quantified group that contains a quantifier), bounds
+the pattern's independent choice points at 16 (`?`/`*`/`+` count one,
+`{m,n}` counts n-m), caps a pattern-matched default at 256 characters (2048
+without a pattern), and caps the summed `2^choicePoints × length` matching
+work at 1,000,000 per document. Anything outside that is refused as
+`unsafe_pattern` / `input_schema_default` before compiling or matching — the
+contract examples' `^https://` passes.
+
+**Console egress (decision 2026-12-06).** M25 adds **no** console egress
+restriction and no NetworkPolicy: the console pod carries none on the dev
+cluster, and an offering fetch from an approved source works without one. An
+operator who restricts console egress must allow the approved source hosts —
+today, `raw.githubusercontent.com` — or every reference answers
+`offering_source_unavailable`.
 
 ### Session channel bound (#353)
 
@@ -1038,8 +1111,9 @@ is a fixed dev-install constant, not a params/env knob.
 
 ### 4. Realm — `realm`
 
-`install.sh realm` reconciles the Keycloak realm, all three clients, their
-mappers, the two groups and the optional test user against
+`install.sh realm` reconciles the Keycloak realm, the client scopes, all
+five clients, their mappers, the two groups and the optional test user
+against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
 `partialImport`, which regenerates client UUIDs and secrets on every
@@ -1628,7 +1702,8 @@ colliding attachment reaches the same runtime 502.
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
-harness catalog and the shared-env ConfigMap, at the moment the sandbox
+harness catalog — or, for an agent created from an offering, its recorded
+release (#366) — and the shared-env ConfigMap, at the moment the sandbox
 is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
 from a baked template. The catalog rows are seeded INSERT-ONLY at boot
 (never clobbering an admin edit), so a release that bumps
@@ -1638,7 +1713,9 @@ delete the row and restart to re-seed); the pod log warns once per
 divergent key at boot. A harness-catalog image pin bump therefore needs
 the admin PUT above (a rollout alone does not apply it — the insert-only
 seed never updates an existing row), and it only affects *new* or
-*recreated* sandboxes. A shared-env change (the optional MaaS inference
+*recreated* sandboxes of agents created the old way: an agent created from
+an offering composes its recorded release (#366), so a catalog pin bump
+never moves it. A shared-env change (the optional MaaS inference
 keys `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` — #70 — and
 `JUKEBOX_ANTHROPIC_BASE_URL` — #230; `overview.md` § Inference wiring;
 filled in by dev-install's `cluster.sh step_console` from
@@ -1703,6 +1780,8 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
 | `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
 | `console.auth.mountPath` | Where the console mounts the auth Secret(s), default `/etc/agents-jukebox-auth` |
+| `console.auth.delegatedAudience` | `AUTH_DELEGATED_AUDIENCE` (#364): the ONE audience a delegated bearer token must carry, e.g. `agents-jukebox-api`. Empty = the bearer path is off. Must be set together with `delegatedClients`: the chart fails the render on a lone key and the backend refuses to start |
+| `console.auth.delegatedClients` | `AUTH_DELEGATED_CLIENTS` (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf, e.g. `record-store-artie`. Empty = off; each approved client is a deliberate configuration change (`keycloak-configuration.md` § Delegated API clients) |
 | `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
 
 **Public vs confidential client.** Public is the default: no Secret,

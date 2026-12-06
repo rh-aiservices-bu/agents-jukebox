@@ -1,0 +1,567 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:record-store:agent",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "record-store/v1alpha2"
+    },
+    "kind": {
+      "const": "AgentOffering"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "maintainerTeam": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        }
+      },
+      "required": ["id", "name", "role", "maintainerTeam"]
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+        }
+      },
+      "required": ["version"]
+    },
+    "selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "goodFitExamples": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "notSuitableFor": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "clarifyingQuestions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        }
+      },
+      "required": ["capabilities", "goodFitExamples", "notSuitableFor", "clarifyingQuestions"]
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "harness": {
+          "enum": ["ccbox", "ocbox", "qcbox", "cxbox", "ompbox", "hmbox"]
+        },
+        "image": {
+          "type": "string",
+          "pattern": "^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+:[a-z0-9._-]+@sha256:[0-9a-f]{64}$"
+        },
+        "cpu": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*m?$"
+        },
+        "memory": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+        },
+        "volumeSize": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$"
+        },
+        "interface": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Interfaces the offering exposes. Exactly one is primary; Jukebox opens it by default.",
+          "properties": {
+            "primary": {
+              "enum": ["chat", "terminal", "web"]
+            },
+            "supported": {
+              "type": "array",
+              "items": {
+                "enum": ["chat", "terminal", "web"]
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            },
+            "web": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "The service a web interface exposes through Jukebox's proxied-app surface.",
+              "properties": {
+                "serviceName": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,17}[a-z0-9])?$"
+                },
+                "port": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              },
+              "required": ["serviceName", "port"]
+            }
+          },
+          "required": ["primary", "supported"],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "supported": {
+                    "contains": {
+                      "const": "web"
+                    }
+                  }
+                }
+              },
+              "then": {
+                "required": ["web"]
+              },
+              "else": {
+                "not": {
+                  "required": ["web"]
+                }
+              }
+            }
+          ]
+        }
+      },
+      "required": ["harness", "image", "cpu", "memory", "volumeSize", "interface"]
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "containerfile": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+        },
+        "softwareManifest": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+        }
+      },
+      "required": ["containerfile", "softwareManifest"]
+    },
+    "contents": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "instructions": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,62}$"
+              },
+              "version": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+              },
+              "source": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "repository": {
+                    "type": "string",
+                    "format": "uri",
+                    "pattern": "^https://[^/?#@\\s]+/[^?#\\s]+$"
+                  },
+                  "revision": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  "directory": {
+                    "type": "string",
+                    "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+                  }
+                },
+                "required": ["repository", "revision", "directory"]
+              }
+            },
+            "required": ["id", "version", "source"]
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        }
+      },
+      "required": ["instructions", "skills"]
+    },
+    "configuration": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inputSchema": {
+          "type": "object",
+          "required": ["type", "additionalProperties", "properties", "required"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "object"
+            },
+            "additionalProperties": {
+              "const": false
+            },
+            "properties": {
+              "type": "object",
+              "propertyNames": {
+                "pattern": "^[a-z][A-Za-z0-9]*$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "enum": ["string", "array"]
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "format": {
+                    "enum": ["uri"]
+                  },
+                  "pattern": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minLength": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "enum": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "minItems": 1,
+                    "uniqueItems": true
+                  },
+                  "default": {
+                    "type": ["string", "array"]
+                  },
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": {
+                        "const": "string"
+                      },
+                      "format": {
+                        "enum": ["uri"]
+                      },
+                      "pattern": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": ["type"]
+                  },
+                  "uniqueItems": {
+                    "type": "boolean"
+                  }
+                },
+                "required": ["type"],
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "type": {
+                          "const": "array"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": ["items"]
+                    },
+                    "else": {
+                      "not": {
+                        "required": ["items"]
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "required": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            }
+          }
+        },
+        "connections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,62}$"
+              },
+              "kind": {
+                "enum": ["model", "tool"]
+              },
+              "source": {
+                "enum": ["organization", "user"]
+              },
+              "bindingRef": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,62}$"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": ["id", "kind", "source", "required", "description"],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "source": {
+                      "const": "organization"
+                    }
+                  }
+                },
+                "then": {
+                  "required": ["bindingRef"]
+                },
+                "else": {
+                  "not": {
+                    "required": ["bindingRef"]
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "model"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "source": {
+                      "const": "organization"
+                    },
+                    "required": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "contains": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "model"
+              }
+            },
+            "required": ["kind"]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        "defaults": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowedHosts": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^(?![0-9.]+$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+              },
+              "minItems": 0,
+              "uniqueItems": true,
+              "maxItems": 100
+            }
+          },
+          "required": ["allowedHosts"]
+        },
+        "allowAdditionalHostRequests": {
+          "type": "boolean"
+        }
+      },
+      "required": ["inputSchema", "connections", "defaults", "allowAdditionalHostRequests"]
+    },
+    "behavior": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        }
+      },
+      "required": ["constraints"]
+    },
+    "openshell": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "policy": {
+          "$ref": "#/$defs/openshellPolicy"
+        }
+      },
+      "required": ["policy"]
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "metadata",
+    "release",
+    "selection",
+    "runtime",
+    "openshell",
+    "build",
+    "contents",
+    "configuration",
+    "behavior"
+  ],
+  "$defs": {
+    "openshellPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "filesystem": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "readOnly": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^/"
+                  },
+                  {
+                    "not": {
+                      "pattern": "(^|/)\\.\\.(/|$)"
+                    }
+                  }
+                ]
+              },
+              "maxItems": 256,
+              "uniqueItems": true
+            },
+            "readWrite": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "allOf": [
+                  {
+                    "pattern": "^/"
+                  },
+                  {
+                    "not": {
+                      "pattern": "(^|/)\\.\\.(/|$)"
+                    }
+                  }
+                ],
+                "not": {
+                  "const": "/"
+                }
+              },
+              "maxItems": 256,
+              "uniqueItems": true
+            }
+          },
+          "required": ["readOnly", "readWrite"]
+        },
+        "landlock": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "compatibility": {
+              "const": "hard_requirement"
+            }
+          },
+          "required": ["compatibility"]
+        },
+        "networkPolicies": {
+          "type": "object",
+          "maxProperties": 0,
+          "additionalProperties": false,
+          "description": "Composer-owned map. Empty in the offering; Jukebox derives effective rules from approved inputs."
+        }
+      },
+      "required": ["version", "filesystem", "landlock", "networkPolicies"]
+    }
+  }
+}

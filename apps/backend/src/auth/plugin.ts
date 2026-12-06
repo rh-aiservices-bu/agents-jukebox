@@ -3,10 +3,16 @@ import fastifyJwt from '@fastify/jwt';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import fp from 'fastify-plugin';
 import type { AuthConfig } from './config.js';
-import type { OidcClient } from './oidc.js';
+import type { DelegatedClaims, OidcClient } from './oidc.js';
 import { isSameOrigin } from './origin.js';
 import { registerAuthRoutes } from './routes.js';
-import { isAdmin, SESSION_AUDIENCE, SESSION_COOKIE, SESSION_ISSUER } from './session.js';
+import {
+  isAdmin,
+  SESSION_AUDIENCE,
+  SESSION_COOKIE,
+  SESSION_ISSUER,
+  type SessionClaims,
+} from './session.js';
 import type { AuthStores } from './stores.js';
 import type { TicketStore } from './tickets.js';
 
@@ -26,6 +32,40 @@ export const PUBLIC_API_ROUTES: ReadonlySet<string> = new Set([
   '/api/auth/callback',
   '/api/auth/logout',
 ]);
+
+/** #364 — the only routes a delegated bearer caller may reach, keyed
+ *  `"METHOD <matched route pattern>"`. A reviewed code change is the only
+ *  way a route becomes delegable; #367 (25.4) adds its own
+ *  provisioning/setup entries (`POST /api/agents/from-offering`,
+ *  `GET /api/agents/:id/setup`) with its diff. Bearer callers are also never
+ *  administrators — see `isAdmin` in `session.ts`. */
+export const BEARER_API_ROUTES: Readonly<Record<string, true>> = {
+  'GET /api/agents': true,
+  'GET /api/agents/:id': true,
+  // #367 — delegated clients provision from an offering document and poll
+  // the setup status; the owner is the token's `sub` (per-owner idempotency).
+  'POST /api/agents/from-offering': true,
+  'GET /api/agents/:id/setup': true,
+  'POST /api/agents/:id/start': true,
+};
+
+/** Parses `Authorization: Bearer …`. `present` distinguishes "no bearer
+ *  scheme" (the cookie path is unchanged) from a bearer request whose token
+ *  is empty (which fails verification and answers 401). */
+function readBearerHeader(header: string | string[] | undefined): {
+  present: boolean;
+  token: string;
+} {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value !== 'string') {
+    return { present: false, token: '' };
+  }
+  const match = /^\s*Bearer(?:\s+(.*))?$/i.exec(value);
+  if (match === null) {
+    return { present: false, token: '' };
+  }
+  return { present: true, token: (match[1] ?? '').trim() };
+}
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -68,7 +108,7 @@ function isApiPath(path: string): boolean {
 }
 
 /** Best-effort percent-decode; an undecodable path is kept raw (still
- * checked against isApiPath, so it never slips through as "not API"). */
+ *  checked against isApiPath, so it never slips through as "not API"). */
 function tryDecode(path: string): string {
   try {
     return decodeURIComponent(path);
@@ -77,10 +117,29 @@ function tryDecode(path: string): string {
   }
 }
 
+/** The request target's pathname for the public/bearer equality checks.
+ *  Origin-form targets are returned verbatim (query stripped, no URL
+ *  normalization). An absolute-form target (`GET https://host/api/health
+ *  HTTP/1.1`) has its scheme and authority stripped and keeps the
+ *  origin-form path — RFC 9112 §3.2.2 — so a public route stays public
+ *  however the caller addressed it (round 3). An empty path is "/". */
+function targetPathname(rawTarget: string): string {
+  const withoutQuery = rawTarget.split('?')[0] ?? '/';
+  const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*(\/.*)?$/.exec(withoutQuery);
+  if (absolute !== null) {
+    return absolute[1] ?? '/';
+  }
+  return withoutQuery.length === 0 ? '/' : withoutQuery;
+}
+
 async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<void> {
   const { deps } = opts;
   const routeTable: Array<{ method: string; url: string }> = [];
   app.decorate('authRouteTable', routeTable);
+
+  // #364 round 2 — requests admitted by the delegated bearer path on an
+  // allow-listed unsafe route, for the preValidation owner guard below.
+  const delegatedUnsafe = new WeakSet<FastifyRequest>();
 
   app.addHook('onRoute', (route) => {
     const methods = Array.isArray(route.method) ? route.method : [route.method];
@@ -135,28 +194,45 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   });
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-    // Decide "is this an API request" fail-closed from THREE signals, any
-    // one of which is enough: the raw path, the percent-decoded path, and
-    // (authoritative — it is what will actually run) the matched route's
-    // pattern. find-my-way decodes percent-escapes and accepts absolute-
-    // form request targets (`GET http://host/api/x`) when matching, so a
-    // raw-url-only check here could see a non-"/api" path while the
+    // Two path views, each with one job:
+    //
+    // - `rawPath` is the incoming target's ORIGIN-FORM pathname: the raw
+    //   target split at "?", with an absolute-form target's scheme/authority
+    //   stripped and NO URL normalization. It is the byte-level contract for
+    //   the public-route and bearer-allow-list equality checks: the WHATWG
+    //   URL parser folds percent-encoded dot segments (`%2e%2e`) while
+    //   find-my-way matches from the target itself, so a normalized
+    //   pathname could equal a route the target's own bytes do not name
+    //   (acceptance #364 rounds 2-3). An absolute-form target keeps its
+    //   origin-form path, so a public route stays public however addressed.
+    // - `normalizedPath` is the URL-parsed pathname, used ONLY to keep the
+    //   `isApi` decision fail-closed (it resolves absolute-form targets and
+    //   folds dot segments). It is authoritative for nothing else.
+    //
+    // "Is this an API request" is decided fail-closed from any one of four
+    // signals: the raw target path, its percent-decoded form, the
+    // normalized path and (authoritative — it is what will actually run)
+    // the matched route's pattern. find-my-way decodes percent-escapes and
+    // accepts absolute-form request targets (`GET http://host/api/x`) when
+    // matching, so a raw-only check could see a non-"/api" path while the
     // handler that is about to run is a protected /api/* route
-    // (`GET /%61pi/auth/me`, `GET http://host/api/auth/me`). Matching on the
-    // raw path alone is still required for 404s, where no route (and so no
-    // routeOptions.url) exists yet.
-    let rawPath: string;
-    try {
-      rawPath = new URL(request.url, 'http://localhost').pathname;
-    } catch {
-      rawPath = request.url.split('?')[0] ?? '/';
-    }
+    // (`GET /%61pi/auth/me`, `GET http://host/api/auth/me`). The raw path
+    // is still required for 404s, where no routeOptions.url exists yet.
+    const rawTarget = request.raw.url ?? request.url;
+    const rawPath = targetPathname(rawTarget);
     const decodedPath = tryDecode(rawPath);
+    let normalizedPath: string;
+    try {
+      normalizedPath = new URL(rawTarget, 'http://localhost').pathname;
+    } catch {
+      normalizedPath = rawPath;
+    }
     const routeUrl = request.routeOptions?.url;
 
     const isApi =
       isApiPath(rawPath) ||
       isApiPath(decodedPath) ||
+      isApiPath(normalizedPath) ||
       (routeUrl !== undefined && isApiPath(routeUrl));
     if (!isApi) {
       return;
@@ -171,6 +247,87 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       PUBLIC_API_ROUTES.has(routeUrl) &&
       rawPath === routeUrl &&
       decodedPath === routeUrl;
+
+    // #364 — the delegated bearer path. On when both settings are
+    // configured; a request carrying `Authorization: Bearer …` is then a
+    // bearer request and the cookie is ignored. It has no ambient
+    // credential, so the Origin rule below never applies to it. Load-bearing
+    // order (reviewed in R4): verify first (401), then the allow-list on the
+    // SAME three-path resolution the rest of this hook uses — the matched
+    // route pattern must be keyed in `BEARER_API_ROUTES` and the raw and
+    // decoded paths must be identical, so an encoded path the router still
+    // matches (`/%61pi/agents`) or a 404 (no matched route) is refused 403.
+    // A public route keeps its public behaviour whatever the header says
+    // (round 1): the bearer branch is skipped, never a 401/403 for a header
+    // the route does not consume.
+    const bearerConfigured =
+      deps?.config.delegatedAudience !== undefined && deps.config.delegatedClients !== undefined;
+    const bearer = bearerConfigured
+      ? readBearerHeader(request.headers.authorization)
+      : { present: false, token: '' };
+    if (bearer.present && deps !== undefined && !isPublic) {
+      let claims: DelegatedClaims;
+      try {
+        claims = await deps.oidc.verifyDelegatedToken(bearer.token);
+      } catch {
+        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
+        return;
+      }
+      const delegable =
+        routeUrl !== undefined &&
+        rawPath === decodedPath &&
+        BEARER_API_ROUTES[`${request.method} ${routeUrl}`] === true;
+      if (!delegable) {
+        reply.code(403).send({
+          error: {
+            code: 'route_not_delegable',
+            message: 'this route is not available to delegated callers',
+          },
+        });
+        return;
+      }
+      if (UNSAFE_METHODS.has(request.method)) {
+        delegatedUnsafe.add(request);
+      }
+      try {
+        await deps.stores.upsertUser({
+          sub: claims.sub,
+          username: claims.username,
+          email: claims.email,
+          groups: claims.groups,
+        });
+      } catch (err) {
+        request.log.error({ err }, 'failed to upsert delegated user');
+        reply.code(500).send({ error: { code: 'internal', message: 'internal error' } });
+        return;
+      }
+      // The principal mirrors a session user, minus ambient authority: `via`
+      // marks the caller as delegated, and `isAdmin` reads it as never-admin.
+      const principal: SessionClaims & { exp: number; iat: number } = {
+        sub: claims.sub,
+        username: claims.username,
+        groups: claims.groups,
+        exp: claims.exp,
+        iat: claims.iat,
+        via: claims.client,
+      };
+      if (claims.email !== undefined) {
+        principal.email = claims.email;
+      }
+      request.user = principal;
+      // #194/#364 — one child logger per request, carrying the delegated
+      // actor and the calling client, so every handler/audit/completion line
+      // names both.
+      const child = request.log.child({
+        actor: claims.sub,
+        actorName: claims.username,
+        admin: false,
+        via: claims.client,
+      });
+      request.log = child;
+      reply.log = child;
+      return;
+    }
 
     if (!isPublic) {
       if (!deps) {
@@ -210,6 +367,33 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
           .send({ error: { code: 'origin_mismatch', message: 'origin check failed' } });
         return;
       }
+    }
+  });
+
+  // #364 round 2 — the owner-field rejection (spec: "Reject any request body
+  // that carries an owner field"). A delegated unsafe route reaches this hook
+  // with Fastify's body already parsed (body-limit-bounded; a body parser
+  // failure keeps its own 400/413/415 answer). An own top-level `owner` or
+  // `ownerSub` key answers the unified 400 `owner_not_allowed` before the
+  // handler; a non-object body (string, array, Buffer, undefined) keeps
+  // today's behaviour. Only bearer-admitted unsafe requests are marked, so
+  // cookie routes are unchanged.
+  app.addHook('preValidation', async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!delegatedUnsafe.has(request)) {
+      return;
+    }
+    const body = request.body;
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return;
+    }
+    const record = body as Record<string, unknown>;
+    if (Object.hasOwn(record, 'owner') || Object.hasOwn(record, 'ownerSub')) {
+      reply.code(400).send({
+        error: {
+          code: 'owner_not_allowed',
+          message: 'the owner is the verified token subject; a request body cannot name it',
+        },
+      });
     }
   });
 

@@ -1,8 +1,58 @@
 # Console API — agents
 
+## Authentication
+
+Every route below requires the browser session cookie described in
+[`overview.md`](overview.md#console-authentication) — except the six public
+routes listed there and the delegated-bearer routes below. A denied request
+answers 401 `unauthenticated` before any handler runs.
+
+**Delegated bearer (#364, M25).** When the console is configured with both
+`AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` (chart
+`console.auth.delegatedAudience` / `.delegatedClients`), a trusted client
+may call these routes with `Authorization: Bearer <Keycloak access token>`
+on behalf of the token's user:
+
+| Route | What the caller can do |
+|---|---|
+| `GET /api/agents` | list the agents the subject owns or is shared with |
+| `GET /api/agents/:id` | read one such agent |
+| `POST /api/agents/:id/start` | start one such agent |
+| `POST /api/agents/from-offering` | provision an agent from an offering document (#367) |
+| `GET /api/agents/:id/setup` | read the setup status of one such agent (#367) |
+
+Nothing else is delegable, and the list is a reviewed code change
+(`BEARER_API_ROUTES` in `auth/plugin.ts`). The token is accepted only when ALL hold: the signature
+verifies against the realm JWKS; `iss` equals `AUTH_ISSUER`; the
+normalized `aud` is EXACTLY one entry equal to `AUTH_DELEGATED_AUDIENCE`
+(a bare string and a one-element array are the same claim shape; any extra
+audience — the fallback login token's `account` — is refused); `azp` is one
+of `AUTH_DELEGATED_CLIENTS`; and it is not expired (30 s clock skew
+allowed). The subject is `sub`; `groups` are full Keycloak paths and
+authorize exactly as a session cookie's groups do. A delegated caller is
+**never** an administrator, whatever groups its token carries, so the admin
+branch of `GET /api/agents` and the non-owner-admin role are unreachable
+for it. The owner of anything a delegated route creates or acts on is the
+token's `sub`: a delegated unsafe request whose JSON body carries an own
+top-level `owner` or `ownerSub` key answers 400 `owner_not_allowed` before
+the handler runs. An invalid token answers 401 `unauthenticated`; a valid
+token on a non-public route that is not on the list answers 403
+`route_not_delegable` — a path that matches no route is that same 403,
+never a 404, and an encoded path the router would otherwise match is
+refused too. The public routes listed in
+[`overview.md`](overview.md#console-authentication) keep their public
+behaviour whatever header they carry and never reach the bearer path. A
+bearer request carries no ambient credential, so the Origin rule does not
+apply to it — the Origin check continues to apply to cookie-authenticated
+unsafe requests. When a request carries both the session cookie and an
+`Authorization: Bearer` header, the bearer token wins and the cookie is
+ignored. With the two settings unset the bearer path is off: every
+`Authorization: Bearer` header is ignored, exactly as before.
+
 ## Conventions
 
-Every route below requires the session cookie (401 `unauthenticated` when
+Every route below requires the session cookie unless [§ Authentication](#authentication)
+grants it a delegated bearer path (401 `unauthenticated` when
 absent or invalid; see [`overview.md`](overview.md#console-authentication)).
 Unsafe methods (`POST`, `PATCH`, `PUT`, `DELETE`) additionally need
 `Origin` equal to `AUTH_PUBLIC_URL`, or `Sec-Fetch-Site: same-origin`
@@ -34,6 +84,24 @@ Every `Agent` (and so every `AgentSummary`/`AgentDetail`) carries
 routable-name cap, ADR-010 #80 amendment), a generated DB column, never
 written by the app.
 
+An agent created from an offering (#366, M25) also carries `offering`, the
+release recorded at creation: `{ id, version, source, image, imageDigest,
+skillRevisions, runtime, policyBaseline }`. `source` is either a verified
+`{ repository, revision, path }` at a full commit or the marker
+`{ source: "unverified", sha256 }` for a document supplied directly;
+`runtime` is `{ cpu, memory, volumeSize, interface }`; `policyBaseline` is
+the declared, checked OpenShell baseline. The field is absent for an agent
+created the old way, whose image and resources still come from the harness
+catalog. When present, every start and recreate creates the sandbox with
+the RECORDED image and resources — a catalog row that later changed never
+substitutes another release — the recorded image must still be a
+digest-pinned reference on an approved registry
+(`offerings.approvedRegistries`), and the recorded baseline is re-checked
+against the platform composer so a dropped mandatory grant refuses the
+create instead of weakening the policy. Upgrading an existing agent to a
+newer release is not part of this surface; a `web` offering's exposed
+service and port come from its recorded interface.
+
 ## Roles
 
 Every by-id route resolves the caller's role on the agent before doing
@@ -47,6 +115,12 @@ anything else, in this order:
 | shared by a `user` share on `sub` or a `group` share equal to one session group's **full path** (#196), not admin | ok, role `shared` | **403 `agent_owner_required`** |
 | stranger (none of the above) | **404 `agent_not_found`** | **404 `agent_not_found`** |
 | unauthenticated | 401 `unauthenticated` (global gate, before the handler) | same |
+
+**Delegated bearer callers are never administrators** (§
+[Authentication](#authentication)): the `admin` rows above never apply to
+them, whatever groups their token carries — their caller is resolved with
+`admin: false`, so the admin-only `owner` filter and the non-owner-admin
+role are unreachable.
 
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
@@ -190,6 +264,150 @@ volume could not be created or did not reach `Bound`; the agent row is
 rolled back — #79); 507 `storage_quota_exceeded` (the namespace
 storage `ResourceQuota` is full; the agent row is rolled back — #139);
 500.
+
+### `POST /api/agents/from-offering` (#367)
+
+Who: any session or a delegated bearer client (the route is on the bearer
+allow-list; the owner is the token's `sub`). Creates an agent from a
+Record Store v0.2 offering — the document is the base form:
+
+```json
+{
+  "offering": { "document": "<AgentOffering YAML or JSON text>" },
+  "name": "lisa-paul",
+  "inputs": { "repositoryUrl": "https://…" },
+  "firstTask": "optional text",
+  "idempotencyKey": "<8-128 chars of [A-Za-z0-9._~-]>"
+}
+```
+
+`offering` carries exactly one of `document` (at most
+`OFFERING_MAX_DOCUMENT_BYTES`, default 256 KiB) or `reference`
+(`{ repository, revision, path }` — an approved repository and a full
+40-character commit). `taskInputs` (the contract's wire spelling; `inputs` is accepted as the
+blueprint's alias, never both) maps the offering's input
+properties to values and is validated against the declared schema with
+defaults applied.
+`firstTask` is accepted for later delivery and is not persisted with the
+body (M33).
+
+Idempotency is per owner: the request hash covers the offering form, name,
+inputs and first task, never the key. The insert-or-conflict IS the claim:
+the same owner + key with the same hash returns the recorded result; a
+different hash is 409 `idempotency_conflict`. The winner publishes the
+ledger as `created` together with the agent id only after EVERY durable
+step (agent row, PVC, provider attach, allowed hosts) and the start attempt
+finished, so a concurrent duplicate seeing `pending` waits a bounded window
+and then answers 409 `provisioning_in_progress` — it never reads or mutates
+a half-provisioned agent. A `created` row is a pure read: the recorded
+agent and its stored setup state are returned with 200, no re-attach, no
+host write and no second start. A deleted agent leaves the row `created`
+with a NULL id and answers 409 `provisioning_agent_deleted`. A `failed` row
+existed only before any agent was published; exactly one same-key retry may
+take it over, adopt an agent its crashed predecessor left, ensure the PVC
+and finish. A `pending` row carries a heartbeat (`updated_at`, touched at
+each durable step and by a timer during long binds); a retry whose row is
+older than the lease (3× the poll window) takes a crashed winner over
+exactly once through the same adopt/PVC/hosts/start path, while a fresh
+`pending` still answers `provisioning_in_progress`. Each attempt carries a
+`holder` fencing token: publish, rollback and heartbeats are compare-and-set
+on it, so a stalled original that lost the lease can neither delete nor
+publish over the takeover. Adoption of an existing agent is allowed only on
+the SAME ledger row (resume/takeover); a different key using a taken name
+answers 409 `agent_name_taken` before any write. A provider attach failure after the agent row commits does NOT roll back:
+the agent is published (201) with a names-only `provider` setup entry (and
+`binding` entries for its resolved-but-unattached bindings), and the same key
+later resumes the attach. A runtime start failure likewise keeps the agent
+published with a `start` entry and the same key resumes the start. A
+running-cap refusal keeps the row `created` with the same `start` entry. A
+host-write failure keeps the agent published with a `hosts` setup entry and
+the same key resumes the host write from the recorded host list. Adoption
+uses the ledger row's recorded `intended_agent_id`, never a name lookup, so a
+cross-key same-name request always answers 409 `agent_name_taken`. Before every mutating step after the claim (PVC ensure, provider
+replace/config bump, host write, start) the attempt re-verifies its holder
+CAS; an attempt that lost the lease aborts with no side effects. A failure
+that must roll back (volume/agent write) first CLAIMS the rollback with a
+holder CAS that marks its own row `failed` (keeping the owner/key/hash, so a
+different body on the same key still answers `idempotency_conflict` through
+the whole cleanup); only a successful claim followed by a still-held holder
+check deletes the agent/PVC this attempt created. A resumed host write that
+completes the setup starts the agent cap-aware (the `network-opening` marker
+is re-derived from the recorded host list, so a failed first write does not
+lose it). The credential-save route
+rechecks an offering agent's setup
+and starts it cap-aware when the last required credential made it complete
+(the credential response is unchanged).
+
+Steps, in order: validate and accept the offering (harness enabled, image
+from an approved registry with a digest pin, interface supported, the
+baseline checked against the platform policy, every required organization
+binding resolvable); create the agent row with the recorded release
+(identity, source — `{source: 'unverified', sha256}` for a supplied
+document — image pin, runtime, policy baseline, skill revisions and the
+connection declarations); provision its PVC; attach the offering's shared
+providers through the #342 attachment guard (the same guard as the
+shared-providers PUT, inside the taken-env-vars check); write the
+offering's `allowedHosts` under the admin ceiling (a ceiling-refused host is
+never written — no silent grant, and the gateway's denial/advisor draft
+flow surfaces it as a pending network request when the sandbox needs it);
+start the agent when no required connection is missing.
+
+Success: 201 `{ agent: { id, name, offering: { id, version } }, setup:
+{ ready, missing } }` (`ProvisionAgentResponse`); an idempotent replay
+answers 200 with the same shape. `missing` names a required connection
+(`{ kind: 'connection', name: <connectionId>, bindingRef?, sharedProvider? }`)
+or a required organization binding with no registered provider
+(`{ kind: 'shared-provider', name }`) — ids, names and refs only, never a
+value. An offering host the admin ceiling refused is recorded on the agent
+and reported as `{ kind: 'network-opening', name: host, host }` (the
+console cannot create a gateway draft itself — there is no API for it; the
+existing denial/advisor draft flow is the request path when the sandbox
+needs the host, and the composer never grants a refused host). A step that
+failed after the agent row committed adds `state: 'failed'` and the typed
+refusal's `code` (e.g. `shared_provider_env_var_conflict`); the auto-start
+records its failure as `{ kind: 'start', name: 'start', code }` (cleared by
+the next successful start) instead of hiding it in a 502. Only the
+non-`network-opening` entries keep `ready` false.
+
+Errors: 401; 403 `route_not_delegable` for a bearer on another route; 400
+`invalid_body` / `invalid_name` / `invalid_idempotency_key` /
+`invalid_offering` / `invalid_task_input` / the offering validator's codes
+(`offering_invalid`, `source_not_approved`, `offering_not_found`); 409
+`idempotency_conflict` / `provisioning_in_progress` (a concurrent request
+with the same key is still recording its agent — retry with the same key;
+the console never runs a second create) / `provisioning_agent_deleted`
+(the key already created an agent that was since deleted — use a new key,
+the ledger keeps the row) / `running_limit_reached` (the auto-start hit the
+owner's max-running cap; the agent stays created and stopped, exactly the
+start route's 409) / `agent_limit_reached` / `agent_name_taken`; 422
+`offering_unsupported` with a top-level `requirements` array naming every
+refused requirement (a harness disabled in the live catalogue, an image
+outside the approved registries, an interface the selected harness row does
+not declare,
+a baseline that weakens the platform policy) — nothing is created; 422
+`binding_unresolved` with the logical binding names when a required
+organization binding has no registered provider; 502
+`offering_source_unavailable` (retryable) / `volume_provision_failed`;
+507 `storage_quota_exceeded`; 500. Audit: one `agent.provision` line
+(`agentId`, `offeringId`, `offeringVersion`, `outcome`) — never the
+document, inputs, names or task text.
+
+### `GET /api/agents/:id/setup` (#367)
+
+Who: owner, admin or shared — the same matrix as `GET /api/agents/:id`;
+a stranger gets the same 404.
+
+Success: 200 `{ ready: boolean, missing: [...] }` (`AgentSetupResponse`).
+`ready` is true when no required connection is missing. An organization
+connection is satisfied when its `bindingRef` resolves to a registered
+shared provider that is attached to the agent (a missing registration is
+`kind: 'shared-provider'`); a user connection is satisfied when a relayed
+credential whose name is the connection id exists (the agent-credentials
+table has no connection-id column; the reference client uses the
+convention). Names, ids and refs only — never a credential value.
+
+Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
+answers `{ ready: true, missing: [] }`.
 
 ### `GET /api/agents/:id`
 
@@ -1052,7 +1270,8 @@ failure — including the agent PVC's existence lookup failing, which is
 fail-closed: the sandbox is never admitted against unknown storage);
 502 `volume_provision_failed` (the agent PVC was missing — a create cut
 between the row commit and the provision, #180 — and the re-provision
-attempt failed; the PVC is re-provisioned from the per-harness catalog
+attempt failed; the PVC is re-provisioned from the recorded offering
+release's `volumeSize` when present (#366), else the per-harness catalog
 `volume_size`, `AGENT_VOLUME_SIZE` fallback); 507
 `storage_quota_exceeded` (the namespace storage `ResourceQuota` refused
 the re-provision); 429
@@ -1105,9 +1324,9 @@ charged against the agent OWNER's running quota exactly like a start
 (#94 review ruling; a recreate of a stopped agent is not a cap bypass).
 
 Like start, recreate first self-heals a missing agent PVC (the #180
-create-cut heal: re-provision from the catalog `volume_size`, row kept,
-shared claim never re-provisioned — see start's Errors for the 500/502/507
-shapes).
+create-cut heal: re-provision from the recorded offering `volumeSize`
+(#366) or the catalog `volume_size`, row kept, shared claim never
+re-provisioned — see start's Errors for the 500/502/507 shapes).
 
 The create leg classifies the same gateway refusal, so a recreate whose
 fresh sandbox is refused answers the same `502 credential_rule_l4_only`
@@ -1658,10 +1877,12 @@ for `tag`/`digest` means "derive from the new pin"; without `image`, a
 Success: 200 the updated row (`updatedAt` moves; `updatedBy` is stamped to
 the administrator's `sub`, #194).
 
-A catalog edit applies to the agent's NEXT create or recreate: a running
-sandbox keeps its image/resources until it is recreated, and the edit does
-not flip `restartRequired` (that flag tracks `agent_config` writes, not the
-catalog). `defaultCommand` is the exception: it is read when a tmux session
+A catalog edit applies to the NEXT create or recreate of an agent
+**created the old way**: a running sandbox keeps its image/resources until
+it is recreated, and the edit does not flip `restartRequired` (that flag
+tracks `agent_config` writes, not the catalog). An agent created from an
+offering (#366) keeps its recorded release instead — the catalog edit never
+moves its image, resources or volume size. `defaultCommand` is the exception: it is read when a tmux session
 is bootstrapped, so it applies to the agent's next FRESH terminal (after a
 Stop/Start, a recreate, or a tmux server death); a terminal that is already
 open keeps the command it is running. The `/sandbox` volume is untouched
@@ -2098,7 +2319,11 @@ Errors: 401; 403 `origin_mismatch`; 403 `forbidden`; 409
 
 Not part of the `/api` contract: the console reverse-proxies the agent's
 exposed harness web UI (a catalog row declaring `exposedPort` +
-`serviceName`). Every method (`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
+`serviceName`, or a recorded offering interface declaring `web` — #366; the
+recorded pair wins for an offering agent, and a recorded interface without
+`web` (chat/terminal only) declares NO exposure — the recorded interface list
+is authoritative and an offering agent never inherits the catalog pair). Every
+method (`GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS`) is
 forwarded; `/apps/<id>` answers a `308` to `/apps/<id>/` preserving the raw
 query. The session cookie is required (a document navigation — GET/HEAD with
 `Sec-Fetch-Mode: navigate`, or no such header with `Accept: text/html` —

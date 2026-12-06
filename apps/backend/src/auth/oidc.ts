@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto';
 import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
 import type { AuthConfig } from './config.js';
 
-export type OidcErrorCode = 'discovery_failed' | 'token_exchange_failed' | 'id_token_invalid';
+export type OidcErrorCode =
+  | 'discovery_failed'
+  | 'token_exchange_failed'
+  | 'id_token_invalid'
+  | 'access_token_invalid';
 
 // A hung/slow IdP must not pin a request indefinitely (undici's default
 // body timeout is 300 s) — bound discovery and the token exchange.
@@ -31,6 +35,19 @@ export interface IdentityClaims {
   exp: number;
 }
 
+/** #364 — a verified delegated access token: a trusted client (S20's
+ *  exchange requester) acting for the user named by `sub`. */
+export interface DelegatedClaims {
+  sub: string;
+  username: string;
+  email?: string;
+  groups: string[];
+  /** The calling client (`azp`), from the configured allow-list. */
+  client: string;
+  exp: number;
+  iat: number;
+}
+
 export interface OidcClient {
   authorizationUrl(p: {
     state: string;
@@ -44,6 +61,10 @@ export interface OidcClient {
     redirectUri: string;
   }): Promise<{ idToken: string }>;
   verifyIdToken(idToken: string, expectedNonce: string): Promise<IdentityClaims>;
+  /** #364 — verifies a delegated access token against the realm JWKS and
+   *  the configured audience + `azp` allow-list; throws OidcError
+   *  `access_token_invalid` on any failure. */
+  verifyDelegatedToken(accessToken: string): Promise<DelegatedClaims>;
   endSessionUrl(postLogoutRedirectUri: string): Promise<string | undefined>;
 }
 
@@ -215,6 +236,80 @@ export function createOidcClient(cfg: AuthConfig, deps?: { fetch?: typeof fetch 
           ? preferredUsername
           : sub;
       const claims: IdentityClaims = { sub, username, groups, groupsClaimPresent, exp };
+      const email = payload.email;
+      if (typeof email === 'string') {
+        claims.email = email;
+      }
+      return claims;
+    },
+
+    async verifyDelegatedToken(accessToken): Promise<DelegatedClaims> {
+      const { delegatedAudience, delegatedClients } = cfg;
+      if (delegatedAudience === undefined || delegatedClients === undefined) {
+        throw new OidcError(
+          'access_token_invalid',
+          'delegated bearer authentication is not configured',
+        );
+      }
+      const doc = await discover();
+      const keySet = await getJwks(doc.jwks_uri);
+      let payload: Record<string, unknown>;
+      try {
+        const result = await jwtVerify(accessToken, keySet, {
+          issuer: cfg.issuer,
+          algorithms: ['RS256'],
+          clockTolerance: 30,
+          requiredClaims: ['sub', 'exp', 'iat'],
+        });
+        payload = result.payload;
+      } catch {
+        throw new OidcError('access_token_invalid', 'access token failed verification');
+      }
+      // S20 §4/§9 — Keycloak emits a bare string for a single audience, and
+      // the exchanged token's `aud` is EXACTLY the API audience. Only the
+      // singleton-string representation is normalized; an array must be
+      // exactly one string equal to it (a non-string member or any extra
+      // member — the fallback login token's `account` — is refused; Decision
+      // 2026-12-06 + acceptance #364 round 2).
+      const aud = payload.aud;
+      const audienceOk =
+        typeof aud === 'string'
+          ? aud === delegatedAudience
+          : Array.isArray(aud) && aud.length === 1 && aud[0] === delegatedAudience;
+      if (!audienceOk) {
+        throw new OidcError(
+          'access_token_invalid',
+          'access token audience is not the Jukebox API audience',
+        );
+      }
+      // S20 §7/§9 — `azp` is the only claim separating a delegated token
+      // from a login token minted by a client with the fallback mapper, so
+      // the allow-list is the client gate.
+      const azp = payload.azp;
+      if (typeof azp !== 'string' || !delegatedClients.includes(azp)) {
+        throw new OidcError('access_token_invalid', 'access token azp is not an allowed client');
+      }
+      const sub = payload.sub;
+      if (typeof sub !== 'string' || sub.length === 0) {
+        throw new OidcError('access_token_invalid', 'access token is missing sub');
+      }
+      const exp = payload.exp;
+      if (typeof exp !== 'number') {
+        throw new OidcError('access_token_invalid', 'access token is missing exp');
+      }
+      const iat = payload.iat;
+      if (typeof iat !== 'number') {
+        throw new OidcError('access_token_invalid', 'access token is missing iat');
+      }
+      const groups = Array.isArray(payload.groups)
+        ? payload.groups.filter((g): g is string => typeof g === 'string')
+        : [];
+      const preferredUsername = payload.preferred_username;
+      const username =
+        typeof preferredUsername === 'string' && preferredUsername.length > 0
+          ? preferredUsername
+          : sub;
+      const claims: DelegatedClaims = { sub, username, groups, client: azp, exp, iat };
       const email = payload.email;
       if (typeof email === 'string') {
         claims.email = email;

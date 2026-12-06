@@ -1698,6 +1698,12 @@ model serves which role is the launch profile's business
   chart never lints clean; the gate command names a tag, and
   `infra/dev-install/lib/chart-lint.test.sh` encodes both directions
   (measured on Helm 4.2.2, #267, 2026-11-27).
+- Helm 4.2.2 validates a `values.schema.json` `pattern` with RE2, which
+  has no lookahead: a regex using `(?!...)` fails `helm lint` with
+  "not valid regex … invalid or unsupported Perl syntax". Keep shape-only
+  expressions in the chart schema and put exclusion rules (`..` segments,
+  leading slash) in the backend loader that reads the same value
+  (measured with the #365 discovery path, 2026-12-06).
 - A StatefulSet's `volumeClaimTemplates` are immutable: any label that
   changes per release (chart version, `app.kubernetes.io/version`) placed
   there makes every `helm upgrade` fail. Keep only stable selector labels
@@ -2311,3 +2317,58 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   non-empty id made the host reject the first frame after every reconnect
   (`channel_invalid_frame`, close 1005) so the outbox never flushed (#353,
   gate 2026-12-05).
+
+## Offerings and delegated identity (M25, code-verified 2026-12-06)
+
+- **Keycloak's single audience is a bare string, and the fallback login
+  token carries `account`.** Any `aud` check looser than "exactly one
+  entry equal to the Jukebox API audience" admits a login token
+  (S20 §4/§9). `azp` is the only claim separating a delegated token from a
+  login token minted by a fallback-mapper client, so the client allow-list
+  is the client gate (`auth/oidc.ts` `verifyDelegatedToken`).
+- **Token exchange is a client switch, not a realm feature.** The
+  requesting client needs `standard.token.exchange.enabled=true`; the
+  exchanged token's single audience comes from the
+  `agents-jukebox-api-audience` client scope's audience mapper
+  (S20 §5–§6). The dev realm ships five clients:
+  `agents-jukebox-console`, `agents-jukebox-console-web`,
+  `agents-jukebox-gateway`, `record-store-artie`, `agents-jukebox-api`.
+- **Migration numbers are not reserved.** The offering release is
+  `025-agent-offering.sql` and the idempotency ledger is
+  `027-provision-requests.sql`; there is no `026` in this tree ("026 lane
+  A" took it on another branch). Cite the file name, not a plan number.
+- **The idempotency key must not be part of the request hash.** Three
+  identical agents are three keys; a replay under the same key returns the
+  recorded agent only because the hash excludes the key and covers the
+  canonicalised offering form, name, task inputs and first task
+  (`offerings/provision.ts` `provisionRequestHash`).
+- **A ledger row outlives its agent.** The FK is `ON DELETE SET NULL`, so
+  `created` + NULL id means "the agent was deleted; use a new key" (409
+  `provisioning_agent_deleted`), never a second provision. A `failed` row
+  is re-claimable by one atomic takeover; the other retry answers 409
+  `provisioning_in_progress`.
+- **The binding is a provider-name match.** `bindingRef` resolves through
+  `getSharedProvidersByNames([bindingRef])` — the logical binding equals
+  the registered `shared_providers.provider_name`; M25 adds no binding
+  column. An unresolved required binding is requirement
+  `configuration.connections` on the 422, not a `binding_unresolved` code.
+- **A ceiling-refused host is recorded, not granted.** The offering's
+  `allowedHosts` are filtered by the admin ceiling before they reach
+  `agent_config`; the refused hosts land in `agents.offering_pending_openings`
+  and come back as `network-opening` setup entries — never composed, never
+  silently dropped (`offerings/provision.ts` `applyAllowedHosts`).
+- **The offering image comes from the live catalog, never from the
+  contract's examples.** The Record Store example document carries
+  fictional digests; fetch the exact digest-pinned ocbox image from the
+  live catalog row (or the compiled default) for any live row. The console
+  validates against the vendored schemas at
+  `record-store@df1085a3…` (contract v0.2) because the contract repo is
+  private — its files arrived through the authenticated API, not
+  `raw.githubusercontent.com`.
+- **A real `read_write` refusal names a rule, not a value.** Below the
+  mandatory set (`/sandbox`, `/sandbox/shared/<name>` for a shared agent,
+  `/tmp`, `/dev/null`, `/dev/pts`; `/sandbox/home` is under the `/sandbox`
+  parent) an offering baseline is `422 offering_unsupported`
+  with a dotted requirement (`openshell.policy.filesystem.readWrite`), and
+  `networkPolicies` must be empty — the composer owns the network
+  (`policy/offering-baseline.ts`).

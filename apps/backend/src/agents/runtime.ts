@@ -21,9 +21,9 @@ import type {
   NetworkPolicyRule,
 } from '@agents-jukebox/shared';
 import {
+  agentExposure,
   channelUrlFor,
   isChatCatalogDeclared,
-  isExposureDeclared,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
@@ -49,6 +49,8 @@ import {
   SERVICE_AUTHORIZATION_STRIP,
 } from '../gateway/client.js';
 import { harnessEnvironment } from '../launch/inference-env.js';
+import { validateOfferingImage, validateOfferingRuntime } from '../offerings/accept.js';
+import { DEFAULT_OFFERINGS_CONFIG } from '../offerings/types.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
 import { adminCeilingAllows, composeEffectiveNetworkPolicy } from '../policy/network.js';
 import {
@@ -56,6 +58,7 @@ import {
   type NetworkCeilingProvider,
   resolveCeiling,
 } from '../policy/network-ceiling.js';
+import { validateOfferingBaseline } from '../policy/offering-baseline.js';
 import {
   overrideToAgentPolicy,
   type PolicyOverride,
@@ -295,6 +298,47 @@ function withSharedMountGranted(policy: AgentPolicy, sharedName: string | undefi
         : [...policy.filesystem.readWrite, mount],
     },
   };
+}
+
+/**
+ * #366 — the runtime an agent's sandbox is created with. An agent that
+ * recorded an offering release uses THAT image and resources on every create
+ * and recreate; the recorded image is re-checked (digest pin, approved
+ * registry), the recorded resource/interface block against the admin catalog
+ * patterns, and the recorded baseline against the platform DEFAULT composer
+ * (`composeAgentPolicy`, including the shared-volume grant). The
+ * administrator's policy override (#93) is deliberately NOT part of that
+ * comparison: it keeps its own precedence and authorization and never reaches
+ * the offering path. A recorded value that no longer passes is a typed
+ * `OfferingError` (wrapped as the sanitized `agent_runtime_failed` by the
+ * create path), never a silent catalog substitution — so a later platform
+ * policy change can only refuse (fail-closed), never silently weaken
+ * invariant 2, and a catalog row that moved on can never change the release.
+ * An agent created the old way resolves the catalog row exactly as before.
+ */
+export function resolveAgentRuntime(input: {
+  agent: Pick<Agent, 'harness' | 'sharedVolumeName' | 'offering'>;
+  catalog: HarnessRuntimeConfig | undefined;
+  defaults: Record<Harness, HarnessRuntimeConfig>;
+  approvedRegistries: readonly string[];
+}): HarnessRuntimeConfig {
+  const recorded = input.agent.offering;
+  if (recorded === undefined) {
+    return input.catalog === undefined
+      ? input.defaults[input.agent.harness]
+      : { image: input.catalog.image, cpu: input.catalog.cpu, memory: input.catalog.memory };
+  }
+  validateOfferingImage(recorded.image, input.approvedRegistries);
+  validateOfferingRuntime(recorded.runtime);
+  validateOfferingBaseline(
+    recorded.policyBaseline,
+    composeAgentPolicy({
+      ...(input.agent.sharedVolumeName !== null
+        ? { sharedName: input.agent.sharedVolumeName }
+        : {}),
+    }),
+  );
+  return { image: recorded.image, cpu: recorded.runtime.cpu, memory: recorded.runtime.memory };
 }
 
 export function composeAgentCreateRequest(input: {
@@ -658,6 +702,11 @@ export function createAgentRuntime(deps: {
   // cached decision on stop/delete/recreate. Optional so DB-free tests and
   // every existing `createAgentRuntime` call site stay unchanged.
   appExposure?: Pick<AppExposure, 'ensure' | 'forget'>;
+  // #366 — the approved image registries an offering-pinned runtime may come
+  // from (`config.offerings.approvedRegistries`). Optional with the compiled
+  // shipped default so DB-free tests and old call sites stay unchanged;
+  // production wires the operator's setting.
+  approvedRegistries?: readonly string[];
 }): AgentRuntime {
   const {
     gateway,
@@ -677,6 +726,7 @@ export function createAgentRuntime(deps: {
     // warnings (the ten console-spy cases depend on both orders).
     warn = (message: string): void => console.warn(message),
     appExposure,
+    approvedRegistries = DEFAULT_OFFERINGS_CONFIG.approvedRegistries,
   } = deps;
 
   // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
@@ -890,23 +940,36 @@ export function createAgentRuntime(deps: {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
     // #90 — the admin-curated catalog row (read above) supplies
-    // image/cpu/memory; a missing row falls back to the compiled defaults
-    // (the catalog is a curation layer, never a blocker for an existing
-    // agent).
-    const runtime: HarnessRuntimeConfig =
-      catalogRow === undefined
-        ? config.harnessCatalog[agent.harness]
-        : { image: catalogRow.image, cpu: catalogRow.cpu, memory: catalogRow.memory };
-    // #113 — the catalog row's declared exposure rides this create inline
-    // (the same predicate the proxy and the agent page use). The null checks
-    // narrow the pair `isExposureDeclared` proved.
+    // image/cpu/memory for an agent created the old way; a missing row falls
+    // back to the compiled defaults (the catalog is a curation layer, never a
+    // blocker for an existing agent).
+    // #366 — an offering agent instead uses its RECORDED release on every
+    // create/recreate: the recorded image is re-checked against the approved
+    // registries and the recorded baseline against the platform policy, and a
+    // refusal is the sanitized `agent_runtime_failed`, never a silent
+    // catalog substitution.
+    let runtime: HarnessRuntimeConfig;
+    try {
+      runtime = resolveAgentRuntime({
+        agent,
+        catalog:
+          catalogRow === undefined
+            ? undefined
+            : { image: catalogRow.image, cpu: catalogRow.cpu, memory: catalogRow.memory },
+        defaults: config.harnessCatalog,
+        approvedRegistries,
+      });
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
+    // #113/#366 — the exposure the create publishes inline: a recorded
+    // offering's `web` interface wins over the catalog row, and an offering
+    // that declares no web interface is never exposed through the catalog.
+    const exposure = agentExposure(agent, catalogRow);
     const serviceExposure =
-      catalogRow !== undefined &&
-      catalogRow.exposedPort != null &&
-      catalogRow.serviceName != null &&
-      isExposureDeclared(catalogRow)
-        ? { service: catalogRow.serviceName, targetPort: catalogRow.exposedPort }
-        : undefined;
+      exposure === undefined
+        ? undefined
+        : { service: exposure.serviceName, targetPort: exposure.targetPort };
     // The static per-harness MaaS provider (DEFAULT_PROVIDERS) stays
     // attached; the credential relay's provider names (#87) are additive.
     // Dedupe so a credential accidentally named like the static provider is

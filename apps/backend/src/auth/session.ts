@@ -21,13 +21,23 @@ export interface SessionClaims {
   // mapper writes full paths (full.path=true, #196), so every comparison in
   // the console is an exact path match.
   groups: string[];
+  // #364 — present only on a delegated bearer principal: the calling client
+  // (`azp`). A signed session JWT never carries it (routes.ts signs
+  // sub/username/email/groups only).
+  via?: string;
 }
 
 // Both sides are full Keycloak group paths (#196): `/team-a/agents-jukebox-admins`
 // (a nested group the caller can mint) and a short `agents-jukebox-admins`
 // can never match `/agents-jukebox-admins`, so nested-group spoofing and
 // legacy short-name cookies both resolve to "not admin".
+// #364 — a delegated bearer caller is NEVER an administrator, whatever groups
+// its token carries: `via` is set only by the bearer path of the ONE gate,
+// and every admin/role decision funnels through here.
 export function isAdmin(claims: SessionClaims, cfg: Pick<AuthConfig, 'adminGroup'>): boolean {
+  if (claims.via !== undefined) {
+    return false;
+  }
   return claims.groups.includes(cfg.adminGroup);
 }
 

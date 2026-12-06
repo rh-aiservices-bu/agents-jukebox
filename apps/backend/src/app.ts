@@ -17,6 +17,7 @@ import {
   registerQuotaRoutes,
   registerSharedRegistryRoutes,
 } from './admin/index.js';
+import type { AgentCaller } from './agents/access.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -28,7 +29,11 @@ import {
   type PendingNetworkRequestCounts,
   registerAgentRoutes,
   registerNetworkRequestRoutes,
+  registerProvisionRoutes,
 } from './agents/index.js';
+import { computeOfferingSetup } from './agents/offering-setup.js';
+import { checkRunningCap } from './agents/routes.js';
+import { AgentRuntimeError } from './agents/runtime.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
@@ -45,6 +50,8 @@ import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
+import type { Offerings } from './offerings/index.js';
+import type { ProvisionRequestStore } from './offerings/provision.js';
 import {
   deriveSharedProviderHosts,
   type NetworkCeilingProvider,
@@ -117,6 +124,20 @@ export interface CreateAppOptions {
     // #92 — the shared registries. Present = the registry lookup + the
     // three user routes + the composer sites; absent = pre-#92 behavior.
     sharedRegistry?: SharedRegistryStore;
+    // #367 — offering provisioning: present = `POST
+    // /api/agents/from-offering` and `GET /api/agents/:id/setup` register.
+    // Production wires both (index.ts); absent = the routes stay off for
+    // DB-free test apps.
+    provisioning?: {
+      offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
+      requests: ProvisionRequestStore;
+      /** #367 r1 — the bounded concurrent-winner wait (ms); absent = 7000. */
+      provisionPollMs?: number;
+      /** #367 r3 — the pending-claim lease (ms); absent = 3x the poll. */
+      provisionLeaseMs?: number;
+      /** #367 r4 — the heartbeat timer (ms); absent = 1000. */
+      provisionHeartbeatMs?: number;
+    };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
     // projection. OPTIONAL WITH A DIFFERENT CONTRACT than the rest of the
@@ -624,6 +645,47 @@ export async function registerRoutes(
       sessionChannel:
         options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
     });
+    // #367 — from-offering provisioning and the setup status. Registered
+    // beside the agent routes, sharing the one `loadAgentForUser`, ceiling,
+    // shared registry and credential seams above.
+    if (options.agents.provisioning !== undefined) {
+      registerProvisionRoutes(app, {
+        store,
+        volumes,
+        runtime,
+        limits,
+        quotas,
+        adminGroup,
+        loadAgentForUser,
+        networkGlobalAllow,
+        networkCeiling,
+        harnessStore,
+        sharedRegistry: options.agents.sharedRegistry,
+        credentials:
+          options.agents.credentials === undefined
+            ? undefined
+            : { store: options.agents.credentials.store },
+        listCredentialEnvVars,
+        platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
+        providerEnvVars,
+        sessionChannel:
+          options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin },
+        offerings: options.agents.provisioning.offerings,
+        requests: options.agents.provisioning.requests,
+        ...(options.agents.provisioning.provisionPollMs !== undefined
+          ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
+          : {}),
+        ...(options.agents.provisioning.provisionLeaseMs !== undefined
+          ? { provisionLeaseMs: options.agents.provisioning.provisionLeaseMs }
+          : {}),
+        ...(options.agents.provisioning.provisionHeartbeatMs !== undefined
+          ? { provisionHeartbeatMs: options.agents.provisioning.provisionHeartbeatMs }
+          : {}),
+        lockWaitMs: options.agents.lockWaitMs,
+      });
+    }
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
     // store + runtime the block above already resolved.
@@ -727,8 +789,69 @@ export async function registerRoutes(
               ),
             );
           };
+    // #367 r2 — saving the last required credential completes an offering
+    // agent's setup: recheck it and start cap-aware (the spec's creation
+    // semantics). Runs after the credential lock; failures are logged and
+    // never change the credential POST's answer.
+    const afterCredentialCreated =
+      agents.store === undefined
+        ? undefined
+        : async (agentId: string, caller: AgentCaller) => {
+            const row = await agents.store.getAgentWithShares(agentId);
+            if (row?.agent.offering === undefined) {
+              return;
+            }
+            const setup = await computeOfferingSetup({
+              connections: row.agent.offering.connections ?? [],
+              resolveBinding: async (bindingRef) => {
+                if (sharedRegistryStore === undefined) {
+                  return undefined;
+                }
+                const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
+                return providers[0]?.providerName;
+              },
+              attachedProviderNames:
+                sharedRegistryStore === undefined
+                  ? []
+                  : (await sharedRegistryStore.listAttachedSharedProviders(agentId)).map(
+                      (provider) => provider.providerName,
+                    ),
+              credentialNames: (await credentials.store.list(agentId)).map((entry) => entry.name),
+            });
+            if (!setup.ready) {
+              return;
+            }
+            const status = await agents.runtime.statusOf(row.agent);
+            if (status === 'running' || status === 'starting' || status === 'stopping') {
+              return;
+            }
+            if (agents.quotas !== undefined) {
+              const refusal = await checkRunningCap({
+                agent: row.agent,
+                caller,
+                quotas: agents.quotas,
+                store: agents.store,
+                runtime: agents.runtime,
+              });
+              if (refusal !== undefined) {
+                await agents.store.setOfferingStartError(agentId, refusal.error.code);
+                return;
+              }
+            }
+            try {
+              await agents.runtime.start(row.agent);
+              await agents.store.setOfferingStartError(agentId, null);
+            } catch (err) {
+              // Persist the failure so `GET setup` (and a same-key replay)
+              // sees the `start` entry; the credential answer is unchanged.
+              const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
+              await agents.store.setOfferingStartError(agentId, code);
+            }
+          };
     registerCredentialRoutes(app, {
       store: credentials.store,
+      adminGroup,
+      ...(afterCredentialCreated !== undefined ? { afterCredentialCreated } : {}),
       gateway: credentials.gateway,
       // #176 — the create's in-lock liveness check (a store read, never an
       // auth re-run: ADR-011 order is unchanged) and the same lock bound the

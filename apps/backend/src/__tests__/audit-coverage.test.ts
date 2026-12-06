@@ -44,6 +44,7 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/admin/shared-volumes': AUDIT_EVENTS.sharedVolumeCreate,
   'DELETE /api/admin/shared-volumes/:pvcName': AUDIT_EVENTS.sharedVolumeDelete,
   'POST /api/agents': AUDIT_EVENTS.agentCreate,
+  'POST /api/agents/from-offering': AUDIT_EVENTS.agentProvision,
   'PATCH /api/agents/:id': AUDIT_EVENTS.agentUpdate,
   'PUT /api/agents/:id/config': AUDIT_EVENTS.agentConfig,
   'DELETE /api/agents/:id': AUDIT_EVENTS.agentDelete,
@@ -133,17 +134,17 @@ describe('#194 audit coverage', () => {
 
   it('the vocabulary matches AUDIT_EVENTS in both directions', () => {
     expect(new Set(Object.values(ROUTE_EVENTS))).toEqual(new Set(Object.values(AUDIT_EVENTS)));
-    // No event mapped to two routes: 30 rows, 30 distinct events.
+    // No event mapped to two routes: 31 rows, 31 distinct events.
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('30 mapped + 6 exempt = 36 unsafe routes', async () => {
-    // 36 = 30 audited + 2 exemptions + #113's four-row transport class
+  it('31 mapped + 6 exempt = 37 unsafe routes', async () => {
+    // 37 = 31 audited + 2 exemptions + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
     // a route also disappeared.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(36);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(30);
+    expect(routes).toHaveLength(37);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(31);
     expect(EXEMPT.size).toBe(6);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.

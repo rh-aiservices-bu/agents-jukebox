@@ -217,6 +217,55 @@ spec:
             - name: SESSION_RETENTION_DAYS
               value: {{ $sessions.retentionDays | int | quote }}
             {{- end }}
+            # #365 — offerings: the approved sources and the trusted discovery
+            # location are non-secret platform configuration; the private
+            # source token is a mounted-Secret file PATH only (invariant 3,
+            # the OPENSHELL_CLIENT_* pattern below). M25 adds no egress
+            # restriction (decision 2026-12-06).
+            {{- $offerings := .Values.offerings | default dict }}
+            {{- $sourceToken := $offerings.sourceToken | default dict }}
+            {{- if $offerings.sources }}
+            - name: OFFERING_SOURCES
+              value: {{ toJson $offerings.sources | quote }}
+            {{- end }}
+            # #366 — the approved image registries for an offering's runtime
+            # pin. A list (including []) renders; an explicit [] is the
+            # lockdown that refuses every offering image. An explicit null or
+            # an omitted key renders nothing, so the backend's compiled
+            # default (the shipped registry) applies — never a silent
+            # fallback from a value the operator set.
+            {{- if not (kindIs "invalid" $offerings.approvedRegistries) }}
+            - name: OFFERING_APPROVED_REGISTRIES
+              value: {{ toJson $offerings.approvedRegistries | quote }}
+            {{- end }}
+            {{- $discovery := $offerings.discovery | default dict }}
+            {{- if and $discovery.repository $discovery.path }}
+            - name: OFFERING_DISCOVERY
+              value: {{ toJson (dict "repository" $discovery.repository "path" $discovery.path) | quote }}
+            {{- end }}
+            {{- if $sourceToken.secretName }}
+            {{- if not $sourceToken.secretKey }}
+            {{- fail "offerings.sourceToken.secretKey must be set when offerings.sourceToken.secretName is set" }}
+            {{- end }}
+            - name: OFFERING_SOURCE_TOKEN_PATH
+              value: {{ printf "%s/%s" $sourceToken.mountPath $sourceToken.secretKey | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $offerings.fetchTimeoutMs) }}
+            - name: OFFERING_FETCH_TIMEOUT_MS
+              value: {{ $offerings.fetchTimeoutMs | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $offerings.maxDocumentBytes) }}
+            - name: OFFERING_MAX_DOCUMENT_BYTES
+              value: {{ $offerings.maxDocumentBytes | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $offerings.cacheEntries) }}
+            - name: OFFERING_CACHE_ENTRIES
+              value: {{ $offerings.cacheEntries | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $offerings.cacheMaxBytes) }}
+            - name: OFFERING_CACHE_MAX_BYTES
+              value: {{ $offerings.cacheMaxBytes | int | quote }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT
@@ -271,6 +320,18 @@ spec:
             {{- if .Values.console.auth.clientSecret.secretName }}
             - name: AUTH_CLIENT_SECRET_PATH
               value: {{ .Values.console.auth.mountPath }}/client-secret
+            {{- end }}
+            # #364 — delegated bearer authentication (M25): off when both are
+            # empty; the render fails when only one is set (the backend
+            # refuses to start on that pair too).
+            {{- if or .Values.console.auth.delegatedAudience .Values.console.auth.delegatedClients }}
+            {{- if not (and .Values.console.auth.delegatedAudience .Values.console.auth.delegatedClients) }}
+            {{- fail "console.auth.delegatedAudience and console.auth.delegatedClients must be set together or both left empty (#364)" }}
+            {{- end }}
+            - name: AUTH_DELEGATED_AUDIENCE
+              value: {{ .Values.console.auth.delegatedAudience | quote }}
+            - name: AUTH_DELEGATED_CLIENTS
+              value: {{ .Values.console.auth.delegatedClients | quote }}
             {{- end }}
             - name: LOG_LEVEL
               value: {{ .Values.console.logLevel | quote }}
@@ -350,6 +411,13 @@ spec:
             - name: auth
               mountPath: {{ .Values.console.auth.mountPath }}
               readOnly: true
+            {{- if $sourceToken.secretName }}
+            # #365 — the private-source token, an existing Secret mounted by
+            # name only (no credential material in the chart).
+            - name: offering-source-token
+              mountPath: {{ $sourceToken.mountPath | quote }}
+              readOnly: true
+            {{- end }}
             {{- if $ca.name }}
             - name: postgresql-ca
               mountPath: /etc/agents-jukebox-postgresql-ca
@@ -422,6 +490,17 @@ spec:
                     - key: {{ .Values.console.auth.clientSecret.secretKey }}
                       path: client-secret
               {{- end }}
+        {{- if $sourceToken.secretName }}
+        # #365 — the private-source token Secret, by name only; `items`
+        # projects exactly the configured key (the postgresql-ca pattern).
+        - name: offering-source-token
+          secret:
+            secretName: {{ $sourceToken.secretName | quote }}
+            defaultMode: 0400
+            items:
+              - key: {{ $sourceToken.secretKey | quote }}
+                path: {{ $sourceToken.secretKey | quote }}
+        {{- end }}
         {{- if $ca.name }}
         # #107 — the operator's private CA Secret, by name only (no material
         # in the chart). `items` projects exactly the configured key, so the

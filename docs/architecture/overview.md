@@ -44,7 +44,12 @@ sandbox name at 19 characters, ADR-010 #80 amendment), created through
 `@ai-openshell/sdk` from the inline spec — never a template, which
 the gateway rejects for a per-create `environment` — image and
 resources from the harness catalog (the admin-curated `harnesses`
-table; a missing row falls back to the compiled defaults),
+table; a missing row falls back to the compiled defaults; an agent created
+from an offering pins the release it recorded — image, CPU/memory and
+volume size — and every start/recreate uses it even after the catalog row
+changed, with the recorded image gated by `offerings.approvedRegistries`
+and the recorded policy baseline checked against the platform composer,
+never replacing it, #366),
 the agent's PVC mounted at `/sandbox/home` (OpenShell 0.1.10 rejects a
 mount at `/sandbox` itself — `crates/openshell-core/src/driver_mounts.rs`
 is byte-identical at v0.1.5/v0.1.10, `lessons.md`; ADR-010 amendment
@@ -374,13 +379,14 @@ matters for anything that *does* have Unix write permission under it
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack`; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) |
 | `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `audit.ts` | The audit seam (#194, ADR-015): the 30-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
+| `audit.ts` | The audit seam (#194, ADR-015): the 31-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
 | `apps/` | #113 (10.7) — the proxied-app surface: `prefix.ts` (the `/apps` path vocabulary + the raw target split), `exposure.ts` (the catalog → cached-status → endpoint decision, the per-agent decision cache, and the create/start warm-up adoption), `proxy.ts` (`node:https` + `ws` forwarding: session-cookie filtering, `Set-Cookie` path forcing, bare-hostname SNI/`Host`, Host-authority always `config.gateway`, no redirect following, no body rewriting) and `routes.ts` (the encapsulated `/apps/:agentId/*` plugin: streaming catch-all parser, per-request authorization, the 308 slash redirect, the per-agent in-flight cap and the websocket caps). |
 | `upgrade.ts` | #113 — the ONE raw `'upgrade'` listener (moved out of `term/`): socket error handler, URL parse, decoded pathname, GET-only, table match, destroy for unknown prefixes, then the shared Origin rule; `/term/`, `/apps/` and (since #353) `/agent-channel/` push their entries; installed once by `registerRoutes` after every surface. Also the raw rejection helper (401/403/404/409/500/502/503), `REASON_PHRASES` and the bounded fresh-row lookup. |
 | `security-headers.ts` | The console's security headers (#266): one app-wide `onSend` hook (registered in `createApp` before any route) sets the CSP, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and the unified 404; the CSP is console-scoped so #113's proxied harness UI can get its own per-path policy; HSTS is the Route's (edge TLS). |
 | `agents/` | Agent API, authorization matrix, lifecycle state machine, volume management, per-user agent caps (the count cap `limits.ts`/`createAgentWithinLimit`, #139; the DB `quotas` singleton + the running cap, #94; the kept-volume bound + the `agent_kept_volumes` ledger and its three routes `GET /api/kept-volumes`, `DELETE /api/kept-volumes/:pvcName`, `GET /api/admin/kept-volumes`, `kept-volume-routes.ts`/`limits.ts`, #143), the pending network-request review (`network-requests.ts`, #111), its badge counts (`network-request-counts.ts`, a bounded 4-worker pool with eviction + DELETE-hook invalidate, #183) and the single-flight 3 s TTL `statusMap()` cache shared by the list route, the running cap, `GET /api/quotas` and the presence collector (generation-gated lifecycle invalidation, warm-failure last-known stale-serve, #183); the per-agent lifecycle/config mutex (`agent-lock.ts`, #179 — FIFO keyed lock, bounded `AGENT_LOCK_WAIT_TIMEOUT_MS` wait, holder-callees never re-acquire); the DELETE path releases each credential's relay provider and profile before the volume and the row, and the credential POST joins the same lock (#176, ADR-012 amendment); a `deleteData=false` delete checks the owner's kept-volume bound before destroying anything, then orphan-labels the PVC, writes the ledger row and deletes the agent row (#143) |
 | `agents/presence/` | OSC 7501 tap parser, per-agent poll collector, read-time presence resolver (#201), the herdr-derived screen-manifest rule packs + evaluator as the fallback tier when the OSC tier is stale (#202); both tier writers CASE-guard the shared `agent_status.last_activity_at` state-word-change stamp the resolver projects (#204); #361 adds the session tier (`agent_status.session_state`/`session_kind`, migration 024): written from the session host's stored `status` events while its channel is connected, highest read-time precedence and never aged, cleared on an identity-checked channel close and for every row at console boot |
-| `policy/` | Filesystem and network policy composition (pure functions, unit-tested) |
+| `policy/` | Filesystem and network policy composition (pure functions, unit-tested); `offering-baseline.ts` (#366) validates an offering's declared OpenShell baseline against the platform composer — every mandatory grant retained, no added write path, `landlock.compatibility` at `hard_requirement`, and an empty `networkPolicies` map — refusing with `offering_unsupported`, never replacing the composed policy |
+| `offerings/` | #365 (25.2) — Record Store offering resolution and validation: approved sources + the trusted discovery location from platform configuration (`sources.ts`), a bounded HTTPS fetch at a pinned 40-character commit with a mounted-Secret token, no redirects, a size cap/timeout and a repository+commit+path cache (`fetch.ts`), and definition validation against the vendored v0.2 schemas plus the contract's cross-field rules (`validate.ts`/`schemas.ts`, refusal rules only, never the offending values). #366 adds the deployment-dependent acceptance checks (`accept.ts`: a digest-pinned image on `offerings.approvedRegistries`, an enabled harness key) and the recorded release (`agentOfferingRelease` in the shared package: identity, source, image pin, resources/interface, baseline, skill revisions). No route yet; #367 serves `POST /api/agents/from-offering` |
 | `credentials/` | Relay to providers, per-harness platform-profile composition (`profiles.ts`, pure), its regeneration (`refresh.ts`, #191 — the admin catalog-template PUT hook and the `credential-profiles` ops converge, content-compared against the live profile with its live `resourceVersion`) and the derived `needsReEntry` marker on the credential list, log scrubbing; the admin network ceiling enforced on credential hosts — create-time validation + compose-time all-or-nothing attach (#177; live-probe verdict on 0.1.5, not re-verified on 0.1.10: the provider profile governs connect-time egress, so these console-side checks ARE the ceiling enforcement, ADR-012) |
 | `sessions/` | #353/#355 — the session layer. `channel.ts` owns `/agent-channel/<agentId>` (bearer verified as `sha256` against `agent_channel_keys` before the handshake; hello protocol 1, one live channel per agent (4414), a foreign agent `hello` closes 4413, an event for a session this agent does not have or whose content retention deleted answers a per-session `revoked` frame (#362), 256 KiB frame and token-bucket caps (4411/4412), resume acks and the at-least-once outbox flush; `command_ack` is agent-scoped), `channel-credential.ts` mints/rotates the `aj-channel-<agentId>` provider (console host + port, `/agent-channel/**`, `SESSION_CHANNEL_BINARIES`, `inference_capable: false`; hash-only row, migration `021`), `registry.ts` tracks live channels. #355 adds `routes.ts` (the eight-route authenticated session API: list/create/events/stream/messages/cancel/permission decision plus #362's owner-only session DELETE — 204, one `session.delete` audit line with ids only, per-session stream revocation and the per-session channel `revoked` frame; the list blanks `title` for non-owner admins and every content route answers `403 admin_metadata_only`; ADR-011 404s), `service.ts` (the exactly-once message flow: event + prompt command in one transaction, publish-before-202, flush on a live channel, delivered only on `command_ack`), `bus.ts` (the in-process per-session publish/subscribe seam behind `SessionBus`, replaced by #271 behind the same interface) and `stream.ts` (the SSE stream: subscribe-before-backlog, `seq` de-duplication, `Last-Event-ID`/`?after=` resume, 15 s keep-alive, per-agent/per-user caps, revocation/shutdown final `revoked` frame). `index.ts` binds the stores and the API slice. The chat view (#359, `apps/frontend/src/chat/`) drives these routes and is mounted by `AgentPage` (#361); the sessions list and history UI is #362; #362 adds `retention.ts` (the hourly bounded content-expiry sweep: `deleteSessionContent` per session under the `'ajrt'` advisory lock, the cutoff re-checked in the delete transaction, a failed id excluded for the rest of the tick, counts-only log) and the first-user-message title write, which rides the message transaction and never overwrites a supplied title. |
 | `term/` | The `/term/:agentId` surface on the one raw `'upgrade'` listener (Origin → ticket → binding, rejected before the handshake; the ticket consume is bounded at 2 s and fails closed with the raw 401, #101) (re-authorizes the agent access decision at upgrade, #81); tmux + websocket bridge, starts the harness's effective catalog `defaultCommand` — else the compiled `HARNESS_CLI` word — on first attach (#69, in the agent's `HOME`, #81; #198), re-asserting the stored words and falling back (one warning per bootstrap; the presence tier never reads the row — its manifest logs carry counts and the `shell_panes` diagnostic only) on an unusable value (the shared `agents/presence/shell-commands.ts` tables also name the words the read path refuses); the live-revocation registry (`revocation.ts`, #150) |
@@ -505,6 +511,60 @@ deployment.md "Operator runbook: orphaned relay providers");
 credentials' `aj-*` platform profiles; sandbox templates no longer exist (#80, ADR-014 amended);
 `templates` is not a CLI subcommand.
 
+## Offering provisioning (#367)
+
+`POST /api/agents/from-offering` is the one provisioning entry point: a
+Record Store v0.2 offering document (or a reference to one in an approved
+repository at a full commit) plus a name, task inputs, an optional first
+task and a per-owner idempotency key. The request hash covers the offering
+form, name, inputs and first task and excludes the key; migration 027's
+`provision_requests` row (unique per owner + key) is the only cross-request
+gate, and the per-agent lifecycle lock is taken later by the runtime. The
+route validates and accepts the offering (enabled harness, approved
+digest-pinned image, supported interface, baseline checked against the
+platform policy, every required organization binding resolvable), creates
+the agent with its recorded release (the document's SHA-256 and
+`source: unverified` for a supplied form, the verified repository/revision/
+path for a reference), provisions the PVC, attaches the offering's shared
+providers through the same #342 attachment guard the shared-providers PUT
+uses, writes the offering's allowed hosts under the admin ceiling (a
+ceiling-refused host is never written; the gateway's draft flow surfaces it
+as a pending network request when the sandbox needs it) and starts the
+agent when no required connection is missing (the auto-start runs the same
+`checkRunningCap` as the start route; a cap refusal is that route's 409
+with the agent created and stopped, and a runtime start failure is recorded
+and reported as a `start` setup entry). Hosts the admin ceiling refused are
+recorded on the agent (`offering_pending_openings`) and reported as
+`network-opening` entries: the console has no API to create a gateway
+draft, so the existing denial/advisor draft flow is the request path when
+the sandbox needs one, and the composer never grants a refused host.
+`GET /api/agents/:id/setup` reports the missing entries by connection id,
+kind, binding ref and refused host — never a value. Both routes are on the
+delegated-bearer allow-list; an unsupported offering answers 422 with every
+refused requirement named. The idempotency ledger row is `pending`,
+`created` or `failed`: the winner publishes `created` with the agent id only
+after every durable step and the start attempt, so a concurrent duplicate
+waits (bounded) and then answers `provisioning_in_progress`, never a read of
+a half-provisioned agent; a `created` replay is a pure read; a deleted
+agent's key answers "use a new key"; a failed pre-create attempt may be
+taken over by exactly one retry; a `pending` row whose heartbeat is older
+than the lease is a crashed winner and may be taken over the same way, while
+a fresh `pending` answers in-progress. A `holder` fencing token makes publish
+and rollback compare-and-set on the attempt, so a stalled original cannot
+publish or delete over a takeover; adopted agents are allowed only on the
+same ledger row; a provider attach or runtime start failure after the commit
+keeps the published agent with `provider`/`binding` or `start` setup entries
+(the same key resumes that step), every mutating step re-verifies the attempt holder (a lost lease aborts with
+no side effects), a consistency failure first claims its rollback (holder
+CAS that keeps the row/hash; a lost lease never deletes), a host-write
+failure keeps `created` plus a `hosts` entry and its resumed write starts
+the agent while keeping the re-derived `network-opening` marker,
+adoption uses the row's recorded intended agent id (never a name lookup), and
+a cap refusal keeps `created` plus a `start` setup entry. The provider attach takes the per-agent
+lock (the shared-providers PUT's discipline), saving the last required
+credential restarts a ready stopped offering agent (cap-aware), and an
+unresolved required binding answers the spec's `binding_unresolved` code.
+
 ## Audit logging
 
 Every audited route writes exactly one structured `audit` line after its
@@ -515,7 +575,9 @@ line is a bug (#275), not a sanctioned exception:
 actor rides the auth gate's child-logger binding (§ Console authentication
 below): every line a
 handler writes — and Fastify's own completion line — carries `actor` (the
-Keycloak `sub`), `actorName` (the session username) and `admin`. A refusal
+Keycloak `sub`), `actorName` (the session username) and `admin`; a
+delegated bearer request adds `via` (the calling client's `azp`, #364) and
+always binds `admin: false`. A refusal
 that committed nothing emits nothing: its answer and its existing warn/error
 lines stand.
 A **committed** mutation whose live half failed still audits — the durable
@@ -549,6 +611,7 @@ before the `config_version` bump whose failure is likewise an unchanged 500.
 | `shared-volume.create` | `POST /api/admin/shared-volumes` | `pvc` |
 | `shared-volume.delete` | `DELETE /api/admin/shared-volumes/:pvcName` | `pvc` |
 | `agent.create` | `POST /api/agents` | `agentId`, `harness` |
+| `agent.provision` | `POST /api/agents/from-offering` | `agentId`, `offeringId`, `offeringVersion`, `outcome` (never the document, inputs or task text) |
 | `agent.update` | `PATCH /api/agents/:id` | `agentId`, `fields` (submitted field names) |
 | `agent.config` | `PUT /api/agents/:id/config` | `agentId`, `allowedHosts` (count), `outcome` (committed-then-502 path only) |
 | `agent.delete` | `DELETE /api/agents/:id` | `agentId`, `deleteData`, `credentialProviders` |
@@ -584,7 +647,7 @@ reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
 `__tests__/audit-coverage.test.ts` asserts that every unsafe route
 registered on the console app instance maps to exactly one event or one
-exemption (30 + 6 = 36 today), so a new write route cannot ship silent.
+exemption (31 + 6 = 37 today), so a new write route cannot ship silent.
 `session.permission` has one documented non-route emitter: the permission
 timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
 binding — the sweep has no actor). The sweeper is not a route, so the
@@ -642,6 +705,17 @@ amendment; realm setup in
   actorName, admin }` (#194, § Audit logging), so every handler line and
   Fastify's own completion lines name the acting user; public routes carry
   no actor.
+  With `AUTH_DELEGATED_AUDIENCE` + `AUTH_DELEGATED_CLIENTS` set, a second,
+  separate verification path accepts `Authorization: Bearer` on a fixed,
+  reviewed route allow-list (`BEARER_API_ROUTES`): the token is verified
+  against the realm JWKS with the exact Jukebox audience and an `azp`
+  allow-list, the `users` row is upserted, and the request principal is the
+  token's `sub` with `admin: false` — a delegated caller is never an
+  administrator and the cookie is ignored when both credentials are
+  present. The Origin rule does not apply to a bearer request (no ambient
+  credential); off-list routes answer 403 `route_not_delegable` and an
+  invalid token 401. With the settings unset the header is ignored exactly
+  as before (`api.md` § Authentication).
 - **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
   `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
   `auth/tickets.ts`), so a mint on any replica is consumed on any other and
@@ -708,8 +782,10 @@ amendment; realm setup in
   `authenticate` per request (a document navigation answers 302 to login),
   the same Origin rule for unsafe methods, then `loadAgentForUser` (owner,
   shared user/group and admin served; a stranger gets the indistinguishable
-  404), then the exposure decision (catalog row, cached status sweep,
-  endpoint ownership) before any gateway read or dial. Websockets upgrade on
+  404), then the exposure decision (the recorded offering interface, else
+  the catalog row — #366; cached status sweep, endpoint ownership) before
+  any gateway read or dial. A recorded interface without `web` declares no
+  exposure; it never falls back to the catalog pair. Websockets upgrade on
   the shared raw listener against the session cookie (re-authorized on a
   fresh row), with per-agent/per-user caps and the shared revocation
   registry. The proxied app runs on the console origin: agent-controlled

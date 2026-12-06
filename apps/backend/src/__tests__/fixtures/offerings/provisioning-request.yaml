@@ -1,0 +1,14 @@
+# Fictional example of the one provisioning request (Phase 5 item 25.4).
+# The base form carries the offering document itself; this example uses the
+# convenience reference to a pinned document in an approved repository.
+offering:
+  reference:
+    repository: https://github.com/example-org/record-store
+    revision: b60085d2d3c5455499b1a3462e0bac480f6479b6
+    path: examples/offerings/coding-assistant/agent.yaml
+name: lisa-paul
+taskInputs:
+  repositoryUrl: https://github.com/example-org/example-service
+  goal: prepare-change
+firstTask: Investigate why the example-service Python tests fail in CI and propose a fix for review.
+idempotencyKey: 7b1f4c9e-2a63-4f0e-9d1a-3c5b8e7f2a41

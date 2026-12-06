@@ -1,6 +1,12 @@
 export { type AuthConfig, loadAuthConfig } from './config.js';
-export { createOidcClient, type IdentityClaims, type OidcClient, OidcError } from './oidc.js';
-export { type AuthDeps, PUBLIC_API_ROUTES, registerAuth } from './plugin.js';
+export {
+  createOidcClient,
+  type DelegatedClaims,
+  type IdentityClaims,
+  type OidcClient,
+  OidcError,
+} from './oidc.js';
+export { type AuthDeps, BEARER_API_ROUTES, PUBLIC_API_ROUTES, registerAuth } from './plugin.js';
 export { registerAuthRoutes } from './routes.js';
 export {
   isAdmin,

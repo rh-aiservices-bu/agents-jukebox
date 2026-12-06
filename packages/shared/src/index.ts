@@ -69,6 +69,9 @@ export * from './network-policy.js';
 // Pending network-request review wire types and path builders (#111).
 // See network-requests.ts for the backend-only review-token rule.
 export * from './network-requests.js';
+// Record Store contract v0.2 offering shapes, provisioning wire types and
+// the offering error codes (#365, M25). See offerings.ts.
+export * from './offerings.js';
 // Admin advanced policy panel wire types and path builders (#93, 10.4).
 // See policy-admin.ts for the no-token rule and the audit-join shape.
 export * from './policy-admin.js';

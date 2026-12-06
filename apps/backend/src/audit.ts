@@ -26,7 +26,7 @@
 // on the console app instance maps to exactly one event or an exemption.
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';
 
-/** One member per auditable unsafe route — 30 today; `ROUTE_EVENTS` in
+/** One member per auditable unsafe route — 31 today; `ROUTE_EVENTS` in
  *  `__tests__/audit-coverage.test.ts` maps each to exactly one route and the
  *  test asserts the sets are equal in both directions. `session.permission`
  *  has a DOCUMENTED non-route emitter beside its route: the permission
@@ -45,6 +45,7 @@ export const AUDIT_EVENTS = {
   sharedVolumeCreate: 'shared-volume.create',
   sharedVolumeDelete: 'shared-volume.delete',
   agentCreate: 'agent.create',
+  agentProvision: 'agent.provision',
   agentUpdate: 'agent.update',
   agentConfig: 'agent.config',
   agentDelete: 'agent.delete',

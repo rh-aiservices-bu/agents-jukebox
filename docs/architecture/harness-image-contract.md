@@ -100,10 +100,14 @@ The variant is a pin of the existing harness key, not a second key
 (invariant 5): an administrator selects it with
 `PUT /api/admin/harnesses/ompbox`, sending `image` only so the tag and
 digest are derived; the edit is audited (#194) and applies to the next
-create or recreate. The catalog row is per key, so every ompbox agent in
-that deployment gets the variant — the agent entity stores the harness
-key and has no per-agent image field. The compiled default stays the
-plain pin.
+create or recreate. The catalog row is per key, so every ompbox agent
+**created the old way** (no offering release) in that deployment gets the
+variant — those agents store the harness key and take their image from the
+catalog. An agent created from an offering instead records its own
+digest-pinned `image_pin` (migration `025-agent-offering.sql`, #366), and
+the console composes that recorded release on every start and recreate, so
+a later catalog-row edit never moves it; the catalog row still supplies the
+key's chat/session declaration. The compiled default stays the plain pin.
 
 ## The contract
 

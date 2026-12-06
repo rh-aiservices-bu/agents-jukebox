@@ -157,6 +157,7 @@ export function createMemoryAgentStore(opts?: {
       sharedVolumeName: input.sharedVolumeName,
       generation: 1,
       sandboxName,
+      ...(input.offering !== undefined ? { offering: input.offering } : {}),
       createdAt,
       updatedAt: createdAt,
     };
@@ -750,6 +751,61 @@ export function createMemoryAgentStore(opts?: {
       const row = policyOverridesByAgent.get(agentId);
       return row === undefined ? undefined : { ...row };
     },
+    async setOfferingPendingOpenings(agentId, hosts) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (hosts.length === 0) {
+        delete stored.agent.offeringPendingOpenings;
+      } else {
+        stored.agent.offeringPendingOpenings = [...hosts];
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
+    async setOfferingAttachFailure(agentId, failure) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (failure === null) {
+        delete stored.agent.offeringAttachFailure;
+      } else {
+        stored.agent.offeringAttachFailure = { ...failure, providers: [...failure.providers] };
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
+    async setOfferingAllowedHosts(agentId, hosts) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (hosts.length === 0) {
+        delete stored.agent.offeringAllowedHosts;
+      } else {
+        stored.agent.offeringAllowedHosts = [...hosts];
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
+    async setOfferingHostsError(agentId, error) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (error === null) {
+        delete stored.agent.offeringHostsError;
+      } else {
+        stored.agent.offeringHostsError = error;
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
+    async setOfferingStartError(agentId, error) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (error === null) {
+        delete stored.agent.offeringStartError;
+      } else {
+        stored.agent.offeringStartError = error;
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
     async putPolicyOverride(input) {
       if (!AGENT_ID_PATTERN.test(input.agentId)) {
         throw new Error('putPolicyOverride: invalid agent id');

@@ -1,9 +1,11 @@
 import net from 'node:net';
-import Fastify from 'fastify';
+import Fastify, { type FastifyServerOptions } from 'fastify';
 import { describe, expect, it } from 'vitest';
+import type { AgentRuntime } from '../agents/runtime.js';
 import { createApp } from '../app.js';
 import { registerAuth } from '../auth/index.js';
 import { PUBLIC_API_ROUTES } from '../auth/plugin.js';
+import { buildLoggerOptions } from '../logging.js';
 import {
   createFakeAgentRuntime,
   createFakeAgentVolumes,
@@ -16,10 +18,37 @@ import {
   TEST_ADMIN,
   TEST_PUBLIC_URL,
   TEST_USER,
+  type TestAuthDeps,
   testAuthDeps,
   withSession,
 } from './helpers/auth.js';
 import { createEnumerationApp, KNOWN_NON_PUBLIC_ROUTES } from './helpers/enumeration-app.js';
+import { captureStream } from './helpers/log-capture.js';
+
+/** A raw HTTP/1.1 request over a real socket. `inject` normalizes the
+ *  request target before Fastify sees it, so absolute-form targets and
+ *  percent-encoded dot segments need the real bytes. */
+function rawRequest(
+  port: number,
+  method: string,
+  target: string,
+  headers: Record<string, string> = {},
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const socket = net.createConnection({ port, host: '127.0.0.1' }, () => {
+      const lines = [`${method} ${target} HTTP/1.1`, 'Host: 127.0.0.1', 'Content-Length: 0'];
+      for (const [name, value] of Object.entries(headers)) {
+        lines.push(`${name}: ${value}`);
+      }
+      lines.push('Connection: close', '', '');
+      socket.write(lines.join('\r\n'));
+    });
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+    socket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    socket.on('error', reject);
+  });
+}
 
 describe('auth gate', () => {
   it('every registered /api route except PUBLIC_API_ROUTES returns 401 anonymously', async () => {
@@ -303,5 +332,416 @@ describe('auth gate', () => {
     // 404s — the point is that it's a plain 404, not a 401 from the gate.
     expect(res.statusCode).toBe(404);
     await app.close();
+  });
+});
+
+describe('delegated bearer authentication (#364)', () => {
+  const BEARER_AUDIENCE = 'agents-jukebox-api';
+  const BEARER_CLIENT = 'record-store-artie';
+
+  async function bearerAuth(): Promise<TestAuthDeps> {
+    return testAuthDeps({
+      config: {
+        delegatedAudience: BEARER_AUDIENCE,
+        delegatedClients: [BEARER_CLIENT],
+      },
+    });
+  }
+
+  function bearerClaims(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      sub: 'owner-sub',
+      preferred_username: 'owner',
+      email: 'owner@example.com',
+      groups: [],
+      aud: BEARER_AUDIENCE,
+      azp: BEARER_CLIENT,
+      ...overrides,
+    };
+  }
+
+  function bearer(token: string): { authorization: string } {
+    return { authorization: `Bearer ${token}` };
+  }
+
+  async function bearerAgentsApp(
+    auth: TestAuthDeps,
+    logger?: FastifyServerOptions['logger'],
+    runtime: AgentRuntime = createFakeAgentRuntime(),
+  ) {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const app = await createApp({
+      auth,
+      ...(logger === undefined ? {} : { logger }),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    return { app, agentA, agentB };
+  }
+
+  it('a valid token on a listed route acts as its subject; the users row is upserted', async () => {
+    const auth = await bearerAuth();
+    const upserts: Array<{ sub: string; username: string; email?: string; groups: string[] }> = [];
+    const realUpsert = auth.stores.upsertUser.bind(auth.stores);
+    auth.stores.upsertUser = async (u) => {
+      upserts.push(u);
+      return realUpsert(u);
+    };
+    const { app, agentA } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      const list = await app.inject({ method: 'GET', url: '/api/agents', headers: bearer(token) });
+      expect(list.statusCode).toBe(200);
+      expect(list.json().agents.map((a: { id: string }) => a.id)).toEqual([agentA.id]);
+
+      const detail = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+        headers: bearer(token),
+      });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json().role).toBe('owner');
+
+      // S20 §4 — Keycloak emits a bare string for a single audience; the
+      // exact one-element array is the same token shape.
+      const arrayAud = await auth.idp.signAccessToken(bearerClaims({ aud: [BEARER_AUDIENCE] }));
+      const listArrayAud = await app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        headers: bearer(arrayAud),
+      });
+      expect(listArrayAud.statusCode).toBe(200);
+
+      expect(upserts).toEqual([
+        { sub: 'owner-sub', username: 'owner', email: 'owner@example.com', groups: [] },
+        { sub: 'owner-sub', username: 'owner', email: 'owner@example.com', groups: [] },
+        { sub: 'owner-sub', username: 'owner', email: 'owner@example.com', groups: [] },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the start route is delegable and its audit line carries via (admin claim stays non-admin)', async () => {
+    const { stream, lines } = captureStream();
+    const auth = await bearerAuth();
+    const { app, agentA } = await bearerAgentsApp(auth, buildLoggerOptions('info', stream));
+    try {
+      const token = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-admins'] }),
+      );
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(202);
+      const audit = (lines() as Array<Record<string, unknown>>).filter((l) => l.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        actor: 'owner-sub',
+        actorName: 'owner',
+        admin: false,
+        via: BEARER_CLIENT,
+        event: 'agent.start',
+        agentId: agentA.id,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects a body that names an owner on a listed unsafe route (400 owner_not_allowed)', async () => {
+    const auth = await bearerAuth();
+    const runtime = createFakeAgentRuntime();
+    let starts = 0;
+    const realStart = runtime.start.bind(runtime);
+    runtime.start = async (agent) => {
+      starts += 1;
+      return realStart(agent);
+    };
+    const { app, agentA } = await bearerAgentsApp(auth, undefined, runtime);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      for (const payload of [{ owner: 'someone-else' }, { ownerSub: 'someone-else' }]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: `/api/agents/${agentA.id}/start`,
+          headers: bearer(token),
+          payload,
+        });
+        expect(res.statusCode, JSON.stringify(payload)).toBe(400);
+        expect(res.json().error.code, JSON.stringify(payload)).toBe('owner_not_allowed');
+      }
+      expect(starts).toBe(0);
+
+      // A body without an owner field keeps today's behaviour.
+      const ok = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agentA.id}/start`,
+        headers: bearer(token),
+        payload: { reason: 'delegated start' },
+      });
+      expect(ok.statusCode).toBe(202);
+      expect(starts).toBe(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses a wrong audience, the fallback login-token shape, an unknown azp, an expired, foreign-key or foreign-issuer token (401)', async () => {
+    const auth = await bearerAuth();
+    const { app, agentA } = await bearerAgentsApp(auth);
+    try {
+      const tokens: Array<[string, string]> = [
+        [
+          'wrong audience',
+          await auth.idp.signAccessToken(bearerClaims({ aud: 'agents-jukebox-gateway' })),
+        ],
+        [
+          'fallback login token (aud also carries account)',
+          await auth.idp.signAccessToken(bearerClaims({ aud: [BEARER_AUDIENCE, 'account'] })),
+        ],
+        [
+          'audience array with a trailing non-string member',
+          await auth.idp.signAccessToken(bearerClaims({ aud: [BEARER_AUDIENCE, 123] })),
+        ],
+        [
+          'audience array with a leading non-string member',
+          await auth.idp.signAccessToken(bearerClaims({ aud: [123, BEARER_AUDIENCE] })),
+        ],
+        ['unknown azp', await auth.idp.signAccessToken(bearerClaims({ azp: 'some-other-client' }))],
+        ['missing azp', await auth.idp.signAccessToken(bearerClaims({ azp: undefined }))],
+        ['expired', await auth.idp.signAccessToken(bearerClaims(), { expiresInSeconds: -3600 })],
+        ['foreign signing key', await auth.idp.signAccessToken(bearerClaims(), { wrongKey: true })],
+        [
+          'foreign issuer',
+          await auth.idp.signAccessToken(
+            bearerClaims({ iss: 'https://evil.example.com/realms/agents-jukebox' }),
+          ),
+        ],
+      ];
+      for (const [label, token] of tokens) {
+        const res = await app.inject({
+          method: 'GET',
+          url: `/api/agents/${agentA.id}`,
+          headers: bearer(token),
+        });
+        expect(res.statusCode, label).toBe(401);
+        expect(res.json().error.code, label).toBe('unauthenticated');
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses off-list routes with 403 route_not_delegable, before any upsert (encoded paths and 404s included)', async () => {
+    const auth = await bearerAuth();
+    const upserted: string[] = [];
+    auth.stores.upsertUser = async (u) => {
+      upserted.push(u.sub);
+      throw new Error('an off-list route must never reach the users upsert');
+    };
+    const { app, agentA } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      const cases: Array<[string, string]> = [
+        ['GET', '/api/auth/me'],
+        ['POST', `/api/agents/${agentA.id}/stop`],
+        ['DELETE', `/api/agents/${agentA.id}`],
+        ['GET', '/api/does-not-exist'],
+        ['GET', '/%61pi/agents'],
+      ];
+      for (const [method, url] of cases) {
+        const res = await app.inject({
+          method: method as 'GET',
+          url,
+          headers: { ...bearer(token), origin: TEST_PUBLIC_URL },
+        });
+        expect(res.statusCode, `${method} ${url}`).toBe(403);
+        expect(res.json().error.code, `${method} ${url}`).toBe('route_not_delegable');
+      }
+      expect(upserted).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses percent-encoded dot segments in the :id position over a raw socket (403)', async () => {
+    const auth = await bearerAuth();
+    const { app } = await bearerAgentsApp(auth);
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = Number(address.split(':').pop());
+    const token = await auth.idp.signAccessToken(bearerClaims());
+    try {
+      // light-my-request (inject) normalizes the request target before the
+      // app sees it; over a real socket the bytes reach the gate unchanged.
+      for (const [method, path] of [
+        ['GET', '/api/agents/%2e'],
+        ['GET', '/api/agents/%2E'],
+        ['POST', '/api/agents/%2e%2E/start'],
+      ] as const) {
+        const response = await rawRequest(port, method, path, {
+          authorization: `Bearer ${token}`,
+        });
+        expect(response, `${method} ${path}`).toMatch(/^HTTP\/1\.1 403/);
+        expect(response, `${method} ${path}`).toContain('route_not_delegable');
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('an absolute-form public target stays public with and without delegation, any bearer', async () => {
+    for (const auth of [await bearerAuth(), await testAuthDeps()]) {
+      const { app } = await bearerAgentsApp(auth);
+      const address = await app.listen({ port: 0, host: '127.0.0.1' });
+      const port = Number(address.split(':').pop());
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      try {
+        const variants: Array<Record<string, string>> = [
+          {},
+          { authorization: 'Bearer not-a-jwt' },
+          { authorization: `Bearer ${token}` },
+        ];
+        for (const headers of variants) {
+          const response = await rawRequest(port, 'GET', `${TEST_PUBLIC_URL}/api/health`, headers);
+          expect(response, JSON.stringify(headers)).toMatch(/^HTTP\/1\.1 200/);
+        }
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  it('a bearer token with the admin group is refused on a registered admin route (403 route_not_delegable)', async () => {
+    const auth = await bearerAuth();
+    const app = await createEnumerationApp({ auth });
+    try {
+      // A real registered admin route (the harness catalog, `requireAdmin`)
+      // — not a probe — so the allow-list, not just the admin check, is what
+      // answers.
+      expect(app.hasRoute({ method: 'GET', url: '/api/admin/harnesses' })).toBe(true);
+      const token = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-admins'] }),
+      );
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/admin/harnesses',
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().error.code).toBe('route_not_delegable');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a bearer token with the admin group is never an administrator', async () => {
+    const auth = await bearerAuth();
+    const { app, agentA, agentB } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(
+        bearerClaims({ groups: ['/agents-jukebox-admins'] }),
+      );
+      const list = await app.inject({ method: 'GET', url: '/api/agents', headers: bearer(token) });
+      expect(list.statusCode).toBe(200);
+      // An admin would list both fixture agents; a delegated caller sees
+      // only what its own sub owns/is shared with.
+      expect(list.json().agents.map((a: { id: string }) => a.id)).toEqual([agentA.id]);
+
+      const other = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agentB.id}`,
+        headers: bearer(token),
+      });
+      expect(other.statusCode).toBe(404);
+      expect(other.json().error.code).toBe('agent_not_found');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a request with both a cookie and a bearer header is treated as bearer, and a bad bearer never falls back to the cookie', async () => {
+    const auth = await bearerAuth();
+    const { app, agentA } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      // TEST_ADMIN's cookie would list every agent; the bearer identity must
+      // win (the cookie is ignored).
+      const admin = withSession(app, TEST_ADMIN);
+      const res = await admin({
+        method: 'GET',
+        url: '/api/agents',
+        headers: bearer(token),
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().agents.map((a: { id: string }) => a.id)).toEqual([agentA.id]);
+
+      const invalid = await admin({
+        method: 'GET',
+        url: '/api/agents',
+        headers: { authorization: 'Bearer not-a-jwt' },
+      });
+      expect(invalid.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a Bearer header on a public route leaves it public (no 401/403)', async () => {
+    const auth = await bearerAuth();
+    const { app } = await bearerAgentsApp(auth);
+    try {
+      for (const url of ['/api/health', '/api/auth/info']) {
+        const bogus = await app.inject({
+          method: 'GET',
+          url,
+          headers: { authorization: 'Bearer not-a-jwt' },
+        });
+        expect(bogus.statusCode, url).toBe(200);
+
+        // Even a VALID delegated token must not turn a public route into a
+        // delegated one (not on the allow-list) — the header is simply not
+        // consumed there.
+        const valid = await auth.idp.signAccessToken(bearerClaims());
+        const res = await app.inject({
+          method: 'GET',
+          url,
+          headers: bearer(valid),
+        });
+        expect(res.statusCode, url).toBe(200);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('with the settings unset the Authorization header is ignored and the cookie path is unchanged', async () => {
+    const auth = await testAuthDeps();
+    const { app } = await bearerAgentsApp(auth);
+    try {
+      const token = await auth.idp.signAccessToken(bearerClaims());
+      const headerOnly = await app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        headers: bearer(token),
+      });
+      expect(headerOnly.statusCode).toBe(401);
+
+      const cookie = await withSession(app, {
+        sub: 'owner-sub',
+        username: 'owner',
+        groups: [],
+      })({ method: 'GET', url: '/api/agents', headers: bearer(token) });
+      expect(cookie.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
   });
 });

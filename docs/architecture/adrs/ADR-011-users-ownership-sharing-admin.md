@@ -4,7 +4,8 @@ Status: decided (2026-10-22, Phase 3 redirection) · supersedes the
 single-user scope of ADR-005 · builds on ADR-007 (Keycloak as issuer) ·
 live-verified 2026-10-23 (real Keycloak logins and a full agent
 lifecycle on the dev cluster; `.omp/reports/verify-80-r3.md`,
-`.omp/reports/verify-81-r1.md`)
+`.omp/reports/verify-81-r1.md`) · amended 2026-12-06 (#417): the
+delegated bearer path (ADR-017)
 
 ## Context
 
@@ -339,3 +340,37 @@ re-decides through `decideAgentAccess` against a fresh row), so owner,
 shared user/group and admin are served and a stranger gets the same
 indistinguishable `404 agent_not_found` — never 403. The trailing-slash 308
 carries no agent data and needs only a session. The UI is never the gate.
+
+## Amendment (2026-12-06, #417 — the delegated bearer path)
+
+Item 25.9 writes the record M25's code made (ADR-017 § 1). A Keycloak
+access token from an allow-listed client, on an explicit route list, is
+the **second accepted credential** here; it adds a caller class and
+weakens nothing above.
+
+- **The route list is the surface.** `BEARER_API_ROUTES`
+  (`apps/backend/src/auth/plugin.ts`) keys `"METHOD <matched route
+  pattern>"`; only a reviewed code change adds one. Shipped: `GET
+  /api/agents`, `GET /api/agents/:id`, `POST /api/agents/:id/start`,
+  `POST /api/agents/from-offering`, `GET /api/agents/:id/setup`. A valid
+  token on any other non-public route answers 403 `route_not_delegable`.
+- **Exact audience and allow-listed `azp`.** The token verifies against
+  the realm JWKS, with `iss = AUTH_ISSUER`, an audience of exactly one
+  entry equal to `AUTH_DELEGATED_AUDIENCE` (the fallback login token's
+  `account` audience is refused) and an `azp` in
+  `AUTH_DELEGATED_CLIENTS` (`auth/oidc.ts` `verifyDelegatedToken`;
+  S20 §5–§6).
+- **The owner is the token's `sub`; the caller is never an
+  administrator.** `via` is set only by the bearer branch and `isAdmin`
+  returns false whenever it is present, whatever groups the token carries
+  (`auth/session.ts`); a body carrying `owner`/`ownerSub` on a delegable
+  unsafe route is `400 owner_not_allowed`. The cookie matrix, the admin
+  group and `onlyCookie` are unchanged.
+- **Origin and precedence are cookie rules.** A request carrying both the
+  session cookie and a bearer header is treated as bearer (the cookie is
+  ignored, no ambient credential), so the unsafe-method Origin rule keeps
+  applying only to cookie callers. Audit lines from a bearer caller carry
+  `via: <client>` (ADR-015).
+
+ADR-017 § 1 is the decision record; `auth-gate.test.ts` is the matrix and
+Negative-row evidence.
