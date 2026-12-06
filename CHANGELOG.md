@@ -63,11 +63,11 @@ the screen (M24).
   come back.
 
 - chore(images): ocbox carries the #438 session host (#357/#438, M24) — the
-  session host built from milestone `45b6cf2f` is pinned
+  session host built from the final tree is pinned
   (`images/ocbox/session-host.pin`,
-  `session-host:0.1.0-9@sha256:032784c752c5083b7645c8672c6c83dc09f9926392d1eece8e8adb317aeae9fd`)
+  `session-host:0.1.0-10@sha256:2198c7556292f12359e6d86c6431161778fa28d2d924694a18781b446cb867aa`)
   and the default catalog row pins the rebuilt image
-  (`ocbox:1.19.3-14@sha256:c9881a079b14278d768560b810a8fc32fe82c2e4124366448fba0cc08eea6a13`);
+  (`ocbox:1.19.3-15@sha256:0a7c6a0900d7e72a7bd8c3f60d32f9558728cea70f47798fe694b81f9a15f719`);
   no behaviour beyond #438's streaming.
 - feat(presence): the session presence tier and the AgentPage Chat tab (#361,
   M24) — migration 024 adds `agent_status.session_state`/`session_kind`; the
