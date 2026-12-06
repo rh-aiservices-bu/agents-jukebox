@@ -98,6 +98,33 @@ export async function createEnumerationApp(deps?: {
       quotas: createMemoryQuotasStore(),
       drafts: gateway, // network-request decisions (counts derived by createApp)
       sharedRegistry, // GET /api/shared-volumes, the two agent shared-provider routes
+      // #367 — the provisioning routes register so the audit inventory is
+      // total (the handler is never reached behind the global gate).
+      provisioning: {
+        offerings: {
+          config: {
+            sources: [],
+            approvedRegistries: [],
+            fetchTimeoutMs: 1000,
+            maxDocumentBytes: 1024,
+            cacheEntries: 1,
+            cacheMaxBytes: 1024,
+          },
+          resolveOffering: async () => {
+            throw new Error('enumeration stub: resolveOffering is never called');
+          },
+        },
+        requests: {
+          get: async () => undefined,
+          insert: async () => ({
+            row: { requestHash: '', state: 'pending', agentId: null },
+            inserted: true,
+          }),
+          recordAgent: async () => undefined,
+          markFailed: async () => undefined,
+          takeOverFailed: async () => false,
+        },
+      },
       // #87 — the credential routes register with stub deps so the
       // sentinel-url assertion below covers them.
       credentials: {

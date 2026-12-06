@@ -42,6 +42,10 @@ export const PUBLIC_API_ROUTES: ReadonlySet<string> = new Set([
 export const BEARER_API_ROUTES: Readonly<Record<string, true>> = {
   'GET /api/agents': true,
   'GET /api/agents/:id': true,
+  // #367 — delegated clients provision from an offering document and poll
+  // the setup status; the owner is the token's `sub` (per-owner idempotency).
+  'POST /api/agents/from-offering': true,
+  'GET /api/agents/:id/setup': true,
   'POST /api/agents/:id/start': true,
 };
 

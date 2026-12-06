@@ -51,10 +51,15 @@ import {
   createPool,
   getAgent,
   getAgentStatus,
+  getProvisionRequest,
+  insertProvisionRequestIfAbsent,
   loadDatabaseConfig,
+  markProvisionRequestFailed,
+  recordProvisionAgent,
   runMigrations,
   seedHarnessCatalog,
   seedQuotasFromEnv,
+  takeOverFailedProvisionRequest,
   upsertManifest,
   upsertReported,
   upsertSession,
@@ -63,6 +68,8 @@ import {
 import { createGatewayClient } from './gateway/client.js';
 import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
+import { createOfferings } from './offerings/index.js';
+import { DEFAULT_OFFERINGS_CONFIG } from './offerings/types.js';
 import {
   ceilingStateFromRow,
   createNetworkCeilingProvider,
@@ -96,6 +103,21 @@ async function run(): Promise<void> {
   const shutdownConfig = loadShutdownConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
+  // #367 — offering provisioning: one resolver (with the configured approved
+  // sources) and the idempotency ledger the from-offering route binds.
+  const offerings = createOfferings(config.offerings ?? DEFAULT_OFFERINGS_CONFIG);
+  const provisionRequests = {
+    get: (ownerSub: string, idempotencyKey: string) =>
+      getProvisionRequest(db, ownerSub, idempotencyKey),
+    insert: (ownerSub: string, idempotencyKey: string, requestHash: string) =>
+      insertProvisionRequestIfAbsent(db, { ownerSub, idempotencyKey, requestHash }),
+    recordAgent: (ownerSub: string, idempotencyKey: string, agentId: string) =>
+      recordProvisionAgent(db, ownerSub, idempotencyKey, agentId),
+    markFailed: (ownerSub: string, idempotencyKey: string) =>
+      markProvisionRequestFailed(db, ownerSub, idempotencyKey),
+    takeOverFailed: (ownerSub: string, idempotencyKey: string) =>
+      takeOverFailedProvisionRequest(db, ownerSub, idempotencyKey),
+  };
   await verifyConnection(db, dbConfig.target);
   // #181 round-1 review — migrations run on a dedicated pool with the
   // statement_timeout exemption (options GUC, no client query timer): the
@@ -325,6 +347,8 @@ async function run(): Promise<void> {
       // #92 — the shared registries: the create lookup + the three user
       // routes + the composer sites.
       sharedRegistry: sharedRegistryStore,
+      // #367 — from-offering provisioning and the setup status.
+      provisioning: { offerings, requests: provisionRequests },
       // #201 (review r1) — the SAME hoisted instance the presence
       // collector's statusMap reads (one labelSelector sweep, no
       // duplicated literal, no double instantiation).

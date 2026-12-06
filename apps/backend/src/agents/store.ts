@@ -49,6 +49,8 @@ import {
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
+  setAgentOfferingPendingOpenings,
+  setAgentOfferingStartError,
   stampAgentUpdatedAt,
   updateAgent,
 } from '../db/index.js';
@@ -146,6 +148,11 @@ export interface AgentStore {
   // admin panel and by the create compose; written by the PUT-override
   // route. Applies at the NEXT recreate only — never a live apply.
   getPolicyOverride(agentId: string): Promise<PolicyOverrideRow | undefined>;
+  // #367 — the offering provisioning state surfaces: the hosts the ceiling
+  // refused (pending network openings; never composed) and the last
+  // auto-start failure code (cleared on the next successful start).
+  setOfferingPendingOpenings(agentId: string, hosts: readonly string[]): Promise<void>;
+  setOfferingStartError(agentId: string, error: string | null): Promise<void>;
   putPolicyOverride(input: {
     agentId: string;
     rawYaml: string;
@@ -195,5 +202,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
     getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
     putPolicyOverride: (input) => putPolicyOverride(db, input),
+    setOfferingPendingOpenings: (agentId, hosts) =>
+      setAgentOfferingPendingOpenings(db, agentId, hosts),
+    setOfferingStartError: (agentId, error) => setAgentOfferingStartError(db, agentId, error),
   };
 }

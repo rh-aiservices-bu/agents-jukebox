@@ -28,6 +28,7 @@ import {
   type PendingNetworkRequestCounts,
   registerAgentRoutes,
   registerNetworkRequestRoutes,
+  registerProvisionRoutes,
 } from './agents/index.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
@@ -45,6 +46,8 @@ import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
+import type { Offerings } from './offerings/index.js';
+import type { ProvisionRequestStore } from './offerings/provision.js';
 import {
   deriveSharedProviderHosts,
   type NetworkCeilingProvider,
@@ -117,6 +120,16 @@ export interface CreateAppOptions {
     // #92 — the shared registries. Present = the registry lookup + the
     // three user routes + the composer sites; absent = pre-#92 behavior.
     sharedRegistry?: SharedRegistryStore;
+    // #367 — offering provisioning: present = `POST
+    // /api/agents/from-offering` and `GET /api/agents/:id/setup` register.
+    // Production wires both (index.ts); absent = the routes stay off for
+    // DB-free test apps.
+    provisioning?: {
+      offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
+      requests: ProvisionRequestStore;
+      /** #367 r1 — the bounded concurrent-winner wait (ms); absent = 7000. */
+      provisionPollMs?: number;
+    };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
     // projection. OPTIONAL WITH A DIFFERENT CONTRACT than the rest of the
@@ -624,6 +637,40 @@ export async function registerRoutes(
       sessionChannel:
         options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
     });
+    // #367 — from-offering provisioning and the setup status. Registered
+    // beside the agent routes, sharing the one `loadAgentForUser`, ceiling,
+    // shared registry and credential seams above.
+    if (options.agents.provisioning !== undefined) {
+      registerProvisionRoutes(app, {
+        store,
+        volumes,
+        runtime,
+        limits,
+        quotas,
+        adminGroup,
+        loadAgentForUser,
+        networkGlobalAllow,
+        networkCeiling,
+        harnessStore,
+        sharedRegistry: options.agents.sharedRegistry,
+        credentials:
+          options.agents.credentials === undefined
+            ? undefined
+            : { store: options.agents.credentials.store },
+        listCredentialEnvVars,
+        platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
+        providerEnvVars,
+        sessionChannel:
+          options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin },
+        offerings: options.agents.provisioning.offerings,
+        requests: options.agents.provisioning.requests,
+        ...(options.agents.provisioning.provisionPollMs !== undefined
+          ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
+          : {}),
+      });
+    }
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
     // store + runtime the block above already resolved.

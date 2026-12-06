@@ -63,6 +63,8 @@ export {
   resolveAgentAccess,
   SharedVolumeRegistryMissingError,
   type ShareGrant,
+  setAgentOfferingPendingOpenings,
+  setAgentOfferingStartError,
   stampAgentUpdatedAt,
   updateAgent,
 } from './agent-store.js';
@@ -122,6 +124,16 @@ export {
   type PutPolicyOverrideInput,
   putPolicyOverride,
 } from './policy-override-store.js';
+export {
+  deleteProvisionRequest,
+  getProvisionRequest,
+  insertProvisionRequestIfAbsent,
+  markProvisionRequestFailed,
+  type ProvisionRequestRow,
+  type ProvisionRequestState,
+  recordProvisionAgent,
+  takeOverFailedProvisionRequest,
+} from './provision-request-store.js';
 export {
   DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
   getQuotas,

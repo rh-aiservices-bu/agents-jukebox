@@ -264,6 +264,117 @@ rolled back — #79); 507 `storage_quota_exceeded` (the namespace
 storage `ResourceQuota` is full; the agent row is rolled back — #139);
 500.
 
+### `POST /api/agents/from-offering` (#367)
+
+Who: any session or a delegated bearer client (the route is on the bearer
+allow-list; the owner is the token's `sub`). Creates an agent from a
+Record Store v0.2 offering — the document is the base form:
+
+```json
+{
+  "offering": { "document": "<AgentOffering YAML or JSON text>" },
+  "name": "lisa-paul",
+  "inputs": { "repositoryUrl": "https://…" },
+  "firstTask": "optional text",
+  "idempotencyKey": "<8-128 chars of [A-Za-z0-9._~-]>"
+}
+```
+
+`offering` carries exactly one of `document` (at most
+`OFFERING_MAX_DOCUMENT_BYTES`, default 256 KiB) or `reference`
+(`{ repository, revision, path }` — an approved repository and a full
+40-character commit). `taskInputs` (the contract's wire spelling; `inputs` is accepted as the
+blueprint's alias, never both) maps the offering's input
+properties to values and is validated against the declared schema with
+defaults applied.
+`firstTask` is accepted for later delivery and is not persisted with the
+body (M33).
+
+Idempotency is per owner: the request hash covers the offering form, name,
+inputs and first task, never the key. The insert-or-conflict IS the claim:
+the same owner + key with the same hash returns the recorded agent (200); a
+different hash is 409 `idempotency_conflict`; a concurrent duplicate whose
+winner has not recorded its agent yet waits a bounded window, then answers
+409 `provisioning_in_progress` (or adopts the winner's agent row after a
+crash-before-record). A loser never runs the create path and never rolls
+back an agent it did not create. The ledger row is `pending` while the
+winner works, `created` once the agent id is recorded (a deleted agent
+leaves the row `created` with a NULL id, answering the 409 above) and
+`failed` when a refusal stopped it before any agent existed — exactly one
+same-key retry may take a failed row over. A resume re-applies the
+ceiling-filtered hosts, re-attaches the providers, records the pending
+openings and starts the agent (cap-checked) when its setup is complete, so
+a crash after the attach still converges.
+
+Steps, in order: validate and accept the offering (harness enabled, image
+from an approved registry with a digest pin, interface supported, the
+baseline checked against the platform policy, every required organization
+binding resolvable); create the agent row with the recorded release
+(identity, source — `{source: 'unverified', sha256}` for a supplied
+document — image pin, runtime, policy baseline, skill revisions and the
+connection declarations); provision its PVC; attach the offering's shared
+providers through the #342 attachment guard (the same guard as the
+shared-providers PUT, inside the taken-env-vars check); write the
+offering's `allowedHosts` under the admin ceiling (a ceiling-refused host is
+never written — no silent grant, and the gateway's denial/advisor draft
+flow surfaces it as a pending network request when the sandbox needs it);
+start the agent when no required connection is missing.
+
+Success: 201 `{ agent: { id, name, offering: { id, version } }, setup:
+{ ready, missing } }` (`ProvisionAgentResponse`); an idempotent replay
+answers 200 with the same shape. `missing` names a required connection
+(`{ kind: 'connection', name: <connectionId>, bindingRef?, sharedProvider? }`)
+or a required organization binding with no registered provider
+(`{ kind: 'shared-provider', name }`) — ids, names and refs only, never a
+value. An offering host the admin ceiling refused is recorded on the agent
+and reported as `{ kind: 'network-opening', name: host, host }` (the
+console cannot create a gateway draft itself — there is no API for it; the
+existing denial/advisor draft flow is the request path when the sandbox
+needs the host, and the composer never grants a refused host). A step that
+failed after the agent row committed adds `state: 'failed'` and the typed
+refusal's `code` (e.g. `shared_provider_env_var_conflict`); the auto-start
+records its failure as `{ kind: 'start', name: 'start', code }` (cleared by
+the next successful start) instead of hiding it in a 502. Only the
+non-`network-opening` entries keep `ready` false.
+
+Errors: 401; 403 `route_not_delegable` for a bearer on another route; 400
+`invalid_body` / `invalid_name` / `invalid_idempotency_key` /
+`invalid_offering` / `invalid_task_input` / the offering validator's codes
+(`offering_invalid`, `source_not_approved`, `offering_not_found`); 409
+`idempotency_conflict` / `provisioning_in_progress` (a concurrent request
+with the same key is still recording its agent — retry with the same key;
+the console never runs a second create) / `provisioning_agent_deleted`
+(the key already created an agent that was since deleted — use a new key,
+the ledger keeps the row) / `running_limit_reached` (the auto-start hit the
+owner's max-running cap; the agent stays created and stopped, exactly the
+start route's 409) / `agent_limit_reached` / `agent_name_taken`; 422
+`offering_unsupported` with a top-level `requirements` array naming every
+refused requirement (a harness disabled in the live catalogue, an image
+outside the approved registries, an interface this console does not serve,
+a baseline that weakens the platform policy, a required binding with no
+registered provider) — nothing is created; 502
+`offering_source_unavailable` (retryable) / `volume_provision_failed`;
+507 `storage_quota_exceeded`; 500. Audit: one `agent.provision` line
+(`agentId`, `offeringId`, `offeringVersion`, `outcome`) — never the
+document, inputs, names or task text.
+
+### `GET /api/agents/:id/setup` (#367)
+
+Who: owner, admin or shared — the same matrix as `GET /api/agents/:id`;
+a stranger gets the same 404.
+
+Success: 200 `{ ready: boolean, missing: [...] }` (`AgentSetupResponse`).
+`ready` is true when no required connection is missing. An organization
+connection is satisfied when its `bindingRef` resolves to a registered
+shared provider that is attached to the agent (a missing registration is
+`kind: 'shared-provider'`); a user connection is satisfied when a relayed
+credential whose name is the connection id exists (the agent-credentials
+table has no connection-id column; the reference client uses the
+convention). Names, ids and refs only — never a credential value.
+
+Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
+answers `{ ready: true, missing: [] }`.
+
 ### `GET /api/agents/:id`
 
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.

@@ -1,0 +1,736 @@
+// #367 (M25 item 25.4) — POST /api/agents/from-offering and
+// GET /api/agents/:id/setup. Route-level: idempotency (replay/conflict),
+// validation refusals, the setup names-only read, authorization, the audit
+// line, and the ceiling refusing an opening (never a silent grant).
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { Writable } from 'node:stream';
+import type { Offering } from '@agents-jukebox/shared';
+import type { FastifyInstance } from 'fastify';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { createApp } from '../app.js';
+import { buildLoggerOptions } from '../logging.js';
+import { createOfferings, type Offerings } from '../offerings/index.js';
+import {
+  applyTaskInputs,
+  type ProvisionRequestStore,
+  provisionRequestHash,
+  TaskInputError,
+} from '../offerings/provision.js';
+import { DEFAULT_OFFERINGS_CONFIG } from '../offerings/types.js';
+import {
+  agentStatusMap,
+  createFakeAgentRuntime,
+  createFakeAgentVolumes,
+  createMemoryAgentStore,
+  type MemoryAgentStore,
+  NO_AGENT_LIMIT,
+  OWNER,
+  SHARED_USER,
+  STRANGER,
+} from './helpers/agents.js';
+import { sessionHeaders, TEST_ADMIN, testAuthDeps } from './helpers/auth.js';
+import { createMemoryHarnessStore } from './helpers/harnesses.js';
+import { createMemoryQuotasStore } from './helpers/quotas.js';
+import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
+
+const DOCUMENT = readFileSync(
+  new URL('./fixtures/offerings/coding-assistant/agent.yaml', import.meta.url),
+  'utf8',
+);
+
+function memoryRequests(): ProvisionRequestStore {
+  const rows = new Map<
+    string,
+    { requestHash: string; state: 'pending' | 'created' | 'failed'; agentId: string | null }
+  >();
+  const key = (owner: string, id: string): string => `${owner}\u0000${id}`;
+  return {
+    async get(ownerSub, idempotencyKey) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      return row === undefined
+        ? undefined
+        : { requestHash: row.requestHash, state: row.state, agentId: row.agentId };
+    },
+    async insert(ownerSub, idempotencyKey, requestHash) {
+      const existing = rows.get(key(ownerSub, idempotencyKey));
+      if (existing !== undefined) {
+        return {
+          row: {
+            requestHash: existing.requestHash,
+            state: existing.state,
+            agentId: existing.agentId,
+          },
+          inserted: false,
+        };
+      }
+      rows.set(key(ownerSub, idempotencyKey), { requestHash, state: 'pending', agentId: null });
+      return { row: { requestHash, state: 'pending', agentId: null }, inserted: true };
+    },
+    async recordAgent(ownerSub, idempotencyKey, agentId) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      if (row !== undefined) {
+        row.agentId = agentId;
+        row.state = 'created';
+      }
+    },
+    async markFailed(ownerSub, idempotencyKey) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      if (row !== undefined && row.agentId === null) {
+        row.state = 'failed';
+      }
+    },
+    async takeOverFailed(ownerSub, idempotencyKey) {
+      const row = rows.get(key(ownerSub, idempotencyKey));
+      if (row?.state !== 'failed') {
+        return false;
+      }
+      row.state = 'pending';
+      return true;
+    },
+  };
+}
+
+function provisioningOfferings(): Offerings {
+  return createOfferings({
+    ...DEFAULT_OFFERINGS_CONFIG,
+    approvedRegistries: DEFAULT_OFFERINGS_CONFIG.approvedRegistries,
+  });
+}
+
+interface Ctx {
+  app: FastifyInstance;
+  store: MemoryAgentStore;
+  volumes: ReturnType<typeof createFakeAgentVolumes>;
+  runtime: ReturnType<typeof createFakeAgentRuntime>;
+  registry: ReturnType<typeof createMemorySharedRegistryStore>;
+  requests: ProvisionRequestStore;
+  log: string[];
+}
+
+const OFFERING_DOCKUMENT = DOCUMENT.replace(
+  '  defaults:\n    allowedHosts: []',
+  '  defaults:\n    allowedHosts:\n      - allowed.example',
+);
+
+async function buildApp(deps: {
+  store: MemoryAgentStore;
+  volumes: ReturnType<typeof createFakeAgentVolumes>;
+  runtime: ReturnType<typeof createFakeAgentRuntime>;
+  registry: ReturnType<typeof createMemorySharedRegistryStore>;
+  requests: ProvisionRequestStore;
+  networkGlobalAllow?: readonly string[];
+  provisionPollMs?: number;
+  quotas?: ReturnType<typeof createMemoryQuotasStore>;
+  lines: string[];
+}): Promise<FastifyInstance> {
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      deps.lines.push(String(chunk));
+      callback();
+    },
+  });
+  return createApp({
+    auth: await testAuthDeps(),
+    agents: {
+      store: deps.store,
+      volumes: deps.volumes,
+      limits: NO_AGENT_LIMIT,
+      runtime: deps.runtime,
+      ...(deps.quotas !== undefined ? { quotas: deps.quotas } : {}),
+      harnessStore: createMemoryHarnessStore(),
+      sharedRegistry: deps.registry,
+      networkGlobalAllow: deps.networkGlobalAllow ?? ['*'],
+      provisioning: {
+        offerings: provisioningOfferings(),
+        requests: deps.requests,
+        ...(deps.provisionPollMs !== undefined ? { provisionPollMs: deps.provisionPollMs } : {}),
+      },
+    },
+    logger: buildLoggerOptions('info', stream),
+  });
+}
+
+async function setup(opts?: {
+  networkGlobalAllow?: string[];
+  modelEnvVar?: string;
+  failStart?: 'agent_runtime_failed';
+}): Promise<Ctx> {
+  const store = createMemoryAgentStore({ knownOwners: [OWNER.sub] });
+  const volumes = createFakeAgentVolumes();
+  const runtime = createFakeAgentRuntime({
+    startStatus: 'running',
+    statusOf: 'running',
+    ...(opts?.failStart !== undefined ? { failStart: opts.failStart } : {}),
+  });
+  const registry = createMemorySharedRegistryStore();
+  // The fixture's two organization bindings, resolved by registered name.
+  for (const [name, envVar] of [
+    ['org-model-default', opts?.modelEnvVar ?? 'ORG_MODEL_KEY'],
+    ['org-gitlab', 'ORG_GITLAB_TOKEN'],
+  ] as const) {
+    await registry.insertSharedProvider({
+      providerName: name,
+      displayName: name,
+      harness: null,
+      hosts: [],
+      envVar,
+      createdBy: 'admin',
+    });
+  }
+  const requests = memoryRequests();
+  const lines: string[] = [];
+  const app = await buildApp({
+    store,
+    volumes,
+    runtime,
+    registry,
+    requests,
+    ...(opts?.networkGlobalAllow !== undefined
+      ? { networkGlobalAllow: opts.networkGlobalAllow }
+      : {}),
+    lines,
+  });
+  return { app, store, volumes, runtime, registry, requests, log: lines };
+}
+
+function body(name: string, key: string): Record<string, unknown> {
+  return {
+    offering: { document: OFFERING_DOCKUMENT },
+    name,
+    inputs: { repositoryUrl: 'https://github.com/example/repo' },
+    idempotencyKey: key,
+  };
+}
+
+describe('#367 provisioning and setup', () => {
+  let ctx: Ctx;
+
+  beforeEach(async () => {
+    ctx = await setup();
+  });
+
+  afterEach(async () => {
+    await ctx.app.close();
+  });
+
+  function post(user = OWNER): Promise<{ statusCode: number; json: () => unknown }> {
+    const headers = sessionHeaders(ctx.app, user);
+    return ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload: body('paul-agent', 'idem-key-0001'),
+    });
+  }
+
+  it('happy: 201, release recorded, providers attached, started once, one audit line', async () => {
+    const res = await post();
+    expect(res.statusCode).toBe(201);
+    const payload = res.json() as {
+      agent: { id: string; name: string; offering: { id: string; version: string } };
+      setup: { ready: boolean; missing: unknown[] };
+    };
+    expect(payload.agent.name).toBe('paul-agent');
+    expect(payload.agent.offering).toEqual({ id: 'paul', version: '1.3.1' });
+    expect(payload.setup).toEqual({ ready: true, missing: [] });
+    const created = await ctx.store.getAgentWithShares(payload.agent.id);
+    expect(created?.agent.offering?.image).toContain('@sha256:');
+    expect(created?.agent.offering?.source).toMatchObject({ source: 'unverified' });
+    expect(ctx.registry.agentSharedProviders.get(payload.agent.id)?.sort()).toEqual([
+      'org-gitlab',
+      'org-model-default',
+    ]);
+    expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+    expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+    const audit = ctx.log.find((line) => line.includes('"event":"agent.provision"'));
+    expect(audit).toBeDefined();
+    expect(audit).toContain('"offeringId":"paul"');
+    expect(audit).toContain('"outcome":"provisioned"');
+    // No document content or task input reaches the log.
+    expect(ctx.log.join('\n')).not.toContain('repositoryUrl');
+  });
+
+  it('same key + same body replays the agent without a second create/start', async () => {
+    const first = await post();
+    expect(first.statusCode).toBe(201);
+    const firstId = (first.json() as { agent: { id: string } }).agent.id;
+    const second = await post();
+    expect(second.statusCode).toBe(200);
+    expect((second.json() as { agent: { id: string } }).agent.id).toBe(firstId);
+    expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+    expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+    expect((await ctx.store.listOwnedAgents(OWNER.sub)).length).toBe(1);
+  });
+
+  it('same key + a different body answers 409 idempotency_conflict', async () => {
+    const headers = sessionHeaders(ctx.app, OWNER);
+    await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload: body('paul-agent', 'idem-key-0001'),
+    });
+    const conflict = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload: body('other-name', 'idem-key-0001'),
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toMatchObject({ error: { code: 'idempotency_conflict' } });
+  });
+
+  it('an unresolved required binding answers 422 naming the requirement', async () => {
+    const sole = createMemorySharedRegistryStore();
+    const requests = memoryRequests();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime: ctx.runtime,
+        harnessStore: createMemoryHarnessStore(),
+        sharedRegistry: sole,
+        networkGlobalAllow: ['*'],
+        provisioning: { offerings: provisioningOfferings(), requests },
+      },
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers: sessionHeaders(app, OWNER),
+      payload: body('paul-agent', 'idem-key-0002'),
+    });
+    expect(res.statusCode).toBe(422);
+    const payload = res.json() as { error: { code: string }; requirements: string[] };
+    expect(payload.error.code).toBe('offering_unsupported');
+    expect(payload.requirements).toContain('configuration.connections');
+    expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
+    expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+    await app.close();
+  });
+
+  it('both or neither of document/reference answers 400', async () => {
+    const headers = sessionHeaders(ctx.app, OWNER);
+    const both = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload: {
+        offering: {
+          document: DOCUMENT,
+          reference: { repository: 'https://github.com/a/b', revision: 'a'.repeat(40), path: 'x' },
+        },
+        name: 'paul-agent',
+        idempotencyKey: 'idem-key-0003',
+      },
+    });
+    expect(both.statusCode).toBe(400);
+    const neither = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload: { offering: {}, name: 'paul-agent', idempotencyKey: 'idem-key-0004' },
+    });
+    expect(neither.statusCode).toBe(400);
+  });
+
+  it('a ceiling-refused opening is never written (no silent grant)', async () => {
+    const local = await setup({ networkGlobalAllow: ['trusted.example'] });
+    try {
+      const res = await local.app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(local.app, OWNER),
+        payload: body('paul-agent', 'idem-key-0005'),
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        agent: { id: string };
+        setup: { ready: boolean; missing: Array<{ kind: string; host?: string }> };
+      };
+      const id = payload.agent.id;
+      const config = await local.store.getConfig(id);
+      expect(config.allowedHosts).not.toContain('allowed.example');
+      expect(payload.setup.missing).toContainEqual({
+        kind: 'network-opening',
+        name: 'allowed.example',
+        host: 'allowed.example',
+      });
+      expect(payload.setup.ready).toBe(true);
+      const read = await local.app.inject({
+        method: 'GET',
+        url: `/api/agents/${id}/setup`,
+        headers: sessionHeaders(local.app, OWNER),
+      });
+      expect(read.json()).toMatchObject({
+        ready: true,
+        missing: [{ kind: 'network-opening', host: 'allowed.example' }],
+      });
+    } finally {
+      await local.app.close();
+    }
+  });
+
+  it('authorization: unauthenticated 401; setup follows the agent read matrix', async () => {
+    const anonymous = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      payload: body('paul-agent', 'idem-key-0006'),
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const created = await post();
+    const id = (created.json() as { agent: { id: string } }).agent.id;
+    await ctx.store.replaceShares(
+      id,
+      [{ principalType: 'user', principal: SHARED_USER.sub }],
+      OWNER.sub,
+      OWNER.sub,
+    );
+    const as = (user: typeof OWNER) =>
+      ctx.app.inject({
+        method: 'GET',
+        url: `/api/agents/${id}/setup`,
+        headers: sessionHeaders(ctx.app, user),
+      });
+    expect((await as(SHARED_USER)).statusCode).toBe(200);
+    expect((await as(TEST_ADMIN)).statusCode).toBe(200);
+    expect((await as(STRANGER)).statusCode).toBe(404);
+    const setupBody = (await as(OWNER)).json() as { ready: boolean; missing: unknown[] };
+    expect(setupBody).toEqual({ ready: true, missing: [] });
+    expect(JSON.stringify(setupBody)).not.toContain('ORG_MODEL_KEY');
+  });
+
+  it('a refused provider attach keeps the agent and reports a failed setup entry', async () => {
+    const local = await setup({ modelEnvVar: 'OPENCODE_API_KEY' });
+    try {
+      const res = await local.app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(local.app, OWNER),
+        payload: body('paul-agent', 'idem-key-0008'),
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        setup: { ready: boolean; missing: Array<{ state?: string }> };
+      };
+      expect(payload.setup.ready).toBe(false);
+      expect(payload.setup.missing).toContainEqual({
+        kind: 'shared-provider',
+        name: 'org-model-default',
+        code: 'shared_provider_env_var_conflict',
+        state: 'failed',
+      });
+      expect(local.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
+      expect(await local.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+    } finally {
+      await local.app.close();
+    }
+  });
+
+  it('a concurrent loser returns the winner agent and never touches its volume', async () => {
+    const winner = await post();
+    expect(winner.statusCode).toBe(201);
+    const winnerId = (winner.json() as { agent: { id: string } }).agent.id;
+    let seenHash = '';
+    const loserRequests: ProvisionRequestStore = {
+      async get() {
+        return { requestHash: seenHash, state: 'created', agentId: winnerId };
+      },
+      async insert(_owner, _key, requestHash) {
+        seenHash = requestHash;
+        return { row: { requestHash, state: 'pending', agentId: null }, inserted: false };
+      },
+      async recordAgent() {},
+      async markFailed() {},
+      async takeOverFailed() {
+        return false;
+      },
+    };
+    const loserApp = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: loserRequests,
+      lines: [],
+    });
+    try {
+      const res = await loserApp.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(loserApp, OWNER),
+        payload: body('paul-agent', 'idem-key-0001'),
+      });
+      expect(res.statusCode).toBe(200);
+      expect((res.json() as { agent: { id: string } }).agent.id).toBe(winnerId);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
+    } finally {
+      await loserApp.close();
+    }
+  });
+
+  it('a concurrent winner still provisioning answers 409 provisioning_in_progress', async () => {
+    let seenHash = '';
+    const inProgressRequests: ProvisionRequestStore = {
+      async get() {
+        return { requestHash: seenHash, state: 'pending', agentId: null };
+      },
+      async insert(_owner, _key, requestHash) {
+        seenHash = requestHash;
+        return { row: { requestHash, state: 'pending', agentId: null }, inserted: false };
+      },
+      async recordAgent() {},
+      async markFailed() {},
+      async takeOverFailed() {
+        return false;
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: inProgressRequests,
+      provisionPollMs: 0,
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0009'),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+      expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('resume after a crash past the attach re-applies the hosts and starts', async () => {
+    const first = await setup({ failStart: 'agent_runtime_failed' });
+    let agentId = '';
+    try {
+      const failed = await first.app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(first.app, OWNER),
+        payload: body('paul-agent', 'idem-key-0010'),
+      });
+      expect(failed.statusCode).toBe(201);
+      const failedBody = failed.json() as {
+        agent: { id: string };
+        setup: { ready: boolean; missing: Array<{ kind: string }> };
+      };
+      agentId = failedBody.agent.id;
+      expect(failedBody.setup.ready).toBe(false);
+      expect(failedBody.setup.missing.some((entry) => entry.kind === 'start')).toBe(true);
+      // The recorded start failure is visible from the setup read.
+      const setupRead = await first.app.inject({
+        method: 'GET',
+        url: `/api/agents/${agentId}/setup`,
+        headers: sessionHeaders(first.app, OWNER),
+      });
+      expect(setupRead.json()).toMatchObject({
+        ready: false,
+        missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
+      });
+      // Simulate the crash window: the hosts have not landed yet.
+      await first.store.replaceConfig(agentId, { allowedHosts: [], env: {} });
+    } finally {
+      await first.app.close();
+    }
+    const retryRuntime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const retryApp = await buildApp({
+      store: first.store,
+      volumes: first.volumes,
+      runtime: retryRuntime,
+      registry: first.registry,
+      requests: first.requests,
+      lines: [],
+    });
+    try {
+      const retried = await retryApp.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(retryApp, OWNER),
+        payload: body('paul-agent', 'idem-key-0010'),
+      });
+      expect(retried.statusCode).toBe(200);
+      expect(retryRuntime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      const config = await first.store.getConfig(agentId);
+      expect(config.allowedHosts).toContain('allowed.example');
+      expect(await first.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+    } finally {
+      await retryApp.close();
+    }
+  });
+
+  it('at the running cap the agent stays created and stopped with the start 409', async () => {
+    const seeded = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'running-one',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+    });
+    const runtime = createFakeAgentRuntime({
+      startStatus: 'running',
+      statusOf: 'off',
+      statusMap: agentStatusMap([{ agent: seeded, phase: 'ready' }]),
+    });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      quotas: createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 }),
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0011'),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'running_limit_reached' } });
+      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a deleted agent makes the same key answer provisioning_agent_deleted', async () => {
+    const created = await post();
+    expect(created.statusCode).toBe(201);
+    const id = (created.json() as { agent: { id: string } }).agent.id;
+    expect(await ctx.store.deleteAgent(id, OWNER.sub)).toBe(true);
+    // The production FK is ON DELETE SET NULL; the split memory fakes do
+    // not share a database, so mirror that one effect here.
+    const fkRequests: ProvisionRequestStore = {
+      async get(owner, key) {
+        const row = await ctx.requests.get(owner, key);
+        return row?.state === 'created' ? { ...row, agentId: null } : row;
+      },
+      async insert(owner, key, requestHash) {
+        const result = await ctx.requests.insert(owner, key, requestHash);
+        if (result.inserted) return result;
+        return {
+          row: {
+            ...result.row,
+            agentId: result.row.state === 'created' ? null : result.row.agentId,
+          },
+          inserted: false,
+        };
+      },
+      recordAgent: (owner, key, agentId) => ctx.requests.recordAgent(owner, key, agentId),
+      markFailed: (owner, key) => ctx.requests.markFailed(owner, key),
+      takeOverFailed: (owner, key) => ctx.requests.takeOverFailed(owner, key),
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: fkRequests,
+      lines: [],
+    });
+    try {
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0001'),
+      });
+      expect(retry.statusCode).toBe(409);
+      expect(retry.json()).toMatchObject({ error: { code: 'provisioning_agent_deleted' } });
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('setup names a missing user connection without any value', async () => {
+    const offering = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers: sessionHeaders(ctx.app, OWNER),
+      payload: {
+        offering: { document: offering },
+        name: 'paul-agent',
+        inputs: { repositoryUrl: 'https://github.com/example/repo' },
+        idempotencyKey: 'idem-key-0007',
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    const payload = res.json() as {
+      agent: { id: string };
+      setup: { ready: boolean; missing: Array<{ kind: string; name: string }> };
+    };
+    expect(payload.setup.ready).toBe(false);
+    expect(payload.setup.missing).toEqual([{ kind: 'connection', name: 'github' }]);
+    expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
+    const read = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/agents/${payload.agent.id}/setup`,
+      headers: sessionHeaders(ctx.app, OWNER),
+    });
+    expect(read.json()).toEqual({
+      ready: false,
+      missing: [{ kind: 'connection', name: 'github' }],
+    });
+  });
+});
+
+describe('#367 request hash and inputs', () => {
+  it('the hash excludes the key and ignores input ordering', () => {
+    const base = {
+      offering: { document: DOCUMENT },
+      name: 'paul-agent',
+      taskInputs: { repositoryUrl: 'https://github.com/example/repo' },
+      idempotencyKey: 'idem-key-0001',
+    };
+    const same = { ...base, idempotencyKey: 'idem-key-9999' };
+    expect(provisionRequestHash(base)).toBe(provisionRequestHash(same));
+    const different = { ...base, name: 'other' };
+    expect(provisionRequestHash(base)).not.toBe(provisionRequestHash(different));
+    expect(provisionRequestHash(base)).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('applyTaskInputs applies defaults, refuses unknown keys and enum violations', async () => {
+    const offerings = provisioningOfferings();
+    const resolved = await offerings.resolveOffering({ document: DOCUMENT });
+    const effective = applyTaskInputs(resolved.offering as Offering, {
+      repositoryUrl: 'https://github.com/example/repo',
+    });
+    expect(effective.goal).toBe('diagnose');
+    expect(() => applyTaskInputs(resolved.offering as Offering, { nope: 'x' })).toThrow(
+      TaskInputError,
+    );
+    expect(() =>
+      applyTaskInputs(resolved.offering as Offering, {
+        repositoryUrl: 'https://github.com/example/repo',
+        goal: 'destroy',
+      }),
+    ).toThrow(TaskInputError);
+  });
+});

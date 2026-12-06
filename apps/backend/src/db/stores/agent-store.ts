@@ -5,6 +5,7 @@ import {
   type AgentOfferingRuntime,
   type AgentShare,
   type Harness,
+  type OfferingConnection,
   type OfferingOpenShellPolicy,
   type OfferingRecordedSource,
   type OfferingSkillRevision,
@@ -35,6 +36,12 @@ interface AgentRow {
   runtime_resources: AgentOfferingRuntime | null;
   policy_baseline: OfferingOpenShellPolicy | null;
   skill_revisions: OfferingSkillRevision[] | null;
+  // #367 — the offering's connection declarations (setup status) and the
+  // provisioning state surfaces (pending ceiling-refused openings, the last
+  // auto-start failure code).
+  offering_connections: OfferingConnection[] | null;
+  offering_pending_openings: string[] | null;
+  offering_start_error: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -93,6 +100,7 @@ function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
     skillRevisions: row.skill_revisions as OfferingSkillRevision[],
     runtime: row.runtime_resources as AgentOfferingRuntime,
     policyBaseline: row.policy_baseline as OfferingOpenShellPolicy,
+    ...(row.offering_connections !== null ? { connections: row.offering_connections } : {}),
   };
 }
 
@@ -111,6 +119,10 @@ function toAgent(row: AgentRow): Agent {
     generation: row.generation,
     sandboxName: row.sandbox_name,
     ...(offering !== undefined ? { offering } : {}),
+    ...(row.offering_pending_openings !== null && row.offering_pending_openings.length > 0
+      ? { offeringPendingOpenings: row.offering_pending_openings }
+      : {}),
+    ...(row.offering_start_error !== null ? { offeringStartError: row.offering_start_error } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -237,8 +249,8 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
     result = await db.query<AgentRow>(
       `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name,
                            offering_id, offering_version, offering_source, image_pin, runtime_resources,
-                           policy_baseline, skill_revisions)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                           policy_baseline, skill_revisions, offering_connections)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        RETURNING *`,
       [
         input.id,
@@ -256,6 +268,7 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
         offering === undefined ? null : JSON.stringify(offering.runtime),
         offering === undefined ? null : JSON.stringify(offering.policyBaseline),
         offering === undefined ? null : JSON.stringify(offering.skillRevisions),
+        offering?.connections === undefined ? null : JSON.stringify(offering.connections),
       ],
     );
   } catch (err) {
@@ -275,6 +288,31 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
     throw new Error('createAgent: no row returned');
   }
   return toAgent(row);
+}
+
+/** #367 — record the offering hosts the admin ceiling refused (never
+ *  composed; the setup read names them) and the last auto-start failure
+ *  code. Both are per-agent provisioning state, not policy. */
+export async function setAgentOfferingPendingOpenings(
+  db: Queryable,
+  agentId: string,
+  hosts: readonly string[],
+): Promise<void> {
+  await db.query(
+    'UPDATE agents SET offering_pending_openings = $2, updated_at = now() WHERE id = $1',
+    [agentId, hosts.length === 0 ? null : JSON.stringify(hosts)],
+  );
+}
+
+export async function setAgentOfferingStartError(
+  db: Queryable,
+  agentId: string,
+  error: string | null,
+): Promise<void> {
+  await db.query('UPDATE agents SET offering_start_error = $2, updated_at = now() WHERE id = $1', [
+    agentId,
+    error,
+  ]);
 }
 
 // #139 D6: one transaction per capped create. A row lock on the caller's

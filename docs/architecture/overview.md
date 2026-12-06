@@ -379,7 +379,7 @@ matters for anything that *does* have Unix write permission under it
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack`; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) |
 | `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `audit.ts` | The audit seam (#194, ADR-015): the 30-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
+| `audit.ts` | The audit seam (#194, ADR-015): the 31-event vocabulary, the reserved-key `auditWrite` emitter; the actor is bound by the gate (§ Console authentication). |
 | `apps/` | #113 (10.7) — the proxied-app surface: `prefix.ts` (the `/apps` path vocabulary + the raw target split), `exposure.ts` (the catalog → cached-status → endpoint decision, the per-agent decision cache, and the create/start warm-up adoption), `proxy.ts` (`node:https` + `ws` forwarding: session-cookie filtering, `Set-Cookie` path forcing, bare-hostname SNI/`Host`, Host-authority always `config.gateway`, no redirect following, no body rewriting) and `routes.ts` (the encapsulated `/apps/:agentId/*` plugin: streaming catch-all parser, per-request authorization, the 308 slash redirect, the per-agent in-flight cap and the websocket caps). |
 | `upgrade.ts` | #113 — the ONE raw `'upgrade'` listener (moved out of `term/`): socket error handler, URL parse, decoded pathname, GET-only, table match, destroy for unknown prefixes, then the shared Origin rule; `/term/`, `/apps/` and (since #353) `/agent-channel/` push their entries; installed once by `registerRoutes` after every surface. Also the raw rejection helper (401/403/404/409/500/502/503), `REASON_PHRASES` and the bounded fresh-row lookup. |
 | `security-headers.ts` | The console's security headers (#266): one app-wide `onSend` hook (registered in `createApp` before any route) sets the CSP, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and the unified 404; the CSP is console-scoped so #113's proxied harness UI can get its own per-path policy; HSTS is the Route's (edge TLS). |
@@ -511,6 +511,41 @@ deployment.md "Operator runbook: orphaned relay providers");
 credentials' `aj-*` platform profiles; sandbox templates no longer exist (#80, ADR-014 amended);
 `templates` is not a CLI subcommand.
 
+## Offering provisioning (#367)
+
+`POST /api/agents/from-offering` is the one provisioning entry point: a
+Record Store v0.2 offering document (or a reference to one in an approved
+repository at a full commit) plus a name, task inputs, an optional first
+task and a per-owner idempotency key. The request hash covers the offering
+form, name, inputs and first task and excludes the key; migration 027's
+`provision_requests` row (unique per owner + key) is the only cross-request
+gate, and the per-agent lifecycle lock is taken later by the runtime. The
+route validates and accepts the offering (enabled harness, approved
+digest-pinned image, supported interface, baseline checked against the
+platform policy, every required organization binding resolvable), creates
+the agent with its recorded release (the document's SHA-256 and
+`source: unverified` for a supplied form, the verified repository/revision/
+path for a reference), provisions the PVC, attaches the offering's shared
+providers through the same #342 attachment guard the shared-providers PUT
+uses, writes the offering's allowed hosts under the admin ceiling (a
+ceiling-refused host is never written; the gateway's draft flow surfaces it
+as a pending network request when the sandbox needs it) and starts the
+agent when no required connection is missing (the auto-start runs the same
+`checkRunningCap` as the start route; a cap refusal is that route's 409
+with the agent created and stopped, and a runtime start failure is recorded
+and reported as a `start` setup entry). Hosts the admin ceiling refused are
+recorded on the agent (`offering_pending_openings`) and reported as
+`network-opening` entries: the console has no API to create a gateway
+draft, so the existing denial/advisor draft flow is the request path when
+the sandbox needs one, and the composer never grants a refused host.
+`GET /api/agents/:id/setup` reports the missing entries by connection id,
+kind, binding ref and refused host — never a value. Both routes are on the
+delegated-bearer allow-list; an unsupported offering answers 422 with every
+refused requirement named. The idempotency ledger row is `pending`,
+`created` or `failed`: a concurrent duplicate waits or returns the winner's
+agent, a deleted agent's key answers "use a new key", and a failed
+pre-create attempt may be taken over by exactly one retry.
+
 ## Audit logging
 
 Every audited route writes exactly one structured `audit` line after its
@@ -557,6 +592,7 @@ before the `config_version` bump whose failure is likewise an unchanged 500.
 | `shared-volume.create` | `POST /api/admin/shared-volumes` | `pvc` |
 | `shared-volume.delete` | `DELETE /api/admin/shared-volumes/:pvcName` | `pvc` |
 | `agent.create` | `POST /api/agents` | `agentId`, `harness` |
+| `agent.provision` | `POST /api/agents/from-offering` | `agentId`, `offeringId`, `offeringVersion`, `outcome` (never the document, inputs or task text) |
 | `agent.update` | `PATCH /api/agents/:id` | `agentId`, `fields` (submitted field names) |
 | `agent.config` | `PUT /api/agents/:id/config` | `agentId`, `allowedHosts` (count), `outcome` (committed-then-502 path only) |
 | `agent.delete` | `DELETE /api/agents/:id` | `agentId`, `deleteData`, `credentialProviders` |
@@ -592,7 +628,7 @@ reasons or whole `Agent`/config objects — names, keys, ids, counts, booleans
 and outcomes only (`AuditValue` makes an object literal a compile error).
 `__tests__/audit-coverage.test.ts` asserts that every unsafe route
 registered on the console app instance maps to exactly one event or one
-exemption (30 + 6 = 36 today), so a new write route cannot ship silent.
+exemption (31 + 6 = 37 today), so a new write route cannot ship silent.
 `session.permission` has one documented non-route emitter: the permission
 timeout sweeper writes one line per expiry (`option: 'expired'`, no actor
 binding — the sweep has no actor). The sweeper is not a route, so the

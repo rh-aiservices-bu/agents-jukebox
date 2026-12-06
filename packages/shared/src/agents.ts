@@ -75,6 +75,12 @@ export interface Agent {
   // harness catalog. Present = the recorded image and resources are the
   // runtime on every create/recreate; the catalog never substitutes.
   offering?: AgentOfferingRelease;
+  // #367 (round 1) — the offering's allowed hosts the admin ceiling refused
+  // at provision time (recorded, never composed) and the last start failure
+  // code for an offering agent. Both are provisioning state, not policy:
+  // the composer still filters every host and the setup read names them.
+  offeringPendingOpenings?: string[];
+  offeringStartError?: string;
   createdAt: string; // ISO
   updatedAt: string; // ISO
 }

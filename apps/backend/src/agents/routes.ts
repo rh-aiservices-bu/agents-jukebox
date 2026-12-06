@@ -23,13 +23,12 @@ import type {
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
-import { agentExposure, isChatCatalogDeclared, isConsoleChannelHost } from '@agents-jukebox/shared';
+import { agentExposure, isChatCatalogDeclared } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import { appPath as appPathFor } from '../apps/prefix.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { TicketStore } from '../auth/tickets.js';
-import { type TakenEnvVarSource, takenEnvVars } from '../credentials/taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from '../credentials/teardown.js';
 import {
   AgentLimitReachedError,
@@ -42,11 +41,7 @@ import {
 } from '../db/index.js';
 import type { GatewayClient } from '../gateway/client.js';
 import { validateOfferingRuntime } from '../offerings/accept.js';
-import {
-  composeEffectiveNetworkPolicy,
-  NETWORK_POLICY_APPLY,
-  withinRuleBudget,
-} from '../policy/network.js';
+import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import type { TermRevocation } from '../term/revocation.js';
 import {
@@ -64,7 +59,6 @@ import {
   type AgentCaller,
   type AgentErrorBody,
   agentError,
-  CONSOLE_HOST_RESERVED,
   CREDENTIAL_ENV_VAR_CONFLICT,
   callerFromRequest,
   HARNESS_DISABLED,
@@ -75,9 +69,7 @@ import {
   RUNNING_LIMIT_REACHED,
   routeErrorHandlerFor,
   SANDBOX_NAME_CONFLICT,
-  SHARED_PROVIDER_HARNESS_MISMATCH,
   SHARED_PROVIDER_NOT_REGISTERED,
-  SHARED_PROVIDER_RULE_BUDGET_EXCEEDED,
   SHARED_REGISTRY_UNAVAILABLE,
   SHARED_VOLUME_NOT_REGISTERED,
   SHARED_VOLUME_PVC_MISSING,
@@ -101,6 +93,10 @@ import {
   countActiveAgents,
   projectAgentStatus,
 } from './runtime.js';
+import {
+  checkSharedProviderAttach,
+  SharedProviderAttachRefusal,
+} from './shared-provider-attach.js';
 import type { AgentStore } from './store.js';
 import {
   parseCreateAgentBody,
@@ -257,58 +253,6 @@ const CREDENTIAL_RULE_L4_ONLY: AgentErrorBody = agentError(
 );
 
 // #342 (M30 30.3) — a shared provider whose env var is already taken on the
-// agent can never attach: its variable enters the sandbox env beside the
-// platform provider's / the harness's / the channel's / a relayed
-// credential's, and the gateway refuses the create with a duplicate-env
-// error. ONE code, one sentence per non-secret source (invariant 3: names
-// only). The incoming set replaces every attachment, so a duplicate inside
-// it is judged pairwise (`candidate`) instead of through `takenEnvVars`.
-const SHARED_PROVIDER_ENV_VAR_CONFLICT_CODE = 'shared_provider_env_var_conflict';
-
-// #342 r1 — the live instance/profile read the attachment guard needs could
-// not be read. Fail closed: nothing is written; the user retries. Fixed copy
-// (the credential route's #334 mirror); never the gateway text (invariant 3).
-const SHARED_PROVIDER_ENV_CHECK_UNAVAILABLE: AgentErrorBody = agentError(
-  'shared_provider_env_check_unavailable',
-  "the platform provider's environment variables could not be read; retry",
-);
-
-type SharedProviderEnvConflict =
-  | TakenEnvVarSource
-  | { readonly kind: 'candidate'; readonly otherProviderName: string };
-
-function sharedProviderEnvVarConflict(
-  providerName: string,
-  envVar: string,
-  source: SharedProviderEnvConflict,
-): AgentErrorBody {
-  let taken: string;
-  switch (source.kind) {
-    case 'harness':
-      taken = `the ${source.harness} harness consumes for its own auth`;
-      break;
-    case 'platform-provider':
-      taken = `the platform provider ${source.providerName} already supplies`;
-      break;
-    case 'shared-provider':
-      taken = `the shared provider ${source.providerName} already supplies`;
-      break;
-    case 'channel':
-      taken = "the console reserves for the agent's session channel";
-      break;
-    case 'credential':
-      taken = `the agent credential ${source.credentialName} already uses`;
-      break;
-    case 'candidate':
-      taken = `the shared provider ${source.otherProviderName} in the same set already supplies`;
-      break;
-  }
-  return agentError(
-    SHARED_PROVIDER_ENV_VAR_CONFLICT_CODE,
-    `the shared provider ${providerName} sets ${envVar}, which ${taken}; choose a different environment variable name`,
-  );
-}
-
 // #80 — maps every AgentRuntimeError code to its fixed {code, message, httpStatus}
 // body (never the gateway's own message, R7). A non-runtime error is
 // rethrown so the route's errorHandler takes it (the existing 500 path).
@@ -462,7 +406,7 @@ async function readSharedProviders(
 // An agent already projecting `running`/`starting` is let through: its start
 // is the runtime's idempotent no-op and occupies no NEW slot (api.md: already
 // running → no-op success).
-async function checkRunningCap(input: {
+export async function checkRunningCap(input: {
   agent: Agent;
   caller: AgentCaller;
   quotas: Pick<QuotasStore, 'getQuotas'>;
@@ -2081,150 +2025,26 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           if ((await store.getAgentWithShares(lookup.agent.id)) === undefined) {
             return reply.code(404).send(AGENT_NOT_FOUND);
           }
-          const registered = await sharedRegistry.getSharedProvidersByNames(v.value.providerNames);
-          const registeredNames = new Set(registered.map((row) => row.providerName));
-          if (v.value.providerNames.some((name) => !registeredNames.has(name))) {
-            return reply.code(400).send(SHARED_PROVIDER_NOT_REGISTERED);
-          }
-          // D5 — harness compatibility: every name must be harness-compatible
-          // (NULL = any harness) BEFORE the budget guard runs.
-          const mismatched = registered.some(
-            (row) => row.harness !== null && row.harness !== lookup.agent.harness,
-          );
-          if (mismatched) {
-            return reply.code(400).send(SHARED_PROVIDER_HARNESS_MISMATCH);
-          }
-          // #342 (M30 30.3) — env-var collision at ATTACHMENT, where the
-          // agent's harness is known. A candidate whose env var is already
-          // taken on the agent (the harness/platform tables plus the live
-          // platform instance's keys, the session channel, a relayed
-          // credential) can never attach: the gateway would refuse the next
-          // sandbox create with a duplicate-env error surfaced as an opaque
-          // 502. The check runs before the budget guard and the write;
-          // nothing is stored and `config_version` is not bumped on a
-          // refusal. A candidate is judged on the UNION of its registry
-          // row's `envVar` and every env var its live instance injects —
-          // never a substitution: a drifted profile must not drop the
-          // recorded key, and a multi-key profile must not slip a second
-          // key; an unresolved live instance leaves the recorded key only.
-          // The candidate set replaces every attachment, so the current
-          // attachments are not a source — a duplicate INSIDE the incoming
-          // set is (`candidate`).
-          const harnessRow =
-            harnessStore === undefined
-              ? undefined
-              : await harnessStore.getHarness(lookup.agent.harness);
-          const platformProviderName = platformProviders?.[lookup.agent.harness] ?? '';
-          // r1 — the live read: the platform instance's extra keys and each
-          // candidate's live key set. One `providerEnvVars` call; a failure
-          // fails closed (502, nothing written), like the credential
-          // create's #334 profile read. r2 — an EMPTY replace has no
-          // candidate to check: it performs no gateway read at all (it is a
-          // pure detach and must answer 200 even while the gateway is
-          // down), and the platform source cannot matter without one.
-          const liveEnvByProvider = new Map<string, readonly string[]>();
-          if (providerEnvVars !== undefined && registered.length > 0) {
-            const liveRequested = [
-              ...(platformProviderName === '' ? [] : [platformProviderName]),
-              ...registered.map((row) => row.providerName),
-            ];
-            try {
-              for (const live of await providerEnvVars(liveRequested)) {
-                liveEnvByProvider.set(live.providerName, live.envVars);
-              }
-            } catch (err) {
-              req.log.error(
-                { agentId: lookup.agent.id, err },
-                'shared provider attach: live env-var read failed',
-              );
-              return reply.code(502).send(SHARED_PROVIDER_ENV_CHECK_UNAVAILABLE);
+          try {
+            await checkSharedProviderAttach(
+              {
+                sharedRegistry,
+                harnessStore,
+                platformProviders,
+                providerEnvVars,
+                listCredentialEnvVars,
+                store,
+                sessionChannel,
+                logError: (obj, message) => req.log.error(obj, message),
+              },
+              lookup.agent,
+              v.value.providerNames,
+            );
+          } catch (err) {
+            if (err instanceof SharedProviderAttachRefusal) {
+              return reply.code(err.status).send(err.body);
             }
-          }
-          const existingCredentials = (await listCredentialEnvVars?.(lookup.agent.id)) ?? [];
-          const taken = new Map(
-            takenEnvVars({
-              harness: lookup.agent.harness,
-              platformProviderName,
-              liveProfiles: [],
-              existingCredentials,
-              channelReserved: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
-              sharedProviders: [],
-            }),
-          );
-          // The live platform instance's keys beyond the committed tables
-          // are the same source; a committed/harness sentence already in the
-          // map wins (it is the actionable remedy), so only new names land
-          // as the platform-provider source.
-          for (const envVar of liveEnvByProvider.get(platformProviderName) ?? []) {
-            if (!taken.has(envVar)) {
-              taken.set(envVar, {
-                kind: 'platform-provider',
-                providerName: platformProviderName,
-              });
-            }
-          }
-          const candidateProviderByEnvVar = new Map<string, string>();
-          for (const row of registered) {
-            const live = liveEnvByProvider.get(row.providerName) ?? [];
-            // r2 — the UNION, never a substitution: an instance created
-            // from an older profile may still inject the recorded key after
-            // a profile edit, and a resolved newer profile must not mask
-            // that. Unresolved live state leaves the recorded key only.
-            const candidateEnvVars = new Set<string>([row.envVar, ...live]);
-            for (const envVar of candidateEnvVars) {
-              const conflict = taken.get(envVar);
-              if (conflict !== undefined) {
-                return reply
-                  .code(400)
-                  .send(sharedProviderEnvVarConflict(row.providerName, envVar, conflict));
-              }
-              const otherProviderName = candidateProviderByEnvVar.get(envVar);
-              if (otherProviderName !== undefined) {
-                return reply.code(400).send(
-                  sharedProviderEnvVarConflict(row.providerName, envVar, {
-                    kind: 'candidate',
-                    otherProviderName,
-                  }),
-                );
-              }
-              candidateProviderByEnvVar.set(envVar, row.providerName);
-            }
-          }
-          // #92 r1 M5 — the rule-budget guard (the #171 seam): the candidate
-          // hosts enter the composed allowlist at the next recreate, so the
-          // ceiling-blind projection must count them BEFORE the write — an
-          // owner attaching a large catalogue could otherwise push the real
-          // composition past MAX_RULES and brick every start/recreate with a
-          // sanitized 502. 409, a distinct code (`quota_exceeded` stays
-          // PVC-ResourceQuota-only); the stored set is unchanged.
-          const agentConfig = await store.getConfig(lookup.agent.id);
-          // #354 — one candidate list feeds both the console-host refusal and
-          // the budget guard.
-          const candidateHosts = registered.flatMap((row) => row.hosts);
-          if (
-            sessionChannel !== undefined &&
-            candidateHosts.some((h) => isConsoleChannelHost(h, sessionChannel.publicOrigin))
-          ) {
-            return reply.code(400).send(CONSOLE_HOST_RESERVED);
-          }
-          // #354 — the chat declaration read above also feeds the budget
-          // projection (the platform console-channel rule).
-          if (
-            !withinRuleBudget({
-              harness: lookup.agent.harness,
-              agentHosts: agentConfig.allowedHosts,
-              approvedRules: await store.listApprovedNetworkRules(lookup.agent.id),
-              sharedHosts: candidateHosts,
-              sessionChannel:
-                sessionChannel === undefined
-                  ? undefined
-                  : {
-                      publicOrigin: sessionChannel.publicOrigin,
-                      chatDeclared: harnessRow !== undefined && isChatCatalogDeclared(harnessRow),
-                    },
-            })
-          ) {
-            return reply.code(409).send(SHARED_PROVIDER_RULE_BUDGET_EXCEEDED);
+            throw err;
           }
           try {
             await sharedRegistry.replaceAgentSharedProviders(

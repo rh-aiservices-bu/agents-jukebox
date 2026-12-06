@@ -291,6 +291,43 @@ export interface AgentOfferingRuntime {
 export interface AgentOfferingRelease extends OfferingProvenance {
   runtime: AgentOfferingRuntime;
   policyBaseline: OfferingOpenShellPolicy;
+  /** #367 — the connection declarations the setup status needs after the
+   *  request that supplied the document is gone. Optional: a row written
+   *  before the column existed carries none (setup then reports ready). */
+  connections?: OfferingConnection[];
+}
+
+/** #367 — one setup entry still missing before the agent can start. Names,
+ *  ids and binding refs only; never a value. */
+export type AgentSetupMissingKind = 'connection' | 'shared-provider' | 'network-opening' | 'start';
+
+export interface AgentSetupMissingItem {
+  kind: AgentSetupMissingKind;
+  /** The connection id (kind `connection`) or the provider name/binding
+   *  (kind `shared-provider`). */
+  name: string;
+  bindingRef?: string;
+  sharedProvider?: string;
+  /** `network-opening`: the exact host the admin ceiling refused. */
+  host?: string;
+  /** The typed refusal's error code when a step failed after the agent row
+   *  committed (#367 round 1); never a value. */
+  code?: string;
+  /** Present only when a step failed after the agent row committed. */
+  state?: 'failed';
+}
+
+/** `GET /api/agents/:id/setup` (#367): whether every required connection is
+ *  satisfied, and which are not. */
+export interface AgentSetupResponse {
+  ready: boolean;
+  missing: AgentSetupMissingItem[];
+}
+
+/** The `POST /api/agents/from-offering` response (#367). */
+export interface ProvisionAgentResponse {
+  agent: OfferingResponseAgent;
+  setup: AgentSetupResponse;
 }
 
 export type OfferingSetupState = 'pending' | 'action-required' | 'failed';

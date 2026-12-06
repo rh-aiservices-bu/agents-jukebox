@@ -10,6 +10,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(m25): provision agents from offering documents (#367, M25) — `POST
+  /api/agents/from-offering` creates an agent from a Record Store v0.2
+  offering (the document itself, or a reference to an approved repository at
+  a full commit), validates it against the deployment (enabled harness,
+  approved digest-pinned image, supported interface, policy baseline,
+  resolvable required bindings and task inputs with defaults applied),
+  records the release and the connection declarations on the agent, attaches
+  the offering's shared providers through the same #342 attach guard as the
+  shared-providers PUT, writes its allowed hosts under the admin ceiling
+  (a refused host is never granted) and starts the agent when no required
+  connection is missing. Requests are idempotent per owner and key: the
+  request hash excludes the key, a replay returns the recorded agent with
+  200, a different body under the same key is 409 `idempotency_conflict`,
+  and a crash after the ledger insert resumes on the same agent (re-applying
+  its hosts and starting it when its setup is complete); a concurrent
+  duplicate of the same key never creates a second agent or rolls back the
+  winner's — it returns the winner's agent or 409
+  `provisioning_in_progress`; the ledger's `pending|created|failed` state
+  makes a deleted agent's key answer `provisioning_agent_deleted` and lets
+  one retry take over a failed pre-create attempt. The auto-start runs the
+  start route's `checkRunningCap` (cap → that route's 409, agent created and
+  stopped) and records a runtime start failure as a `start` setup entry;
+  offering hosts the admin ceiling refused are recorded on the agent and
+  reported as `network-opening` setup entries — never composed, never
+  silently dropped. Migration
+  `027-provision-requests.sql` adds the ledger and the
+  `agents.offering_connections` column; `GET /api/agents/:id/setup` reports
+  the missing setup entries by id, name and binding ref only. Both routes
+  join the delegated-bearer allow-list; `agent.provision` is the new audit
+  event (names, ids and outcome only).
+
 - feat(offerings): resolve and validate offering documents (#365, M25) — the
   console validates a Record Store v0.2 offering definition itself, whether
   the caller supplies the document or a reference to one in an approved
