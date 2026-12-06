@@ -72,6 +72,13 @@ function agentRowFixture(shares: unknown[]): Record<string, unknown> {
     runtime_resources: null,
     policy_baseline: null,
     skill_revisions: null,
+    // #367 — the SELECT * shape's offering status columns, NULL for an old-way agent.
+    offering_connections: null,
+    offering_pending_openings: null,
+    offering_start_error: null,
+    offering_attach_failure: null,
+    offering_allowed_hosts: null,
+    offering_hosts_error: null,
     created_at: new Date('2026-01-01T00:00:00.000Z'),
     updated_at: new Date('2026-01-01T00:00:00.000Z'),
     shares,

@@ -21,8 +21,8 @@ export {
   registerNetworkRequestRoutes,
 } from './network-requests.js';
 export { createPresenceCollector } from './presence/collector.js';
-export { type AgentRouteDeps, registerAgentRoutes } from './routes.js';
 export { type ProvisionRouteDeps, registerProvisionRoutes } from './provision-routes.js';
+export { type AgentRouteDeps, registerAgentRoutes } from './routes.js';
 export {
   type AgentRuntime,
   type AgentRuntimeConfig,

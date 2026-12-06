@@ -90,7 +90,10 @@ function recordedImageDigest(image: string): string {
 }
 
 function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
-  if (row.offering_id === null) {
+  // A row without the recorded release (old-way agents, and the unit fakes
+  // that predate migration 025) carries null — or, in a fake, the column is
+  // absent entirely: both mean "no offering".
+  if (row.offering_id === null || row.offering_id === undefined) {
     return undefined;
   }
   const image = row.image_pin ?? '';
@@ -103,7 +106,7 @@ function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
     skillRevisions: row.skill_revisions as OfferingSkillRevision[],
     runtime: row.runtime_resources as AgentOfferingRuntime,
     policyBaseline: row.policy_baseline as OfferingOpenShellPolicy,
-    ...(row.offering_connections !== null ? { connections: row.offering_connections } : {}),
+    ...(row.offering_connections != null ? { connections: row.offering_connections } : {}),
   };
 }
 
@@ -122,17 +125,17 @@ function toAgent(row: AgentRow): Agent {
     generation: row.generation,
     sandboxName: row.sandbox_name,
     ...(offering !== undefined ? { offering } : {}),
-    ...(row.offering_pending_openings !== null && row.offering_pending_openings.length > 0
+    ...(Array.isArray(row.offering_pending_openings) && row.offering_pending_openings.length > 0
       ? { offeringPendingOpenings: row.offering_pending_openings }
       : {}),
-    ...(row.offering_start_error !== null ? { offeringStartError: row.offering_start_error } : {}),
-    ...(row.offering_attach_failure !== null
+    ...(row.offering_start_error != null ? { offeringStartError: row.offering_start_error } : {}),
+    ...(row.offering_attach_failure != null
       ? { offeringAttachFailure: row.offering_attach_failure }
       : {}),
-    ...(row.offering_allowed_hosts !== null
+    ...(Array.isArray(row.offering_allowed_hosts)
       ? { offeringAllowedHosts: row.offering_allowed_hosts }
       : {}),
-    ...(row.offering_hosts_error !== null ? { offeringHostsError: row.offering_hosts_error } : {}),
+    ...(row.offering_hosts_error != null ? { offeringHostsError: row.offering_hosts_error } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
