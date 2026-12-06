@@ -8,6 +8,13 @@
 // Invariant 3: `last_error` holds an `AgentRuntimeErrorCode` word | the two
 // store-local words (`agent_not_found`, `unexpected_error`) — never gateway
 // text. `channel_state`/`stop_reason` are reserved (#373/#374) and unused.
+//
+// Lock order — one order everywhere so concurrent intents cannot deadlock:
+// the `agents` row FIRST (FOR UPDATE), then its `agent_runtime` row.
+// `setDesiredState`, `requestRecreate` and the seed all follow it. The
+// reconciler never closes a cycle: `finishClaim` locks only the runtime row
+// while reading `agents` under MVCC, and claims take runtime rows with
+// SKIP LOCKED.
 import { AGENT_ID_PATTERN, type Agent, type AgentStatus } from '@agents-jukebox/shared';
 
 import type { TransactionalDb } from '../connection.js';
@@ -34,7 +41,8 @@ export interface LifecycleState {
 export interface AgentRuntimeStore {
   get(agentId: string): Promise<LifecycleState | undefined>;
   list(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
-  count(): Promise<number>;
+  isSeeded(): Promise<boolean>;
+  markSeeded(): Promise<void>;
   setDesiredState(
     agentId: string,
     desired: LifecycleDesiredState,
@@ -88,11 +96,11 @@ const LIFECYCLE_SELECT = `
     FROM agents a
     LEFT JOIN agent_runtime ar ON ar.agent_id = a.id`;
 
-/** The one-statement upsert reused by the intent writes: insert a baseline
- *  row (observed `off`, applied = the current generation — "the sandbox
- *  baseline is this generation") or keep the existing one, and reset the
- *  failure budget. `requestRecreate` binds a generation one behind the bump
- *  instead, which is what makes its step a recreate. */
+/** The upsert head reused by the intent writes: insert a baseline row
+ *  (observed `off`, applied = the current generation — "the sandbox baseline
+ *  is this generation") or keep the existing one, and reset the failure
+ *  budget. `requestRecreate` binds a generation one behind the bump instead,
+ *  which is what makes its step a recreate. */
 const INTENT_UPSERT_HEAD = `
   INSERT INTO agent_runtime (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)`;
 
@@ -127,37 +135,91 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       return out;
     },
 
-    async count() {
-      const result = await db.query<{ n: number }>('SELECT count(*)::int AS n FROM agent_runtime');
-      return result.rows[0]?.n ?? 0;
+    async isSeeded() {
+      const result = await db.query<{ seeded: boolean }>(
+        'SELECT seed_completed_at IS NOT NULL AS seeded FROM reconciler_state WHERE singleton',
+      );
+      return result.rows[0]?.seeded ?? false;
+    },
+
+    // Written only after a fully successful sweep (and the insert of every
+    // missing runtime row); a second replica's write is a no-op.
+    async markSeeded() {
+      await db.query(
+        `INSERT INTO reconciler_state (singleton, seed_completed_at)
+         VALUES (true, now())
+         ON CONFLICT (singleton) DO NOTHING`,
+      );
     },
 
     // The signature takes the actor for #374/#375's reuse (ADR-015 system
     // actors); #372 persists nothing from it — the route audits the intent.
+    // Lock order: the agents row first, then the runtime upsert. The
+    // single-statement CTE this replaced locked the runtime row before the
+    // agents row, which deadlocked a concurrent requestRecreate (agents →
+    // runtime) on the same agent.
     async setDesiredState(agentId, desired, _actor) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return undefined;
       }
-      const result = await db.query<LifecycleRow>(
-        `WITH upsert AS (
-           ${INTENT_UPSERT_HEAD}
-           SELECT a.id, 'off', a.generation, now(), now()
-             FROM agents a
-            WHERE a.id = $1
-           ON CONFLICT (agent_id) DO UPDATE
-             SET next_attempt_at = now(), attempts = 0, last_error = NULL, updated_at = now()
-           RETURNING agent_id, observed_state, applied_generation, attempts, last_error
-         )
-         UPDATE agents a
-            SET desired_state = $2
-           FROM upsert u
-          WHERE a.id = u.agent_id
-         RETURNING a.id AS agent_id, a.desired_state, a.generation, u.observed_state,
-                   u.applied_generation, u.attempts, u.last_error`,
-        [agentId, desired],
-      );
-      const row = result.rows[0];
-      return row === undefined ? undefined : toLifecycleState(row);
+      const client = await db.connect();
+      let destroy = false;
+      try {
+        await client.query('BEGIN');
+        try {
+          const locked = await client.query<{ generation: number }>(
+            'SELECT generation FROM agents WHERE id = $1 FOR UPDATE',
+            [agentId],
+          );
+          const agent = locked.rows[0];
+          if (agent === undefined) {
+            await client.query('ROLLBACK');
+            return undefined;
+          }
+          const upserted = await client.query<{
+            observed_state: string;
+            applied_generation: number | null;
+            attempts: number;
+            last_error: string | null;
+          }>(
+            `${INTENT_UPSERT_HEAD}
+             VALUES ($1, 'off', $2, now(), now())
+             ON CONFLICT (agent_id) DO UPDATE
+               SET next_attempt_at = now(), attempts = 0, last_error = NULL, updated_at = now()
+             RETURNING observed_state, applied_generation, attempts, last_error`,
+            [agentId, agent.generation],
+          );
+          const updated = await client.query<{ generation: number }>(
+            'UPDATE agents SET desired_state = $2 WHERE id = $1 RETURNING generation',
+            [agentId, desired],
+          );
+          const runtime = upserted.rows[0];
+          const row = updated.rows[0];
+          if (runtime === undefined || row === undefined) {
+            await client.query('ROLLBACK');
+            return undefined;
+          }
+          await client.query('COMMIT');
+          return {
+            agentId,
+            desiredState: desired,
+            observedState: runtime.observed_state as AgentStatus,
+            appliedGeneration: runtime.applied_generation,
+            generation: row.generation,
+            attempts: runtime.attempts,
+            lastError: runtime.last_error,
+          };
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            destroy = true;
+          }
+          throw err;
+        }
+      } finally {
+        client.release(destroy ? true : undefined);
+      }
     },
 
     async requestRecreate(agentId, _actor) {
@@ -171,6 +233,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
         try {
           // The generation bump + Agent mapping stays the shipped helper
           // (one UPDATE .. RETURNING): a vanished row yields undefined → 404.
+          // Lock order: the bump locks the agents row before the runtime
+          // upsert below — the store's one order (see the file header).
           const bumped = await bumpAgentGeneration(client, agentId);
           if (bumped === undefined) {
             await client.query('ROLLBACK');
@@ -247,6 +311,14 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       }
     },
 
+    // The upgrade seed's write. Runs on every tick until `markSeeded` — not
+    // only when the table is empty — and inserts a baseline row for exactly
+    // the agents that still lack one (one atomic INSERT … SELECT), so a
+    // partly-seeded table converges instead of being treated as done.
+    // Lock order: every listed agents row first (id order, so two replicas
+    // cannot cycle), then the runtime insert; a concurrent intent write on
+    // one of these agents either committed before the locks (its row makes
+    // NOT EXISTS skip it) or waits and re-applies after the seed.
     async seed(rows) {
       if (rows.length === 0) {
         return 0;
@@ -254,28 +326,49 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       const ids = rows.map((row) => row.agentId);
       const observed = rows.map((row) => row.observedState);
       const desired = rows.map((row) => row.desiredState);
-      // Only rows this statement inserted have their `desired_state`
-      // written, so a user intent that won the race is never clobbered.
-      // rowCount = the UPDATE's affected rows = exactly the inserted rows.
-      const result = await db.query(
-        `WITH ins AS (
-           INSERT INTO agent_runtime
-             (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)
-           SELECT s.id, s.observed, a.generation, now(), now()
-             FROM unnest($1::uuid[], $2::text[]) AS s(id, observed)
-             JOIN agents a ON a.id = s.id
-            WHERE NOT EXISTS (SELECT 1 FROM agent_runtime ar WHERE ar.agent_id = s.id)
-           ON CONFLICT (agent_id) DO NOTHING
-           RETURNING agent_id
-         )
-         UPDATE agents a
-            SET desired_state = s.desired
-           FROM unnest($1::uuid[], $3::text[]) AS s(id, desired)
-          WHERE a.id = s.id
-            AND a.id IN (SELECT agent_id FROM ins)`,
-        [ids, observed, desired],
-      );
-      return result.rowCount ?? 0;
+      const client = await db.connect();
+      let destroy = false;
+      try {
+        await client.query('BEGIN');
+        try {
+          await client.query(
+            'SELECT id FROM agents WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE',
+            [ids],
+          );
+          // Only rows this statement inserted have their `desired_state`
+          // written, so an intent that won the race is never clobbered.
+          // rowCount = the UPDATE's affected rows = exactly the inserted rows.
+          const result = await client.query(
+            `WITH ins AS (
+               INSERT INTO agent_runtime
+                 (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)
+               SELECT s.id, s.observed, a.generation, now(), now()
+                 FROM unnest($1::uuid[], $2::text[]) AS s(id, observed)
+                 JOIN agents a ON a.id = s.id
+                WHERE NOT EXISTS (SELECT 1 FROM agent_runtime ar WHERE ar.agent_id = s.id)
+               ON CONFLICT (agent_id) DO NOTHING
+               RETURNING agent_id
+             )
+             UPDATE agents a
+                SET desired_state = s.desired
+               FROM unnest($1::uuid[], $3::text[]) AS s(id, desired)
+              WHERE a.id = s.id
+                AND a.id IN (SELECT agent_id FROM ins)`,
+            [ids, observed, desired],
+          );
+          await client.query('COMMIT');
+          return result.rowCount ?? 0;
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            destroy = true;
+          }
+          throw err;
+        }
+      } finally {
+        client.release(destroy ? true : undefined);
+      }
     },
   };
 }

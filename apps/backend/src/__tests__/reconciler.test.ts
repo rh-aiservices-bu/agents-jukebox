@@ -16,7 +16,12 @@ import type { AgentStore } from '../agents/store.js';
 import type { TransactionalDb } from '../db/connection.js';
 import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
-import type { ClaimedRuntime, ClaimIntent } from '../reconciler/lease.js';
+import {
+  type ClaimedRuntime,
+  type ClaimIntent,
+  RECONCILE_LEASE_TTL_MS,
+  RECONCILE_STEP_WORST_CASE_MS,
+} from '../reconciler/lease.js';
 import {
   createReconcileLoop,
   type LeaseFns,
@@ -25,6 +30,7 @@ import {
   RECONCILE_PENDING_INTERVAL_MS,
   RECONCILE_STEP_BACKOFF_MS,
   type ReconcileLogger,
+  type ReconcileLoop,
   type ReconcileLoopDeps,
 } from '../reconciler/loop.js';
 import { selectAction } from '../reconciler/steps.js';
@@ -95,7 +101,7 @@ interface Row {
 }
 
 interface Harness {
-  loop: ReturnType<typeof createReconcileLoop>;
+  loop: ReconcileLoop;
   agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
   rows: Map<string, Row>;
   stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }>;
@@ -108,6 +114,8 @@ interface Harness {
     outcome: { attempts: string; lastError: string | null; nextAttemptAt: Date };
   }>;
   stats: { claims: number };
+  events: string[];
+  renewCount(): number;
   control: {
     renewResult: (() => boolean) | undefined;
     failObserve: boolean;
@@ -115,9 +123,13 @@ interface Harness {
     getAgentError: unknown;
     stepError: unknown;
     stepGate: Deferred | undefined;
+    afterClaim: (() => void) | undefined;
   };
   due(agentId: string): void;
   setDesiredState(agentId: string, desired: 'running' | 'stopped'): void;
+  bumpGeneration(agentId: string): void;
+  addAgent(agent: Agent): void;
+  newLoop(): ReconcileLoop;
   setPhase(agentId: string, phase: SandboxSummary['phase'] | 'absent'): void;
   projectionOf(agentId: string): AgentStatus;
 }
@@ -139,6 +151,9 @@ function makeHarness(opts?: {
   const seedCalls: Harness['seedCalls'] = [];
   const finishCalls: Harness['finishCalls'] = [];
   const stats = { claims: 0 };
+  const events: string[] = [];
+  let renewCalls = 0;
+  const seedState = { marked: false };
   const control: Harness['control'] = {
     renewResult: undefined,
     failObserve: false,
@@ -146,6 +161,7 @@ function makeHarness(opts?: {
     getAgentError: opts?.getAgentError,
     stepError: opts?.stepError,
     stepGate: undefined,
+    afterClaim: undefined,
   };
 
   const log: ReconcileLogger = {
@@ -159,13 +175,18 @@ function makeHarness(opts?: {
 
   const db = { query: async () => ({ rows: [] }) } as unknown as TransactionalDb;
 
-  const runtimeStore: Pick<AgentRuntimeStore, 'count' | 'seed' | 'discard'> = {
-    count: vi.fn(async () => rows.size),
+  const runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'> = {
+    isSeeded: vi.fn(async () => seedState.marked),
+    markSeeded: vi.fn(async () => {
+      seedState.marked = true;
+    }),
+    // The upgrade seed inserts ONLY the agents that lack a runtime row.
     seed: vi.fn(async (seedRows) => {
       seedCalls.push(seedRows);
+      let inserted = 0;
       for (const seedRow of seedRows) {
         const agent = agents.get(seedRow.agentId);
-        if (agent === undefined) {
+        if (agent === undefined || rows.has(seedRow.agentId)) {
           continue;
         }
         rows.set(seedRow.agentId, {
@@ -178,8 +199,9 @@ function makeHarness(opts?: {
           nextAt: Date.now() - 1,
           holder: null,
         });
+        inserted += 1;
       }
-      return seedRows.length;
+      return inserted;
     }),
     discard: vi.fn(async (agentId) => {
       rows.delete(agentId);
@@ -220,6 +242,7 @@ function makeHarness(opts?: {
     }),
     start: vi.fn(async (agent: Agent) => {
       stepCalls.push({ op: 'start', agentId: agent.id });
+      events.push('step:start');
       await awaitStepGate();
       if (control.stepError !== undefined) {
         throw control.stepError;
@@ -228,6 +251,7 @@ function makeHarness(opts?: {
     }),
     stop: vi.fn(async (agent: Agent) => {
       stepCalls.push({ op: 'stop', agentId: agent.id });
+      events.push('step:stop');
       await awaitStepGate();
       if (control.stepError !== undefined) {
         throw control.stepError;
@@ -236,6 +260,7 @@ function makeHarness(opts?: {
     }),
     recreate: vi.fn(async (agent: Agent) => {
       stepCalls.push({ op: 'recreate', agentId: agent.id });
+      events.push('step:recreate');
       await awaitStepGate();
       if (control.stepError !== undefined) {
         throw control.stepError;
@@ -248,6 +273,7 @@ function makeHarness(opts?: {
     claim: (async (_db, claimOpts) => {
       stats.claims += 1;
       const holder = claimOpts.holder;
+      const ttlMs = claimOpts.leaseTtlMs ?? 180_000;
       const now = Date.now();
       const claimed: ClaimedRuntime[] = [];
       for (const [agentId, row] of rows) {
@@ -255,7 +281,7 @@ function makeHarness(opts?: {
           continue;
         }
         row.holder = holder;
-        row.nextAt = now + 180_000;
+        row.nextAt = now + ttlMs;
         claimed.push({
           agentId,
           desiredState: row.desired,
@@ -266,9 +292,14 @@ function makeHarness(opts?: {
           lastError: row.lastError,
         });
       }
+      control.afterClaim?.();
       return claimed;
     }) as LeaseFns['claim'],
-    renew: (async () => control.renewResult?.() ?? true) as LeaseFns['renew'],
+    renew: (async () => {
+      renewCalls += 1;
+      events.push('renew');
+      return control.renewResult?.() ?? true;
+    }) as LeaseFns['renew'],
     finish: (async (_db, agentId, holder, intent, outcome) => {
       const row = rows.get(agentId);
       if (row === undefined || row.holder !== holder) {
@@ -277,18 +308,18 @@ function makeHarness(opts?: {
       row.holder = null;
       row.observed = outcome.observedState;
       // The production merge (lease.ts finishClaim): only an unchanged
-      // intent takes the outcome's budget/code/next due time and applied
-      // generation; a route intent that landed mid-step keeps its reset.
+      // intent takes the outcome's budget/code/next due time; the applied
+      // generation names the step's own generation and is recorded
+      // monotonically even when the intent moved.
       const intentUnchanged =
         row.desired === intent.desiredState &&
         row.generation === intent.generation &&
         row.attempts === intent.attempts;
-      if (
-        intentUnchanged &&
-        outcome.appliedGeneration !== undefined &&
-        outcome.appliedGeneration !== null
-      ) {
-        row.applied = outcome.appliedGeneration;
+      if (outcome.appliedGeneration !== undefined && outcome.appliedGeneration !== null) {
+        row.applied =
+          row.applied === null
+            ? outcome.appliedGeneration
+            : Math.max(row.applied, outcome.appliedGeneration);
       }
       if (intentUnchanged) {
         if (outcome.attempts === 'reset') {
@@ -304,15 +335,17 @@ function makeHarness(opts?: {
     }) as LeaseFns['finish'],
   };
 
-  const loop = createReconcileLoop({
-    db,
-    agentStore,
-    runtimeStore,
-    runtime,
-    log,
-    lease,
-    holder: 'test-holder',
-  });
+  const buildLoop = (): ReconcileLoop =>
+    createReconcileLoop({
+      db,
+      agentStore,
+      runtimeStore,
+      runtime,
+      log,
+      lease,
+      holder: 'test-holder',
+    });
+  const loop = buildLoop();
 
   return {
     loop,
@@ -324,7 +357,27 @@ function makeHarness(opts?: {
     seedCalls,
     finishCalls,
     stats,
+    events,
+    renewCount: () => renewCalls,
     control,
+    newLoop: buildLoop,
+    addAgent(agent) {
+      agents.set(agent.id, agent);
+    },
+    bumpGeneration(agentId) {
+      const agent = agents.get(agentId);
+      const row = rows.get(agentId);
+      if (agent === undefined || row === undefined) {
+        throw new Error(`no agent/row ${agentId}`);
+      }
+      const bumped = { ...agent, generation: agent.generation + 1 };
+      agents.set(agentId, bumped);
+      row.generation = bumped.generation;
+      row.desired = 'running';
+      row.attempts = 0;
+      row.lastError = null;
+      row.nextAt = Date.now() - 1;
+    },
     due(agentId) {
       const row = rows.get(agentId);
       if (row !== undefined) {
@@ -508,6 +561,96 @@ describe('reconciler loop (unit)', () => {
     });
     expect(harness.stats.claims).toBe(1);
     expect(harness.logs.some((line) => line.startsWith('reconciler: seeded 1 agents'))).toBe(true);
+  });
+
+  it('seed: a failed sweep plus a later intent row does not end the seed; the next successful tick fills the rest', async () => {
+    const harness = makeHarness({ agentIds: [A, B], seedStatusMapThrows: true });
+    await harness.loop.tickOnce();
+    expect(harness.rows.size).toBe(0);
+    // A successful Stop on A while the gateway is still down inserts one
+    // runtime row — the old `count() > 0` shortcut would now declare the
+    // upgrade seeded and never touch B.
+    addRow(harness, A, { desired: 'stopped', observed: 'off' });
+    harness.control.failSeedSweep = false;
+    harness.setPhase(B, 'ready');
+    await harness.loop.tickOnce();
+    expect(harness.seedCalls).toHaveLength(1);
+    expect(harness.seedCalls[0]?.map((row) => row.agentId)).toEqual([A, B]);
+    // A keeps the row its intent wrote; B got the sweep's baseline.
+    expect(harness.rows.get(A)).toMatchObject({ desired: 'stopped', observed: 'off' });
+    expect(harness.rows.get(B)).toMatchObject({
+      desired: 'running',
+      observed: 'running',
+      applied: 1,
+    });
+    expect(harness.logs.some((line) => line.startsWith('reconciler: seeded 1 agents'))).toBe(true);
+  });
+
+  it('seed: the durable marker stops reseeding for a later process; new agents stay with their intents', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    await harness.loop.tickOnce();
+    expect(harness.seedCalls).toHaveLength(1);
+    // An agent created after the marker is not a legacy agent: its desired
+    // state comes from its own intent path, and the seed must not re-sweep.
+    const C = 'c0000000-0000-4000-8000-000000000003';
+    harness.addAgent(makeAgent({ id: C }));
+    const restarted = harness.newLoop();
+    await restarted.tickOnce();
+    expect(harness.seedCalls).toHaveLength(1);
+    expect(harness.rows.has(C)).toBe(false);
+  });
+
+  it('the lease TTL covers the worst-case step and the step re-fences right before it', async () => {
+    expect(RECONCILE_STEP_WORST_CASE_MS).toBe(2 * 80_000 + 30_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBe(360_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_WORST_CASE_MS);
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'running', observed: 'off' });
+    harness.setPhase(A, 'absent');
+    await harness.loop.tickOnce();
+    expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
+    // One renew when the claimed row is picked up, one immediately before
+    // the destructive step.
+    expect(harness.renewCount()).toBe(2);
+    expect(harness.events).toEqual(['renew', 'renew', 'step:start']);
+  });
+
+  it('a lease lost between observation and the step is fenced out of the step', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'running', observed: 'off' });
+    harness.setPhase(A, 'absent');
+    harness.control.renewResult = () => harness.renewCount() === 1;
+    await harness.loop.tickOnce();
+    expect(harness.stepCalls).toEqual([]);
+    expect(harness.logs.some((line) => line.includes('before step'))).toBe(true);
+  });
+
+  it('a recreate bumped between claim and step applies once; the next tick does not replace again', async () => {
+    const harness = makeHarness({ agents: [makeAgent({ id: A, generation: 1 })] });
+    addRow(harness, A, { desired: 'running', observed: 'running', applied: 1, generation: 1 });
+    harness.setPhase(A, 'ready');
+    // The only route intent (a recreate) commits after the claim selected
+    // generation 1 but before the worker's fresh read: the step runs at 2.
+    harness.control.afterClaim = () => {
+      harness.control.afterClaim = undefined;
+      harness.bumpGeneration(A);
+    };
+    await harness.loop.tickOnce();
+    expect(harness.stepCalls).toEqual([{ op: 'recreate', agentId: A }]);
+    expect(harness.rows.get(A)).toMatchObject({
+      desired: 'running',
+      observed: 'starting',
+      generation: 2,
+      applied: 2,
+    });
+
+    // The replacement is starting at the generation the step applied: the
+    // next tick is pending, never a second delete-and-create of it.
+    harness.setPhase(A, 'starting');
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.stepCalls).toHaveLength(1);
+    expect(harness.rows.get(A)?.applied).toBe(2);
   });
 
   it('desired running / observed off -> one start, observed starting; then running without a second call', async () => {

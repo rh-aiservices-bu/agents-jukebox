@@ -3,8 +3,10 @@
 // case builds its own throwaway schema and drops it. This file is the SQL
 // evidence: the migration applies on an empty schema, `FOR UPDATE SKIP
 // LOCKED` + the time lease never let two pools step one agent concurrently,
-// an expired lease is taken over, the upgrade seed starts nothing, and the
-// holder-checked finish / discard+restore behave.
+// an expired lease is taken over, a step outliving the old TTL stays fenced,
+// the upgrade seed runs until its durable marker, concurrent intents take the
+// agents row first without deadlocking, and the holder-checked finish /
+// discard+restore behave.
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
@@ -19,6 +21,7 @@ import {
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import type { SandboxSummary } from '../gateway/client.js';
 import {
   type ClaimedRuntime,
   claimDueAgents,
@@ -103,6 +106,35 @@ async function setup(
     agentIds.push(id);
   }
   return { s, pools: [pool], agentIds };
+}
+
+/** A gateway sweep keyed by sandbox name (the seed's statusMap shape). */
+async function sandboxMap(
+  pool: Pool,
+  entries: ReadonlyArray<{ id: string; phase: SandboxSummary['phase'] }>,
+): Promise<Map<string, SandboxSummary>> {
+  const out = new Map<string, SandboxSummary>();
+  for (const entry of entries) {
+    const info = await pool.query<{ sandbox_name: string }>(
+      'SELECT sandbox_name FROM agents WHERE id = $1',
+      [entry.id],
+    );
+    const name = info.rows[0]?.sandbox_name;
+    if (name === undefined) {
+      continue;
+    }
+    out.set(name, {
+      id: `sbx-${entry.id}`,
+      name,
+      workspace: 'default',
+      phase: entry.phase,
+      labels: { 'agents-jukebox.io/agent': entry.id },
+      resourceVersion: '1',
+      serviceUrls: {},
+      restartCount: 0,
+    });
+  }
+  return out;
 }
 
 function makeLoop(
@@ -459,6 +491,207 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       await pool.query('DELETE FROM agents WHERE id = $1', [agentId]);
       await runtimeStore.restore(prior as LifecycleState);
       expect(await row(pool, agentId)).toBeUndefined();
+    } finally {
+      await s.drop();
+    }
+  });
+  it('the upgrade seed keeps running until its durable marker, filling agents a failed sweep left behind', async () => {
+    const { s, pools, agentIds } = await setup(3);
+    const pool = pools[0] as Pool;
+    try {
+      const [intentId, runningId, idleId] = agentIds as [string, string, string];
+      const phases = new Map<string, AgentStatus>([
+        [intentId, 'off'],
+        [runningId, 'running'],
+        [idleId, 'starting'],
+      ]);
+      const fake = makeFakeRuntime(phases);
+      fake.runtime.statusMap = async () => {
+        throw new Error('gateway unreachable');
+      };
+      const { loop } = makeLoop(pool, fake.runtime);
+      await loop.tickOnce();
+      const empty = await pool.query<{ n: number }>('SELECT count(*)::int AS n FROM agent_runtime');
+      expect(empty.rows[0]?.n).toBe(0);
+
+      // A successful Stop intent while the gateway is still down inserts one
+      // runtime row. The seed must not read that as "upgrade complete".
+      await bindAgentRuntimeStore(pool).setDesiredState(intentId, 'stopped', {
+        type: 'user',
+        sub: 'alice',
+      });
+
+      // Gateway recovers: one sandbox runs, one is starting, one is absent.
+      fake.runtime.statusMap = async () =>
+        sandboxMap(pool, [
+          { id: runningId, phase: 'ready' },
+          { id: idleId, phase: 'provisioning' },
+        ]);
+      await loop.tickOnce();
+
+      expect(await desiredState(pool, intentId)).toBe('stopped');
+      expect(await desiredState(pool, runningId)).toBe('running');
+      expect(await desiredState(pool, idleId)).toBe('running');
+      for (const agentId of agentIds) {
+        const seeded = await row(pool, agentId);
+        expect(seeded).toBeDefined();
+        expect(seeded?.lease_holder).toBeNull();
+      }
+      expect((await row(pool, runningId))?.observed_state).toBe('running');
+      expect((await row(pool, idleId))?.observed_state).toBe('starting');
+      // The sweep started nothing: a converged/pending read only.
+      expect(fake.mutating).toEqual([]);
+      const marker = await pool.query<{ done: boolean }>(
+        'SELECT seed_completed_at IS NOT NULL AS done FROM reconciler_state WHERE singleton',
+      );
+      expect(marker.rows[0]?.done).toBe(true);
+
+      // The marker is durable: a restarted process does not sweep again, and
+      // an agent created after it is not a legacy agent to seed.
+      const newId = randomUUID();
+      await createAgent(pool, {
+        id: newId,
+        name: `later-${newId.slice(0, 8)}`,
+        description: '',
+        ownerSub: 'alice',
+        harness: 'ccbox',
+        storageMode: 'private',
+        volumeName: `agent-${newId}`,
+        sharedVolumeName: null,
+      });
+      const { loop: restarted } = makeLoop(pool, fake.runtime);
+      await restarted.tickOnce();
+      expect(await row(pool, newId)).toBeUndefined();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a step longer than the old 180 s lease stays fenced: a second loop cannot claim it mid-step', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await bindAgentRuntimeStore(pool).setDesiredState(agentId, 'running', {
+        type: 'user',
+        sub: 'alice',
+      });
+      const gate = deferred();
+      // The gateway call is held open: a recreate may legally spend 190 s on
+      // two delete budgets plus a create, past the former 180 s TTL.
+      const fake = makeFakeRuntime(new Map([[agentId, 'off']]), gate.promise);
+      const { loop } = makeLoop(pool, fake.runtime, { holder: 'long-step' });
+      const tick = loop.tickOnce();
+      await vi.waitFor(() => expect(fake.intervals).toHaveLength(1), { timeout: 5_000 });
+      expect(fake.intervals[0]?.op).toBe('start');
+
+      // The claim parked the lease at the new TTL (360 s), not the old 180 s.
+      const claimed = await pool.query<{ full: boolean }>(
+        `SELECT lease_expires_at > now() + interval '350 seconds' AS full
+           FROM agent_runtime WHERE agent_id = $1`,
+        [agentId],
+      );
+      expect(claimed.rows[0]?.full).toBe(true);
+
+      // Simulate the step still running at the instant the old 180 s lease
+      // would have expired: 180 s remain on the new lease. A route signal
+      // makes next_attempt_at due, so only the lease fences the row.
+      await pool.query(
+        `UPDATE agent_runtime
+            SET lease_expires_at = now() + interval '180 seconds', next_attempt_at = now()
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      const pool2 = s.createPool(4);
+      expect(await claimDueAgents(pool2, { holder: 'second-loop' })).toEqual([]);
+
+      gate.resolve();
+      await tick;
+      const after = await row(pool, agentId);
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.observed_state).toBe('starting');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a recreate committed between claim and step replaces once; the marker prevents a second replacement', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      const actor = { type: 'user' as const, sub: 'alice' };
+      await runtimeStore.setDesiredState(agentId, 'running', actor);
+      await pool.query(
+        `UPDATE agent_runtime SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1)
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      const phases = new Map<string, AgentStatus>([[agentId, 'running']]);
+      const fake = makeFakeRuntime(phases);
+      let bumped = false;
+      // The only route intent commits after the claim selected generation 1
+      // but before the worker's fresh read: the step must run at generation
+      // 2 and record that.
+      const bumpLease: LeaseFns = {
+        claim: async (db, opts) => {
+          const claimed = await claimDueAgents(db, opts);
+          if (!bumped && claimed.length > 0) {
+            bumped = true;
+            const recreated = await runtimeStore.requestRecreate(agentId, actor);
+            expect(recreated?.agent.generation).toBe(2);
+          }
+          return claimed;
+        },
+        renew: renewLease,
+        finish: finishClaim,
+      };
+      const { loop } = makeLoop(pool, fake.runtime, { lease: bumpLease });
+      await loop.tickOnce();
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['recreate']);
+      const after = await row(pool, agentId);
+      expect(after?.applied_generation).toBe(2);
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.observed_state).toBe('starting');
+
+      // The replacement is starting at the generation the step applied: the
+      // next tick is pending, never a second delete-and-create of it.
+      phases.set(agentId, 'starting');
+      await loop.tickOnce();
+      expect(fake.intervals.filter((entry) => entry.op === 'recreate')).toHaveLength(1);
+      expect((await row(pool, agentId))?.applied_generation).toBe(2);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('concurrent start and recreate intents lock agents first and do not deadlock', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const pool2 = s.createPool(4);
+      const first = bindAgentRuntimeStore(pool);
+      const second = bindAgentRuntimeStore(pool2);
+      const actor = { type: 'user' as const, sub: 'alice' };
+      await first.setDesiredState(agentId, 'stopped', actor);
+      // A deadlock would reject one side with PostgreSQL 40P01.
+      const rounds = 20;
+      for (let i = 0; i < rounds; i += 1) {
+        const results = await Promise.allSettled([
+          first.setDesiredState(agentId, i % 2 === 0 ? 'running' : 'stopped', actor),
+          second.requestRecreate(agentId, actor),
+        ]);
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            throw result.reason;
+          }
+        }
+      }
+      const final = await first.get(agentId);
+      expect(final?.generation).toBe(1 + rounds);
     } finally {
       await s.drop();
     }

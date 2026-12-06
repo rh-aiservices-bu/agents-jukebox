@@ -490,9 +490,10 @@ async function run(): Promise<void> {
   // logger and its #87 credential scrubber for the rest of the process.
   runtimeWarn = (message) => app.log.warn(message);
   // #372 — the reconciler: one loop, leases in PostgreSQL. `start()`
-  // schedules the first tick, whose seed reads one gateway sweep before any
-  // row can be claimed; the signal is late-bound into the runtime above so a
-  // route's intent write wakes the loop without a dependency cycle.
+  // schedules the first tick; until the durable seed marker is set, each tick
+  // sweeps the gateway and seeds every agent that lacks a runtime row before
+  // any row can be claimed. The signal is late-bound into the runtime above
+  // so a route's intent write wakes the loop without a dependency cycle.
   const reconciler = createReconciler({
     db,
     agentStore,

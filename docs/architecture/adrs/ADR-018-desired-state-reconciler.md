@@ -18,7 +18,7 @@ gateway's outcome. That model has three costs the milestone must remove:
 3. **Nobody in flight.** Idle stop (#374) and wake-on-message (#375) need
    lifecycle to advance with no HTTP request at all.
 
-The [target architecture](target-architecture.md) § Lifecycle and the phase-5
+The [target architecture](../target-architecture.md) § Lifecycle and the phase-5
 plan (item 26.1) ask for a desired-state model: routes write what the user
 wants and return; a reconciler observes the sandbox, runs one existing runtime
 operation toward the intent, and records the outcome with backoff.
@@ -63,19 +63,27 @@ operation toward the intent, and records the outcome with backoff.
    machine; storing the projection would lose the ability to re-derive.
 3. **One loop, leases in PostgreSQL.** Each console replica runs one loop.
    Every poll (3 s, or immediately on a route's signal) claims up to 20 due
-   rows with `FOR UPDATE SKIP LOCKED` + a 180 s time lease, runs one step per
+   rows with `FOR UPDATE SKIP LOCKED` + a 360 s time lease, runs one step per
    row in a 4-worker pool, and records the outcome only if the lease is still
-   its own (holder-checked `finishClaim`). Renew is also the fencing check
-   before a mutating step. An expired lease is claimable by any loop: a
-   crashed or slow worker strands an agent for at most one TTL. The claim
-   parks `next_attempt_at` at the lease expiry (a crashed worker's row is
-   due again there); `finishClaim` re-locks the row and re-reads the intent
+   its own (holder-checked `finishClaim`). The TTL is derived from the step's
+   worst case — a recreate waits two 80 s delete budgets (admission plus
+   disappearance) and then one 30 s create RPC — doubled and floored to a
+   minute, so a step can never outlive its lease. Renew is also the fencing
+   check, run once before the observation and again immediately before a
+   mutating step. An expired lease is claimable by any loop: a crashed worker
+   strands an agent for at most one TTL. The claim parks `next_attempt_at` at
+   the lease expiry (a crashed worker's row is due again there);
+   `finishClaim` re-locks the row and re-reads the intent
    in one transaction: only an unchanged intent (desired state, generation
    and attempt budget) takes the step's attempts/`last_error`/next due time,
    while a route write landing mid-step has already reset the budget and set
    the row due now — the finish keeps that reset. The observed state is
-   recorded either way; the applied-generation marker only when the intent
-   matched, because it belongs to the step that ran for that intent.
+   recorded either way. The applied-generation marker names the generation
+   the step actually ran at (a recreate's fresh, possibly newer generation)
+   and is recorded monotonically even when the intent moved mid-step:
+   recording it is what stops the next tick from deleting and recreating a
+   replacement that was already applied; a newer intent still wins on the
+   next comparison.
    One console replica still runs today (#271's config-lock, revocation and
    socket-cap facts are untouched); the leases are what make item 28.2's
    multi-replica lifecycle safe.
@@ -118,14 +126,19 @@ operation toward the intent, and records the outcome with backoff.
 9. **Configuration writes keep the in-process lock.** Only lifecycle moved.
    The lock still covers DELETE, the config PUT, the credential create and
    the approval key space (`agent-lock.ts`).
-10. **The upgrade seed runs in the loop's first tick.** No SQL can know a
-    sandbox phase, so the first tick (when `agent_runtime` is empty and agents
-    exist) reads one `statusMap` sweep and writes `observed = desired = the
-    current phase`, `applied_generation = generation`. Nothing is started or
-    stopped: the next tick's action is `converged` or `pending`. A failed
-    sweep blocks claims and retries next tick. The seed's statement only
-    updates the rows it inserted, so a user intent that won the race is never
-    clobbered.
+10. **The upgrade seed runs until its durable marker.** No SQL can know a
+    sandbox phase, so every tick until `reconciler_state.seed_completed_at`
+    is set reads one `statusMap` sweep and inserts a baseline row
+    (`observed = desired = the current phase`, `applied_generation =
+    generation`) for every agent that still lacks one — one atomic
+    `INSERT … SELECT … WHERE NOT EXISTS`. The marker is written only after
+    the sweep and that insert both succeeded; a failed sweep plus an
+    unrelated intent row (which inserts one runtime row) therefore cannot
+    end the seed and strand the remaining legacy agents. Nothing is started
+    or stopped: the next tick's action is `converged` or `pending`. The
+    seed takes the agents rows in id order before its inserts (the store's
+    one lock order) and only updates the rows it inserted, so a user intent
+    that won the race is never clobbered.
 11. **Audit.** One line per committed intent, written by the route after the
     intent write: `agent.start`/`agent.stop` `{agentId, status}`;
     `agent.recreate` `{agentId, generation, status}`. The reconciler emits no

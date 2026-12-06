@@ -358,7 +358,7 @@ describe('createShutdownHandler', () => {
       expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(sweepStopSpy).toHaveBeenCalledTimes(1);
       expect(retentionStopSpy).toHaveBeenCalledTimes(1);
-      // #372 — the reconciler stops FIRST: no new claim/step during the drain.
+      // #372 — the reconciler stops FIRST: no new tick/claim during the drain.
       expect(order).toEqual(['reconciler-stop', 'stop', 'sweep-stop', 'retention-stop', 'close']);
       expect(exitSpy).toHaveBeenCalledWith(0);
     } finally {

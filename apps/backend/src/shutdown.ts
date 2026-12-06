@@ -49,9 +49,11 @@ export function loadShutdownConfig(env: Record<string, string | undefined>): Shu
 
 export function createShutdownHandler(deps: {
   app: Pick<FastifyInstance, 'close' | 'log'>;
-  // #372 — the reconciler stops FIRST: no new claim/step starts during the
-  // drain. An in-flight step is cut at pool close; its lease expires and the
-  // next pod/boot retries (idempotent by design, ADR-018).
+  // #372 — the reconciler stops FIRST: its timer is cleared, so no new tick
+  // or claim starts during the drain. An in-flight tick keeps the rows it
+  // already claimed and its current step is not canceled; a step cut at pool
+  // close leaves its lease to expire for the next pod/boot (idempotent by
+  // design, ADR-018).
   reconciler: Pick<Reconciler, 'stop'>;
   presenceCollector: Pick<PresenceCollector, 'stop'>;
   // #356 — the permission timeout sweep stops before `app.close()`, like the
@@ -80,11 +82,11 @@ export function createShutdownHandler(deps: {
     }
     shuttingDown = true;
     deps.app.log.info({ signal, graceMs: deps.graceMs }, 'shutdown: signal received; draining');
-    // Stop scheduling work first: no new reconcile step or presence tick
-    // can start while the drain waits. (An in-flight tick's DB writes may
-    // still be cut at pool close — accepted residual: rows are idempotent
-    // upserts and the next pod re-derives state from the taps; a cut
-    // reconcile step's lease expires and the next boot retries.)
+    // Stop scheduling work first: the reconciler's timer is cleared, so no
+    // new tick/claim starts, and the sweeps take no new batch. An in-flight
+    // tick keeps the rows it already claimed and its current step is not
+    // canceled; a step cut at pool close leaves its lease to expire and the
+    // next pod/boot retries (idempotent by design).
     deps.reconciler.stop();
     deps.presenceCollector.stop();
     deps.permissionSweeper.stop();

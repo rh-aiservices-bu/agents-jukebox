@@ -9,14 +9,29 @@
 // the row and re-reads the intent before writing: only an unchanged intent
 // takes the step's attempts/`last_error`/next due time; a route intent that
 // landed mid-step reset the budget and set `next_attempt_at = now()`, and
-// the finish keeps that reset.
+// the finish keeps that reset. The applied-generation marker is recorded
+// monotonically even when the intent changed — it names the generation the
+// step actually ran at, so a completed replacement is never replayed.
 import type { AgentStatus } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../db/connection.js';
 import type { LifecycleDesiredState } from '../db/stores/agent-runtime-store.js';
 
-/** > deleteTimeoutMs max (80 s) + create (30 s) + retries. */
-export const RECONCILE_LEASE_TTL_MS = 180_000;
+/** The delete leg runs two 80 s budgets — admission plus disappearance
+ *  (`DELETE_TIMEOUT_MS_MAX` in runtime.ts, `deleteAndWait` in
+ *  gateway/client.ts) — and the create leg one 30 s RPC (the compiled
+ *  `GATEWAY_RPC_CREATE_TIMEOUT_MS` default). */
+const RECONCILE_STEP_DELETE_BUDGET_MS = 2 * 80_000;
+const RECONCILE_STEP_CREATE_BUDGET_MS = 30_000;
+/** The longest one step can hold the gateway (reads excluded). */
+export const RECONCILE_STEP_WORST_CASE_MS =
+  RECONCILE_STEP_DELETE_BUDGET_MS + RECONCILE_STEP_CREATE_BUDGET_MS;
+/** Twice the worst-case step, floored to whole minutes (360 s): a second
+ *  loop can never claim a row while any step — even one that hits every
+ *  gateway deadline — is still running. The loop renews immediately before
+ *  the step, so the 360 s window starts there. */
+export const RECONCILE_LEASE_TTL_MS =
+  Math.floor((2 * RECONCILE_STEP_WORST_CASE_MS) / 60_000) * 60_000;
 export const RECONCILE_BATCH = 20;
 
 export interface ClaimedRuntime {
@@ -185,7 +200,7 @@ export async function finishClaim(
             SET lease_holder = NULL,
                 lease_expires_at = NULL,
                 observed_state = $3,
-                applied_generation = COALESCE($4, applied_generation),
+                applied_generation = GREATEST(applied_generation, $4::int),
                 attempts = $5,
                 last_error = $6,
                 next_attempt_at = $7,
@@ -195,11 +210,14 @@ export async function finishClaim(
           agentId,
           holder,
           outcome.observedState,
-          // A step's applied-generation marker belongs to the intent it ran
-          // for: when a route intent landed mid-step, keep the row's value —
-          // the next tick re-derives the action (and a pending recreate is
-          // not marked applied by a converged observation of the old sandbox).
-          intentUnchanged ? (outcome.appliedGeneration ?? null) : null,
+          // The generation the STEP actually ran at (a recreate's fresh,
+          // possibly newer generation). Recorded even when the claimed intent
+          // moved on: the row then reads as applied for that generation and
+          // the next tick re-derives against the newer one, while dropping
+          // the marker would recreate — and delete — the replacement again.
+          // GREATEST keeps a newer marker; NULL means "no marker from this
+          // outcome".
+          outcome.appliedGeneration ?? null,
           intentUnchanged ? attemptsAfter(outcome.attempts, row.attempts) : row.attempts,
           intentUnchanged ? outcome.lastError : row.last_error,
           intentUnchanged ? outcome.nextAttemptAt : row.next_attempt_at,

@@ -555,9 +555,10 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       }
       return out;
     },
-    async count() {
-      return states.size;
+    async isSeeded() {
+      return true;
     },
+    async markSeeded() {},
     async setDesiredState(agentId, desired, actor) {
       writes.push({ agentId, desired, actor });
       const next: LifecycleState = {

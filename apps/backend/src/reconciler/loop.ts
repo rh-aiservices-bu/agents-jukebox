@@ -5,8 +5,8 @@
 // lease TTL.
 //
 // Invariant 3: every log line carries ids, codes and counts only — never a
-// gateway message. The upgrade seed (the first tick) reads one gateway sweep
-// and writes nothing to a sandbox.
+// gateway message. The upgrade seed sweeps the gateway on every tick until
+// its durable marker is set and writes nothing to a sandbox.
 import { randomUUID } from 'node:crypto';
 import type { AgentStatus } from '@agents-jukebox/shared';
 
@@ -59,7 +59,7 @@ export interface ReconcileLoopDeps {
   /** finishClaim runs its own transaction (the re-lock + intent re-read). */
   db: TransactionalDb;
   agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
-  runtimeStore: Pick<AgentRuntimeStore, 'count' | 'seed' | 'discard'>;
+  runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'>;
   runtime: Pick<AgentRuntime, 'observe' | 'statusMap' | 'start' | 'stop' | 'recreate'>;
   log: ReconcileLogger;
   /** The three lease functions from ./lease.js (the `statusMapCacheMs`
@@ -107,19 +107,19 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   let seeded = false;
 
   /** The upgrade seed (ADR-018 § Upgrade): no SQL can know a sandbox phase,
-   *  so the first tick reads one gateway sweep and writes `observed =
-   *  desired = the current phase` with `applied = generation`. Nothing is
-   *  started or stopped: the next tick's action is `converged`/`pending`. */
+   *  so the sweep reads the gateway and writes `observed = desired = the
+   *  current phase` with `applied = generation` for every agent that lacks a
+   *  runtime row. Runs on every tick until the DURABLE marker is set — a
+   *  failed sweep plus any later intent row (which inserts one runtime row)
+   *  must not end the seed — and marks completion only after the sweep and
+   *  the insert-missing write both succeeded. Nothing is started or stopped:
+   *  the next tick's action is `converged`/`pending`. */
   async function seed(): Promise<boolean> {
-    if ((await deps.runtimeStore.count()) > 0) {
+    if (seeded || (await deps.runtimeStore.isSeeded())) {
       seeded = true;
       return true;
     }
     const agents = await deps.agentStore.listAllAgents();
-    if (agents.length === 0) {
-      seeded = true;
-      return true;
-    }
     let map: Map<string, SandboxSummary>;
     try {
       map = await deps.runtime.statusMap();
@@ -136,9 +136,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       return { agentId: agent.id, observedState: observed, desiredState: desired };
     });
     const inserted = await deps.runtimeStore.seed(rows);
+    await deps.runtimeStore.markSeeded();
     const running = rows.filter((row) => row.desiredState === 'running').length;
     deps.log.info(
-      `reconciler: seeded ${inserted} agents (running ${running}, stopped ${rows.length - running})`,
+      `reconciler: seeded ${inserted} agents (swept ${rows.length}, running ${running})`,
     );
     seeded = true;
     return true;
@@ -206,6 +207,14 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: row.lastError,
         nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
       });
+      return;
+    }
+    // The step is the destructive sub-operation (a recreate deletes up to
+    // two gateway budgets, then creates): renew right before it, so the
+    // whole step runs inside one fresh TTL window and the fencing check
+    // still refuses a lease stolen while the observation ran.
+    if (!(await lease.renew(deps.db, row.agentId, holder, leaseTtlMs))) {
+      deps.log.warn(`reconciler: lease lost for ${row.agentId} before step; outcome discarded`);
       return;
     }
     try {

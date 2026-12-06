@@ -346,7 +346,12 @@ gateway facade stays the SDK import boundary, ADR-009).
   `off|starting|running|stopping|error` from the gateway's own
   `listSandboxes`/`getSandbox` phase plus a label check
   (`agents-jukebox.io/agent=<id>`), each time it is read. No status
-  column exists on the `agents` table.
+  column exists on the `agents` table. *Partly superseded by
+  [ADR-018](ADR-018-desired-state-reconciler.md) (#372):* the API status
+  is still projected, never a live gateway read on the request path, but
+  the projection now folds the desired state (`agents.desired_state`), the
+  coarse phase the reconciler stores in `agent_runtime.observed_state` and
+  the applied-vs-current generation into the same five words.
 - **Recreate** bumps `generation`, deletes the existing sandbox (waiting
   on the configured timeout, `agentRuntime.deleteTimeoutMs`), then
   creates a new one at the bumped generation — never the reverse order,
