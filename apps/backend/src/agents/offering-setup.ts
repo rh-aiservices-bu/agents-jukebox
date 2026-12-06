@@ -37,8 +37,11 @@ export async function computeOfferingSetup(input: OfferingSetupInput): Promise<A
           ...(bindingRef !== undefined ? { bindingRef } : {}),
         });
       } else if (!attached.has(provider)) {
+        // The logical binding resolved to a provider name; the provider is
+        // not attached yet (the follow-up `binding_ref` mapping lands as a
+        // separate issue).
         missing.push({
-          kind: 'connection',
+          kind: 'binding',
           name: connection.id,
           bindingRef: bindingRef ?? '',
           sharedProvider: provider,

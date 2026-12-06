@@ -313,10 +313,15 @@ exactly once through the same adopt/PVC/hosts/start path, while a fresh
 on it, so a stalled original that lost the lease can neither delete nor
 publish over the takeover. Adoption of an existing agent is allowed only on
 the SAME ledger row (resume/takeover); a different key using a taken name
-answers 409 `agent_name_taken` before any write. A provider/gateway failure
-after the agent row commits marks the row `failed` (same-key retry resumes);
-a running-cap refusal keeps the row `created` and records the refusal as a
-`start` setup entry. The credential-save route rechecks an offering agent's setup
+answers 409 `agent_name_taken` before any write. A provider attach failure after the agent row commits does NOT roll back:
+the agent is published (201) with a names-only `provider` setup entry (and
+`binding` entries for its resolved-but-unattached bindings), and the same key
+later resumes the attach. A runtime start failure likewise keeps the agent
+published with a `start` entry and the same key resumes the start. A
+running-cap refusal keeps the row `created` with the same `start` entry. A
+failure that must roll back (volume/agent write) performs the fenced cleanup
+BEFORE marking the row `failed`, so no takeover can observe `failed` while
+the agent/PVC is still being removed. The credential-save route rechecks an offering agent's setup
 and starts it cap-aware when the last required credential made it complete
 (the credential response is unchanged).
 

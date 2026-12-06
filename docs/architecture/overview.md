@@ -552,9 +552,11 @@ than the lease is a crashed winner and may be taken over the same way, while
 a fresh `pending` answers in-progress. A `holder` fencing token makes publish
 and rollback compare-and-set on the attempt, so a stalled original cannot
 publish or delete over a takeover; adopted agents are allowed only on the
-same ledger row, and a failed provider/gateway step marks the row failed
-(with a same-key retry) while a cap refusal keeps `created` plus a `start`
-setup entry. The provider attach takes the per-agent
+same ledger row; a provider attach or runtime start failure after the commit
+keeps the published agent with `provider`/`binding` or `start` setup entries
+(the same key resumes that step), a consistency failure rolls back before
+marking the row failed so no takeover sees a half-deleted agent, and a cap
+refusal keeps `created` plus a `start` setup entry. The provider attach takes the per-agent
 lock (the shared-providers PUT's discipline), saving the last required
 credential restarts a ready stopped offering agent (cap-aware), and an
 unresolved required binding answers the spec's `binding_unresolved` code.

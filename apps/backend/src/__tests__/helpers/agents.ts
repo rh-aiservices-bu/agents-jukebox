@@ -762,6 +762,17 @@ export function createMemoryAgentStore(opts?: {
       stored.agent.updatedAt = nextTimestamp();
     },
 
+    async setOfferingAttachFailure(agentId, failure) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return;
+      if (failure === null) {
+        delete stored.agent.offeringAttachFailure;
+      } else {
+        stored.agent.offeringAttachFailure = { ...failure, providers: [...failure.providers] };
+      }
+      stored.agent.updatedAt = nextTimestamp();
+    },
+
     async setOfferingStartError(agentId, error) {
       const stored = byId.get(agentId);
       if (stored === undefined) return;

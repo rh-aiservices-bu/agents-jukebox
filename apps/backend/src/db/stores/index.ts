@@ -63,6 +63,7 @@ export {
   resolveAgentAccess,
   SharedVolumeRegistryMissingError,
   type ShareGrant,
+  setAgentOfferingAttachFailure,
   setAgentOfferingPendingOpenings,
   setAgentOfferingStartError,
   stampAgentUpdatedAt,

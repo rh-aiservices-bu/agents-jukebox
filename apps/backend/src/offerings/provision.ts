@@ -35,6 +35,7 @@ import {
 import type { AgentErrorBody } from '../agents/access.js';
 import { computeOfferingSetup } from '../agents/offering-setup.js';
 import { AgentRuntimeError } from '../agents/runtime.js';
+import { SharedProviderAttachRefusal } from '../agents/shared-provider-attach.js';
 import type { AgentStore } from '../agents/store.js';
 import { AgentVolumeError, agentVolumeName } from '../agents/volumes.js';
 import {
@@ -131,6 +132,10 @@ export interface ProvisionDeps {
   start(agent: Agent): Promise<unknown>;
   statusOf(agent: Agent): Promise<AgentStatus>;
   recordPendingOpenings(agentId: string, hosts: readonly string[]): Promise<void>;
+  recordAttachFailure(
+    agentId: string,
+    failure: { code: string; providers: string[] } | null,
+  ): Promise<void>;
   recordStartError(agentId: string, code: string): Promise<void>;
   clearStartError(agentId: string): Promise<void>;
   /** Bounded wait for a concurrent winner to record its agent (#367 r1):
@@ -602,11 +607,38 @@ async function finishProvisioning(
       }
     }
   }
-  await deps.attachSharedProviders(agent.id, [...new Set(providerNames)]);
+  const uniqueProviders = [...new Set(providerNames)];
+  let attachFailure: AgentSetupResponse['missing'][number] | undefined;
+  try {
+    await deps.attachSharedProviders(agent.id, uniqueProviders);
+    await deps.recordAttachFailure(agent.id, null);
+  } catch (err) {
+    if (err instanceof SharedProviderAttachRefusal) {
+      // Partial failure (#367 r5): the agent row and PVC are kept and
+      // published with a names-only `provider` setup entry; the same key
+      // later resumes the attach. Never a rollback.
+      const failure = {
+        code: err.body.error.code,
+        providers: uniqueProviders,
+      };
+      await deps.recordAttachFailure(agent.id, failure);
+      attachFailure = {
+        kind: 'provider',
+        name: uniqueProviders[0] ?? 'offering',
+        providers: [...uniqueProviders],
+        code: failure.code,
+      };
+    } else {
+      throw err;
+    }
+  }
   const refused = await applyAllowedHosts(deps, agent.id, offering);
   await deps.recordPendingOpenings(agent.id, refused);
   const computed = await setupForAgent(deps, agent, offering.configuration.connections);
-  return withProvisioningEntries(computed, refused);
+  const withOpenings = withProvisioningEntries(computed, refused);
+  return attachFailure === undefined
+    ? withOpenings
+    : { ready: false, missing: [...withOpenings.missing, attachFailure] };
 }
 
 /** Start when the setup is complete; a cap refusal propagates (the route
@@ -708,18 +740,71 @@ async function waitForSettled(
   }
 }
 
-/** A completed replay is a READ: return the recorded agent and its stored
- *  setup state; never attach, write hosts or start again. */
+async function providerNamesFor(
+  deps: ProvisionDeps,
+  connections: readonly OfferingConnection[],
+): Promise<string[]> {
+  const names: string[] = [];
+  for (const connection of connections) {
+    if (connection.source === 'organization' && connection.bindingRef !== undefined) {
+      const provider = await deps.resolveBinding(connection.bindingRef);
+      if (provider !== undefined) {
+        names.push(provider);
+      }
+    }
+  }
+  return [...new Set(names)];
+}
+
+/** A completed replay is a read — unless a recorded partial failure exists,
+ *  in which case the SAME key resumes exactly that step (#367 r5). */
 async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<ProvisionResult> {
-  const base = await setupForAgent(deps, agent, agent.offering?.connections ?? []);
-  return {
-    agent,
-    setup: withStartError(
-      withProvisioningEntries(base, agent.offeringPendingOpenings ?? []),
-      agent.offeringStartError,
-    ),
-    created: false,
-  };
+  let current = agent;
+  const resumedPartial =
+    current.offeringAttachFailure !== undefined || current.offeringStartError !== undefined;
+  const connections = current.offering?.connections ?? [];
+  if (current.offeringAttachFailure !== undefined) {
+    const names = await providerNamesFor(deps, connections);
+    try {
+      await deps.attachSharedProviders(current.id, names);
+      await deps.recordAttachFailure(current.id, null);
+    } catch {
+      // Still refused: keep the recorded failure and publish it below.
+    }
+    const fresh = await deps.store.getAgentWithShares(current.id);
+    if (fresh !== undefined) {
+      current = fresh.agent;
+    }
+  }
+  const base = await setupForAgent(deps, current, connections);
+  let setup = withProvisioningEntries(base, current.offeringPendingOpenings ?? []);
+  if (current.offeringAttachFailure !== undefined) {
+    setup = {
+      ready: false,
+      missing: [
+        ...setup.missing,
+        {
+          kind: 'provider',
+          name: current.offeringAttachFailure.providers[0] ?? 'offering',
+          providers: current.offeringAttachFailure.providers,
+          code: current.offeringAttachFailure.code,
+        },
+      ],
+    };
+  }
+  if (base.ready && resumedPartial) {
+    // The resumed step completed the setup: start now (the runtime treats an
+    // already-running agent as an idempotent no-op), cap-aware.
+    const started = await startProvision(
+      deps,
+      current,
+      withProvisioningEntries(base, current.offeringPendingOpenings ?? []),
+    );
+    setup = started.setup;
+  } else if (current.offeringStartError !== undefined) {
+    setup = withStartError(setup, current.offeringStartError);
+  }
+  return { agent: current, setup, created: false };
 }
 
 async function readCompleted(
@@ -935,16 +1020,15 @@ export async function executeProvision(
         ...(refusal !== undefined ? { refusal } : {}),
       };
     } catch (err) {
-      // Fenced failure: mark the row first. Only the attempt that still owns
-      // it may roll back, and only an agent THIS attempt created. A lost
-      // lease means the takeover owns the row (and any survivor agent).
-      const stillOwner = await deps.requests
-        .markFailed(ownerSub, request.idempotencyKey, attempt)
-        .catch(() => false);
-      if (stillOwner && created) {
+      // Fenced failure (#367 r5): roll back BEFORE marking failed so no
+      // takeover can observe `failed` while the agent/PVC is still being
+      // deleted. The heartbeat keeps the row fresh during the cleanup, and
+      // only an agent THIS attempt created is removed.
+      if (created) {
         await deps.store.deleteAgent(agent.id, ownerSub).catch(() => undefined);
         await deps.removeVolume(agent.volumeName).catch(() => undefined);
       }
+      await deps.requests.markFailed(ownerSub, request.idempotencyKey, attempt).catch(() => false);
       if (err instanceof AgentVolumeError) {
         throw new ProvisionVolumeError(
           err.code === 'quota_exceeded' ? 'quota_exceeded' : 'provision_failed',

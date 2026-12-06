@@ -42,6 +42,7 @@ interface AgentRow {
   offering_connections: OfferingConnection[] | null;
   offering_pending_openings: string[] | null;
   offering_start_error: string | null;
+  offering_attach_failure: { code: string; providers: string[] } | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -123,6 +124,9 @@ function toAgent(row: AgentRow): Agent {
       ? { offeringPendingOpenings: row.offering_pending_openings }
       : {}),
     ...(row.offering_start_error !== null ? { offeringStartError: row.offering_start_error } : {}),
+    ...(row.offering_attach_failure !== null
+      ? { offeringAttachFailure: row.offering_attach_failure }
+      : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -301,6 +305,17 @@ export async function setAgentOfferingPendingOpenings(
   await db.query(
     'UPDATE agents SET offering_pending_openings = $2, updated_at = now() WHERE id = $1',
     [agentId, hosts.length === 0 ? null : JSON.stringify(hosts)],
+  );
+}
+
+export async function setAgentOfferingAttachFailure(
+  db: Queryable,
+  agentId: string,
+  failure: { code: string; providers: string[] } | null,
+): Promise<void> {
+  await db.query(
+    'UPDATE agents SET offering_attach_failure = $2, updated_at = now() WHERE id = $1',
+    [agentId, failure === null ? null : JSON.stringify(failure)],
   );
 }
 

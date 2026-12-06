@@ -32,9 +32,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   with a per-step heartbeat during long binds and a `holder` fencing token so
   a stalled attempt can never publish or delete over the takeover, while a
   fresh pending stays in-progress and cross-key name reuse answers
-  `agent_name_taken`; a post-commit provider/gateway failure marks the row
-  failed for a same-key retry, and a running-cap refusal keeps `created` with
-  a `start` setup entry; the winner publishes the agent id together with
+  `agent_name_taken`; a post-commit provider attach or runtime start failure
+  keeps the agent published with names-only `provider`/`binding` or `start`
+  setup entries and the same key resumes that step, a consistency failure
+  rolls back before marking the row failed, and a running-cap refusal keeps
+  `created` with a `start` setup entry; the winner publishes the agent id together with
   `created` only after every durable step and the start attempt (a duplicate
   never sees a half-provisioned agent, and a completed replay is a pure
   read); the ledger's `pending|created|failed` state

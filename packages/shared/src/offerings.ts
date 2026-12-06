@@ -299,7 +299,13 @@ export interface AgentOfferingRelease extends OfferingProvenance {
 
 /** #367 — one setup entry still missing before the agent can start. Names,
  *  ids and binding refs only; never a value. */
-export type AgentSetupMissingKind = 'connection' | 'shared-provider' | 'network-opening' | 'start';
+export type AgentSetupMissingKind =
+  | 'connection'
+  | 'binding'
+  | 'provider'
+  | 'shared-provider'
+  | 'network-opening'
+  | 'start';
 
 export interface AgentSetupMissingItem {
   kind: AgentSetupMissingKind;
@@ -310,6 +316,8 @@ export interface AgentSetupMissingItem {
   sharedProvider?: string;
   /** `network-opening`: the exact host the admin ceiling refused. */
   host?: string;
+  /** `provider`: the provider names whose attach failed (names only). */
+  providers?: string[];
   /** The typed refusal's error code when a step failed after the agent row
    *  committed (#367 round 1); never a value. */
   code?: string;

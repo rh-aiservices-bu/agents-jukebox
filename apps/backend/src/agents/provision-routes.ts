@@ -431,6 +431,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         },
         statusOf: (agent) => runtime.statusOf(agent),
         recordPendingOpenings: (agentId, hosts) => store.setOfferingPendingOpenings(agentId, hosts),
+        recordAttachFailure: (agentId, failure) => store.setOfferingAttachFailure(agentId, failure),
         recordStartError: (agentId, code) => store.setOfferingStartError(agentId, code),
         clearStartError: (agentId) => store.setOfferingStartError(agentId, null),
         ...(provisionPollMs !== undefined ? { provisionPollMs } : {}),
@@ -485,6 +486,14 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
       });
       for (const host of lookup.agent.offeringPendingOpenings ?? []) {
         setup.missing.push({ kind: 'network-opening', name: host, host });
+      }
+      if (lookup.agent.offeringAttachFailure !== undefined) {
+        setup.missing.push({
+          kind: 'provider',
+          name: lookup.agent.offeringAttachFailure.providers[0] ?? 'offering',
+          providers: lookup.agent.offeringAttachFailure.providers,
+          code: lookup.agent.offeringAttachFailure.code,
+        });
       }
       if (lookup.agent.offeringStartError !== undefined) {
         setup.missing.push({

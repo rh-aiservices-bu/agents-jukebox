@@ -502,7 +502,7 @@ describe('#367 provisioning and setup', () => {
     expect(JSON.stringify(setupBody)).not.toContain('ORG_MODEL_KEY');
   });
 
-  it('a refused provider attach fails the provision and rolls back its own agent', async () => {
+  it('a refused provider attach retains the agent (201) and the same key resumes it', async () => {
     const local = await setup({ modelEnvVar: 'OPENCODE_API_KEY' });
     try {
       const res = await local.app.inject({
@@ -511,19 +511,55 @@ describe('#367 provisioning and setup', () => {
         headers: sessionHeaders(local.app, OWNER),
         payload: body('paul-agent', 'idem-key-0008'),
       });
-      expect(res.statusCode).toBe(400);
-      expect(res.json()).toMatchObject({
-        error: { code: 'shared_provider_env_var_conflict' },
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        agent: { id: string };
+        setup: {
+          ready: boolean;
+          missing: Array<{ kind: string; providers?: string[]; code?: string }>;
+        };
+      };
+      expect(payload.setup.ready).toBe(false);
+      expect(payload.setup.missing).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'provider', code: 'shared_provider_env_var_conflict' }),
+          expect.objectContaining({ kind: 'binding' }),
+        ]),
+      );
+      expect(await local.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      const read = await local.app.inject({
+        method: 'GET',
+        url: `/api/agents/${payload.agent.id}/setup`,
+        headers: sessionHeaders(local.app, OWNER),
       });
-      expect(await local.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
-      expect(local.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
+      expect(read.json()).toMatchObject({
+        ready: false,
+        missing: expect.arrayContaining([
+          expect.objectContaining({ kind: 'provider' }),
+          expect.objectContaining({ kind: 'binding' }),
+        ]),
+      });
+      // Fix the registry, retry the SAME key: the attach resumes and the
+      // agent becomes ready without a second create.
+      await local.registry.deleteSharedProviderGuarded('org-model-default');
+      await local.registry.insertSharedProvider({
+        providerName: 'org-model-default',
+        displayName: 'org-model-default',
+        harness: null,
+        hosts: [],
+        envVar: 'ORG_MODEL_KEY',
+        createdBy: 'admin',
+      });
       const retry = await local.app.inject({
         method: 'POST',
         url: '/api/agents/from-offering',
         headers: sessionHeaders(local.app, OWNER),
         payload: body('paul-agent', 'idem-key-0008'),
       });
-      expect(retry.statusCode).toBe(400);
+      expect(retry.statusCode).toBe(200);
+      expect((retry.json() as { setup: { ready: boolean } }).setup.ready).toBe(true);
+      expect(await local.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+      expect(local.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
     } finally {
       await local.app.close();
     }
@@ -1140,12 +1176,13 @@ describe('#367 provisioning and setup', () => {
       statusOf: 'off',
       failStart: 'agent_runtime_failed',
     });
+    const ledger = memoryRequests();
     const app = await buildApp({
       store: ctx.store,
       volumes: ctx.volumes,
       runtime,
       registry: ctx.registry,
-      requests: memoryRequests(),
+      requests: ledger,
       lines,
     });
     try {
@@ -1157,6 +1194,7 @@ describe('#367 provisioning and setup', () => {
       });
       expect(res.statusCode).toBe(201);
       const payload = res.json() as {
+        agent: { id: string };
         setup: { ready: boolean; missing: Array<{ kind: string; code?: string }> };
       };
       expect(payload.setup.missing).toContainEqual({
@@ -1168,6 +1206,36 @@ describe('#367 provisioning and setup', () => {
       expect(audits).toHaveLength(1);
       expect(audits[0]).toContain('"outcome":"start-failed"');
       expect(lines.join('\n')).not.toContain('repositoryUrl');
+      // The same key retries with a healthy runtime: it resumes the start
+      // on the SAME published agent and clears the recorded error.
+      const retryRuntime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+      const retryApp = await buildApp({
+        store: ctx.store,
+        volumes: ctx.volumes,
+        runtime: retryRuntime,
+        registry: ctx.registry,
+        requests: ledger,
+        lines: [],
+      });
+      try {
+        const retry = await retryApp.inject({
+          method: 'POST',
+          url: '/api/agents/from-offering',
+          headers: sessionHeaders(retryApp, OWNER),
+          payload: body('paul-agent', 'idem-key-0016'),
+        });
+        expect(retry.statusCode).toBe(200);
+        expect((retry.json() as { agent: { id: string } }).agent.id).toBe(payload.agent.id);
+        expect(retryRuntime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+        const setupRead = await retryApp.inject({
+          method: 'GET',
+          url: `/api/agents/${payload.agent.id}/setup`,
+          headers: sessionHeaders(retryApp, OWNER),
+        });
+        expect(setupRead.json()).toMatchObject({ ready: true, missing: [] });
+      } finally {
+        await retryApp.close();
+      }
     } finally {
       await app.close();
     }
@@ -1521,6 +1589,70 @@ describe('#367 provisioning and setup', () => {
     expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
     expect((await ctx.store.listOwnedAgents(OWNER.sub))[0]?.id).toBe(firstId);
     expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(provisionsBefore);
+  });
+
+  it('a cross-key same-name request is 409 both times, never adopted', async () => {
+    const first = await post();
+    expect(first.statusCode).toBe(201);
+    const firstId = (first.json() as { agent: { id: string } }).agent.id;
+    const headers = sessionHeaders(ctx.app, OWNER);
+    for (const attempt of [1, 2]) {
+      const res = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers,
+        payload: body('paul-agent', `idem-key-cross-${attempt}`),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'agent_name_taken' } });
+    }
+    const owned = await ctx.store.listOwnedAgents(OWNER.sub);
+    expect(owned).toHaveLength(1);
+    expect(owned[0]?.id).toBe(firstId);
+  });
+
+  it('a failed attempt rolls back before marking failed (no takeover window)', async () => {
+    const base = createFakeAgentVolumes({
+      failProvision: true,
+      failProvisionCode: 'create_failed',
+    });
+    const order: string[] = [];
+    const volumes = {
+      ...base,
+      async remove(volumeName: string) {
+        order.push('remove');
+        return base.remove(volumeName);
+      },
+    };
+    const ledger = memoryRequests();
+    const ordered = {
+      ...ledger,
+      async markFailed(owner: string, key: string, holder: string) {
+        order.push('markFailed');
+        return ledger.markFailed(owner, key, holder);
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: ordered,
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0025'),
+      });
+      expect(res.statusCode).toBe(502);
+      expect(order).toEqual(['remove', 'markFailed']);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
   });
 
   it('setup names a missing user connection without any value', async () => {

@@ -49,6 +49,7 @@ import {
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
+  setAgentOfferingAttachFailure,
   setAgentOfferingPendingOpenings,
   setAgentOfferingStartError,
   stampAgentUpdatedAt,
@@ -152,6 +153,10 @@ export interface AgentStore {
   // refused (pending network openings; never composed) and the last
   // auto-start failure code (cleared on the next successful start).
   setOfferingPendingOpenings(agentId: string, hosts: readonly string[]): Promise<void>;
+  setOfferingAttachFailure(
+    agentId: string,
+    failure: { code: string; providers: string[] } | null,
+  ): Promise<void>;
   setOfferingStartError(agentId: string, error: string | null): Promise<void>;
   putPolicyOverride(input: {
     agentId: string;
@@ -204,6 +209,8 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     putPolicyOverride: (input) => putPolicyOverride(db, input),
     setOfferingPendingOpenings: (agentId, hosts) =>
       setAgentOfferingPendingOpenings(db, agentId, hosts),
+    setOfferingAttachFailure: (agentId, failure) =>
+      setAgentOfferingAttachFailure(db, agentId, failure),
     setOfferingStartError: (agentId, error) => setAgentOfferingStartError(db, agentId, error),
   };
 }

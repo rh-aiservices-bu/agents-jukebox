@@ -81,6 +81,9 @@ export interface Agent {
   // the composer still filters every host and the setup read names them.
   offeringPendingOpenings?: string[];
   offeringStartError?: string;
+  /** #367 r5 — a recorded provider-attach failure the next same-key request
+   *  resumes (names + typed code only). */
+  offeringAttachFailure?: { code: string; providers: string[] };
   createdAt: string; // ISO
   updatedAt: string; // ISO
 }

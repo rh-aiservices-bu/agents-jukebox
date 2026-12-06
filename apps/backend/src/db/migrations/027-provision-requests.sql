@@ -48,4 +48,5 @@ CREATE TABLE IF NOT EXISTS provision_requests (
 ALTER TABLE agents
   ADD COLUMN IF NOT EXISTS offering_connections jsonb,
   ADD COLUMN IF NOT EXISTS offering_pending_openings jsonb,
-  ADD COLUMN IF NOT EXISTS offering_start_error text;
+  ADD COLUMN IF NOT EXISTS offering_start_error text,
+  ADD COLUMN IF NOT EXISTS offering_attach_failure jsonb;
