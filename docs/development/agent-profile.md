@@ -359,6 +359,32 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   review. A NOT ACCEPTED or a drift finding goes to a fresh
   agent; the orchestrator never fixes it itself.
 
+## Coding orchestra (distributed mode)
+
+The distributed mode of `implement-milestone` runs a milestone across
+sandboxes (item 29.5, #403; [`coding-orchestra.md`](coding-orchestra.md)).
+The profile's workstation sections (*Branching*, *Layout*, *Run modes*)
+describe the shared-checkout mode; inside the orchestra:
+
+- **The loop declares the seat** with `JUKEBOX_SEAT` (`pilot`, `omp-1`,
+  `omp-2`, `omp-3`, `strong`) and starts each session as
+  `omp -p --no-session --config <seat-overlay>`. The overlay is the launch
+  profile's; a prompt never names a model, and no model id belongs in this
+  repository.
+- **No worktree, no session bus, no merge claim.** Each seat has its own
+  sandbox; its issue and pull request are the state. GitHub is the bus.
+- **The permission delta is in `.omp/RULES.md` § The coding orchestra**:
+  implementer seats push and open their pull request without asking; the
+  pilot merges into `milestone/*` and deploys to the development namespace.
+  `dev`/`main`, the stable namespace, Helm uninstall and the Apps stay with
+  the owner.
+- **The tool guard** (`.omp/hooks/pre/safety.js`) grants the pilot exactly
+  the cluster exception above, from `JUKEBOX_SEAT=pilot` and
+  `JUKEBOX_DEV_NAMESPACE` (default `aj-dev`); every other block applies to
+  every seat.
+- The transport (the implementer loop, the pilot wake poll, the namespace
+  Lease) is `scripts/orchestra/worker-loop.sh` and its README.
+
 ## Hard triggers
 
 Map to the generic list in `implement-milestone`:

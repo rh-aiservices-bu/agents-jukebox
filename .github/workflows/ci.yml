@@ -185,7 +185,7 @@ jobs:
       - name: Lint
         run: pnpm lint
       - name: Shellcheck
-        run: shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh .github/scripts/*.sh
+        run: shellcheck -x infra/dev-install/*.sh infra/dev-install/lib/*.sh scripts/orchestra/*.sh .github/scripts/*.sh
       - name: Dev-install unit tests
         run: |
           status=0

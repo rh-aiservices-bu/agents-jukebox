@@ -27,7 +27,55 @@ const blockedCommands = [
   ],
 ];
 
+// #403 — the pilot seat's exception (owner decision 2026-12-03): the pilot
+// may deploy/roll back the console in the DEVELOPMENT namespace and delete
+// only the gate-prefixed agents it created there. It never uninstalls Helm,
+// never touches another namespace and never deletes an object it did not
+// create. The seat is declared by the orchestra loop (JUKEBOX_SEAT=pilot)
+// and the namespace by JUKEBOX_DEV_NAMESPACE (default aj-dev). Read per call
+// so a test can toggle them.
+function isPilotSeat() {
+  return process.env.JUKEBOX_SEAT === 'pilot';
+}
+
+function devNamespace() {
+  return process.env.JUKEBOX_DEV_NAMESPACE || 'aj-dev';
+}
+
+function namesNamespace(command, namespace) {
+  for (const flag of ['-n', '--namespace']) {
+    const pattern = new RegExp(`(?:^|\\s)${flag}(?:=|\\s+)([^\\s;&|]+)`);
+    const match = command.match(pattern);
+    if (match && match[1] === namespace) return true;
+  }
+  return false;
+}
+
+function pilotAllowed(command) {
+  if (!isPilotSeat()) return false;
+  if (/\bhelm\b[^\n;|]*\b(?:upgrade|rollback)\b/i.test(command)) {
+    return namesNamespace(command, devNamespace());
+  }
+  if (/\bkubectl\b[^\n;|]*\bdelete\b/i.test(command)) {
+    if (!namesNamespace(command, devNamespace())) return false;
+    if (/--all\b|--selector\b|-l\b|--filename\b|-f\b/i.test(command)) return false;
+    const tokens = command.split(/\s+/).filter(Boolean);
+    const at = tokens.findIndex((token) => token === 'delete');
+    if (at === -1) return false;
+    const rest = tokens
+      .slice(at + 1)
+      .filter((token) => !token.startsWith('-') && token !== devNamespace());
+    // rest[0] is the resource type; every named object must be gate-prefixed.
+    return rest.length >= 2 && rest.slice(1).every((token) => /^gate-[a-z0-9][\w.-]*$/i.test(token));
+  }
+  return false;
+}
+
 export function commandDenial(command) {
+  // The pilot seat's narrow exception runs BEFORE the blanket deny-list; a
+  // command it does not cover (helm uninstall, another namespace, a
+  // non-gate name, --all/-f) falls through and is denied as before.
+  if (pilotAllowed(command)) return undefined;
   for (const [pattern, reason] of blockedCommands) {
     if (pattern.test(command)) return reason;
   }

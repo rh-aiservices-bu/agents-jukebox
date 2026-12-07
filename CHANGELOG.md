@@ -10,6 +10,19 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(orchestra): distributed mode for the milestone skills and rules
+  (#403, M29 29.5) — `implement-milestone` gains the pilot's distributed
+  mode (tracking-issue state, labels, per-wave number reservations,
+  review-and-merge over GitHub) and `implement` gains the orchestrated
+  implementer mode. New `scripts/orchestra/worker-loop.sh` (the seat's next
+  issue + one fresh `omp -p` session per issue, the pilot's change-polling
+  wake, and the development namespace's cluster-lock Lease),
+  `docs/development/coding-orchestra.md`, and `.omp/RULES.md` § The coding
+  orchestra (implementers push/PR without asking; the pilot merges into
+  `milestone/*` and deploys to the development namespace). The tool guard
+  gains the pilot-seat exception (dev namespace only, gate-prefixed
+  agents only).
+
 - feat(volumes): agent home volumes on single-attach storage (#401, M29
   29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /
   `AGENT_VOLUME_ACCESS_MODE`, default `ReadWriteOnce`) and the class's
