@@ -2,7 +2,7 @@
 // form (connection id as its read-only name), the start action and the
 // stopped "Finish later" path. The value never echoes (invariant 3).
 import type { AgentDetail, AgentOfferingRelease } from '@agents-jukebox/shared';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { stubApi } from '../test/api';
@@ -82,9 +82,43 @@ describe('AgentSetup', () => {
     expect(await screen.findByText('gitlab', { selector: 'strong' })).toBeInTheDocument();
     expect(screen.getByText('Tool connection')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Add credential' })).toBeInTheDocument();
-    // An unresolved organization binding is copy only — the user cannot add it.
-    expect(screen.getByText(/shared provider is not registered/i)).toBeInTheDocument();
+    // The unresolved organization binding is a copy-only state on its own
+    // row — the user cannot add it.
+    expect(screen.getByText(/no shared provider is registered/i)).toBeInTheDocument();
     expect(screen.getByTestId('setup-start')).toBeDisabled();
+  });
+
+  it('lists an attached required organization connection as read-only Ready beside a missing tool', async () => {
+    stubApi(
+      setupHandlers({
+        setup: { ready: false, missing: [{ kind: 'connection', name: 'gitlab' }] },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    const model = await screen.findByTestId('setup-connection-model');
+    // The satisfied organization connection is visible and read-only: a
+    // Ready label, no credential form for it.
+    expect(within(model).getByText('Ready')).toBeInTheDocument();
+    expect(within(model).getByText(/organization/i)).toBeInTheDocument();
+    expect(within(model).queryByRole('button', { name: 'Add credential' })).toBeNull();
+
+    const tool = screen.getByTestId('setup-connection-gitlab');
+    expect(within(tool).queryByText('Ready')).toBeNull();
+    const add = within(tool).getByRole('button', { name: 'Add credential' });
+    fireEvent.click(add);
+    // The tool's credential form opens with its connection id prefilled.
+    expect(screen.getByLabelText('Name', { exact: false })).toHaveValue('gitlab');
+  });
+
+  it('lists every required connection as Ready when the setup is complete', async () => {
+    stubApi(setupHandlers({ setup: { ready: true, missing: [] } }));
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    const model = await screen.findByTestId('setup-connection-model');
+    const tool = screen.getByTestId('setup-connection-gitlab');
+    expect(within(model).getByText('Ready')).toBeInTheDocument();
+    expect(within(tool).getByText('Ready')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add credential' })).toBeNull();
+    expect(screen.getByText('The agent is ready to start.')).toBeInTheDocument();
   });
 
   it('adds a credential through the existing route with the connection id as its read-only name', async () => {

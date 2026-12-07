@@ -213,8 +213,40 @@ export function AgentSetup() {
 
   const { agent, setup } = view;
   const connections = agent.offering?.connections ?? [];
+  const required = connections.filter((connection) => connection.required);
+  // #369 r8 — every REQUIRED connection is listed by state, not only the
+  // missing ones: the setup response names what is missing (user connections
+  // by id, organization bindings by id or binding ref), so a satisfied
+  // connection renders read-only "Ready".
+  const missingConnectionIds = new Set(
+    setup.missing.filter((entry) => entry.kind === 'connection').map((entry) => entry.name),
+  );
+  const attachmentIssues = new Map(
+    setup.missing.filter((entry) => entry.kind === 'binding').map((entry) => [entry.name, entry]),
+  );
+  const registrationIssues = new Map(
+    setup.missing
+      .filter((entry) => entry.kind === 'shared-provider')
+      .map((entry) => [entry.name, entry]),
+  );
+  // Connection rows consume their own missing entries; everything else
+  // (provider attach failures, hosts, network openings, start errors) stays a
+  // separate issue list.
+  const otherMissing = setup.missing.filter(
+    (entry) =>
+      entry.kind !== 'connection' && entry.kind !== 'binding' && entry.kind !== 'shared-provider',
+  );
   const running = agent.status === 'running' || agent.status === 'starting';
   const hasMissing = setup.missing.length > 0;
+  const allConnectionsReady = required.every((connection) => {
+    if (connection.source === 'organization') {
+      return (
+        !attachmentIssues.has(connection.id) &&
+        !registrationIssues.has(connection.bindingRef ?? connection.id)
+      );
+    }
+    return !missingConnectionIds.has(connection.id);
+  });
   // #369 r2 — a recoverable typed start failure does not block the retry
   // (the button is how it is retried) and a recorded network opening never
   // blocks; the entry stays in the list so its message remains visible.
@@ -253,36 +285,53 @@ export function AgentSetup() {
         </Content>
       </Content>
       {startError !== null && <Alert variant="danger" isInline isLiveRegion title={startError} />}
-      {hasMissing && (
+      {required.length > 0 && (
         <Card>
-          <CardTitle>Still needed</CardTitle>
+          <CardTitle>Required connections</CardTitle>
           <CardBody>
             <List>
-              {setup.missing.map((item) => {
-                const connection =
-                  item.kind === 'connection'
-                    ? connections.find((candidate) => candidate.id === item.name)
-                    : undefined;
+              {required.map((connection) => {
+                const attachment = attachmentIssues.get(connection.id);
+                const registration = registrationIssues.get(connection.bindingRef ?? connection.id);
+                const needsCredential =
+                  connection.source === 'user' && missingConnectionIds.has(connection.id);
+                const ready =
+                  connection.source === 'organization'
+                    ? attachment === undefined && registration === undefined
+                    : !needsCredential;
                 return (
-                  <ListItem key={`${item.kind}:${item.name}`}>
-                    {item.kind === 'connection' ? (
+                  <ListItem key={connection.id} data-testid={`setup-connection-${connection.id}`}>
+                    <strong>{connection.id}</strong>{' '}
+                    <Label isCompact color="blue">
+                      {CONNECTION_KIND_LABEL[connection.kind]} connection
+                    </Label>{' '}
+                    <Label isCompact variant="outline">
+                      {connection.source === 'organization' ? 'Organization' : 'Your credential'}
+                    </Label>{' '}
+                    {ready && <Label color="green">Ready</Label>}
+                    {connection.description !== undefined && (
+                      <Content component="p">{connection.description}</Content>
+                    )}
+                    {needsCredential && (
                       <>
-                        <strong>{item.name}</strong>{' '}
-                        {connection !== undefined && (
-                          <Label isCompact color="blue">
-                            {CONNECTION_KIND_LABEL[connection.kind]} connection
-                          </Label>
-                        )}{' '}
-                        needs a credential.{' '}
-                        {connection?.description !== undefined && (
-                          <Content component="p">{connection.description}</Content>
-                        )}
-                        <Button variant="secondary" onClick={() => setCredentialFor(item.name)}>
+                        <Content component="p">This connection needs a credential.</Content>
+                        <Button variant="secondary" onClick={() => setCredentialFor(connection.id)}>
                           Add credential
                         </Button>
                       </>
-                    ) : (
-                      <span>{missingCopy(item)}</span>
+                    )}
+                    {connection.source === 'organization' && attachment !== undefined && (
+                      <Content component="p">
+                        The shared provider {attachment.sharedProvider ?? connection.bindingRef} is
+                        registered but not attached. Re-save the agent to retry.
+                      </Content>
+                    )}
+                    {connection.source === 'organization' && registration !== undefined && (
+                      <Content component="p">
+                        No shared provider is registered for this connection (
+                        {connection.bindingRef ?? connection.id}). Ask an administrator to register
+                        it.
+                      </Content>
                     )}
                   </ListItem>
                 );
@@ -291,7 +340,21 @@ export function AgentSetup() {
           </CardBody>
         </Card>
       )}
-      {!hasMissing && (
+      {otherMissing.length > 0 && (
+        <Card>
+          <CardTitle>Other setup issues</CardTitle>
+          <CardBody>
+            <List>
+              {otherMissing.map((item) => (
+                <ListItem key={`${item.kind}:${item.name}`}>
+                  <span>{missingCopy(item)}</span>
+                </ListItem>
+              ))}
+            </List>
+          </CardBody>
+        </Card>
+      )}
+      {!hasMissing && allConnectionsReady && (
         <Alert
           variant="success"
           isInline

@@ -23,8 +23,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   confirmation, a successful manual start and the credential save; a manual
   start of an incomplete setup is refused with a typed 409 `setup_incomplete`
   listing the missing kinds/names. The SPA gains `/agents/:id/setup`: it
-  lists each missing setup entry by name and kind (refreshing itself while a
-  skill installation is pending), adds a user connection's credential through
+  lists every required connection by state (a satisfied one — attached
+  organization or saved credential — renders read-only Ready; refreshing
+  itself while a skill installation is pending) and the remaining issues by
+  kind, adds a user connection's credential through
   the existing `POST /api/agents/:id/credentials` form with the connection id
   as its prefilled read-only name (the value is never echoed), and offers
   "Start and open chat" (cap-aware, and enabled to retry a typed start

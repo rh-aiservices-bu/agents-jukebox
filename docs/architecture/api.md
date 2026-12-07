@@ -444,11 +444,16 @@ Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
 answers `{ ready: true, missing: [] }`.
 
 The SPA's `/agents/:id/setup` page (#369) reads this route plus the agent
-detail's connection declarations: each `kind: 'connection'` entry is a user
-connection whose "Add credential" opens the shared credential form with the
-connection id as its prefilled read-only name and posts the existing
-`POST /api/agents/:id/credentials` body (`envVar`, `hosts`, `value` — the
-value never echoes); any other entry is copy only. When `ready`, "Start and
+detail's connection declarations and lists EVERY required connection by
+state (#369 r8): a satisfied one (a user connection with no missing entry, or
+an organization binding with no `shared-provider`/`binding` entry) renders
+read-only "Ready" with its name and kind; a missing user connection opens the
+shared credential form with the connection id as its prefilled read-only name
+and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
+`hosts`, `value` — the value never echoes); an unattached or unregistered
+organization binding shows its provider/binding copy with no form. Other
+missing kinds (a provider attach failure, a host write, a network opening, a
+typed start error) stay a separate issue list. When `ready`, "Start and
 open chat" posts the start route (a 409 shows the route's own cap copy) and
 navigates to the agent page, whose Chat tab is the default for a declared
 harness; "Finish later" leaves the agent stopped and returns to the agent
