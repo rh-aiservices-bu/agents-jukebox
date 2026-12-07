@@ -4,21 +4,26 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-06 (**M33 is complete on its milestone; 0.8.0 is being
-cut**). `main` = `a17e7d129` with annotated tag **`v0.7.0`** (release
-console image `0.7.0@sha256:0f5cb6bf…`); `dev` = `35c4ccfc4` (M24, the
-release back-merge, M30 and M25). `milestone/m33-offerings-on-sessions`
-carries M33 (#368–#371) on top of `dev` with session-host `0.1.0-15`
-pinned. `aj-dev` runs the M25 milestone image
-(`milestone-m25-offerings-c3ad64b@sha256:56099e3a…`, chart 0.7.0, helm
-rev 31) with delegated identity on; gateway **OpenShell 0.1.11**. Lane A
-(M26) runs independently on `milestone/m26-declarative-lifecycle`.
+Updated: 2026-12-07 (**0.8.0 is released; M24, M25 and M26 are merged;
+M33 is complete on its milestone, 0.8.1 next**).
+`main` = `6d877edb8` with tag **`v0.8.0`**; `dev` = `a4606d4f7` (M25, then
+the M26 merge, then the release merge). `aj-dev` runs the M26 console
+image `milestone-m26-declarative-lifecycle-c4e813d@sha256:b67a2a53…`
+(helm rev 32) — boot evidence only: it predates the last idle-guard fixes,
+and the M26 live gate rows are **owed** by the owner
+(`.omp/plans/m26-gate-runbook.md`). Gateway **OpenShell 0.1.11**.
+
+Open on the M26 side: **#462 (HIGH)** — two narrow claimed-stop/wake
+interleavings (#374 stays open); **#461 (LOW, UI)** — a late Retry can
+restore the wake banner for a deleted session; **#377** stays open until
+the seven live rows have quoted evidence. Everything else in M26 is
+merged and CI-green.
 
 ## Repository
 
-- `dev` = `35c4ccfc4` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`),
-  the release docs (#446, `3972a962`), the `main` back-merge (PR #449), M30
-  (PR #448) and M25 (PR #459). CI green throughout.
+- `dev` = `a4606d4f7` — M24 (PR #441), the 0.7.0 release docs (#446),
+  M30 (PR #448), M25 (PR #459) and M26 (PR #453). `main` = `6d877edb8`
+  (0.8.0). CI green at each merge.
 - `milestone/m30-credential-guards` — #275, #343, #342 and #443; merged by
   PR #448; milestone #34 closed 4/4.
 - `milestone/m25-offerings` — #364, #365, #366, #367 and #417; merged by PR

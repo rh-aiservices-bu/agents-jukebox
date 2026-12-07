@@ -8,14 +8,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-## [0.8.0] — 2026-12-06
+## [0.8.1] — 2026-12-07
 
-Provisioning from offerings and delegated identity (M25), and offering
-skills, the first task and the setup page delivered through the session
-layer (M33): a machine client acting for its user creates an agent from a
-pinned offering, the sandbox installs the offering's skills over its
-authenticated channel before the first prompt runs, and the console's
-setup page closes each remaining gap.
+Offering skills, the first task and the setup page, delivered through the
+session layer: a sandbox installs an agent's recorded offering skills over
+its authenticated channel before the first prompt runs, the provisioning
+first task opens a chat exactly once, and the console's setup page closes
+each remaining gap.
 
 ### Added
 
@@ -431,6 +430,16 @@ setup page closes each remaining gap.
   running, keeping the sandbox and draining the prompts the `stopping`
   projection held back. The session-host image must be rebuilt for the live
   gate (the host ships inside the ocbox image).
+
+## [0.8.0] — 2026-12-07
+
+The M25 offerings and M26 declarative-lifecycle releases. A portal user can
+provision an agent from an offering document with delegated identity, and an
+agent is now a declarative object: intent-only creates, desired state
+reconciled by a leased leader, a self-idle stop with keep-running and the
+agent hold, wake on message, and a session that resumes after a stop. The
+M26 live gate rows remain owed by the deployment owner; #462 lists the last
+two narrow stop/wake interleavings.
 
 ## [0.7.0] — 2026-12-06
 
