@@ -5,7 +5,7 @@
 // failure-budget reset per transition, never per message.
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { bindAgentRuntimeStore, createAgent, enqueueOutbox, upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import {
@@ -138,20 +138,51 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
     const { s, pool, agentId } = await setup();
     try {
       const store = bindAgentRuntimeStore(pool);
-      const results = await Promise.all([
-        store.ensureRunning(agentId, ACTOR, { attemptBound: 8 }),
-        store.ensureRunning(agentId, ACTOR, { attemptBound: 8 }),
-      ]);
-      expect(results.every((result) => result?.state.desiredState === 'running')).toBe(true);
-      // #375 — exactly one of the two racing calls committed the intent.
-      expect(results.filter((result) => result?.wrote === true)).toHaveLength(1);
-      expect(await desiredState(pool, agentId)).toBe('running');
-      const rows = await pool.query<{ attempts: number }>(
-        'SELECT attempts FROM agent_runtime WHERE agent_id = $1',
-        [agentId],
-      );
-      expect(rows.rows).toHaveLength(1);
-      expect(rows.rows[0]?.attempts).toBe(0);
+      // Deterministic interleaving (#375): hold the agents row so both wakes
+      // take their burst-guard snapshot before the winner can commit, then
+      // release it. The loser's first statement snapshot therefore predates
+      // the winner's `agent_runtime` row — the window a bare Promise.all only
+      // hits by timing (CI caught the double write that way). The guard must
+      // re-read the runtime row after its agents lock, not through the same
+      // joined statement.
+      const blocker = await pool.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [agentId]);
+        const race = Promise.all([
+          store.ensureRunning(agentId, ACTOR, { attemptBound: 8 }),
+          store.ensureRunning(agentId, ACTOR, { attemptBound: 8 }),
+        ]);
+        await vi.waitFor(
+          async () => {
+            const waiting = await pool.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+                WHERE wait_event_type = 'Lock'
+                  AND query LIKE
+                    '%SELECT a.id AS agent_id, a.desired_state, a.generation,%FOR UPDATE OF a%'`,
+            );
+            expect(waiting.rows[0]?.n).toBeGreaterThanOrEqual(2);
+          },
+          { timeout: 5_000 },
+        );
+        await blocker.query('COMMIT');
+        const results = await race;
+        expect(results.every((result) => result?.state.desiredState === 'running')).toBe(true);
+        // #375 — exactly one of the two racing calls committed the intent.
+        expect(results.filter((result) => result?.wrote === true)).toHaveLength(1);
+        expect(await desiredState(pool, agentId)).toBe('running');
+        const rows = await pool.query<{ attempts: number }>(
+          'SELECT attempts FROM agent_runtime WHERE agent_id = $1',
+          [agentId],
+        );
+        expect(rows.rows).toHaveLength(1);
+        expect(rows.rows[0]?.attempts).toBe(0);
+      } finally {
+        // A throw before COMMIT leaves the blocker's transaction open; a
+        // rollback mid-transaction is a notice, never an error.
+        await blocker.query('ROLLBACK');
+        blocker.release();
+      }
     } finally {
       await s.drop();
     }

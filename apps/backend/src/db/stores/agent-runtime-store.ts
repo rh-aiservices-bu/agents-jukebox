@@ -561,34 +561,72 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       try {
         await client.query('BEGIN');
         try {
-          const locked = await client.query<LifecycleRow & { has_runtime: boolean }>(
+          // Two statements, not one joined read: READ COMMITTED takes a
+          // statement's snapshot when it starts, and a lock wait re-checks
+          // only the row the statement LOCKED. A single `agents LEFT JOIN
+          // agent_runtime ... FOR UPDATE OF a` therefore kept the pre-wait
+          // view of `agent_runtime` after the racing wake ahead of it
+          // committed, so both wakes read `has_runtime = false` and wrote
+          // the intent (one double `woke` audit marker, two budget resets).
+          // Taking the agents lock first and reading the runtime row in the
+          // next statement gives that read a snapshot taken after the
+          // winner committed — the burst guard then sees exactly one write.
+          const locked = await client.query<{
+            agent_id: string;
+            desired_state: string;
+            generation: number;
+            keep_running_until: Date | null;
+          }>(
             `SELECT a.id AS agent_id, a.desired_state, a.generation,
-                    COALESCE(ar.observed_state, 'off') AS observed_state,
-                    ar.applied_generation,
-                    COALESCE(ar.attempts, 0) AS attempts,
-                    ar.last_error,
-                    COALESCE(ar.chat_composed, false) AS chat_composed,
-                    ar.channel_state,
-                    ar.stop_reason,
-                    ar.idle_stop_at,
-                    a.keep_running_until,
-                    (ar.agent_id IS NOT NULL) AS has_runtime
+                    a.keep_running_until
                FROM agents a
-               LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
               WHERE a.id = $1
                 FOR UPDATE OF a`,
             [agentId],
           );
-          const current = locked.rows[0];
-          if (current === undefined) {
+          const agent = locked.rows[0];
+          if (agent === undefined) {
             await client.query('ROLLBACK');
             return undefined;
           }
+          const runtimeResult = await client.query<{
+            observed_state: string;
+            applied_generation: number | null;
+            attempts: number;
+            last_error: string | null;
+            chat_composed: boolean;
+            channel_state: string | null;
+            stop_reason: string | null;
+            idle_stop_at: Date | null;
+          }>(
+            `SELECT observed_state, applied_generation, attempts, last_error,
+                    chat_composed, channel_state, stop_reason, idle_stop_at
+               FROM agent_runtime
+              WHERE agent_id = $1`,
+            [agentId],
+          );
+          const runtimeRow = runtimeResult.rows[0];
+          // A missing `agent_runtime` row reads as the defaults (observed
+          // `off`, applied NULL, attempts 0).
+          const current: LifecycleRow = {
+            agent_id: agent.agent_id,
+            desired_state: agent.desired_state,
+            generation: agent.generation,
+            observed_state: runtimeRow?.observed_state ?? 'off',
+            applied_generation: runtimeRow?.applied_generation ?? null,
+            attempts: runtimeRow?.attempts ?? 0,
+            last_error: runtimeRow?.last_error ?? null,
+            chat_composed: runtimeRow?.chat_composed ?? false,
+            channel_state: runtimeRow?.channel_state ?? null,
+            stop_reason: runtimeRow?.stop_reason ?? null,
+            idle_stop_at: runtimeRow?.idle_stop_at ?? null,
+            keep_running_until: agent.keep_running_until,
+          };
           // The intent is current and the budget is not exhausted: no write,
           // no reset. This is the burst guard.
           if (
             current.desired_state === 'running' &&
-            current.has_runtime &&
+            runtimeRow !== undefined &&
             current.attempts < opts.attemptBound
           ) {
             await client.query('ROLLBACK');
