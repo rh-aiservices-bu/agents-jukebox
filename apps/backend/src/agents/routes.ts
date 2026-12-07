@@ -285,6 +285,13 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_runtime_failed: AGENT_RUNTIME_FAILED,
   agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT,
   agent_env_invalid: AGENT_ENV_INVALID,
+  // #401 — recorded as the row's `last_error` by the reconciler when the
+  // agent claim does not bind after its sandbox exists; no route throws it
+  // (the projection answers `error`), the map stays exhaustive.
+  volume_provision_failed: agentError(
+    'volume_provision_failed',
+    'the agent volume could not be provisioned',
+  ),
   credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
   credential_env_var_conflict: CREDENTIAL_ENV_VAR_CONFLICT,
   skill_install_failed: AGENT_RUNTIME_FAILED,

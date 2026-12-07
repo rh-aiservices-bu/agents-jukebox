@@ -20,6 +20,7 @@ import {
   SESSION_CHANNEL_UNAVAILABLE,
 } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
+import { loadAgentVolumeConfig } from '../agents/volumes.js';
 import { loadDatabaseConfig, type TransactionalDb } from '../db/connection.js';
 import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
@@ -27,6 +28,7 @@ import {
   type ClaimedRuntime,
   type ClaimIntent,
   deriveReconcileLeaseTtlMs,
+  podReapRetryCreateRpcCalls,
   RECONCILE_LEASE_TTL_MS,
   RECONCILE_STEP_BOUNDS_FALLBACK,
   RECONCILE_STEP_CREATE_RPC_CALLS,
@@ -1494,22 +1496,28 @@ describe('reconciler loop (unit)', () => {
         80_000 +
         RECONCILE_STEP_CREATE_RPC_CALLS * 30_000 +
         (100 + RECONCILE_STEP_READ_RPC_CALLS) * 15_000 +
+        // #401 — the pod-reap create retries and the claim's Bound wait.
+        podReapRetryCreateRpcCalls(80_000) * 30_000 +
+        60_000 +
+        1_000 +
+        10_000 +
         RECONCILE_STEP_SHARED_ENV_READ_MS +
         RECONCILE_STEP_DB_STATEMENTS * (10_000 + 30_000) +
         RECONCILE_STEP_DB_CHECKOUTS * 10_000 +
         RECONCILE_STEP_SLACK_MS,
     );
-    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_950_000);
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(3_561_000);
     // The next whole minute strictly above it: a supported step cannot
     // outlive this lease without any renewal, and the crash window is it.
-    expect(RECONCILE_LEASE_TTL_MS).toBe(3_000_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBe(3_600_000);
     expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_ENVELOPE_MS);
-    // The derivation scales with the deployment's configured create bound.
+    // The derivation scales with the deployment's configured create bound —
+    // both the fixed create chain and the #401 pod-reap retries use it.
     const raisedCreate = deriveReconcileLeaseTtlMs({
       ...RECONCILE_STEP_BOUNDS_FALLBACK,
       rpcCreateTimeoutMs: 240_000,
     });
-    expect(raisedCreate).toBe(4_440_000); // 7 × 240 000 replaces 7 × 30 000
+    expect(raisedCreate).toBe(8_820_000); // 7 + 18 create RPCs at 240 000
     expect(raisedCreate).toBeGreaterThan(RECONCILE_LEASE_TTL_MS);
   });
 
@@ -1565,6 +1573,7 @@ describe('reconciler loop (unit)', () => {
           deleteTimeoutMs: 45_000,
           rpcTimeoutMs: 15_000,
           rpcCreateTimeoutMs: 30_000,
+          bindTimeoutMs: 60_000,
           dbStatementTimeoutMs: 10_000,
           dbQueryTimeoutMs: 30_000,
           dbConnectTimeoutMs: 10_000,
@@ -1580,6 +1589,7 @@ describe('reconciler loop (unit)', () => {
           deleteTimeoutMs: 1_000,
           rpcTimeoutMs: 1_000,
           rpcCreateTimeoutMs: 1_000,
+          bindTimeoutMs: 60_000,
           dbStatementTimeoutMs: 120_000,
           dbQueryTimeoutMs: 120_000,
           dbConnectTimeoutMs: 10_000,
@@ -1591,6 +1601,7 @@ describe('reconciler loop (unit)', () => {
           deleteTimeoutMs: 80_000,
           rpcTimeoutMs: 240_000,
           rpcCreateTimeoutMs: 240_000,
+          bindTimeoutMs: 240_000,
           dbStatementTimeoutMs: 120_000,
           dbQueryTimeoutMs: 120_000,
           dbConnectTimeoutMs: 60_000,
@@ -1624,20 +1635,32 @@ describe('reconciler loop (unit)', () => {
       base + (RECONCILE_STEP_READ_RPC_CALLS + 100) * (240_000 - 15_000),
     );
     expect(reconcileStepEnvelopeMs({ ...defaults, rpcCreateTimeoutMs: 240_000 })).toBe(
-      base + RECONCILE_STEP_CREATE_RPC_CALLS * (240_000 - 30_000),
+      base +
+        (RECONCILE_STEP_CREATE_RPC_CALLS + podReapRetryCreateRpcCalls(45_000)) * (240_000 - 30_000),
     );
-    // The wait leg rounds up to the SDK's whole seconds.
+    // #401 — the bind wait is its own priced deadline.
+    expect(reconcileStepEnvelopeMs({ ...defaults, bindTimeoutMs: 240_000 })).toBe(
+      base + (240_000 - 60_000),
+    );
+    // The wait leg rounds up to the SDK's whole seconds; #401's pod-reap
+    // retries also scale with the delete deadline.
     expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 80_000 })).toBe(
-      base + (80_000 + 80_000) - (45_000 + 45_000),
+      base +
+        (80_000 + 80_000) -
+        (45_000 + 45_000) +
+        (podReapRetryCreateRpcCalls(80_000) - podReapRetryCreateRpcCalls(45_000)) * 30_000,
     );
     expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 45_500 })).toBe(
-      base + (45_500 + 46_000) - (45_000 + 45_000),
+      base +
+        (45_500 + 46_000) -
+        (45_000 + 45_000) +
+        (podReapRetryCreateRpcCalls(45_500) - podReapRetryCreateRpcCalls(45_000)) * 30_000,
     );
-    // The acceptance counterexample: 4 905 000 ms envelope → 4 920 000 ms,
+    // The acceptance counterexample: 4 980 000 ms envelope → 5 040 000 ms,
     // far above the superseded three-minute window.
     const counterexample = rows[2]?.bounds as ReconcileStepBounds;
-    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_905_000);
-    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(4_920_000);
+    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_980_000);
+    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(5_040_000);
   });
 
   it('the compiled fallback prices the loaders’ compiled defaults and delete maximum', () => {
@@ -1650,11 +1673,13 @@ describe('reconciler loop (unit)', () => {
       deleteTimeoutMs: runtime.deleteTimeoutMs,
       rpcTimeoutMs: 15_000, // GATEWAY_RPC_TIMEOUT_MS compiled default
       rpcCreateTimeoutMs: 30_000, // GATEWAY_RPC_CREATE_TIMEOUT_MS compiled default
+      bindTimeoutMs: loadAgentVolumeConfig({}).bindTimeoutMs,
       dbStatementTimeoutMs: db.statementTimeoutMs,
       dbQueryTimeoutMs: db.queryTimeoutMs,
       dbConnectTimeoutMs: db.connectTimeoutMs,
     });
     expect(loadAgentRuntimeConfig({}).deleteTimeoutMs).toBe(45_000);
+    expect(loadAgentVolumeConfig({}).bindTimeoutMs).toBe(60_000);
   });
 
   it('a URL statement_timeout/query_timeout cannot raise the derived lease', () => {

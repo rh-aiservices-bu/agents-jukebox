@@ -519,7 +519,7 @@ OLM/package-server is listed for completeness):
 | --- | --- | --- |
 | cert-manager operator | `v1.20.1` | Installed on the dev cluster; not required by either chart's defaults (the console Route is edge TLS with the router certificate; the gateway's certgen hook issues its mTLS Secrets) |
 | Red Hat Build of Keycloak operator | `v26.4.16-opr.1` | The Keycloak IdP (namespace `keycloak`) — configuration companion: the [Keycloak configuration guide](keycloak-configuration.md) |
-| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the per-agent volumes require (see [Storage classes](#storage-classes)) |
+| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | Optional since #401: agent homes run on ordinary single-attach storage; the shared CephFS class is only needed for administrator-registered shared volumes (see [Storage classes](#storage-classes)) |
 | OpenShift OLM/package-server | cluster built-in | Operator lifecycle for the above |
 
 ## Not OLM operators
@@ -561,17 +561,38 @@ breach node etiquette (see S9 §1).
 
 ## Storage classes
 
-| Class | Provisioner | Required for |
-| --- | --- | --- |
-| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The per-agent volumes (`agentVolumes.storageClass`, #79) need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
+Agent home volumes are only ever mounted by their own pod, so they need no
+shared storage (#401, 29.3). Two class shapes work:
 
-### `agentVolumes.*` (#79)
+| Class type | `volumeBindingMode` | What it gives |
+| --- | --- | --- |
+| Single-attach block (`ReadWriteOnce`) | `WaitForFirstConsumer` or `Immediate` | The normal case: one pod per agent home. `WaitForFirstConsumer` binds the claim when the first pod schedules — `POST /api/agents` creates the claim without waiting and the first start waits, after the sandbox exists, for `agentVolumes.bindTimeoutMs` (a claim that never binds is the named `volume_provision_failed` step failure; the pod scheduling is what binds it). `Immediate` keeps #79's create-time Bound wait. |
+| Shared filesystem (`ReadWriteMany`, e.g. `ocs-external-storagecluster-cephfs`) | must be `Immediate` for the create-time wait | Needed only by administrator-registered **shared volumes** (`/sandbox/shared/<name>`), which several agents mount at once. Agent home volumes keep working on it. |
+
+The class and its binding mode are deployment settings because the
+console's namespaced Role cannot read the cluster-scoped `StorageClass`
+object (owner decision 2026-12-03: a Helm setting, no ClusterRole):
+`agentVolumes.storageClass` plus `agentVolumes.bindingMode`, and
+`agentVolumes.accessMode` for the claim's mode. The backend validates both
+at boot. The dev cluster's default class
+(`ocs-external-storagecluster-ceph-rbd`) is single-attach and
+`WaitForFirstConsumer`, so a default-class install sets
+`storageClass: ""`, `accessMode: ReadWriteOnce`,
+`bindingMode: WaitForFirstConsumer`. Every path that replaces a pod waits
+for the old one first: recreate deletes the sandbox and waits for it to be
+gone, a create retries (bounded by `agentRuntime.deleteTimeoutMs`) while the
+gateway reports the previous workload Pod still holds the volume, and the
+reconciler never starts a sandbox the stop step has not observed gone.
+
+### `agentVolumes.*` (#79, #401)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
+| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` in the chart; `''` in the backend (omit `storageClassName`, i.e. the cluster's own default class) | The class for per-agent claims. Must match `agentVolumes.bindingMode`: an `Immediate` class with `bindingMode: Immediate`, a `WaitForFirstConsumer` class with `bindingMode: WaitForFirstConsumer`. dev-install writes it (`AGENT_VOLUME_STORAGE_CLASS`, defaulting to the legacy `STORAGE_CLASS_RWX` when a params file still sets it). |
+| `agentVolumes.accessMode` | `AGENT_VOLUME_ACCESS_MODE` | `ReadWriteOnce` | The claim's access mode (#401): one pod mounts an agent's home, so single-attach is the default. `ReadWriteMany` stays reachable for an installation on a shared class; existing claims keep the mode they were created with. The backend fails at boot on any other value. |
+| `agentVolumes.bindingMode` | `AGENT_VOLUME_BINDING_MODE` | `Immediate` | The configured class's `volumeBindingMode` (#401; the console cannot read StorageClass). `Immediate`: `POST /api/agents` waits for Bound and rolls back with `502 volume_provision_failed`. `WaitForFirstConsumer`: the create answers with the claim Pending and the first start waits for Bound after the sandbox exists, rolling the created sandbox back and recording the named `volume_provision_failed` on a timeout. The backend fails at boot on any other value. |
 | `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed — except that an agent created from an offering uses its recorded release's `volumeSize` first (#366), on both the create and the start-time re-provision. A running or kept volume keeps the size it was created with. |
-| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long a bind wait runs: `POST /api/agents` for an `Immediate` class (which rolls back and answers `502 volume_provision_failed`), or the first start for `WaitForFirstConsumer` (after the sandbox exists). For the Immediate case the Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded; the chart fails the render when `route.timeoutSeconds × 1000` is below this value. The reconciler's lease envelope prices the WaitForFirstConsumer wait, so the Route timeout does not cover it. |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
 must equal the gateway's sandbox namespace (both the RBAC Role and the

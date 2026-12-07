@@ -38,6 +38,7 @@ import {
   RECONCILE_MAX_ATTEMPTS,
   resolveAgentRuntime,
 } from '../agents/runtime.js';
+import { AgentVolumeError } from '../agents/volumes.js';
 import type { HarnessRuntimeConfig } from '../config.js';
 import {
   AgentNotFoundError,
@@ -1088,6 +1089,10 @@ function makeRuntimeDeps(opts?: {
   warn?: (message: string) => void;
   // #113 — the exposure instance seam (index.ts's one shared object).
   appExposure?: { ensure: Mock; forget: Mock };
+  // #401 — the agent claim's Bound wait; default resolves (already Bound).
+  // A test that needs the wait to fail passes a rejecting stub and asserts
+  // the named `volume_provision_failed` step failure.
+  volumes?: { awaitBound: (volumeName: string) => Promise<void> };
   // #353/#373 — the session channel wiring. Absent = pre-#354 (no provider,
   // no session env, no supervised start).
   channel?: {
@@ -1099,6 +1104,11 @@ function makeRuntimeDeps(opts?: {
   const gateway = makeGateway(opts?.gateway);
   const runtimeStore = opts?.runtimeStore ?? makeRuntimeStore().store;
   const notify = opts?.notify ?? vi.fn();
+  // #401 — ONE fake instance: the runtime's dep and the returned seam are the
+  // same object, so a test asserting the wait's calls sees the real one.
+  const volumes = opts?.volumes ?? {
+    awaitBound: vi.fn(async (_volumeName: string): Promise<void> => {}),
+  };
   const readSharedEnv = opts?.readSharedEnv ?? vi.fn(async () => ({}));
   const getConfig =
     opts?.getConfig ??
@@ -1167,6 +1177,7 @@ function makeRuntimeDeps(opts?: {
       : {}),
     ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
     deleteTimeoutMs: 45_000,
+    volumes,
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
     ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
     ...(opts?.appExposure !== undefined ? { appExposure: opts.appExposure } : {}),
@@ -1211,6 +1222,7 @@ function makeRuntimeDeps(opts?: {
     getHarness,
     listSharedProviders: opts?.listSharedProviders,
     getAgentWithShares,
+    volumes,
   };
 }
 
@@ -2641,6 +2653,141 @@ describe('recreate', () => {
   });
 });
 
+// #401 — single-attach storage: one pod per home. The claim's Bound wait
+// moves after the sandbox create (WaitForFirstConsumer), a claim that never
+// binds is the named `volume_provision_failed` step failure with the created
+// sandbox rolled back, and a create retries while the gateway reports the
+// previous sandbox's workload Pod still holds the volume.
+describe('#401 — single-attach volume lifecycle', () => {
+  it('waits for the claim only after the sandbox exists (create then awaitBound)', async () => {
+    const order: string[] = [];
+    let created = false;
+    const volumes = {
+      awaitBound: vi.fn(async (volumeName: string) => {
+        order.push(`awaitBound:${volumeName}`);
+      }),
+    };
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          order.push('create');
+          created = true;
+          return { sandboxId: 'sbx-1' };
+        }),
+        getSandbox: vi.fn(async () => {
+          if (!created) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ id: 'sbx-1', phase: 'provisioning' });
+        }),
+      },
+      volumes,
+    });
+
+    await expect(runtime.start(makeAgent())).resolves.toBe('starting');
+    expect(order).toEqual(['create', `awaitBound:${makeAgent().volumeName}`]);
+    expect(volumes.awaitBound).toHaveBeenCalledWith(makeAgent().volumeName);
+  });
+
+  it('a claim that never binds -> named volume_provision_failed and the created sandbox is rolled back', async () => {
+    let created = false;
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          created = true;
+          return { sandboxId: 'sbx-1' };
+        }),
+        getSandbox: vi.fn(async () => {
+          if (!created) throw new SdkError('not_found', 'no sandbox');
+          return sandbox({ id: 'sbx-1', phase: 'provisioning' });
+        }),
+      },
+      volumes: {
+        awaitBound: vi.fn(async () => {
+          throw new AgentVolumeError('bind_timeout', 'agent volume did not reach Bound');
+        }),
+      },
+    });
+
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'volume_provision_failed',
+      httpStatus: 502,
+    });
+    // The rollback is the create's own sandbox, named by the accepted id.
+    expect(gateway.deleteAndWait).toHaveBeenCalledWith(SANDBOX_NAME, 45_000, 'sbx-1');
+  });
+
+  it('recreate waits for the old workload Pod before creating again (fresh requestId per retry)', async () => {
+    vi.useFakeTimers();
+    try {
+      const order: string[] = [];
+      const mismatch = () =>
+        new SdkError(
+          'rpc',
+          'workload Pod openshell--agent--svc is not controlled by the created Sandbox UID',
+        );
+      let attempt = 0;
+      const createAgentSandbox = vi.fn(async (_req: AgentCreateRequest) => {
+        attempt += 1;
+        order.push(`create:${attempt}`);
+        if (attempt === 1) throw mismatch();
+        return { sandboxId: 'sbx-2' };
+      });
+      const { runtime } = makeRuntimeDeps({
+        gateway: {
+          getSandbox: vi.fn(async () => sandbox({ id: 'sbx-1', phase: 'ready' })),
+          deleteAndWait: vi.fn(async () => {
+            order.push('delete');
+          }),
+          createAgentSandbox,
+        },
+        getAgentWithShares: vi.fn(async (id: string) => ({
+          agent: makeAgent({ id, generation: 2 }),
+          shares: [],
+        })),
+      });
+
+      const pending = runtime.recreate(makeAgent());
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(pending).resolves.toMatchObject({ status: 'starting' });
+      expect(order).toEqual(['delete', 'create:1', 'create:2']);
+      // A definite refusal is retried under a NEW at-most-once identity —
+      // replaying the failed requestId would answer the recorded outcome.
+      const ids = createAgentSandbox.mock.calls.map(
+        (call) => (call[0] as AgentCreateRequest).requestId,
+      );
+      expect(new Set(ids).size).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a workload Pod that never clears is the named agent_busy at the delete bound', async () => {
+    vi.useFakeTimers();
+    try {
+      const { runtime } = makeRuntimeDeps({
+        gateway: {
+          createAgentSandbox: vi.fn(async () => {
+            throw new SdkError(
+              'rpc',
+              'workload Pod openshell--agent--svc is not controlled by the created Sandbox UID',
+            );
+          }),
+        },
+        getAgentWithShares: vi.fn(async (id: string) => ({
+          agent: makeAgent({ id, generation: 2 }),
+          shares: [],
+        })),
+      });
+
+      const pending = runtime.recreate(makeAgent());
+      const settled = expect(pending).rejects.toMatchObject({ code: 'agent_busy' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 // #372 — the intent seam the routes use: write the desired state, signal
 // the loop, return the durable projection. No gateway call, no wait
 // (ADR-018 D5).
@@ -3191,31 +3338,43 @@ describe('create edges', () => {
 
 // #224 — the gateway's leftover-workload-Pod precondition (openshell 0.1.5
 // kubernetes driver, wait_for_bootstrap_workload_pod) is transient lifecycle
-// contention: classify it as the shipped 409 agent_busy, never delete the Pod,
-// never retry a second time beyond the existing stale-replay leg.
+// contention: #401 waits for the Pod inside the delete bound (a single-attach
+// claim must not be mounted by two pods), then classifies the bound as the
+// shipped 409 agent_busy. The console never deletes the Pod.
 describe('leftover-workload-Pod classification (#224)', () => {
   const mismatchText = () =>
     `workload Pod default--${SANDBOX_NAME}--0 is not controlled by the created Sandbox UID`;
 
-  it('createAgentSandbox meets the leftover-workload-Pod precondition -> agent_busy 409, one create, no delete', async () => {
-    const deleteAndWait = vi.fn(async () => {});
-    const { runtime, gateway } = makeRuntimeDeps({
-      gateway: {
-        createAgentSandbox: vi.fn(async () => {
-          throw new SdkError('rpc', mismatchText());
-        }),
-        deleteAndWait,
-      },
-    });
-    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
-      code: 'agent_busy',
-      httpStatus: 409,
-    });
-    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(1);
-    expect(deleteAndWait).not.toHaveBeenCalled();
+  it('createAgentSandbox meets the leftover-workload-Pod precondition -> bounded waits, then agent_busy 409, no delete', async () => {
+    vi.useFakeTimers();
+    try {
+      const deleteAndWait = vi.fn(async () => {});
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          createAgentSandbox: vi.fn(async () => {
+            throw new SdkError('rpc', mismatchText());
+          }),
+          deleteAndWait,
+        },
+      });
+      const pending = runtime.start(makeAgent());
+      const settled = expect(pending).rejects.toMatchObject({
+        code: 'agent_busy',
+        httpStatus: 409,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settled;
+      // #401 — the create keeps waiting inside the delete bound instead of
+      // answering on the first refusal.
+      expect(vi.mocked(gateway.createAgentSandbox).mock.calls.length).toBeGreaterThan(1);
+      expect(deleteAndWait).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('the warn names the sandbox and the class, once', async () => {
+  it('the warns name the sandbox and the bound, never the gateway text', async () => {
+    vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const { runtime } = makeRuntimeDeps({
@@ -3225,38 +3384,55 @@ describe('leftover-workload-Pod classification (#224)', () => {
           }),
         },
       });
-      await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
-      expect(warn).toHaveBeenCalledTimes(1);
+      const pending = runtime.start(makeAgent());
+      const settled = expect(pending).rejects.toMatchObject({ code: 'agent_busy' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settled;
+      // One warn per wait plus the classification warn at the bound.
+      expect(warn.mock.calls.length).toBeGreaterThan(1);
       const text = warn.mock.calls.map((call) => call.join(' ')).join('\n');
       expect(text).toContain(makeAgent().sandboxName);
+      expect(text).toContain('still holds the volume');
       expect(text).toContain('has not been reaped yet');
       expect(text).toContain('409 agent_busy');
+      // The gateway's own text is never echoed (invariant 3).
+      expect(text).not.toContain('is not controlled by the created Sandbox UID');
     } finally {
       warn.mockRestore();
+      vi.useRealTimers();
     }
   });
 
-  it('the stale-replay second create meets the precondition -> still agent_busy, two creates', async () => {
-    let createCalls = 0;
-    const deleteAndWait = vi.fn(async () => {});
-    const { runtime, gateway } = makeRuntimeDeps({
-      gateway: {
-        createAgentSandbox: vi.fn(async () => {
-          createCalls += 1;
-          if (createCalls === 2) {
-            throw new SdkError('rpc', mismatchText());
-          }
-          return { sandboxId: 'sbx-1' };
-        }),
-        getSandbox: vi.fn(async () => {
-          throw new SdkError('not_found', 'gone');
-        }),
-        deleteAndWait,
-      },
-    });
-    await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
-    expect(gateway.createAgentSandbox).toHaveBeenCalledTimes(2);
-    expect(deleteAndWait).not.toHaveBeenCalled();
+  it('the stale-replay second create meets the precondition -> the wait retries it, then agent_busy', async () => {
+    vi.useFakeTimers();
+    try {
+      let createCalls = 0;
+      const deleteAndWait = vi.fn(async () => {});
+      const { runtime, gateway } = makeRuntimeDeps({
+        gateway: {
+          createAgentSandbox: vi.fn(async () => {
+            createCalls += 1;
+            if (createCalls >= 2) {
+              throw new SdkError('rpc', mismatchText());
+            }
+            return { sandboxId: 'sbx-1' };
+          }),
+          getSandbox: vi.fn(async () => {
+            throw new SdkError('not_found', 'gone');
+          }),
+          deleteAndWait,
+        },
+      });
+      const pending = runtime.start(makeAgent());
+      const settled = expect(pending).rejects.toMatchObject({ code: 'agent_busy' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settled;
+      // First create + the stale-replay one + #401's wait retries.
+      expect(vi.mocked(gateway.createAgentSandbox).mock.calls.length).toBeGreaterThan(2);
+      expect(deleteAndWait).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a plain create failure stays agent_runtime_failed 502', async () => {

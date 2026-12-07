@@ -7,10 +7,19 @@ import {
 } from '../kube/request.js';
 
 /**
- * Per-agent PVC lifecycle (#79): a `agent-<id>` RWX PersistentVolumeClaim
- * created on `POST /api/agents` (waited for Bound before the route
- * answers), deleted on `deleteData=true`, otherwise relabeled orphaned on
- * `deleteData=false`.
+ * Per-agent PVC lifecycle (#79): an `agent-<id>` PersistentVolumeClaim
+ * created on `POST /api/agents`, deleted on `deleteData=true`, otherwise
+ * relabeled orphaned on `deleteData=false`.
+ *
+ * #401 — an agent's home is only ever mounted by its own pod, so
+ * single-attach storage is the normal case: `AGENT_VOLUME_ACCESS_MODE`
+ * defaults to `ReadWriteOnce` and `AGENT_VOLUME_BINDING_MODE` says whether
+ * the configured class binds `Immediate` (the create waits for Bound, #79's
+ * behaviour) or `WaitForFirstConsumer` (the claim binds only once the first
+ * pod schedules, so the wait moves to the first start — `awaitBound`, called
+ * by `agents/runtime.ts` after the sandbox exists). Both are settings because
+ * the console's namespaced Role cannot read the cluster-scoped storage class
+ * (owner decision 2026-12-03: a Helm setting, no ClusterRole).
  *
  * Zero package dependencies: requests and the SA namespace read go through
  * `kube/request.ts` (`node:https`, not `@kubernetes/client-node` — the
@@ -22,19 +31,33 @@ export const ORPHANED_LABEL_KEY = 'agents-jukebox.io/orphaned';
 export const ATTACHABLE_LABEL_KEY = 'openshell.ai/sandbox-attachable';
 export const ATTACHABLE_WORKSPACE_LABEL_KEY = 'openshell.ai/sandbox-attachable-workspace';
 
+/** #401 — the two access modes Kubernetes offers for a per-agent home. */
+export const AGENT_VOLUME_ACCESS_MODES = ['ReadWriteOnce', 'ReadWriteMany'] as const;
+export type AgentVolumeAccessMode = (typeof AGENT_VOLUME_ACCESS_MODES)[number];
+
+/** #401 — the class's `volumeBindingMode`, as a deployment setting (the
+ *  console's Role cannot read StorageClass objects). */
+export const AGENT_VOLUME_BINDING_MODES = ['Immediate', 'WaitForFirstConsumer'] as const;
+export type AgentVolumeBindingMode = (typeof AGENT_VOLUME_BINDING_MODES)[number];
+
 export interface AgentVolumeConfig {
   // AGENT_VOLUME_STORAGE_CLASS, default '' = omit storageClassName (the
-  // cluster's own default class). #79 round-1 boundary F2: on this
-  // cluster the cluster-default class is WaitForFirstConsumer/RWO, which
-  // never binds without a pod — every POST would wait the full
-  // `bindTimeoutMs` and then 502. The chart (`agentVolumes.storageClass`)
-  // and dev-install both always set this to the Immediate RWX class, so
-  // the trap only bites a backend run started outside the chart (e.g.
-  // `pnpm dev` against a real cluster without the env set). Left as a
-  // non-required env (not a boot-time failure) because unit tests and
-  // most local runs use a fake `KubeRequest` and never reach a real
-  // storage class at all.
+  // cluster's own default class). With the default binding mode `Immediate`
+  // a `WaitForFirstConsumer` class would make every POST wait the full
+  // `bindTimeoutMs` and then 502, so an installation on such a class must
+  // set AGENT_VOLUME_BINDING_MODE=WaitForFirstConsumer (the chart's
+  // `agentVolumes.bindingMode`; dev-install writes both).
   storageClass: string;
+  // AGENT_VOLUME_ACCESS_MODE, default 'ReadWriteOnce' (#401): one pod mounts
+  // an agent's home, so single-attach storage is enough. 'ReadWriteMany'
+  // stays reachable for an installation already running on a shared class —
+  // the existing claims keep whatever mode they were created with.
+  accessMode: AgentVolumeAccessMode;
+  // AGENT_VOLUME_BINDING_MODE, default 'Immediate' (#401): the binding mode
+  // of the configured class. 'Immediate' keeps #79's create-time Bound wait;
+  // 'WaitForFirstConsumer' creates the claim without waiting and lets the
+  // first start wait for Bound after the sandbox exists (`awaitBound`).
+  bindingMode: AgentVolumeBindingMode;
   size: string; // AGENT_VOLUME_SIZE, default '10Gi', must match HARNESS_VOLUME_SIZE_PATTERN
   bindTimeoutMs: number; // AGENT_VOLUME_BIND_TIMEOUT_MS, default 60000
   // AGENT_VOLUME_NAMESPACE, optional; unset/'' = SA namespace file, read
@@ -46,13 +69,39 @@ export interface AgentVolumeConfig {
   namespace?: string;
 }
 
+function isAccessMode(value: string): value is AgentVolumeAccessMode {
+  return (AGENT_VOLUME_ACCESS_MODES as readonly string[]).includes(value);
+}
+
+function isBindingMode(value: string): value is AgentVolumeBindingMode {
+  return (AGENT_VOLUME_BINDING_MODES as readonly string[]).includes(value);
+}
+
 export function loadAgentVolumeConfig(env: Record<string, string | undefined>): AgentVolumeConfig {
   const size = env.AGENT_VOLUME_SIZE ?? '10Gi';
   if (!HARNESS_VOLUME_SIZE_PATTERN.test(size)) {
     throw new Error(`AGENT_VOLUME_SIZE value ${size} is not a valid size (e.g. 10Gi)`);
   }
+  // #401 — both are deployment settings whose exact spelling reaches the
+  // Kubernetes API, so an unknown value fails at boot instead of rendering a
+  // claim the API server rejects (or silently keeping #79's RWX/Immediate
+  // behaviour on a class that cannot provide it).
+  const accessMode = env.AGENT_VOLUME_ACCESS_MODE ?? 'ReadWriteOnce';
+  if (!isAccessMode(accessMode)) {
+    throw new Error(
+      `AGENT_VOLUME_ACCESS_MODE value ${accessMode} is not one of ${AGENT_VOLUME_ACCESS_MODES.join(', ')}`,
+    );
+  }
+  const bindingMode = env.AGENT_VOLUME_BINDING_MODE ?? 'Immediate';
+  if (!isBindingMode(bindingMode)) {
+    throw new Error(
+      `AGENT_VOLUME_BINDING_MODE value ${bindingMode} is not one of ${AGENT_VOLUME_BINDING_MODES.join(', ')}`,
+    );
+  }
   return {
     storageClass: env.AGENT_VOLUME_STORAGE_CLASS ?? '',
+    accessMode,
+    bindingMode,
     size,
     bindTimeoutMs: positiveIntEnv(env, 'AGENT_VOLUME_BIND_TIMEOUT_MS', 60_000),
     namespace: env.AGENT_VOLUME_NAMESPACE || undefined,
@@ -125,11 +174,13 @@ function assertAgentVolumeName(volumeName: string): void {
 
 /** Pure PVC manifest (#79). `workspace` is the gateway's sandbox-attach
  *  workspace (`BackendConfig.workspace`, OPENSHELL_WORKSPACE) — the
- *  attachable-workspace label the gateway's admission matches against. */
+ *  attachable-workspace label the gateway's admission matches against.
+ *  #401 — `accessMode` is the deployment setting; one pod mounts the claim. */
 export function composeAgentPvc(input: {
   agentId: string;
   workspace: string;
   storageClass: string;
+  accessMode: AgentVolumeAccessMode;
   size: string;
 }): Record<string, unknown> {
   return {
@@ -144,7 +195,7 @@ export function composeAgentPvc(input: {
       },
     },
     spec: {
-      accessModes: ['ReadWriteMany'],
+      accessModes: [input.accessMode],
       resources: { requests: { storage: input.size } },
       ...(input.storageClass ? { storageClassName: input.storageClass } : {}),
     },
@@ -224,8 +275,20 @@ export function agentVolumeErrorDiagnostic(err: unknown): string | undefined {
 
 export interface AgentVolumes {
   /** #94: `size` overrides the global `AGENT_VOLUME_SIZE` (a harness catalog
-   *  row's admin-validated `volume_size`); absent = `config.size`. */
+   *  row's admin-validated `volume_size`); absent = `config.size`.
+   *  #401: with `bindingMode: 'WaitForFirstConsumer'` this resolves once the
+   *  claim is CREATED (a Pending claim that only the first pod can bind);
+   *  `awaitBound` owns the wait after that pod exists. With `'Immediate'`
+   *  it keeps #79's behaviour and waits for Bound before resolving. */
   provision(input: { agentId: string; volumeName: string; size?: string }): Promise<void>;
+  /** #401 — wait until the claim reports Bound within `bindTimeoutMs`
+   *  (poll interval 1 s). Throws the same `AgentVolumeError` codes as the
+   *  provision wait: `bind_failed` on a definite failure (Lost, a 4xx) and
+   *  `bind_timeout` when the deadline passes. Called by `agents/runtime.ts`
+   *  after the sandbox exists — the only moment a `WaitForFirstConsumer`
+   *  claim can bind — and harmlessly re-checks an `Immediate` claim (one
+   *  GET when it is already Bound). */
+  awaitBound(volumeName: string): Promise<void>;
   remove(volumeName: string): Promise<void>;
   orphan(volumeName: string): Promise<void>;
   /** #92 — the admin shared-volume registration check (D3): a GET through the
@@ -256,7 +319,9 @@ export interface PvcSnapshot {
   agentLabel: string | undefined;
 }
 
-const BIND_POLL_MS = 1000;
+/** #401 — the Bound-wait poll interval. Exported so the reconciler's lease
+ *  envelope prices the wait's last sleep exactly (`reconciler/lease.ts`). */
+export const BIND_POLL_MS = 1000;
 
 function pvcPath(namespace: string, name: string): string {
   return `/api/v1/namespaces/${encodeURIComponent(namespace)}/persistentvolumeclaims/${encodeURIComponent(name)}`;
@@ -277,6 +342,92 @@ export function createAgentVolumes(deps: {
 
   function namespace(): string {
     return deps.config.namespace ?? readNamespace();
+  }
+
+  /** #79's Bound wait, shared by `provision`'s Immediate path and
+   *  `awaitBound` (#401 — the first start's wait after the sandbox exists). */
+  async function waitForBound(ns: string, volumeName: string): Promise<void> {
+    const deadline = now() + deps.config.bindTimeoutMs;
+    const path = pvcPath(ns, volumeName);
+    // #79 round-2 quality L3: the status/message of the last transient
+    // GET (request-level error, 429/5xx, or a 200 with an unparseable /
+    // non-object body) seen during the wait, so an all-transient timeout
+    // names its cause instead of just "did not reach Bound". Only ever a
+    // status code, an Error#message from our own request layer, or the
+    // fixed unparseable-body phrase (never the response body), so it is
+    // safe to surface in an error message and log line (no CWE-209 concern).
+    let lastTransient: string | undefined;
+    for (;;) {
+      // #79 round-1 quality M1 / #140 (B2): a transient non-200 (429/5xx),
+      // a request-level error (socket timeout, ECONNREFUSED, …), or a 200
+      // whose body is not a PVC object (a truncated body, a proxy HTML
+      // page, the JSON literal `null`) during the Bound wait must not
+      // abort provisioning — only a definite Lost/4xx does. All three are
+      // tolerated until the deadline, same as a plain "still Pending" poll.
+      let getRes: { status: number; body: string } | undefined;
+      try {
+        getRes = await sendRequest({ method: 'GET', path });
+      } catch (err) {
+        getRes = undefined;
+        lastTransient = `GET ${path} failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      if (getRes !== undefined) {
+        if (getRes.status === 200) {
+          // #140 (B2): a 200 whose body cannot be read as a PVC object —
+          // a truncated body, a proxy HTML page, the JSON literal `null` —
+          // is a platform hiccup like a 429/5xx, not a volume failure.
+          // Record only the phrase (never the body; CWE-209 note above)
+          // and keep polling to the deadline.
+          let phase: string | undefined;
+          let bodyUnusable = false;
+          try {
+            const parsed: unknown = JSON.parse(getRes.body);
+            if (parsed === null || typeof parsed !== 'object') {
+              bodyUnusable = true;
+            } else if (
+              'status' in parsed &&
+              parsed.status !== null &&
+              typeof parsed.status === 'object' &&
+              'phase' in parsed.status &&
+              typeof parsed.status.phase === 'string'
+            ) {
+              phase = parsed.status.phase;
+            }
+          } catch {
+            bodyUnusable = true;
+          }
+          if (bodyUnusable) {
+            lastTransient = `GET ${path} returned an unparseable 200 body`;
+          } else if (phase === 'Bound') {
+            return;
+          } else if (phase === 'Lost') {
+            throw new AgentVolumeError(
+              'bind_failed',
+              `agent volume bind failed: GET ${path} reported phase Lost`,
+            );
+          }
+          // Pending, no phase yet, or unparseable: fall through to the
+          // deadline/sleep below.
+        } else if (getRes.status === 429 || getRes.status >= 500) {
+          // Transient API-server response — keep polling within the deadline.
+          lastTransient = `GET ${path} returned HTTP ${getRes.status}`;
+        } else {
+          throw new AgentVolumeError(
+            'bind_failed',
+            `agent volume bind check failed: GET ${path} returned HTTP ${getRes.status}`,
+            getRes.status,
+          );
+        }
+      }
+      if (now() >= deadline) {
+        throw new AgentVolumeError(
+          'bind_timeout',
+          `agent volume did not reach Bound within ${deps.config.bindTimeoutMs}ms: GET ${path}` +
+            (lastTransient ? ` (last transient response: ${lastTransient})` : ''),
+        );
+      }
+      await sleep(BIND_POLL_MS);
+    }
   }
 
   return {
@@ -312,6 +463,7 @@ export function createAgentVolumes(deps: {
           agentId: input.agentId,
           workspace: deps.workspace,
           storageClass: deps.config.storageClass,
+          accessMode: deps.config.accessMode,
           size,
         }),
         contentType: 'application/json',
@@ -338,87 +490,21 @@ export function createAgentVolumes(deps: {
         );
       }
 
-      const deadline = now() + deps.config.bindTimeoutMs;
-      const path = pvcPath(ns, input.volumeName);
-      // #79 round-2 quality L3: the status/message of the last transient
-      // GET (request-level error, 429/5xx, or a 200 with an unparseable /
-      // non-object body) seen during the wait, so an all-transient timeout
-      // names its cause instead of just "did not reach Bound". Only ever a
-      // status code, an Error#message from our own request layer, or the
-      // fixed unparseable-body phrase (never the response body), so it is
-      // safe to surface in an error message and log line (no CWE-209 concern).
-      let lastTransient: string | undefined;
-      for (;;) {
-        // #79 round-1 quality M1 / #140 (B2): a transient non-200 (429/5xx),
-        // a request-level error (socket timeout, ECONNREFUSED, …), or a 200
-        // whose body is not a PVC object (a truncated body, a proxy HTML
-        // page, the JSON literal `null`) during the Bound wait must not
-        // abort provisioning — only a definite Lost/4xx does. All three are
-        // tolerated until the deadline, same as a plain "still Pending" poll.
-        let getRes: { status: number; body: string } | undefined;
-        try {
-          getRes = await sendRequest({ method: 'GET', path });
-        } catch (err) {
-          getRes = undefined;
-          lastTransient = `GET ${path} failed: ${err instanceof Error ? err.message : String(err)}`;
-        }
-        if (getRes !== undefined) {
-          if (getRes.status === 200) {
-            // #140 (B2): a 200 whose body cannot be read as a PVC object —
-            // a truncated body, a proxy HTML page, the JSON literal `null` —
-            // is a platform hiccup like a 429/5xx, not a volume failure.
-            // Record only the phrase (never the body; CWE-209 note above)
-            // and keep polling to the deadline.
-            let phase: string | undefined;
-            let bodyUnusable = false;
-            try {
-              const parsed: unknown = JSON.parse(getRes.body);
-              if (parsed === null || typeof parsed !== 'object') {
-                bodyUnusable = true;
-              } else if (
-                'status' in parsed &&
-                parsed.status !== null &&
-                typeof parsed.status === 'object' &&
-                'phase' in parsed.status &&
-                typeof parsed.status.phase === 'string'
-              ) {
-                phase = parsed.status.phase;
-              }
-            } catch {
-              bodyUnusable = true;
-            }
-            if (bodyUnusable) {
-              lastTransient = `GET ${path} returned an unparseable 200 body`;
-            } else if (phase === 'Bound') {
-              return;
-            } else if (phase === 'Lost') {
-              throw new AgentVolumeError(
-                'bind_failed',
-                `agent volume bind failed: GET ${path} reported phase Lost`,
-              );
-            }
-            // Pending, no phase yet, or unparseable: fall through to the
-            // deadline/sleep below.
-          } else if (getRes.status === 429 || getRes.status >= 500) {
-            // Transient API-server response — keep polling within the deadline.
-            lastTransient = `GET ${path} returned HTTP ${getRes.status}`;
-          } else {
-            throw new AgentVolumeError(
-              'bind_failed',
-              `agent volume bind check failed: GET ${path} returned HTTP ${getRes.status}`,
-              getRes.status,
-            );
-          }
-        }
-        if (now() >= deadline) {
-          throw new AgentVolumeError(
-            'bind_timeout',
-            `agent volume did not reach Bound within ${deps.config.bindTimeoutMs}ms: GET ${path}` +
-              (lastTransient ? ` (last transient response: ${lastTransient})` : ''),
-          );
-        }
-        await sleep(BIND_POLL_MS);
+      if (deps.config.bindingMode === 'WaitForFirstConsumer') {
+        // #401 — a WaitForFirstConsumer claim binds only once a pod is
+        // scheduled; waiting here would burn the whole timeout and 502 a
+        // create whose claim is fine. The first start waits after the
+        // sandbox exists (`awaitBound`) with the same timeout and codes.
+        return;
       }
+      await waitForBound(ns, input.volumeName);
+    },
+
+    async awaitBound(volumeName) {
+      // The name guard matches remove/orphan: this is a GET against the
+      // console's namespace-wide PVC read, and only agent claims belong here.
+      assertAgentVolumeName(volumeName);
+      await waitForBound(namespace(), volumeName);
     },
 
     async remove(volumeName) {

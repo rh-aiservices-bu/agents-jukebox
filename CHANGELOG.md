@@ -10,6 +10,30 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(volumes): agent home volumes on single-attach storage (#401, M29
+  29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /
+  `AGENT_VOLUME_ACCESS_MODE`, default `ReadWriteOnce`) and the class's
+  binding mode is too (`agentVolumes.bindingMode` /
+  `AGENT_VOLUME_BINDING_MODE`; the console's namespaced Role cannot read
+  StorageClass). With `WaitForFirstConsumer` the create no longer waits for
+  `Bound` before the sandbox exists: it answers with the claim Pending and
+  the first start waits after the sandbox is created, rolling the sandbox
+  back and recording the named `volume_provision_failed` state on a timeout,
+  so a pod that cannot schedule for the volume is never a silent pending.
+  The create leg also waits (bounded by `agentRuntime.deleteTimeoutMs`) while
+  the gateway reports the previous sandbox's workload Pod still holds the
+  volume, so a single-attach claim is never mounted by two pods. The
+  reconciler's lease envelope prices both new waits. dev-install gains
+  `AGENT_VOLUME_STORAGE_CLASS`/`AGENT_VOLUME_ACCESS_MODE`/
+  `AGENT_VOLUME_BINDING_MODE`, makes `STORAGE_CLASS_RWX` optional, keeps the
+  development instance's shared pairing by default and points the stable
+  example at single-attach storage; `docs/architecture/deployment.md` §
+  Storage classes describes both class types and that shared volumes still
+  need shared storage. **Live rows OWED** (owner-run deploy): create, stop,
+  start, recreate and delete on the dev cluster's default
+  `WaitForFirstConsumer` class, and an agent created before this change
+  still starting.
+
 - spike(s22): record the 0.1.11 short-lived-credential surface (#399, M29) —
   the CLI lists `github-app-installation` refresh and `provider update`, and
   the pinned SDK exposes `configureProviderRefresh`/`getProviderRefreshStatus`
