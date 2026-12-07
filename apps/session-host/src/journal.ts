@@ -1,9 +1,17 @@
-// NDJSON journal (#352). One line per unacknowledged event or executed command
-// id, appended before the frame is sent so a disconnect or a host restart can
-// replay it. Events are trimmed by the host's own `hostEventId` on `ack`, never
-// by a console sequence number. A full journal pauses the child (host.ts)
-// rather than dropping an event; a corrupt tail is truncated at the last
-// complete line and counted, never treated as content.
+// NDJSON journal (#352). One line per unacknowledged event, command phase or
+// turn-ownership record, appended before the frame is sent so a disconnect or
+// a host restart can replay it. Events are trimmed by the host's own
+// `hostEventId` on `ack`, never by a console sequence number. A full journal
+// pauses the child (host.ts) rather than dropping an event; a corrupt tail is
+// truncated at the last complete line and counted, never treated as content.
+//
+// #374 fix r9 — a command is journaled twice: `started` before it runs (a
+// crash after it leaves the command owed a replay, so a replayed id is
+// re-executed, at-least-once) and `completed` after it returned and before
+// its `command_ack` (a crash in that window replays the id and only re-acks
+// it, never runs it twice). A pre-r9 record carries no phase and was written
+// before execution under the old at-most-once rule; it is read as `started`,
+// so the replay re-executes it rather than presuming it ran.
 //
 // #374 fix r6 — a turn-ownership record (`turn: { sessionId, hostId, open }`)
 // is appended when a turn starts and again when it ends, and survives the
@@ -37,9 +45,15 @@ export interface JournalEventRecord {
   event: SessionEventDraft;
 }
 
+/** #374 fix r9 — a command's durable execution phase: `started` is written
+ *  before the command runs, `completed` after it returned and before the
+ *  `command_ack` that retires the console's outbox row. */
+export type CommandPhase = 'started' | 'completed';
+
 interface CommandRecord {
   v: typeof JOURNAL_VERSION;
   commandId: string;
+  state: CommandPhase;
 }
 
 /** #374 fix r6 — the owning incarnation of a session's latest turn. `open`
@@ -74,7 +88,7 @@ export class Journal {
   private readonly bootId: string;
   private records: JournalRecord[] = [];
   private eventRecords: JournalEventRecord[] = [];
-  private commandIds = new Set<string>();
+  private commandStates = new Map<string, CommandPhase>();
   private counter = 0;
   private pendingByteCount = 0;
 
@@ -126,12 +140,27 @@ export class Journal {
     return record;
   }
 
-  /** Recorded before execution, so a replay is acked and not re-run. */
-  appendCommand(commandId: string): void {
-    const record: CommandRecord = { v: JOURNAL_VERSION, commandId };
+  /** #374 fix r9 — the provisional record, written BEFORE the command runs:
+   *  a crash after it leaves the command owed a replay (at-least-once). */
+  appendCommandStarted(commandId: string): void {
+    this.appendCommand({ v: JOURNAL_VERSION, commandId, state: 'started' });
+  }
+
+  /** #374 fix r9 — written after the command returned and BEFORE its
+   *  `command_ack`: a replay only re-acks a completed id. */
+  appendCommandCompleted(commandId: string): void {
+    this.appendCommand({ v: JOURNAL_VERSION, commandId, state: 'completed' });
+  }
+
+  /** The command's latest durable phase; undefined when never seen. */
+  commandState(commandId: string): CommandPhase | undefined {
+    return this.commandStates.get(commandId);
+  }
+
+  private appendCommand(record: CommandRecord): void {
     appendFileSync(this.path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
     this.records.push(record);
-    this.commandIds.add(commandId);
+    this.commandStates.set(record.commandId, record.state);
   }
 
   /** #374 fix r6 — appended before the turn's `turn_started` is journaled, so
@@ -162,10 +191,6 @@ export class Journal {
     return latest;
   }
 
-  hasCommand(commandId: string): boolean {
-    return this.commandIds.has(commandId);
-  }
-
   pendingEvents(sessionId?: string): readonly JournalEventRecord[] {
     return sessionId === undefined
       ? this.eventRecords
@@ -187,9 +212,9 @@ export class Journal {
   /**
    * Drop the session's event lines up to and including `hostEventId`, in file
    * order, and rewrite the journal atomically. A target that is no longer
-   * present is a no-op (an older ack racing a newer trim). Command ids and
-   * #374's turn-ownership records are never trimmed: a replayed command is
-   * acked, not re-run, and an ACKed start must stay a boot rule's evidence.
+   * present is a no-op (an older ack racing a newer trim). Command phase
+   * records and #374's turn-ownership records are never trimmed: the replay
+   * rule needs them (a started id is re-executed, a completed one re-acked).
    */
   acknowledge(sessionId: string, _upTo: number, hostEventId: string): void {
     let found = false;
@@ -221,9 +246,9 @@ export class Journal {
   /**
    * #362 — the console revoked this session (the owner deleted it, or a
    * connect/replay found its row gone). Drop every pending event for it so a
-   * reconnect can never replay it again; command ids stay (a replayed
-   * command is acked, never re-executed). A session with nothing pending is
-   * a no-op.
+   * reconnect can never replay them again; command phase records stay (a
+   * replay applies the r9 rule: re-execute a started id, re-ack a completed
+   * one). A session with nothing pending is a no-op.
    */
   revoke(sessionId: string): void {
     const kept = this.records.filter((record) => {
@@ -255,12 +280,14 @@ export class Journal {
     this.eventRecords = kept.filter(
       (record): record is JournalEventRecord => 'hostEventId' in record,
     );
-    this.commandIds = new Set(
-      kept.flatMap((record) => ('commandId' in record ? [record.commandId] : [])),
+    this.commandStates = new Map(
+      kept.flatMap((record) =>
+        'commandId' in record ? [[record.commandId, record.state] as const] : [],
+      ),
     );
-    // Only unacknowledged events count against the cap (command ids and #374's
-    // turn records are never trimmed, so charging them would pause the child
-    // for state that is not replayable content).
+    // Only unacknowledged events count against the cap (command phases and
+    // #374's turn records are never trimmed, so charging them would pause the
+    // child for state that is not replayable content).
     this.pendingByteCount = this.eventRecords.reduce(
       (sum, record) => sum + Buffer.byteLength(`${JSON.stringify(record)}\n`),
       0,
@@ -291,7 +318,7 @@ export class Journal {
       }
       this.records.push(record);
       if ('commandId' in record) {
-        this.commandIds.add(record.commandId);
+        this.commandStates.set(record.commandId, record.state);
       } else if ('turn' in record) {
         // #374 fix r6 — ownership records are not replayed events and never
         // count against the unacknowledged-event cap.
@@ -323,7 +350,13 @@ function parseRecord(line: string): JournalRecord | undefined {
     return undefined;
   }
   if (typeof record.commandId === 'string' && record.commandId.length > 0) {
-    return { v: JOURNAL_VERSION, commandId: record.commandId };
+    // A pre-r9 record has no phase; it was written before execution, so the
+    // replay re-executes it (see the header comment).
+    const state = record.state === undefined ? 'started' : record.state;
+    if (state !== 'started' && state !== 'completed') {
+      return undefined;
+    }
+    return { v: JOURNAL_VERSION, commandId: record.commandId, state };
   }
   const turn = record.turn;
   if (

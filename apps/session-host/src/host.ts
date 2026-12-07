@@ -116,6 +116,11 @@ export class SessionHost {
    *  `turn_ended` for one is stamped with the incarnation id it closes;
    *  an `open` journal record from another incarnation is boot-ended. */
   private readonly openTurns = new Set<string>();
+  /** #374 fix r9 — command ids this process is executing. A replay of one is
+   *  ignored (the in-flight run journals `completed` and acks); an id the
+   *  journal holds as `started` but this set does not is a crashed
+   *  incarnation's, so the replay re-executes it. */
+  private readonly runningCommands = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** Host-owned `allow_session`: keyed by harness session + tool kind (S19). */
   private readonly allowSessionKinds = new Map<string, Set<string>>();
@@ -360,12 +365,35 @@ export class SessionHost {
     });
   }
 
+  /** #374 fix r9 — a command is at-least-once with a durable dedupe point:
+   *
+   *  1. `started` is journaled BEFORE the command runs;
+   *  2. the command runs;
+   *  3. `completed` is journaled AFTER it returned and BEFORE the
+   *     `command_ack` that retires the console's outbox row.
+   *
+   *  A replay (`commandState`) therefore means: `completed` — the previous
+   *  incarnation finished it and was killed before the ACK, so re-ack only;
+   *  `started` — it died between the start record and the completion record,
+   *  so execute it now (a crash before execution must not lose an accepted
+   *  message); unknown — a new command, journal the start. An id this
+   *  process is already running is never started twice (the in-flight run's
+   *  own completion acks it). Order is the console's: the outbox drain
+   *  replays in `accept_seq` order and the per-session chains below preserve
+   *  it. The console keeps deduping stored events by `seq`. */
   private onCommand(frame: SessionCommandFrame): void {
-    if (this.journal.hasCommand(frame.id)) {
+    const phase = this.journal.commandState(frame.id);
+    if (phase === 'completed') {
       this.ackCommand(frame.id);
       return;
     }
-    this.journal.appendCommand(frame.id);
+    if (this.runningCommands.has(frame.id)) {
+      return;
+    }
+    if (phase === undefined) {
+      this.journal.appendCommandStarted(frame.id);
+    }
+    this.runningCommands.add(frame.id);
     void this.runCommand(frame.command, frame.id)
       .catch((error: unknown) => {
         this.log({
@@ -378,7 +406,13 @@ export class SessionHost {
           this.acp = undefined;
         }
       })
-      .finally(() => this.ackCommand(frame.id));
+      .finally(() => {
+        // Durable before the ACK: a kill in between leaves a completed id,
+        // so the replay re-acks instead of running the command twice.
+        this.journal.appendCommandCompleted(frame.id);
+        this.runningCommands.delete(frame.id);
+        this.ackCommand(frame.id);
+      });
   }
 
   private ackCommand(id: string): void {

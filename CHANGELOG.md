@@ -279,6 +279,26 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   image pin and deploy ride #377). Migration 029 adds the nullable/durable
   columns and the three admin defaults.
 
+### Fixed
+
+- fix(sessions): an accepted message is never lost to the old channel or to a
+  replay (#374, M26) — the accept's flush is the locked projection's
+  decision, the same one that chose the wake: only `running`/`starting`
+  deliver the committed prompt to the live channel, while an
+  `off`/`error`/`stopping` (claimed or dispatched stop) leaves it
+  undelivered for the wake's new host hello replay, so a prompt can no longer
+  be sent into a sandbox being torn down (whose ACK would have retired the
+  outbox row). The session host now journals each command as `started`
+  before it runs and `completed` after it returned and before its
+  `command_ack`: a host killed before execution has its replay executed
+  (at-least-once, in the console's `accept_seq` order), a completed command
+  whose ACK was lost is only re-acked, and an id already running in the
+  process is never started twice. A pre-fix journal record is read as
+  `started`, so an interrupted command is re-executed rather than presumed
+  run; the console's per-`seq` event dedupe is unchanged. The session-host
+  image must be rebuilt for the live gate (the host ships inside the ocbox
+  image).
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host
