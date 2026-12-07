@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "mkdir -p ../../logs && tsx watch src/index.ts 2>&1 | tee ../../logs/backend.log",
     "build": "tsc --build && rm -rf dist/db/migrations && mkdir -p dist/db && cp -R src/db/migrations dist/db/ && mkdir -p dist/agents/presence && cp -R src/agents/presence/manifests dist/agents/presence/ && mkdir -p dist/offerings && cp -R src/offerings/schemas dist/offerings/",
-    "test": "vitest run",
+    "test": "vitest run --exclude '**/*.integration.test.ts' && vitest run '.integration.test' --no-file-parallelism",
     "typecheck": "tsc --build",
     "clean": "rm -rf dist"
   },
