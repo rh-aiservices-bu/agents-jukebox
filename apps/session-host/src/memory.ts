@@ -11,9 +11,10 @@
 //   commit stages only real, marker-less directories there, so a pinned skill
 //   revision is not versioned with the agent's own memory; `skills/.jukebox/`
 //   is ignored by the image's .gitignore;
-// - a push credential is passed to the git child only through the per-child
-//   environment (`GIT_CONFIG_COUNT` / `http.extraHeader`); it is never in argv,
-//   never logged, never persisted (invariant 3);
+// - a push credential reaches the git child only over an inherited pipe
+//   (stdio fd 3) that a private credential-helper script reads to answer git's
+//   credential prompt; the value never rides an environment variable, argv, a
+//   file, a log line or the console DB (invariant 3);
 // - invariant 9: no file content, no stderr text (which can embed the URL) and
 //   no path beyond the fixed memory dir ever reaches a log line.
 import { spawn } from 'node:child_process';
@@ -22,10 +23,12 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   realpathSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 
 import {
@@ -75,39 +78,97 @@ export interface SpawnResult {
 export type SpawnFn = (
   command: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+  // `secret` is written to the child's inherited fd 3 and nowhere else: not
+  // the environment, not argv, not a file.
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; secret?: string },
 ) => Promise<SpawnResult>;
 
-function defaultSpawn(
+/** The inherited descriptor a push credential reaches the git child on; git
+ *  hands it to the credential helper it runs for the HTTP transport. */
+export const PUSH_CREDENTIAL_FD = 3;
+
+/** Spawn one child and collect bounded stdout/stderr. A `secret` opens one
+ *  extra pipe (fd 3) and writes the value into it; no environment variable,
+ *  argument or file ever carries it. */
+export function spawnChild(
   command: string,
   args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; secret?: string },
 ): Promise<SpawnResult> {
-  return new Promise((resolvePromise) => {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const done = (result: SpawnResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(result);
-    };
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env });
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      done({ code: null, stdout, stderr });
-    }, options.timeoutMs);
-    timer.unref?.();
-    child.stdout?.on('data', (data: Buffer) => {
-      if (stdout.length + data.length <= GIT_OUTPUT_MAX_BYTES) stdout += data.toString('utf8');
-    });
-    child.stderr?.on('data', (data: Buffer) => {
-      if (stderr.length + data.length <= GIT_OUTPUT_MAX_BYTES) stderr += data.toString('utf8');
-    });
-    child.on('error', () => done({ code: null, stdout, stderr }));
-    child.on('close', (code) => done({ code, stdout, stderr }));
+  const { promise, resolve: resolvePromise } = Promise.withResolvers<SpawnResult>();
+  let stdout = '';
+  let stderr = '';
+  let settled = false;
+  const done = (result: SpawnResult): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolvePromise(result);
+  };
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    stdio:
+      options.secret === undefined
+        ? ['ignore', 'pipe', 'pipe']
+        : ['ignore', 'pipe', 'pipe', 'pipe'],
   });
+  const timer = setTimeout(() => {
+    child.kill('SIGKILL');
+    done({ code: null, stdout, stderr });
+  }, options.timeoutMs);
+  timer.unref?.();
+  if (options.secret !== undefined) {
+    const pipe = child.stdio[PUSH_CREDENTIAL_FD] as { on?: unknown; end?: unknown } | undefined;
+    if (typeof pipe?.on === 'function' && typeof pipe.end === 'function') {
+      // An EPIPE only means the child never asked for the credential.
+      pipe.on('error', () => undefined);
+      (pipe.end as (chunk: string) => void)(`${options.secret}\n`);
+    }
+  }
+  child.stdout?.on('data', (data: Buffer) => {
+    if (stdout.length + data.length <= GIT_OUTPUT_MAX_BYTES) stdout += data.toString('utf8');
+  });
+  child.stderr?.on('data', (data: Buffer) => {
+    if (stderr.length + data.length <= GIT_OUTPUT_MAX_BYTES) stderr += data.toString('utf8');
+  });
+  child.on('error', () => done({ code: null, stdout, stderr }));
+  child.on('close', (code) => done({ code, stdout, stderr }));
+  return promise;
+}
+
+/** The credential helper git runs for a credential-bearing push. It reads the
+ *  value from the inherited fd 3 and answers git's `get` with an
+ *  `x-access-token` username and the token as the password (HTTP basic auth:
+ *  the standard form for forge PATs; a credential helper cannot mint an
+ *  arbitrary `Bearer` header without putting the value in env, argv or a
+ *  file). The script holds no secret, so a private temp copy is not a
+ *  credential at rest. */
+const CREDENTIAL_HELPER_SOURCE = [
+  '#!/bin/sh',
+  '# agents-jukebox push credential helper: the value arrives on fd 3.',
+  'case "$1" in',
+  'get)',
+  '  IFS= read -r value <&3 || exit 0',
+  '  printf \'username=x-access-token\\npassword=%s\\n\' "$value"',
+  '  ;;',
+  'esac',
+  'exit 0',
+  '',
+].join('\n');
+
+let credentialHelper: string | undefined;
+
+/** The helper's path, written once into a private (0700) temp directory. */
+function pushCredentialHelper(): string {
+  if (credentialHelper !== undefined) {
+    return credentialHelper;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'jukebox-git-credential-'));
+  const file = join(dir, 'credential-helper');
+  writeFileSync(file, CREDENTIAL_HELPER_SOURCE, { mode: 0o700 });
+  credentialHelper = file;
+  return file;
 }
 
 function isUnder(path: string, root: string): boolean {
@@ -115,8 +176,9 @@ function isUnder(path: string, root: string): boolean {
 }
 
 /** The git child's environment: no system config, no terminal prompt, no
- *  askpass, C locale, and (push only) the credential as an extra header. */
-function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+ *  interactive askpass, C locale. A push credential never rides here; it is
+ *  written to fd 3 (see PUSH_CREDENTIAL_FD). */
+function gitEnv(): NodeJS.ProcessEnv {
   return {
     PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
     HOME: process.env.HOME ?? '/tmp',
@@ -126,7 +188,6 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     LC_ALL: 'C',
     GIT_HTTP_LOW_SPEED_LIMIT: '1000',
     GIT_HTTP_LOW_SPEED_TIME: '30',
-    ...extra,
   };
 }
 
@@ -192,7 +253,7 @@ export class MemoryRepo {
 
   constructor(options: MemoryRepoOptions) {
     this.options = options;
-    this.spawn = options.spawn ?? defaultSpawn;
+    this.spawn = options.spawn ?? spawnChild;
     this.now = options.now ?? (() => new Date());
     this.opTimeoutMs = options.opTimeoutMs ?? MEMORY_OP_TIMEOUT_MS;
     this.pushTimeoutMs = options.pushTimeoutMs ?? MEMORY_PUSH_TIMEOUT_MS;
@@ -742,22 +803,31 @@ export class MemoryRepo {
     credential: string | undefined,
   ): Promise<MemoryPushErrorCode | null> {
     if (credential !== undefined && !/^https?:\/\//i.test(url)) {
-      // No header semantics for ssh/scp: a credential is not usable there.
+      // Basic/credential-helper semantics do not apply to ssh/scp.
       return 'credential_unavailable';
     }
-    const extra: Record<string, string> =
+    // A credential-bearing push resets every configured helper and installs
+    // only ours: git runs it with the operation as its argument, and it reads
+    // the value from the inherited fd 3. Neither the environment nor argv nor
+    // any file carries the value. The helper path is the only config argument.
+    const result =
       credential === undefined
-        ? {}
-        : {
-            GIT_CONFIG_COUNT: '1',
-            GIT_CONFIG_KEY_0: 'http.extraHeader',
-            GIT_CONFIG_VALUE_0: `Authorization: Bearer ${credential}`,
-          };
-    const result = await this.spawnGit(
-      ['push', '--porcelain', url, 'HEAD'],
-      this.pushTimeoutMs,
-      gitEnv(extra),
-    );
+        ? await this.spawnGit(['push', '--porcelain', url, 'HEAD'], this.pushTimeoutMs, gitEnv())
+        : await this.spawnGit(
+            [
+              '-c',
+              'credential.helper=',
+              '-c',
+              `credential.helper=!${pushCredentialHelper()}`,
+              'push',
+              '--porcelain',
+              url,
+              'HEAD',
+            ],
+            this.pushTimeoutMs,
+            gitEnv(),
+            credential,
+          );
     return result.code === 0 ? null : classifyPushFailure(result.stderr);
   }
 
@@ -857,12 +927,18 @@ export class MemoryRepo {
     args: string[],
     timeoutMs: number,
     env: NodeJS.ProcessEnv,
+    secret?: string,
   ): Promise<SpawnResult> {
     const dir = this.dir;
     if (dir === undefined) {
       return Promise.resolve({ code: null, stdout: '', stderr: '' });
     }
-    return this.spawn('git', ['-C', dir, ...args], { cwd: dir, env, timeoutMs });
+    return this.spawn('git', ['-C', dir, ...args], {
+      cwd: dir,
+      env,
+      timeoutMs,
+      ...(secret === undefined ? {} : { secret }),
+    });
   }
 }
 
