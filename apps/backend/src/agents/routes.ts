@@ -15,6 +15,7 @@ import type {
   AgentListResponse,
   AgentPresence,
   AgentRole,
+  AgentSetupResponse,
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
@@ -69,6 +70,7 @@ import {
   RUNNING_LIMIT_REACHED,
   routeErrorHandlerFor,
   SANDBOX_NAME_CONFLICT,
+  SETUP_INCOMPLETE,
   SHARED_PROVIDER_NOT_REGISTERED,
   SHARED_REGISTRY_UNAVAILABLE,
   SHARED_VOLUME_NOT_REGISTERED,
@@ -76,6 +78,7 @@ import {
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
+import { blockingSetupEntries } from './agent-setup.js';
 import { registerApprovedRuleRoutes } from './approved-rules-routes.js';
 import {
   canFundCredentialTeardown,
@@ -147,6 +150,14 @@ export interface AgentRouteDeps {
   skillInstalls?: {
     listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
   };
+  /** #369 r2 — the full setup inspection (the same `GET /setup` computation).
+   *  Present = a manual start refuses a blocking missing entry; absent = the
+   *  pre-#369 behaviour (DB-free test apps). */
+  inspectSetup?: (agent: Agent) => Promise<AgentSetupResponse>;
+  /** #369 r2 — after a successful manual start, attempt the first-task
+   *  delivery (it re-checks readiness itself; a failure never fails the
+   *  start). */
+  onStarted?: (agent: Agent) => Promise<void>;
   // #90 — optional like the rest of the block; present = `POST /api/agents`
   // refuses a harness the admin disabled (invariant 8's server-side half).
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
@@ -485,6 +496,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     presencePollMs,
     sessionChannel,
     skillInstalls,
+    inspectSetup,
+    onStarted,
   } = deps;
   /** #368 r3 — true while any recorded offering skill lacks a confirmation
    *  row for the agent's current generation. A missing seam fails closed. */
@@ -1725,6 +1738,23 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
+      // #369 r2 — a manual start of an offering agent whose setup is
+      // incomplete is refused before the cap, the PVC heal or the runtime:
+      // the harness cannot run without its credentials. The missing entries
+      // are names/kinds only (never a value); a recoverable typed start error
+      // does not block the retry (a start is how it is retried), and the
+      // provisioning/auto-start paths call the runtime directly, so their
+      // semantics are unchanged.
+      if (inspectSetup !== undefined) {
+        const blocking = blockingSetupEntries(await inspectSetup(lookup.agent));
+        if (blocking.length > 0) {
+          req.log.info(
+            { agentId: lookup.agent.id, missing: blocking.length },
+            'agent start: setup incomplete',
+          );
+          return reply.code(409).send({ ...SETUP_INCOMPLETE, missing: blocking });
+        }
+      }
       // #94 — the max-running cap, checked against the AGENT OWNER's quota
       // before either start path (stopped → startSandbox, absent → create)
       // touches the gateway. `checkRunningCap` throws on a failed read/sweep
@@ -1790,6 +1820,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         const reportedStatus =
           (pendingSkills || skillFailure) && status === 'running' ? 'starting' : status;
         auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
+        // #369 r2 — the successful manual start is one of the first-task
+        // delivery attempts; it re-checks readiness and never fails the start.
+        await onStarted?.(fresh);
         return reply
           .code(202)
           .send(toAgentDetail(fresh, lookup.role, detail.shares, reportedStatus));

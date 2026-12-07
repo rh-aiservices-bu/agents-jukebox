@@ -1,4 +1,4 @@
-import type { Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentSetupResponse, Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -18,6 +18,7 @@ import {
   registerSharedRegistryRoutes,
 } from './admin/index.js';
 import type { AgentCaller } from './agents/access.js';
+import { computeAgentSetup } from './agents/agent-setup.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -68,6 +69,7 @@ import {
   type SessionApiStores,
   type SessionBus,
   type SessionPermissionStore,
+  type SessionService,
   type SessionStores,
   type SessionStreamLimits,
   type SessionStreams,
@@ -523,6 +525,60 @@ export async function registerRoutes(
     });
   }
 
+  // #369 r2 — the ONE setup readiness read (the same computation
+  // `GET /api/agents/:id/setup` answers): the channel's first-task gate, the
+  // manual start gate and the credential auto-start's delivery attempt all
+  // consult it. Absent without an agents block (no setup surface exists).
+  const setupInspection =
+    options?.agents === undefined
+      ? undefined
+      : (() => {
+          const agentsBlock = options.agents;
+          const inspect = (agent: Agent): Promise<AgentSetupResponse> =>
+            computeAgentSetup(agent, {
+              resolveBinding: async (bindingRef) => {
+                const registry = agentsBlock.sharedRegistry;
+                if (registry === undefined) {
+                  return undefined;
+                }
+                const rows = await registry.getSharedProvidersByNames([bindingRef]);
+                return rows[0]?.providerName;
+              },
+              attachedProviderNames: async (agentId) => {
+                const registry = agentsBlock.sharedRegistry;
+                return registry === undefined
+                  ? []
+                  : (await registry.listAttachedSharedProviders(agentId)).map(
+                      (row) => row.providerName,
+                    );
+              },
+              credentialNames: async (agentId) => {
+                const credentialStore = agentsBlock.credentials?.store;
+                return credentialStore === undefined
+                  ? []
+                  : (await deriveCredentialEnvVars(credentialStore)(agentId)).map(
+                      (row) => row.name,
+                    );
+              },
+              ...(agentsBlock.skillInstalls === undefined
+                ? {}
+                : { skillInstalls: agentsBlock.skillInstalls }),
+            });
+          return {
+            inspect,
+            isReady: async (agentId: string) => {
+              const row = await agentsBlock.store.getAgentWithShares(agentId);
+              return row !== undefined && (await inspect(row.agent)).ready;
+            },
+          };
+        })();
+  const inspectSetup = setupInspection?.inspect;
+  const isSetupReady = setupInspection?.isReady;
+  // #369 r2 — the session service is registered inside the agents block; the
+  // start route and the credential hook reach its first-task delivery
+  // through this late binding (route handlers run after boot).
+  let sessionService: SessionService | undefined;
+
   // #353 — the channel needs the term/apps dispatcher's shared table and the
   // agent store. Registered after the term surface (order is irrelevant: the
   // dispatcher closes over the array and is installed once below).
@@ -544,6 +600,7 @@ export async function registerRoutes(
       ...(sessionBus === undefined
         ? {}
         : { publish: (event) => sessionBus.publish(event.sessionId, event) }),
+      ...(isSetupReady === undefined ? {} : { isSetupReady }),
     });
   }
 
@@ -631,6 +688,11 @@ export async function registerRoutes(
       ...(options.agents.skillInstalls === undefined
         ? {}
         : { skillInstalls: options.agents.skillInstalls }),
+      // #369 r2 — the manual start gate and its first-task delivery attempt.
+      ...(inspectSetup === undefined ? {} : { inspectSetup }),
+      onStarted: async (agent) => {
+        await sessionService?.deliverFirstTask({ agent });
+      },
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
@@ -762,7 +824,7 @@ export async function registerRoutes(
       sessionBus !== undefined &&
       channelRegistry !== undefined
     ) {
-      registerSessionRoutes(app, {
+      sessionService = registerSessionRoutes(app, {
         loadAgentForUser,
         adminGroup,
         statusOf: (agent) => runtime.statusOf(agent),
@@ -771,6 +833,13 @@ export async function registerRoutes(
         channels: channelRegistry,
         streams: sessionStreams,
         permissions: options.sessions.permissions,
+        ...(options.sessions.firstTasks === undefined
+          ? {}
+          : { firstTasks: options.sessions.firstTasks }),
+        ...(isSetupReady === undefined ? {} : { isSetupReady }),
+        ...(options.sessions.outboxStore === undefined
+          ? {}
+          : { outbox: options.sessions.outboxStore }),
       });
     }
   }
@@ -850,6 +919,10 @@ export async function registerRoutes(
             if (!setup.ready) {
               return;
             }
+            // #369 r2 — saving the last required credential is one of the
+            // first-task delivery attempts; it re-checks the FULL readiness
+            // itself and never changes the credential answer.
+            await sessionService?.deliverFirstTask({ agent: row.agent });
             const status = await agents.runtime.statusOf(row.agent);
             if (status === 'running' || status === 'starting' || status === 'stopping') {
               return;

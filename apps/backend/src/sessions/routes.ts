@@ -37,6 +37,7 @@ import {
 import { parseListLimit } from '../agents/validation.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { SessionBus } from './bus.js';
+import type { FirstTaskStore, SessionOutboxStore } from './channel.js';
 import {
   createPermissionDecision,
   PERMISSION_REQUEST_ID_MAX_LENGTH,
@@ -53,6 +54,7 @@ import {
   parseSessionMessageBody,
   SESSION_NOT_FOUND,
   type SessionApiStores,
+  type SessionService,
   toSessionSummary,
 } from './service.js';
 import type { SessionStreams } from './stream.js';
@@ -67,6 +69,11 @@ export interface SessionRouteDeps {
   streams: SessionStreams;
   /** #356 — the permission state row's bound store (decision route). */
   permissions: SessionPermissionStore;
+  /** #369 r2 — the first task, the setup-readiness gate and the live flush
+   *  the delivery uses. Absent = no first-task delivery (test apps). */
+  firstTasks?: FirstTaskStore;
+  isSetupReady?: (agentId: string) => Promise<boolean>;
+  outbox?: Pick<SessionOutboxStore, 'listUndelivered'>;
 }
 
 const session500 = routeErrorHandlerFor('session', INVALID_BODY);
@@ -87,13 +94,19 @@ function sessionRouteErrorHandler(
   session500(err, req, reply);
 }
 
-export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDeps): void {
+export function registerSessionRoutes(
+  app: FastifyInstance,
+  deps: SessionRouteDeps,
+): SessionService {
   const service = createSessionService({
     stores: deps.api,
     bus: deps.bus,
     channels: deps.channels,
     statusOf: deps.statusOf,
     log: app.log,
+    ...(deps.firstTasks === undefined ? {} : { firstTasks: deps.firstTasks }),
+    ...(deps.isSetupReady === undefined ? {} : { isSetupReady: deps.isSetupReady }),
+    ...(deps.outbox === undefined ? {} : { outbox: deps.outbox }),
   });
   const permissions = createPermissionDecision({
     stores: deps.permissions,
@@ -457,4 +470,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
   app.addHook('preClose', () => {
     deps.streams.closeAll('shutdown');
   });
+  // #369 r2 — the start route and the credential auto-start attempt the
+  // first-task delivery through the same service instance.
+  return service;
 }

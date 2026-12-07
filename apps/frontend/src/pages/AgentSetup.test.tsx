@@ -2,12 +2,13 @@
 // form (connection id as its read-only name), the start action and the
 // stopped "Finish later" path. The value never echoes (invariant 3).
 import type { AgentDetail, AgentOfferingRelease } from '@agents-jukebox/shared';
-import { fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { stubApi } from '../test/api';
 import { anonymousApi, authenticatedApi, ME_USER, makeAgent } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
+import { SETUP_PENDING_POLL_MS } from './AgentSetup';
 
 const AGENT_ID = '22222222-2222-4222-8222-222222222222';
 const SENTINEL = 'sentinel-credential-value';
@@ -197,6 +198,64 @@ describe('AgentSetup', () => {
     );
     const starts = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
     expect(starts).toHaveLength(0);
+  });
+
+  it('polls a pending skill installation away and then enables the start', async () => {
+    vi.useFakeTimers();
+    try {
+      const handlers = setupHandlers({
+        setup: {
+          ready: false,
+          missing: [{ kind: 'start', name: 'skills', code: 'skill_install_pending' }],
+        },
+      });
+      stubApi(handlers);
+      renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+      // Flush the initial fetches (promise microtasks under the fake clock).
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByText(/skills are still being installed/i)).toBeInTheDocument();
+      expect(screen.queryByText('The agent is ready to start.')).toBeNull();
+
+      // The channel confirmed the skills: the next poll sees the ready status.
+      handlers[`GET /api/agents/${AGENT_ID}/setup`] = {
+        status: 200,
+        body: { ready: true, missing: [] },
+      };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SETUP_PENDING_POLL_MS);
+      });
+      expect(screen.getByText('The agent is ready to start.')).toBeInTheDocument();
+      expect(screen.getByTestId('setup-start')).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a recoverable start failure keeps its message visible and allows the retry', async () => {
+    stubApi(
+      setupHandlers({
+        setup: {
+          ready: false,
+          missing: [{ kind: 'start', name: 'start', code: 'agent_runtime_failed' }],
+        },
+        extra: {
+          [`POST /api/agents/${AGENT_ID}/start`]: { status: 202, body: agentDetail() },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    expect(
+      await screen.findByText(/The last start failed \(agent_runtime_failed\)/),
+    ).toBeInTheDocument();
+    const start = screen.getByTestId('setup-start');
+    expect(start).toBeEnabled();
+    fireEvent.click(start);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_ID}`),
+    );
   });
 
   it('an unauthenticated visit goes through login', async () => {

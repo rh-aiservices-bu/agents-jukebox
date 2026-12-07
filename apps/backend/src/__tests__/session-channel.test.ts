@@ -83,6 +83,10 @@ interface ChannelFixture {
   frameRate: number;
   registry: ReturnType<typeof createChannelRegistry>;
   markedDelivered: string[];
+  /** #369 r2 — flip the setup readiness between hello attempts. */
+  setSetupReady: (ready: boolean) => void;
+  /** How many times a hello evaluated the readiness gate. */
+  setupChecks: () => number;
 }
 
 async function createFixture(opts?: {
@@ -106,6 +110,8 @@ async function createFixture(opts?: {
   offeringStartError?: string;
   /** #369 — an undelivered first task for agent A. */
   firstTask?: { text: string; createdBy: string };
+  /** #369 r2 — the setup readiness the delivery re-checks; default ready. */
+  setupReady?: boolean;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const offering =
@@ -135,6 +141,8 @@ async function createFixture(opts?: {
   if (opts?.firstTask !== undefined) {
     firstTaskRows.set(a.id, opts.firstTask);
   }
+  let setupReady = opts?.setupReady ?? true;
+  let setupChecks = 0;
   const firstTasks: FirstTaskStore = {
     async record(agentId, text, createdBy) {
       if (!firstTaskRows.has(agentId)) firstTaskRows.set(agentId, { text, createdBy });
@@ -298,6 +306,10 @@ async function createFixture(opts?: {
       async record() {},
     },
     firstTasks,
+    isSetupReady: async () => {
+      setupChecks += 1;
+      return setupReady;
+    },
     ...(opts?.skillPrepare === undefined
       ? {}
       : {
@@ -340,6 +352,10 @@ async function createFixture(opts?: {
     frameRate: deps.frameRate,
     registry,
     markedDelivered,
+    setSetupReady(ready: boolean) {
+      setupReady = ready;
+    },
+    setupChecks: () => setupChecks,
   };
 }
 
@@ -790,6 +806,62 @@ describe('session channel endpoint', () => {
       }
     } finally {
       socket.close();
+    }
+  });
+
+  it('holds the first task while the setup is not ready and delivers it once later', async () => {
+    const fx = await createFixture({
+      firstTask: { text: 'Wait for setup', createdBy: 'owner-sub' },
+      setupReady: false,
+    });
+    fixture = fx;
+    const first = await open(fx.url(fx.agentA.agent.id), { secret: SECRET });
+    try {
+      first.send(hello(fx.agentA.agent.id));
+      // The hello evaluated the gate; the not-ready answer delivered nothing.
+      await vi.waitFor(() => expect(fx.setupChecks()).toBeGreaterThan(0));
+      expect(fx.sessions.size).toBe(0);
+      expect(fx.events).toHaveLength(0);
+      expect(fx.published).toHaveLength(0);
+      expect(fx.outbox).toHaveLength(0);
+
+      // The credential save made the setup ready: the next confirmation
+      // delivers it exactly once.
+      fx.setSetupReady(true);
+      const second = await open(fx.url(fx.agentA.agent.id), { secret: SECRET });
+      const secondMessages: Record<string, unknown>[] = [];
+      second.on('message', (data) => secondMessages.push(JSON.parse(data.toString())));
+      try {
+        second.send(hello(fx.agentA.agent.id));
+        await vi.waitFor(() =>
+          expect(secondMessages.filter((message) => message.type === 'command')).toHaveLength(2),
+        );
+        expect(fx.events).toHaveLength(1);
+        expect(fx.published).toHaveLength(1);
+        expect(fx.sessions.size).toBe(1);
+
+        // A third hello never delivers a second time.
+        const third = await open(fx.url(fx.agentA.agent.id), { secret: SECRET });
+        const thirdMessages: Record<string, unknown>[] = [];
+        third.on('message', (data) => thirdMessages.push(JSON.parse(data.toString())));
+        try {
+          third.send(hello(fx.agentA.agent.id));
+          await vi.waitFor(() =>
+            expect(thirdMessages.filter((message) => message.type === 'command')).not.toHaveLength(
+              0,
+            ),
+          );
+          expect(fx.events).toHaveLength(1);
+          expect(fx.published).toHaveLength(1);
+          expect(fx.sessions.size).toBe(1);
+        } finally {
+          third.close();
+        }
+      } finally {
+        second.close();
+      }
+    } finally {
+      first.close();
     }
   });
 

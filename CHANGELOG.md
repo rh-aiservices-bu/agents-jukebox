@@ -18,14 +18,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   owner's user `message` event, enqueues `session_new` and then its `prompt`
   and flips the delivered marker, so a reconnect or a concurrent confirmation
   never delivers it twice and a failed transaction leaves it for the next
-  confirmation. The SPA gains `/agents/:id/setup`: it lists each missing
-  setup entry by name and kind, adds a user connection's credential through
+  confirmation. Delivery waits for the agent's full setup status (skills
+  confirmed AND no missing entry) and is attempted at the channel
+  confirmation, a successful manual start and the credential save; a manual
+  start of an incomplete setup is refused with a typed 409 `setup_incomplete`
+  listing the missing kinds/names. The SPA gains `/agents/:id/setup`: it
+  lists each missing setup entry by name and kind (refreshing itself while a
+  skill installation is pending), adds a user connection's credential through
   the existing `POST /api/agents/:id/credentials` form with the connection id
   as its prefilled read-only name (the value is never echoed), and offers
-  "Start and open chat" (cap-aware; a refused start shows the server's copy)
-  or "Finish later" for a stopped agent. Saving the last required credential
-  still auto-starts the agent, and a visit from a link survives the OAuth
-  round trip (the remembered internal path is restored at `/`).
+  "Start and open chat" (cap-aware, and enabled to retry a typed start
+  failure; a refused start shows the server's copy) or "Finish later" for a
+  stopped agent. Saving the last required credential still auto-starts the
+  agent, and a visit from a link survives the OAuth round trip (the
+  remembered internal path is restored at `/`).
 - feat(m33): a reference offering client, a console create-from-file action
   and a provisioning guide (#370, M33) — `scripts/offering-client/create.mjs`
   sends an offering document (YAML or JSON, capped locally at the console's

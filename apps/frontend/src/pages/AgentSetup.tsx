@@ -36,11 +36,17 @@ import {
 } from '@patternfly/react-core';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { CredentialModal } from '../components/CredentialModal';
 import { getAgent, getAgentSetup, mapLifecycleError, startAgent } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
+
+/** #369 r2 — a bounded refresh while the page reports a pending skill
+ *  installation: the channel's confirmation lands asynchronously, so the
+ *  page leaves the pending state without a manual reload. */
+export const SETUP_PENDING_POLL_MS = 3000;
+export const SETUP_PENDING_MAX_POLLS = 40;
 
 type View =
   | { kind: 'loading' }
@@ -72,6 +78,9 @@ function missingCopy(item: AgentSetupMissingItem): string {
     case 'hosts':
       return "The agent's allowed hosts could not be saved. Retry the provisioning request.";
     case 'start':
+      if (item.code === 'skill_install_pending') {
+        return "The agent's skills are still being installed; this page refreshes automatically.";
+      }
       return item.code === undefined
         ? 'The agent could not start. Fix the missing setup and start it again.'
         : `The last start failed (${item.code}). Fix the missing setup and start it again.`;
@@ -88,6 +97,27 @@ export function AgentSetup() {
   const [credentialFor, setCredentialFor] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const pendingPolls = useRef(0);
+
+  // #369 r2 — poll a bounded number of times while the skill confirmation is
+  // pending; stop on unmount, on readiness, or at the cap.
+  const pendingSkills =
+    view.kind === 'ready' &&
+    view.setup.missing.some((entry) => entry.code === 'skill_install_pending');
+  useEffect(() => {
+    if (!pendingSkills) {
+      pendingPolls.current = 0;
+      return;
+    }
+    const timer = setInterval(() => {
+      if (pendingPolls.current >= SETUP_PENDING_MAX_POLLS) {
+        return;
+      }
+      pendingPolls.current += 1;
+      setReloadKey((key) => key + 1);
+    }, SETUP_PENDING_POLL_MS);
+    return () => clearInterval(timer);
+  }, [pendingSkills]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
   useEffect(() => {
@@ -174,6 +204,12 @@ export function AgentSetup() {
   const connections = agent.offering?.connections ?? [];
   const running = agent.status === 'running' || agent.status === 'starting';
   const hasMissing = setup.missing.length > 0;
+  // #369 r2 — a recoverable typed start failure does not block the retry
+  // (the button is how it is retried) and a recorded network opening never
+  // blocks; the entry stays in the list so its message remains visible.
+  const canAttemptStart = setup.missing.every(
+    (entry) => entry.kind === 'start' || entry.kind === 'network-opening',
+  );
 
   const openChat = (): void => {
     setStartError(null);
@@ -254,7 +290,7 @@ export function AgentSetup() {
       )}
       <Button
         variant="primary"
-        isDisabled={!setup.ready || starting}
+        isDisabled={!canAttemptStart || starting}
         isLoading={starting}
         onClick={() => void startAndOpen()}
         data-testid="setup-start"

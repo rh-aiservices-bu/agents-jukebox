@@ -41,6 +41,8 @@ import type {
 } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { SessionBus } from './bus.js';
+import type { FirstTaskStore, SessionOutboxStore } from './channel.js';
+import { deliverGatedFirstTask } from './first-task.js';
 import type { ChannelRegistry } from './registry.js';
 
 /** Console session ids are UUIDs; a malformed one is normalized to
@@ -233,6 +235,10 @@ export interface SessionService {
     agentId: string;
     sessionId: string;
   }): Promise<SessionResult<{ sessionId: string }>>;
+  /** #369 r2 — attempt the agent's first-task delivery: only when its full
+   *  setup is ready, exactly once, publishing the user message and flushing
+   *  the two commands to a live executable channel. Never throws. */
+  deliverFirstTask(input: { agent: Pick<Agent, 'id' | 'name'> }): Promise<void>;
 }
 
 export function createSessionService(deps: {
@@ -241,6 +247,11 @@ export function createSessionService(deps: {
   channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute'>;
   statusOf(agent: Agent): Promise<AgentStatus>;
   log: Pick<FastifyBaseLogger, 'warn'>;
+  /** #369 r2 — the first task, the readiness it re-checks and the live
+   *  outbox flush. Absent = no first-task delivery. */
+  firstTasks?: FirstTaskStore;
+  isSetupReady?: (agentId: string) => Promise<boolean>;
+  outbox?: Pick<SessionOutboxStore, 'listUndelivered'>;
 }): SessionService {
   const { stores, bus, channels, statusOf, log } = deps;
 
@@ -468,6 +479,23 @@ export function createSessionService(deps: {
         return failure(404, SESSION_NOT_FOUND);
       }
       return { ok: true, value: { sessionId } };
+    },
+
+    async deliverFirstTask(input) {
+      if (deps.firstTasks === undefined) {
+        return;
+      }
+      await deliverGatedFirstTask(
+        {
+          firstTasks: deps.firstTasks,
+          ...(deps.isSetupReady === undefined ? {} : { isSetupReady: deps.isSetupReady }),
+          publish: (event) => bus.publish(event.sessionId, event),
+          channels,
+          ...(deps.outbox === undefined ? {} : { outbox: deps.outbox }),
+          log,
+        },
+        input.agent,
+      );
     },
   };
 }

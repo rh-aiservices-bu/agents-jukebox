@@ -55,6 +55,7 @@ import {
   type UpgradeRoute,
 } from '../upgrade.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import { deliverGatedFirstTask } from './first-task.js';
 import { permissionRequestInput } from './permissions.js';
 import { type ChannelRegistry, createChannelRegistry } from './registry.js';
 
@@ -158,6 +159,9 @@ export interface SessionChannelDeps {
   /** #369 — the undelivered first task, released with the same gate. Absent
    *  = no first-task delivery (a DB-free app / a channel test). */
   firstTasks?: FirstTaskStore;
+  /** #369 r2 — the full setup readiness (the `GET /setup` computation). The
+   *  task is delivered only when it is true; absent = fail closed. */
+  isSetupReady?: (agentId: string) => Promise<boolean>;
   /** The console-side fetcher; absent means every declared skill fails the
    *  start (`skill_install_failed`), never a prompt without its skills. */
   skills?: SkillDelivery;
@@ -544,26 +548,21 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             );
         }
       }
-      // #369 — the agent's first task waits for the same gate: the skills
-      // are confirmed, so its session + user message + prompt can be written
-      // and replayed by the flush below. A store failure leaves the task
-      // undelivered for the next confirmation and never holds the prompts
-      // or flips the start into a skill failure.
+      // #369 r2 — the agent's first task waits for this gate AND the full
+      // setup status: readiness re-checks the skills too, and a missing
+      // connection keeps the task undelivered for the next attempt. The
+      // channel flushes the outbox right below, so the helper sends nothing
+      // itself.
       if (deps.firstTasks !== undefined) {
-        try {
-          const delivered = await deps.firstTasks.deliver(agentId, {
-            title: lookup.agent.agent.name,
-          });
-          if (delivered !== undefined) {
-            deps.publish?.(delivered);
-          }
-        } catch (err) {
-          // The code only — never the task text (invariant 9).
-          deps.log.warn(
-            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
-            'first task delivery failed; left undelivered',
-          );
-        }
+        await deliverGatedFirstTask(
+          {
+            firstTasks: deps.firstTasks,
+            ...(deps.isSetupReady === undefined ? {} : { isSetupReady: deps.isSetupReady }),
+            ...(deps.publish === undefined ? {} : { publish: deps.publish }),
+            log: deps.log,
+          },
+          lookup.agent.agent,
+        );
       }
       // #368 — only now may the session service execute commands on this
       // socket; before this point its prompts/session_new stay in the outbox.

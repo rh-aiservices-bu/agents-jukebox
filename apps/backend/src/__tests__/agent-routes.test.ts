@@ -3574,6 +3574,72 @@ describe('POST /api/agents/:id/recreate response shape', () => {
     expectErrorBody(res.json(), 'agent_not_found');
     await app.close();
   });
+  // #369 r2 — a manual start of an offering agent whose required connection
+  // has no credential is refused with the typed 409 and the missing entries
+  // (names/kinds only), before the runtime is touched.
+  it('manual start refuses an incomplete offering setup with 409 setup_incomplete', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      connections: [
+        {
+          id: 'gitlab',
+          kind: 'tool',
+          source: 'user',
+          required: true,
+          description: 'GitLab token',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      const body = res.json() as {
+        error: { code: string; message: string };
+        missing: unknown[];
+      };
+      expect(body.error.code).toBe('setup_incomplete');
+      expect(body.missing).toEqual([{ kind: 'connection', name: 'gitlab' }]);
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #369 r2 — a recoverable typed start failure is exactly what a retry
+  // fixes, so it never blocks the manual start.
+  it('manual start is allowed when the only setup entry is a typed start error', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    await store.setOfferingStartError(agentA.id, 'agent_runtime_failed');
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ startStatus: 'running' }),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(202);
+    } finally {
+      await app.close();
+    }
+  });
+
   // #368 r2 — a pending skill delivery keeps its typed error through a
   // manual Start, and the start does not report the agent as running; only
   // the channel's confirmation clears it.

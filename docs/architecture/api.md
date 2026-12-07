@@ -292,11 +292,15 @@ blueprint's alias, never both) maps the offering's input
 properties to values and is validated against the declared schema with
 defaults applied.
 `firstTask` is stored once in `first_tasks` (migration `031`) and delivered
-after the agent's skills are confirmed (#369): one transaction creates the
-session (title = the agent name), appends the owner's user `message` event,
-enqueues the `session_new` and `prompt` commands and sets the delivered
-marker, so a reconnect never delivers it twice. The text is conversation
-content — never in the agents row, a log or an audit line (invariant 9).
+after the agent's skills are confirmed AND its full setup status reports no
+missing entry (#369 r2): one transaction creates the session (title = the
+agent name), appends the owner's user `message` event, enqueues the
+`session_new` and `prompt` commands and sets the delivered marker, so a
+reconnect never delivers it twice. The attempt runs at the channel
+confirmation, a successful manual start and the credential-save auto-start;
+a not-ready status leaves the task undelivered for the next attempt. The
+text is conversation content — never in the agents row, a log or an audit
+line (invariant 9).
 
 Idempotency is per owner: the request hash covers the offering form, name,
 inputs and first task, never the key. The insert-or-conflict IS the claim:
@@ -1252,7 +1256,15 @@ The column is not an activity signal: a rename moves it too (#224).
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished between the lookup and the start —
 including a concurrent lifecycle operation that committed while the
-start waited for the per-agent lock, #179); 409
+start waited for the per-agent lock, #179); 409 `setup_incomplete` (#369 r2
+— an offering agent whose setup status still reports a blocking missing
+entry (a required connection/credential, an unresolved or unattached shared
+provider, a failed host write or attach). The body is the unified
+`{ error }` shape plus `missing: [{ kind, name, ... }]` — names, ids and
+codes only, never a value. A recoverable typed `start` entry does not block
+the retry (a start is how it is retried), a recorded `network-opening` never
+blocks, and the provisioning/credential auto-start paths call the runtime
+directly so their semantics are unchanged); 409
 `running_limit_reached` (#94 — the agent OWNER's running count
 (`running`/`starting`, a ≤ 3 s cached projection, or the last-known map
 for the whole outage) has reached `max_running_agents_per_user`; a

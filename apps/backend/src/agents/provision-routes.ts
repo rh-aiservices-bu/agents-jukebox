@@ -36,7 +36,6 @@ import {
 } from '../agents/access.js';
 import { withAgentLock } from '../agents/agent-lock.js';
 import type { AgentLimits } from '../agents/limits.js';
-import { computeOfferingSetup } from '../agents/offering-setup.js';
 import { type AgentRuntime, AgentRuntimeError } from '../agents/runtime.js';
 import {
   checkSharedProviderAttach,
@@ -66,6 +65,7 @@ import { OfferingError } from '../offerings/types.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import { adminCeilingAllows } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
+import { computeAgentSetup } from './agent-setup.js';
 import { checkRunningCap } from './routes.js';
 
 export interface ProvisionRouteDeps {
@@ -358,19 +358,6 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     return rows[0]?.providerName;
   }
 
-  /** #368 r4 — skills without a confirmation for the current generation. */
-  async function pendingSkillCount(agent: {
-    id: string;
-    generation: number;
-    offering?: { skillRevisions?: readonly { id: string; revision: string }[] };
-  }): Promise<number> {
-    const revisions = agent.offering?.skillRevisions ?? [];
-    if (revisions.length === 0) return 0;
-    if (skillInstalls === undefined) return revisions.length;
-    const confirmed = await skillInstalls.listConfirmed(agent.id, agent.generation);
-    return revisions.filter((revision) => confirmed.get(revision.id) !== revision.revision).length;
-  }
-
   async function listAttachedProviderNames(agentId: string): Promise<readonly string[]> {
     if (sharedRegistry === undefined) {
       return [];
@@ -508,51 +495,15 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const connections = lookup.agent.offering?.connections ?? [];
-      const setup = await computeOfferingSetup({
-        connections,
+      const setup = await computeAgentSetup(lookup.agent, {
         resolveBinding,
-        attachedProviderNames: await listAttachedProviderNames(lookup.agent.id),
-        credentialNames:
+        attachedProviderNames: () => listAttachedProviderNames(lookup.agent.id),
+        credentialNames: async () =>
           listCredentialEnvVars === undefined
             ? []
             : (await listCredentialEnvVars(lookup.agent.id)).map((row) => row.name),
+        ...(skillInstalls === undefined ? {} : { skillInstalls }),
       });
-      for (const host of lookup.agent.offeringPendingOpenings ?? []) {
-        setup.missing.push({ kind: 'network-opening', name: host, host });
-      }
-      if (lookup.agent.offeringHostsError !== undefined) {
-        setup.missing.push({
-          kind: 'hosts',
-          name: 'hosts',
-          code: lookup.agent.offeringHostsError,
-        });
-      }
-      if (lookup.agent.offeringAttachFailure !== undefined) {
-        setup.missing.push({
-          kind: 'provider',
-          name: lookup.agent.offeringAttachFailure.providers[0] ?? 'offering',
-          providers: lookup.agent.offeringAttachFailure.providers,
-          code: lookup.agent.offeringAttachFailure.code,
-        });
-      }
-      if (lookup.agent.offeringStartError !== undefined) {
-        setup.missing.push({
-          kind: 'start',
-          name: 'start',
-          code: lookup.agent.offeringStartError,
-        });
-      }
-      // #368 r4 — the skill-install state is part of readiness: an agent with
-      // recorded skills and no confirmation for this generation is not ready.
-      if ((await pendingSkillCount(lookup.agent)) > 0) {
-        setup.missing.push({
-          kind: 'start',
-          name: 'skills',
-          code: 'skill_install_pending',
-        });
-      }
-      setup.ready = !setup.missing.some((entry) => entry.kind !== 'network-opening');
       return reply.code(200).send(setup);
     },
   );
