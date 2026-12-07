@@ -17,6 +17,17 @@ pinned offering, the sandbox installs the offering's skills over its
 authenticated channel before the first prompt runs, and the console's
 setup page closes each remaining gap.
 
+### Fixed
+
+- fix(session-host): the first message of a new session waits for the
+  session to load instead of failing with `session_not_loaded` (#450) — the
+  host runs `session_new`, `session_load` and a prompt on one per-session
+  chain, so a prompt sent back to back with its session's creation (as the
+  chat's first turn does) executes after the load; `cancel` and the
+  permission decisions stay immediate. A slow-harness test proves the
+  ordering, and the same chain keeps the first task's `session_new` →
+  `prompt` pair ordered on the host.
+
 ### Added
 
 - feat(m33): deliver the first task after the skills and add the setup page

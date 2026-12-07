@@ -625,6 +625,26 @@ describe('session host (#352)', () => {
     }
   });
 
+  it('runs the first prompt after a slow session/new instead of answering session_not_loaded (#450)', async () => {
+    const harness = await startHost('slow-new');
+    try {
+      // Sent back to back, as the console's first turn does: no wait for the
+      // `started` lifecycle between them.
+      harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId: SESSION });
+      harness.console.sendCommand(nextCommandId(), { kind: 'prompt', sessionId: SESSION, text: 'first' });
+      const failure = harness.console
+        .eventFrames()
+        .find((event) => event.type === 'status' && payload<{ detail?: string }>(event).detail === 'session_not_loaded');
+      expect(failure).toBeUndefined();
+      const messages = await waitForMessages(harness, SESSION, 1);
+      // The turn ran after the load: its agent chunk arrived.
+      expect(payload<{ text: string }>(eventAt(messages, 0)).text).toBe('ok');
+      expect(harness.console.eventFrames().filter((event) => event.type === 'status' && payload<{ detail?: string }>(event).detail === 'session_not_loaded')).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('answers a command it cannot run with a status error carrying the command id', async () => {
     const harness = await startHost('full');
     try {

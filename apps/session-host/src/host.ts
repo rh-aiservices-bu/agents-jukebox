@@ -346,10 +346,18 @@ export class SessionHost {
     }
     switch (command.kind) {
       case 'session_new':
-        await this.runSessionNew(command.sessionId, commandId);
+        // #450 — a loaded session is a precondition for its first prompt: the
+        // load and the turn that follows it run on one per-session chain, so
+        // a prompt that arrives right after `session_new` waits instead of
+        // answering `session_not_loaded`.
+        await this.enqueueSessionWork(command.sessionId, () =>
+          this.runSessionNew(command.sessionId, commandId),
+        );
         return;
       case 'session_load':
-        await this.runSessionLoad(command.sessionId, command.harnessSessionId, commandId);
+        await this.enqueueSessionWork(command.sessionId, () =>
+          this.runSessionLoad(command.sessionId, command.harnessSessionId, commandId),
+        );
         return;
       case 'prompt':
         await this.enqueuePrompt(command.sessionId, command, commandId);
@@ -493,6 +501,18 @@ export class SessionHost {
       this.suppressed.delete(harnessSessionId);
     }
     this.emit(this.event(sessionId, 'lifecycle', { state: 'resumed', harnessSessionId }));
+  }
+
+  /** #450 — serialize the work that must follow the session's load, keeping
+   *  the chain usable after a failed command: the caller still sees the
+   *  rejection (its command_failed), the next command still runs. */
+  private enqueueSessionWork(sessionId: string, work: () => Promise<void>): Promise<void> {
+    const state = this.sessionState(sessionId);
+    const run = state.chain.then(work);
+    state.chain = run.catch(() => {
+      // Each command reports its own failure; the chain must stay usable.
+    });
+    return run;
   }
 
   private enqueuePrompt(
