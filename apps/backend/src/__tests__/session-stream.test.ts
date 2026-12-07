@@ -168,7 +168,10 @@ async function createStreamFixture(opts?: {
       permissions: permissionsStub(),
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
-      isStopPending: async () => false,
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       frameRate: 100,

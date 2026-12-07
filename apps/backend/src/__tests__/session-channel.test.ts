@@ -373,7 +373,10 @@ async function createFixture(opts?: {
     ...(opts?.startError === undefined ? {} : { setOfferingStartError: opts.startError }),
     registry,
     sessionResumeSupported: async () => opts?.resumeSupported ?? false,
-    isStopPending: async () => false,
+    drainGuard: async (_agentId, run) => {
+      await run();
+      return 'ran' as const;
+    },
     ...(opts?.resumeGateTimeoutMs === undefined
       ? {}
       : { resumeGateTimeoutMs: opts.resumeGateTimeoutMs }),
@@ -1028,7 +1031,10 @@ describe('session channel endpoint', () => {
         permissions: permissionsStub(),
         permissionTimeoutS: 300,
         sessionResumeSupported: async () => false,
-        isStopPending: async () => false,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         upsertSession: async () => undefined,
         clearSession: async () => undefined,
       },
@@ -1837,7 +1843,11 @@ describe('session channel — replay/live ordering (#375)', () => {
       frameRate: 1000,
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
-      isStopPending: async () => stopPending,
+      drainGuard: async (_agentId, run) => {
+        if (stopPending) return 'stopped' as const;
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       upgradeRoutes: [] as UpgradeRoute[],
@@ -1990,7 +2000,8 @@ describe('session channel — replay/live ordering (#375)', () => {
       await f.firstRead;
       f.release();
       await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1));
-      expect((commandsOf(messages)[0]?.command as { text?: string }).text).toBe('one');
+      const delivered = commandsOf(messages)[0]?.command as { text?: string } | undefined;
+      expect(delivered?.text).toBe('one');
     } finally {
       socket.close();
       await f.app.close();

@@ -369,6 +369,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: codeOf(err) ?? 'unexpected_error',
         channelState: row.channelState,
         nextAttemptAt: new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
+        // #462 — a claim that inherited a stop token could not resolve it
+        // (it never observed the sandbox): keep the hint for the next claim
+        // instead of dropping it at the lease end.
+        keepStopIntent: row.stopIntentPending,
       });
       // #462 — the claimed intent was a stop: a wake committed during the
       // failed observation left its 202-accepted prompt queued (the accept
@@ -606,12 +610,6 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
-      // #462 — this claim dropped a stop token left by a crashed holder: the
-      // prompts that token held back have no live stop behind them and this
-      // connected host is their executor.
-      if (row.droppedStopIntent) {
-        deps.channels.requestDrain(agent.id);
-      }
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,
@@ -620,6 +618,15 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         channelState: 'connected',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
+      // #462 — this claim inherited a stop token (a crashed holder's dispatch
+      // or a failed observation): the connected host is now the proof that no
+      // stop is behind it, and the finish above cleared the token. The drain
+      // runs AFTER the finish: the channel's guard reads the token, so a
+      // pre-finish request would only be held. The prompts the token kept
+      // queued go out on the ordered walk.
+      if (row.stopIntentPending) {
+        deps.channels.requestDrain(agent.id);
+      }
       return;
     }
     if (hostAction === 'unsupervised') {
@@ -635,6 +642,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: null,
         channelState: 'none',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -650,6 +658,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: row.lastError,
         channelState: 'connecting',
         nextAttemptAt: new Date(Date.now() + channelGraceMs),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -664,6 +673,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         // heal the projection without a lifecycle change, and no exec is
         // issued.
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -710,6 +720,11 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         // own due time drives the next claim.
         nextAttemptAt: new Date(),
       });
+      // #462 — a moved intent plus a live channel: the finish cleared the
+      // stale token, so the queued prompt can drain now (after the clear).
+      if (row.stopIntentPending && deps.channels.connectedSince(agent.id) !== undefined) {
+        deps.channels.requestDrain(agent.id);
+      }
       return;
     }
     // Re-sample the registry AFTER the same awaits: the host may have
@@ -724,6 +739,9 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         channelState: 'connected',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
+      if (row.stopIntentPending) {
+        deps.channels.requestDrain(agent.id);
+      }
       return;
     }
     let executed = false;
@@ -742,6 +760,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: row.lastError,
         channelState: null,
         nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -761,6 +780,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       lastError: exhausted ? SESSION_CHANNEL_UNAVAILABLE : failedCode,
       channelState: exhausted ? 'unavailable' : 'disconnected',
       nextAttemptAt: new Date(Date.now() + (exhausted ? observeIntervalMs : channelRecheckMs)),
+      keepStopIntent: row.stopIntentPending,
     });
   }
 

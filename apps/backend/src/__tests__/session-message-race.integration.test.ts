@@ -16,7 +16,7 @@ import { bindAgentRuntimeStore, createAgent, upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import type { DesiredStateResult, IdleStopGuard } from '../db/stores/agent-runtime-store.js';
 import { createSessionBus } from '../sessions/bus.js';
-import { bindSessionApiStores } from '../sessions/index.js';
+import { bindSessionApiStores, bindSessionDrainGuard } from '../sessions/index.js';
 import type { ChannelRegistry } from '../sessions/registry.js';
 import {
   createSessionService,
@@ -386,6 +386,35 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
     }
   });
 
+  it('an observed stopping sandbox queues the prompt with no token left (#462)', async () => {
+    const { s, pool, agent, sessionId } = await setup();
+    try {
+      await runningQuiet(pool, agent.id);
+      // The stop RPC succeeded and the claim's finish cleared the token: the
+      // observed word is the only sign that the old socket may still be open.
+      await pool.query(
+        `UPDATE agent_runtime
+            SET observed_state = 'stopping', applied_generation = 1,
+                lease_holder = NULL, lease_expires_at = NULL,
+                next_attempt_at = now() + interval '5 seconds', stop_intent = NULL
+          WHERE agent_id = $1`,
+        [agent.id],
+      );
+      const channels = recordingChannels();
+      const service = createService(pool, channels);
+      const result = await send(service, agent, sessionId, 'post-stop message');
+      if (!result.ok) {
+        throw new Error(`expected the wake branch, got ${String(result.status)}`);
+      }
+      expect(result.value.agentStatus).toBe('starting');
+      expect(channels.sent).toHaveLength(0);
+      expect(channels.drained).toEqual([]);
+      expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('a stale token with an expired lease still queues, never flushes (#462)', async () => {
     const { s, pool, agent, sessionId } = await setup();
     try {
@@ -414,6 +443,68 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
       expect(channels.drained).toEqual([]);
       expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
     } finally {
+      await s.drop();
+    }
+  });
+
+  it('the drain guard serializes with the stop marker and refuses a stopping row (#462)', async () => {
+    const { s, pool, agent } = await setup();
+    const holder = await pool.connect();
+    const probe = s.createPool(1);
+    let released = false;
+    try {
+      await runningQuiet(pool, agent.id);
+      const guard = bindSessionDrainGuard(pool);
+      let runs = 0;
+      const run = async (): Promise<void> => {
+        runs += 1;
+      };
+      await expect(guard(agent.id, run)).resolves.toBe('ran');
+      expect(runs).toBe(1);
+      // A marker set means a stop is in flight: the walk does not run.
+      await pool.query("UPDATE agent_runtime SET stop_intent = 'tok' WHERE agent_id = $1", [
+        agent.id,
+      ]);
+      await expect(guard(agent.id, run)).resolves.toBe('stopped');
+      expect(runs).toBe(1);
+      // The post-finish window: no token, but the sandbox is observed stopping.
+      await pool.query(
+        "UPDATE agent_runtime SET stop_intent = NULL, observed_state = 'stopping' WHERE agent_id = $1",
+        [agent.id],
+      );
+      await expect(guard(agent.id, run)).resolves.toBe('stopped');
+      await pool.query("UPDATE agent_runtime SET observed_state = 'running' WHERE agent_id = $1", [
+        agent.id,
+      ]);
+
+      // Serialization: the marker write holds `agents FOR UPDATE`; the walk's
+      // `FOR NO KEY UPDATE` must wait, so it can never read a stale "no
+      // token" and send across the write. The token becomes visible inside
+      // the writer's transaction, before it commits.
+      const pid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
+        ?.pid;
+      expect(pid).toBeDefined();
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM agents WHERE id = $1 FOR UPDATE', [agent.id]);
+      const waiting = guard(agent.id, run);
+      await vi.waitFor(
+        async () => {
+          expect(await blockedBy(probe, pid)).toBeGreaterThan(0);
+        },
+        { timeout: 5_000 },
+      );
+      await holder.query("UPDATE agent_runtime SET stop_intent = 'tok2' WHERE agent_id = $1", [
+        agent.id,
+      ]);
+      released = true;
+      await holder.query('COMMIT');
+      await expect(waiting).resolves.toBe('stopped');
+      expect(runs).toBe(1);
+    } finally {
+      if (!released) {
+        await holder.query('ROLLBACK').catch(() => {});
+      }
+      holder.release();
       await s.drop();
     }
   });

@@ -623,3 +623,37 @@ old host with a prompt remained:
 NULL`); like the projection it deliberately ignores lease liveness, because a
 token left by a crashed holder still means the stop may have been dispatched
 and the next claim clears it before re-deciding.
+
+**Amendment 2026-12-07, fix r13 (#462 acceptance round 2 — the drain is
+serialized, not sampled).** r12 checked the token once before the outbox
+walk and cleared it at the claim; both were unsound:
+
+- **The walk's send is now under the same row lock as the marker write.**
+  `bindSessionDrainGuard` takes the agents row `FOR NO KEY UPDATE` (the
+  accept's lock) and re-reads the token inside that transaction; the channel
+  reads a page first and then sends it inside the guard. `markStopIntent`
+  takes `FOR UPDATE` on the same row, so a marker either precedes the page's
+  guard (the walk refuses) or waits for it, and its own prompt guard then
+  sees the delivered row. The callback is frame-only, so no second pool
+  connection is needed while the lock is held. A refused walk is remembered
+  (`registry.stopHeld`) so the claim's post-finish request starts it instead
+  of leaving a nudge no walk reads.
+- **The claim keeps an inherited token; the finish resolves it.** Dropping
+  it at the claim left an observation-failure window in which the accept saw
+  no marker and the hint was lost. `claimDueAgents` now keeps it and returns
+  `stopIntentPending`; `finishClaim` clears it unless the outcome asks to
+  keep it. The observation-failure, grace, ensure and disconnected branches
+  keep it (the accept keeps queueing, the next claim re-sees the hint); a
+  converged, connected supervision pass clears it **first** and then drains.
+  The token therefore never outlives the decision it guarded.
+- **An observed stopping sandbox is a delivery fence too.** After a
+  successful stop RPC the finish clears the token while the old socket may
+  still be open; the locked projection and `ensureRunning`'s `stopClaimed`
+  now also treat `observed_state = 'stopping'` as `stopping`, so the accept
+  queues and never drains until the row is observed off/running. The drain
+  guard refuses on the same condition.
+- **The prompt veto is for idle stops only.** An explicit user Stop is
+  authoritative: it dispatches even with an undelivered prompt (the prompt
+  stays queued for the next start), so a prompt that cannot ACK can no
+  longer veto a human's Stop forever. The idle stop keeps the veto — its
+  whole premise is "no work in progress".

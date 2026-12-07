@@ -205,7 +205,10 @@ export async function createEnumerationApp(deps?: {
       permissions: sessions.permissions,
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
-      isStopPending: async () => false,
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
     },

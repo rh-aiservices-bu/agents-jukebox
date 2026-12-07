@@ -237,8 +237,11 @@ async function lockAgentAndProject(client: Queryable, agentId: string): Promise<
   // #462 — a claimed stop that passed its pre-dispatch guard is dispatching:
   // the old host is being retired, whatever the (stale) observed word says.
   // Reporting `stopping` routes the accept through the wake branch, so no
-  // prompt is flushed into the socket `stopSandbox` is about to cut.
-  if (row.stop_intent !== null) {
+  // prompt is flushed into the socket `stopSandbox` is about to cut. An
+  // OBSERVED stopping sandbox is the same target after the token's finish
+  // cleared it (desired running + observed stopping): the old socket may still
+  // be open briefly, so it must not receive a direct flush either.
+  if (row.stop_intent !== null || row.observed_state === 'stopping') {
     return 'stopping';
   }
   return projectAgentStatus({

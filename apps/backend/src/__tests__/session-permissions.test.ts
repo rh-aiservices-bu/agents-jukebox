@@ -171,7 +171,10 @@ async function createPermissionFixture(opts?: {
       frameRate: 100,
       permissionTimeoutS: timeoutS,
       sessionResumeSupported: async () => false,
-      isStopPending: async () => false,
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       bus,

@@ -818,7 +818,7 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
     return sessionId;
   }
 
-  it('writes the token under a live lease and the next claim drops it (crashed holder)', async () => {
+  it('writes the token under a live lease; the next claim keeps the hint until its finish clears it', async () => {
     const { s, pool, agentId } = await setup();
     try {
       await stoppedRunning(pool, agentId);
@@ -828,10 +828,10 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
         store.markStopIntent(agentId, HOLDER, expect1, 'tok-1', new Date(Date.now() - DAY)),
       ).resolves.toEqual({ outcome: 'marked' });
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBe('tok-1');
-      expect(await store.stopPending(agentId)).toBe(true);
 
       // A crashed holder's expired lease: the next claim re-decides the row
-      // from SQL, so it clears the stale "a stop is in flight" read.
+      // but KEEPS the token (the accept must stay `stopping` while it
+      // observes); its finish clears it.
       await pool.query(
         `UPDATE agent_runtime SET lease_expires_at = now() - interval '1 second'
           WHERE agent_id = $1`,
@@ -839,9 +839,29 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
       );
       const claimed = await claimDueAgents(pool, { holder: 'reconciler-next' });
       expect(claimed).toHaveLength(1);
-      expect(claimed[0]?.droppedStopIntent).toBe(true);
+      expect(claimed[0]?.stopIntentPending).toBe(true);
+      expect((await runtimeRow(pool, agentId))?.stop_intent).toBe('tok-1');
+      const claimedRow = claimed[0];
+      if (claimedRow === undefined) throw new Error('missing claim');
+      await finishClaim(
+        pool,
+        agentId,
+        'reconciler-next',
+        {
+          desiredState: claimedRow.desiredState,
+          generation: claimedRow.generation,
+          attempts: claimedRow.attempts,
+          intentVersion: claimedRow.intentVersion,
+        },
+        {
+          observedState: 'running',
+          attempts: 'keep',
+          lastError: null,
+          channelState: 'connected',
+          nextAttemptAt: new Date(Date.now() + 5_000),
+        },
+      );
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
-      expect(await store.stopPending(agentId)).toBe(false);
     } finally {
       await s.drop();
     }
@@ -904,6 +924,37 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
     }
   });
 
+  it('an explicit user Stop proceeds past a queued prompt; only an idle stop vetoes', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await stoppedRunning(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const sessionId = await sessionRow(pool, agentId);
+      await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'stuck prompt' },
+        createdBy: 'alice',
+      });
+      const idle = await expectation(pool, agentId);
+      // The idle sweep's system intent is vetoed by a prompt that cannot ACK.
+      await expect(
+        store.markStopIntent(agentId, HOLDER, idle, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'prompt_pending', undelivered: true });
+
+      // The user asks to stop: the intent is authoritative, the prompt stays
+      // queued for the next start, and the stop proceeds.
+      await store.setDesiredState(agentId, 'stopped', ACTOR);
+      const explicitStop = await expectation(pool, agentId);
+      await expect(
+        store.markStopIntent(agentId, HOLDER, explicitStop, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'marked' });
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('finishClaim clears the token, and ensureRunning reports a stale marker as stopClaimed', async () => {
     const { s, pool, agentId } = await setup();
     try {
@@ -928,7 +979,6 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
       );
       expect(finished).toBe(true);
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
-      expect(await store.stopPending(agentId)).toBe(false);
 
       // A crashed holder's marker (lease gone) must still keep the accept
       // from draining into the old socket until the next claim decides.

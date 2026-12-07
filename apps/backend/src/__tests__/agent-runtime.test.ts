@@ -974,9 +974,6 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     async markStopIntent() {
       return { outcome: 'marked' as const };
     },
-    async stopPending() {
-      return false;
-    },
     async ensureRunning(agentId, _actor, opts2) {
       const current = states.get(agentId);
       if (

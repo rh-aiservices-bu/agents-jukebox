@@ -440,7 +440,7 @@ function makeHarness(opts?: {
           chatComposed: row.chatComposed,
           channelState: row.channelState,
           intentVersion: row.intentVersion,
-          droppedStopIntent: false,
+          stopIntentPending: false,
         });
       }
       control.afterClaim?.();

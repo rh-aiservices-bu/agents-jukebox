@@ -195,10 +195,6 @@ export interface AgentRuntimeStore {
     token: string,
     promptGraceSince: Date,
   ): Promise<StopIntentResult>;
-  /** #462 — is a stop dispatch in flight (a non-null token)? The session
-   *  channel's hello drain reads this: while the sandbox is being retired the
-   *  old host must not receive a command, even on a reconnect. */
-  stopPending(agentId: string): Promise<boolean>;
   requestRecreate(
     agentId: string,
     actor: LifecycleActor,
@@ -314,19 +310,6 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       const result = await db.query<LifecycleRow>(`${LIFECYCLE_SELECT} WHERE a.id = $1`, [agentId]);
       const row = result.rows[0];
       return row === undefined ? undefined : toLifecycleState(row);
-    },
-
-    async stopPending(agentId) {
-      if (!AGENT_ID_PATTERN.test(agentId)) {
-        return false;
-      }
-      const result = await db.query<{ pending: boolean }>(
-        `SELECT (stop_intent IS NOT NULL) AS pending
-           FROM agent_runtime
-          WHERE agent_id = $1`,
-        [agentId],
-      );
-      return result.rows[0]?.pending ?? false;
     },
 
     async list(agentIds) {
@@ -753,7 +736,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             return {
               state: toLifecycleState(current),
               wrote: false,
-              stopClaimed: runtimeRow.leased || runtimeRow.stop_intent !== null,
+              stopClaimed:
+                runtimeRow.leased ||
+                runtimeRow.stop_intent !== null ||
+                runtimeRow.observed_state === 'stopping',
             };
           }
           // The same upsert/update as setDesiredState, under the already-held
@@ -816,9 +802,14 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             wrote: true,
             // #374 (fix r10) / #462 — a live lease here names a claim that may
             // already be dispatching its stop; a non-NULL marker means that
-            // stop is (or was, before its holder crashed) in flight. Both
-            // keep the committed prompt out of the old socket.
-            stopClaimed: runtime.leased || runtime.stop_intent !== null,
+            // stop is (or was, before its holder crashed) in flight; an
+            // OBSERVED stopping sandbox is the post-finish window where the
+            // token is gone but the old socket may still be open. All three
+            // keep the committed prompt out of that socket.
+            stopClaimed:
+              runtime.leased ||
+              runtime.stop_intent !== null ||
+              runtime.observed_state === 'stopping',
           };
         } catch (err) {
           try {
@@ -860,8 +851,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           }
           const owned = await client.query<{
             intent_version: string;
+            stop_reason: string | null;
           }>(
-            `SELECT intent_version
+            `SELECT intent_version, stop_reason
                FROM agent_runtime
               WHERE agent_id = $1 AND lease_holder = $2
               FOR UPDATE`,
@@ -886,22 +878,28 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           // The send is the accept's committed outbox row; the flush follows
           // the commit. Undelivered = a prompt not yet ACKed (it may already
           // be in the socket); recently delivered = an ACK inside the idle
-          // sweep's own grace, whose turn may be starting. Either aborts.
-          const prompts = await client.query<{ undelivered: boolean; recent: boolean }>(
-            `SELECT
-                EXISTS (SELECT 1 FROM session_outbox o
-                         WHERE o.agent_id = $1 AND o.kind = 'prompt'
-                           AND o.delivered_at IS NULL) AS undelivered,
-                EXISTS (SELECT 1 FROM session_outbox o
-                         WHERE o.agent_id = $1 AND o.kind = 'prompt'
-                           AND o.delivered_at IS NOT NULL
-                           AND o.delivered_at > $2::timestamptz) AS recent`,
-            [agentId, promptGraceSince],
-          );
-          const evidence = prompts.rows[0];
-          if (evidence === undefined || evidence.undelivered || evidence.recent) {
-            await client.query('ROLLBACK');
-            return { outcome: 'prompt_pending', undelivered: evidence?.undelivered ?? false };
+          // sweep's own grace, whose turn may be starting. Either aborts an
+          // IDLE stop. An explicit user Stop is authoritative: it proceeds and
+          // the prompt stays queued for the next start (never vetoed forever
+          // by a prompt that cannot ACK).
+          const idleStop = runtime.stop_reason === 'idle';
+          if (idleStop) {
+            const prompts = await client.query<{ undelivered: boolean; recent: boolean }>(
+              `SELECT
+                  EXISTS (SELECT 1 FROM session_outbox o
+                           WHERE o.agent_id = $1 AND o.kind = 'prompt'
+                             AND o.delivered_at IS NULL) AS undelivered,
+                  EXISTS (SELECT 1 FROM session_outbox o
+                           WHERE o.agent_id = $1 AND o.kind = 'prompt'
+                             AND o.delivered_at IS NOT NULL
+                             AND o.delivered_at > $2::timestamptz) AS recent`,
+              [agentId, promptGraceSince],
+            );
+            const evidence = prompts.rows[0];
+            if (evidence === undefined || evidence.undelivered || evidence.recent) {
+              await client.query('ROLLBACK');
+              return { outcome: 'prompt_pending', undelivered: evidence?.undelivered ?? false };
+            }
           }
           const marked = await client.query(
             `UPDATE agent_runtime

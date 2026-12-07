@@ -1597,6 +1597,52 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
     }
   });
 
+  it('an observation failure keeps a stale stop token for the next converged pass (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      const failObserve = new Set([agentId]);
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        failObserve,
+      );
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The claim could not observe the row: the token survives (the accept
+      // keeps queueing), and no drain runs into an unknown sandbox.
+      expect((await row(pool, agentId))?.stop_intent).toBe('stale');
+      expect(drain.drains).toEqual([]);
+
+      failObserve.clear();
+      await pool.query('UPDATE agent_runtime SET next_attempt_at = now() WHERE agent_id = $1', [
+        agentId,
+      ]);
+      await loop.tickOnce();
+      // The next claim inherits the hint, the connected host proves no stop is
+      // behind it, and the finish clears the token BEFORE the drain.
+      expect((await row(pool, agentId))?.stop_intent).toBeNull();
+      expect(drain.drains).toEqual([agentId]);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('a stop that fails before dispatch finishes and drains the held prompt (#462)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
@@ -1657,7 +1703,7 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
     }
   });
 
-  it('a stale token dropped by the claim drains on the converged connected pass (#462)', async () => {
+  it('a stale token kept by the claim drains on the converged connected pass (#462)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
     const agentId = agentIds[0] as string;

@@ -245,10 +245,13 @@ export interface CreateAppOptions {
      *  (one read per hello). Required: production always wires it, and a
      *  forgotten wiring must be a compile error, not a silent no-resume. */
     sessionResumeSupported: (agent: Agent) => Promise<boolean>;
-    /** #462 — a stop dispatch is in flight (the durable runtime token). The
-     *  ordered drain refuses to send while it is. Required (compile-time
-     *  wiring); DB-free tests pass `async () => false`. */
-    isStopPending: (agentId: string) => Promise<boolean>;
+    /** #462 — the ordered outbox walk's stop gate (agents row lock + the
+     *  durable token, re-checked inside). Required (compile-time wiring);
+     *  DB-free tests pass a stub that just runs the walk. */
+    drainGuard: (
+      agentId: string,
+      run: () => Promise<void>,
+    ) => Promise<'ran' | 'stopped' | 'absent'>;
     /** #375 — the deploy-time wake wait in seconds; absent = the compiled
      *  300 (optional so the DB-free session blocks stay unchanged). */
     wakeTimeoutS?: number;
