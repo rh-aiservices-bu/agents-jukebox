@@ -1597,7 +1597,7 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
     }
   });
 
-  it('an observation failure keeps a stale stop token for the next converged pass (#462)', async () => {
+  it('an observation failure keeps a stale stop token for the next resolve pass (#462)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
     const agentId = agentIds[0] as string;
@@ -1634,10 +1634,13 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
         agentId,
       ]);
       await loop.tickOnce();
-      // The next claim inherits the hint, the connected host proves no stop is
-      // behind it, and the finish clears the token BEFORE the drain.
-      expect((await row(pool, agentId))?.stop_intent).toBeNull();
-      expect(drain.drains).toEqual([agentId]);
+      // The next claim inherits the hint and resolves it with a stop (the
+      // running observation is no proof); the finish clears the token.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
+      expect(drain.drains).toEqual([]);
     } finally {
       await s.drop();
     }
@@ -1703,7 +1706,7 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
     }
   });
 
-  it('a stale token kept by the claim drains on the converged connected pass (#462)', async () => {
+  it('an inherited token over a running sandbox resolves with a stop, never a converge (#462)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
     const agentId = agentIds[0] as string;
@@ -1724,8 +1727,13 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
       const drain = channels();
       const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
       await loop.tickOnce();
-      expect(drain.drains).toEqual([agentId]);
-      expect((await row(pool, agentId))?.stop_intent).toBeNull();
+      // The observation cannot prove the old stop will not land: the loop
+      // re-runs the stop (phase-authoritative) instead of converging/draining.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      expect(drain.drains).toEqual([]);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
     } finally {
       await s.drop();
     }

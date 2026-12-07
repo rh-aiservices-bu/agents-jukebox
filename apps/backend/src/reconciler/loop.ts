@@ -389,12 +389,23 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       }
       return;
     }
-    const action = selectAction({
-      desiredState: row.desiredState,
-      observedState: observed,
-      appliedGeneration: row.appliedGeneration,
-      generation: fresh.agent.generation,
-    });
+    // #462 — an inherited stop token whose sandbox is observed RUNNING under
+    // a running intent is an UNRESOLVED stop dispatch: the old observation
+    // cannot prove the stop will not land later, so do not converge and do not
+    // drain. Re-run the stop step once: the gateway's phase is then
+    // authoritative (stopping/off = the stop took; another failure keeps the
+    // token and this resolution retries on the next claim). No live turn can
+    // be cut: the token has fenced every prompt since it was written.
+    const resolveStop =
+      row.stopIntentPending && observed === 'running' && row.desiredState === 'running';
+    const action = resolveStop
+      ? 'stop'
+      : selectAction({
+          desiredState: row.desiredState,
+          observedState: observed,
+          appliedGeneration: row.appliedGeneration,
+          generation: fresh.agent.generation,
+        });
     if (action === 'converged') {
       if (observed === 'running') {
         await superviseSessionHost(fresh.agent, row, intent);
@@ -454,7 +465,9 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     //
     // Nothing was attempted on an abort, so no attempt is charged; the
     // finish's intent guard keeps a moved intent's own reset.
-    if (action === 'stop') {
+    if (action === 'stop' && resolveStop) {
+      deps.log.info(`reconciler: resolving an ambiguous stop for ${row.agentId}`);
+    } else if (action === 'stop') {
       const stopIntent = await deps.runtimeStore.markStopIntent(
         row.agentId,
         holder,
@@ -618,15 +631,6 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         channelState: 'connected',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
-      // #462 — this claim inherited a stop token (a crashed holder's dispatch
-      // or a failed observation): the connected host is now the proof that no
-      // stop is behind it, and the finish above cleared the token. The drain
-      // runs AFTER the finish: the channel's guard reads the token, so a
-      // pre-finish request would only be held. The prompts the token kept
-      // queued go out on the ordered walk.
-      if (row.stopIntentPending) {
-        deps.channels.requestDrain(agent.id);
-      }
       return;
     }
     if (hostAction === 'unsupervised') {
@@ -720,11 +724,6 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         // own due time drives the next claim.
         nextAttemptAt: new Date(),
       });
-      // #462 — a moved intent plus a live channel: the finish cleared the
-      // stale token, so the queued prompt can drain now (after the clear).
-      if (row.stopIntentPending && deps.channels.connectedSince(agent.id) !== undefined) {
-        deps.channels.requestDrain(agent.id);
-      }
       return;
     }
     // Re-sample the registry AFTER the same awaits: the host may have
@@ -739,9 +738,6 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         channelState: 'connected',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
       });
-      if (row.stopIntentPending) {
-        deps.channels.requestDrain(agent.id);
-      }
       return;
     }
     let executed = false;
