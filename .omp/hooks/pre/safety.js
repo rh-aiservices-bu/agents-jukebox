@@ -87,8 +87,14 @@ function gatePrefixed(segment) {
   const rest = tokens
     .slice(at + 1)
     .filter((token) => !token.startsWith('-') && !namespaces.includes(token));
-  // rest[0] is the resource type; every named object must be gate-prefixed.
-  return rest.length >= 2 && rest.slice(1).every((token) => /^gate-[a-z0-9][\w.-]*$/i.test(token));
+  // rest[0] is the resource kind: only sandboxes (an agent's runtime; the
+  // console agent itself is deleted through the API), and every named
+  // object must be gate-prefixed.
+  return (
+    rest.length >= 2 &&
+    /^(?:sandbox|sandboxes)$/i.test(rest[0] ?? '') &&
+    rest.slice(1).every((token) => /^gate-[a-z0-9][\w.-]*$/i.test(token))
+  );
 }
 
 function pilotHelmAllowed(command) {

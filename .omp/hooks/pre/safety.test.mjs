@@ -101,6 +101,11 @@ test('the pilot seat may deploy and delete only its gate agents in the developme
       'kubectl -n aj-dev delete sandboxes --all',
       'kubectl -n aj-dev delete -f gate.yaml',
       'kubectl -n aj-dev delete sandbox gate-374-a -k overlays',
+      // a reason for the old whole-command check: only sandboxes, by kind
+      'kubectl -n aj-dev delete namespace gate-x',
+      'kubectl -n aj-dev delete secret gate-x',
+      // a denied mutation anywhere in a compound command denies it all
+      'helm upgrade agents-jukebox chart -n aj-dev; rm -rf /',
       // a compound command may not smuggle a denied namespace past the check
       'kubectl -n aj-dev get pods && kubectl -n prod delete sandbox gate-374-a',
       'helm upgrade a c -n aj-dev && helm upgrade b c -n aj-stable',
