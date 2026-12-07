@@ -2689,7 +2689,7 @@ describe('#401 — single-attach volume lifecycle', () => {
     expect(volumes.awaitBound).toHaveBeenCalledWith(makeAgent().volumeName);
   });
 
-  it('a claim that never binds -> named volume_provision_failed and the created sandbox is rolled back', async () => {
+  it('a claim that never binds -> named volume_provision_failed, the sandbox left for the Stop', async () => {
     let created = false;
     const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
@@ -2713,41 +2713,10 @@ describe('#401 — single-attach volume lifecycle', () => {
       code: 'volume_provision_failed',
       httpStatus: 502,
     });
-    // The rollback is the create's own sandbox, named by the accepted id.
-    expect(gateway.deleteAndWait).toHaveBeenCalledWith(SANDBOX_NAME, 45_000, 'sbx-1');
-  });
-
-  it('a sandbox replaced during the bind wait is not deleted by the rollback', async () => {
-    let created = false;
-    let bound = false;
-    const { runtime, gateway } = makeRuntimeDeps({
-      gateway: {
-        createAgentSandbox: vi.fn(async () => {
-          created = true;
-          return { sandboxId: 'sbx-1' };
-        }),
-        getSandbox: vi.fn(async () => {
-          if (!created) throw new SdkError('not_found', 'no sandbox');
-          // The name now belongs to a different sandbox: an out-of-band
-          // replacement appeared while the claim was waiting.
-          return sandbox({ id: bound ? 'sbx-9' : 'sbx-1', phase: 'provisioning' });
-        }),
-        deleteAndWait: vi.fn(async () => undefined),
-      },
-      volumes: {
-        awaitBound: vi.fn(async () => {
-          bound = true;
-          throw new AgentVolumeError('bind_timeout', 'agent volume did not reach Bound');
-        }),
-      },
-    });
-
-    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
-      code: 'volume_provision_failed',
-      httpStatus: 502,
-    });
-    // The rollback admission is by name; the pre-delete re-read saw a
-    // different id, so the replacement is left alone.
+    // Non-destructive recovery (owner decision 2026-12-07): the gateway's
+    // delete admits by name, so no automatic rollback deletes a possible
+    // replacement; the row records the named error and the Stop path removes
+    // the sandbox.
     expect(gateway.deleteAndWait).not.toHaveBeenCalled();
   });
 

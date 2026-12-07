@@ -1475,49 +1475,18 @@ export function createAgentRuntime(deps: {
     // starting. With `WaitForFirstConsumer` the first pod exists only now, so
     // this is the first moment the claim can bind; with `Immediate` it is
     // already Bound (one GET). A claim that never binds — the pod cannot
-    // schedule for the volume — is the route's documented 502
-    // `volume_provision_failed` rollback, in the async architecture: the
-    // sandbox this step created is deleted and the step fails with a named
-    // code, so the next attempt starts clean instead of leaving a pod pending
-    // forever (design 4: no silent pending). The rollback names only an
-    // accepted create — a sandbox whose attribution is unknown is never
-    // deleted here (it may be foreign, the #373 rule above).
+    // schedule for the volume — fails with the route's named 502
+    // `volume_provision_failed`, so the row reaches `error` at the attempt
+    // bound instead of a silent indefinite starting (design 4). Recovery is
+    // NON-DESTRUCTIVE (owner decision 2026-12-07): the pinned gateway's
+    // `DeleteSandbox` admits by sandbox NAME only (no id precondition), so
+    // an automatic rollback could delete a sandbox that replaced this one's
+    // name during the bind wait. The sandbox is left in place; the user's
+    // Stop deletes it (the Stop path carries the desired-state intent and
+    // the #373 attribution rules), and the next Start re-runs the claim.
     try {
       await volumes.awaitBound(agent.volumeName);
     } catch (err) {
-      if (acceptedSandboxId !== null) {
-        // #401 — the delete admission is by NAME (the gateway's
-        // DeleteSandbox has no id precondition; the accepted id only guards
-        // the post-admission wait). The bind wait can be long, so re-read
-        // the sandbox right before deleting: if the name now belongs to a
-        // different sandbox (an out-of-band replacement), leave it alone.
-        // A residual check-then-delete window remains (the gateway API's
-        // limit); this narrows it to the interval after the last read.
-        let live: { id: string } | undefined;
-        try {
-          live = await gateway.getSandbox(agent.sandboxName);
-        } catch (readErr) {
-          warn(
-            `agent create: ${agent.sandboxName}: could not re-read the sandbox before the volume rollback ` +
-              `(${errorCode(readErr) ?? 'unknown'}); the next attempt re-checks the claim`,
-          );
-        }
-        if (live !== undefined && live.id !== acceptedSandboxId) {
-          warn(
-            `agent create: ${agent.sandboxName}: the sandbox was replaced before the volume rollback ` +
-              `(accepted ${acceptedSandboxId}, live ${live.id}); not deleting it`,
-          );
-        } else if (live !== undefined) {
-          try {
-            await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, acceptedSandboxId);
-          } catch (rollbackErr) {
-            warn(
-              `agent create: ${agent.sandboxName}: the volume rollback failed ` +
-                `(${errorCode(rollbackErr) ?? 'unknown'}); the next attempt re-checks the claim`,
-            );
-          }
-        }
-      }
       throw new AgentRuntimeError('volume_provision_failed', err);
     }
     if (acceptedSandboxId !== null) {

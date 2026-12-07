@@ -1124,8 +1124,9 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   explicitly). An Immediate class is waited for `Bound` in the create step
   before `POST /api/agents` answers; a `WaitForFirstConsumer` claim stays
   `Pending` until the first start's sandbox exists, and that step waits for
-  `Bound`, rolling the sandbox back and recording `volume_provision_failed`
-  on a timeout (ADR-010 amendment, #401). Deleting an agent with
+  `Bound`; a timeout fails with `volume_provision_failed` and leaves the
+  sandbox for the user's Stop (the pinned gateway deletes by name only;
+  non-destructive recovery, ADR-010 amendment, #401). Deleting an agent with
   `deleteData=false` labels
   its PVC `agents-jukebox.io/orphaned=true`, strips the attachable label
   and records it in the `agent_kept_volumes` ledger instead of deleting

@@ -638,16 +638,16 @@ nothing new may require shared storage or a snapshot class):
   `WaitForFirstConsumer` claim stays `Pending` until a pod schedules, so
   `provision` creates it without waiting and the first start's sandbox
   create (`awaitBound`) waits for `Bound` after the sandbox exists; a
-  timeout rolls the created sandbox back and records the same
-  `volume_provision_failed` on the row (`last_error` → the wire
-  `errorCode`; the projection reaches `error` at the attempt bound, never
-  an indefinite `starting`). A current-generation `starting` sandbox
-  re-enters the start step on the next reconcile, so the claim re-check
-  runs again after a crash between the create and the bind wait. The
-  rollback admission on the gateway is by sandbox NAME; the console
-  re-reads the sandbox immediately before deleting and skips a name now
-  owned by a different id (the residual check-to-delete window is the
-  pinned gateway API's limit, not a console choice).
+  timeout fails the step with the same `volume_provision_failed` on the
+  row (`last_error` → the wire `errorCode`; the projection reaches `error`
+  at the attempt bound, never an indefinite `starting`) and leaves the
+  sandbox in place. Recovery is NON-DESTRUCTIVE by the owner's 2026-12-07
+  decision: the pinned gateway's `DeleteSandbox` admits by sandbox NAME
+  only (no id precondition), so an automatic rollback could delete a
+  sandbox that replaced this one's name during the bind wait; the user's
+  Stop deletes it. A current-generation `starting` sandbox re-enters the
+  start step on the next reconcile, so the claim re-check runs again after
+  a crash between the create and the bind wait.
 - **No two pods on one volume.** On single-attach storage a replacement
   pod cannot mount a claim the old pod still holds. The console cannot
   read Pods (`#224`); the gateway's sandbox-create precondition — the

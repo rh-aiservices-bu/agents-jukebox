@@ -268,8 +268,10 @@ session after a DB rebuild); 502 `volume_provision_failed` (an
 Immediate-binding class: the agent volume could not be created or did not
 reach `Bound` before the create answered; the agent row is rolled back
 (`#79`). With `WaitForFirstConsumer` the claim is created unbound, the
-create answers, and the first start waits for `Bound`, rolling the sandbox
-back and recording the same code on the row (`#401`); 507
+create answers, and the first start waits for `Bound`, failing the step
+with the same code on the row and leaving the sandbox for the user's Stop
+(the pinned gateway deletes by name only; non-destructive recovery,
+`#401`); 507
 `storage_quota_exceeded` (the namespace
 storage `ResourceQuota` is full; the agent row is rolled back — #139);
 500.
@@ -1360,8 +1362,9 @@ cap and audit; creating a session or loading the list does not wake.
 
 With `agentVolumes.bindingMode: WaitForFirstConsumer` the reconciler's
 create step waits for the claim to bind once the sandbox exists (ADR-010
-amendment, #401); a timeout rolls the created sandbox back and records
-`last_error = volume_provision_failed` (the wire `errorCode`), and the
+amendment, #401); a timeout records `last_error = volume_provision_failed`
+(the wire `errorCode`) and leaves the sandbox for the user's Stop (the
+pinned gateway deletes by name only; non-destructive recovery), and the
 projection reaches `error` at the attempt bound — never an indefinite
 `starting`.
 
