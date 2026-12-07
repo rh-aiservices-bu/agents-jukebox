@@ -114,7 +114,7 @@ interface Row {
   /** #373 — the durable composition; only the create/recreate write sets it. */
   chatComposed: boolean;
   channelState: string | null;
-  /** The migration-027 intent marker: only intent writes bump it. */
+  /** The migration-028 intent marker: only intent writes bump it. */
   intentVersion: number;
   nextAt: number;
   holder: string | null;
@@ -546,7 +546,7 @@ function makeHarness(opts?: {
         // composed row goes back to NULL (a fresh absence, so the next
         // evaluation spends its grace) and a terminal-only one to `none`.
         row.channelState = row.chatComposed ? null : 'none';
-        // Every intent write bumps the migration-027 marker, even when
+        // Every intent write bumps the migration-028 marker, even when
         // desired/generation/attempts do not move (the same-state Start).
         row.intentVersion += 1;
         row.nextAt = Date.now() - 1;

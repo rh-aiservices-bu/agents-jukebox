@@ -1271,7 +1271,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       const runtimeStore = bindAgentRuntimeStore(pool);
       const actor = { type: 'user' as const, sub: 'alice' };
 
-      // Migration 027 applied: the column exists and defaults fail-closed.
+      // Migration 028 applied: the column exists and defaults fail-closed.
       await runtimeStore.setDesiredState(agentId, 'running', actor);
       let after = await row(pool, agentId);
       expect(after?.chat_composed).toBe(false);

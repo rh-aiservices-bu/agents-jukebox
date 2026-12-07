@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:record-store:provisioning-request",
+  "title": "ProvisioningRequest",
+  "description": "The logical body of Jukebox's one provisioning operation (Phase 5 item 25.4). The document form is the base; a reference adds verified provenance.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "offering": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "document": {
+          "$ref": "urn:record-store:agent"
+        },
+        "reference": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https://[^/?#@\\s]+/[^?#\\s]+$"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+            }
+          },
+          "required": ["repository", "revision", "path"]
+        }
+      },
+      "oneOf": [
+        {
+          "required": ["document"]
+        },
+        {
+          "required": ["reference"]
+        }
+      ]
+    },
+    "name": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$"
+    },
+    "taskInputs": {
+      "type": "object",
+      "description": "Values for the offering's configuration.inputSchema; validated against the offering, not this schema."
+    },
+    "firstTask": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "Optional text delivered once as the first user message of a new session after the skills are installed (Phase 5 item 25.6)."
+    },
+    "idempotencyKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._~-]{8,128}$",
+      "description": "Client-generated identifier for this one creation request; never model-generated."
+    }
+  },
+  "required": ["offering", "name", "taskInputs", "idempotencyKey"]
+}

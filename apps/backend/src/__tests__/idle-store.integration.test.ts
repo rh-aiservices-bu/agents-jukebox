@@ -1,6 +1,6 @@
 // #374 — the idle sweep's SQL against real PostgreSQL (the PR's postgres:16
 // CI job is the evidence; the suite skips in-container when TEST_DATABASE_URL
-// is unset). Covers migration 028's additive defaults and the candidate
+// is unset). Covers migration 029's additive defaults and the candidate
 // query's filters, evidence booleans and idempotent deadline write. The
 // guarded intent itself is covered in agent-runtime-store.integration.test.ts.
 import { randomUUID } from 'node:crypto';
@@ -96,17 +96,17 @@ async function arrange(
 }
 
 describeWithDatabase('idle store (integration, #374)', () => {
-  it('migration 028 applies from a bare schema, re-runs as a no-op, and pins the shared defaults', async () => {
+  it('migration 029 applies from a bare schema, re-runs as a no-op, and pins the shared defaults', async () => {
     const s = await createTestSchema();
     try {
       const pool = s.createPool();
       const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
-      expect(first.applied).toContain('028-idle-stop.sql');
+      expect(first.applied).toContain('029-idle-stop.sql');
 
       const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(second.applied).toEqual([]);
 
-      const sql = readFileSync(join(MIGRATIONS_DIR, '028-idle-stop.sql'), 'utf8');
+      const sql = readFileSync(join(MIGRATIONS_DIR, '029-idle-stop.sql'), 'utf8');
       await expect(pool.query(sql)).resolves.toBeDefined();
 
       const quotas = await getQuotas(pool);

@@ -8,6 +8,132 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- feat(m25): provision agents from offering documents (#367, M25) — `POST
+  /api/agents/from-offering` creates an agent from a Record Store v0.2
+  offering (the document itself, or a reference to an approved repository at
+  a full commit), validates it against the deployment (enabled harness,
+  approved digest-pinned image, supported interface, policy baseline,
+  resolvable required bindings and task inputs with defaults applied),
+  records the release and the connection declarations on the agent, attaches
+  the offering's shared providers through the same #342 attach guard as the
+  shared-providers PUT, writes its allowed hosts under the admin ceiling
+  (a refused host is never granted) and starts the agent when no required
+  connection is missing. Requests are idempotent per owner and key: the
+  request hash excludes the key, a replay returns the recorded agent with
+  200, a different body under the same key is 409 `idempotency_conflict`,
+  and a crash after the ledger insert resumes on the same agent (re-applying
+  its hosts and starting it when its setup is complete); a concurrent
+  duplicate of the same key never creates a second agent or rolls back the
+  winner's — it returns the winner's agent or 409
+  `provisioning_in_progress`; a pending row carries a heartbeat and a retry
+  may take over a crashed winner once the lease (3x the poll window) expired,
+  with a per-step heartbeat during long binds and a `holder` fencing token so
+  a stalled attempt can never publish or delete over the takeover, while a
+  fresh pending stays in-progress and cross-key name reuse answers
+  `agent_name_taken`; a post-commit provider attach or runtime start failure
+  keeps the agent published with names-only `provider`/`binding` or `start`
+  setup entries and the same key resumes that step (including a `hosts`
+  entry for a failed host write; its resumed write starts the agent and keeps
+  the re-derived `network-opening` marker), every mutating step re-verifies
+  the attempt holder, a rollback is claimed by a holder CAS that keeps the
+  row/hash before any delete (a lost lease never removes a takeover's agent;
+  a different body on the same key still conflicts during cleanup), adoption
+  uses the row's recorded intended agent id rather than a name lookup, and a
+  running-cap or credential-auto-start failure keeps `created` with a `start`
+  setup entry; the winner publishes the agent id together with
+  `created` only after every durable step and the start attempt (a duplicate
+  never sees a half-provisioned agent, and a completed replay is a pure
+  read); the ledger's `pending|created|failed` state
+  makes a deleted agent's key answer `provisioning_agent_deleted` and lets
+  one retry take over a failed pre-create attempt. The auto-start runs the
+  start route's `checkRunningCap` (cap → that route's 409, agent created and
+  stopped) and records a runtime start failure as a `start` setup entry;
+  offering hosts the admin ceiling refused are recorded on the agent and
+  reported as `network-opening` setup entries — never composed, never
+  silently dropped. Migration
+  `027-provision-requests.sql` adds the ledger and the
+  `agents.offering_connections` column; `GET /api/agents/:id/setup` reports
+  the missing setup entries by id, name and binding ref only. Both routes
+  join the delegated-bearer allow-list; `agent.provision` is the new audit
+  event (names, ids and outcome only).
+
+- feat(offerings): resolve and validate offering documents (#365, M25) — the
+  console validates a Record Store v0.2 offering definition itself, whether
+  the caller supplies the document or a reference to one in an approved
+  repository at a full 40-character commit. The vendored schemas
+  (`agent`, `catalog` and the two provisioning schemas) are loaded and
+  compiled at boot and paired with the contract's cross-field rules, so a
+  branch or tag pin, an escaping path, an unknown `apiVersion`, an example
+  catalogue, duplicate ids, a broken task-input schema (including a `pattern`
+  outside a backtracking-free, alternation-free, choice-point-bounded subset,
+  refused before it is compiled or run; an unknown YAML tag is refused
+  silently, without its text reaching a log or a response; embedded schemas
+  compile on a per-document validator so the shared cache cannot grow),
+  a dropped organization `bindingRef` or a policy baseline outside the
+  contract is refused with named rules rather than trusted. A reference is
+  fetched only from the approved source list (`offerings.sources`), only over
+  HTTPS to a fixed raw host, with a size cap, an inactivity timeout and a
+  wall-clock deadline, no redirects, at most four concurrent fetches and a
+  repository+commit+path cache bounded by entries and total bytes; a private
+  source's token is read from a mounted-Secret PATH (0400) and scrubbed from
+  logs. Refusals carry the shared
+  offering error codes (`source_not_approved`, `offering_not_found`,
+  `offering_invalid`, `offering_unsupported`, `offering_source_unavailable`)
+  and never an upstream response body. The trusted discovery location is
+  platform configuration (`offerings.discovery`); M25 reads no catalogue and
+  adds no console egress restriction. No route yet: the module is the surface
+  #366/#367 call.
+
+- feat(offerings): record release provenance and pin the runtime (#366, M25) —
+  an agent created from an offering records that release on its row (migration
+  `025-agent-offering.sql`: identity, version, verified or unverified source,
+  the digest-pinned image, CPU/memory and volume size, the interface, the
+  declared policy baseline and the skill revisions) and every start and
+  recreate creates its sandbox with the RECORDED image and resources, so a
+  harness catalog row that later moved on never substitutes another release.
+  The offered image must stay a registry-qualified digest pin on
+  `offerings.approvedRegistries` (default the shipped registry), and the
+  offering's policy baseline is a checked declaration, never a replacement:
+  it must keep every mandatory grant of the platform composer, add no
+  read-write path, keep `landlock.compatibility: hard_requirement` and carry
+  no network policies, or the create is refused `offering_unsupported`. A
+  `web` offering's exposed service and port come from its recorded interface
+  (proxy and app link included). Agents created the old way carry seven NULLs
+  and compose byte-identically to before.
+
+- feat(auth): delegated bearer authentication (#364, M25) — a trusted
+  client (the realm's `record-store-artie` test client; #370's reference
+  client is the first real one) may call a fixed, reviewed route list
+  (`GET /api/agents`, `GET /api/agents/:id`, `POST /api/agents/:id/start`)
+  with a Keycloak access token on a signed-in user's behalf. The token must
+  verify against the realm JWKS with the configured issuer, carry EXACTLY
+  the `agents-jukebox-api` audience (the fallback login token's extra
+  `account` audience is refused), name an allowed `azp`, and be unexpired;
+  the subject is `sub` (a body naming an `owner`/`ownerSub` is refused 400
+  `owner_not_allowed`), the `users` row is upserted, every audit line
+  carries the calling client as `via`, and a delegated caller is never an
+  administrator even with the admin group. Off-list routes answer 403
+  `route_not_delegable`; cookie callers are unchanged and the bearer path
+  is off unless `AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` are
+  both set. The realm template and `install.sh realm` gain the two
+  delegated clients and the audience client scope (reconciled per resource
+  before the clients), with the chart values and docs updated.
+
+- docs(m25): ADR-017 and the M25 documentation (#417, M25) — the decision
+  record for provisioning from offerings and delegated identity
+  (`docs/architecture/adrs/ADR-017-offerings-and-delegated-identity.md`):
+  the bearer path and its reviewed route allow-list, why a bearer caller
+  is never an administrator, offering sources and console-side validation,
+  the release recorded on the agent, the strict policy-baseline rule, the
+  idempotency ledger and the binding mapping. ADR-010 gains the recorded
+  release amendment and ADR-011 the delegated bearer amendment, both
+  pointing at ADR-017; the API's delegated-route table, the AGENTS.md ADR
+  index and invariant 4 (the bearer credential) follow, and
+  `docs/development/m25-gate.md` is the M25 live-gate runbook (realm step,
+  egress preflight, the five rows and five negatives, cleanup).
+
 ### Changed
 
 - feat(lifecycle): declarative desired state and a PostgreSQL-leased
@@ -70,7 +196,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   create/recreate records one. A slow cold pull burns no attempt because
   the loop's observation is the only readiness signal — the old 30 s poll
   and its stranded host are gone.
-  Migration 027 adds the `chat_composed` marker and the per-row
+  Migration 028 adds the `chat_composed` marker and the per-row
   `intent_version` counter, so a stale finish can no longer undo a
   same-state Start's budget/phase/due reset.
 
@@ -107,7 +233,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   message" and a "Sleeps at …" warning, and the owner can pause the stop with
   a keep-running switch clamped to an administrator cap (`0` forbids it).
   The ocbox image ships `aj-hold` (the agent-side hold file, 24 h cap; the
-  image pin and deploy ride #377). Migration 028 adds the nullable/durable
+  image pin and deploy ride #377). Migration 029 adds the nullable/durable
   columns and the three admin defaults.
 
 ## [0.7.0] — 2026-12-06

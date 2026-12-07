@@ -106,6 +106,16 @@ console:
       secretName: "" # existing Secret in the release namespace; empty = public client (no client secret)
       secretKey: client-secret
     mountPath: /etc/agents-jukebox-auth
+    # #364 — delegated bearer authentication (M25). Both empty (the default)
+    # = off: every Authorization header is ignored and the API stays
+    # cookie-only, exactly as before. Both set = a trusted client may call a
+    # fixed, reviewed route allow-list on a signed-in user's behalf with a
+    # Keycloak access token whose ONLY audience is delegatedAudience
+    # (AUTH_DELEGATED_AUDIENCE) and whose `azp` is in delegatedClients
+    # (AUTH_DELEGATED_CLIENTS, comma-separated). Production names the allowed
+    # clients; the backend refuses to start when only one of the two is set.
+    delegatedAudience: "" # e.g. agents-jukebox-api
+    delegatedClients: "" # e.g. record-store-artie
   # Backend pino log level; redaction of cookie/authorization headers is
   # unconditional regardless of level (src/logging.ts).
   logLevel: info
@@ -347,6 +357,54 @@ sessions:
   # time. Nil-safe chart key; the backend fails loud outside 0-3650 and the
   # schema rejects it.
   retentionDays: 90
+
+# Offerings (M25 item 25.2, #365). The approved Record Store source
+# repositories and the trusted discovery location are PLATFORM configuration:
+# a request can reference a document only in one of these repositories, at a
+# full 40-character commit, and can never add a repository or name a host.
+# No approved source = every reference is refused `source_not_approved`; a
+# document supplied directly still validates (owner decision 2026-12-03).
+# The private-source token is NEVER a value (invariant 3): point
+# `sourceToken.secretName` at an existing Secret in the release namespace and
+# the backend reads `mountPath`/`secretKey` as a file PATH — the
+# `console.auth.clientSecret` pattern. `sources[].tokenPath` may name another
+# mounted file for a per-source token. M25 adds no console egress restriction
+# (decision 2026-12-06); an operator who adds a NetworkPolicy must allow
+# raw.githubusercontent.com for the approved sources (see
+# docs/architecture/deployment.md § Offerings).
+offerings:
+  sources: []
+  # - repository: https://github.com/rh-aiservices-bu/record-store
+  #   tokenPath: /etc/agents-jukebox-offerings/source-token
+  # The trusted discovery location (repository + repository-relative path).
+  # Published for #367/#368; M25 itself reads no catalogue.
+  discovery:
+    repository: ""
+    path: ""
+  sourceToken:
+    secretName: ""
+    secretKey: source-token
+    mountPath: /etc/agents-jukebox-offerings
+  # #366 — the registry/repository prefixes an offering's digest-pinned runtime
+  # image must extend (owner decision 2026-12-03). Three states:
+  #   - a list  = the allow-list; this file ships the explicit shipped default
+  #               so the rendered env is auditable;
+  #   - null    = the key is omitted from the render and the backend applies
+  #               its compiled default (that same shipped registry);
+  #   - []      = a deliberate lockdown: every offering image is refused.
+  # The digest pin is the supply-chain guarantee (invariant 5), never the
+  # registry alone; an operator mirror is added to the list.
+  approvedRegistries:
+    - quay.io/rh-aiservices-bu/agents-jukebox-images
+  # Bounds of the one outbound fetch and of the pinned-document cache. The
+  # backend fails loud outside these ranges, and values.schema.json rejects
+  # them before render. `cacheMaxBytes` is the real memory bound: an entry
+  # larger than the budget is served but never retained, and the coldest
+  # entries are evicted when either bound is exceeded.
+  fetchTimeoutMs: 10000
+  maxDocumentBytes: 262144
+  cacheEntries: 64
+  cacheMaxBytes: 8388608
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under

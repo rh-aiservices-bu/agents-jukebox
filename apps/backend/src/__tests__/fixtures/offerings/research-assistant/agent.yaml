@@ -1,0 +1,117 @@
+apiVersion: record-store/v1alpha2
+kind: AgentOffering
+metadata:
+  id: george
+  name: George
+  role: Research Assistant
+  maintainerTeam: workplace-ai
+release:
+  version: 1.2.1
+selection:
+  capabilities:
+    - Research a technical question across approved sources
+    - Compare technologies against stated criteria
+    - Produce a cited report with uncertainty and tradeoffs
+  goodFitExamples:
+    - Compare two approaches to Python dependency management.
+    - Research the tradeoffs of the technologies in these documentation links.
+  notSuitableFor:
+    - Patch my repository and run its test suite.
+    - Continuously monitor a website and notify me every morning.
+  clarifyingQuestions:
+    - What decision should this research support?
+    - What criteria, sources, and time horizon matter?
+runtime:
+  harness: ompbox
+  image: quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:george-1.1.0@sha256:02c06cb92f4498dc84c576939d228df2a005917a41993450e7a1c0057bc60f1f
+  cpu: '2'
+  memory: 4Gi
+  volumeSize: 10Gi
+  interface:
+    primary: terminal
+    supported:
+      - terminal
+openshell:
+  policy:
+    version: 1
+    filesystem:
+      readOnly:
+        - /bin
+        - /usr
+        - /lib
+        - /proc
+        - /dev/urandom
+        - /etc
+        - /var/log
+      readWrite:
+        - /sandbox
+        - /tmp
+        - /dev/null
+        - /dev/pts
+    landlock:
+      compatibility: hard_requirement
+    networkPolicies: {}
+build:
+  containerfile: Containerfile
+  softwareManifest: software.lock.yaml
+contents:
+  instructions: instructions.md
+  skills:
+    - id: technical-research
+      version: 1.3.0
+      source:
+        repository: https://github.com/example-org/agent-skills
+        revision: 7ca518781e26ba0f4a2b33d2a83ecc48b267dd66
+        directory: skills/technical-research
+    - id: technology-comparison
+      version: 1.1.0
+      source:
+        repository: https://github.com/example-org/agent-skills
+        revision: 7ca518781e26ba0f4a2b33d2a83ecc48b267dd66
+        directory: skills/technology-comparison
+configuration:
+  inputSchema:
+    type: object
+    additionalProperties: false
+    properties:
+      question:
+        description: question
+        type: string
+        minLength: 1
+      criteria:
+        description: criteria
+        type: array
+        items:
+          type: string
+        uniqueItems: true
+      sourceUrls:
+        description: sourceUrls
+        type: array
+        items:
+          type: string
+          format: uri
+          pattern: ^https://
+        uniqueItems: true
+    required:
+      - question
+  connections:
+    - id: model
+      kind: model
+      source: organization
+      bindingRef: org-model-default
+      required: true
+      description: Organization-approved model connection.
+    - id: research-gateway
+      kind: tool
+      source: organization
+      required: true
+      description: Search public technical sources and retrieve permitted pages.
+      bindingRef: org-research-search
+  defaults:
+    allowedHosts: []
+  allowAdditionalHostRequests: true
+behavior:
+  constraints:
+    - Do not claim access to internal sources that have not been authorized.
+    - Do not claim ongoing monitoring or scheduling.
+    - Cite actual sources and distinguish source claims from analysis.

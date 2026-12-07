@@ -11,6 +11,7 @@ ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
   pane-command annotation is retired
 · amended 2026-11-30 (#256): the console's PVC writes are admission-guarded
   (a chart-shipped ValidatingAdmissionPolicy), not RBAC-scoped
+· amended 2026-12-06 (#417): the offering release on the agent row (ADR-017)
 
 ## Context
 
@@ -417,7 +418,11 @@ longer the runtime shape source — it is the seed and the fallback:
   notes for a pin bump must name the PUT. A catalog edit applies to the
   agent's next create or recreate (a running sandbox keeps its image and
   resources) and does not flip `restartRequired`, which tracks
-  `agent_config` writes.
+  `agent_config` writes. **2026-12-06 (#366):** that sentence now covers
+  agents created the old way only — an agent created from an offering
+  composes its recorded release (`025-agent-offering.sql`: identity,
+  source, image pin, resources and baseline) on every create/recreate, so a
+  catalog edit never moves it; ADR-017 records the amendment.
 - `agents/runtime.ts` reads image/resources from the row via a required
   `getHarness` dep and falls back to `config.harnessCatalog` when the row is
   missing — the catalog is a curation layer, never a blocker. The read
@@ -574,3 +579,37 @@ check").
 Invariants 2, 4 and 8 are unaffected: per-sandbox filesystem policies,
 authentication and backend authorization are untouched, and the guard is
 defence in depth behind them.
+
+## Amendment (2026-12-06, #417 — the offering release on the agent row)
+
+Item 25.9 writes the record M25's code made (ADR-017). For this ADR the
+change is one additive fact about the agent row, and it narrows nothing
+else:
+
+- **The row may carry its release.** An agent created from an offering
+  records the offering's identity and version, the source (repository +
+  revision + path, or the document's SHA-256 with `source: unverified`),
+  the exact image pin, the resources, the checked policy baseline and the
+  skill revisions — seven nullable columns in `025-agent-offering.sql`,
+  all-null or all-set (the migration's CHECK). `027-provision-requests.sql`
+  adds the connection declarations the setup status reads.
+- **Recreate composes from that record.** `resolveAgentRuntime`
+  (`apps/backend/src/agents/runtime.ts`) uses the recorded image and
+  resources on every create and recreate, and re-checks them against the
+  same patterns the admin catalog PUT enforces. On that surface a recorded
+  value that no longer passes is the composer's sanitized 502
+  `agent_runtime_failed` (the typed `offering_unsupported` behind it is
+  mapped there), never a catalog substitution; the 422
+  `offering_unsupported` is the provision-time refusal. The catalog-drift
+  sentence above (2026-12-06, #366) therefore covers agents created the
+  old way only.
+- **Unchanged.** An agent with no offering is byte-identical to today: the
+  seven columns stay NULL and its image, resources and policy come from the
+  catalog and the composer exactly as before. The #197 digest-pin rule is
+  unchanged — the registry is the operator's choice, the digest pin is the
+  guarantee — and the offering's policy is a checked baseline under the
+  composer (every mandatory grant kept, no added write path, no network
+  rule).
+
+ADR-017 § 3 is the decision record; `agent-runtime.test.ts` is the
+old-way byte-identical evidence.

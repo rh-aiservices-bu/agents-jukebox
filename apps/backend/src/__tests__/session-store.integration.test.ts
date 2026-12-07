@@ -812,9 +812,9 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
-  it('migration 029 backfills per-session acceptance order, drops the counter and continues above it (#375)', async () => {
+  it('migration 030 backfills per-session acceptance order, drops the counter and continues above it (#375)', async () => {
     const s = await createTestSchema();
-    const dir = await mkdtemp(join(tmpdir(), 'mig-029-'));
+    const dir = await mkdtemp(join(tmpdir(), 'mig-030-'));
     try {
       const pool = s.createPool();
       for (const migration of listMigrations(MIGRATIONS_DIR).filter((m) => m.version < 29)) {
@@ -845,7 +845,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
         title: 'other',
         createdBy: 'alice',
       });
-      // Pre-029 rows: no accept_seq column exists yet. Explicit timestamps
+      // Pre-030 rows: no accept_seq column exists yet. Explicit timestamps
       // put the third row's transaction start first; the backfill must keep
       // the historical (created_at, id) drain order within each session.
       const inserted = [
@@ -924,7 +924,7 @@ describeWithDatabase('session stores (integration, #351)', () => {
 
       // A hand re-run of the shipped text (the project's re-runnability
       // convention) changes neither the existing numbers nor the counter.
-      const sql = readFileSync(join(MIGRATIONS_DIR, '029-session-outbox-accept-seq.sql'), 'utf8');
+      const sql = readFileSync(join(MIGRATIONS_DIR, '030-session-outbox-accept-seq.sql'), 'utf8');
       await expect(pool.query(sql)).resolves.toBeDefined();
       await expect(pool.query(sql)).resolves.toBeDefined();
       expect(

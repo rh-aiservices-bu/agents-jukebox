@@ -305,7 +305,10 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:<plain tag>-browser@sha256:<digest>`
   (Chromium plus Playwright 1.65.2 under `/usr/local/lib/jukebox-browser`),
   selected by pinning the ompbox catalog row; the plain images carry no
-  browser and there is no per-agent image field.
+  browser. Agents created the old way have no per-agent image field (the
+  catalog row governs their image); an agent created from an offering
+  records a digest-pinned image (migration `025-agent-offering.sql`, #366)
+  that the composer uses on every start and recreate.
 - **Database:** migrations exercised against a disposable Postgres
   (`TEST_DATABASE_URL`, CI); a migration that cannot run twice is a
   failure.

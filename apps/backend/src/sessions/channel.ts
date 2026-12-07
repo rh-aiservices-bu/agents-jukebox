@@ -93,7 +93,7 @@ export interface SessionOutboxStore {
   listPendingSessions(agentId: string): Promise<string[]>;
   /** Acceptance order within the session (#375); `after` is the previous
    *  page's last `acceptSeq` (a monotone number unique per session,
-   *  migration `029`). */
+   *  migration `030`). */
   listUndelivered(
     agentId: string,
     sessionId: string,
@@ -336,7 +336,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     // nudge instead, so a prompt committed mid-drain cannot overtake the
     // backlog. The walk is per session — acceptance order is per session —
     // and keyset-paged over the durable outbox in that session's acceptance
-    // order (`accept_seq`, migration `029`: the accepting event's `seq` or
+    // order (`accept_seq`, migration `030`: the accepting event's `seq` or
     // the session counter's next number, both assigned under the session row
     // lock inside the accepting transaction, so it is the accepting
     // transaction's commit order — the `202` is answered after that commit —

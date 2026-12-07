@@ -1,4 +1,4 @@
--- 027: the reconciler's intent marker and the durable sandbox composition
+-- 028: the reconciler's intent marker and the durable sandbox composition
 -- (#373 fix, M26). `finishClaim` already compares
 -- desired_state/generation/attempts before writing a step outcome,
 -- but a same-state Start (desired already running, attempts already 0) moves

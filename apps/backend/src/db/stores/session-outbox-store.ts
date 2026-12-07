@@ -18,7 +18,7 @@ export interface OutboxRow {
   /** The whole command body; `kind` above mirrors `payload.kind`. */
   payload: SessionCommand;
   createdBy: string;
-  /** #375 — the per-session acceptance order (migration `029`): the accepting
+  /** #375 — the per-session acceptance order (migration `030`): the accepting
    *  event's `seq` when the command rides one, otherwise the next number of
    *  the session's counter. Both are assigned under the session row lock
    *  inside the accepting transaction, so it orders by the accepting commit
@@ -80,7 +80,7 @@ function toOutbox(row: OutboxDbRow): OutboxRow {
  *  event takes the next number. A later acceptance therefore cannot take its
  *  number before an earlier one ends: the sequence is the per-session commit
  *  order (the `202` is answered only after that commit) and a committed row's
- *  number is a complete prefix (see `029`). Callers pass the accepting
+ *  number is a complete prefix (see `030`). Callers pass the accepting
  *  transaction's client, never the pool. */
 export async function enqueueOutbox(
   db: Queryable,
@@ -189,7 +189,7 @@ export async function listUndeliveredOutboxSessions(
  *  last row's `acceptSeq` — a monotone number unique within the session, so
  *  the boundary is exact and a row that commits later can never sort behind
  *  the cursor (the session row lock serialises acceptance with commit,
- *  migration `029`). */
+ *  migration `030`). */
 export async function listUndeliveredOutbox(
   db: Queryable,
   agentId: string,

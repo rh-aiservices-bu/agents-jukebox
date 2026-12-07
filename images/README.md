@@ -266,8 +266,10 @@ loaded variant before pushing it. The variant is a pin of the `ompbox`
 key, not a sixth key: an administrator selects it with
 `PUT /api/admin/harnesses/ompbox` sending `image` only, so tag and digest
 are derived and the edit is audited (#194). Because the catalog row is
-per key, every ompbox agent in that deployment gets the variant; the
-compiled default stays the plain pin.
+per key, every ompbox agent **created the old way** in that deployment
+gets the variant; an agent created from an offering records its own
+digest-pinned image (migration `025-agent-offering.sql`, #366) and keeps it
+across catalog edits. The compiled default stays the plain pin.
 
 ## Secrets
 

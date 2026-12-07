@@ -65,7 +65,7 @@ export type SessionHostAction =
 /** #373 — the supervision decision, evaluated only for a `converged` row
  *  whose observed state is `running` (desired running + sandbox ready +
  *  generation current). `chatComposed` is the DURABLE composition the
- *  create/recreate recorded (migration 027), fail-closed (`false`) until an
+ *  create/recreate recorded (migration 028), fail-closed (`false`) until an
  *  accepted create records it — a replacement whose record did not commit is
  *  never exec'd — not the resettable phase: a lifecycle intent resets the
  *  phase and this gate keeps a Start on an existing chat sandbox supervised.

@@ -22,7 +22,7 @@ import {
   createMemoryAgentStore,
   NO_AGENT_LIMIT,
 } from './agents.js';
-import { TEST_ADMIN_GROUP, testAuthDeps } from './auth.js';
+import { TEST_ADMIN_GROUP, type TestAuthDeps, testAuthDeps } from './auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './credentials.js';
 import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './harnesses.js';
 import { createMemoryNetworkPolicyStore } from './network-policy.js';
@@ -73,8 +73,10 @@ export function stubConfig(): BackendConfig {
  * just the handful the default `createApp()` call wires. A module added
  * later without being plugged in here makes the sentinel-url assertion
  * fail, instead of silently enumerating fewer routes (M1). */
-export async function createEnumerationApp(): Promise<FastifyInstance> {
-  const auth = await testAuthDeps();
+export async function createEnumerationApp(deps?: {
+  auth?: TestAuthDeps;
+}): Promise<FastifyInstance> {
+  const auth = deps?.auth ?? (await testAuthDeps());
   const gateway = stubGatewayClient();
   const config = stubConfig();
   // #93 — one store shared by the agents block and the admin policy routes.
@@ -96,6 +98,44 @@ export async function createEnumerationApp(): Promise<FastifyInstance> {
       quotas: createMemoryQuotasStore(),
       drafts: gateway, // network-request decisions (counts derived by createApp)
       sharedRegistry, // GET /api/shared-volumes, the two agent shared-provider routes
+      // #367 — the provisioning routes register so the audit inventory is
+      // total (the handler is never reached behind the global gate).
+      provisioning: {
+        offerings: {
+          config: {
+            sources: [],
+            approvedRegistries: [],
+            fetchTimeoutMs: 1000,
+            maxDocumentBytes: 1024,
+            cacheEntries: 1,
+            cacheMaxBytes: 1024,
+          },
+          resolveOffering: async () => {
+            throw new Error('enumeration stub: resolveOffering is never called');
+          },
+        },
+        requests: {
+          get: async () => undefined,
+          insert: async () => ({
+            row: {
+              requestHash: '',
+              state: 'pending',
+              agentId: null,
+              intendedAgentId: null,
+              updatedAt: new Date().toISOString(),
+            },
+            inserted: true,
+          }),
+          recordAgent: async () => true,
+          markFailed: async () => true,
+          takeOverFailed: async () => false,
+          touch: async () => undefined,
+          takeOverStale: async () => false,
+          rollbackClaim: async () => true,
+          holdsAttempt: async () => true,
+          recordIntendedAgent: async () => true,
+        },
+      },
       // #87 — the credential routes register with stub deps so the
       // sentinel-url assertion below covers them.
       credentials: {

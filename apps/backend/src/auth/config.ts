@@ -12,6 +12,10 @@ export interface AuthConfig {
   publicUrl: string; // AUTH_PUBLIC_URL, origin only, no trailing slash
   publicOrigin: string; // new URL(publicUrl).origin
   secureCookies: boolean; // publicUrl is https:
+  // #364 — delegated bearer authentication (M25). Both set or both unset; a
+  // lone setting is a startup error. Set together = the bearer path is on.
+  delegatedAudience?: string; // AUTH_DELEGATED_AUDIENCE — the ONE token audience
+  delegatedClients?: readonly string[]; // AUTH_DELEGATED_CLIENTS — azp allow-list
 }
 
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
@@ -72,6 +76,36 @@ function parsePublicUrl(raw: string): {
   };
 }
 
+/** #364 — the delegated bearer pair. Both set (the bearer path is on) or
+ *  both empty (off, every Authorization header ignored as before); one
+ *  alone is a boot error like the other AUTH_* consistency checks. */
+function parseDelegatedConfig(
+  env: Record<string, string | undefined>,
+): { audience: string; clients: string[] } | undefined {
+  const audience = (env.AUTH_DELEGATED_AUDIENCE ?? '').trim();
+  const rawClients = (env.AUTH_DELEGATED_CLIENTS ?? '').trim();
+  if (audience.length > 0 !== rawClients.length > 0) {
+    throw new Error(
+      'AUTH_DELEGATED_AUDIENCE and AUTH_DELEGATED_CLIENTS must be set together or both omitted',
+    );
+  }
+  if (audience.length === 0) {
+    return undefined;
+  }
+  const clients = [
+    ...new Set(
+      rawClients
+        .split(',')
+        .map((client) => client.trim())
+        .filter((client) => client.length > 0),
+    ),
+  ];
+  if (clients.length === 0) {
+    throw new Error('AUTH_DELEGATED_CLIENTS must name at least one client id');
+  }
+  return { audience, clients };
+}
+
 export function loadAuthConfig(env: Record<string, string | undefined>): AuthConfig {
   const issuer = parseIssuer(requiredEnv(env, 'AUTH_ISSUER'));
   const clientId = requiredEnv(env, 'AUTH_CLIENT_ID');
@@ -101,6 +135,7 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   const { publicUrl, publicOrigin, secureCookies } = parsePublicUrl(
     requiredEnv(env, 'AUTH_PUBLIC_URL'),
   );
+  const delegated = parseDelegatedConfig(env);
 
   const config: AuthConfig = {
     issuer,
@@ -114,6 +149,10 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   };
   if (clientSecret !== undefined) {
     config.clientSecret = clientSecret;
+  }
+  if (delegated !== undefined) {
+    config.delegatedAudience = delegated.audience;
+    config.delegatedClients = delegated.clients;
   }
   return config;
 }

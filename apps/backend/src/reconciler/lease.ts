@@ -67,7 +67,7 @@
 // takes the step's attempts/`last_error`/next due time; a route intent that
 // landed mid-step reset the budget and set `next_attempt_at = now()`, and
 // the finish keeps that reset. The intent is the (desired_state, generation,
-// attempts, intent_version) tuple: `intent_version` (migration 027) catches
+// attempts, intent_version) tuple: `intent_version` (migration 028) catches
 // the same-state Start that moves none of the other three. The
 // applied-generation marker is recorded monotonically even when the intent
 // changed — it names the generation the step actually ran at, so a completed
@@ -235,7 +235,7 @@ export interface ClaimedRuntime {
   chatComposed: boolean;
   /** #373 — the resettable supervision phase. */
   channelState: string | null;
-  /** The intent marker at claim time (migration 027): bumped by every intent
+  /** The intent marker at claim time (migration 028): bumped by every intent
    *  write, never by the claim, a renewal or the composition write. */
   intentVersion: number;
 }
@@ -394,7 +394,7 @@ function attemptsAfter(policy: AttemptPolicy, current: number): number {
  *  code and the next due time only while these still match: a route intent
  *  landing mid-step either changes `desired_state`, bumps the generation
  *  (recreate), resets the attempt budget, or — the same-state Start case —
- *  only bumps `intent_version` (migration 027). The stale finish then keeps
+ *  only bumps `intent_version` (migration 028). The stale finish then keeps
  *  that reset instead of projecting the old failures/timeout onto the new
  *  intent. */
 export interface ClaimIntent {

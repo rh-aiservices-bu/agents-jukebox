@@ -26,8 +26,10 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   AGENT_BUSY,
   AGENT_NOT_FOUND,
+  type AgentCaller,
   type AgentErrorBody,
   agentError,
+  callerFromRequest,
   type LoadAgentForUser,
   routeErrorHandlerFor,
 } from '../agents/access.js';
@@ -116,6 +118,12 @@ export interface CredentialRouteDeps {
   // with the keys its live instance injects (instance → type → profile),
   // read only in the second pass; no attached provider = no gateway read.
   listSharedProviderEnvVars?: (agentId: string) => Promise<readonly AttachedSharedProvider[]>;
+  // #367 r2 — the admin group for the auto-start's running-cap caller, and
+  // the post-commit hook that starts an offering agent when saving the last
+  // required credential made its setup complete. Runs AFTER the per-agent
+  // lock (the runtime takes it) and never changes this response.
+  adminGroup?: string;
+  afterCredentialCreated?: (agentId: string, caller: AgentCaller) => Promise<void>;
 }
 
 export const CREDENTIAL_BODY_MAX_BYTES = 64 * 1024;
@@ -227,6 +235,8 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
     platformProviders,
     endpointPathFor,
     listSharedProviderEnvVars,
+    adminGroup,
+    afterCredentialCreated,
   } = deps;
   // #176 — the same compiled-in default as the agent DELETE/config PUT
   // (`AgentRouteDeps.lockWaitMs` in agents/routes.ts); production wires
@@ -308,8 +318,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
         return reply.code(400).send(parsed.body);
       }
       const fields = parsed.value;
+      let createdRow: AgentCredential | undefined;
       try {
-        return await withAgentLock(req.params.id, lockWaitMs, async () => {
+        const answer = await withAgentLock(req.params.id, lockWaitMs, async () => {
           // #176 — liveness only, NOT an auth re-run: the row can vanish
           // between the auth lookup above and this acquisition (the
           // distinction the agent DELETE's in-lock re-check draws,
@@ -536,11 +547,25 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             });
             // Always bumps (#85 § Design 4) — restartRequired becomes true.
             await bumpConfigVersion(req.params.id);
+            createdRow = row;
             return reply.code(201).send(row);
           } finally {
             release();
           }
         });
+        // #367 r2 — the lock is released before the hook (runtime.start takes
+        // it); a hook failure never changes the committed credential answer.
+        if (createdRow !== undefined && afterCredentialCreated !== undefined) {
+          await afterCredentialCreated(req.params.id, callerFromRequest(req, adminGroup)).catch(
+            (err) => {
+              req.log.warn(
+                { agentId: req.params.id, err },
+                'credential create: offering auto-start failed',
+              );
+            },
+          );
+        }
+        return answer;
       } catch (err) {
         if (err instanceof AgentLockWaitTimeoutError) {
           return reply.code(409).send(AGENT_BUSY);

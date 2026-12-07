@@ -18,7 +18,7 @@ task needs, don't guess.
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
 | [`docs/architecture/harness-image-contract.md`](docs/architecture/harness-image-contract.md) | What a harness image must guarantee the console and terminal bridge; read before changing `images/` or a harness pin |
-| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
+| [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer, ADR-017 the M25 offerings and delegated identity; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |
 | [`docs/project/spikes/`](docs/project/spikes/) | Unverified assumptions; do not build gated surfaces before the spike lands |
 | [`docs/README.md`](docs/README.md) | Documentation rules: lean context, admission-gated ADRs, recorded spikes |
@@ -36,8 +36,10 @@ task needs, don't guess.
    OpenShell providers and referenced by name afterwards (ADR-012).
 4. Nothing is exposed unauthenticated: every `/api/*` route except
    health, readiness (`/api/ready`, #182) and auth, and every `/term`
-   upgrade, requires the Keycloak session; backend to gateway uses the
-   service credential.
+   upgrade, requires the Keycloak session, or — on the reviewed
+   `BEARER_API_ROUTES` allow-list only — a delegated bearer token from an
+   allow-listed client (ADR-017; such a caller is never an administrator);
+   backend to gateway uses the service credential.
 5. One catalog entry per harness key, always digest-pinned
    (`<registry>/<repo>:<tag>@sha256:<digest>`); never bundle harnesses
    into one image. Two keys may share an image; the registry is an

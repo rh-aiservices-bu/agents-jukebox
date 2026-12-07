@@ -59,6 +59,105 @@
         }
       }
     },
+    "offerings": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "description": "Approved Record Store source repositories, the trusted discovery location and the bounded fetch settings (#365, M25). A caller can reference a document only in an approved repository at a full commit; the private-source token is a mounted-Secret PATH, never a value. M25 adds no console egress restriction.",
+      "properties": {
+        "sources": {
+          "type": "array",
+          "description": "OFFERING_SOURCES: https://github.com/<owner>/<repo> entries. `tokenPath` names a mounted file for a per-source token. Empty = every reference is refused `source_not_approved`.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "repository": {
+                "type": "string",
+                "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+                "description": "The canonical approved repository (owner/repo exactly; no .git, port, query or credentials). The backend rejects any other host at boot."
+              },
+              "tokenPath": {
+                "type": "string",
+                "pattern": "^/",
+                "description": "Absolute mounted-Secret file PATH for this source's token, or omit for the deployment-wide `sourceToken`."
+              }
+            },
+            "required": ["repository"]
+          }
+        },
+        "discovery": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "description": "OFFERING_DISCOVERY: the trusted discovery location (repository + repository-relative path). Empty repository and path render nothing.",
+          "properties": {
+            "repository": {
+              "type": "string",
+              "pattern": "^$|^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+              "description": "The catalogue's repository; empty = not configured."
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^$|^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$",
+              "description": "Repository-relative catalogue path; empty = not configured. The chart schema only checks the shape (Helm's RE2 has no lookahead); the backend refuses a path containing .. or a leading slash at boot."
+            }
+          }
+        },
+        "sourceToken": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "description": "The optional private-source token, mounted by name only (the console.auth.clientSecret pattern; invariant 3). Empty secretName = no mount and no token.",
+          "properties": {
+            "secretName": {
+              "type": "string",
+              "description": "Existing Secret in the release namespace; empty = no private-source token."
+            },
+            "secretKey": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Key inside that Secret holding the token; projected to one file at mountPath."
+            },
+            "mountPath": {
+              "type": "string",
+              "pattern": "^/",
+              "description": "Absolute mount directory for the projected token file."
+            }
+          }
+        },
+        "approvedRegistries": {
+          "type": "array",
+          "description": "OFFERING_APPROVED_REGISTRIES: the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (#366). Three states: a list is the allow-list (the chart ships the explicit shipped default); `null` or an omitted key renders no env and the backend applies its compiled default, that same shipped registry; an explicit `[]` is a deliberate lockdown that refuses every offering image. Add an operator mirror to the list.",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)*$"
+          },
+          "uniqueItems": true
+        },
+        "fetchTimeoutMs": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 120000,
+          "description": "OFFERING_FETCH_TIMEOUT_MS: the wall-clock bound of one source fetch (default 10000). The backend fails loud outside 1000-120000."
+        },
+        "maxDocumentBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 4194304,
+          "description": "OFFERING_MAX_DOCUMENT_BYTES: the size cap for a supplied or fetched definition (default 262144, hard ceiling 4 MiB). The backend fails loud outside 1024-4194304."
+        },
+        "cacheEntries": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "description": "OFFERING_CACHE_ENTRIES: the bounded pinned-document cache (default 64). The backend fails loud above 1024."
+        },
+        "cacheMaxBytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 67108864,
+          "description": "OFFERING_CACHE_MAX_BYTES: the total retained document bytes (default 8388608). A document larger than the budget is served but not cached; the coldest entries are evicted past either bound. The backend fails loud outside 65536-67108864."
+        }
+      }
+    },
     "maasProxy": {
       "type": "object",
       "additionalProperties": true,
@@ -112,6 +211,26 @@
         "resources": {
           "type": "object",
           "description": "The proxy container's resource requests/limits. Size it for `maxInflight x bodyLimitBytes` buffered bytes plus one upstream socket per slot."
+        }
+      }
+    },
+    "console": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "auth": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "properties": {
+            "delegatedAudience": {
+              "type": "string",
+              "description": "AUTH_DELEGATED_AUDIENCE (#364): the ONE audience a delegated bearer token must carry (e.g. agents-jukebox-api). Empty (with delegatedClients) = the bearer path is off. Must be set together with delegatedClients; the chart fails the render on a lone setting and the backend refuses to start."
+            },
+            "delegatedClients": {
+              "type": "string",
+              "description": "AUTH_DELEGATED_CLIENTS (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf (e.g. record-store-artie). Empty = off; must be set together with delegatedAudience."
+            }
+          }
         }
       }
     }

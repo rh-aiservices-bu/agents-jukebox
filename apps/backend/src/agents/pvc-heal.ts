@@ -14,6 +14,7 @@
 import type { Agent, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
 
+import { validateOfferingRuntime } from '../offerings/accept.js';
 import {
   AgentVolumeError,
   type AgentVolumes,
@@ -32,7 +33,12 @@ export type PvcHealOutcome =
       ok: false;
       status: 500 | 502 | 507;
       code: 'pvc_lookup_failed' | 'quota_exceeded' | 'provision_failed';
-    };
+    }
+  /** #366 — the agent's recorded offering release no longer validates (a
+   *  missing/invalid recorded runtime): the start route answers the
+   *  composer's sanitized `agent_runtime_failed`, never a catalog
+   *  substitution. The `cause` is logged, never sent. */
+  | { ok: false; status: 502; code: 'runtime_refused'; cause: unknown };
 
 export interface PvcHealDeps {
   volumes: Pick<AgentVolumes, 'getPvc' | 'provision'>;
@@ -57,10 +63,24 @@ export async function healAgentPvc(agent: Agent, deps: PvcHealDeps): Promise<Pvc
     return { ok: false, status: 500, code: 'pvc_lookup_failed' };
   }
   if (snapshot.exists) return { ok: true };
-  // Size derivation mirrors the create path: the per-harness catalog row's
-  // volume_size, falling back to AGENT_VOLUME_SIZE inside provision.
+  // Size derivation mirrors the create path. #366 — an offering agent's
+  // recorded release pins the size: a missing/invalid recorded runtime is
+  // refused HERE, before any PVC call, with the same sanitized typed body
+  // the composer's refusal uses, and NEVER falls back to the catalog row
+  // (that would silently substitute a different release). An agent created
+  // the old way keeps the per-harness catalog row's admin-validated
+  // volume_size, falling back to AGENT_VOLUME_SIZE inside provision
+  // (volumes.ts); the `enabled` flag is deliberately ignored — the runtime
+  // read for existing agents ignores it too.
   let size: string | undefined;
-  if (deps.getHarness !== undefined) {
+  if (agent.offering !== undefined) {
+    try {
+      validateOfferingRuntime(agent.offering.runtime);
+    } catch (err) {
+      return { ok: false, status: 502, code: 'runtime_refused', cause: err };
+    }
+    size = agent.offering.runtime.volumeSize;
+  } else if (deps.getHarness !== undefined) {
     size = (await deps.getHarness(agent.harness))?.volumeSize ?? undefined;
   }
   deps.log.warn(

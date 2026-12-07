@@ -130,7 +130,7 @@ operation toward the intent, and records the outcome with backoff.
    `finishClaim` re-locks the row and re-reads the intent
    in one transaction: only an unchanged intent takes the step's
    attempts/`last_error`/next due time. The intent is the desired state, the
-   generation, the attempt budget **and `intent_version`** (migration 027) —
+   generation, the attempt budget **and `intent_version`** (migration 028) —
    every intent upsert bumps the marker, which is what catches the
    same-state Start (desired already running, generation unchanged, attempts
    already 0) that the first three fields cannot see. A route write landing

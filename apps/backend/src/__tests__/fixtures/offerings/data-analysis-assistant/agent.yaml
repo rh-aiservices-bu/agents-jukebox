@@ -1,0 +1,110 @@
+apiVersion: record-store/v1alpha2
+kind: AgentOffering
+metadata:
+  id: ringo
+  name: Ringo
+  role: Data Analysis Assistant
+  maintainerTeam: workplace-ai
+release:
+  version: 1.1.1
+selection:
+  capabilities:
+    - Explore supplied CSV or JSON datasets
+    - Calculate summaries and investigate data quality
+    - Prepare reproducible analysis scripts and charts
+  goodFitExamples:
+    - Explain the month-to-month changes in this CSV.
+    - Find missing values and duplicate rows in this JSON export.
+  notSuitableFor:
+    - Access a production database using administrator credentials.
+    - Review a codebase or provide an investment recommendation.
+  clarifyingQuestions:
+    - Which file or authorized data source should I analyze?
+    - What question and definitions should guide the analysis?
+runtime:
+  harness: ompbox
+  image: quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:ringo-1.0.0@sha256:9b91f5a88ceaf01dd2626af31d7db901f3efb29061a4f47c7831b64bae435d1c
+  cpu: '2'
+  memory: 4Gi
+  volumeSize: 10Gi
+  interface:
+    primary: chat
+    supported:
+      - chat
+openshell:
+  policy:
+    version: 1
+    filesystem:
+      readOnly:
+        - /bin
+        - /usr
+        - /lib
+        - /proc
+        - /dev/urandom
+        - /etc
+        - /var/log
+      readWrite:
+        - /sandbox
+        - /tmp
+        - /dev/null
+        - /dev/pts
+    landlock:
+      compatibility: hard_requirement
+    networkPolicies: {}
+build:
+  containerfile: Containerfile
+  softwareManifest: software.lock.yaml
+contents:
+  instructions: instructions.md
+  skills:
+    - id: data-analysis
+      version: 1.2.0
+      source:
+        repository: https://github.com/example-org/agent-skills
+        revision: 7ca518781e26ba0f4a2b33d2a83ecc48b267dd66
+        directory: skills/data-analysis
+    - id: chart-design
+      version: 1.0.0
+      source:
+        repository: https://github.com/example-org/agent-skills
+        revision: 7ca518781e26ba0f4a2b33d2a83ecc48b267dd66
+        directory: skills/chart-design
+configuration:
+  inputSchema:
+    type: object
+    additionalProperties: false
+    properties:
+      question:
+        description: question
+        type: string
+        minLength: 1
+      dataLocation:
+        description: Path to an authorized dataset already present in /sandbox/home/data or an attached approved volume.
+        type: string
+        minLength: 1
+      output:
+        description: output
+        type: string
+        enum:
+          - summary
+          - charts
+          - analysis-script
+        default: summary
+    required:
+      - question
+      - dataLocation
+  connections:
+    - id: model
+      kind: model
+      source: organization
+      bindingRef: org-model-default
+      required: true
+      description: Organization-approved model connection.
+  defaults:
+    allowedHosts: []
+  allowAdditionalHostRequests: true
+behavior:
+  constraints:
+    - Do not overwrite original datasets; write derived outputs separately.
+    - Do not upload datasets to third-party services.
+    - Do not infer access to production systems or provide regulated financial advice.

@@ -1,4 +1,4 @@
--- 029: acceptance order for the session outbox (#375; ADR-016 § 3-4).
+-- 030: acceptance order for the session outbox (#375; ADR-016 § 3-4).
 --
 -- `created_at` is the transaction START (`DEFAULT now()`), so a prompt whose
 -- transaction began early can commit after one that began later. The channel

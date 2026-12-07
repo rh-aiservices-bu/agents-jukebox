@@ -19,8 +19,10 @@ upgrading or operating Keycloak itself remains out of scope for this
 repo (ADR-007, amended).
 
 Consumers: the console (authorization code + PKCE run by the backend,
-ADR-011) and the OpenShell gateway (OIDC mode,
-[ADR-007](adrs/ADR-007-oidc-source-keycloak.md)).
+ADR-011), the OpenShell gateway (OIDC mode,
+[ADR-007](adrs/ADR-007-oidc-source-keycloak.md)), and — when delegated
+bearer authentication is enabled — approved API clients acting for a
+signed-in user (#364).
 
 ## Realm `agents-jukebox`
 
@@ -65,14 +67,16 @@ an admin test login, `agents-jukebox-admins`.
 
 ## Clients
 
-Three clients, one per consumer plus the console's opt-in confidential
-twin:
+Five clients: the two console clients, the gateway, and the delegated-API
+pair (#364).
 
 | Client | Kind | Flows | Notes |
 | --- | --- | --- | --- |
 | `agents-jukebox-console` | public always; PKCE S256 | authorization code + PKCE (run by the console backend), device grant (CLI) | the console's client with the flag off/unset; audience mapper adds `agents-jukebox-gateway` to access tokens; groups mapper adds `groups` |
 | `agents-jukebox-console-web` | confidential (`client-secret`); PKCE S256 sent by the backend | authorization code only (run by the console backend) | the console's client with `CONSOLE_CLIENT_CONFIDENTIAL=true`; groups mapper adds `groups`; no service account, no direct grants, no device grant. Present in the realm on every install; unused with the flag off |
 | `agents-jukebox-gateway` | confidential, service account | `client_credentials` | resource-server client whose name is the gateway's `oidc.audience`; its OWN audience mapper is required (see below) |
+| `record-store-artie` | confidential, PKCE S256 | authorization code | the delegated test caller (#364, S20): token-exchange switch on, full-path groups mapper, the audience scope as an optional client scope |
+| `agents-jukebox-api` | confidential, every flow off | — | audience name only: the delegated access token's single `aud` |
 
 ### Console clients
 
@@ -265,6 +269,52 @@ from the client's Valid post logout redirect URIs makes Keycloak show
   credential (invariants 3/6: no secret value lives in this repo, the
   chart, or any env value).
 
+### Delegated API clients (#364, M25)
+
+A trusted service may call the console's delegated bearer routes on a
+signed-in user's behalf ([`api.md`](api.md#authentication); spike S20).
+The realm template carries the three objects and `install.sh realm`
+reconciles them:
+
+| Object | Kind | Configuration |
+|---|---|---|
+| `record-store-artie` | confidential client | standard flow + PKCE S256; client attribute `standard.token.exchange.enabled=true`; the same full-path `agents-jukebox-groups` mapper as the console; `agents-jukebox-api-audience` as an OPTIONAL client scope |
+| `agents-jukebox-api` | confidential client, audience name only | every flow off, no service account |
+| `agents-jukebox-api-audience` | client scope | `oidc-audience-mapper` adding `agents-jukebox-api` to access tokens; `include.in.token.scope=true` |
+
+The exchange is standard token exchange V2 (RFC 8693) — a DEFAULT feature
+on RHBK 26.4, no preview flag. The caller POSTs the user's access token as
+`subject_token` with `audience=agents-jukebox-api` and
+`scope=agents-jukebox-api-audience`, authenticating as its confidential
+client. The issued token carries `aud="agents-jukebox-api"` (a bare string
+for a single audience), `azp` = the caller, the user's `sub` and full-path
+`groups`, and the realm's `accessTokenLifespan` (900 s — the exchange does
+not shorten it). The audience mapper must live on the optional client
+scope, which the exchange requires by name: an audience mapper on the
+login client would put the Jukebox audience on every login token, the
+degraded fallback S20 §7 records and #364 refuses (the token's extra
+`account` audience fails the exact-audience check).
+
+`infra/dev-install/lib/keycloak.sh` reconciles the scope and its mappers by
+name (`_realm_reconcile_client_scope`,
+`_realm_reconcile_client_scope_mapper` — the client-scope twin of the
+client reconcile, S20 §8) **before** the clients, and then attaches each
+template client's `optionalClientScopes` through Keycloak's dedicated
+`PUT /clients/{id}/optional-client-scopes/{scopeId}` endpoint
+(`_realm_attach_optional_client_scopes`) — for a NEW client and an
+EXISTING one alike. A fresh client is POSTed with **no** scope name
+arrays: Keycloak 26.4 treats them as the complete set and would drop the
+realm's inherited `basic`/`roles` scopes; on update it ignores them. The
+attach is additive only — it never removes a scope the client already
+carries. Like the client mappers, a re-run never prunes an admin-added
+scope mapper.
+
+The console accepts such a token only with both
+`console.auth.delegatedAudience` and `console.auth.delegatedClients` set
+(`deployment.md` § Console login). The allow-list names the approved `azp`
+values; adding a client is a deliberate configuration change, and the route
+list is a reviewed code change ([`api.md`](api.md#authentication)).
+
 ## Issuer and JWKS
 
 Issuer = `https://<RHBK route host>/realms/agents-jukebox`
@@ -371,7 +421,8 @@ was enabled this way on 2026-10-20 (#52). Re-verified on chart 0.1.10
   the failed pod (`oc delete pod --force`) BEFORE `helm rollback` —
   the rollback does not take while the wedged pod holds the slot (S1
   §7).
-- **Checklist order**: realm, all three clients, mappers, both groups,
+- **Checklist order**: realm, the client scopes (before their clients),
+  all five clients, mappers, both groups,
   device-grant attribute, verify an `openshell` CLI login against this
   realm (both flows if used, since PKCE enforcement is unverified for
   either — § Console clients) before setting the console client's PKCE
@@ -379,7 +430,8 @@ was enabled this way on 2026-10-20 (#52). Re-verified on chart 0.1.10
   redirect/post-logout URIs, the `agents-jukebox-oidc` Secret in the
   namespace — then the enable (the enable is the last step). Or run
   `infra/dev-install/install.sh realm` (#118), which reconciles the
-  realm, all three clients, their mappers and both groups in one step
+  realm, the client scopes, all five clients, their mappers and both
+  groups in one step
   instead of walking the UI — the PKCE Code Challenge Method setting
   above is not part of that reconcile and still needs the UI step.
 - The revert path (disable OIDC, export the previous values, delete

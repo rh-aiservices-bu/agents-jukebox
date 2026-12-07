@@ -1,5 +1,3 @@
-import { Writable } from 'node:stream';
-
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 
@@ -7,25 +5,7 @@ import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import { registerAuth } from '../auth/index.js';
 import { buildLoggerOptions, resolveLogLevel } from '../logging.js';
 import { TEST_ADMIN, TEST_USER, testAuthDeps, withSession } from './helpers/auth.js';
-
-function captureStream(): { stream: Writable; lines: () => unknown[] } {
-  const chunks: string[] = [];
-  const stream = new Writable({
-    write(chunk, _enc, cb) {
-      chunks.push(chunk.toString('utf8'));
-      cb();
-    },
-  });
-  return {
-    stream,
-    lines: () =>
-      chunks
-        .join('')
-        .split('\n')
-        .filter((l) => l.trim().length > 0)
-        .map((l) => JSON.parse(l)),
-  };
-}
+import { captureStream } from './helpers/log-capture.js';
 
 describe('resolveLogLevel', () => {
   it('defaults to info', () => {

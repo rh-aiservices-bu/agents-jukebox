@@ -1,4 +1,4 @@
--- 028: idle stop (#374, M26 26.3; ADR-015/018 amendments). The three admin
+-- 029: idle stop (#374, M26 26.3; ADR-015/018 amendments). The three admin
 -- periods/cap live with the quotas singleton (014 precedent); the per-agent
 -- owner switch and the offering record are additive `agents` columns; the
 -- warning deadline is additive on `agent_runtime` (#372 reserved

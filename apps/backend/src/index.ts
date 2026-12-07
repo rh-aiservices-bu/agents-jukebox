@@ -54,10 +54,20 @@ import {
   createPool,
   getAgent,
   getAgentStatus,
+  getProvisionRequest,
+  holdsProvisionAttempt,
+  insertProvisionRequestIfAbsent,
   loadDatabaseConfig,
+  markProvisionRequestFailed,
+  recordIntendedProvisionAgent,
+  recordProvisionAgent,
+  rollbackProvisionClaim,
   runMigrations,
   seedHarnessCatalog,
   seedQuotasFromEnv,
+  takeOverFailedProvisionRequest,
+  takeOverStaleProvisionRequest,
+  touchProvisionRequest,
   upsertManifest,
   upsertReported,
   upsertSession,
@@ -66,6 +76,8 @@ import {
 import { createGatewayClient } from './gateway/client.js';
 import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
+import { createOfferings } from './offerings/index.js';
+import { DEFAULT_OFFERINGS_CONFIG } from './offerings/types.js';
 import {
   ceilingStateFromRow,
   createNetworkCeilingProvider,
@@ -105,6 +117,35 @@ async function run(): Promise<void> {
   const shutdownConfig = loadShutdownConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
+  // #367 — offering provisioning: one resolver (with the configured approved
+  // sources) and the idempotency ledger the from-offering route binds.
+  const offerings = createOfferings(config.offerings ?? DEFAULT_OFFERINGS_CONFIG);
+  const provisionRequests = {
+    get: (ownerSub: string, idempotencyKey: string) =>
+      getProvisionRequest(db, ownerSub, idempotencyKey),
+    insert: (ownerSub: string, idempotencyKey: string, requestHash: string, holder: string) =>
+      insertProvisionRequestIfAbsent(db, { ownerSub, idempotencyKey, requestHash, holder }),
+    recordAgent: (ownerSub: string, idempotencyKey: string, agentId: string, holder: string) =>
+      recordProvisionAgent(db, ownerSub, idempotencyKey, agentId, holder),
+    markFailed: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      markProvisionRequestFailed(db, ownerSub, idempotencyKey, holder),
+    takeOverFailed: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      takeOverFailedProvisionRequest(db, ownerSub, idempotencyKey, holder),
+    touch: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      touchProvisionRequest(db, ownerSub, idempotencyKey, holder),
+    takeOverStale: (ownerSub: string, idempotencyKey: string, staleBefore: Date, holder: string) =>
+      takeOverStaleProvisionRequest(db, ownerSub, idempotencyKey, staleBefore, holder),
+    rollbackClaim: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      rollbackProvisionClaim(db, ownerSub, idempotencyKey, holder),
+    holdsAttempt: (ownerSub: string, idempotencyKey: string, holder: string) =>
+      holdsProvisionAttempt(db, ownerSub, idempotencyKey, holder),
+    recordIntendedAgent: (
+      ownerSub: string,
+      idempotencyKey: string,
+      agentId: string,
+      holder: string,
+    ) => recordIntendedProvisionAgent(db, ownerSub, idempotencyKey, agentId, holder),
+  };
   await verifyConnection(db, dbConfig.target);
   // #181 round-1 review — migrations run on a dedicated pool with the
   // statement_timeout exemption (options GUC, no client query timer): the
@@ -239,6 +280,10 @@ async function run(): Promise<void> {
     warn: (message) => runtimeWarn(message),
     // #113 — the same instance `createApp` hands to the proxy.
     appExposure,
+    // #366 — the offering image registry allow-list (platform setting).
+    ...(config.offerings !== undefined
+      ? { approvedRegistries: config.offerings.approvedRegistries }
+      : {}),
     // #353 — the channel credential: same bound key store the endpoint
     // verifies against; the public origin is the provider's endpoint host.
     // #354 — the permission timeout rides `JUKEBOX_PERMISSION_TIMEOUT_S`
@@ -342,6 +387,8 @@ async function run(): Promise<void> {
       // #92 — the shared registries: the create lookup + the three user
       // routes + the composer sites.
       sharedRegistry: sharedRegistryStore,
+      // #367 — from-offering provisioning and the setup status.
+      provisioning: { offerings, requests: provisionRequests },
       // #201 (review r1) — the SAME hoisted instance the presence
       // collector's statusMap reads (one labelSelector sweep, no
       // duplicated literal, no double instantiation).
