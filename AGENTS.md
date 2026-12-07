@@ -17,6 +17,7 @@ task needs, don't guess.
 | [`docs/project/plans/phase-5.md`](docs/project/plans/phase-5.md) | Phase 5 plan, M22–M33 — revised with the owner on 2026-12-03 (decisions recorded), mirrored to GitHub (milestones and issues); pipelines agreed per milestone |
 | [`docs/project/lessons.md`](docs/project/lessons.md) | Verified facts about the gateway, the cluster and the images — rely on them, don't re-discover them |
 | [`docs/architecture/overview.md`](docs/architecture/overview.md) | How the target system works: topology, agent model, modules |
+| [`docs/architecture/provisioning-guide.md`](docs/architecture/provisioning-guide.md) | Building a client for `POST /api/agents/from-offering`: the request in both forms, the idempotency key, the setup status, the delegated identity, the reference client |
 | [`docs/architecture/harness-image-contract.md`](docs/architecture/harness-image-contract.md) | What a harness image must guarantee the console and terminal bridge; read before changing `images/` or a harness pin |
 | [`docs/architecture/adrs/`](docs/architecture/adrs/) | Why it is this way; ADR-010 to ADR-014 are the Phase 3 decisions, ADR-015 the M17 audit trail, ADR-016 the M23 session layer, ADR-017 the M25 offerings and delegated identity; earlier ones carry superseded/amended notices — do not weaken them without a written counter-argument |
 | [`infra/dev-install/README.md`](infra/dev-install/README.md) | Installing or rebuilding a dev environment; the only path for platform profiles, templates and the realm (ADR-014) |

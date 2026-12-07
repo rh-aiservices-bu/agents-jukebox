@@ -27,11 +27,13 @@ import {
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
+  type FromOfferingRequest,
   type KeptVolumeListResponse,
   keptVolumePath,
   keptVolumesPath,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
+  type ProvisionAgentResponse,
   type PutPolicyOverrideResponse,
   type QuotasSettings,
   type QuotasUsage,
@@ -83,6 +85,15 @@ export function createAgent(req: CreateAgentRequest): Promise<AgentDetail> {
 // agent detail (the connection declarations).
 export function getAgentSetup(id: string): Promise<AgentSetupResponse> {
   return apiJson<AgentSetupResponse>(`/api/agents/${encodeURIComponent(id)}/setup`);
+}
+
+// #370 — provision from an offering document (YAML/JSON text). The
+// idempotency key is generated once per confirmed creation in the modal and
+// reused on a retry; a 422 carries the refused rule names on
+// `ApiError.requirements`. A replay of the same key answers 200 with the same
+// agent, which the modal treats as success.
+export function createAgentFromOffering(req: FromOfferingRequest): Promise<ProvisionAgentResponse> {
+  return apiJson<ProvisionAgentResponse>('/api/agents/from-offering', jsonRequest('POST', req));
 }
 
 export function updateAgent(id: string, req: UpdateAgentRequest): Promise<AgentDetail> {

@@ -269,7 +269,10 @@ storage `ResourceQuota` is full; the agent row is rolled back — #139);
 
 Who: any session or a delegated bearer client (the route is on the bearer
 allow-list; the owner is the token's `sub`). Creates an agent from a
-Record Store v0.2 offering — the document is the base form:
+Record Store v0.2 offering — the document is the base form. A client's
+integration guide — both request forms, the idempotency key, the setup
+status, the delegated token exchange and the reference client — is
+[`provisioning-guide.md`](provisioning-guide.md).
 
 ```json
 {

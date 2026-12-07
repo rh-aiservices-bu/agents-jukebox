@@ -171,3 +171,13 @@ write and before the `config_version` bump, so a failed bump still audits
 before the unchanged 500.
 Names, ids, counts and outcomes only (invariant 3); the vocabulary and the
 coverage totals do not move.
+
+## Amendment (2026-12-06, M33)
+
+No new audited route. The offering surface's rows are unchanged
+(`agent.provision` on create; `credential.create`/`.delete` when the setup
+page saves or removes a credential). Skill installation and first-task
+delivery write **no audit line**: they are channel traffic and session
+events, and ADR-017 § 6–§ 7 keeps their content out of every log and
+row outside the session tables (invariant 9). The coverage test's totals
+do not move.

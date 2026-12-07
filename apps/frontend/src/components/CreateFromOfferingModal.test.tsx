@@ -1,0 +1,187 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../lib/api';
+import { stubApi } from '../test/api';
+import { CreateFromOfferingModal } from './CreateFromOfferingModal';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const OFFERING = {
+  apiVersion: 'record-store/v1alpha2',
+  kind: 'AgentOffering',
+  metadata: {
+    id: 'paul',
+    name: 'Paul',
+    role: 'Coding Assistant',
+    maintainerTeam: 'developer-productivity',
+  },
+  release: { version: '1.3.1' },
+  runtime: {
+    harness: 'ocbox',
+    image:
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:paul-1.2.0@sha256:829a1b32378aa16d10808e562f49316964db5ddf8ab00efca7e4ae76f084d88f',
+    interface: { primary: 'chat', supported: ['chat', 'terminal'] },
+  },
+  configuration: {
+    connections: [
+      { id: 'model', kind: 'model', source: 'organization', required: true },
+      { id: 'github', kind: 'tool', source: 'user', required: false },
+    ],
+    defaults: { allowedHosts: ['api.github.com'] },
+  },
+};
+
+const AGENT = {
+  agent: { id: 'a1', name: 'paul-copy', offering: { id: 'paul', version: '1.3.1' } },
+  setup: { ready: false, missing: [] },
+};
+
+function chooseFile(text: string, name: string, size?: number): void {
+  const file = new File([text], name, {
+    type: name.endsWith('.json') ? 'application/json' : 'text/yaml',
+  });
+  if (size !== undefined) {
+    Object.defineProperty(file, 'size', { value: size });
+  }
+  const input = document.getElementById('create-from-offering-file');
+  if (input === null) {
+    throw new Error('expected the offering file input');
+  }
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+  fireEvent.change(input);
+}
+
+function fillName(value: string): void {
+  const input = document.getElementById('create-from-offering-name');
+  if (input === null) {
+    throw new Error('expected the name input');
+  }
+  fireEvent.change(input, { target: { value } });
+}
+
+describe('CreateFromOfferingModal', () => {
+  it('summarises a JSON offering and shows only the name and size for YAML', async () => {
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    chooseFile(JSON.stringify(OFFERING), 'paul.json');
+    expect(await screen.findByText('paul')).toBeInTheDocument();
+    expect(screen.getByText('Paul')).toBeInTheDocument();
+    expect(screen.getByText('1.3.1')).toBeInTheDocument();
+    expect(screen.getByText('ocbox')).toBeInTheDocument();
+    expect(screen.getByText('quay.io')).toBeInTheDocument();
+    expect(screen.getByText('chat (chat, terminal)')).toBeInTheDocument();
+    expect(screen.getByText('model (model, organization)')).toBeInTheDocument();
+    expect(screen.queryByText(/github \(tool/)).not.toBeInTheDocument();
+    expect(screen.getByText('api.github.com')).toBeInTheDocument();
+
+    chooseFile('apiVersion: record-store/v1alpha2\nkind: AgentOffering\n', 'paul.yaml');
+    // YAML is not parsed locally (Q3): the file name and size stay, the
+    // summary disappears.
+    expect(await screen.findByText(/paul\.yaml/)).toBeInTheDocument();
+    expect(screen.queryByText('Required connections')).not.toBeInTheDocument();
+  });
+
+  it('refuses an oversized file before any request', async () => {
+    const mock = stubApi({ 'POST /api/agents/from-offering': { status: 201, body: AGENT } });
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    chooseFile('{}', 'huge.json', 300 * 1024);
+    expect(await screen.findByText(/the limit is/)).toBeInTheDocument();
+    fillName('paul-copy');
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('creates with the document form and calls onCreated', async () => {
+    const mock = stubApi({ 'POST /api/agents/from-offering': { status: 201, body: AGENT } });
+    const onCreated = vi.fn();
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={onCreated} />);
+    chooseFile(JSON.stringify(OFFERING), 'paul.json');
+    await screen.findByText('Paul');
+    fillName('paul-copy');
+    fireEvent.change(screen.getByLabelText('First task'), {
+      target: { value: 'Review the repository.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(AGENT.agent));
+    const post = mock.mock.calls.find(([, init]) => init?.method === 'POST');
+    const body = JSON.parse(String(post?.[1]?.body)) as {
+      offering: { document: string };
+      name: string;
+      firstTask?: string;
+      idempotencyKey: string;
+    };
+    expect(body.name).toBe('paul-copy');
+    expect(body.offering.document).toBe(JSON.stringify(OFFERING));
+    expect(body.firstTask).toBe('Review the repository.');
+    expect(body.idempotencyKey).toMatch(/^[A-Za-z0-9._~-]{8,128}$/);
+  });
+
+  it('renders every 422 rule name', async () => {
+    stubApi({
+      'POST /api/agents/from-offering': {
+        status: 422,
+        body: {
+          error: { code: 'offering_unsupported', message: 'the offering cannot be served' },
+          requirements: ['runtime.harness', 'runtime.image'],
+        },
+      },
+    });
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    chooseFile(JSON.stringify(OFFERING), 'paul.json');
+    await screen.findByText('Paul');
+    fillName('paul-copy');
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText('the offering cannot be served')).toBeInTheDocument();
+    expect(screen.getByText('runtime.harness')).toBeInTheDocument();
+    expect(screen.getByText('runtime.image')).toBeInTheDocument();
+  });
+
+  it('reuses the same idempotency key on a retry after a network error', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        bodies.push(String(init?.body));
+        if (bodies.length === 1) {
+          throw new TypeError('connection reset');
+        }
+        return {
+          ok: true,
+          status: 201,
+          json: async () => AGENT,
+        };
+      }),
+    );
+    const onCreated = vi.fn();
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={onCreated} />);
+    chooseFile(JSON.stringify(OFFERING), 'paul.json');
+    await screen.findByText('Paul');
+    fillName('paul-copy');
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText('The server could not be reached.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(bodies).toHaveLength(2);
+    const keys = bodies.map((body) => {
+      const parsed = JSON.parse(body) as { idempotencyKey?: unknown };
+      return typeof parsed.idempotencyKey === 'string' ? parsed.idempotencyKey : undefined;
+    });
+    expect(keys[0]).toBeDefined();
+    expect(keys[0]).toBe(keys[1]);
+  });
+
+  it('does not send a create without a name or a file', () => {
+    const mock = stubApi({ 'POST /api/agents/from-offering': { status: 201, body: AGENT } });
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(screen.getByText('Choose an offering file.')).toBeInTheDocument();
+    expect(screen.getByText('Enter a name.')).toBeInTheDocument();
+    expect(mock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('keeps ApiError.requirements empty for a plain error', () => {
+    const error = new ApiError(400, 'invalid_name', 'bad name');
+    expect(error.requirements).toEqual([]);
+  });
+});

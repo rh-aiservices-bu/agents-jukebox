@@ -26,6 +26,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   or "Finish later" for a stopped agent. Saving the last required credential
   still auto-starts the agent, and a visit from a link survives the OAuth
   round trip (the remembered internal path is restored at `/`).
+- feat(m33): a reference offering client, a console create-from-file action
+  and a provisioning guide (#370, M33) — `scripts/offering-client/create.mjs`
+  sends an offering document (YAML or JSON, capped locally at the console's
+  default 256 KiB) with a name and an idempotency key, prints the agent id,
+  its offering identity and the setup list, reads the setup status with
+  `--status`, and exits non-zero with the server's error code; it takes the
+  delegated token from an environment variable or a file and never prints,
+  writes or logs it. The clients page gains "Create from file": pick a YAML or
+  JSON offering, see a JSON-only summary (id, name, version, harness, image
+  registry, interfaces, required connections, network openings; YAML shows the
+  name and size and leaves the detail to the server), name the agent,
+  optionally give a first task and create it. The idempotency key is generated
+  once per open and reused on a retry, a 422 lists every refused rule name,
+  and success opens the new agent. `docs/architecture/provisioning-guide.md`
+  documents both request forms, the rules and their error codes, the
+  idempotency key, the setup status and auto-start, the delegated identity
+  (the S20 exchange; the owner is the token's `sub`; never an administrator)
+  and what a client must never do.
 - feat(m33): deliver offering skills before the harness starts (#368, M33) —
   an agent that records `skill_revisions` now has every pinned skill
   directory installed before its first prompt is released. The console

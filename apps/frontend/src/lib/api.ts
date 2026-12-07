@@ -15,12 +15,17 @@ export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
 export class ApiError extends Error {
   readonly status: number; // 0 for a network failure
   readonly code: string; // API error.code, or 'network_error' / `http_${status}`
+  // #370 — the 422 refusals (`offering_unsupported`, `binding_unresolved`)
+  // carry a top-level `requirements` array naming the rule that failed; the
+  // from-offering modal renders those names. Other errors carry none.
+  readonly requirements: readonly string[];
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, requirements: readonly string[] = []) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.requirements = requirements;
   }
 }
 
@@ -29,7 +34,10 @@ export class ApiError extends Error {
 // per-status message.
 async function toApiError(res: Response): Promise<ApiError> {
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string } | string };
+    const body = (await res.json()) as {
+      error?: { code?: string; message?: string } | string;
+      requirements?: unknown;
+    };
     const error =
       body.error !== undefined && typeof body.error === 'object' && body.error !== null
         ? body.error
@@ -39,7 +47,10 @@ async function toApiError(res: Response): Promise<ApiError> {
       typeof error.code === 'string' &&
       typeof error.message === 'string'
     ) {
-      return new ApiError(res.status, error.code, error.message);
+      const requirements = Array.isArray(body.requirements)
+        ? body.requirements.filter((rule): rule is string => typeof rule === 'string')
+        : [];
+      return new ApiError(res.status, error.code, error.message, requirements);
     }
   } catch {
     // non-JSON or missing body — fall through to the fixed message

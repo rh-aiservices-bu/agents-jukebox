@@ -10,6 +10,7 @@ harmful — prune it.
 | Harness image contract | What must any harness image provide, and how is it checked? | [`architecture/harness-image-contract.md`](architecture/harness-image-contract.md) |
 | Target architecture (north star) | Where is the system going? | [`architecture/target-architecture.md`](architecture/target-architecture.md) — proposed direction, not shipped behaviour |
 | Console API | Which agent routes exist, who may call them, what they answer? | [`architecture/api.md`](architecture/api.md) |
+| Provisioning guide | How does a client create an agent from an offering document? | [`architecture/provisioning-guide.md`](architecture/provisioning-guide.md) |
 | Decision records | Why is it this way? | [`architecture/adrs/`](architecture/adrs/) |
 | Roadmap | What are we building, in what order? | [`project/overall-plan.md`](project/overall-plan.md) |
 | Detailed phase plan | What exactly does the current phase build, in what order? | [`project/plans/phase-<N>.md`](project/plans/phase-3.md) — one per phase, created after the previous phase finishes, revised with the user before execution, then mirrored as GitHub milestones and issues; Phase 4 is the section in [`project/overall-plan.md`](project/overall-plan.md) (there is no `phase-4.md`); Phase 5 is [`project/plans/phase-5.md`](project/plans/phase-5.md), proposed and not yet mirrored |

@@ -174,3 +174,19 @@ in `docs/project/plans/phase-5.md` § Decisions.
 - **Protocol downgrade.** The hello version check refuses an old host by
   name; there is no negotiated downgrade, and the console must keep a minimum
   version per release.
+
+## Amendment (2026-12-06, M33 — the command set and the skill gate)
+
+The channel's console-originated command set is fixed to **`prompt`** and
+**`session_new`**; anything else is refused by name. With offering skills
+present, `canExecute` is false from hello until every recorded skill
+confirms for the current generation, so `prompt`/`session_new` queue in
+the outbox (202, undelivered) and flush only after confirmation. Install
+traffic — `install_skills`, its chunk frames and the `skill_installed`
+ACKs (`<uuid>:<sequence>`) — is channel-internal: it never enters the
+session outbox, never becomes an event and never reaches a sandbox log.
+Channel protocol version 2 adds the install frames; a v1 host is refused
+at hello with `skill_install_unsupported` for a skills agent and still
+accepted for a no-skill agent. The first task is delivered as an ordinary
+`prompt` after the same confirmation (ADR-017 § 7), never as a new
+command.
