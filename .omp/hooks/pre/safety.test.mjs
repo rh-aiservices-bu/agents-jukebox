@@ -113,6 +113,12 @@ test('the pilot seat may deploy and delete only its gate agents in the developme
       'helm upgrade a c -n aj-dev && helm upgrade b c -n aj-stable',
       // a trailing namespace flag wins at the CLI; it must fail the check
       'kubectl -n aj-dev delete sandbox gate-374-a --namespace=prod',
+      // another cluster or kubeconfig may carry the same namespace name
+      'kubectl --context prod -n aj-dev delete sandbox gate-374-a',
+      'kubectl --context=prod -n aj-dev delete sandbox gate-374-a',
+      'kubectl --kubeconfig /tmp/other -n aj-dev delete sandbox gate-374-a',
+      'KUBECONFIG=/tmp/other kubectl -n aj-dev delete sandbox gate-374-a',
+      'KUBECONFIG=/tmp/other helm upgrade agents-jukebox chart -n aj-dev',
     ])
       assert.ok(commandDenial(command), command);
     // Outside the pilot seat the rules are unchanged, `oc` included.

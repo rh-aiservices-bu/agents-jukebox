@@ -351,7 +351,8 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   delete, `helm uninstall`, and agent-run `helm upgrade`/`helm rollback`;
   the pilot seat's exception (§ Coding orchestra) is evaluated per simple
   command, so a compound command cannot mix an allowed and a denied
-  mutation. It rejects
+  mutation, and a redirected cluster or kubeconfig (`--context`,
+  `--kubeconfig`, `KUBECONFIG=`) revokes it. It rejects
   direct `edit`/`write` targets under `.git/`, `.env*`, and
   `package-lock.json`. It applies in repo worktrees when native project
   hooks load. It is a tool-call gate, **not a filesystem sandbox**:

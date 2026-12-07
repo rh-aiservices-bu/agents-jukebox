@@ -77,6 +77,13 @@ function namespaceValues(segment) {
 }
 
 function devOnly(segment) {
+  // The namespace name alone proves nothing if the command can point at a
+  // different cluster or kubeconfig: `--context prod`/`--kubeconfig other`
+  // can carry the same namespace name on another cluster, and a KUBECONFIG
+  // assignment switches the whole process. A redirected target is never the
+  // development namespace, so the exception does not apply (fail closed).
+  if (/(?:^|\s)--context(?:=|\s)|(?:^|\s)--kubeconfig(?:=|\s)|(?:^|\s)KUBECONFIG=/i.test(segment))
+    return false;
   const values = namespaceValues(segment);
   return values.length > 0 && values.every((value) => value === devNamespace());
 }

@@ -8,13 +8,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-### Fixed
-
-- fix(ci): the backend database integration suites run serially (#487) —
-  they share one CI postgres and the migration advisory lock plus the
-  schema-wide `information_schema` counts race under parallel test files,
-  failing unrelated tests at random. Unit files still run in parallel.
-
 ### Added
 
 - feat(orchestra): distributed mode for the milestone skills and rules
@@ -29,7 +22,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `milestone/*` and deploys to the development namespace). The tool guard
   gains the pilot-seat exception (dev namespace only, gate-prefixed
   agents only, evaluated per simple command, with `oc` treated like
-  `kubectl`).
+  `kubectl`, and revoked by a `--context`/`--kubeconfig` redirection).
 
 - feat(volumes): agent home volumes on single-attach storage (#401, M29
   29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /
@@ -76,6 +69,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   what is shared and what each instance owns.
 
 ### Fixed
+
+- fix(ci): the backend database integration suites run serially (#487) —
+  they share one CI postgres and the migration advisory lock plus the
+  schema-wide `information_schema` counts race under parallel test files,
+  failing unrelated tests at random. Unit files still run in parallel.
 
 - fix(sessions): close the claimed-stop/wake interleavings (#462, M26) — a
   durable `agent_runtime.stop_intent` token is written under the agents row
