@@ -294,6 +294,65 @@ describeWithDatabase('idle store (integration, #374)', () => {
     }
   });
 
+  it('pairs a turn end with the incarnation that started the turn (#374 fix r6)', async () => {
+    const { s, pool } = await setup();
+    try {
+      const agentId = await makeAgent(pool, 'incarnations');
+      await arrange(pool, agentId, {
+        runningSince: new Date(Date.now() - 600_000),
+        status: { sessionState: 'working' },
+      });
+      const sessionId = randomUUID();
+      await pool.query('INSERT INTO sessions (id, agent_id, created_by) VALUES ($1, $2, $3)', [
+        sessionId,
+        agentId,
+        'alice',
+      ]);
+      const store = bindIdleStore(pool);
+      let seq = 0;
+      const lifecycle = async (payload: Record<string, unknown>): Promise<void> => {
+        seq += 1;
+        await pool.query(
+          `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
+           VALUES ($1, $2, $3, 'lifecycle', $4::jsonb, now())`,
+          [sessionId, seq, `h${seq}`, JSON.stringify(payload)],
+        );
+        await pool.query('UPDATE sessions SET next_seq = $2 WHERE id = $1', [sessionId, seq + 1]);
+      };
+      const active = async (): Promise<boolean | undefined> =>
+        (await store.listIdleCandidates(8)).find((candidate) => candidate.agentId === agentId)
+          ?.hasActiveTurn;
+
+      // The dead incarnation's turn and the boot end that closes it: idle.
+      await lifecycle({ state: 'turn_started', hostId: 'inc-a' });
+      await lifecycle({ state: 'turn_ended', reason: 'host_restart', hostId: 'inc-a' });
+      expect(await active()).toBe(false);
+
+      // The live incarnation's turn blocks.
+      await lifecycle({ state: 'turn_started', hostId: 'inc-b' });
+      expect(await active()).toBe(true);
+
+      // The exact wire inversion: the old boot end is replayed after the new
+      // start. It names the dead incarnation, so it cannot close a live turn.
+      await lifecycle({ state: 'turn_ended', reason: 'host_restart', hostId: 'inc-a' });
+      expect(await active()).toBe(true);
+
+      // The turn's own end (same incarnation) closes it; the stale end above
+      // stays behind it in seq order and changes nothing.
+      await lifecycle({ state: 'turn_ended', reason: 'end_turn', hostId: 'inc-b' });
+      expect(await active()).toBe(false);
+
+      // A session-level `ended` is also a turn terminal (a host predating the
+      // stamp leaves no turn end after its last start).
+      await lifecycle({ state: 'turn_started', hostId: 'inc-c' });
+      expect(await active()).toBe(true);
+      await lifecycle({ state: 'ended', harnessSessionId: 'ses_ended' });
+      expect(await active()).toBe(false);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('setDeadline is idempotent and clears', async () => {
     const { s, pool } = await setup();
     try {

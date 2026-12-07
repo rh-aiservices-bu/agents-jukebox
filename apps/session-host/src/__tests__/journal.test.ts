@@ -85,6 +85,30 @@ describe('journal (#352)', () => {
     expect(first.hostEventId).not.toBe(second.hostEventId);
   });
 
+  it('keeps a turn-ownership record through the ack that trims its event (#374 fix r6)', () => {
+    const dir = tempDir();
+    const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot-a' });
+    journal.appendTurn('s1', 'boot-a', true);
+    const start = journal.appendEvent(draft('s1', journal.nextHostEventId()));
+    journal.appendTurn('s1', 'boot-a', false);
+    journal.appendTurn('s1', 'boot-a', true);
+
+    // The console ACKs the persisted start: its event line goes, the record
+    // stays, and the bytes it occupies never count against the event cap.
+    journal.acknowledge('s1', 1, start.hostEventId);
+    expect(journal.pendingEvents('s1')).toEqual([]);
+    expect(journal.pendingBytes()).toBe(0);
+
+    // A restart parses the records; the latest per session is the evidence.
+    const reopened = Journal.open({ dir, agentId: 'a1', bootId: 'boot-b' });
+    expect(reopened.incarnationId).toBe('boot-b');
+    expect(reopened.latestTurns().get('s1')).toEqual({ hostId: 'boot-a', open: true });
+
+    reopened.revoke('s1');
+    expect(reopened.latestTurns().has('s1')).toBe(false);
+    expect(Journal.open({ dir, agentId: 'a1' }).latestTurns().size).toBe(0);
+  });
+
   it('is a no-op for an ack whose hostEventId is no longer in the journal', () => {
     const dir = tempDir();
     const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot' });

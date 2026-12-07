@@ -46,16 +46,18 @@ export const IDLE_WARNING_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
 /** #374 fix r4 — the stale status-word grace: a session-tier `working` /
  *  `blocked` word with NO live turn marker counts as a turn in progress only
- *  while it is this fresh. A live turn is lifecycle evidence (`turn_started`
- *  as the last lifecycle event in this run, no `turn_ended`), which NEVER
- *  ages: a long turn must never be stopped regardless of its prompt-delivery
- *  ACKs (acceptance: a five-minute turn under a two-minute policy). The host
- *  ends turns at the source: `turn_ended` on a recoverable prompt failure
- *  (fix r3) and, at boot, `turn_ended` reason `host_restart` for every turn
- *  the previous incarnation left in the journal (fix r5). Past the grace a
- *  status word left with no marker is stale and the idle clock starts at its
- *  stamp. Two sweeps keep the window at least one full cadence wide, like
- *  the prompt and warning graces. */
+ *  while it is this fresh. A live turn is lifecycle evidence (an open
+ *  `turn_started` in this run — the newest start, not closed by a
+ *  `turn_ended` of the same host incarnation), which NEVER ages: a long turn
+ *  must never be stopped regardless of its prompt-delivery ACKs (acceptance:
+ *  a five-minute turn under a two-minute policy). The host ends turns at the
+ *  source: `turn_ended` on a recoverable prompt failure (fix r3), when the
+ *  harness exits mid-turn, and, at boot, `turn_ended` reason `host_restart`
+ *  for every turn another incarnation left open, stamped with that
+ *  incarnation's id (fix r5/r6). Past the grace a status word left with no
+ *  marker is stale and the idle clock starts at its stamp. Two sweeps keep
+ *  the window at least one full cadence wide, like the prompt and warning
+ *  graces. */
 export const IDLE_STALE_WORD_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
 export interface IdleEvidence {
@@ -66,8 +68,9 @@ export interface IdleEvidence {
   /** #374 fix r2 — the last observed -> running transition; the chat
    *  baseline when the session tier is empty/cleared. */
   runningSince: Date | null;
-  /** #374 fix r2/r4 — any session of the agent has a live turn: the last
-   *  lifecycle event in this run is `turn_started`. Never aged. */
+  /** #374 fix r4/r6 — any session of the agent has a live turn: the newest
+   *  `turn_started` in this run is not closed by a later `turn_ended` of the
+   *  same host incarnation. Never aged. */
   hasActiveTurn: boolean;
   terminalAttached: boolean;
   pendingPermission: boolean;

@@ -368,24 +368,50 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       -- previous run whose host died mid-turn (session events
                       -- persist across stops).
                       -- fix r4: the marker never ages. A turn_started with no
-                      -- turn_ended in this run blocks however old it is — a
-                      -- long turn is never stopped. The host ends turns at
-                      -- the source: turn_ended on a recoverable prompt
-                      -- failure (fix r3) and, at boot, turn_ended reason
-                      -- host_restart for a turn the previous incarnation left
-                      -- in its journal (fix r5).
+                      -- closing turn_ended in this run blocks however old it
+                      -- is — a long turn is never stopped. The host ends
+                      -- turns at the source: turn_ended on a recoverable
+                      -- prompt failure (fix r3), when the harness exits
+                      -- mid-turn, and, at boot, turn_ended reason
+                      -- host_restart for a turn another incarnation left open
+                      -- (fix r5/r6).
+                      -- fix r6: a turn belongs to the incarnation that
+                      -- started it. The newest turn_started is open unless a
+                      -- later turn_ended carries the same hostId (the boot
+                      -- end repeats the dead incarnation's id), so a delayed
+                      -- replay of a stale end cannot close a newer live turn
+                      -- whatever order the rows arrive in. A start without
+                      -- the field keeps the legacy any-end pairing; a
+                      -- session-level ended also closes the turn. Keep this
+                      -- predicate in step with idle-store.ts.
                       EXISTS (
                         SELECT 1 FROM sessions se
                         JOIN LATERAL (
-                          SELECT e.payload->>'state' AS state, e.created_at
+                          SELECT e.seq, e.payload->>'hostId' AS host_id, e.created_at
                             FROM session_events e
                            WHERE e.session_id = se.id AND e.type = 'lifecycle'
+                             AND e.payload->>'state' = 'turn_started'
                            ORDER BY e.seq DESC
                            LIMIT 1
-                        ) last_turn ON true
+                        ) started ON true
                         WHERE se.agent_id = a.id
-                          AND last_turn.state = 'turn_started'
-                          AND (ar.running_since IS NULL OR last_turn.created_at >= ar.running_since)
+                          AND (ar.running_since IS NULL OR started.created_at >= ar.running_since)
+                          AND NOT EXISTS (
+                            SELECT 1 FROM session_events ended
+                             WHERE ended.session_id = se.id
+                               AND ended.type = 'lifecycle'
+                               AND ended.seq > started.seq
+                               AND (
+                                 ended.payload->>'state' = 'ended'
+                                 OR (
+                                   ended.payload->>'state' = 'turn_ended'
+                                   AND (
+                                     started.host_id IS NULL
+                                     OR ended.payload->>'hostId' = started.host_id
+                                   )
+                                 )
+                               )
+                          )
                       ) AS has_active_turn
                  FROM agents a
                  LEFT JOIN agent_runtime ar ON ar.agent_id = a.id

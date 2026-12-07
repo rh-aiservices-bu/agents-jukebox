@@ -58,6 +58,8 @@ export interface SessionHostOptions {
   now?: () => Date;
   bootId?: string;
   singleInstance?: boolean;
+  /** Test-only: the boot replay flush delay (default 50 ms). */
+  resendDelayMs?: number;
   /** Test-only adapter override; production builds the catalog's adapter
    *  (OpenCode today). The canResume=false fallback is unreachable with a
    *  real fake harness otherwise. */
@@ -104,11 +106,16 @@ export class SessionHost {
   private readonly channel: ChannelClient;
   private readonly adapter: HarnessAdapter;
   private readonly backstopMs: number;
+  private readonly resendDelayMs: number;
   private readonly sessions = new Map<string, SessionState>();
   private readonly consoleByHarness = new Map<string, string>();
   private readonly suppressed = new Set<string>();
   /** #362 — sessions the console revoked: never journal or send again. */
   private readonly revokedSessions = new Set<string>();
+  /** #374 fix r6 — sessions with a turn open in THIS incarnation. Every
+   *  `turn_ended` for one is stamped with the incarnation id it closes;
+   *  an `open` journal record from another incarnation is boot-ended. */
+  private readonly openTurns = new Set<string>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** Host-owned `allow_session`: keyed by harness session + tool kind (S19). */
   private readonly allowSessionKinds = new Map<string, Set<string>>();
@@ -116,6 +123,12 @@ export class SessionHost {
   private acpStarting: Promise<AcpClient> | undefined;
   private lastProtocolError: string | undefined;
   private resendTimer: NodeJS.Timeout | undefined;
+  /** #374 fix r6 — from hello until the boot replay flush, live event frames
+   *  are journaled but not sent: the flush sends every pending event in
+   *  journal order, so the console's per-session `seq` order always matches
+   *  the host's emission order. Without it a delayed replay of an older
+   *  `turn_ended` could be stored after a newer live `turn_started`. */
+  private replayPending = false;
   private journalPaused = false;
   private journalFullNotified = false;
   private started = false;
@@ -126,6 +139,7 @@ export class SessionHost {
     this.now = options.now ?? (() => new Date());
     this.backstopMs =
       options.permissionBackstopMs ?? permissionBackstopMs(options.permissionTimeoutS ?? 300);
+    this.resendDelayMs = options.resendDelayMs ?? 50;
     this.journal = Journal.open({
       dir: join(options.home, '.jukebox', 'session-host'),
       agentId: options.agentId,
@@ -161,16 +175,33 @@ export class SessionHost {
     this.channel.start();
   }
 
-  /** #374 fix r5 — a host incarnation boundary ends every turn started before
-   *  it. On boot the journal is the new process's only memory: a session
-   *  whose last journaled lifecycle event is `turn_started` has no executor
-   *  here (the harness child died with the previous process), so append its
-   *  terminal event before serving any frame. The event is journaled like any
-   *  other: a second boot sees `turn_ended` as that session's last lifecycle
-   *  state and appends nothing (idempotent), while a live turn the new
-   *  incarnation starts later emits its own `turn_started` and blocks the
-   *  idle stop normally (the never-age rule is unchanged). */
+  /** #374 fix r6 — a host incarnation boundary ends every turn another
+   *  incarnation left open. On boot the journal is the new process's only
+   *  memory; two evidence kinds answer the same question:
+   *
+   *  - the turn-ownership record (r6) survives the event ACK that trims a
+   *    persisted `turn_started`, so a turn the console already stored and an
+   *    ACKed crash cannot escape the rule;
+   *  - a journal written before r6 has only events; its last pending lifecycle
+   *    `turn_started` is the same evidence the previous rule used.
+   *
+   *  An `open` record of THIS incarnation is a live turn and is never ended.
+   *  Every end is journaled like any other event before it is sent, and the
+   *  closing record is appended after it: a crash in between re-emits the end
+   *  on the next boot instead of losing it, while a second boot after a
+   *  completed pass sees the closed record and appends nothing (idempotent).
+   */
   private endAbandonedTurns(): void {
+    const self = this.journal.incarnationId;
+    const witnessed = new Set<string>();
+    for (const [sessionId, turn] of this.journal.latestTurns()) {
+      witnessed.add(sessionId);
+      if (!turn.open || turn.hostId === self) {
+        continue;
+      }
+      this.endTurnAtBoot(sessionId, turn.hostId);
+      this.journal.appendTurn(sessionId, turn.hostId, false);
+    }
     type LifecycleDraft = Extract<SessionEventDraft, { type: 'lifecycle' }>;
     const lastLifecycle = new Map<string, LifecycleDraft>();
     for (const record of this.journal.pendingEvents()) {
@@ -180,14 +211,24 @@ export class SessionHost {
       }
     }
     for (const [sessionId, event] of lastLifecycle) {
-      if (event.payload.state !== 'turn_started') {
+      if (witnessed.has(sessionId) || event.payload.state !== 'turn_started') {
         continue;
       }
-      this.log({ level: 'info', code: 'turn_ended_host_restart', sessionId });
-      this.emit(
-        this.event(sessionId, 'lifecycle', { state: 'turn_ended', reason: 'host_restart' }),
-      );
+      // A pre-r6 journal: no incarnation stamp exists, so the end carries none
+      // and the idle predicate's legacy any-end pairing closes the turn.
+      this.endTurnAtBoot(sessionId, undefined);
     }
+  }
+
+  private endTurnAtBoot(sessionId: string, hostId: string | undefined): void {
+    this.log({ level: 'info', code: 'turn_ended_host_restart', sessionId });
+    this.emit(
+      this.event(sessionId, 'lifecycle', {
+        state: 'turn_ended',
+        reason: 'host_restart',
+        ...(hostId === undefined ? {} : { hostId }),
+      }),
+    );
   }
 
   stop(): void {
@@ -225,18 +266,22 @@ export class SessionHost {
   }
 
   /** Let the console's one-ack-per-session trim arrive first, then resend
-   *  whatever is still above each cursor (spec § Channel client). */
+   *  whatever is still pending (spec § Channel client). #374 fix r6 — from
+   *  hello until this flush every newly journaled event is withheld (see
+   *  `replayPending`), so the flush sends the whole journal, oldest first:
+   *  the console's per-session `seq` order is the host's emission order even
+   *  when a command is served during the window. The 50 ms also lets the
+   *  resume acks land, exactly as before. */
   private scheduleResend(): void {
     if (this.resendTimer !== undefined) {
       clearTimeout(this.resendTimer);
     }
-    // Snapshot now: an event created during the ack window is sent live, not
-    // replayed as if it predated the hello.
-    const atHello = new Set(this.journal.pendingEvents().map((record) => record.hostEventId));
+    this.replayPending = true;
     this.resendTimer = setTimeout(() => {
       this.resendTimer = undefined;
-      this.resendPending(atHello);
-    }, 50);
+      this.resendPending();
+      this.replayPending = false;
+    }, this.resendDelayMs);
   }
 
   private onFrame(frame: SessionFrame): void {
@@ -256,11 +301,8 @@ export class SessionHost {
     }
   }
 
-  private resendPending(only?: ReadonlySet<string>): void {
+  private resendPending(): void {
     for (const record of this.journal.pendingEvents()) {
-      if (only !== undefined && !only.has(record.hostEventId)) {
-        continue;
-      }
       this.channel.send({ type: 'event', event: record.event });
     }
   }
@@ -550,6 +592,15 @@ export class SessionHost {
     return state.chain;
   }
 
+  /** #374 fix r6 — the journal owns the turn before the console sees it: the
+   *  ownership record is appended first, so a crash between the record and
+   *  the `turn_started` still leaves the turn owed a boot end. The record
+   *  survives the ACK that trims the event. */
+  private startTurn(sessionId: string): void {
+    this.journal.appendTurn(sessionId, this.journal.incarnationId, true);
+    this.openTurns.add(sessionId);
+  }
+
   private async promptTurn(
     state: SessionState,
     text: string,
@@ -576,8 +627,14 @@ export class SessionHost {
       return;
     }
     this.adapter.beginTurn(state.sessionId);
+    this.startTurn(state.sessionId);
     this.emit(this.event(state.sessionId, 'status', { state: 'working' }));
-    this.emit(this.event(state.sessionId, 'lifecycle', { state: 'turn_started' }));
+    this.emit(
+      this.event(state.sessionId, 'lifecycle', {
+        state: 'turn_started',
+        hostId: this.journal.incarnationId,
+      }),
+    );
     let result: unknown;
     try {
       result = await acp.request('session/prompt', {
@@ -898,6 +955,18 @@ export class SessionHost {
         // Text the harness produced before the exit still ends with its final
         // slice, before the error status and the ended event (#438).
         this.emitMany(this.adapter.endTurn(state.sessionId));
+        if (this.openTurns.has(state.sessionId)) {
+          // #374 fix r6 — the harness died mid-turn: end the turn before the
+          // session-level `ended`, so the idle evidence never keeps a turn
+          // open on a session whose harness is gone (the `ended` event is
+          // not a turn terminal).
+          this.emit(
+            this.event(state.sessionId, 'lifecycle', {
+              state: 'turn_ended',
+              reason: 'harness_exited',
+            }),
+          );
+        }
         if (protocolError === undefined) {
           this.emitStatus(state.sessionId, 'error', 'acp_exited');
         }
@@ -949,35 +1018,65 @@ export class SessionHost {
     if (this.revokedSessions.has(draft.sessionId)) {
       return;
     }
-    const check = checkSessionEventDraft(draft);
+    // #374 fix r6 — a `turn_ended` for a turn this incarnation started is
+    // stamped with its incarnation id (the idle evidence pairs the two), and
+    // the open record becomes closed. The marker write follows the event's
+    // journal append: a crash in between leaves the turn open, so the next
+    // boot re-emits the end rather than losing it.
+    const closesTurn = this.closesOpenTurn(draft);
+    const event: SessionEventDraft =
+      closesTurn && draft.type === 'lifecycle'
+        ? { ...draft, payload: { ...draft.payload, hostId: this.journal.incarnationId } }
+        : draft;
+    const check = checkSessionEventDraft(event);
     if (!check.ok) {
       this.log({
         level: 'warn',
         code: 'event_invalid',
-        sessionId: draft.sessionId,
-        eventType: draft.type,
+        sessionId: event.sessionId,
+        eventType: event.type,
         bytes: check.reason.length,
       });
       return;
     }
-    const frame: SessionFrame = { type: 'event', event: draft };
+    const frame: SessionFrame = { type: 'event', event };
     if (Buffer.byteLength(JSON.stringify(frame), 'utf8') > SESSION_FRAME_MAX_BYTES) {
       this.log({
         level: 'error',
         code: 'frame_too_large',
-        sessionId: draft.sessionId,
-        eventType: draft.type,
+        sessionId: event.sessionId,
+        eventType: event.type,
       });
       return;
     }
-    const record = this.journal.appendEvent(draft);
-    this.channel.send({ type: 'event', event: record.event });
+    const record = this.journal.appendEvent(event);
+    if (closesTurn) {
+      this.openTurns.delete(event.sessionId);
+      this.journal.appendTurn(event.sessionId, this.journal.incarnationId, false);
+    }
+    // While the boot replay is pending the flush owns delivery, in journal
+    // order; sending here would let a live event overtake an older replay.
+    if (!this.replayPending) {
+      this.channel.send({ type: 'event', event: record.event });
+    }
     if (this.journal.isFull() && !this.journalFullNotified) {
       this.journalFullNotified = true;
       this.journalPaused = true;
       this.acp?.pause();
-      this.emit(this.event(draft.sessionId, 'status', { state: 'error', detail: 'journal_full' }));
+      this.emit(this.event(event.sessionId, 'status', { state: 'error', detail: 'journal_full' }));
     }
+  }
+
+  /** True when the draft ends a turn this incarnation has open. An end that
+   *  already carries a `hostId` (the boot's `host_restart`) is already
+   *  scoped and is not re-stamped. */
+  private closesOpenTurn(draft: SessionEventDraft): boolean {
+    return (
+      draft.type === 'lifecycle' &&
+      draft.payload.state === 'turn_ended' &&
+      draft.payload.hostId === undefined &&
+      this.openTurns.has(draft.sessionId)
+    );
   }
 
   private event(

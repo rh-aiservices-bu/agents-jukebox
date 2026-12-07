@@ -120,11 +120,19 @@ function seedJournal(
   home: string,
   records: Array<{ hostEventId: string; sessionId: string; event: SessionEventDraft }>,
 ): void {
+  writeJournalLines(
+    home,
+    records.map((record) => ({ v: 1, ...record })),
+  );
+}
+
+/** #374 fix r6 — raw journal lines, in append order. */
+function writeJournalLines(home: string, lines: Array<Record<string, unknown>>): void {
   const dir = join(home, JOURNAL_DIR);
   mkdirSync(dir, { recursive: true });
   writeFileSync(
     join(dir, `journal-${AGENT_ID}.ndjson`),
-    records.map((record) => `${JSON.stringify({ v: 1, ...record })}\n`).join(''),
+    lines.map((line) => `${JSON.stringify(line)}\n`).join(''),
   );
 }
 
@@ -164,7 +172,7 @@ describe('session host (#352)', () => {
         outputTokens: 4,
         totalTokens: 7,
       });
-      expect(payload<{ reason: string }>(ended)).toEqual({
+      expect(payload<{ state: string; reason: string }>(ended)).toMatchObject({
         state: 'turn_ended',
         reason: 'end_turn',
       });
@@ -302,7 +310,9 @@ describe('session host (#352)', () => {
       // never keeps the session classified as a turn in progress.
       const failedTurnEnd = events.at(-1);
       expect(failedTurnEnd?.type).toBe('lifecycle');
-      expect(failedTurnEnd && payload<{ state: string; reason?: string }>(failedTurnEnd)).toEqual({
+      expect(
+        failedTurnEnd && payload<{ state: string; reason?: string }>(failedTurnEnd),
+      ).toMatchObject({
         state: 'turn_ended',
         reason: 'prompt_failed',
       });
@@ -1259,6 +1269,200 @@ describe('session host (#352)', () => {
     } finally {
       second.host.stop();
       await second.console.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a boot ends an ACKed turn its crashed incarnation left open (#374 fix r6)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-acked-'));
+    const logs = captureLogs();
+    const journalPath = join(home, JOURNAL_DIR, `journal-${AGENT_ID}.ndjson`);
+    // 'revoke-queue' hangs the first prompt, so the turn stays open.
+    const boot = async (bootId: string) => {
+      const console = await FakeConsole.start();
+      const host = new SessionHost({
+        agentId: AGENT_ID,
+        channelUrl: console.url(AGENT_ID),
+        sessionCommand: [process.execPath, FAKE_ACP, 'revoke-queue'],
+        home,
+        log: logs.log,
+        bootId,
+        singleInstance: false,
+      });
+      host.start();
+      await console.waitFor((frame) => frame.type === 'hello');
+      return { host, console };
+    };
+    const restartedTurns = (console: FakeConsole): SessionEventDraft[] =>
+      console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_ended' &&
+            payload<{ reason?: string }>(event).reason === 'host_restart',
+        );
+
+    // Incarnation one starts a turn and the console persists and ACKs it: the
+    // ACK trims the journal's event line, so only the ownership record can
+    // tell the next process the turn was open.
+    const first = await boot('inc-one');
+    first.console.sendCommand('new-1', { kind: 'session_new', sessionId: SESSION });
+    await first.console.waitForEvent(
+      (event) =>
+        event.sessionId === SESSION &&
+        event.type === 'lifecycle' &&
+        payload<{ state: string }>(event).state === 'started',
+    );
+    first.console.sendCommand('prompt-1', { kind: 'prompt', sessionId: SESSION, text: 'hang' });
+    const started = await first.console.waitForEvent(
+      (event) =>
+        event.sessionId === SESSION &&
+        event.type === 'lifecycle' &&
+        payload<{ state: string }>(event).state === 'turn_started',
+    );
+    first.console.ack(SESSION, started.hostEventId);
+    await waitUntil(() => !readFileSync(journalPath, 'utf8').includes(started.hostEventId));
+    first.host.stop();
+    await first.console.stop();
+    expect(readFileSync(journalPath, 'utf8')).toContain('"hostId":"inc-one"');
+
+    // Incarnation two ends the inherited turn with the STARTING incarnation's
+    // id, so the idle evidence can pair the end with that start.
+    const second = await boot('inc-two');
+    try {
+      const ended = await second.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended' &&
+          payload<{ reason?: string }>(event).reason === 'host_restart',
+      );
+      expect(payload<{ hostId?: string }>(ended).hostId).toBe('inc-one');
+      expect(readFileSync(journalPath, 'utf8')).toContain('"open":false');
+    } finally {
+      second.host.stop();
+      await second.console.stop();
+    }
+
+    // A third boot sees the closed record: it appends nothing and replays the
+    // one unacknowledged end with its original id.
+    const third = await boot('inc-three');
+    try {
+      await waitUntil(() => restartedTurns(third.console).length >= 1);
+      await delay(200);
+      const replayed = restartedTurns(third.console);
+      expect(replayed).toHaveLength(1);
+      expect(replayed[0]?.hostEventId.startsWith('inc-two-')).toBe(true);
+      expect(readFileSync(journalPath, 'utf8')).not.toContain('inc-three-');
+    } finally {
+      third.host.stop();
+      await third.console.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the boot replay before a live event produced inside its window (#374 fix r6)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-order-'));
+    const logs = captureLogs();
+    writeJournalLines(home, [
+      // #374 fix r6 — the ownership record the ACKed incarnation leaves.
+      { v: 1, turn: { sessionId: SESSION, hostId: 'inc-dead', open: true } },
+      {
+        v: 1,
+        hostEventId: 'old-1',
+        sessionId: SESSION,
+        event: lifecycleDraft(SESSION, 'old-1', 'turn_started'),
+      },
+    ]);
+    const console = await FakeConsole.start();
+    const host = new SessionHost({
+      agentId: AGENT_ID,
+      channelUrl: console.url(AGENT_ID),
+      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
+      home,
+      log: logs.log,
+      bootId: 'inc-boot',
+      resendDelayMs: 500,
+      singleInstance: false,
+    });
+    host.start();
+    try {
+      await console.waitFor((frame) => frame.type === 'hello');
+      // A live event produced inside the replay window: a cancel for a
+      // session the host has not loaded answers with a status event in the
+      // same tick as the command frame, far inside the 500 ms flush delay.
+      console.sendCommand('cancel-1', { kind: 'cancel', sessionId: SESSION_TWO });
+      const live = await console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'status' &&
+          payload<{ detail?: string }>(event).detail === 'session_not_loaded',
+      );
+      await console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' &&
+          payload<{ reason?: string }>(event).reason === 'host_restart',
+      );
+      const events = console.eventFrames();
+      const replayStart = events.findIndex((event) => event.hostEventId === 'old-1');
+      const replayEnd = events.findIndex(
+        (event) =>
+          event.type === 'lifecycle' &&
+          payload<{ reason?: string }>(event).reason === 'host_restart',
+      );
+      const liveIndex = events.findIndex((event) => event.hostEventId === live.hostEventId);
+      expect(replayStart).toBeGreaterThanOrEqual(0);
+      expect(replayEnd).toBeGreaterThan(replayStart);
+      // The live frame went out with the flush, after the older replay: the
+      // console's seq order stayed the host's emission order.
+      expect(liveIndex).toBeGreaterThan(replayEnd);
+      expect(events[liveIndex]?.type).toBe('status');
+    } finally {
+      host.stop();
+      await console.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never ends a turn whose ownership record is this incarnation’s (#374 fix r6)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-self-'));
+    const logs = captureLogs();
+    writeJournalLines(home, [
+      { v: 1, turn: { sessionId: SESSION, hostId: 'inc-self', open: true } },
+      {
+        v: 1,
+        hostEventId: 'old-1',
+        sessionId: SESSION,
+        event: lifecycleDraft(SESSION, 'old-1', 'turn_started'),
+      },
+    ]);
+    const console = await FakeConsole.start();
+    const host = new SessionHost({
+      agentId: AGENT_ID,
+      channelUrl: console.url(AGENT_ID),
+      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
+      home,
+      log: logs.log,
+      bootId: 'inc-self',
+      singleInstance: false,
+    });
+    host.start();
+    try {
+      await console.waitForEvent((event) => event.hostEventId === 'old-1');
+      await delay(100);
+      expect(
+        console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' &&
+              payload<{ reason?: string }>(event).reason === 'host_restart',
+          ),
+      ).toHaveLength(0);
+    } finally {
+      host.stop();
+      await console.stop();
       rmSync(home, { recursive: true, force: true });
     }
   });
