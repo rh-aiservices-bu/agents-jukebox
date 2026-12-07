@@ -1141,18 +1141,22 @@ export class FileService {
     transferId: string,
   ): { bytes: number; entries: number } {
     const realHome = realpathSync(this.options.home);
-    let current = realHome;
+    // Anchor at the verified home DESCRIPTOR and create/validate every target
+    // component through its parent descriptor (#379 r2): a pathname swapped
+    // between two components cannot redirect the import outside the home.
+    let dirFd = openDirContained(realHome, realHome);
+    if (dirFd === undefined) {
+      throw new ArchiveError('io');
+    }
     for (const segment of dir.split('/')) {
-      const next = managedDir(join(current, segment), realHome);
+      const next = ensureDirectoryAt(dirFd, segment, realHome);
+      closeSync(dirFd);
       if (next === undefined) {
         throw new ArchiveError('invalid_entry');
       }
-      current = next;
+      dirFd = next;
     }
-    const targetFd = openDirContained(current, realHome);
-    if (targetFd === undefined) {
-      throw new ArchiveError('io');
-    }
+    const targetFd = dirFd;
     const tempName = `${FILE_TEMP_PREFIX}import-${transferId}`;
     const root = (rel: string): string =>
       atDirectory(targetFd, rel === '' ? tempName : `${tempName}/${rel}`);
