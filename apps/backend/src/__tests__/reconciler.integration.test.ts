@@ -704,8 +704,12 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       }
       expect((await row(pool, runningId))?.observed_state).toBe('running');
       expect((await row(pool, idleId))?.observed_state).toBe('starting');
-      // The sweep started nothing: a converged/pending read only.
-      expect(fake.mutating).toEqual([]);
+      // The sweep fills the rows and dispatches only the one starting
+      // sandbox's claim recheck (#401: a current-generation `starting` row
+      // re-enters the start step instead of a silent pending). The running
+      // row is converged, the stopped intent only projects, and no row is
+      // created or recreated by the sweep.
+      expect(fake.mutating).toEqual([`start:${idleId}`]);
       const marker = await pool.query<{ done: boolean }>(
         'SELECT seed_completed_at IS NOT NULL AS done FROM reconciler_state WHERE singleton',
       );
