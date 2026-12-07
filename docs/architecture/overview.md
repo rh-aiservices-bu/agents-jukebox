@@ -160,7 +160,8 @@ running agents and writes the stopped intent as a system actor once the
 class period has elapsed with no in-progress turn in any session (a
 `turn_started` with no `turn_ended` in this run blocks regardless of age — a
 long turn is never stopped; a recoverable prompt failure ends the turn on the
-host), no terminal socket (re-checked under the row lock), pending
+host, and a booted host ends the turns a crashed incarnation left in its
+journal), no terminal socket (re-checked under the row lock), pending
 permission, queued or freshly delivered prompt, keep-running switch or
 `aj-hold` hold. The chat clock is the session tier's idle word or terminal
 error stamp (a failed turn is idle from the failure; a recent working/blocked

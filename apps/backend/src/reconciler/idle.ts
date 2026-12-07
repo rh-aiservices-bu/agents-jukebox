@@ -50,12 +50,12 @@ export const IDLE_WARNING_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
  *  as the last lifecycle event in this run, no `turn_ended`), which NEVER
  *  ages: a long turn must never be stopped regardless of its prompt-delivery
  *  ACKs (acceptance: a five-minute turn under a two-minute policy). The host
- *  emits `turn_ended` on a recoverable prompt failure, so the failed-turn
- *  case is closed at the source; a host that died mid-turn is #373
- *  supervision's case, not an evidence-ageing case. Past the grace a status
- *  word left with no marker is stale and the idle clock starts at its stamp.
- *  Two sweeps keep the window at least one full cadence wide, like the
- *  prompt and warning graces. */
+ *  ends turns at the source: `turn_ended` on a recoverable prompt failure
+ *  (fix r3) and, at boot, `turn_ended` reason `host_restart` for every turn
+ *  the previous incarnation left in the journal (fix r5). Past the grace a
+ *  status word left with no marker is stale and the idle clock starts at its
+ *  stamp. Two sweeps keep the window at least one full cadence wide, like
+ *  the prompt and warning graces. */
 export const IDLE_STALE_WORD_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
 export interface IdleEvidence {

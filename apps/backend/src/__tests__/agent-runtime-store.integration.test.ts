@@ -448,6 +448,47 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
     }
   });
 
+  it('an abandoned turn ended by a host restart stops; a new live turn blocks (fix r5)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const sessionId = await sessionRow(pool, agentId);
+      // The booted host ends the turn the crashed incarnation left open with
+      // `turn_ended` reason `host_restart` (the same append the host makes
+      // from its journal at boot): the guarded stop commits.
+      await pool.query(
+        `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
+         VALUES ($1, 1, 'turn-abandoned-start', 'lifecycle',
+                 '{"state":"turn_started"}'::jsonb, now() - interval '10 minutes'),
+                ($1, 2, 'turn-abandoned-end', 'lifecycle',
+                 '{"state":"turn_ended","reason":"host_restart"}'::jsonb,
+                 now() - interval '9 minutes')`,
+        [sessionId],
+      );
+      await pool.query('UPDATE sessions SET next_seq = 3 WHERE id = $1', [sessionId]);
+      const store = bindAgentRuntimeStore(pool);
+      const stopped = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      expect(stopped?.committed).toBe(true);
+      expect(stopped?.stopReason).toBe('idle');
+
+      // The new incarnation starts a live turn: the same guard must abort,
+      // never ageing the marker out.
+      await runningQuiet(pool, agentId);
+      await pool.query(
+        `INSERT INTO session_events (session_id, seq, host_event_id, type, payload)
+         VALUES ($1, 3, 'turn-new-live', 'lifecycle', '{"state":"turn_started"}'::jsonb)`,
+        [sessionId],
+      );
+      await pool.query('UPDATE sessions SET next_seq = 4 WHERE id = $1', [sessionId]);
+      const blocked = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      expect(blocked?.committed).toBe(false);
+      expect(await desiredState(pool, agentId)).toBe('running');
+      expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('an in-process terminal attach at the guard aborts the write (fix r1)', async () => {
     const { s, pool, agentId } = await setup();
     try {
