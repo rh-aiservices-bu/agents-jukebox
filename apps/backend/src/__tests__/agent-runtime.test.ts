@@ -3017,8 +3017,8 @@ describe('abort-uncertain classification (#181)', () => {
     // #462 — the uncertain admission is retried once with the same
     // at-most-once requestId before it is declared unknown.
     expect(gateway.stopSandbox).toHaveBeenCalledTimes(2);
-    const [first, second] = gateway.stopSandbox.mock.calls as Array<[string, string]>;
-    expect(second?.[1]).toBe(first?.[1]);
+    const calls = vi.mocked(gateway.stopSandbox).mock.calls;
+    expect(calls[1]?.[1]).toBe(calls[0]?.[1]);
   });
 
   it('an uncertain stop admission is resolved by the same-requestId retry (#462)', async () => {
@@ -3034,8 +3034,7 @@ describe('abort-uncertain classification (#181)', () => {
     });
     expect(await runtime.stop(makeAgent())).toBe('stopping');
     expect(stopSandbox).toHaveBeenCalledTimes(2);
-    const [first, second] = stopSandbox.mock.calls as Array<[string, string]>;
-    expect(second?.[1]).toBe(first?.[1]);
+    expect(stopSandbox.mock.calls[1]?.[1]).toBe(stopSandbox.mock.calls[0]?.[1]);
   });
 
   it('a stop admission answered not_found is off, not an unknown dispatch (#462)', async () => {

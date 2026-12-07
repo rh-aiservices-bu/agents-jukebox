@@ -396,8 +396,8 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     // authoritative (stopping/off = the stop took; another failure keeps the
     // token and this resolution retries on the next claim). No live turn can
     // be cut: the token has fenced every prompt since it was written.
-    const resolveStop =
-      row.stopIntentPending && observed === 'running' && row.desiredState === 'running';
+    const inheritedStop = row.stopIntentPending;
+    const resolveStop = inheritedStop && observed === 'running' && row.desiredState === 'running';
     const action = resolveStop
       ? 'stop'
       : selectAction({
@@ -467,6 +467,9 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     // finish's intent guard keeps a moved intent's own reset.
     if (action === 'stop' && resolveStop) {
       deps.log.info(`reconciler: resolving an ambiguous stop for ${row.agentId}`);
+      // A SUCCESSFUL resolve is authoritative (the gateway phase says the
+      // sandbox is stopping/off); only a failure keeps the inherited token
+      // (see the failure branches below).
     } else if (action === 'stop') {
       const stopIntent = await deps.runtimeStore.markStopIntent(
         row.agentId,
@@ -495,16 +498,25 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
           // No stop ran, so the channel phase is untouched (the wake's
           // intent reset already wrote its own value).
           channelState: undefined,
+          // #462 — an INHERITED token means an earlier dispatch's outcome is
+          // still unknown: aborting this attempt proves nothing about it, so
+          // keep the fence (and the next claim resolves it). Only a token this
+          // claim wrote can be released here.
+          keepStopIntent: inheritedStop,
           // Ignored by the finish's intent guard (a moved intent); a moved
           // intent's own reset drives the next claim. A prompt hold backs
           // off one observe interval instead of re-entering every tick
           // while the grace window lasts.
           nextAttemptAt:
-            stopIntent.outcome === 'intent_moved'
+            stopIntent.outcome === 'intent_moved' && !inheritedStop
               ? new Date()
               : new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
         });
-        deps.channels.requestDrain(row.agentId);
+        // An inherited ambiguity must not drain into the host a stop may still
+        // retire. A claim that wrote its own token has no dispatch behind it.
+        if (!inheritedStop) {
+          deps.channels.requestDrain(row.agentId);
+        }
         return;
       }
     }
@@ -561,6 +573,11 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
           attempts: 'increment',
           lastError: code,
           channelState: row.channelState,
+          // #462 — pre-dispatch only proves THIS attempt did not send. An
+          // inherited token names an earlier unknown dispatch that can still
+          // land, so keep the fence and leave the resolution to the next
+          // claim; only a token this claim wrote may be released and drained.
+          keepStopIntent: inheritedStop,
           nextAttemptAt: new Date(
             Date.now() +
               (exhausted
@@ -568,7 +585,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
                 : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
           ),
         });
-        if (deps.channels.connectedSince(row.agentId) !== undefined) {
+        if (!inheritedStop && deps.channels.connectedSince(row.agentId) !== undefined) {
           deps.channels.requestDrain(row.agentId);
         }
         return;

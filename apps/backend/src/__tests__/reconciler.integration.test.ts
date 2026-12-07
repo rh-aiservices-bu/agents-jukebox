@@ -1646,6 +1646,47 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
     }
   });
 
+  it('a resolve whose own read fails keeps an inherited token and never drains (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        undefined,
+        'pre',
+      );
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The resolve attempt failed before ITS dispatch, but the inherited
+      // token still names an earlier unknown dispatch: the fence stays and no
+      // prompt is sent into the possibly-retiring host.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      expect(drain.drains).toEqual([]);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBe('stale');
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.attempts).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('a stop that fails before dispatch finishes and drains the held prompt (#462)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;

@@ -657,3 +657,23 @@ walk and cleared it at the claim; both were unsound:
   stays queued for the next start), so a prompt that cannot ACK can no
   longer veto a human's Stop forever. The idle stop keeps the veto — its
   whole premise is "no work in progress".
+
+**Amendment 2026-12-07, fix r17 (#462 acceptance round 3 — release only what
+this claim wrote).** The r16 resolve path re-ran the stop on an inherited
+token, but its failure branches still released the fence: a resolve whose own
+`getSandbox` failed pre-dispatch finished with the token cleared and drained,
+even though the INHERITED token named an earlier dispatch that could still
+land; an `intent_moved` abort on an inherited token did the same. The release
+rule is now explicit:
+
+- **A pre-dispatch failure or an intent abort proves only that THIS attempt
+  sent nothing.** It licenses `finish` + `requestDrain` only when the claim
+  wrote the token itself. When the token was inherited
+  (`stopIntentPending`), the finish keeps it (`keepStopIntent`), no drain
+  runs, and the next claim resolves the ambiguity again (a running
+  observation under a running intent re-runs the stop; a stopping/off
+  observation or a successful stop is the authoritative release).
+- A resolve that SUCCEEDS is authoritative: the gateway's phase says the
+  sandbox is stopping/off, so the finish clears the token and no prompt can
+  be delivered to that socket; the queued prompt follows the replacement
+  host's hello.
