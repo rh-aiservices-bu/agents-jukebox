@@ -210,7 +210,7 @@ describeWithDatabase('harness catalog store (integration)', () => {
         cpu: '1',
         profileTemplate: { displayName: 'Qwen profile' },
       });
-      expect(await listEnabledHarnesses(pool)).toHaveLength(4);
+      expect(await listEnabledHarnesses(pool)).toHaveLength(5);
     });
   });
 
