@@ -66,7 +66,9 @@ function pilotAllowed(command) {
       .slice(at + 1)
       .filter((token) => !token.startsWith('-') && token !== devNamespace());
     // rest[0] is the resource type; every named object must be gate-prefixed.
-    return rest.length >= 2 && rest.slice(1).every((token) => /^gate-[a-z0-9][\w.-]*$/i.test(token));
+    return (
+      rest.length >= 2 && rest.slice(1).every((token) => /^gate-[a-z0-9][\w.-]*$/i.test(token))
+    );
   }
   return false;
 }
