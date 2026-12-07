@@ -136,6 +136,19 @@ export interface WakeIntentState {
   stopClaimed: boolean;
 }
 
+/** #462 — the stop dispatch's durable pre-dispatch guard and token write. The
+ *  accept's locked projection reports `stopping` while a token is set, and
+ *  the token is cleared by this claim's finish or by the next claim after a
+ *  crash. `intent_moved` = a wake committed between the claim and dispatch
+ *  (abort, the r10 behavior); `prompt_pending` = a prompt was committed or
+ *  ACKed since the idle sweep (a live turn must not be cut, abort and drain);
+ *  `lost` = the lease/row is no longer this holder's (do not finish). */
+export type StopIntentResult =
+  | { outcome: 'marked' }
+  | { outcome: 'intent_moved' }
+  | { outcome: 'prompt_pending'; undelivered: boolean }
+  | { outcome: 'lost' };
+
 export interface AgentRuntimeStore {
   get(agentId: string): Promise<LifecycleState | undefined>;
   list(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
@@ -165,6 +178,23 @@ export interface AgentRuntimeStore {
     actor: LifecycleActor,
     opts: { attemptBound: number },
   ): Promise<WakeIntentState | undefined>;
+  /** #462 — the stop dispatch's token write, in one transaction that takes the
+   *  agents row lock BEFORE its reads (the accept's lock order, so the two
+   *  serialize). Verifies lease ownership and the claimed intent tuple, then
+   *  refuses when a prompt is undelivered or was ACKed after
+   *  `promptGraceSince`; otherwise writes `stop_intent = token`.
+   *  `intentVersion` is the claim's value (migration 028). */
+  markStopIntent(
+    agentId: string,
+    holder: string,
+    expect: {
+      desiredState: LifecycleDesiredState;
+      generation: number;
+      intentVersion: number;
+    },
+    token: string,
+    promptGraceSince: Date,
+  ): Promise<StopIntentResult>;
   requestRecreate(
     agentId: string,
     actor: LifecycleActor,
@@ -659,10 +689,12 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             stop_reason: string | null;
             idle_stop_at: Date | null;
             leased: boolean;
+            stop_intent: string | null;
           }>(
             `SELECT observed_state, applied_generation, attempts, last_error,
                     chat_composed, channel_state, stop_reason, idle_stop_at,
-                    (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased
+                    (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased,
+                    stop_intent
                FROM agent_runtime
               WHERE agent_id = $1`,
             [agentId],
@@ -686,6 +718,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           };
           // The intent is current and the budget is not exhausted: no write,
           // no reset. This is the burst guard.
+          // #462 — a marker outlives its holder's lease only until the next
+          // claim clears it; while it is set a stop may be in flight, so the
+          // accept must not drain either.
           if (
             current.desired_state === 'running' &&
             runtimeRow !== undefined &&
@@ -701,7 +736,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             return {
               state: toLifecycleState(current),
               wrote: false,
-              stopClaimed: runtimeRow.leased,
+              stopClaimed: runtimeRow.leased || runtimeRow.stop_intent !== null,
             };
           }
           // The same upsert/update as setDesiredState, under the already-held
@@ -716,6 +751,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             chat_composed: boolean;
             channel_state: string | null;
             leased: boolean;
+            stop_intent: string | null;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
@@ -729,7 +765,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                    updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error,
                        chat_composed, channel_state,
-                       (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased`,
+                       (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased,
+                       stop_intent`,
             [agentId, current.generation],
           );
           await client.query("UPDATE agents SET desired_state = 'running' WHERE id = $1", [
@@ -760,15 +797,107 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                   : current.keep_running_until.toISOString(),
             },
             wrote: true,
-            // #374 (fix r10) — the lease the wake took over, read in the
-            // same locked row image the upsert returned. The pre-wake intent
-            // was `stopped` here (a wakeable projection is always a stopped
-            // intent), so a live lease names a claim that may already be
-            // dispatching its stop: the old host can be retiring, and the
-            // committed prompt must wait for the replacement's hello (or for
-            // the claim's own aborted-stop drain).
-            stopClaimed: runtime.leased,
+            // #374 (fix r10) / #462 — a live lease here names a claim that may
+            // already be dispatching its stop; a non-NULL marker means that
+            // stop is (or was, before its holder crashed) in flight. Both
+            // keep the committed prompt out of the old socket.
+            stopClaimed: runtime.leased || runtime.stop_intent !== null,
           };
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            destroy = true;
+          }
+          throw err;
+        }
+      } finally {
+        client.release(destroy ? true : undefined);
+      }
+    },
+
+    async markStopIntent(agentId, holder, expect, token, promptGraceSince) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return { outcome: 'lost' };
+      }
+      const client = await db.connect();
+      let destroy = false;
+      try {
+        await client.query('BEGIN');
+        try {
+          // The agents row FIRST (the accept's lock order): every message
+          // accept commits its prompt under `FOR NO KEY UPDATE` on this row,
+          // so the guard below either sees that committed prompt or the
+          // accept's projection read sees this marker.
+          const locked = await client.query<{ desired_state: string; generation: number }>(
+            `SELECT a.desired_state, a.generation
+               FROM agents a
+              WHERE a.id = $1
+                FOR UPDATE OF a`,
+            [agentId],
+          );
+          const agent = locked.rows[0];
+          if (agent === undefined) {
+            await client.query('ROLLBACK');
+            return { outcome: 'lost' };
+          }
+          const owned = await client.query<{
+            intent_version: string;
+          }>(
+            `SELECT intent_version
+               FROM agent_runtime
+              WHERE agent_id = $1 AND lease_holder = $2
+              FOR UPDATE`,
+            [agentId, holder],
+          );
+          const runtime = owned.rows[0];
+          if (runtime === undefined) {
+            await client.query('ROLLBACK');
+            return { outcome: 'lost' };
+          }
+          // The claim's intent tuple: a wake (or a same-state Start) between
+          // the claim and here is what r10 aborts on; a changed generation is
+          // a recreate's.
+          if (
+            (agent.desired_state === 'running' ? 'running' : 'stopped') !== expect.desiredState ||
+            agent.generation !== expect.generation ||
+            Number(runtime.intent_version) !== expect.intentVersion
+          ) {
+            await client.query('ROLLBACK');
+            return { outcome: 'intent_moved' };
+          }
+          // The send is the accept's committed outbox row; the flush follows
+          // the commit. Undelivered = a prompt not yet ACKed (it may already
+          // be in the socket); recently delivered = an ACK inside the idle
+          // sweep's own grace, whose turn may be starting. Either aborts.
+          const prompts = await client.query<{ undelivered: boolean; recent: boolean }>(
+            `SELECT
+                EXISTS (SELECT 1 FROM session_outbox o
+                         WHERE o.agent_id = $1 AND o.kind = 'prompt'
+                           AND o.delivered_at IS NULL) AS undelivered,
+                EXISTS (SELECT 1 FROM session_outbox o
+                         WHERE o.agent_id = $1 AND o.kind = 'prompt'
+                           AND o.delivered_at IS NOT NULL
+                           AND o.delivered_at > $2::timestamptz) AS recent`,
+            [agentId, promptGraceSince],
+          );
+          const evidence = prompts.rows[0];
+          if (evidence === undefined || evidence.undelivered || evidence.recent) {
+            await client.query('ROLLBACK');
+            return { outcome: 'prompt_pending', undelivered: evidence?.undelivered ?? false };
+          }
+          const marked = await client.query(
+            `UPDATE agent_runtime
+                SET stop_intent = $3, updated_at = now()
+              WHERE agent_id = $1 AND lease_holder = $2`,
+            [agentId, holder, token],
+          );
+          if ((marked.rowCount ?? 0) === 0) {
+            await client.query('ROLLBACK');
+            return { outcome: 'lost' };
+          }
+          await client.query('COMMIT');
+          return { outcome: 'marked' };
         } catch (err) {
           try {
             await client.query('ROLLBACK');

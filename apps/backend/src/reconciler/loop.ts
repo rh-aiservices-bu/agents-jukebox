@@ -69,7 +69,7 @@ import type { AgentRuntimeStore, LifecycleDesiredState } from '../db/stores/agen
 import { AgentNotFoundError } from '../db/stores/agent-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import type { ChannelRegistry } from '../sessions/registry.js';
-import { type IdleStopSweeper, RECONCILE_IDLE_INTERVAL_MS } from './idle.js';
+import { IDLE_PROMPT_GRACE_MS, type IdleStopSweeper, RECONCILE_IDLE_INTERVAL_MS } from './idle.js';
 import {
   type ClaimedRuntime,
   type ClaimIntent,
@@ -128,7 +128,10 @@ export interface ReconcileLoopDeps {
   /** #373 — the upgrade seed's composition source: one catalog read per seed
    *  tick. Supervision itself never reads it (the create record is durable). */
   harnessStore: Pick<HarnessStore, 'listHarnesses'>;
-  runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'>;
+  runtimeStore: Pick<
+    AgentRuntimeStore,
+    'isSeeded' | 'seed' | 'markSeeded' | 'discard' | 'markStopIntent'
+  >;
   runtime: Pick<
     AgentRuntime,
     'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'ensureSessionHost'
@@ -366,6 +369,19 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         channelState: row.channelState,
         nextAttemptAt: new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
       });
+      // #462 — the claimed intent was a stop: a wake committed during the
+      // failed observation left its 202-accepted prompt queued (the accept
+      // saw this claim's lease and deliberately did not flush). No stop
+      // dispatched and a connected socket proves the host is alive, so the
+      // prompt has a live executor now; without this drain it would wait for
+      // an unrelated hello. A channel that is absent is healed by the next
+      // host hello or the supervision pass.
+      if (
+        row.desiredState === 'stopped' &&
+        deps.channels.connectedSince(row.agentId) !== undefined
+      ) {
+        deps.channels.requestDrain(row.agentId);
+      }
       return;
     }
     const action = selectAction({
@@ -413,24 +429,44 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       deps.log.warn(`reconciler: lease lost for ${row.agentId} before step; outcome discarded`);
       return;
     }
-    // #374 (fix r10) — the stop is the one lifecycle step that destroys the
-    // live session host with its sandbox. Re-read the intent right before
-    // the dispatch: a message wake that committed while this claim was
-    // observing flips `desired` back to `running`, and a stop dispatched
-    // then would retire a sandbox whose socket the accept deliberately kept
-    // (its prompt was left for the hello a stop delays by a whole restart).
-    // Abort instead, keep the socket and run the channel's ordered outbox
-    // walk: the prompts the `stopping` projection held back go out now.
-    // Nothing was attempted, so no attempt is charged; the finish's intent
-    // guard keeps the wake's own reset (phase, budget, due time).
+    // #374 (fix r10) / #462 — the stop is the one lifecycle step that
+    // destroys the live session host with its sandbox. The pre-dispatch guard
+    // and the durable stop-intent token are ONE write, under the agents row
+    // lock the accept takes for its own projection read and commit:
+    //
+    // - a wake (or a same-state Start) that committed during this claim's
+    //   observation moved the intent: abort, keep the socket, and run the
+    //   channel's ordered outbox walk for the prompts the `stopping`
+    //   projection held back (r10);
+    // - a prompt committed since the idle sweep (undelivered or ACKed inside
+    //   the sweep's grace) may already be a live turn: abort and drain before
+    //   `stopSandbox` can cut it;
+    // - otherwise write the token. The accept's locked projection now reads
+    //   `stopping` even after a later wake flips `desired` back to running,
+    //   so a second prompt queues for the replacement host's hello instead of
+    //   flushing into the socket this stop is about to cut. The finish (or,
+    //   after a crash, the next claim) clears the token.
+    //
+    // Nothing was attempted on an abort, so no attempt is charged; the
+    // finish's intent guard keeps a moved intent's own reset.
     if (action === 'stop') {
-      const current = await snapshot(deps.db, row.agentId, holder);
-      if (current === undefined) {
+      const stopIntent = await deps.runtimeStore.markStopIntent(
+        row.agentId,
+        holder,
+        {
+          desiredState: intent.desiredState,
+          generation: intent.generation,
+          intentVersion: intent.intentVersion,
+        },
+        randomUUID(),
+        new Date(Date.now() - IDLE_PROMPT_GRACE_MS),
+      );
+      if (stopIntent.outcome === 'lost') {
         deps.log.warn(`reconciler: lease lost for ${row.agentId} before stop; outcome discarded`);
         return;
       }
-      if (current.desiredState !== intent.desiredState) {
-        deps.log.info(`reconciler: stop aborted for ${row.agentId} (intent_moved)`);
+      if (stopIntent.outcome !== 'marked') {
+        deps.log.info(`reconciler: stop aborted for ${row.agentId} (${stopIntent.outcome})`);
         await lease.finish(deps.db, row.agentId, holder, intent, {
           observedState: observed,
           // No applied-generation marker from an aborted step: the sandbox
@@ -441,9 +477,14 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
           // No stop ran, so the channel phase is untouched (the wake's
           // intent reset already wrote its own value).
           channelState: undefined,
-          // Ignored by the finish's intent guard (the intent moved); the
-          // reset's own due time drives the next claim.
-          nextAttemptAt: new Date(),
+          // Ignored by the finish's intent guard (a moved intent); a moved
+          // intent's own reset drives the next claim. A prompt hold backs
+          // off one observe interval instead of re-entering every tick
+          // while the grace window lasts.
+          nextAttemptAt:
+            stopIntent.outcome === 'intent_moved'
+              ? new Date()
+              : new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
         });
         deps.channels.requestDrain(row.agentId);
         return;
@@ -532,6 +573,12 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       channelState: row.channelState,
     });
     if (hostAction === 'converged') {
+      // #462 — this claim dropped a stop token left by a crashed holder: the
+      // prompts that token held back have no live stop behind them and this
+      // connected host is their executor.
+      if (row.droppedStopIntent) {
+        deps.channels.requestDrain(agent.id);
+      }
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,

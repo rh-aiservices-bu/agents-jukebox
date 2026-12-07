@@ -658,6 +658,12 @@ export function Chat({
     } catch (err) {
       if (agentIdRef.current !== forAgent) return;
       const targetSessionId = activeSessionIdRef.current;
+      // #461 — the conversation may have been deleted while this wake was in
+      // flight: a banner for a row no view can observe would defer forever.
+      if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+        setWake(null);
+        return;
+      }
       const baselineSeq = latestSeqRef.current;
       setWake({
         phase: 'error',
@@ -747,10 +753,22 @@ export function Chat({
 
   const retryWake = async (): Promise<void> => {
     const forAgent = agentId;
+    // #461 — a Retry whose target conversation was deleted owns no view: drop
+    // the attempt instead of starting an agent for a ghost, and never let the
+    // late completion below restore it.
+    const targetSessionId = wake?.sessionId;
+    if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+      setWake(null);
+      return;
+    }
     setRetrying(true);
     try {
       await startAgent(forAgent);
       if (agentIdRef.current !== forAgent) return;
+      if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+        setWake(null);
+        return;
+      }
       const timeoutMs = wake?.timeoutMs ?? lastWakeTimeoutRef.current;
       if (timeoutMs === undefined) {
         setWake(null);
@@ -770,6 +788,10 @@ export function Chat({
       }
     } catch (err) {
       if (agentIdRef.current !== forAgent) return;
+      if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+        setWake(null);
+        return;
+      }
       const baselineSeq = wakeBaseline();
       const timeoutMs = wake?.timeoutMs;
       setWake({
@@ -790,6 +812,10 @@ export function Chat({
   // the server's copy and the wait the 409 carries, so its Retry is bounded
   // exactly like a 202's — including when the gateway stays down.
   const settleMessage = (outcome: MessageSettled): void => {
+    // #461 — the DELETE may have committed while the send was in flight: the
+    // prompt is stored, but no view can ever observe this conversation's
+    // answer, so a waking banner (or a ghost Retry) must not be restored.
+    if (deletedIdsRef.current.has(outcome.sessionId)) return;
     if (!titledRef.current.has(outcome.sessionId)) {
       titledRef.current.add(outcome.sessionId);
       setListVersion((version) => version + 1);

@@ -8,6 +8,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- fix(sessions): close the claimed-stop/wake interleavings (#462, M26) — a
+  durable `agent_runtime.stop_intent` token is written under the agents row
+  lock before `stopSandbox` and read as `stopping` by the message accept's
+  locked projection, so a wake that lands after the stop's pre-dispatch check
+  can no longer flush a prompt into the host being cut; the token is cleared
+  by its claim's finish (or by the next claim after a crash) and a failed
+  observation on a stop claim drains the queued prompt instead of stranding
+  its 202 (migration `036`; ADR-018 amendment).
+- fix(frontend): a Retry or message response that settles after its session
+  was deleted no longer restores the wake banner in another conversation
+  (#461, M26).
+
 ## [0.8.1] — 2026-12-07
 
 Offering skills, the first task and the setup page, delivered through the

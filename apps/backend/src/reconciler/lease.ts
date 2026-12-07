@@ -238,6 +238,10 @@ export interface ClaimedRuntime {
   /** The intent marker at claim time (migration 028): bumped by every intent
    *  write, never by the claim, a renewal or the composition write. */
   intentVersion: number;
+  /** #462 — the claim cleared a stop-intent token left by a crashed holder.
+   *  The prompts that token held back have no live stop behind them: a
+   *  converged+connected supervision pass drains them. */
+  droppedStopIntent: boolean;
 }
 
 interface ClaimRow {
@@ -251,6 +255,7 @@ interface ClaimRow {
   intent_version: string;
   desired_state: string;
   generation: number;
+  prior_stop_intent: string | null;
 }
 
 /** Claims up to `limit` due rows: `next_attempt_at` due, no live lease.
@@ -263,7 +268,7 @@ export async function claimDueAgents(
   const ttlMs = opts.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
   const result = await db.query<ClaimRow>(
     `WITH candidate AS (
-       SELECT ar.agent_id
+       SELECT ar.agent_id, ar.stop_intent AS prior_stop_intent
          FROM agent_runtime ar
         WHERE ar.next_attempt_at IS NOT NULL
           AND ar.next_attempt_at <= now()
@@ -276,13 +281,18 @@ export async function claimDueAgents(
         SET lease_holder = $2,
             lease_expires_at = now() + ($3::int * interval '1 second'),
             next_attempt_at = now() + ($3::int * interval '1 second'),
+            -- #462 — a marker only outlives its holder's claim when that
+            -- worker died mid-stop; this claimant re-decides the row from
+            -- SQL, so the stale "a stop is in flight" read must not pin the
+            -- accept's projection to stopping.
+            stop_intent = NULL,
             updated_at = now()
        FROM candidate c
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
                ar.last_error, ar.chat_composed, ar.channel_state, ar.intent_version,
-               a.desired_state, a.generation`,
+               a.desired_state, a.generation, c.prior_stop_intent`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -298,6 +308,7 @@ export async function claimDueAgents(
     // pg returns bigint as a string (precision guard); the marker is a small
     // counter, so Number() is exact.
     intentVersion: Number(row.intent_version),
+    droppedStopIntent: row.prior_stop_intent !== null,
   }));
 }
 
@@ -486,6 +497,10 @@ export async function finishClaim(
                 last_error = $6,
                 next_attempt_at = $7,
                 channel_state = CASE WHEN $9::boolean THEN $8::text ELSE channel_state END,
+                -- #462 — this claim's own stop marker ends with it; a marker
+                -- that survived to a finish is this holder's (a new claim
+                -- clears before writing its own).
+                stop_intent = NULL,
                 updated_at = now()
           WHERE agent_id = $1 AND lease_holder = $2`,
         [

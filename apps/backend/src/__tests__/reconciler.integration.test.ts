@@ -20,6 +20,7 @@ import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import {
   bindAgentRuntimeStore,
   createAgent,
+  enqueueOutbox,
   type LifecycleState,
   seedHarnessCatalog,
   upsertUser,
@@ -61,6 +62,7 @@ function makeFakeRuntime(
   phases: Map<string, AgentStatus> = new Map(),
   gate?: Promise<void>,
   failOp?: StepInterval['op'],
+  failObserve?: ReadonlySet<string>,
 ) {
   const intervals: StepInterval[] = [];
   const mutating: string[] = [];
@@ -78,7 +80,12 @@ function makeFakeRuntime(
     }
   };
   const runtime: ReconcileLoopDeps['runtime'] = {
-    observe: async (agent: Agent) => phases.get(agent.id) ?? 'off',
+    observe: async (agent: Agent) => {
+      if (failObserve?.has(agent.id) === true) {
+        throw new AgentRuntimeError('agent_runtime_failed');
+      }
+      return phases.get(agent.id) ?? 'off';
+    },
     statusMap: async () => new Map(),
     start: async (agent: Agent) => {
       await record(agent, 'start');
@@ -1453,6 +1460,162 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       expect(after?.channel_state).toBeNull();
       expect(after?.attempts).toBe(0);
       expect(after?.last_error).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+});
+
+describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
+  const SYSTEM = { type: 'system', reason: 'idle' } as const;
+
+  /** Desired stopped over an observed-running sandbox, due for its stop. */
+  async function stoppedRunning(pool: Pool, agentId: string): Promise<void> {
+    const runtimeStore = bindAgentRuntimeStore(pool);
+    await runtimeStore.setDesiredState(agentId, 'stopped', SYSTEM);
+    await pool.query(
+      `UPDATE agent_runtime
+          SET observed_state = 'running', applied_generation = 1, attempts = 0,
+              next_attempt_at = now(), stop_intent = NULL
+        WHERE agent_id = $1`,
+      [agentId],
+    );
+  }
+
+  function channels(): {
+    slice: ReconcileLoopDeps['channels'];
+    drains: string[];
+  } {
+    const drains: string[] = [];
+    return {
+      drains,
+      slice: {
+        connectedSince: () => Date.now(),
+        requestDrain: (agentId) => {
+          drains.push(agentId);
+          return true;
+        },
+      },
+    };
+  }
+
+  it('a failed observation on a stop claim drains the queued wake prompt (#462 gap a)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const fake = makeFakeRuntime(new Map(), undefined, undefined, new Set([agentId]));
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // No stop dispatched (the observation failed); the live socket is the
+      // prompt's executor, so the loop runs the ordered drain instead of
+      // leaving the 202-accepted prompt for an unrelated hello.
+      expect(fake.intervals).toEqual([]);
+      expect(drain.drains).toEqual([agentId]);
+      expect(logs.some((line) => line.includes('observation failed'))).toBe(true);
+      expect((await row(pool, agentId))?.lease_holder).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a prompt that landed after the claim aborts the stop and drains (#462 gap b)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const sessionId = randomUUID();
+      await pool.query('INSERT INTO sessions (id, agent_id, created_by) VALUES ($1, $2, $3)', [
+        sessionId,
+        agentId,
+        'alice',
+      ]);
+      await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'raced into the dispatch' },
+        createdBy: 'alice',
+      });
+      const fake = makeFakeRuntime(new Map([[agentId, 'running']]));
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The prompt's outbox row proves it may already be in the socket: no
+      // stop runs, the prompt keeps its live execution path, and the row is
+      // backed off instead of re-entering every two seconds.
+      expect(fake.intervals).toEqual([]);
+      expect(drain.drains).toEqual([agentId]);
+      expect(
+        logs.some((line) => line.includes('stop aborted') && line.includes('prompt_pending')),
+      ).toBe(true);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.attempts).toBe(0);
+      expect(new Date(after?.next_attempt_at as string).getTime()).toBeGreaterThan(
+        Date.now() + 1_000,
+      );
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a quiet stop writes the token before the step and the finish clears it (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const gate = deferred();
+      const fake = makeFakeRuntime(new Map([[agentId, 'running']]), gate.promise);
+      const { loop } = makeLoop(pool, fake.runtime);
+      const tick = loop.tickOnce();
+      // The step is parked: the marker the accept's projection reads must be
+      // durable NOW, before `stopSandbox` runs.
+      await vi.waitFor(
+        async () => {
+          expect((await row(pool, agentId))?.stop_intent).not.toBeNull();
+        },
+        { timeout: 5_000 },
+      );
+      gate.resolve();
+      await tick;
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
+      expect(after?.lease_holder).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a stale token dropped by the claim drains on the converged connected pass (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      const fake = makeFakeRuntime(new Map([[agentId, 'running']]));
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      expect(drain.drains).toEqual([agentId]);
+      expect((await row(pool, agentId))?.stop_intent).toBeNull();
     } finally {
       await s.drop();
     }

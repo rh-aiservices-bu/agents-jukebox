@@ -200,6 +200,7 @@ interface LockedProjectionRow {
   observed_state: string;
   applied_generation: number | null;
   attempts: number;
+  stop_intent: string | null;
 }
 
 /** #374 (fix r8) — the accept's locked decision: lock the `agents` row
@@ -221,7 +222,8 @@ async function lockAgentAndProject(client: Queryable, agentId: string): Promise<
     `SELECT a.desired_state, a.generation,
             COALESCE(ar.observed_state, 'off') AS observed_state,
             ar.applied_generation,
-            COALESCE(ar.attempts, 0) AS attempts
+            COALESCE(ar.attempts, 0) AS attempts,
+            ar.stop_intent
        FROM agents a
        LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
       WHERE a.id = $1`,
@@ -231,6 +233,13 @@ async function lockAgentAndProject(client: Queryable, agentId: string): Promise<
   if (row === undefined) {
     // The lock above proved the row exists; only a bug reaches this.
     throw new AgentNotFoundError();
+  }
+  // #462 — a claimed stop that passed its pre-dispatch guard is dispatching:
+  // the old host is being retired, whatever the (stale) observed word says.
+  // Reporting `stopping` routes the accept through the wake branch, so no
+  // prompt is flushed into the socket `stopSandbox` is about to cut.
+  if (row.stop_intent !== null) {
+    return 'stopping';
   }
   return projectAgentStatus({
     desiredState: row.desired_state === 'running' ? 'running' : 'stopped',

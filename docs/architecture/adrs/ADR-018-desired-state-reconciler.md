@@ -549,3 +549,47 @@ close the loop:
   stay, and the loop asks the channel for the ordered drain because the
   prompts the `stopping` projection held back now have a live executor. A
   stop whose intent did not move dispatches exactly as before.
+
+**Amendment 2026-12-07, fix r11 (#462 — the stop's dispatch window).** The
+r10 abort re-read the intent once, right before `runtime.stop`, but the step
+then performs its own agent and sandbox reads before `gateway.stopSandbox`.
+Two interleavings survived, both found by the #374 acceptance round 9:
+
+- a wake that committed *after* the re-read flips `desired` to `running`
+  while the old observed word still says `running`, so a second prompt reads
+  `running`, flushes into the socket the stop is about to cut, and loses the
+  turn (the accept's locked projection could not see a stop in flight);
+- a failed sandbox observation on a claimed stop finished the claim without
+  a drain, stranding a prompt whose 202 had deliberately stayed queued
+  because a live lease owned the row.
+
+The fix makes the dispatch window durable and serialized on the same
+`agents` row lock the accept already takes:
+
+- **`agent_runtime.stop_intent`** (migration `036`, additive, nullable) is
+  an opaque per-claim token. `markStopIntent` writes it in one transaction
+  after locking the agents row: it verifies lease ownership and the claimed
+  intent tuple, refuses when any prompt is undelivered or was ACKed after
+  the idle sweep's own prompt grace, and otherwise writes the token. A
+  prompt row is the send's in-flight marker — the accept commits it before
+  its flush — so the guard either aborts the stop (a live turn is never
+  cut) or provably precedes the accept (the accept's projection read runs
+  under the same lock).
+- **The accept reads the token as `stopping`** (`lockAgentAndProject`), so
+  a post-wake accept takes the wake branch and leaves its prompt for the
+  replacement host's hello. `ensureRunning` reports a token (not only a
+  live lease) as `stopClaimed`, so a token left by a crashed holder cannot
+  be bypassed by a drain either.
+- **The token dies with its claim**: `finishClaim` clears it, and
+  `claimDueAgents` clears a stale one before re-deciding the row. A claim
+  that drops a stale token records it (`droppedStopIntent`) and the
+  converged, connected supervision pass drains — the prompts that token held
+  back have a live executor and no stop behind them.
+- **A failed observation on a stopped claim drains** the queued prompt
+  when a channel is connected: no stop dispatched and the socket proves the
+  host is alive.
+- A `prompt_pending` abort charges no attempt and backs off one observe
+  interval (the prompt's own turn/existing intent drives the next claim).
+
+The marker is console-side state; the session-host protocol and the image
+chain are unchanged.

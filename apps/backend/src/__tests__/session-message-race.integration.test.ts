@@ -349,6 +349,75 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
     }
   });
 
+  it('reads a dispatched stop token as stopping even after a wake flipped desired running (#462)', async () => {
+    const { s, pool, agent, sessionId } = await setup();
+    try {
+      await runningQuiet(pool, agent.id);
+      // The stop passed its pre-dispatch guard and wrote its token; a wake
+      // then committed `desired=running` while `stopSandbox` was still in
+      // flight. The projection is stalling on the stale observed word
+      // (`running`), so without the token this accept would flush into the
+      // socket the stop is about to cut.
+      await pool.query(
+        `UPDATE agent_runtime
+            SET lease_holder = 'reconciler-test',
+                lease_expires_at = now() + interval '60 seconds',
+                next_attempt_at = now() + interval '60 seconds',
+                stop_intent = 'stop-token'
+          WHERE agent_id = $1`,
+        [agent.id],
+      );
+      const channels = recordingChannels();
+      const service = createService(pool, channels);
+      const result = await send(service, agent, sessionId, 'post-wake message');
+      if (!result.ok) {
+        throw new Error(`expected the wake branch, got ${String(result.status)}`);
+      }
+      expect(result.value.agentStatus).toBe('starting');
+      // The burst guard wrote nothing (an earlier wake already flipped the
+      // intent), but the marker keeps the drain off too: the prompt waits for
+      // the replacement host's hello.
+      expect(result.value.woke).toBeUndefined();
+      expect(channels.sent).toHaveLength(0);
+      expect(channels.drained).toEqual([]);
+      expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a stale token with an expired lease still queues, never flushes (#462)', async () => {
+    const { s, pool, agent, sessionId } = await setup();
+    try {
+      await runningQuiet(pool, agent.id);
+      // The holder died between the token write and its finish: the lease is
+      // gone but the marker is still there until the next claim decides the
+      // row. Re-opening the socket to a direct send would race a stop that
+      // may have reached the gateway.
+      await pool.query(
+        `UPDATE agent_runtime
+            SET lease_holder = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = now(),
+                stop_intent = 'stale-token'
+          WHERE agent_id = $1`,
+        [agent.id],
+      );
+      const channels = recordingChannels();
+      const service = createService(pool, channels);
+      const result = await send(service, agent, sessionId, 'crashed stop message');
+      if (!result.ok) {
+        throw new Error(`expected the wake branch, got ${String(result.status)}`);
+      }
+      expect(result.value.agentStatus).toBe('starting');
+      expect(channels.sent).toHaveLength(0);
+      expect(channels.drained).toEqual([]);
+      expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('holds the lock through its append, so the stop waits and aborts on the prompt', async () => {
     const { s, pool, agent, sessionId } = await setup();
     const holder = await pool.connect();

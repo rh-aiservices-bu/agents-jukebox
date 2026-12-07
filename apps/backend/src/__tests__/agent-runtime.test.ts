@@ -969,6 +969,11 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       states.set(agentId, next);
       return next.keepRunningUntil;
     },
+    // #462 — the DB-free runtime fixture never dispatches a stop; the loop's
+    // own guard/write is covered by the PostgreSQL suites.
+    async markStopIntent() {
+      return { outcome: 'marked' as const };
+    },
     async ensureRunning(agentId, _actor, opts2) {
       const current = states.get(agentId);
       if (
