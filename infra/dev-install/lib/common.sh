@@ -341,8 +341,15 @@ _param_validate() {
 # `$(...)`/backtick in a value that later lands inside a heredoc or template
 # would be a trap for the next person who changes this file).
 load_params() {
-  local file="$1" line key value
+  local file="$1" line key value k
   [ -f "$file" ] || die "params file not found: $file"
+  # #400 (acceptance) — the params file is the ONLY source of these values:
+  # clear every allowlisted key first, so an inherited/exported
+  # CLIENT_ID_SUFFIX (or any other param) can never leak into an instance
+  # whose file does not mention it. Defaults are applied after the read.
+  for k in "${PARAM_KEYS[@]}"; do
+    unset "$k"
+  done
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] && continue
     case "$line" in

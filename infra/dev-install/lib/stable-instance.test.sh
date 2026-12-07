@@ -77,6 +77,28 @@ loads_with_suffix() {
 }
 check 'a -stable params file loads' loads_with_suffix "$PARAMS_DIR/valid.env"
 
+# 3b. An inherited/exported param never leaks into a file that omits it:
+# the development params file predates CLIENT_ID_SUFFIX, so an exported
+# -stable must not select the stable instance's clients.
+_write_dev_params() {
+  cat >"$1" <<'PARAMS'
+NS=agents-jukebox-dev
+APPS_DOMAIN=apps.example.invalid
+KEYCLOAK_URL=https://sso.example.invalid
+KEYCLOAK_NAMESPACE=keycloak
+STORAGE_CLASS_RWX=example-rwx
+STORAGE_CLASS_RWO=example-rwo
+CONSOLE_TAG=0.8.1
+MAAS_HOST=maas.example.invalid
+PARAMS
+}
+_write_dev_params "$PARAMS_DIR/legacy-dev.env"
+# Export it to prove the inherited-value path (not just a local assignment).
+loads_clean_exported() {
+  ( export CLIENT_ID_SUFFIX='-stable'; load_params "$1" && [ -z "${CLIENT_ID_SUFFIX:-}" ] )
+}
+check 'an exported suffix does not leak into a file that omits it' loads_clean_exported "$PARAMS_DIR/legacy-dev.env"
+
 # 4. Invalid suffixes die at params time.
 for bad in 'stable' '-Stable' '-' '--stable' '-stable_2' '-web' '-web-stable'; do
   _write_params "$PARAMS_DIR/bad.env" "$bad"
