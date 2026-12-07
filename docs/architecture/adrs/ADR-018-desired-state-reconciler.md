@@ -677,3 +677,13 @@ rule is now explicit:
   sandbox is stopping/off, so the finish clears the token and no prompt can
   be delivered to that socket; the queued prompt follows the replacement
   host's hello.
+
+**Amendment 2026-12-07, fix r18 (#462 acceptance round 4 — resolve before
+anything else).** Restricting the resolve to a *running* observation left a
+late stop able to cut a sandbox that a start/recreate of the same agent
+brought up (the inherited dispatch is not tied to a phase). Any claim that
+carries an inherited stop token now runs the stop step FIRST, whatever the
+observed phase: the gateway phase is authoritative, the token is cleared by
+that outcome, and only the next claim decides start/pending/recreate. A
+failure of the resolve keeps the token (r17's rule) and the next claim
+retries; no other step can run while the ambiguity exists.
