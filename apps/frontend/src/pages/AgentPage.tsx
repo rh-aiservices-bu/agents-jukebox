@@ -729,19 +729,20 @@ export function AgentPage() {
                 {/*
                   #375 — the Chat tab opens for every status: a stopped
                   agent's chat is woken by opening it (one start intent) and
-                  a message. Rendered only while selected: the Tabs block
-                  keeps mounted children in the DOM across switches, and a
-                  hidden Chat would hold a stream slot; unmounting closes
-                  its EventSource. A metadata-only administrator never wakes.
+                  a message. It stays mounted once opened (the Tabs block
+                  keeps entered panels): unmounting on a tab switch tore
+                  down the EventSource and the remount paid a fresh open plus
+                  the whole backlog read while the UI sat in "Connecting" —
+                  a reconnect on every switch. One stream slot per open agent
+                  page is the cost, well inside the per-agent bound. A
+                  metadata-only administrator never wakes.
                 */}
-                {displayTab === 'chat' && (
-                  <Chat
-                    agentId={agent.id}
-                    agentStatus={status}
-                    wakeOnOpen={agent.role !== 'admin'}
-                    canDelete={agent.role === 'owner'}
-                  />
-                )}
+                <Chat
+                  agentId={agent.id}
+                  agentStatus={status}
+                  wakeOnOpen={agent.role !== 'admin'}
+                  canDelete={agent.role === 'owner'}
+                />
               </Tab>
             )}
             {/* #205 — the pane's OSC 0/2 title while the tab body shows the

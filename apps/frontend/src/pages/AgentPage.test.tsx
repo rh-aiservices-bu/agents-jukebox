@@ -215,7 +215,7 @@ describe('AgentPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('the Chat stream mounts only while selected, and the default follows the user (#361)', async () => {
+  it('the Chat stays mounted across tab switches, and the default follows the user (#361)', async () => {
     const running = { ...AGENT_OWNED, status: 'running' as const };
     const summary = {
       ...toSummary(running),
@@ -243,15 +243,14 @@ describe('AgentPage', () => {
     // The page-level presence follows the same poll as the cards, outside
     // the selected conversation.
     expect(await screen.findByText('Working')).toBeInTheDocument();
-    // Switching away unmounts Chat (its EventSource would otherwise hold a
-    // stream slot while hidden), and the user's choice is not overridden.
+    // Switching away keeps Chat mounted (a tab switch must not tear down
+    // its EventSource and reconnect), and the user's choice is not overridden.
     fireEvent.click(await screen.findByRole('tab', { name: 'Terminal' }));
-    await vi.waitFor(() =>
-      expect(screen.queryByText('Start a conversation')).not.toBeInTheDocument(),
-    );
     expect(
       await screen.findByRole('tab', { name: 'Terminal', selected: true }),
     ).toBeInTheDocument();
+    // The panel is hidden, not unmounted: the stream and its state survive.
+    expect(screen.getByText('Start a conversation')).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('tab', { name: 'Chat' }));
     expect(await screen.findByRole('button', { name: 'Start session' })).toBeInTheDocument();
   });
