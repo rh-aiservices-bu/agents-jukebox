@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1712,6 +1713,45 @@ describe('session host (#352)', () => {
               payload<{ detail?: string }>(event).detail === 'session_not_loaded',
           ),
       ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+});
+
+describe('#379 file frames', () => {
+  it('a file_put round trip journals and sends one file event (change uploaded)', async () => {
+    const harness = await startHost('echo');
+    try {
+      const body = Buffer.from('from the console');
+      harness.console.send({
+        type: 'file_put_begin',
+        transferId: 'file-1',
+        sessionId: SESSION,
+        path: 'uploads/notes.txt',
+        bytes: body.length,
+        limits: { maxBytes: 4096 },
+      });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'file_result' && frame.transferId === 'file-1',
+      );
+      harness.console.send({
+        type: 'file_chunk',
+        transferId: 'file-1',
+        chunkIndex: 0,
+        data: body.toString('base64'),
+      });
+      harness.console.send({
+        type: 'file_put_end',
+        transferId: 'file-1',
+        sha256: createHash('sha256').update(body).digest('hex'),
+      });
+      const event = await harness.console.waitForEvent((draft) => draft.type === 'file');
+      expect(event).toMatchObject({
+        sessionId: SESSION,
+        payload: { path: 'uploads/notes.txt', change: 'uploaded', bytes: body.length },
+      });
+      expect(readFileSync(join(harness.home, 'uploads', 'notes.txt'))).toEqual(body);
     } finally {
       await harness.stop();
     }

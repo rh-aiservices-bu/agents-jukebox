@@ -9,8 +9,8 @@ import {
   isOfferingSourcePath,
   normalizeAgentHost,
   normalizeOfferingRepository,
+  SESSION_FILE_MAX_BYTES_CEILING,
 } from '@agents-jukebox/shared';
-
 import {
   DEFAULT_APPROVED_OFFERING_REGISTRIES,
   DEFAULT_OFFERING_CACHE_ENTRIES,
@@ -27,6 +27,11 @@ import {
   type OfferingSourceConfig,
   type OfferingsConfig,
 } from './offerings/types.js';
+import {
+  SESSION_FILES_MAX_BYTES_DEFAULT,
+  SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+} from './sessions/files-limits.js';
 
 /** #366 — an approved registry is a registry/repository prefix: `host[:port]`
  *  plus optional path segments (the shipped default names the console's own
@@ -76,6 +81,13 @@ export interface BackendConfig {
   // (the `sessionPermissionTimeoutS` precedent), so literal test configs
   // stay unchanged.
   sessionWakeTimeoutS?: number; // SESSION_WAKE_TIMEOUT_S, default 300
+  // #379 — file transfer limits (SESSION_FILES_*): per file, per upload
+  // request and per user per minute. Optional with the compiled defaults so
+  // the literal test configs stay unchanged; a bound violation fails loud at
+  // load (never clamped).
+  sessionFilesMaxBytes?: number; // SESSION_FILES_MAX_BYTES, default 104857600
+  sessionFilesMaxPerRequest?: number; // SESSION_FILES_MAX_PER_REQUEST, default 20
+  sessionFilesRatePerMinute?: number; // SESSION_FILES_RATE_PER_MINUTE, default 60
   // #355 — open SSE stream bounds per agent and per non-admin user
   // (`SESSION_MAX_STREAMS_PER_AGENT` / `SESSION_MAX_STREAMS_PER_USER`).
   // Optional with the compiled defaults so literal test configs stay
@@ -741,6 +753,35 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     'SESSION_WAKE_TIMEOUT_S',
     SESSION_WAKE_TIMEOUT_S_DEFAULT,
   );
+  // #379 — the file transfer limits: per file (bounded by the shared ceiling
+  // the host enforces), the declared count of one upload request, and the
+  // per-user POST rate. Fail loud, never clamp (the OFFERING_SKILL_* rule).
+  const sessionFilesMaxBytes = positiveIntEnv(
+    env,
+    'SESSION_FILES_MAX_BYTES',
+    SESSION_FILES_MAX_BYTES_DEFAULT,
+  );
+  if (sessionFilesMaxBytes > SESSION_FILE_MAX_BYTES_CEILING) {
+    throw new Error(
+      `SESSION_FILES_MAX_BYTES value must be at most ${SESSION_FILE_MAX_BYTES_CEILING}`,
+    );
+  }
+  const sessionFilesMaxPerRequest = positiveIntEnv(
+    env,
+    'SESSION_FILES_MAX_PER_REQUEST',
+    SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  );
+  if (sessionFilesMaxPerRequest > 100) {
+    throw new Error('SESSION_FILES_MAX_PER_REQUEST value must be within 1-100');
+  }
+  const sessionFilesRatePerMinute = positiveIntEnv(
+    env,
+    'SESSION_FILES_RATE_PER_MINUTE',
+    SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+  );
+  if (sessionFilesRatePerMinute > 600) {
+    throw new Error('SESSION_FILES_RATE_PER_MINUTE value must be within 1-600');
+  }
   // #355 — the SSE stream caps: positive ints (positiveIntEnv rejects 0).
   const sessionMaxStreamsPerAgent = positiveIntEnv(
     env,
@@ -909,6 +950,9 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     sessionChannelFrameRate,
     sessionPermissionTimeoutS,
     sessionWakeTimeoutS,
+    sessionFilesMaxBytes,
+    sessionFilesMaxPerRequest,
+    sessionFilesRatePerMinute,
     sessionMaxStreamsPerAgent,
     sessionMaxStreamsPerUser,
     sessionRetentionDays,

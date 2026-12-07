@@ -99,6 +99,9 @@ import {
   createPermissionSweeper,
   createRetentionSweeper,
   createSessionBus,
+  SESSION_FILES_MAX_BYTES_DEFAULT,
+  SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
 } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
@@ -537,6 +540,14 @@ async function run(): Promise<void> {
       // #375 — the deploy-time wake wait projected into the message 202
       // (the client's waking-state bound). Not enforced server-side.
       wakeTimeoutS: config.sessionWakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT,
+      // #379 — the deployed file-transfer limits (per file, per request, per
+      // user per minute). The panel reads the effective values back from
+      // `GET /files/list`.
+      fileLimits: {
+        maxBytes: config.sessionFilesMaxBytes ?? SESSION_FILES_MAX_BYTES_DEFAULT,
+        maxPerRequest: config.sessionFilesMaxPerRequest ?? SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+        ratePerMinute: config.sessionFilesRatePerMinute ?? SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+      },
       frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
       streamLimits: {
         maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,

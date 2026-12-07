@@ -966,6 +966,79 @@ is disconnected so it can resume from `Last-Event-ID`. The console restart
 mid-turn was not exercised in the M23 gate; the reconnect and resume path is
 unit-tested.
 
+### Files API (#379)
+
+The Files surface for the chat: three routes under `/api/agents/:id/files`.
+Bulk content never rides an HTTP request body end to end — it travels over the
+agent's session channel (`sessions/files.ts`, S18's dial-out verdict), and the
+console only streams between `req.raw`/`reply.raw` and the channel. Uploads
+land in the agent home's `uploads/`; the agent's products are read from
+`outputs/`.
+
+| Method and path | Query | Body | Success |
+|---|---|---|---|
+| `GET /api/agents/:id/files/list` | `dir=uploads\|outputs` | — | `200 { dir, entries: [{ name, bytes, modifiedAt }], limits: { maxFileBytes, maxPerRequest } }` |
+| `GET /api/agents/:id/files` | `path=<home-relative>` | — | `200` octet-stream with `Content-Disposition: attachment` and `Content-Length` |
+| `POST /api/agents/:id/files` | `path=<uploads-relative>`, `sessionId`, `count` | raw `application/octet-stream`, `Content-Length` required | `201 { path, bytes, sha256, notified }` |
+
+**Access matrix.** Identical to the session content routes: the owner, a
+shared user and a shared group member are served; a non-owner administrator
+gets `403 admin_metadata_only`; a stranger gets the gate's `404
+agent_not_found`; an unauthenticated call is `401 unauthenticated`. The upload
+additionally needs an active session of that agent (`404 session_not_found`
+for a malformed/foreign/unknown id, `409 session_ended` for an ended or
+content-expired row) and a live channel that advertised the `files` feature
+(`409 agent_not_running` with no channel, `409 files_unsupported` for a
+pre-#379 host).
+
+**Validation and limits.** `path` must be a safe relative path: non-empty,
+≤ 1024 UTF-8 bytes, ≤ 16 segments, no `..`/empty segment, no backslash or
+control character, no segment starting with `.jukebox`. An upload path is
+`uploads/`-relative and validated as the whole composed path, so it can never
+name `outputs/`; a download path is home-relative. `count` is the number of
+files in the user's upload action (default 1): above `SESSION_FILES_MAX_PER_REQUEST`
+(default 20) → `413 too_many_files` before the body is read (the panel refuses
+the same selection first). Missing/non-integer `Content-Length` → `411
+file_length_required`; over `SESSION_FILES_MAX_BYTES` (default 100 MiB) → `413
+file_too_large` before consuming the body, and a body that crosses the cap
+mid-flight is aborted with the same answer. The POST carries the per-route
+rate limit (`SESSION_FILES_RATE_PER_MINUTE`, default 60 per 60 s) → `429
+rate_limited`; the download is an unlimited GET like every other read. The
+deployment's effective values are read back from `GET /files/list`, so the
+panel never hardcodes them.
+
+**Transfer protocol.** An upload sends `file_put_begin { transferId, sessionId,
+path, bytes, limits: { maxBytes } }`, then sequential `file_chunk` frames
+(each at most 128 KiB of raw bytes, base64), then `file_put_end { sha256 }`.
+The session host stages into `.jukebox-upload-<id>.part` in the target
+directory, verifies the SHA-256 the console computed over the streamed bytes,
+`fsync`s, and renames over the target (atomic, same directory, never follows a
+link). A digest mismatch or an aborted/interrupted transfer discards the
+temporary file; no partial file ever becomes visible. A download is the mirror
+image: `file_get` → `file_result` (size) → `file_chunk` frames → `file_end`;
+the console acks each dequeued chunk so the host keeps at most four unacked
+chunks (backpressure), and a stalled transfer is aborted after 120 s. One
+transfer at a time per agent: a competing start answers `409
+file_transfer_busy`. The panel uploads its selection sequentially.
+
+**Confinement and content.** The session host is where the file system is: it
+resolves the agent home once, requires every managed directory to be a real
+directory (never a symlink) whose real path stays under the home, follows a
+download path's symlinks and refuses anything resolving outside the home, and
+refuses a symlinked upload target. The console applies the same normaliser
+before sending. Uploaded content is untrusted: the console never parses,
+executes, previews or logs it, and never injects it into the conversation —
+the agent receives a fixed notification message naming the path. Every
+download is `Content-Type: application/octet-stream` with `Content-Disposition:
+attachment` (an ASCII fallback plus RFC 5987 `filename*`) and
+`Cache-Control: no-store`, so an agent-authored HTML file is never rendered on
+the console origin (ADR-012's accepted limitation is not widened).
+
+**Audit.** Exactly one `file.upload` line per committed upload: `agentId`,
+`sessionId`, `bytes` and the declared `count` — never the path, the file name,
+the digest or the content (invariant 9). No audit line on any refusal and none
+on the two GETs.
+
 ### `GET /api/agents/:id/approved-rules` (#193)
 
 Who: owner, admin or shared (`loadAgentForUser(req, id, { requireOwner:

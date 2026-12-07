@@ -61,6 +61,10 @@ export interface ChannelRegistry {
    *  #375 — a command frame is refused while the hello replay is pending
    *  (the call records the nudge instead of dropping the row). */
   send(agentId: string, frame: SessionFrame): boolean;
+  /** #379 — send one frame and resolve when the socket flushed it (file
+   *  chunks). false when no live channel accepted it or it closed mid-write.
+   *  No replay gate: a file frame is not an outbox command. */
+  sendAsync(agentId: string, frame: SessionFrame): Promise<boolean>;
   /** #375 — the hello replay (resume acks + outbox drain) finished: from
    *  here a direct send is ordered after it. Identity-checked; false when
    *  the socket was replaced or closed. */
@@ -149,6 +153,22 @@ export function createChannelRegistry(): ChannelRegistry {
       }
       entry.socket.send(JSON.stringify(frame));
       return true;
+    },
+    sendAsync(agentId, frame) {
+      const entry = channels.get(agentId);
+      if (!isOpen(entry)) {
+        return Promise.resolve(false);
+      }
+      const payload = JSON.stringify(frame);
+      // Executor form (not `Promise.withResolvers` — the backend's ES2022 lib
+      // predates it; the `agent-lock.ts` precedent).
+      return new Promise<boolean>((resolve) => {
+        try {
+          entry.socket.send(payload, (err?: Error) => resolve(err === undefined));
+        } catch {
+          resolve(false);
+        }
+      });
     },
     markReady(agentId, socket) {
       const entry = channels.get(agentId);

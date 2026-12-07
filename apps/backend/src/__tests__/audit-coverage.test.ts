@@ -71,6 +71,8 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/agents/:id/sessions/:sid/permissions/:requestId': AUDIT_EVENTS.sessionPermission,
   // #362 — the owner-only session DELETE (one line, ids only).
   'DELETE /api/agents/:id/sessions/:sid': AUDIT_EVENTS.sessionDelete,
+  // #379 — one line per committed upload: sizes and counts only.
+  'POST /api/agents/:id/files': AUDIT_EVENTS.fileUpload,
 };
 
 /** Every unsafe route registered on the console app instance (#113 widened
@@ -141,15 +143,16 @@ describe('#194 audit coverage', () => {
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('32 mapped + 6 exempt = 38 unsafe routes', async () => {
-    // 38 = 32 audited + 2 exemptions + #113's four-row transport class
+  it('33 mapped + 6 exempt = 39 unsafe routes', async () => {
+    // 39 = 33 audited + 2 exemptions + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
-    // a route also disappeared. The two lanes each added one row:
-    // `POST /api/agents/from-offering` (#367, M25) and
-    // `PUT /api/agents/:id/keep-running` (#374, M26).
+    // a route also disappeared. Each lane added one row:
+    // `POST /api/agents/from-offering` (#367, M25),
+    // `PUT /api/agents/:id/keep-running` (#374, M26) and
+    // `POST /api/agents/:id/files` (#379, M27).
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(38);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(32);
+    expect(routes).toHaveLength(39);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(33);
     expect(EXEMPT.size).toBe(6);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.

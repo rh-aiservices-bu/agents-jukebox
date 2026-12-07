@@ -224,6 +224,22 @@ spec:
             - name: SESSION_RETENTION_DAYS
               value: {{ $sessions.retentionDays | int | quote }}
             {{- end }}
+            # #379 — the file transfer limits (per file, per request, per user
+            # per minute). Nil-safe like the rest: the backend's compiled
+            # defaults apply when a key is absent, and `| int` keeps the
+            # fail-loud positiveIntEnv contract.
+            {{- if not (kindIs "invalid" $sessions.filesMaxBytes) }}
+            - name: SESSION_FILES_MAX_BYTES
+              value: {{ $sessions.filesMaxBytes | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $sessions.filesMaxPerRequest) }}
+            - name: SESSION_FILES_MAX_PER_REQUEST
+              value: {{ $sessions.filesMaxPerRequest | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $sessions.filesRatePerMinute) }}
+            - name: SESSION_FILES_RATE_PER_MINUTE
+              value: {{ $sessions.filesRatePerMinute | int | quote }}
+            {{- end }}
             # #365 — offerings: the approved sources and the trusted discovery
             # location are non-secret platform configuration; the private
             # source token is a mounted-Secret file PATH only (invariant 3,

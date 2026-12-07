@@ -46,6 +46,78 @@ export const SESSION_MESSAGE_MAX_BYTES = 32_768;
  *  a chunk is ~171 KiB of base64 and its frame stays well under the cap. */
 export const SKILL_INSTALL_CHUNK_BYTES = 131_072;
 
+/** #379 — raw bytes of one `file_chunk` frame (base64 inflates 4/3 → ~171 KiB,
+ *  well under the 256 KiB frame cap). */
+export const SESSION_FILE_CHUNK_BYTES = 131_072;
+/** #379 — unacked host→console chunks (download backpressure window). */
+export const SESSION_FILE_CHUNK_WINDOW = 4;
+/** #379 — compiled ceiling for a carried `limits.maxBytes` (host refusal,
+ *  never clamp). */
+export const SESSION_FILE_MAX_BYTES_CEILING = 536_870_912; // 512 MiB
+export const SESSION_FILE_PATH_MAX_BYTES = 1024;
+export const SESSION_FILE_COMPONENT_MAX_BYTES = 255;
+export const SESSION_FILE_PATH_MAX_DEPTH = 16;
+export const SESSION_FILE_LIST_MAX_ENTRIES = 1000;
+export const SESSION_FILE_UPLOADS_DIR = 'uploads';
+export const SESSION_FILE_OUTPUTS_DIR = 'outputs';
+export const SESSION_FILE_DIRS = [SESSION_FILE_UPLOADS_DIR, SESSION_FILE_OUTPUTS_DIR] as const;
+export type SessionFileDir = (typeof SESSION_FILE_DIRS)[number];
+/** #379 — hello capability: the host can carry the file frames below. */
+export const SESSION_HOST_FEATURES = ['files'] as const;
+export type SessionHostFeature = (typeof SESSION_HOST_FEATURES)[number];
+
+const UTF8 = new TextEncoder();
+
+/** C0 + DEL, per code unit (Biome's `noControlCharactersInRegex` bans the
+ *  regex form; the `harness-catalog.ts` precedent). Local on purpose: this
+ *  module stands alone (no sibling import). */
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** #379 — a safe, home-relative path: non-empty, <= 1024 UTF-8 bytes, <= 16
+ *  segments, no leading/trailing '/', no empty/'.'/'..' segment, no '\', no
+ *  C0/DEL control, every segment <= 255 UTF-8 bytes and not starting with
+ *  '.jukebox' (the host's reserved prefix). Returns the canonical spelling
+ *  (segments joined by '/') or undefined. Pure: the backend, the host and
+ *  both test suites call this one function, so the checks cannot drift. */
+export function normalizeAgentRelativePath(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) {
+    return undefined;
+  }
+  if (UTF8.encode(value).length > SESSION_FILE_PATH_MAX_BYTES) {
+    return undefined;
+  }
+  if (value.startsWith('/') || value.endsWith('/') || value.includes('\\')) {
+    return undefined;
+  }
+  if (hasControlChar(value)) {
+    return undefined;
+  }
+  const segments = value.split('/');
+  if (segments.length > SESSION_FILE_PATH_MAX_DEPTH) {
+    return undefined;
+  }
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      return undefined;
+    }
+    if (segment.startsWith('.jukebox')) {
+      return undefined;
+    }
+    if (UTF8.encode(segment).length > SESSION_FILE_COMPONENT_MAX_BYTES) {
+      return undefined;
+    }
+  }
+  return segments.join('/');
+}
+
 /** App-defined upgrade close codes, distinct from the TERM_CLOSE_* set. */
 export const SESSION_CLOSE_PROTOCOL = 4410;
 export const SESSION_CLOSE_FRAME_TOO_LARGE = 4411;
@@ -317,6 +389,9 @@ export interface SessionHelloFrame {
   type: 'hello';
   protocol: number;
   agentId: string;
+  /** #379 — additive capabilities the host can carry. Absent on a pre-#379
+   *  host, which answers every file route `409 files_unsupported`. */
+  features?: SessionHostFeature[];
 }
 
 export interface SessionEventFrame {
@@ -380,6 +455,103 @@ export interface SkillInstalledFrame {
   bound?: 'bytes' | 'files' | 'depth';
 }
 
+/** #379 — every terminal file-transfer failure. Codes only: a path, a name or
+ *  an `fs` message never travels on a frame. */
+export type FileTransferCode =
+  | 'busy'
+  | 'invalid_transfer'
+  | 'invalid_path'
+  | 'too_large'
+  | 'digest_mismatch'
+  | 'not_found'
+  | 'not_regular'
+  | 'io'
+  | 'aborted';
+
+const FILE_TRANSFER_CODES: readonly FileTransferCode[] = [
+  'busy',
+  'invalid_transfer',
+  'invalid_path',
+  'too_large',
+  'digest_mismatch',
+  'not_found',
+  'not_regular',
+  'io',
+  'aborted',
+];
+
+/** Console → host. The path is home-relative and its first segment is
+ *  `uploads`; `bytes` is the exact body length (Content-Length required). */
+export interface FilePutBeginFrame {
+  type: 'file_put_begin';
+  transferId: string;
+  sessionId: string;
+  path: string;
+  bytes: number;
+  limits: { maxBytes: number };
+}
+export interface FileChunkFrame {
+  type: 'file_chunk';
+  transferId: string;
+  chunkIndex: number;
+  /** base64 of at most `SESSION_FILE_CHUNK_BYTES` raw bytes. */
+  data: string;
+}
+export interface FilePutEndFrame {
+  type: 'file_put_end';
+  transferId: string;
+  sha256: string;
+}
+export interface FileAbortFrame {
+  type: 'file_abort';
+  transferId: string;
+}
+export interface FileGetFrame {
+  type: 'file_get';
+  transferId: string;
+  path: string;
+  limits: { maxBytes: number };
+}
+export interface FileChunkAckFrame {
+  type: 'file_chunk_ack';
+  transferId: string;
+  chunkIndex: number;
+}
+/** The current step's answer: begin accepted / put committed (ok), or the
+ *  terminal failure. One frame type keeps the union small; the transfer
+ *  state machine knows which step it is waiting for. */
+export interface FileResultFrame {
+  type: 'file_result';
+  transferId: string;
+  ok: boolean;
+  code?: FileTransferCode;
+  bytes?: number;
+}
+/** Host → console: every chunk of a download has been sent and acked. */
+export interface FileEndFrame {
+  type: 'file_end';
+  transferId: string;
+}
+
+/** Console → host (agent-scoped, never an outbox command). */
+export interface FileListRequestFrame {
+  type: 'file_list';
+  requestId: string;
+  dir: SessionFileDir;
+}
+export interface FileListEntry {
+  name: string;
+  bytes: number;
+  modifiedAt: string;
+}
+export interface FileListResultFrame {
+  type: 'file_list_result';
+  requestId: string;
+  ok: boolean;
+  entries?: FileListEntry[];
+  code?: FileTransferCode;
+}
+
 export type SessionFrame =
   | SessionHelloFrame
   | SessionEventFrame
@@ -387,7 +559,17 @@ export type SessionFrame =
   | SessionRevokedFrame
   | SessionCommandFrame
   | SessionCommandAckFrame
-  | SkillInstalledFrame;
+  | SkillInstalledFrame
+  | FilePutBeginFrame
+  | FileChunkFrame
+  | FilePutEndFrame
+  | FileAbortFrame
+  | FileGetFrame
+  | FileChunkAckFrame
+  | FileResultFrame
+  | FileEndFrame
+  | FileListRequestFrame
+  | FileListResultFrame;
 
 export type SessionCommand =
   | {
@@ -437,6 +619,56 @@ export const SESSION_COMMAND_KINDS = [
   'install_skills',
 ] as const satisfies readonly SessionCommandKind[];
 
+const TRANSFER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function isTransferId(value: unknown): value is string {
+  return typeof value === 'string' && TRANSFER_ID_PATTERN.test(value);
+}
+
+function isFileTransferCode(value: unknown): value is FileTransferCode {
+  return typeof value === 'string' && (FILE_TRANSFER_CODES as readonly string[]).includes(value);
+}
+
+/** Canonical base64: length % 4 === 0, the alphabet, at most two padding
+ *  characters; returns the decoded byte count or undefined. */
+function base64Bytes(value: unknown): number | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0) {
+    return undefined;
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    return undefined;
+  }
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  return (value.length / 4) * 3 - padding;
+}
+
+function isFileLimits(value: unknown): value is { maxBytes: number } {
+  return (
+    isRecord(value) &&
+    typeof value.maxBytes === 'number' &&
+    Number.isInteger(value.maxBytes) &&
+    value.maxBytes >= 1 &&
+    value.maxBytes <= SESSION_FILE_MAX_BYTES_CEILING
+  );
+}
+
+function isFileListEntry(value: unknown): value is FileListEntry {
+  return (
+    isRecord(value) &&
+    typeof value.name === 'string' &&
+    value.name.length > 0 &&
+    UTF8.encode(value.name).length <= SESSION_FILE_COMPONENT_MAX_BYTES &&
+    typeof value.bytes === 'number' &&
+    Number.isInteger(value.bytes) &&
+    value.bytes >= 0 &&
+    typeof value.modifiedAt === 'string'
+  );
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
 export function isSessionFrame(value: unknown): value is SessionFrame {
   if (!isRecord(value)) {
     return false;
@@ -446,7 +678,14 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       return (
         typeof value.protocol === 'number' &&
         Number.isInteger(value.protocol) &&
-        isNonEmptyString(value.agentId)
+        isNonEmptyString(value.agentId) &&
+        (value.features === undefined ||
+          (Array.isArray(value.features) &&
+            value.features.every(
+              (feature) =>
+                typeof feature === 'string' &&
+                (SESSION_HOST_FEATURES as readonly string[]).includes(feature),
+            )))
       );
     case 'event':
       return isSessionEventDraft(value.event);
@@ -484,6 +723,64 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
           value.bound === 'bytes' ||
           value.bound === 'files' ||
           value.bound === 'depth')
+      );
+    case 'file_put_begin':
+      return (
+        isTransferId(value.transferId) &&
+        isNonEmptyString(value.sessionId) &&
+        normalizeAgentRelativePath(value.path) !== undefined &&
+        isNonNegativeInt(value.bytes) &&
+        isFileLimits(value.limits) &&
+        value.bytes <= value.limits.maxBytes
+      );
+    case 'file_get':
+      return (
+        isTransferId(value.transferId) &&
+        normalizeAgentRelativePath(value.path) !== undefined &&
+        isFileLimits(value.limits)
+      );
+    case 'file_chunk': {
+      const decoded = base64Bytes(value.data);
+      return (
+        isTransferId(value.transferId) &&
+        isNonNegativeInt(value.chunkIndex) &&
+        decoded !== undefined &&
+        decoded <= SESSION_FILE_CHUNK_BYTES
+      );
+    }
+    case 'file_put_end':
+      return (
+        isTransferId(value.transferId) &&
+        typeof value.sha256 === 'string' &&
+        /^[0-9a-f]{64}$/.test(value.sha256)
+      );
+    case 'file_abort':
+    case 'file_end':
+      return isTransferId(value.transferId);
+    case 'file_chunk_ack':
+      return isTransferId(value.transferId) && isNonNegativeInt(value.chunkIndex);
+    case 'file_result':
+      return (
+        isTransferId(value.transferId) &&
+        typeof value.ok === 'boolean' &&
+        (value.code === undefined || isFileTransferCode(value.code)) &&
+        (value.bytes === undefined || isNonNegativeInt(value.bytes))
+      );
+    case 'file_list':
+      return (
+        isNonEmptyString(value.requestId) &&
+        typeof value.dir === 'string' &&
+        (SESSION_FILE_DIRS as readonly string[]).includes(value.dir)
+      );
+    case 'file_list_result':
+      return (
+        isNonEmptyString(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.entries === undefined ||
+          (Array.isArray(value.entries) &&
+            value.entries.length <= SESSION_FILE_LIST_MAX_ENTRIES &&
+            value.entries.every(isFileListEntry))) &&
+        (value.code === undefined || isFileTransferCode(value.code))
       );
     default:
       return false;
@@ -669,6 +966,42 @@ export const agentSessionCancelPath = (agentId: string, sessionId: string) =>
   `${agentSessionPath(agentId, sessionId)}/cancel`;
 export const agentSessionPermissionPath = (agentId: string, sessionId: string, requestId: string) =>
   `${agentSessionPath(agentId, sessionId)}/permissions/${enc(requestId)}`;
+
+// #379 — the Files API. Uploads and downloads travel over the session channel;
+// these paths are only the HTTP face.
+export const agentFilesPath = (agentId: string) => `/api/agents/${enc(agentId)}/files`;
+/** `path` is home-relative for downloads. */
+export const agentFileDownloadPath = (agentId: string, path: string) =>
+  `${agentFilesPath(agentId)}?path=${enc(path)}`;
+export const agentFileListPath = (agentId: string, dir: SessionFileDir) =>
+  `${agentFilesPath(agentId)}/list?dir=${enc(dir)}`;
+/** `path` is uploads-relative for uploads. */
+export const agentFileUploadPath = (
+  agentId: string,
+  input: { path: string; sessionId: string; count?: number },
+) => {
+  const q = new URLSearchParams({ path: input.path, sessionId: input.sessionId });
+  if (input.count !== undefined) {
+    q.set('count', String(input.count));
+  }
+  return `${agentFilesPath(agentId)}?${q.toString()}`;
+};
+
+export interface FileLimitsInfo {
+  maxFileBytes: number;
+  maxPerRequest: number;
+}
+export interface FileListResponse {
+  dir: SessionFileDir;
+  entries: FileListEntry[];
+  limits: FileLimitsInfo;
+}
+export interface FileUploadResponse {
+  path: string;
+  bytes: number;
+  sha256: string;
+  notified: boolean;
+}
 
 export interface SessionSummary {
   id: string;

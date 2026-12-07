@@ -64,8 +64,12 @@ import { registerSecurityHeaders } from './security-headers.js';
 import {
   type ChannelRegistry,
   createChannelRegistry,
+  createFileTransfers,
   createSessionBus,
   createSessionStreams,
+  FILE_LIMITS_DEFAULT,
+  type FileLimits,
+  type FileTransfers,
   registerSessionChannelRoutes,
   registerSessionRoutes,
   type SessionApiStores,
@@ -248,6 +252,12 @@ export interface CreateAppOptions {
     /** #375 — the deploy-time wake wait in seconds; absent = the compiled
      *  300 (optional so the DB-free session blocks stay unchanged). */
     wakeTimeoutS?: number;
+    /** #379 — the deployed file-transfer limits; absent = the compiled
+     *  `FILE_LIMITS_DEFAULT` (100 MiB / 20 / 60). */
+    fileLimits?: FileLimits;
+    /** #379 — test seam: a pre-bound broker (the `registry` precedent). A
+     *  DB-free app builds its own; production passes neither. */
+    files?: FileTransfers;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -495,6 +505,17 @@ export async function registerRoutes(
     sessionsOptions === undefined
       ? undefined
       : (sessionsOptions.registry ?? createChannelRegistry());
+  // #379 — the one process-wide file broker (single replica, ADR-016 D7): the
+  // channel marks an agent file-capable at hello, the three routes start
+  // transfers, and inbound file frames land back here.
+  const fileTransfers: FileTransfers | undefined =
+    channelRegistry === undefined
+      ? undefined
+      : (sessionsOptions?.files ??
+        createFileTransfers({
+          send: (agentId, frame) => channelRegistry.sendAsync(agentId, frame),
+          limits: sessionsOptions?.fileLimits ?? FILE_LIMITS_DEFAULT,
+        }));
   const sessionStreams: SessionStreams | undefined =
     options?.agents !== undefined && sessionApi !== undefined && sessionBus !== undefined
       ? createSessionStreams({
@@ -604,6 +625,7 @@ export async function registerRoutes(
       upgradeRoutes,
       log: app.log,
       registry: channelRegistry,
+      ...(fileTransfers === undefined ? {} : { files: fileTransfers }),
       // #368 — skill delivery is part of provisioning; an app without it
       // keeps today's behavior (and fails closed only when an agent actually
       // declares skills).
@@ -837,7 +859,8 @@ export async function registerRoutes(
       options.sessions?.api !== undefined &&
       sessionStreams !== undefined &&
       sessionBus !== undefined &&
-      channelRegistry !== undefined
+      channelRegistry !== undefined &&
+      fileTransfers !== undefined
     ) {
       sessionService = registerSessionRoutes(app, {
         loadAgentForUser,
@@ -866,6 +889,7 @@ export async function registerRoutes(
         channels: channelRegistry,
         streams: sessionStreams,
         permissions: options.sessions.permissions,
+        files: fileTransfers,
         ...(options.sessions.firstTasks === undefined
           ? {}
           : { firstTasks: options.sessions.firstTasks }),

@@ -29,6 +29,7 @@ import {
   type Agent,
   CONSOLE_CHANNEL_PATH_PREFIX,
   checkSessionEventDraft,
+  isSessionFrame,
   type OfferingSkillRevision,
   SESSION_CLOSE_FOREIGN,
   SESSION_CLOSE_FRAME_TOO_LARGE,
@@ -65,6 +66,7 @@ import {
   type UpgradeRoute,
 } from '../upgrade.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import type { FileTransfers } from './files.js';
 import { deliverGatedFirstTask } from './first-task.js';
 import { permissionRequestInput } from './permissions.js';
 import { type ChannelRegistry, createChannelRegistry } from './registry.js';
@@ -217,6 +219,9 @@ export interface SessionChannelDeps {
   skillInstallTimeoutMs?: number;
   /** #368 — the recorded start failure #367's setup status surfaces. */
   setOfferingStartError?: (agentId: string, error: string | null) => Promise<unknown>;
+  /** #379 — the file transfer broker: the hello's `features` marks the agent
+   *  file-capable and inbound file frames are dispatched to it. */
+  files?: FileTransfers;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -830,7 +835,11 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       });
     };
 
-    const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
+    const onHello = async (frame: {
+      protocol: number;
+      agentId: string;
+      features: string[] | undefined;
+    }): Promise<void> => {
       if (state.hello) {
         close(SESSION_CLOSE_PROTOCOL, 'duplicate_hello');
         return;
@@ -864,8 +873,12 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       const previous = registry.register(agentId, ws, requestDrain);
       if (previous !== undefined) {
+        // #379 — a replaced channel's transfers cannot be answered; fail them
+        // before the successor's capability is recorded.
+        deps.files?.abortAgent(agentId);
         closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
       }
+      deps.files?.setSupported(agentId, frame.features?.includes('files') === true);
       deps.log.info({ agentId }, 'session channel open');
       try {
         const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
@@ -1061,6 +1074,17 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         // limiter the prompts/events depend on.
         tokens = Math.min(frameRate * 2, tokens + 1);
       }
+      // #379 — the same refund for bulk file frames, ONLY while a matching
+      // transfer is active: a 100 MB download must not trip 4412, while every
+      // non-transfer frame still spends a token normally (A12, the #368
+      // install-ACK pattern).
+      if (
+        (frame.type === 'file_chunk' || frame.type === 'file_chunk_ack') &&
+        typeof frame.transferId === 'string' &&
+        deps.files?.ownsTransfer(agentId, frame.transferId) === true
+      ) {
+        tokens = Math.min(frameRate * 2, tokens + 1);
+      }
       switch (frame.type) {
         case 'hello': {
           if (
@@ -1072,7 +1096,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
             return;
           }
-          await onHello({ protocol: frame.protocol, agentId: frame.agentId });
+          if (
+            frame.features !== undefined &&
+            (!Array.isArray(frame.features) ||
+              frame.features.some((feature) => typeof feature !== 'string'))
+          ) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
+            return;
+          }
+          await onHello({
+            protocol: frame.protocol,
+            agentId: frame.agentId,
+            features: frame.features as string[] | undefined,
+          });
           return;
         }
         case 'event': {
@@ -1146,6 +1182,25 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           });
           return;
         }
+        case 'file_result':
+        case 'file_chunk':
+        case 'file_end':
+        case 'file_list_result': {
+          // #379 — host → console file frames answer an active transfer; a
+          // host never sends them unsolicited.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame)) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.files?.handleFrame(agentId, frame) !== true) {
+            close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+          }
+          return;
+        }
         default:
           close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
       }
@@ -1198,6 +1253,8 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // queue (prior errors swallowed) so an in-flight status write always
       // lands before the clear — otherwise it could resurrect the tier.
       if (registry.remove(agentId, ws)) {
+        // #379 — the channel is gone: fail its transfer and clear support.
+        deps.files?.abortAgent(agentId);
         void enqueuePresence(agentId, async () => {
           // A successor may have registered before this clear's turn: its
           // tier is live, so the predecessor must not clear it.

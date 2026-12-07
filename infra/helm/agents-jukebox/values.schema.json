@@ -56,6 +56,24 @@
           "minimum": 0,
           "maximum": 3650,
           "description": "SESSION_RETENTION_DAYS (#362): days of conversation content to keep after a session's last activity; 0 = keep everything (valid here, unlike the other session values). Expiry keeps the row and next_seq and clears the title. The backend fails loud at boot outside 0-3650 and the chart schema rejects it before render. Nil-safe: a release predating it renders nothing (backend default 90)."
+        },
+        "filesMaxBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 536870912,
+          "description": "SESSION_FILES_MAX_BYTES (#379): per-file upload/download cap in bytes. The host refuses a carried limit above the shared 512 MiB ceiling; the backend fails loud at boot outside 1..536870912 and the chart schema rejects it before render. Nil-safe: a release predating it renders nothing (backend default 104857600)."
+        },
+        "filesMaxPerRequest": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "SESSION_FILES_MAX_PER_REQUEST (#379): the declared count cap of one upload request. The backend refuses a larger declaration as 413 too_many_files; the loader fails loud outside 1..100 and the chart schema rejects it before render. Nil-safe: a release predating it renders nothing (backend default 20)."
+        },
+        "filesRatePerMinute": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600,
+          "description": "SESSION_FILES_RATE_PER_MINUTE (#379): per-user POST /files rate in a 60 s window (429 rate_limited). The loader fails loud outside 1..600 and the chart schema rejects it before render. Nil-safe: a release predating it renders nothing (backend default 60)."
         }
       }
     },

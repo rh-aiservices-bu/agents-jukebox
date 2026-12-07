@@ -15,6 +15,10 @@ export interface LogFields {
   bytes?: number;
   delayMs?: number;
   closeCode?: number;
+  /** #379 — ids and sizes only: a path, name or content is never a field. */
+  transferId?: string;
+  direction?: 'upload' | 'download';
+  chunkIndex?: number;
 }
 
 export type Logger = (fields: LogFields) => void;

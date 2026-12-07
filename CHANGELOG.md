@@ -19,6 +19,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and a session-host ACP adapter that offers only allow once, allow for this
   session and deny, never a permanent allow. The messaging gateway and cron
   scheduler are not started.
+- feat(m27): upload and download files through the session channel
+  (#379, M27) — the chat gains a Files panel: a file dropped there is streamed
+  over the agent's authenticated session channel (never the gRPC exec stream)
+  into the agent home's `uploads/` in 128 KiB chunks, staged beside the target,
+  SHA-256 verified and renamed atomically, and the agent is told about it with
+  one fixed notification message; an agent's products in `outputs/` download
+  as `Content-Disposition: attachment` with a generic content type, so an
+  agent-authored HTML file is never rendered on the console origin. Path
+  confinement is enforced in the session host (`realpath`, symlinks followed,
+  anything outside the agent home refused) and validated again in the console;
+  one transfer at a time per agent, downloads keep four unacked chunks
+  (backpressure) and the console never holds a whole file. The new
+  `SESSION_FILES_MAX_BYTES` (100 MiB), `SESSION_FILES_MAX_PER_REQUEST` (20) and
+  `SESSION_FILES_RATE_PER_MINUTE` (60) deployment settings bound a transfer
+  with `413`/`429`, and every committed upload writes one `file.upload` audit
+  line carrying sizes and counts only — never the file name.
 
 ## [0.8.1] — 2026-12-07
 

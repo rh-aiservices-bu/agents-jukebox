@@ -687,6 +687,19 @@ candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
 
+### `sessions.filesMaxBytes`, `sessions.filesMaxPerRequest`, `sessions.filesRatePerMinute` (#379)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.filesMaxBytes` | `SESSION_FILES_MAX_BYTES` | `104857600` | Per-file upload/download cap (100 MiB). An upload whose declared `Content-Length` exceeds it answers `413 file_too_large` before the body is read, and a stream crossing it is aborted the same way; a download above it answers `413`. Integer `1..536870912` (the shared `SESSION_FILE_MAX_BYTES_CEILING` the host refuses above — never clamped); the backend fails loud at boot (`positiveIntEnv` + the ceiling) and `values.schema.json` rejects the range before render. Nil-safe: a release predating the key renders nothing and the compiled default applies. |
+| `sessions.filesMaxPerRequest` | `SESSION_FILES_MAX_PER_REQUEST` | `20` | The declared `count` cap of one upload request (`413 too_many_files`); the panel refuses a larger selection before sending. Integer `1..100`; the backend loader fails loud outside it and the schema rejects it. Nil-safe like every session key. |
+| `sessions.filesRatePerMinute` | `SESSION_FILES_RATE_PER_MINUTE` | `60` | Per-user `POST /api/agents/:id/files` rate in a 60 s bucket (`429 rate_limited`); the per-request `count` cap plus this rate bound the cross-request volume of the one-file-per-request raw-body form. Integer `1..600`; the backend loader fails loud outside it and the schema rejects it. Nil-safe. |
+
+The download route is an unlimited GET like every other read (it streams from
+the channel, holds no console memory for the body, and the per-transfer
+window is the flow control), and the panel reads the effective limits back
+from `GET /files/list` rather than hardcoding them.
+
 ### Offerings (#365, M25)
 
 The console validates every Record Store offering definition itself, whether

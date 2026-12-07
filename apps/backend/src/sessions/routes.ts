@@ -24,12 +24,29 @@
 // Audit (ADR-015): create/message/cancel/delete/permission each emit exactly
 // one event; the lines carry ids, the seq, the text's byte length and the
 // chosen option — never the text, the title or the request's description.
+//
+// #379 — the Files routes: list/download/upload. Bulk content travels over the
+// session channel (`sessions/files.ts`); the upload route streams the request
+// body slice by slice, so the console never holds a whole file. Uploads land
+// in `uploads/`, the agent's products in `outputs/`; a download is always
+// `Content-Disposition: attachment` with a generic content type, so an
+// agent-authored HTML file is never rendered on the console origin.
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+
 import type { Agent, AgentStatus } from '@agents-jukebox/shared';
+import {
+  SESSION_FILE_CHUNK_BYTES,
+  SESSION_FILE_DIRS,
+  type SessionFileDir,
+} from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   ADMIN_METADATA_ONLY,
+  AGENT_NOT_RUNNING,
   type AgentCaller,
   type AgentErrorBody,
+  agentError,
   callerFromRequest,
   INVALID_BODY,
   type LoadAgentForUser,
@@ -44,6 +61,21 @@ import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
 import type { SessionBus } from './bus.js';
 import type { FirstTaskStore } from './channel.js';
 import {
+  contentDisposition,
+  FILE_LENGTH_REQUIRED,
+  FILE_TOO_LARGE,
+  FILE_TRANSFER_FAILED,
+  FILES_UNSUPPORTED,
+  type FileTransfers,
+  fileFailureResponse,
+  INVALID_DIR,
+  INVALID_FILE_PATH,
+  parseDownloadPath,
+  parseUploadPath,
+  TOO_MANY_FILES,
+  uploadedFileNote,
+} from './files.js';
+import {
   createPermissionDecision,
   PERMISSION_REQUEST_ID_MAX_LENGTH,
   PERMISSION_REQUEST_NOT_FOUND,
@@ -57,6 +89,7 @@ import {
   parseAfterValue,
   parseSessionCreateBody,
   parseSessionMessageBody,
+  SESSION_ENDED,
   SESSION_NOT_FOUND,
   type SessionApiStores,
   type SessionService,
@@ -85,6 +118,10 @@ export interface SessionRouteDeps {
   streams: SessionStreams;
   /** #356 — the permission state row's bound store (decision route). */
   permissions: SessionPermissionStore;
+  /** #379 — the file transfer broker (one process-wide instance). Required:
+   *  a forgotten production wiring is a compile error, the `permissions`
+   *  precedent. */
+  files: FileTransfers;
   /** #369 r6 — the readiness-recovery delivery attempt (live executable
    *  channel only). Absent = no attempt (test apps). */
   firstTasks?: FirstTaskStore;
@@ -108,6 +145,26 @@ function sessionRouteErrorHandler(
     return;
   }
   session500(err, req, reply);
+}
+
+/** #379 — the files routes' handler. Same 429 recognition as the session
+ *  handler; a 5xx line carries the agent id and a fixed code only, NEVER
+ *  `err.message` (a filesystem or URL error message can embed a path). */
+function filesRouteErrorHandler(err: FastifyError, req: FastifyRequest, reply: FastifyReply): void {
+  if (err.statusCode === 429 && 'error' in err && err.error !== undefined) {
+    reply.code(429).send(RATE_LIMIT_BODY);
+    return;
+  }
+  if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+    reply.code(err.statusCode).send(INVALID_BODY);
+    return;
+  }
+  let agentId: string | undefined;
+  if (typeof req.params === 'object' && req.params !== null && 'id' in req.params) {
+    agentId = typeof req.params.id === 'string' ? req.params.id : undefined;
+  }
+  req.log.error({ agentId, code: 'file_route_failed' }, 'files route failed');
+  reply.code(500).send(agentError('internal', 'internal error'));
 }
 
 export function registerSessionRoutes(
@@ -511,6 +568,237 @@ export function registerSessionRoutes(
       });
     },
   );
+
+  // 9-11. #379 — the Files routes. All three resolve the agent through the
+  // same gate as the session family and refuse a non-owner administrator
+  // (`403 admin_metadata_only`); a stranger gets the gate's `404`. The upload
+  // needs an active session of this agent and a live channel that advertises
+  // the `files` feature.
+  app.get<{ Params: { id: string }; Querystring: { dir?: unknown } }>(
+    '/api/agents/:id/files/list',
+    { errorHandler: filesRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
+      const dir = req.query.dir;
+      if (typeof dir !== 'string' || !(SESSION_FILE_DIRS as readonly string[]).includes(dir)) {
+        return reply.code(400).send(INVALID_DIR);
+      }
+      if (!deps.channels.has(lookup.agent.id)) {
+        return reply.code(409).send(AGENT_NOT_RUNNING);
+      }
+      const result = await deps.files.list(lookup.agent.id, dir as SessionFileDir);
+      if (!result.ok) {
+        const mapped = fileFailureResponse(result.code);
+        return reply.code(mapped.status).send(mapped.body);
+      }
+      return reply.code(200).send({
+        dir,
+        entries: result.value,
+        limits: {
+          maxFileBytes: deps.files.limits.maxBytes,
+          maxPerRequest: deps.files.limits.maxPerRequest,
+        },
+      });
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { path?: unknown } }>(
+    '/api/agents/:id/files',
+    { errorHandler: filesRouteErrorHandler },
+    async (req, reply) => {
+      const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: false });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      if (lookup.role === 'admin') {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
+      }
+      const path = parseDownloadPath(req.query.path);
+      if (path === undefined) {
+        return reply.code(400).send(INVALID_FILE_PATH);
+      }
+      if (!deps.channels.has(lookup.agent.id)) {
+        return reply.code(409).send(AGENT_NOT_RUNNING);
+      }
+      const started = await deps.files.startDownload(lookup.agent.id, path);
+      if (!started.ok) {
+        const mapped = fileFailureResponse(started.code);
+        return reply.code(mapped.status).send(mapped.body);
+      }
+      const download = started.value;
+      // The reply is claimed: a failure after this point can only destroy the
+      // connection (the client sees a truncated download, never a mixture).
+      reply.hijack();
+      try {
+        reply.raw.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-disposition': contentDisposition(path.split('/').at(-1) ?? ''),
+          'content-length': String(download.bytes),
+          'cache-control': 'no-store',
+        });
+        reply.raw.flushHeaders();
+        for await (const chunk of download.chunks) {
+          if (!reply.raw.write(chunk)) {
+            await once(reply.raw, 'drain');
+          }
+        }
+        reply.raw.end();
+      } catch {
+        reply.raw.destroy();
+      } finally {
+        download.close();
+      }
+      return;
+    },
+  );
+
+  // The raw-body form (A1): one file per request, `application/octet-stream`,
+  // `Content-Length` required. The parser hands the raw stream through; the
+  // handler slices it (one frame at a time) so the console never buffers the
+  // body. Its own encapsulated scope keeps the parser local (the root JSON
+  // parser is untouched).
+  app.register(async (scope) => {
+    scope.addContentTypeParser('application/octet-stream', (_req, payload, done) => {
+      done(null, payload);
+    });
+    scope.post<{
+      Params: { id: string };
+      Querystring: { path?: unknown; sessionId?: unknown; count?: unknown };
+    }>(
+      '/api/agents/:id/files',
+      {
+        errorHandler: filesRouteErrorHandler,
+        config: { rateLimit: { max: deps.files.limits.ratePerMinute, timeWindow: 60_000 } },
+      },
+      async (req, reply) => {
+        const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: false });
+        if (!lookup.ok) {
+          return reply.code(lookup.status).send(lookup.body);
+        }
+        if (lookup.role === 'admin') {
+          return reply.code(403).send(ADMIN_METADATA_ONLY);
+        }
+        const agentId = lookup.agent.id;
+        const path = parseUploadPath(req.query.path);
+        if (path === undefined) {
+          return reply.code(400).send(INVALID_FILE_PATH);
+        }
+        const sessionId =
+          typeof req.query.sessionId === 'string'
+            ? canonicalSessionId(req.query.sessionId)
+            : undefined;
+        if (sessionId === undefined) {
+          return reply.code(404).send(SESSION_NOT_FOUND);
+        }
+        let count = 1;
+        if (req.query.count !== undefined) {
+          const raw = req.query.count;
+          const parsed =
+            typeof raw === 'string' && /^[1-9][0-9]{0,2}$/.test(raw) ? Number(raw) : Number.NaN;
+          if (!Number.isInteger(parsed) || parsed > deps.files.limits.maxPerRequest) {
+            return reply.code(413).send(TOO_MANY_FILES);
+          }
+          count = parsed;
+        }
+        const lengthHeader = req.headers['content-length'];
+        const length =
+          typeof lengthHeader === 'string' && /^[0-9]+$/.test(lengthHeader)
+            ? Number(lengthHeader)
+            : Number.NaN;
+        if (!Number.isInteger(length) || length < 0) {
+          return reply.code(411).send(FILE_LENGTH_REQUIRED);
+        }
+        if (length > deps.files.limits.maxBytes) {
+          return reply.code(413).send(FILE_TOO_LARGE);
+        }
+        const session = await service.get(agentId, sessionId);
+        if (session === undefined) {
+          return reply.code(404).send(SESSION_NOT_FOUND);
+        }
+        if (session.state !== 'active' || session.contentDeletedAt !== null) {
+          return reply.code(409).send(SESSION_ENDED);
+        }
+        if (!deps.channels.has(agentId)) {
+          return reply.code(409).send(AGENT_NOT_RUNNING);
+        }
+        if (!deps.files.supports(agentId)) {
+          return reply.code(409).send(FILES_UNSUPPORTED);
+        }
+        const started = await deps.files.startUpload(agentId, {
+          path: `uploads/${path}`,
+          bytes: length,
+          sessionId,
+        });
+        if (!started.ok) {
+          const mapped = fileFailureResponse(started.code);
+          return reply.code(mapped.status).send(mapped.body);
+        }
+        const upload = started.value;
+        const hash = createHash('sha256');
+        let received = 0;
+        try {
+          for await (const chunk of req.raw) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+            received += buffer.length;
+            if (received > deps.files.limits.maxBytes) {
+              upload.abort();
+              return reply.code(413).send(FILE_TOO_LARGE);
+            }
+            hash.update(buffer);
+            for (let off = 0; off < buffer.length; off += SESSION_FILE_CHUNK_BYTES) {
+              await upload.write(
+                buffer.subarray(off, Math.min(off + SESSION_FILE_CHUNK_BYTES, buffer.length)),
+              );
+            }
+          }
+          if (received !== length) {
+            upload.abort();
+            return reply.code(502).send(FILE_TRANSFER_FAILED);
+          }
+          const sha256 = hash.digest('hex');
+          const result = await upload.finish(sha256);
+          if (!result.ok) {
+            const mapped = fileFailureResponse(result.code);
+            return reply.code(mapped.status).send(mapped.body);
+          }
+          // Exactly one line per committed upload: sizes and counts only —
+          // never the path, the name, the digest or the content (invariant 9).
+          auditWrite(req, AUDIT_EVENTS.fileUpload, {
+            agentId,
+            sessionId,
+            bytes: received,
+            count,
+          });
+          let notified = true;
+          try {
+            const note = await service.message({
+              agent: lookup.agent,
+              sessionId,
+              text: uploadedFileNote(`uploads/${path}`, received),
+              author: { sub: req.user.sub, name: req.user.username },
+              caller: callerFromRequest(req, deps.adminGroup),
+            });
+            notified = note.ok;
+          } catch {
+            notified = false;
+          }
+          if (!notified) {
+            req.log.warn({ agentId, code: 'file_notify_failed' }, 'file notification failed');
+          }
+          return reply.code(201).send({ path, bytes: received, sha256, notified });
+        } catch {
+          upload.abort();
+          return reply.code(502).send(FILE_TRANSFER_FAILED);
+        }
+      },
+    );
+  });
 
   // #355 — graceful shutdown: close every open stream (final `revoked` frame,
   // reason `shutdown`) before `app.close()` waits on connections. The sync

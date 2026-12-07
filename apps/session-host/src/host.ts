@@ -32,6 +32,7 @@ import type {
 } from './adapters/adapter.js';
 import { selectAdapter } from './adapters/factory.js';
 import { ChannelClient, type ChannelHandlers } from './channel/client.js';
+import { FileService } from './files.js';
 import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
 import { createLogger, type Logger } from './log.js';
 import { SkillInstaller, skillInstalledFrame } from './skills.js';
@@ -115,6 +116,8 @@ export class SessionHost {
   private readonly adapter: HarnessAdapter;
   /** #368 — present only when the adapter names a skill directory. */
   private readonly skillInstaller: SkillInstaller | undefined;
+  /** #379 — the sandbox-side end of the file transfer frames. */
+  private readonly files: FileService;
   private readonly backstopMs: number;
   private readonly resendDelayMs: number;
   private readonly sessions = new Map<string, SessionState>();
@@ -172,6 +175,13 @@ export class SessionHost {
     const skillDir = this.adapter.skillDir(options.home);
     this.skillInstaller =
       skillDir === undefined ? undefined : new SkillInstaller(skillDir, { home: options.home });
+    this.files = new FileService({
+      home: options.home,
+      send: (frame) => this.channel.sendAsync(frame),
+      emitFile: (sessionId, path, bytes) =>
+        this.emit(this.event(sessionId, 'file', { path, change: 'uploaded', bytes })),
+      log: this.log,
+    });
     this.channel = new ChannelClient({
       url: options.channelUrl,
       agentId: options.agentId,
@@ -250,6 +260,7 @@ export class SessionHost {
   }
 
   stop(): void {
+    this.files.close();
     this.adapter.reset();
     this.channel.stop();
     if (this.resendTimer !== undefined) {
@@ -313,8 +324,18 @@ export class SessionHost {
       case 'revoked':
         this.onRevoked(frame);
         return;
+      case 'file_put_begin':
+      case 'file_chunk':
+      case 'file_put_end':
+      case 'file_abort':
+      case 'file_get':
+      case 'file_chunk_ack':
+      case 'file_list':
+        this.files.handleFrame(frame);
+        return;
       default:
-        // hello/event/command_ack are host → console frames; ignore an echo.
+        // hello/event/command_ack and the host → console file frames; ignore
+        // an echo.
         return;
     }
   }

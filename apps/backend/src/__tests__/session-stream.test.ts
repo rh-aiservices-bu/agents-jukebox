@@ -91,6 +91,9 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       connectedSince() {
         return undefined;
       },
+      sendAsync() {
+        return Promise.resolve(false);
+      },
       send() {
         return false;
       },

@@ -49,6 +49,7 @@ import {
 } from '../lib/sessionApi';
 import './chat.css';
 import { Composer } from './Composer';
+import { FilesPanel } from './FilesPanel';
 import { MessageList } from './MessageList';
 import { SessionList } from './SessionList';
 import {
@@ -272,6 +273,12 @@ function ConversationView({
 }: ConversationViewProps): ReactElement {
   const stream = useSessionStream({ agentId, sessionId, factory: streamFactory });
   const view = useMemo(() => foldSessionEvents(stream.events), [stream.events]);
+  // #379 — the Files panel refetches when a stored `file` event arrives (an
+  // upload or an agent-produced output), so it never polls.
+  const fileEventCount = useMemo(
+    () => stream.events.filter((event) => event.type === 'file').length,
+    [stream.events],
+  );
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -441,6 +448,12 @@ function ConversationView({
               sending={sending}
               turnRunning={view.turnRunning}
               cancelling={cancelling}
+            />
+            <FilesPanel
+              agentId={agentId}
+              sessionId={sessionId}
+              disabled={composerDisabled}
+              refreshKey={fileEventCount}
             />
           </Flex>
         </>

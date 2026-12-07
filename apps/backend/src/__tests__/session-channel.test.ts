@@ -35,6 +35,7 @@ import {
   type ChannelKeyStore,
   type ChannelLog,
   type DeliveredFirstTask,
+  type FileTransfers,
   type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
@@ -89,6 +90,7 @@ interface ChannelFixture {
   logs: string[];
   frameRate: number;
   registry: ReturnType<typeof createChannelRegistry>;
+  files: FileTransfers | undefined;
   markedDelivered: string[];
   /** #369 r2 — flip the setup readiness between hello attempts. */
   setSetupReady: (ready: boolean) => void;
@@ -124,6 +126,8 @@ async function createFixture(opts?: {
   firstTask?: { text: string; createdBy: string };
   /** #369 r2 — the setup readiness the delivery re-checks; default ready. */
   setupReady?: boolean;
+  /** #379 — the file broker the channel dispatches file frames to. */
+  files?: FileTransfers;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const offering =
@@ -383,6 +387,7 @@ async function createFixture(opts?: {
     clearSession: opts?.clearSession ?? (async () => undefined),
     upgradeRoutes: [] as UpgradeRoute[],
     log,
+    ...(opts?.files === undefined ? {} : { files: opts.files }),
   };
 
   const app = Fastify();
@@ -402,6 +407,7 @@ async function createFixture(opts?: {
     logs,
     frameRate: deps.frameRate,
     registry,
+    files: opts?.files,
     markedDelivered,
     setSetupReady(ready: boolean) {
       setupReady = ready;
@@ -2374,6 +2380,116 @@ describe('session channel — resume gate (#376)', () => {
       );
     } finally {
       socket.close();
+    }
+  });
+});
+
+describe('session channel — file frames (#379)', () => {
+  function fileBroker(): {
+    calls: {
+      supported: Array<[string, boolean]>;
+      aborted: string[];
+      owns: boolean;
+      handled: number;
+    };
+    files: FileTransfers;
+  } {
+    const calls = {
+      supported: [] as Array<[string, boolean]>,
+      aborted: [] as string[],
+      owns: true,
+      handled: 0,
+    };
+    const files: FileTransfers = {
+      limits: { maxBytes: 1024, maxPerRequest: 20, ratePerMinute: 60 },
+      supports: () => true,
+      setSupported(agentId, supported) {
+        calls.supported.push([agentId, supported]);
+      },
+      startUpload: async () => ({ ok: false, code: 'unavailable' }),
+      startDownload: async () => ({ ok: false, code: 'unavailable' }),
+      list: async () => ({ ok: true, value: [] }),
+      handleFrame: () => {
+        calls.handled += 1;
+        return true;
+      },
+      ownsTransfer: () => calls.owns,
+      abortAgent(agentId) {
+        calls.aborted.push(agentId);
+      },
+    };
+    return { calls, files };
+  }
+
+  const helloWithFeatures = (agentId: string): string =>
+    JSON.stringify({
+      type: 'hello',
+      protocol: SESSION_PROTOCOL_VERSION,
+      agentId,
+      features: ['files'],
+    });
+
+  it('a hello carrying features marks the agent file-capable and a replacement aborts its transfer', async () => {
+    const broker = fileBroker();
+    fixture = await createFixture({ files: broker.files });
+    const agentId = fixture.agentA.agent.id;
+    const first = await open(fixture.url(agentId), { secret: SECRET });
+    try {
+      first.send(helloWithFeatures(agentId));
+      await vi.waitFor(() => expect(broker.calls.supported).toEqual([[agentId, true]]));
+      const second = await open(fixture.url(agentId), { secret: SECRET });
+      try {
+        // The successor carries no features: the replacement aborts the old
+        // transfer and clears support.
+        second.send(hello(agentId));
+        await vi.waitFor(() => expect(broker.calls.aborted).toEqual([agentId]));
+        await vi.waitFor(() => expect(broker.calls.supported.at(-1)).toEqual([agentId, false]));
+      } finally {
+        second.close();
+      }
+    } finally {
+      first.close();
+    }
+  });
+
+  it('file_chunk frames are refunded only while a matching download is active', async () => {
+    const broker = fileBroker();
+    fixture = await createFixture({ frameRate: 1, files: broker.files });
+    const agentId = fixture.agentA.agent.id;
+    const chunk = JSON.stringify({
+      type: 'file_chunk',
+      transferId: 'file-1',
+      chunkIndex: 0,
+      data: 'aGk=',
+    });
+
+    // A matching transfer: eight chunks (four times the 2-frame burst) are
+    // all refunded, so the channel survives to answer the next frame with
+    // the PROTOCOL close (4410), never the rate-limit one (4412).
+    const matched = await open(fixture.url(agentId), { secret: SECRET });
+    try {
+      matched.send(helloWithFeatures(agentId));
+      for (let index = 0; index < 8; index += 1) {
+        matched.send(chunk);
+      }
+      matched.send(JSON.stringify({ type: 'not_a_frame' }));
+      expect(await nextClose(matched)).toBe(SESSION_CLOSE_PROTOCOL);
+      expect(broker.calls.handled).toBeGreaterThanOrEqual(8);
+    } finally {
+      matched.close();
+    }
+
+    // No matching transfer: the same burst trips 4412.
+    broker.calls.owns = false;
+    const unmatched = await open(fixture.url(agentId), { secret: SECRET });
+    try {
+      unmatched.send(hello(agentId));
+      const closed = nextClose(unmatched);
+      unmatched.send(chunk);
+      unmatched.send(chunk);
+      expect(await closed).toBe(SESSION_CLOSE_RATE_LIMIT);
+    } finally {
+      unmatched.close();
     }
   });
 });

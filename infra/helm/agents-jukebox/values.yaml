@@ -357,6 +357,15 @@ sessions:
   # time. Nil-safe chart key; the backend fails loud outside 0-3650 and the
   # schema rejects it.
   retentionDays: 90
+  # #379 — file transfer limits (SESSION_FILES_*): 100 MiB per file and 20
+  # files per upload request by default, both deploy-time settings. The
+  # per-user POST /files rate bounds the cross-request volume (429). The
+  # host enforces the per-file ceiling (512 MiB) too, never clamps. Nil-safe:
+  # a release predating the keys renders nothing and the compiled defaults
+  # apply; the backend fails loud outside each bound.
+  filesMaxBytes: 104857600
+  filesMaxPerRequest: 20
+  filesRatePerMinute: 60
 
 # Offerings (M25 item 25.2, #365). The approved Record Store source
 # repositories and the trusted discovery location are PLATFORM configuration:

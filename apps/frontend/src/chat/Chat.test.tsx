@@ -165,6 +165,15 @@ describe('Chat', () => {
     await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=${SESSION_ID}`));
   });
 
+  it('renders the Files toggle in a live conversation and issues no file request while collapsed', async () => {
+    const mock = stubApi(handlers());
+    const streams = fakeStreams();
+    renderSession(streams);
+    await openStream(streams);
+    expect(await screen.findByRole('button', { name: 'Show files' })).toBeInTheDocument();
+    expect(mock.mock.calls.some(([url]) => String(url).includes('/files/list'))).toBe(false);
+  });
+
   it('shows the connecting skeleton until the backlog answers', async () => {
     const backlog = deferred<Response>();
     vi.stubGlobal(
