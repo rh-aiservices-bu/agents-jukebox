@@ -40,9 +40,11 @@ orchestra, where every seat has its own sandbox and no common disk.
 - `worker-loop.sh next`/`wake` always start a session with
   `omp --config <seat overlay>`; the overlay is the seat's launch profile.
   Nothing else starts a harness, and a prompt never names a model.
-- **The pilot decides the seat; the agent never widens its own roster.** On
-  a model error (`model not found`, a provider refusal) the implementer
-  stops and reports on the issue instead of editing its configuration — a
+- **The pilot decides the seat; the agent never edits its model
+  configuration at all** (no add, replace, reorder, effort raise or
+  fallback). On a model error (`model not found`, a provider refusal) the
+  implementer stops and reports on the issue instead of repairing its
+  configuration — a
   free seat that reaches a paid model is a cost breach. With one
   model-service key per group (owner decision 2026-12-03), any paid usage
   on the free group's key is the drift signal.

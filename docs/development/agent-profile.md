@@ -56,7 +56,8 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   standard launch profile; `worker/omp-1…3` run the free one. The loop
   starts each session with `--config <seat overlay>` and the profiles stay
   outside this repository (the rule above). An implementer that meets a
-  model error stops and reports; it never widens its own configuration,
+  model error stops and reports; it never edits its model configuration
+  at all (no add, replace, reorder, effort raise or fallback),
   and the provider configuration's read-only status is recorded in
   [`coding-orchestra.md`](coding-orchestra.md) § Model profiles and cost.
 - **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
