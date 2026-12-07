@@ -416,10 +416,29 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
     const { s, pool, agentId } = await setup();
     try {
       const store = bindAgentRuntimeStore(pool);
-      await store.seed([{ agentId, observedState: 'off', desiredState: 'stopped' }]);
+      await store.seed([
+        { agentId, observedState: 'off', desiredState: 'stopped', chatComposed: false },
+      ]);
       const row = await runtimeRow(pool, agentId);
       expect(row?.stop_reason).toBeNull();
       expect(row?.idle_stop_at).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('the upgrade seed writes the derived chat composition with a NULL phase', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.seed([
+        { agentId, observedState: 'running', desiredState: 'running', chatComposed: true },
+      ]);
+      const row = await runtimeRow(pool, agentId);
+      expect(row?.chat_composed).toBe(true);
+      // The seed starts the absence: supervision spends its grace, then the
+      // one ensure.
+      expect(row?.channel_state).toBeNull();
     } finally {
       await s.drop();
     }

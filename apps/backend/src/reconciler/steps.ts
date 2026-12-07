@@ -90,8 +90,9 @@ export function selectSessionHostAction(input: {
     return 'converged';
   }
   if (!input.chatComposed) {
-    // Terminal-only, seeded legacy, or a failed composition record: the
-    // sandbox was not composed with the channel, so an exec can never work.
+    // Terminal-only, a seeded legacy row without a chat declaration, or a
+    // failed composition record: the sandbox was not composed with the
+    // channel, so an exec can never work.
     return 'unsupervised';
   }
   switch (input.channelState) {

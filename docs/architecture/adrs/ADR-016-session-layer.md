@@ -202,8 +202,11 @@ proof and executes nothing, and the pre-exec check is re-sampled after the
 lease renewal so a hello landing during that await suppresses the exec and
 the same check compares the intent marker and phase, so a same-state Start
 that commits during that renewal is requeued for its fresh grace instead of
-exec'ing. A row without a recorded chat composition (a seeded legacy row, a
-restore, a refused create) is never exec'd — fail-closed. The shared
+exec'ing. A row without a recorded chat composition (a restore, a refused
+create, or a seeded legacy row whose catalog declaration is missing,
+disabled or terminal-only) is never exec'd — fail-closed. A seeded legacy
+row's composition is derived once from the catalog declaration at upgrade
+time; later edits apply only to the next create/recreate. The shared
 8-attempt budget names `session_channel_unavailable` at its bound; there is
 no readiness poll inside the step (the loop's observation is the readiness
 signal), and the create/start/recreate paths never exec the host.

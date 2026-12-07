@@ -189,7 +189,15 @@ operation toward the intent, and records the outcome with backoff.
     is set reads one `statusMap` sweep and inserts a baseline row
     (`observed = desired = the current phase`, `applied_generation =
     generation`) for every agent that still lacks one — one atomic
-    `INSERT … SELECT … WHERE NOT EXISTS`. The marker is written only after
+    `INSERT … SELECT … WHERE NOT EXISTS`. #373 — that insert also records
+    the sandbox COMPOSITION the legacy agent was built under, derived from
+    its harness catalog declaration at upgrade time (`enabled &&
+    isChatCatalogDeclared`); a missing or disabled catalog row is
+    fail-closed `false`. The catalog is read once per seed tick, and a
+    failed catalog read retries the seed like a failed gateway sweep (it is
+    a database fault, never an unknown composition). Only the seed reads
+    the catalog: a later admin edit applies to the next create/recreate.
+    The marker is written only after
     the sweep and that insert both succeeded; a failed sweep plus an
     unrelated intent row (which inserts one runtime row) therefore cannot
     end the seed and strand the remaining legacy agents. Nothing is started

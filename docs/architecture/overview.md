@@ -105,8 +105,9 @@ of projecting `running` with no host. Ensures share the lifecycle 8-attempt
 budget; at the bound the row records the server-side
 `session_channel_unavailable` and the agent projects `error` until a
 lifecycle intent resets it (the code also reaches the agent read wire as
-`errorCode`). A row without a recorded chat composition — a seeded legacy
-row, a restore, a refused create — is never exec'd (fail-closed); a
+`errorCode`). A row without a recorded chat composition — a restore, a
+refused create, or a seeded legacy row whose catalog declaration is missing,
+disabled or terminal-only — is never exec'd (fail-closed); a
 terminal-only composition is never touched, whatever the live catalog now
 says.
 

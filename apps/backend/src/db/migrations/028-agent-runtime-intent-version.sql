@@ -17,10 +17,12 @@ ALTER TABLE agent_runtime
 
 -- #373 fix — the durable sandbox COMPOSITION, independent of the resettable
 -- supervision phase: `true` = the create/recreate composed the chat channel
--- env/provider, `false` = terminal-only or composition unknown (the
--- fail-closed default for a seeded legacy row). The create/recreate step
--- writes it from the request it ACTUALLY composed (`setComposition`); the
--- lifecycle intents reset `channel_state` only and never this column, so a
+-- env/provider, `false` = terminal-only or composition unknown. The
+-- create/recreate step writes it from the request it ACTUALLY composed
+-- (`setComposition`); a legacy agent with no runtime row gets it from the
+-- upgrade seed, which derives the declaration from the harness catalog at
+-- upgrade time (missing/disabled = false, fail-closed). The lifecycle intents
+-- reset `channel_state` only and never this column, so a
 -- Start on an existing chat sandbox keeps its composition and supervision
 -- resumes (a NULL phase on a composed sandbox spends the grace, then
 -- ensures). Supervision reads this column, never the live catalog row, so an

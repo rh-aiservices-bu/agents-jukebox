@@ -29,12 +29,16 @@
 // (`connected`) or an unknown value — first spends one 20 s grace
 // (absorbing the host's own reconnect backoff and covering a fresh create),
 // then one bounded ensure, then rechecks. A terminal-only or unknown
-// composition (`chat_composed` false: seeded legacy, a failed record, a
-// restore) never execs. Ensures share the lifecycle failure budget (8
-// attempts), so the bound names `session_channel_unavailable` and the
-// projection is `error`; the phase (`channel_state`) and `next_attempt_at`
-// carry the schedule, so a console restart resumes it. No readiness poll:
-// the loop's observation is the readiness signal.
+// composition (`chat_composed` false: terminal-only, a seeded legacy row
+// whose catalog declaration is not chat or missing, a failed record, a
+// restore) never execs. The upgrade seed derives a legacy row's composition
+// from its harness catalog declaration at upgrade time (missing/disabled =
+// false, fail-closed); no other path reads the catalog. Ensures share the
+// lifecycle failure budget (8 attempts), so the bound names
+// `session_channel_unavailable` and the projection is `error`; the phase
+// (`channel_state`) and `next_attempt_at` carry the schedule, so a console
+// restart resumes it. No readiness poll: the loop's observation is the
+// readiness signal.
 //
 // #374 — idle stop is the THIRD path: once per RECONCILE_IDLE_INTERVAL_MS the
 // tick sweeps the running/current rows after the upgrade seed and BEFORE the
@@ -44,8 +48,14 @@
 // switch or an activity change serializes on the agents row. A sweep failure
 // never fails the tick.
 import { randomUUID } from 'node:crypto';
-import type { Agent, AgentStatus } from '@agents-jukebox/shared';
+import {
+  type Agent,
+  type AgentStatus,
+  type Harness,
+  isChatCatalogDeclared,
+} from '@agents-jukebox/shared';
 
+import type { HarnessStore } from '../admin/store.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import {
   AgentRuntimeError,
@@ -115,6 +125,9 @@ export interface ReconcileLoopDeps {
   /** finishClaim runs its own transaction (the re-lock + intent re-read). */
   db: TransactionalDb;
   agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
+  /** #373 — the upgrade seed's composition source: one catalog read per seed
+   *  tick. Supervision itself never reads it (the create record is durable). */
+  harnessStore: Pick<HarnessStore, 'listHarnesses'>;
   runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'>;
   runtime: Pick<
     AgentRuntime,
@@ -252,7 +265,12 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   /** The upgrade seed (ADR-018 § Upgrade): no SQL can know a sandbox phase,
    *  so the sweep reads the gateway and writes `observed = desired = the
    *  current phase` with `applied = generation` for every agent that lacks a
-   *  runtime row. Runs on every tick until the DURABLE marker is set — a
+   *  runtime row. #373 — the composition is not observable, so the seed
+   *  derives it from the agent's harness catalog declaration at upgrade time
+   *  (the sandbox was composed under that row): a missing or disabled row is
+   *  fail-closed `false`. Only the seed reads the catalog; supervision uses
+   *  the durable record, so a later admin edit applies to the next
+   *  create/recreate. Runs on every tick until the DURABLE marker is set — a
    *  failed sweep plus any later intent row (which inserts one runtime row)
    *  must not end the seed — and marks completion only after the sweep and
    *  the insert-missing write both succeeded. Nothing is started or stopped:
@@ -272,11 +290,32 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       );
       return false;
     }
+    let catalog: Map<Harness, boolean>;
+    try {
+      catalog = new Map(
+        (await deps.harnessStore.listHarnesses()).map((row) => [
+          row.key,
+          row.enabled && isChatCatalogDeclared(row),
+        ]),
+      );
+    } catch (err) {
+      // A failed catalog read is a database fault, not an unknown
+      // composition: retry the whole seed instead of seeding `false`.
+      deps.log.warn(
+        `reconciler: seed catalog read failed (${codeOf(err) ?? 'unexpected_error'}); will retry`,
+      );
+      return false;
+    }
     const rows = agents.map((agent) => {
       const observed = observedStateOf(map.get(agent.sandboxName) ?? null, agent.id);
       const desired: LifecycleDesiredState =
         observed === 'running' || observed === 'starting' ? 'running' : 'stopped';
-      return { agentId: agent.id, observedState: observed, desiredState: desired };
+      return {
+        agentId: agent.id,
+        observedState: observed,
+        desiredState: desired,
+        chatComposed: catalog.get(agent.harness) === true,
+      };
     });
     const inserted = await deps.runtimeStore.seed(rows);
     await deps.runtimeStore.markSeeded();
@@ -467,9 +506,10 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     }
     if (hostAction === 'unsupervised') {
       // Healthy running sandbox whose recorded composition is not chat
-      // (`chat_composed` false: terminal-only, a seeded legacy row, or a
-      // restore). Never exec, whatever the live catalog now says; the phase
-      // records `none` and the durable flag stays the gate.
+      // (`chat_composed` false: terminal-only, a seeded legacy row without a
+      // chat declaration, or a restore). Never exec, whatever the live
+      // catalog now says; the phase records `none` and the durable flag stays
+      // the gate.
       await lease.finish(deps.db, agent.id, holder, intent, {
         observedState: 'running',
         appliedGeneration,

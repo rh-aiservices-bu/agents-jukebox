@@ -4,7 +4,12 @@
 // (claim/lease/finish, discard/restore) is covered against real PostgreSQL in
 // reconciler.integration.test.ts; this file injects the lease trio, the same
 // seam production never passes.
-import type { Agent, AgentStatus } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentStatus,
+  HarnessCatalogEntry,
+  Harness as HarnessKey,
+} from '@agents-jukebox/shared';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -129,7 +134,9 @@ interface Harness {
   ensureCalls: string[];
   observeCalls: string[];
   logs: string[];
-  seedCalls: Array<ReadonlyArray<{ agentId: string; observedState: AgentStatus }>>;
+  seedCalls: Array<
+    ReadonlyArray<{ agentId: string; observedState: AgentStatus; chatComposed: boolean }>
+  >;
   finishCalls: Array<{
     agentId: string;
     intent: ClaimIntent;
@@ -179,10 +186,47 @@ interface Harness {
   projectionOf(agentId: string): AgentStatus;
 }
 
+/** A catalog row as the seed reads it: `isChatCatalogDeclared` needs the
+ *  interfaces and a valid session command (the other columns are unused by
+ *  the composition derivation). */
+function catalogEntry(
+  key: HarnessKey,
+  overrides: Partial<HarnessCatalogEntry> = {},
+): HarnessCatalogEntry {
+  return {
+    key,
+    displayName: null,
+    image: `quay.io/example/${key}:1@sha256:${'0'.repeat(64)}`,
+    tag: '1',
+    digest: '0'.repeat(64),
+    defaultCommand: [],
+    cpu: '1',
+    memory: '2Gi',
+    volumeSize: null,
+    enabled: true,
+    exposedPort: null,
+    serviceName: null,
+    interfaces: ['terminal'],
+    sessionCommand: [],
+    sessionResume: false,
+    updatedBy: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+const CHAT_DECLARATION = {
+  interfaces: ['terminal', 'chat'] as HarnessCatalogEntry['interfaces'],
+  sessionCommand: ['opencode', 'acp'],
+};
+
 function makeHarness(opts?: {
   agentIds?: readonly string[];
   agents?: readonly Agent[];
   seedStatusMapThrows?: boolean;
+  /** The seed's catalog read; default empty (every agent fail-closed). */
+  harnesses?: readonly HarnessCatalogEntry[];
   stepError?: unknown;
   getAgentError?: unknown;
   leaseTtlMs?: number;
@@ -252,7 +296,7 @@ function makeHarness(opts?: {
           generation: agent.generation,
           attempts: 0,
           lastError: null,
-          chatComposed: false,
+          chatComposed: seedRow.chatComposed,
           channelState: null,
           intentVersion: 0,
           nextAt: Date.now() - 1,
@@ -461,6 +505,9 @@ function makeHarness(opts?: {
     createReconcileLoop({
       db,
       agentStore,
+      harnessStore: {
+        listHarnesses: async () => [...(opts?.harnesses ?? [])],
+      },
       runtimeStore,
       runtime,
       channels: {
@@ -708,9 +755,9 @@ describe('selectSessionHostAction (the supervision table)', () => {
   });
 
   it('a non-chat composition is never supervised, whatever the phase', () => {
-    // The durable composition gate: terminal-only, a seeded legacy row and a
-    // restore are all `chatComposed: false` and never exec, even if the live
-    // catalog would now say chat.
+    // The durable composition gate: terminal-only, a fail-closed seed result
+    // and a restore are all `chatComposed: false` and never exec, even if
+    // the live catalog would now say chat.
     for (const channelState of [
       null,
       'none',
@@ -909,7 +956,7 @@ describe('session host supervision (#373)', () => {
 
   it('a terminal-only composition is never exec’d, whatever the live catalog says', async () => {
     // `'none'` is what the create recorded for a terminal-only sandbox; the
-    // durable flag is false. The loop has no catalog input at all: an admin
+    // durable flag is false. Supervision has no catalog input: an admin
     // enabling Chat later cannot change this row — it applies to the next
     // create/recreate.
     const harness = runningHarness('none', false);
@@ -925,7 +972,7 @@ describe('session host supervision (#373)', () => {
     expect(harness.rows.get(A)?.channelState).toBe('none');
   });
 
-  it('a composition-less row (seeded legacy, restore) observes only and never execs', async () => {
+  it('a composition-less row (restore, refused create) observes only and never execs', async () => {
     const harness = runningHarness(null, false);
     addRow(harness, A, {
       desired: 'running',
@@ -1270,6 +1317,108 @@ describe('reconciler loop (unit)', () => {
     await restarted.tickOnce();
     expect(harness.seedCalls).toHaveLength(1);
     expect(harness.rows.has(C)).toBe(false);
+  });
+
+  it('seed: a running chat agent without a runtime row records its catalog composition and gets grace, then one ensure', async () => {
+    // The #373 upgrade gap: an ocbox agent created with Chat before M26 has
+    // no runtime row; the seed must record the composition it was built
+    // under, or Start shows Running with no host and no named error.
+    const harness = makeHarness({
+      agents: [makeAgent({ id: A, harness: 'ocbox' })],
+      harnesses: [catalogEntry('ocbox', CHAT_DECLARATION)],
+    });
+    harness.setPhase(A, 'ready');
+    await harness.loop.tickOnce();
+    expect(harness.seedCalls).toHaveLength(1);
+    expect(harness.seedCalls[0]?.[0]?.chatComposed).toBe(true);
+    expect(harness.rows.get(A)).toMatchObject({
+      desired: 'running',
+      observed: 'running',
+      chatComposed: true,
+      // The seed writes a NULL phase; the first supervision spends a grace.
+      channelState: 'connecting',
+    });
+    expect(harness.ensureCalls).toEqual([]);
+
+    // No host process survived the upgrade: after the grace, one ensure.
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    expect(harness.stepCalls).toEqual([]);
+  });
+
+  it('seed: a terminal-only catalog row seeds non-chat and is never exec’d', async () => {
+    const harness = makeHarness({
+      agentIds: [A],
+      harnesses: [catalogEntry('ccbox')],
+    });
+    harness.setPhase(A, 'ready');
+    await harness.loop.tickOnce();
+    expect(harness.seedCalls[0]?.[0]?.chatComposed).toBe(false);
+    expect(harness.rows.get(A)).toMatchObject({ chatComposed: false, channelState: 'none' });
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+  });
+
+  it('seed: a missing or disabled catalog row fails closed', async () => {
+    const catalog: HarnessCatalogEntry[] = [
+      catalogEntry('ocbox', { ...CHAT_DECLARATION, enabled: false }),
+    ];
+    const harness = makeHarness({
+      agents: [
+        // A disabled row: the sandbox's composition is not trustworthy.
+        makeAgent({ id: A, harness: 'ocbox' }),
+        // No row at all (a legacy catalog gap).
+        makeAgent({ id: B, harness: 'cxbox' }),
+      ],
+      harnesses: catalog,
+    });
+    harness.setPhase(A, 'ready');
+    harness.setPhase(B, 'ready');
+    await harness.loop.tickOnce();
+    expect(harness.seedCalls[0]?.map((row) => row.chatComposed)).toEqual([false, false]);
+    expect(harness.rows.get(A)?.chatComposed).toBe(false);
+    expect(harness.rows.get(B)?.chatComposed).toBe(false);
+
+    // A later catalog edit (chat enabled) does not reach a seeded row either:
+    // it applies to the next create/recreate.
+    catalog[0] = catalogEntry('ocbox', CHAT_DECLARATION);
+    catalog.push(catalogEntry('cxbox', CHAT_DECLARATION));
+    harness.due(A);
+    harness.due(B);
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.chatComposed).toBe(false);
+    expect(harness.rows.get(B)?.chatComposed).toBe(false);
+    expect(harness.ensureCalls).toEqual([]);
+  });
+
+  it('seed: a catalog edit after the upgrade never rewrites the seeded composition', async () => {
+    const catalog: HarnessCatalogEntry[] = [catalogEntry('ocbox', CHAT_DECLARATION)];
+    const harness = makeHarness({
+      agents: [makeAgent({ id: A, harness: 'ocbox' })],
+      harnesses: catalog,
+    });
+    harness.setPhase(A, 'ready');
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.chatComposed).toBe(true);
+
+    // The admin disables the row afterwards: the durable record is what the
+    // sandbox was composed under, and supervision never reads the catalog.
+    catalog[0] = catalogEntry('ocbox', { ...CHAT_DECLARATION, enabled: false });
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.seedCalls).toHaveLength(1);
+    expect(harness.rows.get(A)?.chatComposed).toBe(true);
+    expect(harness.ensureCalls).toEqual([A]);
+
+    // Only the next accepted create/recreate records a new composition.
+    harness.setComposition(A, false, 'none');
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.chatComposed).toBe(false);
+    expect(harness.ensureCalls).toHaveLength(1);
   });
 
   it('the lease TTL covers the whole supported step envelope without a heartbeat', async () => {

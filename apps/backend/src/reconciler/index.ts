@@ -8,7 +8,7 @@
 // wires into the other surfaces.
 import type { AgentStatus } from '@agents-jukebox/shared';
 
-import type { QuotasStore } from '../admin/store.js';
+import type { HarnessStore, QuotasStore } from '../admin/store.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import { RECONCILE_MAX_ATTEMPTS } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
@@ -30,6 +30,8 @@ export type Reconciler = ReconcileLoop;
 export interface ReconcilerDeps {
   db: TransactionalDb;
   agentStore: Pick<AgentStore, 'getAgentWithShares' | 'listAllAgents'>;
+  /** #373 — the upgrade seed's catalog read (the create-path store). */
+  harnessStore: Pick<HarnessStore, 'listHarnesses'>;
   runtimeStore: AgentRuntimeStore;
   runtime: Pick<
     AgentRuntime,
@@ -69,6 +71,7 @@ export function createReconciler(deps: ReconcilerDeps): Reconciler {
   return createReconcileLoop({
     db: deps.db,
     agentStore: deps.agentStore,
+    harnessStore: deps.harnessStore,
     runtimeStore: deps.runtimeStore,
     runtime: deps.runtime,
     channels: deps.channels,

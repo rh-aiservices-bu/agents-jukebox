@@ -9,16 +9,19 @@
 // without deadlocking (restore included), and the holder-checked finish /
 // discard+restore behave.
 import { randomUUID } from 'node:crypto';
-import type { Agent, AgentStatus } from '@agents-jukebox/shared';
+import type { Agent, AgentStatus, Harness } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 
+import { bindHarnessStore } from '../admin/store.js';
 import { AgentRuntimeError, projectAgentStatus } from '../agents/runtime.js';
 import { bindAgentStore } from '../agents/store.js';
+import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import {
   bindAgentRuntimeStore,
   createAgent,
   type LifecycleState,
+  seedHarnessCatalog,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -99,10 +102,16 @@ function makeFakeRuntime(
 
 async function setup(
   agentCount = 0,
+  opts?: { harnesses?: readonly Harness[] },
 ): Promise<{ s: TestSchema; pools: Pool[]; agentIds: string[] }> {
   const s = await createTestSchema();
   const pool = s.createPool(4);
   await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+  if (opts?.harnesses !== undefined) {
+    // The boot seed's effect, so the #373 composition derivation sees real
+    // catalog rows (chat for ocbox, terminal-only for ccbox).
+    await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
+  }
   await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
   const agentIds: string[] = [];
   for (let i = 0; i < agentCount; i += 1) {
@@ -112,7 +121,7 @@ async function setup(
       name: `agent-${i}-${id.slice(0, 8)}`,
       description: '',
       ownerSub: 'alice',
-      harness: 'ccbox',
+      harness: opts?.harnesses?.[i] ?? 'ccbox',
       storageMode: 'private',
       volumeName: `agent-${id}`,
       sharedVolumeName: null,
@@ -167,6 +176,7 @@ function makeLoop(
   const loop = createReconcileLoop({
     db: pool,
     agentStore: bindAgentStore(pool),
+    harnessStore: bindHarnessStore(pool),
     runtimeStore: bindAgentRuntimeStore(pool),
     runtime,
     // Supervision reads the in-process registry; an integration test has no
@@ -368,6 +378,48 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       // Force both rows due: a converged re-observation takes no step.
       await pool.query('UPDATE agent_runtime SET next_attempt_at = now()');
       await loop.tickOnce();
+      expect(fake.mutating).toEqual([]);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('the upgrade seed records the catalog composition; a chat sandbox is supervised without any runtime row', async () => {
+    // The #373 gap: a pre-M26 ocbox agent has no runtime row, and the new
+    // column defaults false. The seed must record the composition the
+    // sandbox was built under (the catalog at upgrade time), or Start shows
+    // Running with no host and no named error.
+    const { s, pools, agentIds } = await setup(2, { harnesses: ['ocbox', 'ccbox'] });
+    const pool = pools[0] as Pool;
+    try {
+      const [chatId, terminalId] = agentIds as [string, string];
+      const phases = new Map<string, AgentStatus>([
+        [chatId, 'running'],
+        [terminalId, 'running'],
+      ]);
+      const fake = makeFakeRuntime(phases);
+      fake.runtime.statusMap = async () =>
+        sandboxMap(pool, [
+          { id: chatId, phase: 'ready' },
+          { id: terminalId, phase: 'ready' },
+        ]);
+      const { loop, logs } = makeLoop(pool, fake.runtime);
+      await loop.tickOnce();
+      expect(logs.some((line) => line.startsWith('reconciler: seeded 2 agents'))).toBe(true);
+
+      // The seed writes the derived composition beside the observed state.
+      expect((await row(pool, chatId))?.chat_composed).toBe(true);
+      expect((await row(pool, terminalId))?.chat_composed).toBe(false);
+      // Chat: one grace first (no exec yet). Terminal-only: never touched.
+      expect((await row(pool, chatId))?.channel_state).toBe('connecting');
+      expect((await row(pool, terminalId))?.channel_state).toBe('none');
+      expect(fake.ensures).toEqual([]);
+
+      // No host survived the upgrade: after the grace the ensure runs — for
+      // the chat row only, and with no lifecycle step on the live sandbox.
+      await pool.query('UPDATE agent_runtime SET next_attempt_at = now()');
+      await loop.tickOnce();
+      expect(fake.ensures).toEqual([chatId]);
       expect(fake.mutating).toEqual([]);
     } finally {
       await s.drop();
@@ -1011,8 +1063,8 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         );
       };
 
-      // A row with no recorded composition (a seeded legacy row, a restore):
-      // fail-closed — the phase records `none` and nothing execs.
+      // A row with no recorded composition (a fail-closed seed result, a
+      // restore): nothing execs.
       await loop.tickOnce();
       let after = await row(pool, agentId);
       expect(after?.chat_composed).toBe(false);

@@ -557,6 +557,9 @@ async function run(): Promise<void> {
   const reconciler = createReconciler({
     db,
     agentStore,
+    // #373 — the upgrade seed derives a legacy agent's composition from its
+    // harness catalog declaration at upgrade time (one read while unseeded).
+    harnessStore,
     runtimeStore: agentRuntimeStore,
     runtime: agentRuntime,
     // #373 — the same registry the channel endpoint writes; supervision reads

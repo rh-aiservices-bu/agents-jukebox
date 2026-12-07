@@ -2511,7 +2511,8 @@ never reset by an intent, so a Start on an existing chat sandbox keeps
 supervision armed; the resettable phase (`channel_state`) decides only the
 schedule, and every absence on a composed sandbox spends a 20 s grace
 before its first ensure. A row without a recorded chat composition — a
-seeded legacy row, a restore, a refused create — never execs, and
+restore, a refused create, or a seeded legacy row whose catalog declaration
+is missing, disabled or terminal-only — never execs, and
 terminal-only agents are not supervised.
 
 Freshness: the reconciler observes due rows every ~3 s poll and re-observes

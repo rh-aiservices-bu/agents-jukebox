@@ -191,9 +191,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   project `error` and surfaces as the `errorCode` on the agent read wire
   (codes only), where the UI shows the "try Recreate" remedy, while
   observation-only rechecks let a late-connecting host heal. A row without a
-  recorded chat composition (a seeded legacy row, a restore, a refused
-  create) is never executed — fail-closed until the next accepted
-  create/recreate records one. A slow cold pull burns no attempt because
+  recorded chat composition (a restore, a refused create, or a seeded
+  legacy row whose catalog declaration is missing, disabled or
+  terminal-only) is never executed — fail-closed until the next accepted
+  create/recreate records one. The upgrade seed derives a legacy row's
+  composition once from its harness catalog declaration (the sandbox was
+  built under that row); a later catalog edit applies only to the next
+  create/recreate. A slow cold pull burns no attempt because
   the loop's observation is the only readiness signal — the old 30 s poll
   and its stranded host are gone.
   Migration 028 adds the `chat_composed` marker and the per-row

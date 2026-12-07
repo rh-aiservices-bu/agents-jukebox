@@ -9,8 +9,10 @@
 // store-local words (`agent_not_found`, `unexpected_error`) — never gateway
 // text. #373 splits supervision into two columns: `chat_composed` is the
 // DURABLE composition a create/recreate recorded (written only by the create
-// step's two markers below, never by an intent, a claim or a finish), and
-// `channel_state` is the resettable supervision PHASE (grace/recheck/bound).
+// step's two markers below, never by an intent, a claim or a finish — and,
+// for a legacy agent with no row yet, by the upgrade seed from the harness
+// catalog declaration at upgrade time), and `channel_state` is the
+// resettable supervision PHASE (grace/recheck/bound).
 // #374 adds the idle projection: `stop_reason` (reserved by migration 026;
 // `'idle'` only from the guarded system stop) and `idle_stop_at` (the
 // published warning deadline), with the owner switch on
@@ -170,6 +172,10 @@ export interface AgentRuntimeStore {
       agentId: string;
       observedState: AgentStatus;
       desiredState: LifecycleDesiredState;
+      /** #373 — the composition derived at upgrade time from the agent's
+       *  harness catalog declaration (the sandbox was composed under that
+       *  row); false when the row is missing or disabled (fail-closed). */
+      chatComposed: boolean;
     }>,
   ): Promise<number>;
 }
@@ -765,9 +771,12 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
     // The upgrade seed's write. Runs on every tick until `markSeeded` — not
     // only when the table is empty — and inserts a baseline row for exactly
     // the agents that still lack one (one atomic INSERT … SELECT), so a
-    // partly-seeded table converges instead of being treated as done. A
-    // seeded legacy row keeps the defaults: `chat_composed = false` (an
-    // unknown composition is never exec'd) and a NULL phase.
+    // partly-seeded table converges instead of being treated as done. #373 —
+    // a seeded legacy row records the composition the caller derived from
+    // the agent's harness catalog declaration at upgrade time (the sandbox
+    // was composed under that row; false for a missing/disabled row is
+    // fail-closed), with a NULL phase so a composed row spends its grace
+    // before the one ensure.
     // Lock order: every listed agents row first (id order, so two replicas
     // cannot cycle), then the runtime insert; a concurrent intent write on
     // one of these agents either committed before the locks (its row makes
@@ -779,6 +788,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       const ids = rows.map((row) => row.agentId);
       const observed = rows.map((row) => row.observedState);
       const desired = rows.map((row) => row.desiredState);
+      const chatComposed = rows.map((row) => row.chatComposed);
       const client = await db.connect();
       let destroy = false;
       try {
@@ -794,9 +804,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           const result = await client.query(
             `WITH ins AS (
                INSERT INTO agent_runtime
-                 (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)
-               SELECT s.id, s.observed, a.generation, now(), now()
-                 FROM unnest($1::uuid[], $2::text[]) AS s(id, observed)
+                 (agent_id, observed_state, applied_generation, chat_composed,
+                  next_attempt_at, updated_at)
+               SELECT s.id, s.observed, a.generation, s.chat_composed, now(), now()
+                 FROM unnest($1::uuid[], $2::text[], $4::boolean[])
+                        AS s(id, observed, chat_composed)
                  JOIN agents a ON a.id = s.id
                 WHERE NOT EXISTS (SELECT 1 FROM agent_runtime ar WHERE ar.agent_id = s.id)
                ON CONFLICT (agent_id) DO NOTHING
@@ -807,7 +819,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                FROM unnest($1::uuid[], $3::text[]) AS s(id, desired)
               WHERE a.id = s.id
                 AND a.id IN (SELECT agent_id FROM ins)`,
-            [ids, observed, desired],
+            [ids, observed, desired, chatComposed],
           );
           await client.query('COMMIT');
           return result.rowCount ?? 0;
