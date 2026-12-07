@@ -206,6 +206,7 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
     promptGraceSince: new Date(Date.now() - 3_600_000),
     warnUntil: WARN_UNTIL,
     attached: () => false,
+    lastDetachedAt: () => undefined,
   };
 
   async function runningQuiet(pool: Pool, agentId: string): Promise<void> {
@@ -549,6 +550,95 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       expect(calls).toBe(1);
       expect(await desiredState(pool, agentId)).toBe('running');
       expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('fix r7: a prompt committed under the lock wait blocks the write', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const sessionId = await sessionRow(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      // The message's transaction: its outbox row is uncommitted and holds
+      // the outbox FK's key-share lock on the agents row. A one-statement
+      // guard would take its snapshot here, wait on that lock, and keep the
+      // pre-wait view — the prompt would stay invisible. The guard locks
+      // first and reads second, so the committed prompt aborts the write.
+      const message = await pool.connect();
+      const probe = s.createPool(1);
+      let committed = false;
+      try {
+        const pid = await message.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        const blockerPid = pid.rows[0]?.pid;
+        expect(blockerPid).toBeDefined();
+        await message.query('BEGIN');
+        await enqueueOutbox(message, {
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: 'queued' },
+          createdBy: 'alice',
+        });
+        const stopping = store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+        // Deterministic interleaving: commit only once the stop provably
+        // waits on this transaction's lock, so its guard snapshot predates
+        // the prompt's commit. (A bare race may commit the prompt before the
+        // guard's snapshot, which the old one-statement form also handled.)
+        await vi.waitFor(
+          async () => {
+            const blocked = await probe.query<{ n: number }>(
+              `SELECT count(*)::int AS n FROM pg_stat_activity
+                WHERE $1::int = ANY (pg_blocking_pids(pid))`,
+              [blockerPid],
+            );
+            expect(blocked.rows[0]?.n).toBeGreaterThan(0);
+          },
+          { timeout: 5_000 },
+        );
+        await message.query('COMMIT');
+        committed = true;
+        const result = await stopping;
+        expect(result?.committed).toBe(false);
+        expect(await desiredState(pool, agentId)).toBe('running');
+        expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+      } finally {
+        if (!committed) {
+          await message.query('ROLLBACK').catch(() => {});
+        }
+        message.release();
+      }
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('fix r7: a detach after the idle-since aborts; an older detach still stops', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      // A terminal attached and dropped after the sweep's idle-since stamp:
+      // the socket count is zero again, so only the stamp shows the visit,
+      // and the fresh period starts there.
+      const fresh = {
+        ...GUARD,
+        lastDetachedAt: () => new Date(GUARD.idleSince.getTime() + 60_000),
+      };
+      const blocked = await store.setDesiredState(agentId, 'stopped', SYSTEM, fresh);
+      expect(blocked?.committed).toBe(false);
+      expect(await desiredState(pool, agentId)).toBe('running');
+      expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+
+      // A detach before the stamp is already part of the sweep's clock.
+      const older = {
+        ...GUARD,
+        lastDetachedAt: () => new Date(GUARD.idleSince.getTime() - 60_000),
+      };
+      const stopped = await store.setDesiredState(agentId, 'stopped', SYSTEM, older);
+      expect(stopped?.committed).toBe(true);
+      expect(stopped?.stopReason).toBe('idle');
     } finally {
       await s.drop();
     }
