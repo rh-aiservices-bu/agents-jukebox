@@ -47,7 +47,7 @@ then; the host anchors the store under the agent home and replaces only its
 own marked version leaves with an atomic link swap. A rejected fetch, an
 unsupported host or a refused archive is a typed `skill_install_failed` /
 `skill_install_unsupported`, never cleared except by confirmation. The
-provisioning `firstTask` is stored once (`first_tasks`, migrations 031/033),
+provisioning `firstTask` is stored once (`first_tasks`, migrations 033/035),
 delivered exactly once from a live executable channel once the setup is
 ready (dispatched as `session_new` then `prompt`), and its text is scrubbed
 with the originating session's content. The setup page (`/agents/:id/setup`)

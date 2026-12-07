@@ -1,5 +1,5 @@
 // The user's first task (#369, M33 item 25.6; migration
-// `031-first-tasks.sql`). Written at provisioning; delivered by the channel
+// `033-first-tasks.sql`). Written at provisioning; delivered by the channel
 // once the agent's skills are confirmed, exactly once: the delivery
 // transaction locks the undelivered row, creates the session, appends the
 // user `message` event, enqueues the `session_new` + `prompt` commands and

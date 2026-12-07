@@ -58,10 +58,10 @@ export interface SessionStores {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
-  /** #368 — offering skill confirmations (migration 030). */
+  /** #368 — offering skill confirmations (migration 032). */
   skillInstalls: SkillInstallStore;
   /** #369 — the first task written at provisioning and delivered once after
-   *  the skill confirmation (migration 031). */
+   *  the skill confirmation (migration 033). */
   firstTasks: FirstTaskStore;
 }
 

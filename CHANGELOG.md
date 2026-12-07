@@ -21,7 +21,7 @@ setup page closes each remaining gap.
 
 - feat(m33): deliver the first task after the skills and add the setup page
   (#369, M33) — the `firstTask` of a provisioning request is now stored once
-  in `first_tasks` (`031-first-tasks.sql`; the text never enters the agents
+  in `first_tasks` (`033-first-tasks.sql`; the text never enters the agents
   row, a log or an audit line) and delivered after the same confirmation gate
   as the offering skills: one transaction creates the session, appends the
   owner's user `message` event, enqueues `session_new` and then its `prompt`
@@ -115,7 +115,7 @@ setup page closes each remaining gap.
   ready (each distinct setup entry appears once), and the frame guards
   require string ids/revisions. A
   confirmation is recorded per (agent, generation, skill) in
-  `030-agent-skill-installs.sql`, so a reconnect at the same generation does
+  `032-agent-skill-installs.sql`, so a reconnect at the same generation does
   not reinstall. The new
   `install_skills` command and `skill_installed` result ride the existing
   session channel in frames under the 256 KiB cap. Any fetch or install

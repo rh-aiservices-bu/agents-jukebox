@@ -95,7 +95,7 @@ export interface ProvisionRouteDeps {
   skillInstalls?: {
     listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
   };
-  /** #369 — the first-task store (migration 031). Absent = a request that
+  /** #369 — the first-task store (migration 033). Absent = a request that
    *  carries a first task fails closed instead of dropping it. */
   firstTasks?: {
     record(agentId: string, text: string, createdBy: string): Promise<void>;

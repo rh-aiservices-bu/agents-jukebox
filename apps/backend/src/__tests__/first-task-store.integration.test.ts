@@ -171,7 +171,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
       const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
       const sessionId = delivered?.event.sessionId ?? '';
       expect(sessionId).not.toBe('');
-      // The marker carries the originating session (migration 033).
+      // The marker carries the originating session (migration 035).
       const linked = await pool.query<{ session_id: string | null }>(
         'SELECT session_id FROM first_tasks WHERE agent_id = $1',
         [agentId],
@@ -222,18 +222,18 @@ describeWithDatabase('first-task store (integration, #369)', () => {
     });
   });
 
-  it('migration 032 re-runs and only a content-deleted row may hold empty text', async () => {
+  it('migration 034 re-runs and only a content-deleted row may hold empty text', async () => {
     const s = await createTestSchema();
     try {
       const pool = s.createPool();
       await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       const sql = readFileSync(
-        join(MIGRATIONS_DIR, '032-first-tasks-content-deletion.sql'),
+        join(MIGRATIONS_DIR, '034-first-tasks-content-deletion.sql'),
         'utf8',
       );
       await expect(pool.query(sql)).resolves.toBeDefined();
       await expect(pool.query(sql)).resolves.toBeDefined();
-      const sessionSql = readFileSync(join(MIGRATIONS_DIR, '033-first-tasks-session.sql'), 'utf8');
+      const sessionSql = readFileSync(join(MIGRATIONS_DIR, '035-first-tasks-session.sql'), 'utf8');
       await expect(pool.query(sessionSql)).resolves.toBeDefined();
       await expect(pool.query(sessionSql)).resolves.toBeDefined();
 

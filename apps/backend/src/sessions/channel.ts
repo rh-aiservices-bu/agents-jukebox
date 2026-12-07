@@ -107,13 +107,13 @@ export interface ChannelLog {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
-/** #368 — the skill-install confirmations (migration 030). */
+/** #368 — the skill-install confirmations (migration 032). */
 export interface SkillInstallStore {
   listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
   record(agentId: string, generation: number, skillId: string, revision: string): Promise<void>;
 }
 
-/** #369 — the first task (migration 031): stored at provisioning, delivered
+/** #369 — the first task (migration 033): stored at provisioning, delivered
  *  once after the skill confirmation. `deliver` returns the published user
  *  event, or undefined when there is nothing left to deliver. */
 /** #369 r7 — one committed delivery: the published user event plus the two

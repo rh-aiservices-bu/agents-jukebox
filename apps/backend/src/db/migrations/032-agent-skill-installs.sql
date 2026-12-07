@@ -1,4 +1,4 @@
--- 030: skills delivered to an agent before its harness starts (#368, M33
+-- 032: skills delivered to an agent before its harness starts (#368, M33
 -- item 25.5). One row per (agent, sandbox generation, skill): the console
 -- records a confirmed `skill_installed` result, so a reconnect at the same
 -- generation never reinstalls and a recreate (generation bump, #80 D6)

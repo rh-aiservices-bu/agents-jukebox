@@ -1,4 +1,4 @@
--- 033: the first task's originating session (#369 r5). 032 already carries
+-- 035: the first task's originating session (#369 r5). 034 already carries
 -- the `content_deleted` flag; this migration links the delivered task to the
 -- session it was delivered into, so a retention scrub or the owner's delete
 -- clears the archived text only for THAT session — deleting another session

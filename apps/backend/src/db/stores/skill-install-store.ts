@@ -1,5 +1,5 @@
 // Delivered offering skills (#368, M33 item 25.5; migration
-// `030-agent-skill-installs.sql`). One confirmation per (agent, generation,
+// `032-agent-skill-installs.sql`). One confirmation per (agent, generation,
 // skill): the channel records it when the session host answers
 // `skill_installed`, and the next hello at the same generation skips the
 // install. The row carries ids and a revision only, never skill content

@@ -1,5 +1,5 @@
--- 031: the user's first task, delivered once after the agent's skills are
--- installed (#369, M33 item 25.6; 030 carries the skill confirmations).
+-- 033: the user's first task, delivered once after the agent's skills are
+-- installed (#369, M33 item 25.6; 032 carries the skill confirmations).
 -- Additive and re-runnable.
 --
 -- One row per agent, written at provisioning. The task is conversation

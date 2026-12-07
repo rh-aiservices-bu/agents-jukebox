@@ -740,7 +740,7 @@ that path is refused untouched, a marker must match its leaf's own name
 before a link is followed or an old leaf cleaned, and the real-root check
 runs before a same-revision no-op. A
 confirmation is recorded per (agent, generation, skill) in
-`030-agent-skill-installs.sql`, so a reconnect at the same generation does
+`032-agent-skill-installs.sql`, so a reconnect at the same generation does
 not reinstall. Any fetch or install failure fails the start with
 `skill_install_failed` (an adapter or host without skill support:
 `skill_install_unsupported`), recorded on the agent's setup status; no
