@@ -23,11 +23,21 @@
 // #374 fix r4 — the turn marker never ages: a `turn_started` as the last
 // lifecycle event in the current run (no `turn_ended`) blocks the stop
 // however old it is — a long turn must never be stopped. The host emits
-// `turn_ended` on a recoverable prompt failure (fix r3) and, at boot,
-// `turn_ended` reason `host_restart` for every turn the previous incarnation
-// left in its journal (fix r5), so the failed/abandoned cases are closed at
-// the source without an evidence-ageing cutoff. The guard duplicates the
-// same predicate under its row lock; keep the two in step.
+// `turn_ended` on a recoverable prompt failure (fix r3), when the harness
+// exits mid-turn and, at boot, `turn_ended` reason `host_restart` for every
+// turn another incarnation left open (fix r5/r6), so the failed/abandoned
+// cases are closed at the source without an evidence-ageing cutoff. The
+// guard duplicates the same predicate under its row lock; keep the two in
+// step.
+//
+// #374 fix r6 — a turn belongs to the host incarnation that started it. The
+// candidate is the newest `turn_started` in the run; it is open unless a
+// later `turn_ended` carries the same `hostId` (the start's incarnation, also
+// stamped on the boot end that closes it). A delayed replay of a boot's
+// `host_restart` end therefore cannot close a turn a newer incarnation
+// started, whatever order the two rows arrive in. A start written before the
+// field (no `hostId`) keeps the legacy any-end pairing, and a session-level
+// `ended` also closes the turn (a harness exit leaves no executor).
 import type { AgentStatus, Harness } from '@agents-jukebox/shared';
 
 import type { Queryable } from '../connection.js';
@@ -46,8 +56,9 @@ export interface IdleCandidate {
   lastActivityAt: Date | null;
   /** #374 fix r2 — the observed -> running transition (migration 031). */
   runningSince: Date | null;
-  /** #374 fix r2/r4 — any session's live turn in the current run: the last
-   *  lifecycle event is `turn_started` (never aged). */
+  /** #374 fix r2/r4/r6 — any session's live turn in the current run: the
+   *  newest `turn_started` is not closed by a later `turn_ended` of the same
+   *  host incarnation (never aged). */
   hasActiveTurn: boolean;
   /** #374 fix r2 — the offering's persisted `runtime.interface.supported`;
    *  null = no offering (fall back to the catalog class). */
@@ -58,8 +69,9 @@ export interface IdleCandidate {
 
 export interface IdleStore {
   /** Running, current-generation, not-errored rows plus their idle evidence.
-   *  A live turn marker (`turn_started` as the last lifecycle event in this
-   *  run) blocks regardless of age (fix r4): there is no cutoff argument. */
+   *  An open turn marker — the newest `turn_started` in this run with no
+   *  later `turn_ended` of the same host incarnation — blocks regardless of
+   *  age (fix r4/r6): there is no cutoff argument. */
   listIdleCandidates(attemptBound: number): Promise<IdleCandidate[]>;
   /** The warning write: idempotent (`IS DISTINCT FROM`), never churns. */
   setDeadline(agentId: string, at: Date | null): Promise<void>;
@@ -120,15 +132,31 @@ export function bindIdleStore(db: Queryable): IdleStore {
                 EXISTS (
                   SELECT 1 FROM sessions se
                   JOIN LATERAL (
-                    SELECT e.payload->>'state' AS state, e.created_at
+                    SELECT e.seq, e.payload->>'hostId' AS host_id, e.created_at
                       FROM session_events e
                      WHERE e.session_id = se.id AND e.type = 'lifecycle'
+                       AND e.payload->>'state' = 'turn_started'
                      ORDER BY e.seq DESC
                      LIMIT 1
-                  ) last_turn ON true
+                  ) started ON true
                   WHERE se.agent_id = a.id
-                    AND last_turn.state = 'turn_started'
-                    AND (ar.running_since IS NULL OR last_turn.created_at >= ar.running_since)
+                    AND (ar.running_since IS NULL OR started.created_at >= ar.running_since)
+                    AND NOT EXISTS (
+                      SELECT 1 FROM session_events ended
+                       WHERE ended.session_id = se.id
+                         AND ended.type = 'lifecycle'
+                         AND ended.seq > started.seq
+                         AND (
+                           ended.payload->>'state' = 'ended'
+                           OR (
+                             ended.payload->>'state' = 'turn_ended'
+                             AND (
+                               started.host_id IS NULL
+                               OR ended.payload->>'hostId' = started.host_id
+                             )
+                           )
+                         )
+                    )
                 ) AS has_active_turn
            FROM agents a
            JOIN agent_runtime ar ON ar.agent_id = a.id

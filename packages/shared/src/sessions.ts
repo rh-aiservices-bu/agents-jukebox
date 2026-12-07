@@ -125,6 +125,14 @@ export interface SessionLifecycleEvent extends SessionEventBase {
      *  renders; the conversation above it may be outside the agent's
      *  memory. Never carries content (an opaque harness id). */
     continuesFrom?: string;
+    /** #374 fix r6 — the session-host incarnation that owns the turn: the
+     *  process's boot id on a `turn_started`, and the turn's own starting
+     *  incarnation on the `turn_ended` that closes it. The idle evidence
+     *  pairs an end with the start it may close, so a delayed replay of a
+     *  boot's `host_restart` end can never close a turn another incarnation
+     *  started. Opaque, never content; absent on session-level states and on
+     *  events written by a host predating the field. */
+    hostId?: string;
   };
 }
 
@@ -292,7 +300,8 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
           payload.state === 'turn_ended') &&
         isOptionalString(payload.harnessSessionId) &&
         isOptionalString(payload.reason) &&
-        isOptionalString(payload.continuesFrom)
+        isOptionalString(payload.continuesFrom) &&
+        isOptionalString(payload.hostId)
       );
   }
 }

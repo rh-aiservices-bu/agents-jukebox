@@ -4,6 +4,13 @@
 // by a console sequence number. A full journal pauses the child (host.ts)
 // rather than dropping an event; a corrupt tail is truncated at the last
 // complete line and counted, never treated as content.
+//
+// #374 fix r6 — a turn-ownership record (`turn: { sessionId, hostId, open }`)
+// is appended when a turn starts and again when it ends, and survives the
+// event trim an ACK performs: the console ACKs a persisted `turn_started`, so
+// an event-only journal forgets the turn the console still sees open. The
+// latest record per session is the boot rule's evidence — an `open` record
+// from another incarnation is dead, an `open` record of this one is live.
 import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
@@ -35,7 +42,16 @@ interface CommandRecord {
   commandId: string;
 }
 
-type JournalRecord = JournalEventRecord | CommandRecord;
+/** #374 fix r6 — the owning incarnation of a session's latest turn. `open`
+ *  is true between `turn_started` and its `turn_ended`; `hostId` is the boot
+ *  id of the incarnation that started the turn (the closing marker repeats
+ *  it, so the record keeps identifying the same turn). */
+export interface JournalTurnRecord {
+  v: typeof JOURNAL_VERSION;
+  turn: { sessionId: string; hostId: string; open: boolean };
+}
+
+type JournalRecord = JournalEventRecord | CommandRecord | JournalTurnRecord;
 
 export interface JournalOptions {
   dir: string;
@@ -90,6 +106,11 @@ export class Journal {
     return `${this.bootId}-${this.counter}`;
   }
 
+  /** #374 fix r6 — this process's incarnation id, the turn-ownership stamp. */
+  get incarnationId(): string {
+    return this.bootId;
+  }
+
   appendEvent(event: SessionEventDraft): JournalEventRecord {
     const record: JournalEventRecord = {
       v: JOURNAL_VERSION,
@@ -111,6 +132,34 @@ export class Journal {
     appendFileSync(this.path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
     this.records.push(record);
     this.commandIds.add(commandId);
+  }
+
+  /** #374 fix r6 — appended before the turn's `turn_started` is journaled, so
+   *  a crash between the two still leaves the turn owed an end (the marker's
+   *  `hostId` is this incarnation). The closing record is appended after the
+   *  `turn_ended` event, so a crash in between re-emits the end next boot
+   *  instead of losing it. Never trimmed by an event ACK. */
+  appendTurn(sessionId: string, hostId: string, open: boolean): void {
+    const record: JournalTurnRecord = {
+      v: JOURNAL_VERSION,
+      turn: { sessionId, hostId, open },
+    };
+    appendFileSync(this.path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+    this.records.push(record);
+  }
+
+  /** The latest turn-ownership record per session, in file order. */
+  latestTurns(): ReadonlyMap<string, { hostId: string; open: boolean }> {
+    const latest = new Map<string, { hostId: string; open: boolean }>();
+    for (const record of this.records) {
+      if ('turn' in record) {
+        latest.set(record.turn.sessionId, {
+          hostId: record.turn.hostId,
+          open: record.turn.open,
+        });
+      }
+    }
+    return latest;
   }
 
   hasCommand(commandId: string): boolean {
@@ -138,14 +187,16 @@ export class Journal {
   /**
    * Drop the session's event lines up to and including `hostEventId`, in file
    * order, and rewrite the journal atomically. A target that is no longer
-   * present is a no-op (an older ack racing a newer trim).
+   * present is a no-op (an older ack racing a newer trim). Command ids and
+   * #374's turn-ownership records are never trimmed: a replayed command is
+   * acked, not re-run, and an ACKed start must stay a boot rule's evidence.
    */
   acknowledge(sessionId: string, _upTo: number, hostEventId: string): void {
     let found = false;
     let passed = false;
     const kept: JournalRecord[] = [];
     for (const record of this.records) {
-      if ('commandId' in record) {
+      if ('commandId' in record || 'turn' in record) {
         kept.push(record);
         continue;
       }
@@ -175,9 +226,15 @@ export class Journal {
    * a no-op.
    */
   revoke(sessionId: string): void {
-    const kept = this.records.filter(
-      (record) => 'commandId' in record || record.sessionId !== sessionId,
-    );
+    const kept = this.records.filter((record) => {
+      if ('commandId' in record) {
+        return true;
+      }
+      if ('turn' in record) {
+        return record.turn.sessionId !== sessionId;
+      }
+      return record.sessionId !== sessionId;
+    });
     if (kept.length === this.records.length) {
       return;
     }
@@ -201,7 +258,10 @@ export class Journal {
     this.commandIds = new Set(
       kept.flatMap((record) => ('commandId' in record ? [record.commandId] : [])),
     );
-    this.pendingByteCount = kept.reduce(
+    // Only unacknowledged events count against the cap (command ids and #374's
+    // turn records are never trimmed, so charging them would pause the child
+    // for state that is not replayable content).
+    this.pendingByteCount = this.eventRecords.reduce(
       (sum, record) => sum + Buffer.byteLength(`${JSON.stringify(record)}\n`),
       0,
     );
@@ -232,6 +292,9 @@ export class Journal {
       this.records.push(record);
       if ('commandId' in record) {
         this.commandIds.add(record.commandId);
+      } else if ('turn' in record) {
+        // #374 fix r6 — ownership records are not replayed events and never
+        // count against the unacknowledged-event cap.
       } else {
         this.eventRecords.push(record);
         this.pendingByteCount += Buffer.byteLength(`${line}\n`);
@@ -261,6 +324,22 @@ function parseRecord(line: string): JournalRecord | undefined {
   }
   if (typeof record.commandId === 'string' && record.commandId.length > 0) {
     return { v: JOURNAL_VERSION, commandId: record.commandId };
+  }
+  const turn = record.turn;
+  if (
+    typeof turn === 'object' &&
+    turn !== null &&
+    typeof (turn as Record<string, unknown>).sessionId === 'string' &&
+    (turn as Record<string, unknown>).sessionId !== '' &&
+    typeof (turn as Record<string, unknown>).hostId === 'string' &&
+    (turn as Record<string, unknown>).hostId !== '' &&
+    typeof (turn as Record<string, unknown>).open === 'boolean'
+  ) {
+    const fields = turn as { sessionId: string; hostId: string; open: boolean };
+    return {
+      v: JOURNAL_VERSION,
+      turn: { sessionId: fields.sessionId, hostId: fields.hostId, open: fields.open },
+    };
   }
   if (
     typeof record.hostEventId === 'string' &&

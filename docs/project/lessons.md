@@ -2420,18 +2420,21 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   the lease is priced from; the environment values are the contract.
 - **The session presence word is last-writer-wins.** `agent_status.session_state`
   is overwritten by whichever session reported last, so the idle rule tests
-  every session's latest lifecycle event. A live turn — the latest lifecycle
-  event in the current run is `turn_started` with no `turn_ended` — blocks
-  regardless of age: a long turn is never stopped. Only a bare
+  every session's newest `turn_started` in the current run, closed only by a
+  `turn_ended` carrying the same host incarnation (`hostId`). An open turn
+  blocks regardless of age: a long turn is never stopped. Only a bare
   `working`/`blocked` status word with no live marker ages, past the
   two-sweep stale-word grace; an `error` word is terminal evidence from its
   stamp. Turns end at the source: the host emits `turn_ended` on a
-  recoverable prompt failure, and at boot it appends `turn_ended` reason
-  `host_restart` for every turn the previous incarnation left in its journal
-  (idempotent on a second boot), so a failed prompt cannot pin an agent
-  running forever. The boot rule's evidence basis is the unacknowledged
-  journal — the state a replacement process actually inherits — so a turn
-  the console acked before the crash leaves no boot record (ADR-018 r5).
+  recoverable prompt failure and on a harness exit mid-turn, and at boot it
+  appends `turn_ended` reason `host_restart` for every turn another
+  incarnation left open (idempotent on a second boot). The boot evidence is
+  the journal's turn-ownership record, which survives the event ACK that
+  trims a persisted `turn_started`, so an ACKed turn cannot escape the rule;
+  the boot end repeats the starting incarnation's id, so SQL pairs it with
+  that start and a delayed replay of it can never close a newer turn
+  (ADR-018 r6). The same rule makes the host defer live frames until the
+  boot replay flush: seq order is emission order.
 - **A refused wake keeps the message.** A cap-refused message commits its
   user event and prompt row with `delivered_at IS NULL`; that row is the
   durable undelivered mark, and the client's retry is a start, not a

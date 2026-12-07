@@ -262,10 +262,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   session history untouched. A live turn (a `turn_started` with no
   `turn_ended` in the current run) blocks regardless of age, so a long turn
   is never stopped; turns end at the source — a recoverable prompt failure
-  emits `turn_ended`, and a host boot emits `turn_ended` reason
-  `host_restart` for every turn its predecessor left in the journal, so a
-  failed prompt cannot keep an agent awake; a turn the console acked before
-  the crash leaves no boot record (the journal is the only inherited state).
+  or a harness exit emits `turn_ended`, and a host boot emits `turn_ended`
+  reason `host_restart` for every turn another incarnation left open. A
+  turn-ownership record survives the event ACK that trims a persisted
+  `turn_started`, so an ACKed turn cannot keep an agent awake; the end is
+  stamped with the starting incarnation's id, so a delayed boot replay can
+  never close a newer live turn, and the host defers live frames behind the
+  boot replay so the store's seq order is the host's emission order.
   Only a bare `working`/`blocked` session word with no live marker ages,
   past the two-sweep stale-word grace; an errored turn is idle from its
   error stamp. The API projects `stopReason: 'idle'`,

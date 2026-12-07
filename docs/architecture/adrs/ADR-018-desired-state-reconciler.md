@@ -399,3 +399,38 @@ already ACKed before the crash leaves no boot record. The session-host image
 must be rebuilt for the live gate (session-host build → `session-host.pin` →
 harness-images ocbox build → catalog pin → console image), exactly as with
 r3.
+
+**Amendment 2026-12-06, fix r6 (#374 acceptance — the ACKed abandoned turn
+and the replay order).** Two journal-scope races close at once:
+
+- **An ACKed start must stay evidence.** The console ACKs a persisted
+  `turn_started`, and the ACK trims its event line, so r5's event-only boot
+  scan no longer saw a turn the console still held open. The host now appends
+  a turn-ownership record `turn: { sessionId, hostId, open }` before the start
+  event and a closing record after the end event; event ACKs never trim it
+  (a crash between the end event and the closing record re-emits the end next
+  boot instead of losing it). `hostId` is the starting process's boot id. At
+  boot the latest record per session is the evidence: an `open` record from
+  another incarnation is dead and gets one `turn_ended` reason `host_restart`
+  stamped with that incarnation's id; an `open` record of the current
+  incarnation is a live turn and is never ended. A journal written before r6
+  (events only) keeps the r5 scan.
+- **The idle predicate pairs the end with its start.** The candidate read and
+  the guarded stop select the newest `turn_started` in the run and treat it as
+  open unless a later `turn_ended` carries the same `hostId`. A delayed replay
+  of a boot's `host_restart` end therefore cannot close a newer live turn
+  whatever order the two rows arrive in; the boot end repeats the dead
+  incarnation's id for exactly this pairing. A start without the field keeps
+  the legacy any-end rule, a session-level `ended` also closes the turn (a
+  harness exit), and a harness exit mid-turn now emits `turn_ended` reason
+  `harness_exited` before `ended`.
+- **The boot replay precedes live frames.** From hello until the replay flush
+  the host journals new events without sending them; the flush sends the whole
+  journal oldest-first. The console's per-session `seq` order is then the
+  host's emission order, so a stale boot end cannot be stored after a live
+  start. The 50 ms window and its resume-ack purpose are unchanged.
+
+The session-host image must be rebuilt for the live gate (session-host build
+→ `session-host.pin` → harness-images ocbox build → catalog pin → console
+image), exactly as with r3. The ledger keeps r5's idempotence: a second boot
+sees the closing record and appends nothing.
