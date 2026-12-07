@@ -147,6 +147,16 @@ interface Op {
   timer: NodeJS.Timeout;
 }
 
+/** The one status state the host keeps and reports: readiness
+ *  (`state === 'ready'`), the failure code behind a non-ready state, and when
+ *  the state last changed. Every path writes it through `setStatus`; a
+ *  reconnect resends exactly this, never a frame an older path left behind. */
+interface MemoryStatusState {
+  state: Extract<SessionFrame, { type: 'memory_status' }>['state'];
+  lastErrorCode: string | null;
+  lastAt: string;
+}
+
 export class MemoryRepo {
   private readonly options: MemoryRepoOptions;
   private readonly spawn: SpawnFn;
@@ -165,10 +175,11 @@ export class MemoryRepo {
    *  refused with a fixed code (the console maps it to 409). */
   private readonly busy = new Set<'metadata' | 'push'>();
   private readonly pending = new Map<string, Op>();
-  private lastErrorCode: string | null = null;
-  /** The last status the host sent. Kept so a reconnect can resend it: the
-   *  console clears its copy when the socket closes and never assumes ready. */
-  private lastStatus: Extract<SessionFrame, { type: 'memory_status' }> | undefined;
+  private readonly now: () => Date;
+  /** The one status the console last learned. Kept so a reconnect can resend
+   *  it: the console clears its copy when the socket closes and never assumes
+   *  ready. */
+  private status: MemoryStatusState | undefined;
   /** The backend owns the row; the host holds only the last copy it sent
    *  (hello or a PUT), so a per-turn push never needs the console first. */
   private remote: { url: string; credentialName: string | null } | null = null;
@@ -182,6 +193,7 @@ export class MemoryRepo {
   constructor(options: MemoryRepoOptions) {
     this.options = options;
     this.spawn = options.spawn ?? defaultSpawn;
+    this.now = options.now ?? (() => new Date());
     this.opTimeoutMs = options.opTimeoutMs ?? MEMORY_OP_TIMEOUT_MS;
     this.pushTimeoutMs = options.pushTimeoutMs ?? MEMORY_PUSH_TIMEOUT_MS;
   }
@@ -218,8 +230,7 @@ export class MemoryRepo {
         this.fail('repo_unavailable');
         return;
       }
-      this.lastErrorCode = null;
-      this.sendStatus('ready');
+      this.setStatus('ready');
     } catch {
       this.fail('io');
     }
@@ -252,11 +263,12 @@ export class MemoryRepo {
     await this.pushChain;
   }
 
-  /** Resend the last status (host hello/reconnect): the console deletes its
-   *  copy when the socket closes and reports ready only for a fresh frame. */
+  /** Resend the current status (host hello/reconnect): the console deletes
+   *  its copy when the socket closes and reports ready only for a fresh frame.
+   *  The frame is rebuilt from the one state, so it can never be stale. */
   resendStatus(): void {
-    if (this.lastStatus !== undefined) {
-      this.options.send(this.lastStatus);
+    if (this.status !== undefined) {
+      this.options.send(statusFrame(this.status));
     }
   }
 
@@ -412,8 +424,7 @@ export class MemoryRepo {
       this.fail('io');
       return false;
     }
-    this.lastErrorCode = null;
-    this.options.send({ type: 'memory_status', state: 'ready' });
+    this.setStatus('ready');
     return true;
   }
 
@@ -536,7 +547,10 @@ export class MemoryRepo {
       requestId,
       ok: true,
       savePoints,
-      memory: { ready: this.lastErrorCode === null, lastErrorCode: this.lastErrorCode },
+      memory: {
+        ready: this.status?.state === 'ready',
+        lastErrorCode: this.status?.lastErrorCode ?? null,
+      },
     });
   }
 
@@ -714,7 +728,7 @@ export class MemoryRepo {
   ): Promise<void> {
     const code = await this.pushToRemote(url, credential);
     if (code === null) {
-      this.lastErrorCode = null;
+      this.setStatus('ready');
       this.options.send({ type: 'memory_push_result', requestId, ok: true });
       return;
     }
@@ -756,7 +770,7 @@ export class MemoryRepo {
     }
     let credential: string | undefined;
     if (remote.credentialName !== null) {
-      credential = await this.requestCredential(remote.credentialName);
+      credential = await this.requestCredential(remote.credentialName, remote.url);
       if (credential === undefined) {
         this.markPushFailure('credential_unavailable');
         return;
@@ -764,8 +778,7 @@ export class MemoryRepo {
     }
     const code = await this.pushToRemote(remote.url, credential);
     if (code === null) {
-      this.lastErrorCode = null;
-      this.sendStatus('ready');
+      this.setStatus('ready');
       return;
     }
     this.markPushFailure(code);
@@ -788,7 +801,7 @@ export class MemoryRepo {
       .catch(() => undefined);
   }
 
-  private requestCredential(name: string): Promise<string | undefined> {
+  private requestCredential(name: string, url: string): Promise<string | undefined> {
     const { promise, resolve } = Promise.withResolvers<string | undefined>();
     const requestId = randomUUID();
     const timer = setTimeout(() => {
@@ -803,34 +816,37 @@ export class MemoryRepo {
         resolve(value);
       },
     });
-    this.options.send({ type: 'memory_credential_request', requestId, credentialName: name });
+    // The URL rides along: the console answers only when its configured
+    // remote still matches this name AND this URL, so a remote the owner
+    // changed meanwhile can never lend its credential to the older URL git
+    // is about to use.
+    this.options.send({ type: 'memory_credential_request', requestId, credentialName: name, url });
     return promise;
   }
 
-  private markPushFailure(code: string): void {
-    this.lastErrorCode = code;
+  private markPushFailure(code: MemoryPushErrorCode): void {
     // Never log stderr: it can embed the URL with a username and server text.
     this.options.log({ level: 'warn', code });
-    this.sendStatus('push_failed', code);
+    this.setStatus('push_failed', code);
   }
 
   private fail(code: string): void {
-    this.lastErrorCode = code;
     this.options.log({ level: 'warn', code });
-    this.sendStatus('save_point_failed', code);
+    this.setStatus('save_point_failed', code);
   }
 
-  /** Send one status frame and keep it: a reconnect resends the last one. */
-  private sendStatus(
+  /** Record one status and send it. Every path goes through here, so the
+   *  single kept state and the last frame the console saw never diverge. */
+  private setStatus(
     state: Extract<SessionFrame, { type: 'memory_status' }>['state'],
     code?: string,
   ): void {
-    this.lastStatus = {
-      type: 'memory_status',
+    this.status = {
       state,
-      ...(code === undefined ? {} : { code }),
+      lastErrorCode: code ?? null,
+      lastAt: this.now().toISOString(),
     };
-    this.options.send(this.lastStatus);
+    this.options.send(statusFrame(this.status));
   }
 
   private git(args: string[], timeoutMs: number): Promise<SpawnResult> {
@@ -848,6 +864,16 @@ export class MemoryRepo {
     }
     return this.spawn('git', ['-C', dir, ...args], { cwd: dir, env, timeoutMs });
   }
+}
+
+/** The wire form of the one status state; a failure code never rides a ready
+ *  frame. */
+function statusFrame(status: MemoryStatusState): Extract<SessionFrame, { type: 'memory_status' }> {
+  return {
+    type: 'memory_status',
+    state: status.state,
+    ...(status.lastErrorCode === null ? {} : { code: status.lastErrorCode }),
+  };
 }
 
 function classifyPushFailure(stderr: string): MemoryPushErrorCode {

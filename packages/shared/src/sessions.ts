@@ -700,11 +700,15 @@ export interface MemoryRemoteSetFrame {
   credentialName: string | null;
 }
 /** Host → console: the console resumes a push that found no in-memory value
- *  by requesting the named credential over the authenticated channel. */
+ *  by requesting the named credential over the authenticated channel. The
+ *  frame names the exact remote URL the host is about to push: the console
+ *  answers only when its configured remote matches both, so a remote the
+ *  owner changed meanwhile cannot lend its credential to an older URL. */
 export interface MemoryCredentialRequestFrame {
   type: 'memory_credential_request';
   requestId: string;
   credentialName: string;
+  url: string;
 }
 export interface MemoryCredentialReplyFrame {
   type: 'memory_credential_reply';
@@ -1097,7 +1101,8 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       return (
         isRequestId(value.requestId) &&
         isNonEmptyString(value.credentialName) &&
-        value.credentialName.length <= 128
+        value.credentialName.length <= 128 &&
+        parseMemoryRemoteUrl(value.url) !== undefined
       );
     case 'memory_credential_reply':
       return isRequestId(value.requestId) && isOptionalCredential(value.credential);

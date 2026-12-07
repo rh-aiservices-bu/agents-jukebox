@@ -1172,7 +1172,12 @@ credential only to the git child (`GIT_CONFIG_COUNT` / `http.extraHeader`);
 the value is relayed from the credential-create handler's in-memory relay,
 never stored, logged or audited, and a push after a backend restart answers
 `credential_unavailable` until the owner saves it again (`https`/`http` URLs
-only — an ssh URL with a credential is refused the same way).
+only — an ssh URL with a credential is refused the same way). The host asks
+for that value with the credential NAME and the exact remote URL it is about
+to push; the console answers only when the configured remote's name and URL
+both match, so a remote the owner changed meanwhile never lends an older URL
+a newer credential (a mismatch returns no value and the push reports
+`credential_unavailable`).
 
 **Archives.** One directory under the home travels as a ustar stream over
 the #379 file channel (`file_export` → `file_export_begin` → chunks →
