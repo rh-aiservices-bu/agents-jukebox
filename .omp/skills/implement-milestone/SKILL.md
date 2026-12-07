@@ -1,6 +1,6 @@
 ---
 name: implement-milestone
-description: Execute a planned milestone issue by issue with ceremony proportional to each issue's risk — Direct (orchestrator edit), Light (one builder agent that blueprints and implements, one reviewer, independent acceptance) or Full (blueprint, implement, parallel reviews, verification, independent acceptance). The session model orchestrates; every other role runs as the agent definition the project profile maps it to (model per role, agents in .omp/agents/). Reads the project profile for everything repo-specific. Use whenever the user asks to implement, execute, run, continue or resume a milestone or a single milestone issue.
+description: Execute a planned milestone issue by issue with ceremony proportional to each issue's risk — Direct (orchestrator edit), Light (one builder agent that blueprints and implements, one reviewer, independent acceptance) or Full (blueprint, implement, parallel reviews, verification, independent acceptance). The session model orchestrates; every other role runs as the agent definition the project profile maps it to (model per role, agents in .omp/agents/). Reads the project profile for everything repo-specific. Includes the distributed mode for a milestone run across sandboxes (the coding orchestra: pilot and implementer seats). Use whenever the user asks to implement, execute, run, continue or resume a milestone or a single milestone issue.
 ---
 
 # Implement Milestone — proportional ceremony
@@ -30,6 +30,48 @@ Four roles — the writer role has one agent per pipeline — each a fresh conte
 **Content hazards.** Some projects handle content (medical, security, legal…) that can trip a safety classifier and silently downgrade the orchestrating session to another model for the rest of the run. The profile's *Content hazards* section says whether this applies and which agents may touch what. When it applies: never drive a browser or read runtime page content yourself; route it to agents on a model that is not subject to the classifier; and require sanitized reports (pass/fail, paths, log lines — never verbatim page content).
 
 **Task:** execute milestone `$ARGUMENTS` (the user's prompt names the milestone; that text is your `$ARGUMENTS`).
+
+---
+
+## Distributed mode (the coding orchestra)
+
+When the session was started as the **pilot** of the coding orchestra
+(`JUKEBOX_SEAT=pilot`, by `scripts/orchestra/worker-loop.sh wake`), this
+skill runs across sandboxes instead of one workstation. The operating model
+is `docs/development/coding-orchestra.md`; the permission delta is
+`.omp/RULES.md` § The coding orchestra. The deltas:
+
+- **Your state is the milestone tracking issue**, not `.omp/plans/`. Post the
+  plan, wave status, number reservations, merged SHAs and decisions as
+  comments on it; write **no files on the milestone branch** — the notes
+  file, `status.md` and the changelog are the wrap-up issue's business.
+- **Do not create worktrees or start implementer sessions yourself.** Each
+  implementer seat's `worker-loop.sh next` takes its labelled issue and
+  starts its own fresh session. You label issues (`worker/omp-1|omp-2|omp-3|
+  strong`; `security` and free-seat overflows go to `worker/strong`) and
+  reserve migration/ADR/spike numbers per wave as decision comments.
+- **No push, no PR, no issue closing by the pilot**; the implementers push
+  and open the pull requests under the orchestra rules.
+- **Review and merge with fresh reviewer sub-agents** on the sandbox:
+  same chain of custody (the writer never reviews, the reviewer never
+  accepts). Merge issue pull requests into the milestone branch (squash,
+  one commit per issue) and run the gates on the milestone branch after
+  each merge. A failed gate or a real conflict goes back to the author as
+  a pull request; never commit the fix yourself.
+- **The cluster lock** for live rows is the namespace Lease
+  (`worker-loop.sh lock acquire|renew|release`); hold it while you run
+  live rows and release it when done. Your cluster reach is the
+  development namespace only; the stable namespace and Helm uninstall stay
+  with the owner.
+- **Model profiles** come from each seat's launch overlay (the loop passes
+  `omp --config`); never name a model in a prompt or a label.
+- **Wrap-up**: the documentation sync, `status.md` and the changelog are a
+  wrap-up issue implemented by an implementer seat and reviewed by you.
+
+The workstation sections below stay the source of the pipeline definitions,
+role chain and gates; read "you" as the pilot where they dispatch, and
+replace the local transport (worktrees, the session bus, the merge claim)
+with the GitHub flow above.
 
 ---
 
