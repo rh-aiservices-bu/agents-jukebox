@@ -3,10 +3,11 @@
 // suite skips when it is unset). The accept's transaction takes the agent's
 // intent-row lock BEFORE its projection read, so each interleaving has one
 // safe outcome: a stop committed first is what the accept reads (it wakes the
-// agent), and an accept committed first is what the stop's post-lock re-read
-// sees (it aborts).
+// agent and never flushes into the claimed old channel, fix r9), and an
+// accept committed first is what the stop's post-lock re-read sees (it
+// aborts).
 import { randomUUID } from 'node:crypto';
-import type { Agent } from '@agents-jukebox/shared';
+import type { Agent, SessionFrame } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 
@@ -16,6 +17,7 @@ import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import type { DesiredStateResult, IdleStopGuard } from '../db/stores/agent-runtime-store.js';
 import { createSessionBus } from '../sessions/bus.js';
 import { bindSessionApiStores } from '../sessions/index.js';
+import type { ChannelRegistry } from '../sessions/registry.js';
 import {
   createSessionService,
   type SessionMessageResult,
@@ -97,15 +99,36 @@ async function runningQuiet(pool: Pool, agentId: string): Promise<void> {
   );
 }
 
+/** #374 fix r9 — the transport the accept decides on: a live channel that
+ *  records every frame, so a test can prove what was (not) flushed. */
+type ChannelSlice = Pick<ChannelRegistry, 'has' | 'send'>;
+
+function recordingChannels(): ChannelSlice & {
+  sent: Array<{ agentId: string; frame: SessionFrame }>;
+} {
+  const sent: Array<{ agentId: string; frame: SessionFrame }> = [];
+  return {
+    sent,
+    has: () => true,
+    send: (agentId, frame) => {
+      sent.push({ agentId, frame });
+      return true;
+    },
+  };
+}
+
 /** The production slice: the real append (lock + projection + outbox) and the
  *  real runtime store for the wake; no cap and no PVC heal (both optional in
  *  DB-free apps) — the accept's decision is what is under test. */
-function createService(pool: Pool): SessionService {
+function createService(
+  pool: Pool,
+  channels: ChannelSlice = { has: () => false, send: () => false },
+): SessionService {
   const runtime = bindAgentRuntimeStore(pool);
   return createSessionService({
     stores: bindSessionApiStores(pool),
     bus: createSessionBus(),
-    channels: { has: () => false, send: () => false },
+    channels,
     projectionOf: async (id) => {
       const state = await runtime.get(id);
       return state === undefined ? undefined : projectAgentStatus(state);
@@ -182,7 +205,12 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
     let accepted: Promise<SessionMessageResult> | undefined;
     try {
       await runningQuiet(pool, agent.id);
-      const service = createService(pool);
+      // A live channel exists (the old socket is registered), yet the stop
+      // committed during the lock wait claims it: the prompt must ride the
+      // wake's new host replay, never a flush into the sandbox being torn
+      // down.
+      const channels = recordingChannels();
+      const service = createService(pool, channels);
       const pid = (await stopper.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]
         ?.pid;
       expect(pid).toBeDefined();
@@ -221,7 +249,9 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
       expect(result.value.woke).toBe(true);
       expect(result.value.wakeTimeoutMs).toBe(WAKE_TIMEOUT_MS);
       // The accept saw the committed stop and wrote the running intent; the
-      // prompt stays queued (no channel) for the reconnect flush.
+      // prompt stays queued (no flush to the old socket) for the reconnect
+      // flush.
+      expect(channels.sent).toHaveLength(0);
       expect(await desiredState(pool, agent.id)).toBe('running');
       expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
       expect(await stopReason(pool, agent.id)).toBeNull();
@@ -231,6 +261,33 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
         await accepted?.catch(() => {});
       }
       stopper.release();
+      await s.drop();
+    }
+  });
+
+  it('flushes to a live channel only while the locked projection stays running', async () => {
+    const { s, pool, agent, sessionId } = await setup();
+    try {
+      await runningQuiet(pool, agent.id);
+      const channels = recordingChannels();
+      const service = createService(pool, channels);
+      const result = await send(service, agent, sessionId, 'healthy message');
+      if (!result.ok) {
+        throw new Error(`expected an accepted message, got ${String(result.status)}`);
+      }
+      // The healthy path is unchanged: a running projection accepts and
+      // flushes the committed prompt once to the live channel.
+      expect(result.value.agentStatus).toBe('running');
+      expect(result.value.woke).toBeUndefined();
+      expect(channels.sent).toHaveLength(1);
+      expect(channels.sent[0]?.agentId).toBe(agent.id);
+      expect(channels.sent[0]?.frame).toMatchObject({
+        type: 'command',
+        command: { kind: 'prompt', sessionId, text: 'healthy message' },
+      });
+      // Only the host's ACK retires the outbox row; the flush does not.
+      expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
+    } finally {
       await s.drop();
     }
   });

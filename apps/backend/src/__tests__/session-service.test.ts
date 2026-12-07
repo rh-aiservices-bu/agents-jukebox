@@ -289,6 +289,25 @@ describe('#375 session message wake', () => {
     expect(prompts(h)[0]?.deliveredAt).toBeNull();
   });
 
+  it('a wakeable projection never flushes to a live channel, whatever the status', async () => {
+    for (const projection of ['off', 'error', 'stopping'] as const) {
+      const h = await makeHarness({ projection, live: true, wakeTimeoutMs: 60_000 });
+      const result = await message(h, 'wake instead');
+      expect(result.ok, projection).toBe(true);
+      if (result.ok) {
+        // The locked projection chose the wake branch: the prompt waits for
+        // the new host's hello replay instead of the old socket.
+        expect(result.value.agentStatus, projection).toBe('starting');
+        expect(result.value.woke, projection).toBe(true);
+      }
+      expect(h.sends, projection).toHaveLength(0);
+      expect(h.wakeAgent, projection).toHaveBeenCalledTimes(1);
+      const rows = prompts(h);
+      expect(rows, projection).toHaveLength(1);
+      expect(rows[0]?.deliveredAt, projection).toBeNull();
+    }
+  });
+
   it('the cap refusal commits the message undelivered, writes no wake and never flushes', async () => {
     const h = await makeHarness({ projection: 'off', live: true });
     h.checkWakeCap.mockResolvedValue(RUNNING_LIMIT_REACHED(1));

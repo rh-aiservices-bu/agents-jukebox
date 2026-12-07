@@ -5,6 +5,7 @@ import type { SessionEventDraft } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import type { HarnessAdapter } from '../adapters/adapter.js';
 import { permissionBackstopMs, SessionHost } from '../host.js';
+import { Journal } from '../journal.js';
 import {
   AGENT_ID,
   captureLogs,
@@ -126,7 +127,7 @@ function seedJournal(
   );
 }
 
-/** #374 fix r6 — raw journal lines, in append order. */
+/** #374 fix r9 — raw journal lines, in append order. */
 function writeJournalLines(home: string, lines: Array<Record<string, unknown>>): void {
   const dir = join(home, JOURNAL_DIR);
   mkdirSync(dir, { recursive: true });
@@ -134,6 +135,64 @@ function writeJournalLines(home: string, lines: Array<Record<string, unknown>>):
     join(dir, `journal-${AGENT_ID}.ndjson`),
     lines.map((line) => `${JSON.stringify(line)}\n`).join(''),
   );
+}
+
+/** #374 fix r9 — the replacement incarnation over the journal a killed host
+ *  left. The console's outbox drain replays every un-ACKed command id on
+ *  hello; the tests send that frame explicitly. */
+async function startReplayHost(
+  home: string,
+  scenario = 'echo',
+): Promise<{ console: FakeConsole; host: SessionHost; stop(): Promise<void> }> {
+  const console = await FakeConsole.start();
+  const logs = captureLogs();
+  const host = new SessionHost({
+    agentId: AGENT_ID,
+    channelUrl: console.url(AGENT_ID),
+    sessionCommand: [process.execPath, FAKE_ACP, scenario],
+    home,
+    log: logs.log,
+    bootId: 'boot-replay',
+    singleInstance: false,
+  });
+  host.start();
+  await console.waitFor((frame) => frame.type === 'hello');
+  return {
+    console,
+    host,
+    stop: async () => {
+      host.stop();
+      await console.stop();
+    },
+  };
+}
+
+/** #374 fix r9 — the boot replay flush withholds live frames for its 50 ms
+ *  window, so a command served during it can ACK before its events arrive:
+ *  wait for the frames, not the ACK. */
+async function waitForConsoleMessages(
+  console: FakeConsole,
+  sessionId: string,
+  count: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (
+      console
+        .eventFrames()
+        .filter((event) => event.sessionId === sessionId && event.type === 'message').length >=
+      count
+    ) {
+      return;
+    }
+    await delay(25);
+  }
+  throw new Error(`timed out waiting for ${count} message events`);
+}
+
+/** The journal a replay host appended, read the way the next boot reads it:
+ *  the completion record must already be durable when the ACK is sent. */
+function commandPhase(home: string, commandId: string): 'started' | 'completed' | undefined {
+  return Journal.open({ dir: join(home, JOURNAL_DIR), agentId: AGENT_ID }).commandState(commandId);
 }
 
 describe('session host (#352)', () => {
@@ -1120,68 +1179,164 @@ describe('session host (#352)', () => {
     }
   });
 
-  it('replays a killed host journal but does not re-execute a replayed command id', async () => {
-    const consoleOne = await FakeConsole.start();
-    const home = mkdtempSync(join(tmpdir(), 'jukebox-restart-'));
-    const logs = captureLogs();
-    const hostOne = new SessionHost({
-      agentId: AGENT_ID,
-      channelUrl: consoleOne.url(AGENT_ID),
-      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
-      home,
-      log: logs.log,
-      bootId: 'boot-a',
-      singleInstance: false,
-    });
-    hostOne.start();
-    await consoleOne.waitFor((frame) => frame.type === 'hello');
-    consoleOne.sendCommand('new-1', { kind: 'session_new', sessionId: SESSION });
-    await consoleOne.waitForEvent(
-      (event) =>
-        event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
-    );
-    const promptId = 'prompt-1';
-    consoleOne.sendCommand(promptId, { kind: 'prompt', sessionId: SESSION, text: 'hang' });
-    await consoleOne.waitForEvent(
-      (event) =>
-        event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_started',
-    );
-    hostOne.stop();
-    await consoleOne.stop();
-
-    const consoleTwo = await FakeConsole.start();
-    const hostTwo = new SessionHost({
-      agentId: AGENT_ID,
-      channelUrl: consoleTwo.url(AGENT_ID),
-      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
-      home,
-      log: logs.log,
-      bootId: 'boot-b',
-      singleInstance: false,
-    });
-    hostTwo.start();
+  it('re-executes a command journaled started but never completed, exactly once (#374 fix r9)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-r9-started-'));
+    // The journal a host killed between the start record and the execution
+    // leaves; the console's outbox row is still undelivered, so its drain
+    // replays the frame on the next hello. The old rule acked that replay
+    // without running anything — the accepted message was lost.
+    writeJournalLines(home, [{ v: 1, commandId: 'prompt-1', state: 'started' }]);
+    const replay = await startReplayHost(home);
     try {
-      await consoleTwo.waitFor((frame) => frame.type === 'hello');
-      await consoleTwo.waitForEvent(
-        (event) =>
-          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_started',
+      replay.console.sendCommand('prompt-1', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'replayed',
+        harnessSessionId: 'ses_fake_1',
+      });
+      await replay.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === 'prompt-1',
       );
-      consoleTwo.sendCommand(promptId, { kind: 'prompt', sessionId: SESSION, text: 'hang' });
-      await consoleTwo.waitFor((frame) => frame.type === 'command_ack' && frame.id === promptId);
-      await delay(200);
+      await waitForConsoleMessages(replay.console, SESSION, 1);
+      const frames = replay.console.eventFrames();
       expect(
-        consoleTwo
+        frames.filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_started',
+        ),
+      ).toHaveLength(1);
+      expect(
+        frames.flatMap((event) => (event.type === 'message' ? [event.payload.text] : [])),
+      ).toEqual(['replayed']);
+      // The completion record precedes the ACK: a kill now cannot double-run it.
+      expect(commandPhase(home, 'prompt-1')).toBe('completed');
+    } finally {
+      await replay.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('re-acks a completed command whose ACK was lost and never re-executes it (#374 fix r9)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-r9-completed-'));
+    // The host ran the command, journaled `completed`, and died before the
+    // ACK: the console still replays it, the host must only ack.
+    writeJournalLines(home, [
+      { v: 1, commandId: 'prompt-1', state: 'started' },
+      { v: 1, commandId: 'prompt-1', state: 'completed' },
+    ]);
+    const replay = await startReplayHost(home);
+    try {
+      replay.console.sendCommand('prompt-1', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'already ran',
+        harnessSessionId: 'ses_fake_1',
+      });
+      await replay.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === 'prompt-1',
+      );
+      await delay(200);
+      const frames = replay.console.eventFrames();
+      expect(frames.filter((event) => event.type === 'message')).toHaveLength(0);
+      expect(
+        frames.filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_started',
+        ),
+      ).toHaveLength(0);
+      // The replay did not wedge the host: a fresh command still runs.
+      replay.console.sendCommand('new-after', { kind: 'session_new', sessionId: SESSION_TWO });
+      await replay.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'started',
+      );
+    } finally {
+      await replay.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('replays started commands in their recorded order (#374 fix r9)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-r9-order-'));
+    writeJournalLines(home, [
+      { v: 1, commandId: 'prompt-a', state: 'started' },
+      { v: 1, commandId: 'prompt-b', state: 'started' },
+    ]);
+    const replay = await startReplayHost(home);
+    try {
+      replay.console.sendCommand('prompt-a', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'first',
+        harnessSessionId: 'ses_fake_1',
+      });
+      replay.console.sendCommand('prompt-b', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'second',
+        harnessSessionId: 'ses_fake_1',
+      });
+      await replay.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === 'prompt-b',
+      );
+      await waitForConsoleMessages(replay.console, SESSION, 2);
+      expect(
+        replay.console
+          .eventFrames()
+          .flatMap((event) => (event.type === 'message' ? [event.payload.text] : [])),
+      ).toEqual(['first', 'second']);
+      expect(commandPhase(home, 'prompt-a')).toBe('completed');
+      expect(commandPhase(home, 'prompt-b')).toBe('completed');
+    } finally {
+      await replay.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never starts a command twice while its first execution is in flight (#374 fix r9)', async () => {
+    const harness = await startHost('cancel');
+    try {
+      await createSession(harness);
+      const promptId = nextCommandId();
+      const command = { kind: 'prompt' as const, sessionId: SESSION, text: 'slow' };
+      harness.console.sendCommand(promptId, command);
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_started',
+      );
+      // The console's reconnect drain replays the still-un-ACKed id: the
+      // in-flight run owns it, so no second turn may start.
+      harness.console.sendCommand(promptId, command);
+      await delay(300);
+      expect(
+        harness.console
           .eventFrames()
           .filter(
             (event) =>
+              event.sessionId === SESSION &&
               event.type === 'lifecycle' &&
               payload<{ state: string }>(event).state === 'turn_started',
           ),
       ).toHaveLength(1);
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === promptId,
+      );
+      // Exactly one ACK for the id, and the completion is durable first.
+      expect(
+        harness.console.frames.filter(
+          (frame) => frame.type === 'command_ack' && frame.id === promptId,
+        ),
+      ).toHaveLength(1);
+      expect(commandPhase(harness.home, promptId)).toBe('completed');
     } finally {
-      hostTwo.stop();
-      await consoleTwo.stop();
-      rmSync(home, { recursive: true, force: true });
+      await harness.stop();
     }
   });
 

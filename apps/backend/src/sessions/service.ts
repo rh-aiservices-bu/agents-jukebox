@@ -4,7 +4,8 @@
 // takes the agent's intent-row lock and reads the durable projection under
 // it (#374 fix r8: the idle stop contends for that row, so the accept and the
 // stop serialize), wake when the locked projection is not running/starting,
-// publish, then flush the command when a channel is live. `delivered_at` is
+// publish, then flush the command only when that same projection says a live
+// channel is the sandbox that will run it. `delivered_at` is
 // never set here — only the host's `command_ack` flips it (#353), so a
 // channel-down message is queued and replayed exactly once on reconnect.
 //
@@ -473,10 +474,15 @@ export function createSessionService(deps: {
       if (!appended.duplicate) {
         // Before the 202 reaches the caller, so a live stream sees it first.
         bus.publish(sessionId, { ...draft, seq: appended.seq } as SessionEvent);
-        // The cap-refused message is NOT delivered: even if a channel is
-        // still live (a `stopping` sandbox), the prompt stays in the outbox
-        // and the next hello replays it (D4).
-        if (refusal === undefined) flushCommand(input.agent.id, outbox);
+        // #374 (fix r9) — the flush is the locked projection's decision, the
+        // same one that chose the wake. Only `running`/`starting` have a
+        // channel whose sandbox is the one that will execute the prompt; an
+        // `off`/`error`/`stopping` socket belongs to a sandbox the reconciler
+        // has already claimed or will tear down, so a prompt sent into it can
+        // be lost with that host while its ACK retires the outbox row. Those
+        // stay undelivered for the wake's new host hello replay (D4), exactly
+        // like the cap refusal.
+        if (!needsWake) flushCommand(input.agent.id, outbox);
       }
       if (!needsWake) {
         return {

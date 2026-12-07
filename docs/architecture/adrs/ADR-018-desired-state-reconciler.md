@@ -487,3 +487,33 @@ and the accept does not decide before it locks:
   without importing the gateway. The regression pair — a stop committed while
   the accept waits on its lock, and an accept parked mid-transaction while
   the stop waits on the same row — runs on the CI `postgres:16` job.
+
+**Amendment 2026-12-06, fix r9 (#374 acceptance — the old-socket flush and
+the host's at-least-once command).** The r8 accept decides the wake from the
+locked projection but still flushed the prompt to a live channel before the
+wake branch ran, and the host journaled a command id before execution and
+then ACKed a replay without running it. Both could lose an accepted message;
+the fix has two halves:
+
+- **The locked projection decides the flush too.** Only `running`/`starting`
+  flush the committed prompt to the live channel. An `off`/`error`/`stopping`
+  projection is the wake branch: a socket still registered there belongs to
+  the sandbox the reconciler claimed or is about to replace, so the prompt
+  stays undelivered (`delivered_at IS NULL`) and the wake's new host replays
+  it on its hello, exactly like the cap refusal. Delivering into the old
+  sandbox could lose the prompt with that host while its ACK retired the
+  outbox row. The healthy path is unchanged: a running projection flushes
+  once and only the host's `command_ack` marks delivery.
+- **The host command is at-least-once with a durable dedupe point.** The
+  journal was append-before-execute under an at-most-once replay rule: a host
+  killed between the record and the execution had its replay ACKed without
+  running anything. A command now gets a `started` record before it runs and
+  a `completed` record after it returned and before the `command_ack` that
+  retires the console's outbox row. A replay executes a `started` id exactly
+  once (the console replays only un-ACKed outbox rows, in `accept_seq`
+  order, and the per-session chains preserve that order), and only re-acks a
+  `completed` id. An id this process is already running is never started
+  twice; a pre-r9 record has no phase and is read as `started`, so the
+  upgrade re-executes an interrupted command rather than presuming it ran,
+  and the ACK is sent only after the completion record is durable on disk.
+  The console's per-`seq` event dedupe is unchanged.
