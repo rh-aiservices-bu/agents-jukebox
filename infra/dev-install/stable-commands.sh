@@ -49,6 +49,9 @@ main() {
     usage >&2
     exit 1
   }
+  # Resolve to an absolute path before printing: the transcript includes a
+  # `cd` to the repository, after which a caller-relative path would break.
+  params_file="$(cd -- "$(dirname -- "$params_file")" && pwd)/$(basename -- "$params_file")"
   load_params "$params_file"
 
   # The second instance must be distinguishable from the development one:
@@ -68,8 +71,10 @@ main() {
 # Console image: ${CONSOLE_TAG}@${CONSOLE_DIGEST}
 #
 # Run from: ${repo}
-# The Agent Sandbox controller/CRD and the cluster-scoped gateway RBAC are
-# SHARED with the development instance and stay with the owner: the steps
+# The Agent Sandbox controller/CRD are SHARED with the development instance
+# and stay with the owner; this instance's cluster-scoped objects (its
+# console PVC-guard admission policy/binding and its gateway
+# ClusterRole/Binding) are namespace-suffixed and owner-managed. The steps
 # below intentionally omit 'controller'. The owner needs a cluster-admin
 # session (the gateway chart creates a ClusterRole/ClusterRoleBinding).
 

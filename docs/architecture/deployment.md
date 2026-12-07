@@ -1585,6 +1585,10 @@ is pinned, its names were read from the pinned templates, not rendered
 here). They are cluster-wide and stay with the owner. Do **not** run `install.sh controller` for the stable
 instance: it is already installed and is not per-instance.
 
+The console Route omits `spec.host`: the router assigns
+`https://agents-jukebox-<namespace>.<apps-domain>`, which is exactly the
+recipe's derived `PUBLIC_URL` and what the OIDC redirect URIs and the check
+use. Do not set a custom `PUBLIC_URL` host — the Route would not serve it.
 **Install (owner-run).** Copy `infra/dev-install/params.stable.env.example`
 to `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
 to the release tag's console image digest. `stable-commands.sh -p <file>`

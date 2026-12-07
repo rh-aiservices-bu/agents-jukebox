@@ -11,6 +11,15 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)
 # shellcheck source=infra/dev-install/lib/common.sh disable=SC1091
 source "$SCRIPT_DIR/lib/common.sh"
+
+# Refuse to run under xtrace — this script now reaches the Keycloak admin
+# token path (the instance-client check), and `set -x` would trace the
+# admin-token assignment and Authorization header (the install.sh guard).
+case "$-" in
+  *x*) die "do not run with set -x (would trace secrets)" ;;
+esac
+unset BASH_XTRACEFD
+
 # shellcheck source=infra/dev-install/lib/keycloak.sh disable=SC1091
 source "$SCRIPT_DIR/lib/keycloak.sh"
 
@@ -47,6 +56,9 @@ main() {
     usage >&2
     exit 1
   }
+  # The verify step and the client check run from wherever the caller is;
+  # make the params path absolute so no later step depends on the cwd.
+  params_file="$(cd -- "$(dirname -- "$params_file")" && pwd)/$(basename -- "$params_file")"
   load_params "$params_file"
   [ -n "${CLIENT_ID_SUFFIX:-}" ] ||
     die "CLIENT_ID_SUFFIX must be non-empty for the stable instance (e.g. -stable)"

@@ -78,7 +78,7 @@ loads_with_suffix() {
 check 'a -stable params file loads' loads_with_suffix "$PARAMS_DIR/valid.env"
 
 # 4. Invalid suffixes die at params time.
-for bad in 'stable' '-Stable' '-' '--stable' '-stable_2'; do
+for bad in 'stable' '-Stable' '-' '--stable' '-stable_2' '-web' '-web-stable'; do
   _write_params "$PARAMS_DIR/bad.env" "$bad"
   if (load_params "$PARAMS_DIR/bad.env") >/dev/null 2>&1; then
     printf 'FAIL: suffix %q was accepted\n' "$bad" >&2
@@ -175,6 +175,27 @@ check 'the cluster-scoped object names are disjoint across instances' test -z \
   "$(comm -12 <(printf '%s\n' "$cluster_a") <(printf '%s\n' "$cluster_b"))"
 
 check 'check-stable.sh runs the instance client check' grep -q '_verify_instance_clients' "$SCRIPT_DIR/../check-stable.sh"
+
+# The check itself: all three derived ids exist -> 0; one missing -> 1 (with
+# the derived id named). Stubbed kc_api/kc_token: no cluster.
+client_check_all() {
+  CLIENT_ID_SUFFIX=-stable bash -c "
+    source '$SCRIPT_DIR/common.sh'; source '$SCRIPT_DIR/keycloak.sh'
+    kc_token() { :; }
+    kc_api() { printf '[{\"id\":\"x\"}]'; }
+    _verify_instance_clients"
+}
+client_check_missing() {
+  CLIENT_ID_SUFFIX=-stable bash -c "
+    source '$SCRIPT_DIR/common.sh'; source '$SCRIPT_DIR/keycloak.sh'
+    kc_token() { :; }
+    kc_api() {
+      case \"\$2\" in *agents-jukebox-console-web-stable*) printf '[]' ;; *) printf '[{\"id\":\"x\"}]' ;; esac
+    }
+    ! _verify_instance_clients" 2>/dev/null
+}
+check 'the instance client check passes when all three exist' client_check_all
+check 'the instance client check fails on a missing derived client' client_check_missing
 
 # 9. check-stable.sh refuses a suffix-less params file before the cluster.
 _write_params "$PARAMS_DIR/nosuffix.env" ''

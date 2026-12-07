@@ -306,6 +306,14 @@ _param_validate() {
       # second instance in the same realm.
       [ -z "$value" ] || [[ "$value" =~ ^-[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] ||
         die "invalid CLIENT_ID_SUFFIX (expected empty or -<lowercase-dns-label>): $value"
+      # #400 (acceptance) — `agents-jukebox-console` + suffix `-web…` lands on
+      # `agents-jukebox-console-web…`, the confidential web client's id (bare
+      # for the development instance, or another instance's `-web<suffix>`
+      # form). Two instances would then reconcile one client with opposite
+      # publicClient flags. Reserve the whole -web prefix.
+      case "$value" in
+        -web*) die "invalid CLIENT_ID_SUFFIX: the -web prefix collides with the agents-jukebox-console-web client id — pick a different suffix: $value" ;;
+      esac
       ;;
     MAAS_PROXY_ENABLED)
       # #230 — opt-in MaaS Anthropic translating proxy; default false.
