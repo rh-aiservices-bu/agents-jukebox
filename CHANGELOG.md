@@ -29,9 +29,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   as its prefilled read-only name (the value is never echoed), and offers
   "Start and open chat" (cap-aware, and enabled to retry a typed start
   failure; a refused start shows the server's copy) or "Finish later" for a
-  stopped agent. Saving the last required credential still auto-starts the
-  agent, and a visit from a link survives the OAuth round trip (the
-  remembered internal path is restored at `/`).
+  stopped agent. The session content retention clears the archived task text
+  with the session's own content (migration `032`; the row and its delivered
+  marker stay, `content_deleted` records the wipe). Saving the last required
+  credential still auto-starts the agent, and a visit from a link survives
+  the OAuth round trip (the remembered internal path is restored at `/`).
 - feat(m33): a reference offering client, a console create-from-file action
   and a provisioning guide (#370, M33) — `scripts/offering-client/create.mjs`
   sends an offering document (YAML or JSON, capped locally at the console's

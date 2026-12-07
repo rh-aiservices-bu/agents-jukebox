@@ -3,11 +3,14 @@
 // the delivered marker), exactly once, and a failed transaction leaves the
 // task undelivered for the next confirmation.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
 import {
   createAgent,
+  deleteSessionContent,
   deliverFirstTask,
   listSessionEvents,
   listSessionsForAgent,
@@ -90,6 +93,87 @@ describeWithDatabase('first-task store (integration, #369)', () => {
       );
       expect(marker.rows[0]?.delivered).toBe(true);
     });
+  });
+
+  it('content deletion clears the delivered text and keeps the row and its marker', async () => {
+    await withAgentDb(async (pool, agentId) => {
+      await recordFirstTask(pool, agentId, 'private first task', 'alice');
+      const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
+      const sessionId = delivered?.sessionId ?? '';
+      expect(sessionId).not.toBe('');
+
+      // Age the session past a one-day retention window (deterministic).
+      await pool.query(
+        `UPDATE sessions
+            SET created_at = now() - interval '2 days',
+                last_event_at = now() - interval '2 days'
+          WHERE id = $1`,
+        [sessionId],
+      );
+      const deleted = await deleteSessionContent(pool, sessionId, 1);
+      expect(deleted).toBeDefined();
+
+      const row = await pool.query<{
+        text: string;
+        delivered: boolean;
+        content_deleted: boolean;
+      }>(
+        `SELECT text, delivered_at IS NOT NULL AS delivered, content_deleted
+           FROM first_tasks WHERE agent_id = $1`,
+        [agentId],
+      );
+      expect(row.rows[0]).toEqual({ text: '', delivered: true, content_deleted: true });
+      // A second sweep of the same session is a no-op (content already gone).
+      expect(await deleteSessionContent(pool, sessionId, 1)).toBeUndefined();
+      const again = await pool.query<{ text: string; content_deleted: boolean }>(
+        'SELECT text, content_deleted FROM first_tasks WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(again.rows[0]).toEqual({ text: '', content_deleted: true });
+    });
+  });
+
+  it('migration 032 re-runs and only a content-deleted row may hold empty text', async () => {
+    const s = await createTestSchema();
+    try {
+      const pool = s.createPool();
+      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      const sql = readFileSync(
+        join(MIGRATIONS_DIR, '032-first-tasks-content-deletion.sql'),
+        'utf8',
+      );
+      await expect(pool.query(sql)).resolves.toBeDefined();
+      await expect(pool.query(sql)).resolves.toBeDefined();
+
+      await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
+      const agentId = randomUUID();
+      await createAgent(pool, {
+        id: agentId,
+        name: `agent-${agentId.slice(0, 8)}`,
+        description: '',
+        ownerSub: 'alice',
+        harness: 'ccbox',
+        storageMode: 'private',
+        volumeName: `agent-${agentId}`,
+        sharedVolumeName: null,
+      });
+      await expect(
+        pool.query('INSERT INTO first_tasks (agent_id, text, created_by) VALUES ($1, $2, $3)', [
+          agentId,
+          '',
+          'alice',
+        ]),
+      ).rejects.toThrow();
+      await expect(
+        pool.query(
+          `INSERT INTO first_tasks (agent_id, text, created_by, delivered_at, content_deleted)
+           VALUES ($1, '', 'alice', now(), true)`,
+          [agentId],
+        ),
+      ).resolves.toBeDefined();
+    } finally {
+      await s.drop();
+    }
   });
 
   it('a failed transaction leaves the task undelivered and a retry delivers it', async () => {

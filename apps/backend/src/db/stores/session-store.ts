@@ -318,6 +318,18 @@ export async function deleteSessionContent(
       await client.query('DELETE FROM session_permission_requests WHERE session_id = $1', [
         sessionId,
       ]);
+      // #369 r3 — the archived first task is conversation content too: the
+      // session content deletion clears its delivered text in the same
+      // transaction (the row and its delivered marker stay; migration 032's
+      // `content_deleted` flag is what allows the empty text).
+      await client.query(
+        `UPDATE first_tasks
+            SET text = '', content_deleted = true
+          WHERE agent_id = $1
+            AND delivered_at IS NOT NULL
+            AND NOT content_deleted`,
+        [row.agent_id],
+      );
       await client.query('COMMIT');
       return toSession(row);
     } catch (err) {

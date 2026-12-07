@@ -300,7 +300,10 @@ reconnect never delivers it twice. The attempt runs at the channel
 confirmation, a successful manual start and the credential-save auto-start;
 a not-ready status leaves the task undelivered for the next attempt. The
 text is conversation content — never in the agents row, a log or an audit
-line (invariant 9).
+line (invariant 9). The session content retention (#362) also clears the
+archived text in the same transaction: the `first_tasks` row and its
+delivered marker stay, `content_deleted` records the wipe, and migration
+`032` makes the non-empty CHECK conditional on that flag.
 
 Idempotency is per owner: the request hash covers the offering form, name,
 inputs and first task, never the key. The insert-or-conflict IS the claim:
