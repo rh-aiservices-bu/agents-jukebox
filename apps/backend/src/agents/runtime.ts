@@ -1588,7 +1588,23 @@ export function createAgentRuntime(deps: {
           await gateway.stopSandbox(row.sandboxName, requestId);
         } catch (err) {
           // #462 — the admission may have been accepted before the error
-          // surfaced: dispatch outcome unknown, never drain into it.
+          // surfaced. A not_found is definitive (the sandbox is gone); an
+          // uncertain outcome is retried ONCE with the SAME requestId, which
+          // the gateway dedupes, so a lost success is replayed instead of
+          // leaving an unknown dispatch behind. A second failure is the
+          // residual unknown: never drain into it.
+          if (errorCode(err) === 'not_found') {
+            return 'off';
+          }
+          if (isMutatingOutcomeUncertain(err)) {
+            try {
+              await gateway.stopSandbox(row.sandboxName, requestId);
+              return 'stopping';
+            } catch (retryErr) {
+              const mapped = mapError(retryErr);
+              throw new AgentStopError(mapped.code, true, retryErr);
+            }
+          }
           const mapped = mapError(err);
           throw new AgentStopError(mapped.code, true, err);
         }

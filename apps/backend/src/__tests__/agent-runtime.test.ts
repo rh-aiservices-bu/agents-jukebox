@@ -3000,8 +3000,8 @@ describe('abort-uncertain classification (#181)', () => {
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
   });
 
-  it('stopSandbox throws the deadline marker (ready) -> agent_busy', async () => {
-    const { runtime } = makeRuntimeDeps({
+  it('stopSandbox throws the deadline marker (ready) -> two same-id attempts, unknown dispatch', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
         stopSandbox: vi.fn(async () => {
@@ -3014,6 +3014,40 @@ describe('abort-uncertain classification (#181)', () => {
       code: 'agent_busy',
       dispatched: true,
     });
+    // #462 — the uncertain admission is retried once with the same
+    // at-most-once requestId before it is declared unknown.
+    expect(gateway.stopSandbox).toHaveBeenCalledTimes(2);
+    const [first, second] = gateway.stopSandbox.mock.calls as Array<[string, string]>;
+    expect(second?.[1]).toBe(first?.[1]);
+  });
+
+  it('an uncertain stop admission is resolved by the same-requestId retry (#462)', async () => {
+    const stopSandbox = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('aborted', MUTATING_ABORT_MESSAGE))
+      .mockResolvedValueOnce(undefined);
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox,
+      },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('stopping');
+    expect(stopSandbox).toHaveBeenCalledTimes(2);
+    const [first, second] = stopSandbox.mock.calls as Array<[string, string]>;
+    expect(second?.[1]).toBe(first?.[1]);
+  });
+
+  it('a stop admission answered not_found is off, not an unknown dispatch (#462)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'sandbox not found');
+        }),
+      },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('off');
   });
 
   it('deleteAndWait throws the deadline marker -> recreate maps agent_busy', async () => {
