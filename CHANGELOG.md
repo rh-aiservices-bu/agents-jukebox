@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(orchestra): the seats' model-profile contract and the implementer's
+  model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
+  standard launch profile, `worker/omp-1…3` the free one; the loop starts
+  every session with `--config <seat overlay>` and the profiles stay
+  outside the repository (which is profile-agnostic and gated against
+  model ids). An implementer never edits its model configuration to
+  recover from a model error: it stops and reports. The read-only provider
+  configuration is recorded as OWED (sandbox-image policy, owner/infra).
+
 - feat(orchestra): distributed mode for the milestone skills and rules
   (#403, M29 29.5) — `implement-milestone` gains the pilot's distributed
   mode (tracking-issue state, labels, per-wave number reservations,

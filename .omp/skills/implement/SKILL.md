@@ -31,7 +31,13 @@ When `JUKEBOX_SEAT` names an implementer seat (`omp-1`, `omp-2`, `omp-3`,
   amendment). Never merge, never close the issue, never touch another
   issue's branch. Post the status as an issue comment.
 - **Model and effort** come from the launch overlay the loop passed
-  (`omp --config`); never choose one in the prompt.
+  (`omp --config`); never choose one in the prompt and never edit the
+  model configuration at all — the overlay, `.omp/config.yml` or a
+  provider config: not to add, replace, reorder or remove a model, raise
+  an effort or thinking level, or fall back to another model. On a model
+  error (`model not found`, a provider refusal) stop and report it on the
+  issue instead of repairing it — a free seat that reaches a paid model is
+  a cost breach (29.6, #404).
 - **The chain of custody still holds**: you write, the pilot's fresh
   reviewers review, the pilot (or its acceptance seat) accepts. Answer
   review comments on the pull request and push the fix commits there.

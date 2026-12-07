@@ -27,6 +27,34 @@ orchestra, where every seat has its own sandbox and no common disk.
   takes an issue and it stays until the pull request merges. Two seats
   never take the same issue.
 
+## Model profiles and cost
+
+- **A seat's model roster comes from its launch profile, never the
+  repository.** The free profile serves the three free implementer seats
+  (`worker/omp-1` through `worker/omp-3`); the standard profile serves the
+  strong implementer seat (`worker/strong`) and the pilot. Both live in
+  the OMP launch configuration outside this repo: the repository is
+  profile-agnostic and
+  `scripts/harness/profile-agnostic.test.sh` refuses a model id under
+  `.omp/` (AGENTS.md § Invariant). They are not committed here.
+- `worker-loop.sh next`/`wake` always start a session with
+  `omp --config <seat overlay>`; the overlay is the seat's launch profile.
+  Nothing else starts a harness, and a prompt never names a model.
+- **The pilot decides the seat; the agent never edits its model
+  configuration at all** (no add, replace, reorder, effort raise or
+  fallback). On a model error (`model not found`, a provider refusal) the
+  implementer stops and reports on the issue instead of repairing its
+  configuration — a
+  free seat that reaches a paid model is a cost breach. With one
+  model-service key per group (owner decision 2026-12-03), any paid usage
+  on the free group's key is the drift signal.
+- **Read-only provider configuration — recorded reason, OWED:** the
+  harness's provider configuration lives in the seat's sandbox home, not
+  the repository. Making it read-only is a sandbox-image/filesystem-policy
+  action on the ompbox image (owner/infra, #400-adjacent). Until then the
+  restriction is by configuration — accepted as a cost control, not a
+  security boundary (29.6 decision).
+
 ## Identities
 
 - Two GitHub Apps: one for the implementers, one for the pilot (merge
