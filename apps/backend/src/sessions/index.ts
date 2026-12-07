@@ -34,6 +34,7 @@ import {
   getSessionForAgent,
   listExpiredSessionIds,
   listSessionsForAgent,
+  replaceHarnessSession,
   type SessionRow,
   tryAcquireSessionRetentionLock,
 } from '../db/stores/session-store.js';
@@ -61,6 +62,8 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
       getForAgent: (agentId, sessionId) => getSessionForAgent(db, agentId, sessionId),
       bindHarnessSession: (sessionId, harnessSessionId) =>
         bindHarnessSession(db, sessionId, harnessSessionId),
+      replaceHarnessSession: (sessionId, harnessSessionId) =>
+        replaceHarnessSession(db, sessionId, harnessSessionId),
       end: (sessionId) => endSession(db, sessionId),
     },
     eventStore: {

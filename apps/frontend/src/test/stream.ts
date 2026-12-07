@@ -182,12 +182,16 @@ export function permissionEvent(options: PermissionEventOptions): SessionPermiss
 export interface LifecycleEventOptions {
   seq: number;
   state: SessionLifecycleEvent['payload']['state'];
+  continuesFrom?: string;
 }
 
 export function lifecycleEvent(options: LifecycleEventOptions): SessionLifecycleEvent {
   return {
     ...base(options.seq),
     type: 'lifecycle',
-    payload: { state: options.state },
+    payload: {
+      state: options.state,
+      ...(options.continuesFrom === undefined ? {} : { continuesFrom: options.continuesFrom }),
+    },
   };
 }

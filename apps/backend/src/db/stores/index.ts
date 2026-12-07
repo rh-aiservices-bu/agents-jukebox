@@ -207,6 +207,7 @@ export {
   getSessionForAgent,
   listExpiredSessionIds,
   listSessionsForAgent,
+  replaceHarnessSession,
   SESSION_CONTENT_DELETE_CHUNK,
   SESSION_RETENTION_LOCK_KEY,
   type SessionRow,

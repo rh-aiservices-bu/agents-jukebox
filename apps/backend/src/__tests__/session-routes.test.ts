@@ -186,6 +186,7 @@ async function createRouteFixture(opts?: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: 300,
+      sessionResumeSupported: async () => false,
       ...(opts?.wakeTimeoutS === undefined ? {} : { wakeTimeoutS: opts.wakeTimeoutS }),
       upsertSession: async () => undefined,
       clearSession: async () => undefined,

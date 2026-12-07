@@ -12,6 +12,7 @@ import {
   appendSessionEventTo,
   appendSessionEventWithEffect,
   appendSessionEventWithOutbox,
+  bindHarnessSession,
   createAgent,
   createSession,
   createSessionWithOutbox,
@@ -26,6 +27,7 @@ import {
   listUndeliveredOutbox,
   listUndeliveredOutboxSessions,
   markOutboxDelivered,
+  replaceHarnessSession,
   SessionContentDeletedError,
   SessionEndedError,
   SessionNotFoundError,
@@ -1183,4 +1185,21 @@ describeWithDatabase('session stores (integration, #351)', () => {
       await s.drop();
     }
   }, 15_000);
+
+  // #376 — the connect gate's fallback writes the replacement id through
+  // `replaceHarnessSession`; the ordinary first-wins bind must not undo it.
+  it('replaceHarnessSession stores the newest id and bindHarnessSession stays first-wins (#376)', async () => {
+    await withAgentDb(async (pool, agentId, sessionId) => {
+      expect((await bindHarnessSession(pool, sessionId, 'ses_1'))?.harnessSessionId).toBe('ses_1');
+      expect((await replaceHarnessSession(pool, sessionId, 'ses_2'))?.harnessSessionId).toBe(
+        'ses_2',
+      );
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.harnessSessionId).toBe('ses_2');
+      // A replayed create-route echo is still a no-op.
+      expect((await bindHarnessSession(pool, sessionId, 'ses_3'))?.harnessSessionId).toBe('ses_2');
+      expect((await getSessionForAgent(pool, agentId, sessionId))?.harnessSessionId).toBe('ses_2');
+      // A missing row answers undefined, no throw.
+      await expect(replaceHarnessSession(pool, randomUUID(), 'ses_x')).resolves.toBeUndefined();
+    });
+  });
 });

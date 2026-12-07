@@ -1,4 +1,4 @@
-import type { Harness } from '@agents-jukebox/shared';
+import type { Agent, Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -228,6 +228,10 @@ export interface CreateAppOptions {
     streamHeartbeatMs?: number;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
+    /** #376 — the harness catalog's `sessionResume` for the connect gate
+     *  (one read per hello). Required: production always wires it, and a
+     *  forgotten wiring must be a compile error, not a silent no-resume. */
+    sessionResumeSupported: (agent: Agent) => Promise<boolean>;
     /** #375 — the deploy-time wake wait in seconds; absent = the compiled
      *  300 (optional so the DB-free session blocks stay unchanged). */
     wakeTimeoutS?: number;

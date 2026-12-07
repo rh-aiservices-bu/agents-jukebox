@@ -355,6 +355,13 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       }
       return row;
     },
+    async replaceHarnessSession(sessionId, harnessSessionId) {
+      const row = rows.get(sessionId);
+      if (row !== undefined) {
+        row.harnessSessionId = harnessSessionId;
+      }
+      return row;
+    },
     async end(sessionId) {
       const row = rows.get(sessionId);
       if (row !== undefined) row.state = 'ended';
@@ -532,6 +539,9 @@ export function channelStubs(): {
         return undefined;
       },
       async bindHarnessSession() {
+        return undefined;
+      },
+      async replaceHarnessSession() {
         return undefined;
       },
       async end() {

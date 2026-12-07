@@ -228,6 +228,9 @@ async function handle(message) {
     return respond(message.id, { sessionId: `ses_fake_${sessionCounter}` });
   }
   if (message.method === 'session/load') {
+    if (scenario === 'load-fail') {
+      return respondError(message.id, -32000, 'unknown session');
+    }
     if (scenario === 'history') {
       const sessionId = message.params.sessionId;
       chunk(sessionId, 'user', 'old-1', 'old question');

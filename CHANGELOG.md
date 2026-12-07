@@ -133,6 +133,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   index and invariant 4 (the bearer credential) follow, and
   `docs/development/m25-gate.md` is the M25 live-gate runbook (realm step,
   egress preflight, the five rows and five negatives, cleanup).
+- feat(sessions): continue an agent's conversation after a stop (#376, M26) —
+  on a fresh session channel the console asks the session host to load the
+  agent's most recently active session with its stored harness session id
+  when the harness catalog declares `sessionResume`; the queued prompts wait
+  for the load. When the catalog declines it, the adapter cannot load, or the
+  harness no longer knows the session, the host starts a new harness session,
+  stores its id, and emits `lifecycle: started` with `continuesFrom`; the chat
+  renders that as a divider (“The agent was restarted here and may not
+  remember the conversation above”) with the earlier conversation still
+  displayed. A reconnect of a live host reloads nothing, and stored history is
+  never replayed as prompts.
 
 ### Changed
 

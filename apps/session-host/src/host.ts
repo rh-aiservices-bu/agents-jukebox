@@ -58,12 +58,20 @@ export interface SessionHostOptions {
   now?: () => Date;
   bootId?: string;
   singleInstance?: boolean;
+  /** Test-only adapter override; production builds the catalog's adapter
+   *  (OpenCode today). The canResume=false fallback is unreachable with a
+   *  real fake harness otherwise. */
+  adapter?: HarnessAdapter;
 }
 
 interface SessionState {
   sessionId: string;
   harnessSessionId: string | null;
+  /** Prompt turns (#352/#438): one turn at a time. */
   chain: Promise<void>;
+  /** #376 — session_new/session_load (and a prompt's implicit load) run one
+   *  at a time, in arrival order. */
+  setupChain: Promise<void>;
 }
 
 interface PendingPermission {
@@ -125,11 +133,13 @@ export class SessionHost {
       log: this.log,
       ...(options.bootId === undefined ? {} : { bootId: options.bootId }),
     });
-    this.adapter = new OpenCodeAdapter({
-      nextHostEventId: () => this.journal.nextHostEventId(),
-      now: this.now,
-      emit: (events) => this.emitMany(events),
-    });
+    this.adapter =
+      options.adapter ??
+      new OpenCodeAdapter({
+        nextHostEventId: () => this.journal.nextHostEventId(),
+        now: this.now,
+        emit: (events) => this.emitMany(events),
+      });
     this.channel = new ChannelClient({
       url: options.channelUrl,
       agentId: options.agentId,
@@ -328,10 +338,14 @@ export class SessionHost {
     }
     switch (command.kind) {
       case 'session_new':
-        await this.runSessionNew(command.sessionId, commandId);
+        await this.enqueueSetup(this.sessionState(command.sessionId), () =>
+          this.runSessionNew(command.sessionId, commandId, command.continuesFrom),
+        );
         return;
       case 'session_load':
-        await this.runSessionLoad(command.sessionId, command.harnessSessionId, commandId);
+        await this.enqueueSetup(this.sessionState(command.sessionId), () =>
+          this.runSessionLoad(command.sessionId, command.harnessSessionId, commandId),
+        );
         return;
       case 'prompt':
         await this.enqueuePrompt(command.sessionId, command, commandId);
@@ -362,6 +376,7 @@ export class SessionHost {
         sessionId,
         harnessSessionId: null,
         chain: Promise.resolve(),
+        setupChain: Promise.resolve(),
       };
       this.sessions.set(sessionId, state);
     }
@@ -377,12 +392,31 @@ export class SessionHost {
     this.consoleByHarness.set(harnessSessionId, state.sessionId);
   }
 
-  private async runSessionNew(sessionId: string, commandId: string): Promise<void> {
+  /** #376 — the prompt `chain`'s shape for session setup: the stored chain
+   *  swallows failures so it stays usable; the returned promise keeps the
+   *  rejection so `runCommand`'s catch still reports `command_failed`. */
+  private enqueueSetup(state: SessionState, run: () => Promise<void>): Promise<void> {
+    const next = state.setupChain.catch(() => undefined).then(run);
+    state.setupChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async runSessionNew(
+    sessionId: string,
+    commandId: string,
+    continuesFrom?: string,
+  ): Promise<void> {
     if (this.droppedByRevoke(sessionId, commandId)) {
       return;
     }
     const state = this.sessionState(sessionId);
     if (state.harnessSessionId !== null) {
+      // #376 — a reconnect's gate for a non-resuming harness: the host still
+      // holds this console session, so nothing was started and nothing new
+      // is reported (no duplicate `started`, no divider).
+      if (continuesFrom !== undefined) {
+        return;
+      }
       this.emit(
         this.event(sessionId, 'lifecycle', {
           state: 'started',
@@ -391,6 +425,18 @@ export class SessionHost {
       );
       return;
     }
+    await this.startFreshSession(state, sessionId, commandId, continuesFrom);
+  }
+
+  /** #376 — the one `session/new` path: runSessionNew's first start and every
+   *  resume fallback. `continuesFrom` rides the event only when a session
+   *  really was replaced, so the console marks the boundary exactly once. */
+  private async startFreshSession(
+    state: SessionState,
+    sessionId: string,
+    commandId: string | undefined,
+    continuesFrom?: string,
+  ): Promise<void> {
     const acp = await this.ensureAcp(sessionId);
     if (this.droppedByRevoke(sessionId, commandId)) {
       return;
@@ -402,7 +448,13 @@ export class SessionHost {
       return;
     }
     this.bindHarness(state, harnessSessionId);
-    this.emit(this.event(sessionId, 'lifecycle', { state: 'started', harnessSessionId }));
+    this.emit(
+      this.event(sessionId, 'lifecycle', {
+        state: 'started',
+        harnessSessionId,
+        ...(continuesFrom === undefined ? {} : { continuesFrom }),
+      }),
+    );
   }
 
   private async runSessionLoad(
@@ -414,11 +466,22 @@ export class SessionHost {
       return;
     }
     const state = this.sessionState(sessionId);
+    // #376 — a live host never reloads: this is a reconnect, not a restart
+    // (the console's gate re-sends the command on every hello; the map is
+    // empty only in a new process, i.e. after a stop/start).
+    if (state.harnessSessionId !== null) {
+      return;
+    }
     const acp = await this.ensureAcp(sessionId);
     if (this.droppedByRevoke(sessionId, commandId)) {
       return;
     }
-    this.bindHarness(state, harnessSessionId);
+    if (!this.adapter.canResume) {
+      this.log({ level: 'info', code: 'session_load_unsupported', sessionId });
+      await this.startFreshSession(state, sessionId, commandId, harnessSessionId);
+      return;
+    }
+    let loaded = false;
     this.suppressed.add(harnessSessionId);
     try {
       await acp.request('session/load', {
@@ -426,14 +489,20 @@ export class SessionHost {
         cwd: this.options.home,
         mcpServers: [],
       });
-    } catch (error) {
-      // The command catch turns this into one command_failed event carrying
-      // the command id; do not emit a second error here.
+      loaded = true;
+    } catch {
+      // The harness no longer knows the session (or its store is gone): the
+      // fallback path, never a command failure — the user gets the marker and
+      // a working session instead of an error.
       this.log({ level: 'warn', code: 'session_load_failed', sessionId });
-      throw error;
     } finally {
       this.suppressed.delete(harnessSessionId);
     }
+    if (!loaded) {
+      await this.startFreshSession(state, sessionId, commandId, harnessSessionId);
+      return;
+    }
+    this.bindHarness(state, harnessSessionId);
     this.emit(this.event(sessionId, 'lifecycle', { state: 'resumed', harnessSessionId }));
   }
 
@@ -465,7 +534,9 @@ export class SessionHost {
       return;
     }
     if (state.harnessSessionId === null && harnessSessionId !== undefined) {
-      await this.runSessionLoad(state.sessionId, harnessSessionId, commandId);
+      await this.enqueueSetup(state, () =>
+        this.runSessionLoad(state.sessionId, harnessSessionId, commandId),
+      );
     }
     if (this.droppedByRevoke(state.sessionId, commandId)) {
       return;

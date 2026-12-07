@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionEventDraft } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
-
+import type { HarnessAdapter } from '../adapters/adapter.js';
 import { permissionBackstopMs, SessionHost } from '../host.js';
 import {
   AGENT_ID,
@@ -79,6 +79,22 @@ async function prompt(
   const id = nextCommandId();
   harness.console.sendCommand(id, { kind: 'prompt', sessionId, text });
   return id;
+}
+
+/** #376 — a harness whose adapter declares no `session/load`; the coalescing
+ *  OpenCode adapter cannot express that with the fake ACP. */
+function noResumeAdapter(): HarnessAdapter {
+  return {
+    key: 'no-resume',
+    canResume: false,
+    toEvents: () => [],
+    toPermissionOptions: () => ['deny'],
+    fromDecision: () => ({ outcome: { outcome: 'cancelled' } }),
+    skillDir: () => undefined,
+    beginTurn: () => undefined,
+    endTurn: () => [],
+    reset: () => undefined,
+  };
 }
 
 describe('session host (#352)', () => {
@@ -555,6 +571,7 @@ describe('session host (#352)', () => {
           event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
       );
       expect(payload<{ harnessSessionId: string }>(resumed).harnessSessionId).toBe('ses_old');
+      expect(payload<{ continuesFrom?: string }>(resumed).continuesFrom).toBeUndefined();
       await delay(100);
       expect(
         harness.console.eventFrames().filter((event) => event.sessionId === SESSION),
@@ -573,6 +590,241 @@ describe('session host (#352)', () => {
               event.type === 'message' && payload<{ text: string }>(event).text === 'after-load',
           ),
       ).toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('starts a new session carrying continuesFrom when the adapter cannot resume (#376)', async () => {
+    const harness = await startHost('full', { adapter: noResumeAdapter() });
+    try {
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+      );
+      const body = payload<{ harnessSessionId: string; continuesFrom?: string }>(started);
+      expect(body.harnessSessionId).toMatch(/^ses_fake_/);
+      expect(body.harnessSessionId).not.toBe('ses_old');
+      expect(body.continuesFrom).toBe('ses_old');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toBe(false);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.logs.lines.some((line) => line.code === 'session_load_unsupported')).toBe(
+        true,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('falls back to a new session when the harness no longer knows the session (#376)', async () => {
+    const harness = await startHost('load-fail');
+    try {
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_gone',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+      );
+      const body = payload<{ harnessSessionId: string; continuesFrom?: string }>(started);
+      expect(body.harnessSessionId).toMatch(/^ses_fake_/);
+      expect(body.continuesFrom).toBe('ses_gone');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toBe(false);
+      // A failed load is the fallback path, never a command failure.
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'status' && payload<{ commandId?: string }>(event).commandId === id,
+          ),
+      ).toBe(false);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.logs.lines.some((line) => line.code === 'session_load_failed')).toBe(true);
+
+      // The replacement session is usable: the following prompt ends a turn.
+      await prompt(harness, SESSION, 'after the fallback');
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('end_turn');
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('loads once and no-ops a repeated session_load on a live host (#376)', async () => {
+    const harness = await startHost('history');
+    try {
+      const first = nextCommandId();
+      harness.console.sendCommand(first, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+      );
+      const second = nextCommandId();
+      harness.console.sendCommand(second, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === second);
+      await delay(100);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toHaveLength(1);
+      expect(harness.console.eventFrames()).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('acknowledges a session_new with continuesFrom on a live host without emitting (#376)', async () => {
+    const harness = await startHost('full');
+    try {
+      await createSession(harness);
+      const startedCount = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+        ).length;
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_new',
+        sessionId: SESSION,
+        continuesFrom: 'ses_other',
+      });
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      await delay(100);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+          ),
+      ).toHaveLength(startedCount);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('serializes concurrent session setup commands (#376)', async () => {
+    const harness = await startHost('history');
+    try {
+      const first = nextCommandId();
+      const second = nextCommandId();
+      harness.console.sendCommand(first, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      harness.console.sendCommand(second, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      for (const id of [first, second]) {
+        await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      }
+      await delay(100);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.sessionId === SESSION &&
+              event.type === 'lifecycle' &&
+              payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toHaveLength(1);
+
+      // A load racing a continuesFrom start for the same console session: the
+      // second command joins the setup chain, then sees the binding.
+      const load = nextCommandId();
+      const start = nextCommandId();
+      harness.console.sendCommand(load, {
+        kind: 'session_load',
+        sessionId: SESSION_TWO,
+        harnessSessionId: 'ses_old2',
+      });
+      harness.console.sendCommand(start, {
+        kind: 'session_new',
+        sessionId: SESSION_TWO,
+        continuesFrom: 'ses_old2',
+      });
+      for (const id of [load, start]) {
+        await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      }
+      await delay(100);
+      const events = harness.console
+        .eventFrames()
+        .filter((event) => event.sessionId === SESSION_TWO && event.type === 'lifecycle');
+      expect(
+        events.filter((event) => payload<{ state: string }>(event).state === 'resumed'),
+      ).toHaveLength(1);
+      expect(
+        events.filter((event) => payload<{ state: string }>(event).state === 'started'),
+      ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('still echoes started for a create-route session_new without continuesFrom (#376)', async () => {
+    const harness = await startHost('full');
+    try {
+      const harnessSessionId = await createSession(harness);
+      const id = nextCommandId();
+      harness.console.sendCommand(id, { kind: 'session_new', sessionId: SESSION });
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      const started = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+        );
+      expect(started).toHaveLength(2);
+      for (const event of started) {
+        expect(payload<{ harnessSessionId?: string; continuesFrom?: string }>(event)).toEqual({
+          state: 'started',
+          harnessSessionId,
+        });
+      }
     } finally {
       await harness.stop();
     }
