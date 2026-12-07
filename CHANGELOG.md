@@ -8,6 +8,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- fix(dev-install): a failed latest Helm revision is never reported as
+  `unchanged` (#323, M29 29.8) — `helm_converge` reads `helm status -o json`,
+  compares the **deployed** revision's values (`--revision <n>`) and its
+  chart, and falls through to the converge when the latest revision is not
+  deployed; a new shell case drives the failed-then-retried history.
+
 ## [0.8.1] — 2026-12-07
 
 Offering skills, the first task and the setup page, delivered through the
