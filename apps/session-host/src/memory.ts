@@ -153,12 +153,22 @@ export class MemoryRepo {
   private readonly opTimeoutMs: number;
   private readonly pushTimeoutMs: number;
   private dir: string | undefined;
+  /** The scan queue: turn commits and metadata operations. A push never
+   *  blocks it, so a later turn's change is committed on its own before the
+   *  earlier push has finished. */
   private chain: Promise<void> = Promise.resolve();
+  /** The push queue: one push in flight per agent; a change committed while
+   *  a push runs coalesces into a single follow-up push. */
+  private pushChain: Promise<void> = Promise.resolve();
+  private pushQueued = false;
   /** One metadata op plus one push may be in flight; a second of either is
    *  refused with a fixed code (the console maps it to 409). */
   private readonly busy = new Set<'metadata' | 'push'>();
   private readonly pending = new Map<string, Op>();
   private lastErrorCode: string | null = null;
+  /** The last status the host sent. Kept so a reconnect can resend it: the
+   *  console clears its copy when the socket closes and never assumes ready. */
+  private lastStatus: Extract<SessionFrame, { type: 'memory_status' }> | undefined;
   /** The backend owns the row; the host holds only the last copy it sent
    *  (hello or a PUT), so a per-turn push never needs the console first. */
   private remote: { url: string; credentialName: string | null } | null = null;
@@ -209,7 +219,7 @@ export class MemoryRepo {
         return;
       }
       this.lastErrorCode = null;
-      this.options.send({ type: 'memory_status', state: 'ready' });
+      this.sendStatus('ready');
     } catch {
       this.fail('io');
     }
@@ -217,8 +227,10 @@ export class MemoryRepo {
 
   /** Called by the host after a turn ended (prompt result or prompt failure).
    *  Never awaited by the turn path: a slow git must not delay the console.
-   *  A commit is followed by the per-turn push when a remote is configured;
-   *  a failed push is a setup problem and never fails the turn. */
+   *  The commit runs on the scan queue; only then is the push queued (never
+   *  awaited here), so a slow push cannot collapse or misattribute a later
+   *  turn's change. A failed push is a setup problem and never fails the
+   *  turn. */
   afterTurn(sessionId: string): void {
     if (this.dir === undefined) {
       return;
@@ -226,16 +238,26 @@ export class MemoryRepo {
     this.chain = this.chain
       .then(async () => {
         if (await this.commitTurn(sessionId)) {
-          await this.autoPush();
+          this.enqueueAutoPush();
         }
       })
       .catch(() => this.fail('io'));
   }
 
   /** Test seam and shutdown aid: resolves when every queued git operation
-   *  (including a turn commit) has settled. Never awaited by the turn path. */
-  drain(): Promise<void> {
-    return this.chain;
+   *  (turn commits, metadata and the pushes they queued) has settled. Never
+   *  awaited by the turn path. */
+  async drain(): Promise<void> {
+    await this.chain;
+    await this.pushChain;
+  }
+
+  /** Resend the last status (host hello/reconnect): the console deletes its
+   *  copy when the socket closes and reports ready only for a fresh frame. */
+  resendStatus(): void {
+    if (this.lastStatus !== undefined) {
+      this.options.send(this.lastStatus);
+    }
   }
 
   /** Route one console → host memory frame. Unknown types are ignored. */
@@ -330,7 +352,7 @@ export class MemoryRepo {
     }, this.pushTimeoutMs);
     timer.unref?.();
     this.pending.set(requestId, { kind: 'push', timer });
-    this.chain = this.chain
+    this.pushChain = this.pushChain
       .then(() => this.runPush(requestId, url, credential))
       .catch(() => undefined)
       .finally(() => {
@@ -743,19 +765,27 @@ export class MemoryRepo {
     const code = await this.pushToRemote(remote.url, credential);
     if (code === null) {
       this.lastErrorCode = null;
-      this.options.send({ type: 'memory_status', state: 'ready' });
+      this.sendStatus('ready');
       return;
     }
     this.markPushFailure(code);
   }
 
-  /** Queue a push behind the serialised git chain without delaying the
-   *  caller's answer. */
+  /** Queue a push behind the push chain, never behind the scan queue. While a
+   *  push runs (or is already queued) further changes coalesce into one
+   *  follow-up: HEAD is the same for every pending change, so one push after
+   *  the last commit carries them all. */
   private enqueueAutoPush(): void {
-    if (this.remote === null || this.dir === undefined) {
+    if (this.remote === null || this.dir === undefined || this.pushQueued) {
       return;
     }
-    this.chain = this.chain.then(() => this.autoPush()).catch(() => undefined);
+    this.pushQueued = true;
+    this.pushChain = this.pushChain
+      .then(async () => {
+        this.pushQueued = false;
+        await this.autoPush();
+      })
+      .catch(() => undefined);
   }
 
   private requestCredential(name: string): Promise<string | undefined> {
@@ -781,13 +811,26 @@ export class MemoryRepo {
     this.lastErrorCode = code;
     // Never log stderr: it can embed the URL with a username and server text.
     this.options.log({ level: 'warn', code });
-    this.options.send({ type: 'memory_status', state: 'push_failed', code });
+    this.sendStatus('push_failed', code);
   }
 
   private fail(code: string): void {
     this.lastErrorCode = code;
     this.options.log({ level: 'warn', code });
-    this.options.send({ type: 'memory_status', state: 'save_point_failed', code });
+    this.sendStatus('save_point_failed', code);
+  }
+
+  /** Send one status frame and keep it: a reconnect resends the last one. */
+  private sendStatus(
+    state: Extract<SessionFrame, { type: 'memory_status' }>['state'],
+    code?: string,
+  ): void {
+    this.lastStatus = {
+      type: 'memory_status',
+      state,
+      ...(code === undefined ? {} : { code }),
+    };
+    this.options.send(this.lastStatus);
   }
 
   private git(args: string[], timeoutMs: number): Promise<SpawnResult> {

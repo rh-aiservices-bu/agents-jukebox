@@ -9,7 +9,13 @@
  * PF6 components/tokens only — both themes come from PatternFly, no custom
  * colour anywhere.
  */
-import type { AgentRole, MemoryRemote, SavePoint, SavePointList } from '@agents-jukebox/shared';
+import {
+  type AgentRole,
+  type MemoryRemote,
+  parseArchiveDir,
+  type SavePoint,
+  type SavePointList,
+} from '@agents-jukebox/shared';
 import {
   Alert,
   Button,
@@ -49,9 +55,9 @@ import {
 } from '../lib/agentApi';
 import { ApiError } from '../lib/api';
 
-/** hmbox's catalog memory directory. The section only appears for an agent
- *  whose host advertises the `memory` feature, so a fixed name is the one the
- *  host is serving today (the catalog carries exactly `.hermes`). */
+/** hmbox's catalog memory directory: the default for both archive actions.
+ *  The owner may name any home-relative directory the server rules accept
+ *  (`parseArchiveDir`), e.g. `outputs` to transfer produced work. */
 const MEMORY_ARCHIVE_DIR = '.hermes';
 const TAG_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -81,7 +87,11 @@ export function AgentSavePointsSection({ agentId, role }: AgentSavePointsSection
   const [revertTarget, setRevertTarget] = useState<SavePoint | undefined>(undefined);
   const [tagTarget, setTagTarget] = useState<SavePoint | undefined>(undefined);
   const [tagName, setTagName] = useState('');
+  const [exportDir, setExportDir] = useState(MEMORY_ARCHIVE_DIR);
+  const [importDir, setImportDir] = useState(MEMORY_ARCHIVE_DIR);
   const inputRef = useRef<HTMLInputElement>(null);
+  const exportTarget = parseArchiveDir(exportDir.trim());
+  const importTarget = parseArchiveDir(importDir.trim());
 
   const canWrite = role === 'owner';
 
@@ -193,6 +203,7 @@ export function AgentSavePointsSection({ agentId, role }: AgentSavePointsSection
     try {
       await pushMemoryRemote(agentId);
       addNotification({ variant: 'success', title: 'The save points were pushed.' });
+      await reload();
       try {
         const saved = await getMemoryRemote(agentId);
         setRemote(saved);
@@ -210,8 +221,11 @@ export function AgentSavePointsSection({ agentId, role }: AgentSavePointsSection
   }
 
   async function doExport(): Promise<void> {
+    if (exportTarget === undefined) {
+      return;
+    }
     try {
-      const blob = await downloadArchive(agentId, MEMORY_ARCHIVE_DIR);
+      const blob = await downloadArchive(agentId, exportTarget);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -229,12 +243,12 @@ export function AgentSavePointsSection({ agentId, role }: AgentSavePointsSection
   async function doImport(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (file === undefined) {
+    if (file === undefined || importTarget === undefined) {
       return;
     }
     setBusy(true);
     try {
-      const reply = await uploadArchive(agentId, MEMORY_ARCHIVE_DIR, file);
+      const reply = await uploadArchive(agentId, importTarget, file);
       addNotification({
         variant: 'success',
         title: `Imported ${reply.entries} entries (${reply.bytes} bytes).`,
@@ -339,16 +353,29 @@ export function AgentSavePointsSection({ agentId, role }: AgentSavePointsSection
     <Card>
       <CardTitle component="h3">Save points</CardTitle>
       <CardBody>
+        {list !== undefined && (
+          <HelperText className="pf-v6-u-mb-sm">
+            <HelperTextItem variant={list.memory.ready ? 'success' : 'warning'}>
+              {list.memory.ready
+                ? 'Memory repository ready'
+                : `Memory repository not ready: ${list.memory.lastErrorCode ?? 'not ready'}`}
+            </HelperTextItem>
+          </HelperText>
+        )}
         {content}
         <Flex gap={{ default: 'gapSm' }} className="pf-v6-u-mt-md">
-          <Button variant="secondary" onClick={() => void doExport()}>
+          <Button
+            variant="secondary"
+            isDisabled={exportTarget === undefined}
+            onClick={() => void doExport()}
+          >
             Export memory archive
           </Button>
           {canWrite && (
             <>
               <Button
                 variant="secondary"
-                isDisabled={busy}
+                isDisabled={busy || importTarget === undefined}
                 onClick={() => inputRef.current?.click()}
               >
                 Import memory archive
@@ -364,6 +391,44 @@ export function AgentSavePointsSection({ agentId, role }: AgentSavePointsSection
             </>
           )}
         </Flex>
+        <Form className="pf-v6-u-mt-md">
+          <FormGroup label="Export directory" fieldId="memory-export-dir">
+            <TextInput
+              id="memory-export-dir"
+              value={exportDir}
+              validated={exportTarget === undefined ? 'error' : 'default'}
+              onChange={(_event, value) => setExportDir(value)}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem variant={exportTarget === undefined ? 'error' : 'default'}>
+                  {exportTarget === undefined
+                    ? 'A home-relative path without .., absolute or reserved names.'
+                    : 'Home-relative directory to export (default .hermes).'}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          {canWrite && (
+            <FormGroup label="Import destination" fieldId="memory-import-dir">
+              <TextInput
+                id="memory-import-dir"
+                value={importDir}
+                validated={importTarget === undefined ? 'error' : 'default'}
+                onChange={(_event, value) => setImportDir(value)}
+              />
+              <FormHelperText>
+                <HelperText>
+                  <HelperTextItem variant={importTarget === undefined ? 'error' : 'default'}>
+                    {importTarget === undefined
+                      ? 'A home-relative path without .., absolute or reserved names.'
+                      : 'Home-relative directory the archive is merged into (default .hermes).'}
+                  </HelperTextItem>
+                </HelperText>
+              </FormHelperText>
+            </FormGroup>
+          )}
+        </Form>
         {canWrite && (
           <Form className="pf-v6-u-mt-md">
             <FormGroup label="Git remote URL" fieldId="memory-remote-url">

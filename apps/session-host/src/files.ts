@@ -42,6 +42,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   type Stats,
   statSync,
@@ -97,6 +98,8 @@ export interface FileServiceOptions {
   idleMs?: number;
   /** Test seam: the chunk write syscall; must return the bytes written. */
   writeChunk?: (fd: number, buffer: Buffer, offset: number) => number;
+  /** Test seam: the archive-merge rename; a throw exercises the rollback. */
+  rename?: (oldPath: string, newPath: string) => void;
 }
 
 interface PutState {
@@ -225,6 +228,42 @@ export function atDirectory(fd: number, name: string): string {
   return `/proc/self/fd/${fd}/${name}`;
 }
 
+/** Walk a multi-segment relative directory from an anchor descriptor one
+ *  verified level at a time: no slash-bearing pathname is ever handed to the
+ *  kernel, so a component swapped for a symlink between two opens cannot
+ *  redirect the walk. Zero segments yields the anchor itself (`owned: false`;
+ *  every other result is the caller's to close). */
+function openDirChain(
+  anchorFd: number,
+  segments: string[],
+  realHome: string,
+): { fd: number; owned: boolean } | undefined {
+  if (segments.length === 0) {
+    return { fd: anchorFd, owned: false };
+  }
+  let fd = anchorFd;
+  let owned = false;
+  for (const segment of segments) {
+    const next = openDirContained(atDirectory(fd, segment), realHome);
+    if (owned) {
+      closeSync(fd);
+    }
+    if (next === undefined) {
+      return undefined;
+    }
+    fd = next;
+    owned = true;
+  }
+  return { fd, owned };
+}
+
+/** Split an archive-relative path into its parent segments and final name. */
+function splitLastSegment(relPath: string): { parentSegs: string[]; name: string } {
+  const segments = relPath.split('/');
+  const name = segments.pop() ?? '';
+  return { parentSegs: segments, name };
+}
+
 /**
  * Create or validate ONE managed directory component anchored to a verified
  * parent descriptor. The entry is created (or adopted) through
@@ -262,6 +301,7 @@ export class FileService {
   private readonly options: FileServiceOptions;
   private readonly idleMs: number;
   private readonly writeChunk: (fd: number, buffer: Buffer, offset: number) => number;
+  private readonly rename: (oldPath: string, newPath: string) => void;
   private active: TransferState | undefined;
   /** Frames are handled in arrival order, one at a time (the pump awaits the
    *  socket flush, and an ack must never be observed before its chunk). */
@@ -271,6 +311,7 @@ export class FileService {
     this.options = options;
     this.idleMs = options.idleMs ?? FILE_TRANSFER_IDLE_MS;
     this.writeChunk = options.writeChunk ?? ((fd, buffer, offset) => writeSync(fd, buffer, offset));
+    this.rename = options.rename ?? renameSync;
   }
 
   /** Inbound frames from the console; serialises internally (one chain). */
@@ -1290,15 +1331,23 @@ export class FileService {
     this.reject('upload', state.received);
   }
 
-  /** Parse, extract into a fresh temp directory, re-walk it and merge it into
-   *  the target through the verified target descriptor. A failure leaves the
-   *  target exactly as it was; nothing is ever written outside it. */
+  /** Parse the tar before touching the home, extract it into a fresh temp
+   *  directory inside the target, plan the complete merge (nested parents,
+   *  collisions, symlinks) before applying anything, then execute each rename
+   *  through per-level verified descriptors. Any failure rolls the applied
+   *  operations back in reverse: the target is left as it was. */
   private extractArchiveBody(
     dir: string,
     body: Buffer,
     maxBytes: number,
     transferId: string,
   ): { bytes: number; entries: number } {
+    // Parse and validate the whole body FIRST: a traversal, link, duplicate or
+    // oversized entry is refused before the destination is even created.
+    const entries = readTar(body, {
+      maxBytes,
+      maxEntries: SESSION_ARCHIVE_MAX_ENTRIES,
+    });
     const realHome = realpathSync(this.options.home);
     // Anchor at the verified home DESCRIPTOR and create/validate every target
     // component through its parent descriptor (#379 r2): a pathname swapped
@@ -1319,12 +1368,14 @@ export class FileService {
     const tempName = `${FILE_TEMP_PREFIX}import-${transferId}`;
     const root = (rel: string): string =>
       atDirectory(targetFd, rel === '' ? tempName : `${tempName}/${rel}`);
+    let stagingFd: number | undefined;
+    let backupFd: number | undefined;
     try {
-      const entries = readTar(body, {
-        maxBytes,
-        maxEntries: SESSION_ARCHIVE_MAX_ENTRIES,
-      });
       mkdirSync(root(''), { mode: 0o700 });
+      stagingFd = openDirContained(root(''), realHome);
+      if (stagingFd === undefined) {
+        throw new ArchiveError('io');
+      }
       const ensureDir = (relDir: string): void => {
         if (relDir === '') {
           return;
@@ -1413,42 +1464,195 @@ export class FileService {
         }
       };
       verify('');
-      // Plan the whole merge BEFORE touching the target: every collision, type
-      // mismatch and symlink is refused while the target is still byte-for-byte
-      // what it was. A late collision therefore never leaves a half-merged
-      // directory behind.
-      const renames: Array<{ src: string; dst: string }> = [];
-      const plan = (srcRel: string, dstRel: string): void => {
-        for (const name of readdirSync(root(srcRel))) {
+      // Plan the complete merge BEFORE touching the target: every nested
+      // parent, collision, type mismatch and symlink is resolved through the
+      // target's verified descriptors while the target is still byte-for-byte
+      // what it was. New parents become explicit mkdir operations, so the
+      // apply phase never infers structure it did not plan.
+      const mkdirs: string[] = [];
+      const files: Array<{ srcRel: string; dstRel: string; replace: boolean }> = [];
+      const plan = (srcRel: string, dstRel: string, destFd: number | undefined): void => {
+        for (const name of readdirSync(root(srcRel)).sort()) {
           const src = srcRel === '' ? name : `${srcRel}/${name}`;
           const dst = dstRel === '' ? name : `${dstRel}/${name}`;
           const srcStat = lstatSync(root(src));
           let dstStat: Stats | undefined;
-          try {
-            dstStat = lstatSync(atDirectory(targetFd, dst));
-          } catch {
-            dstStat = undefined;
-          }
-          if (dstStat !== undefined) {
-            const sameKind = srcStat.isDirectory() === dstStat.isDirectory();
-            if (
-              dstStat.isSymbolicLink() ||
-              !sameKind ||
-              !(srcStat.isDirectory() || dstStat.isFile())
-            ) {
-              throw new ArchiveError('invalid_entry');
+          if (destFd !== undefined) {
+            try {
+              dstStat = lstatSync(atDirectory(destFd, name));
+            } catch {
+              dstStat = undefined;
             }
-            if (srcStat.isDirectory()) {
-              plan(src, dst);
+          }
+          if (srcStat.isDirectory()) {
+            if (dstStat !== undefined && destFd !== undefined) {
+              if (dstStat.isSymbolicLink() || !dstStat.isDirectory()) {
+                throw new ArchiveError('invalid_entry');
+              }
+              const child = openDirContained(atDirectory(destFd, name), realHome);
+              if (child === undefined) {
+                throw new ArchiveError('invalid_entry');
+              }
+              try {
+                plan(src, dst, child);
+              } finally {
+                closeSync(child);
+              }
               continue;
             }
+            mkdirs.push(dst);
+            plan(src, dst, undefined);
+            continue;
           }
-          renames.push({ src: root(src), dst: atDirectory(targetFd, dst) });
+          if (dstStat !== undefined && (dstStat.isSymbolicLink() || !dstStat.isFile())) {
+            throw new ArchiveError('invalid_entry');
+          }
+          files.push({ srcRel: src, dstRel: dst, replace: dstStat !== undefined });
         }
       };
-      plan('', '');
-      for (const rename of renames) {
-        renameSync(rename.src, rename.dst);
+      plan('', '', targetFd);
+
+      // Apply through per-level verified descriptors: no slash-bearing target
+      // pathname, so an intermediate directory swapped after the plan is
+      // refused by the next open instead of being followed. A replaced file is
+      // first moved into the temp tree so a later failure restores it.
+      mkdirSync(root('.backup'), { mode: 0o700 });
+      backupFd = openDirContained(root('.backup'), realHome);
+      if (backupFd === undefined) {
+        throw new ArchiveError('io');
+      }
+      const backupDir = backupFd;
+      const stagingDir = stagingFd;
+      type Applied =
+        | { kind: 'mkdir'; rel: string; created: boolean }
+        | {
+            kind: 'file';
+            parentSegs: string[];
+            name: string;
+            backup: string | undefined;
+            renamed: boolean;
+          };
+      const applied: Applied[] = [];
+      const rollback = (): void => {
+        for (let index = applied.length - 1; index >= 0; index -= 1) {
+          const op = applied[index] as Applied;
+          try {
+            if (op.kind === 'mkdir') {
+              if (!op.created) {
+                continue;
+              }
+              const { parentSegs, name } = splitLastSegment(op.rel);
+              const parent = openDirChain(targetFd, parentSegs, realHome);
+              if (parent === undefined) {
+                continue;
+              }
+              try {
+                rmdirSync(atDirectory(parent.fd, name));
+              } finally {
+                if (parent.owned) {
+                  closeSync(parent.fd);
+                }
+              }
+              continue;
+            }
+            const parent = openDirChain(targetFd, op.parentSegs, realHome);
+            if (parent === undefined) {
+              continue;
+            }
+            try {
+              if (op.renamed) {
+                try {
+                  unlinkSync(atDirectory(parent.fd, op.name));
+                } catch {
+                  // Already gone.
+                }
+              }
+              if (op.backup !== undefined) {
+                renameSync(atDirectory(backupDir, op.backup), atDirectory(parent.fd, op.name));
+              }
+            } finally {
+              if (parent.owned) {
+                closeSync(parent.fd);
+              }
+            }
+          } catch {
+            // Best effort; the original failure code is the answer.
+          }
+        }
+      };
+      try {
+        for (const rel of mkdirs) {
+          const { parentSegs, name } = splitLastSegment(rel);
+          const parent = openDirChain(targetFd, parentSegs, realHome);
+          if (parent === undefined) {
+            throw new ArchiveError('invalid_entry');
+          }
+          try {
+            let created = true;
+            try {
+              mkdirSync(atDirectory(parent.fd, name), { mode: 0o700 });
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+                throw new ArchiveError('io');
+              }
+              created = false;
+            }
+            if (!created) {
+              // A concurrent creation is adopted only if it is a real in-home
+              // directory; a symlink or a file refutes the plan.
+              const existing = openDirContained(atDirectory(parent.fd, name), realHome);
+              if (existing === undefined) {
+                throw new ArchiveError('invalid_entry');
+              }
+              closeSync(existing);
+            }
+            applied.push({ kind: 'mkdir', rel, created });
+          } finally {
+            if (parent.owned) {
+              closeSync(parent.fd);
+            }
+          }
+        }
+        for (const file of files) {
+          const src = splitLastSegment(file.srcRel);
+          const dst = splitLastSegment(file.dstRel);
+          const srcParent = openDirChain(stagingDir, src.parentSegs, realHome);
+          if (srcParent === undefined) {
+            throw new ArchiveError('io');
+          }
+          const dstParent = openDirChain(targetFd, dst.parentSegs, realHome);
+          try {
+            if (dstParent === undefined) {
+              throw new ArchiveError('invalid_entry');
+            }
+            const op = {
+              kind: 'file' as const,
+              parentSegs: dst.parentSegs,
+              name: dst.name,
+              backup: undefined as string | undefined,
+              renamed: false,
+            };
+            if (file.replace) {
+              op.backup = `b${applied.length}`;
+              renameSync(atDirectory(dstParent.fd, dst.name), atDirectory(backupDir, op.backup));
+            }
+            applied.push(op);
+            this.rename(atDirectory(srcParent.fd, src.name), atDirectory(dstParent.fd, dst.name));
+            op.renamed = true;
+          } catch (err) {
+            throw err instanceof ArchiveError ? err : new ArchiveError('io');
+          } finally {
+            if (dstParent?.owned) {
+              closeSync(dstParent.fd);
+            }
+            if (srcParent.owned) {
+              closeSync(srcParent.fd);
+            }
+          }
+        }
+      } catch (err) {
+        rollback();
+        throw err instanceof ArchiveError ? err : new ArchiveError('io');
       }
       return { bytes, entries: entries.length };
     } finally {
@@ -1456,6 +1660,16 @@ export class FileService {
         rmSync(atDirectory(targetFd, tempName), { recursive: true, force: true });
       } catch {
         // Absent or already removed.
+      }
+      for (const fd of [backupFd, stagingFd]) {
+        if (fd === undefined) {
+          continue;
+        }
+        try {
+          closeSync(fd);
+        } catch {
+          // Already closed.
+        }
       }
       try {
         closeSync(targetFd);

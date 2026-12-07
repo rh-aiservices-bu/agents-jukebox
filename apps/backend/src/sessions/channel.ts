@@ -1232,7 +1232,20 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
             return;
           }
-          const credential = deps.memoryCredential?.(agentId, frame.credentialName);
+          // #381 r3 — the reply is scoped to the agent's configured remote:
+          // only the exact credential NAME that remote row carries (and only
+          // while the row has a URL) may be answered. Any other name is
+          // refused with no value, and the relay is never consulted for it.
+          const remote = await deps
+            .memoryRemoteConfig?.(agentId)
+            .catch(() => undefined as { url: string; credentialName: string | null } | undefined);
+          const credential =
+            remote !== undefined &&
+            remote.url.length > 0 &&
+            remote.credentialName !== null &&
+            remote.credentialName === frame.credentialName
+              ? deps.memoryCredential?.(agentId, frame.credentialName)
+              : undefined;
           send(ws, {
             type: 'memory_credential_reply',
             requestId: frame.requestId,

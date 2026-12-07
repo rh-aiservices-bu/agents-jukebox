@@ -1757,3 +1757,23 @@ describe('#379 file frames', () => {
     }
   });
 });
+
+describe('SessionHost — memory status across a reconnect (#381 r3)', () => {
+  it('resends the last memory status after the hello, not only on change', async () => {
+    const harness = await startHost('echo', { memoryDir: '.hermes' });
+    try {
+      const statuses = () =>
+        harness.console.frames.filter((frame) => frame.type === 'memory_status');
+      // The init status lands on the first connection; let it settle.
+      await waitUntil(() => statuses().length >= 1);
+      await delay(100);
+      const before = statuses().length;
+      harness.console.closeAll();
+      await harness.console.waitForConnection(2);
+      await waitUntil(() => statuses().length > before);
+      expect(statuses().at(-1)).toMatchObject({ type: 'memory_status', state: 'ready' });
+    } finally {
+      await harness.stop();
+    }
+  });
+});

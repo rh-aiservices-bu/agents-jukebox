@@ -166,6 +166,35 @@ function countingSpawn(): { spawn: SpawnFn; pushes: string[][] } {
   return { spawn, pushes };
 }
 
+/** The real git child, never gated (the base for a custom push spawn). */
+function realSpawn(): SpawnFn {
+  return (command, args, options) => {
+    const { promise, resolve } = Promise.withResolvers<SpawnResult>();
+    const child = nodeSpawn(command, args, { cwd: options.cwd, env: options.env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    return promise;
+  };
+}
+
+async function until(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error('timed out waiting for the condition');
+}
+
 describe('MemoryRepo — per-turn push', () => {
   it('pushes exactly once after a changing turn with a configured remote; no remote means no push', async () => {
     const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-autopush-'));
@@ -234,6 +263,132 @@ describe('MemoryRepo — per-turn push', () => {
       const statuses = frames.filter((frame) => frame.type === 'memory_status');
       expect(statuses).toContainEqual({ type: 'memory_status', state: 'push_failed', code: 'io' });
       expect(statuses.some((frame) => frame.state === 'save_point_failed')).toBe(false);
+    } finally {
+      repo.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a slow push never delays the next turn commit: each turn keeps its own save point and pushes coalesce', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-slow-push-'));
+    const frames: SessionFrame[] = [];
+    const pushes: string[][] = [];
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const real = realSpawn();
+    const spawn: SpawnFn = (command, args, options) => {
+      if (args.includes('push')) {
+        pushes.push(args);
+        // The first push stays in flight until the test releases it; HEAD is
+        // whatever the scan queue committed meanwhile.
+        return gate.then(() => ({ code: 0, stdout: '', stderr: '' }));
+      }
+      return real(command, args, options);
+    };
+    const repo = new MemoryRepo({
+      home,
+      memoryDir: '.hermes',
+      send: (frame) => frames.push(frame),
+      log: captureLogs().log,
+      spawn,
+    });
+    const dir = join(home, '.hermes');
+    const commits = (): number => Number(git(dir, ['rev-list', '--count', 'HEAD']).trim());
+    const filesAt = (ref: string): string[] =>
+      git(dir, ['show', '--name-only', '--format=', ref]).trim().split('\n');
+    try {
+      await repo.init();
+      repo.handleFrame({
+        type: 'memory_remote_set',
+        url: 'https://git.example.test/memory.git',
+        credentialName: null,
+      });
+      writeMemory(home, '.hermes/memories/a.md', 'one');
+      repo.afterTurn(SESSION_A);
+      await until(() => pushes.length === 1 && commits() === 1);
+      // Push A is still blocked: two later turns each edit and end.
+      writeMemory(home, '.hermes/memories/b.md', 'two');
+      repo.afterTurn(SESSION_B);
+      await until(() => commits() === 2);
+      writeMemory(home, '.hermes/memories/c.md', 'three');
+      repo.afterTurn(SESSION_A);
+      await until(() => commits() === 3);
+      // Let the scan queue's enqueue microtask land before releasing the push.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Every turn kept its own save point: no collapse, no misattribution.
+      expect(git(dir, ['log', '--format=%s']).trim().split('\n')).toEqual([
+        `turn ${SESSION_A} 3`,
+        `turn ${SESSION_B} 2`,
+        `turn ${SESSION_A} 1`,
+      ]);
+      expect(filesAt('HEAD')).toEqual(['memories/c.md']);
+      expect(filesAt('HEAD~1')).toEqual(['memories/b.md']);
+      expect(filesAt('HEAD~2')).toEqual(['memories/a.md']);
+      // The two changes that committed while push A ran coalesce into one
+      // follow-up push after it.
+      expect(pushes.length).toBe(1);
+      release();
+      await repo.drain();
+      expect(pushes.length).toBe(2);
+    } finally {
+      release();
+      repo.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the last status and resends it after a reconnect', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-status-resend-'));
+    const frames: SessionFrame[] = [];
+    const real = realSpawn();
+    const spawn: SpawnFn = (command, args, options) =>
+      args.includes('push')
+        ? Promise.resolve({ code: 1, stdout: '', stderr: 'authentication failed' })
+        : real(command, args, options);
+    const repo = new MemoryRepo({
+      home,
+      memoryDir: '.hermes',
+      send: (frame) => frames.push(frame),
+      log: captureLogs().log,
+      spawn,
+    });
+    const statuses = (): Array<Extract<SessionFrame, { type: 'memory_status' }>> =>
+      frames.filter(
+        (frame): frame is Extract<SessionFrame, { type: 'memory_status' }> =>
+          frame.type === 'memory_status',
+      );
+    try {
+      await repo.init();
+      expect(statuses()).toEqual([{ type: 'memory_status', state: 'ready' }]);
+      // Hello on a reconnect: the same frame, not only on change.
+      repo.resendStatus();
+      expect(statuses()).toEqual([
+        { type: 'memory_status', state: 'ready' },
+        { type: 'memory_status', state: 'ready' },
+      ]);
+      repo.handleFrame({
+        type: 'memory_remote_set',
+        url: 'https://git.example.test/memory.git',
+        credentialName: null,
+      });
+      writeMemory(home, '.hermes/memories/a.md', 'one');
+      repo.afterTurn(SESSION_A);
+      await repo.drain();
+      expect(statuses().at(-1)).toEqual({
+        type: 'memory_status',
+        state: 'push_failed',
+        code: 'auth',
+      });
+      const beforeResend = statuses().length;
+      repo.resendStatus();
+      expect(statuses().length).toBe(beforeResend + 1);
+      expect(statuses().at(-1)).toEqual({
+        type: 'memory_status',
+        state: 'push_failed',
+        code: 'auth',
+      });
     } finally {
       repo.close();
       rmSync(home, { recursive: true, force: true });

@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -17,7 +18,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { SessionFrame } from '@agents-jukebox/shared';
+import { SESSION_FILE_CHUNK_BYTES, type SessionFrame } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
 import { ArchiveError, planArchive, readTar, tarChunks } from '../archive.js';
@@ -87,7 +88,9 @@ interface ImportFixture {
   cleanup(): void;
 }
 
-function importFixture(): ImportFixture {
+function importFixture(options?: {
+  rename?: (oldPath: string, newPath: string) => void;
+}): ImportFixture {
   const home = mkdtempSync(join(tmpdir(), 'jukebox-archive-home-'));
   const frames: SessionFrame[] = [];
   const service = new FileService({
@@ -98,6 +101,7 @@ function importFixture(): ImportFixture {
     },
     emitFile: () => undefined,
     log: captureLogs().log,
+    ...(options?.rename === undefined ? {} : { rename: options.rename }),
   });
   return {
     home,
@@ -315,10 +319,8 @@ describe('FileService archives', () => {
         tarWith([{ name: 'link', type: '2', data: '/etc/passwd' }]),
       );
       expect(result).toMatchObject({ ok: false, code: 'invalid_path' });
-      const targetEntries = execFileSync('ls', ['-A', join(fixture.home, 'restore')], {
-        encoding: 'utf8',
-      }).trim();
-      expect(targetEntries).toBe('');
+      // The tar is validated before anything is created: no target directory.
+      expect(existsSync(join(fixture.home, 'restore'))).toBe(false);
     } finally {
       fixture.cleanup();
     }
@@ -332,10 +334,8 @@ describe('FileService archives', () => {
         expect(result, name).toMatchObject({ ok: false, code: 'invalid_path' });
         expect(existsSync(join(fixture.home, 'restore', ...name.split('/'))), name).toBe(false);
       }
-      const targetEntries = execFileSync('ls', ['-A', join(fixture.home, 'restore')], {
-        encoding: 'utf8',
-      }).trim();
-      expect(targetEntries).toBe('');
+      // Every refusal happened before the destination directory existed.
+      expect(existsSync(join(fixture.home, 'restore'))).toBe(false);
     } finally {
       fixture.cleanup();
     }
@@ -362,6 +362,182 @@ describe('FileService archives', () => {
       expect(readFileSync(join(fixture.home, 'restore', 'aaa.txt'), 'utf8')).toBe('original');
       expect(existsSync(join(fixture.home, 'restore', 'bbb.txt'))).toBe(false);
       expect(readFileSync(join(fixture.home, 'restore', 'zzz', 'keep.txt'), 'utf8')).toBe('keep');
+      const leftovers = execFileSync(
+        'find',
+        [join(fixture.home, 'restore'), '-name', '.jukebox-upload-*'],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(leftovers).toBe('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('exports a 1 MiB file in frames at or below the cap whose reassembly hashes the source', async () => {
+    const fixture = importFixture();
+    try {
+      const dir = join(fixture.home, 'work');
+      mkdirSync(dir);
+      const source = Buffer.alloc(1024 * 1024 + 123);
+      for (let index = 0; index < source.length; index += 1) {
+        source[index] = (index * 31 + 7) % 256;
+      }
+      const sourceHash = createHash('sha256').update(source).digest('hex');
+      writeFileSync(join(dir, 'big.bin'), source);
+      const transferId = 'big-export';
+      fixture.service.handleFrame({
+        type: 'file_export',
+        transferId,
+        dir: 'work',
+        limits: { maxBytes: 4 * 1024 * 1024 },
+      });
+      await until(() =>
+        fixture.frames.some(
+          (frame) => frame.type === 'file_export_begin' && frame.transferId === transferId,
+        ),
+      );
+      const begin = fixture.frames.find(
+        (frame): frame is Extract<SessionFrame, { type: 'file_export_begin' }> =>
+          frame.type === 'file_export_begin' && frame.transferId === transferId,
+      );
+      expect(begin?.ok).toBe(true);
+      const chunks: Buffer[] = [];
+      for (let acked = 0; acked < 200; acked += 1) {
+        if (
+          fixture.frames.some(
+            (frame) => frame.type === 'file_end' && frame.transferId === transferId,
+          )
+        ) {
+          break;
+        }
+        await until(() =>
+          fixture.frames.some((frame) => frame.type === 'file_chunk' && frame.chunkIndex === acked),
+        );
+        const chunk = fixture.frames.find(
+          (frame): frame is Extract<SessionFrame, { type: 'file_chunk' }> =>
+            frame.type === 'file_chunk' &&
+            frame.transferId === transferId &&
+            frame.chunkIndex === acked,
+        );
+        if (chunk === undefined) throw new Error('missing chunk');
+        const data = Buffer.from(chunk.data, 'base64');
+        expect(data.length).toBeLessThanOrEqual(SESSION_FILE_CHUNK_BYTES);
+        chunks.push(data);
+        fixture.service.handleFrame({ type: 'file_chunk_ack', transferId, chunkIndex: acked });
+        await delay(5);
+      }
+      await until(() =>
+        fixture.frames.some(
+          (frame) => frame.type === 'file_end' && frame.transferId === transferId,
+        ),
+      );
+      const tar = Buffer.concat(chunks);
+      expect(tar.length).toBe(begin?.bytes);
+      const parsed = readTar(tar, { maxBytes: 4 * 1024 * 1024 });
+      const big = parsed.find((entry) => entry.relPath === 'big.bin');
+      expect(big?.bytes).toBe(source.length);
+      expect(
+        createHash('sha256')
+          .update(big?.data ?? Buffer.alloc(0))
+          .digest('hex'),
+      ).toBe(sourceHash);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('refuses a planned file replaced by a FIFO promptly instead of blocking the open', () => {
+    const root = mkdtempSync(join(tmpdir(), 'jukebox-archive-fifo-'));
+    try {
+      writeFileSync(join(root, 'pipe'), 'was regular');
+      const plan = planArchive(root, { maxBytes: 1024 * 1024 });
+      rmSync(join(root, 'pipe'));
+      execFileSync('mkfifo', [join(root, 'pipe')]);
+      // The walk refuses a FIFO outright; the export must also refuse one that
+      // appears after the plan, without a blocking open.
+      expect(() => planArchive(root, { maxBytes: 1024 * 1024 })).toThrow(ArchiveError);
+      const iterator = tarChunks(root, plan.entries, 4096);
+      const started = Date.now();
+      expect(() => iterator.next()).toThrow(ArchiveError);
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a nested destination parent swapped for a symlink after planning, with no writes', async () => {
+    let fixture: ImportFixture | undefined;
+    let swapped = false;
+    fixture = importFixture({
+      rename: (oldPath, newPath) => {
+        renameSync(oldPath, newPath);
+        if (swapped || fixture === undefined) {
+          return;
+        }
+        swapped = true;
+        // After the first write the planned destination directory is moved
+        // aside and replaced by a symlink: the next rename must not follow it.
+        renameSync(join(fixture.home, 'restore', 'zz'), join(fixture.home, 'moved'));
+        symlinkSync(join(fixture.home, 'outside'), join(fixture.home, 'restore', 'zz'));
+      },
+    });
+    try {
+      mkdirSync(join(fixture.home, 'restore', 'zz'), { recursive: true });
+      mkdirSync(join(fixture.home, 'outside'));
+      const result = await runImport(
+        fixture,
+        'restore',
+        tarWith([
+          { name: 'a.txt', data: 'A' },
+          { name: 'zz/inside.txt', data: 'B' },
+        ]),
+      );
+      expect(result).toMatchObject({ ok: false, code: 'invalid_path' });
+      // The first write was rolled back; nothing landed through the symlink.
+      expect(existsSync(join(fixture.home, 'restore', 'a.txt'))).toBe(false);
+      expect(existsSync(join(fixture.home, 'outside', 'inside.txt'))).toBe(false);
+      expect(existsSync(join(fixture.home, 'moved', 'inside.txt'))).toBe(false);
+      const leftovers = execFileSync(
+        'find',
+        [join(fixture.home, 'restore'), '-name', '.jukebox-upload-*'],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(leftovers).toBe('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('rolls a late rename failure back in reverse: a replaced file is restored and the target is byte-identical', async () => {
+    let renames = 0;
+    const fixture = importFixture({
+      rename: (oldPath, newPath) => {
+        renames += 1;
+        if (renames === 2) {
+          throw new Error('injected rename failure');
+        }
+        renameSync(oldPath, newPath);
+      },
+    });
+    try {
+      mkdirSync(join(fixture.home, 'restore'), { recursive: true });
+      writeFileSync(join(fixture.home, 'restore', 'keep.txt'), 'original');
+      const result = await runImport(
+        fixture,
+        'restore',
+        tarWith([
+          { name: 'keep.txt', data: 'replacement' },
+          { name: 'zzz.txt', data: 'new' },
+        ]),
+      );
+      expect(result).toMatchObject({ ok: false, code: 'io' });
+      // The first (replacing) rename was undone from its backup; the second
+      // never happened. The target is byte-for-byte what it was.
+      expect(readFileSync(join(fixture.home, 'restore', 'keep.txt'), 'utf8')).toBe('original');
+      expect(existsSync(join(fixture.home, 'restore', 'zzz.txt'))).toBe(false);
+      expect(
+        execFileSync('ls', ['-A', join(fixture.home, 'restore')], { encoding: 'utf8' }).trim(),
+      ).toBe('keep.txt');
       const leftovers = execFileSync(
         'find',
         [join(fixture.home, 'restore'), '-name', '.jukebox-upload-*'],
