@@ -8,6 +8,7 @@ import {
   getChannelKey,
   upsertChannelKey,
 } from '../db/stores/channel-key-store.js';
+import { deliverFirstTask, recordFirstTask } from '../db/stores/first-task-store.js';
 import {
   appendSessionEvent,
   appendSessionEventWithEffect,
@@ -38,7 +39,17 @@ import {
   type SessionRow,
   tryAcquireSessionRetentionLock,
 } from '../db/stores/session-store.js';
-import type { SessionEventStore, SessionOutboxStore, SessionStore } from './channel.js';
+import {
+  listAgentSkillInstalls,
+  recordAgentSkillInstall,
+} from '../db/stores/skill-install-store.js';
+import type {
+  FirstTaskStore,
+  SessionEventStore,
+  SessionOutboxStore,
+  SessionStore,
+  SkillInstallStore,
+} from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
 import type { SessionPermissionStore } from './permissions.js';
 import type { RetentionLock, RetentionStores } from './retention.js';
@@ -49,6 +60,11 @@ export interface SessionStores {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
+  /** #368 — offering skill confirmations (migration 032). */
+  skillInstalls: SkillInstallStore;
+  /** #369 — the first task written at provisioning and delivered once after
+   *  the skill confirmation (migration 033). */
+  firstTasks: FirstTaskStore;
 }
 
 export function bindSessionStores(db: TransactionalDb): SessionStores {
@@ -79,6 +95,15 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
       listUndelivered: (agentId, sessionId, limit, after) =>
         listUndeliveredOutbox(db, agentId, sessionId, limit, after),
       markDelivered: (agentId, id) => markOutboxDelivered(db, id, agentId),
+    },
+    skillInstalls: {
+      listConfirmed: (agentId, generation) => listAgentSkillInstalls(db, agentId, generation),
+      record: (agentId, generation, skillId, revision) =>
+        recordAgentSkillInstall(db, { agentId, generation, skillId, revision }),
+    },
+    firstTasks: {
+      record: (agentId, text, createdBy) => recordFirstTask(db, agentId, text, createdBy),
+      deliver: (agentId, input) => deliverFirstTask(db, agentId, input),
     },
   };
 }
@@ -127,11 +152,14 @@ export function bindSessionRetention(db: TransactionalDb): {
 export { createSessionBus, type SessionBus } from './bus.js';
 export {
   type ChannelLog,
+  type DeliveredFirstTask,
+  type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
   type SessionEventStore,
   type SessionOutboxStore,
   type SessionStore,
+  type SkillInstallStore,
 } from './channel.js';
 export {
   CHANNEL_PROVIDER_NAME_PATTERN,

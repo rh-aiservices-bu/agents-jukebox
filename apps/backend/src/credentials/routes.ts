@@ -313,7 +313,11 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const parsed = parseCreateCredentialBody(req.body);
+      const connections = lookup.agent.offering?.connections;
+      const parsed = parseCreateCredentialBody(
+        req.body,
+        connections === undefined ? undefined : { connectionIds: connections.map((c) => c.id) },
+      );
       if (!parsed.ok) {
         return reply.code(400).send(parsed.body);
       }

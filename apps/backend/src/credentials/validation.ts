@@ -30,6 +30,7 @@ import {
   AGENT_HOSTS_MAX,
   type AgentCredential,
   hasControlChar,
+  isConnectionCredentialName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
@@ -102,7 +103,15 @@ const INVALID_HOST_MESSAGE = 'each host must be an exact hostname (no wildcards,
 const INVALID_VALUE_MESSAGE_PREFIX =
   'value must be a string of at most 4096 characters without control characters';
 
-export function parseCreateCredentialBody(body: unknown): Validated<CreateCredentialFields> {
+export function parseCreateCredentialBody(
+  body: unknown,
+  options?: {
+    /** #369 r4 — the agent offering's declared connection ids: a name equal
+     *  to one of them follows the schema's id pattern (which may end in `-`)
+     *  instead of the user-name rules. */
+    connectionIds?: readonly string[];
+  },
+): Validated<CreateCredentialFields> {
   if (!isPlainObject(body) || !hasOnlyKeys(body, ['name', 'envVar', 'hosts', 'value'])) {
     return fail(
       'invalid_body',
@@ -110,11 +119,15 @@ export function parseCreateCredentialBody(body: unknown): Validated<CreateCreden
     );
   }
   const { name, envVar, hosts, value } = body;
+  const connectionName =
+    typeof name === 'string' &&
+    isConnectionCredentialName(name) &&
+    (options?.connectionIds ?? []).includes(name);
   if (
     typeof name !== 'string' ||
     name.length < 1 ||
     name.length > NAME_MAX_LENGTH ||
-    !NAME_PATTERN.test(name)
+    (!NAME_PATTERN.test(name) && !connectionName)
   ) {
     return fail('invalid_credential_name', INVALID_CREDENTIAL_NAME_MESSAGE);
   }

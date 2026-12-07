@@ -516,6 +516,13 @@ describe('#365 offerings settings', () => {
       maxDocumentBytes: 262_144,
       cacheEntries: 64,
       cacheMaxBytes: 8_388_608,
+      skills: {
+        maxBytesPerSkill: 5_242_880,
+        maxFilesPerSkill: 200,
+        maxDepthPerSkill: 8,
+        maxSkillsPerOffering: 20,
+        maxBytesPerOffering: 26_214_400,
+      },
     });
   });
 
@@ -556,6 +563,13 @@ describe('#365 offerings settings', () => {
       maxDocumentBytes: 4096,
       cacheEntries: 8,
       cacheMaxBytes: 1_048_576,
+      skills: {
+        maxBytesPerSkill: 5_242_880,
+        maxFilesPerSkill: 200,
+        maxDepthPerSkill: 8,
+        maxSkillsPerOffering: 20,
+        maxBytesPerOffering: 26_214_400,
+      },
     });
   });
 

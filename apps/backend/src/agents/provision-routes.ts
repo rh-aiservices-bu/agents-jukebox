@@ -36,7 +36,6 @@ import {
 } from '../agents/access.js';
 import { withAgentLock } from '../agents/agent-lock.js';
 import type { AgentLimits } from '../agents/limits.js';
-import { computeOfferingSetup } from '../agents/offering-setup.js';
 import { type AgentRuntime, AgentRuntimeError } from '../agents/runtime.js';
 import {
   checkSharedProviderAttach,
@@ -66,6 +65,7 @@ import { OfferingError } from '../offerings/types.js';
 import { composeAgentPolicy } from '../policy/filesystem.js';
 import { adminCeilingAllows } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
+import { computeAgentSetup } from './agent-setup.js';
 import { checkRunningCap } from './running-cap.js';
 
 export interface ProvisionRouteDeps {
@@ -89,6 +89,17 @@ export interface ProvisionRouteDeps {
   sessionChannel?: { publicOrigin: string };
   offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
   requests: ProvisionRequestStore;
+  /** #368 r4 — the offering-skill confirmations for the setup readiness and
+   *  the confirmation-guarded retry clear. Absent = a skills agent is never
+   *  ready (fail closed). */
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
+  /** #369 — the first-task store (migration 033). Absent = a request that
+   *  carries a first task fails closed instead of dropping it. */
+  firstTasks?: {
+    record(agentId: string, text: string, createdBy: string): Promise<void>;
+  };
   /** The bounded concurrent-winner wait (#367 r1); absent = 7000 ms. */
   provisionPollMs?: number;
   /** The pending-claim lease (#367 r3); absent = 3x the poll window. */
@@ -162,8 +173,12 @@ export function parseFromOfferingBody(body: unknown, maxDocumentBytes: number): 
   }
   if (
     body.firstTask !== undefined &&
-    (typeof body.firstTask !== 'string' || body.firstTask.length > FIRST_TASK_MAX_LENGTH)
+    (typeof body.firstTask !== 'string' ||
+      body.firstTask.length === 0 ||
+      body.firstTask.length > FIRST_TASK_MAX_LENGTH)
   ) {
+    // An empty task is never stored (the table's CHECK) and never delivered:
+    // the caller meant no task, so name the input instead of failing later.
     return { ok: false, body: INVALID_BODY };
   }
   if (!isPlainObject(body.offering)) {
@@ -330,6 +345,8 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     provisionPollMs,
     provisionLeaseMs,
     provisionHeartbeatMs,
+    skillInstalls,
+    firstTasks,
   } = deps;
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
@@ -438,7 +455,9 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         recordAllowedHosts: (agentId, hosts) => store.setOfferingAllowedHosts(agentId, hosts),
         recordHostsError: (agentId, code) => store.setOfferingHostsError(agentId, code),
         recordStartError: (agentId, code) => store.setOfferingStartError(agentId, code),
-        clearStartError: (agentId) => store.setOfferingStartError(agentId, null),
+        clearStartError: (agentId) => store.clearOfferingStartError(agentId),
+        ...(skillInstalls === undefined ? {} : { skillInstalls }),
+        ...(firstTasks === undefined ? {} : { firstTasks }),
         ...(provisionPollMs !== undefined ? { provisionPollMs } : {}),
         ...(provisionLeaseMs !== undefined ? { provisionLeaseMs } : {}),
         ...(provisionHeartbeatMs !== undefined ? { provisionHeartbeatMs } : {}),
@@ -479,42 +498,15 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
-      const connections = lookup.agent.offering?.connections ?? [];
-      const setup = await computeOfferingSetup({
-        connections,
+      const setup = await computeAgentSetup(lookup.agent, {
         resolveBinding,
-        attachedProviderNames: await listAttachedProviderNames(lookup.agent.id),
-        credentialNames:
+        attachedProviderNames: () => listAttachedProviderNames(lookup.agent.id),
+        credentialNames: async () =>
           listCredentialEnvVars === undefined
             ? []
             : (await listCredentialEnvVars(lookup.agent.id)).map((row) => row.name),
+        ...(skillInstalls === undefined ? {} : { skillInstalls }),
       });
-      for (const host of lookup.agent.offeringPendingOpenings ?? []) {
-        setup.missing.push({ kind: 'network-opening', name: host, host });
-      }
-      if (lookup.agent.offeringHostsError !== undefined) {
-        setup.missing.push({
-          kind: 'hosts',
-          name: 'hosts',
-          code: lookup.agent.offeringHostsError,
-        });
-      }
-      if (lookup.agent.offeringAttachFailure !== undefined) {
-        setup.missing.push({
-          kind: 'provider',
-          name: lookup.agent.offeringAttachFailure.providers[0] ?? 'offering',
-          providers: lookup.agent.offeringAttachFailure.providers,
-          code: lookup.agent.offeringAttachFailure.code,
-        });
-      }
-      if (lookup.agent.offeringStartError !== undefined) {
-        setup.missing.push({
-          kind: 'start',
-          name: 'start',
-          code: lookup.agent.offeringStartError,
-        });
-      }
-      setup.ready = !setup.missing.some((entry) => entry.kind !== 'network-opening');
       return reply.code(200).send(setup);
     },
   );

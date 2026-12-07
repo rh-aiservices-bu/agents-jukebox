@@ -499,6 +499,8 @@ export type AgentRuntimeErrorCode =
   | 'agent_env_invalid'
   | 'credential_rule_l4_only' // #212 — create legs only: start (absent) / recreate
   | 'credential_env_var_conflict' // #334 — create legs only: start (absent) / recreate
+  | 'skill_install_failed' // #368 — a declared offering skill could not be delivered
+  | 'skill_install_unsupported' // #368 — the host/adapter has no skill directory
   | 'session_channel_unavailable'; // #373 — the supervision bound: the session service never connected
 
 const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
@@ -510,6 +512,8 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
   agent_env_invalid: 500,
   credential_rule_l4_only: 502,
   credential_env_var_conflict: 502,
+  skill_install_failed: 502,
+  skill_install_unsupported: 502,
   session_channel_unavailable: 502,
 };
 
@@ -528,6 +532,10 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
     'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
   credential_env_var_conflict:
     'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name',
+  skill_install_failed:
+    "a skill declared by this agent's offering could not be installed; the agent did not start and no prompt was delivered",
+  skill_install_unsupported:
+    "this agent's harness cannot accept offering skills; the agent did not start and no prompt was delivered",
   session_channel_unavailable:
     'the agent started but its session service did not connect; try Recreate',
 };

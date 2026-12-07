@@ -23,6 +23,15 @@
 // drain re-reads, a ready socket runs another pass, and a closing/absent
 // socket is never woken.
 
+//
+// returns a frame body.
+//
+// #368 — a live channel is not executable until its offering skills are
+// confirmed: `canExecute` gates immediate session commands (the service
+// queues them instead), `setExecuteAllowed` marks the socket after the
+// delivery gate succeeded, and `register`/`remove` reset it, so a reconnect
+// is gated again.
+
 import type { SessionFrame } from '@agents-jukebox/shared';
 import type { WebSocket } from 'ws';
 
@@ -39,6 +48,12 @@ export interface ChannelRegistry {
   /** True when an OPEN socket is registered (replay-pending included: this is
    *  the presence/supervision question, not the dispatch one). */
   has(agentId: string): boolean;
+  /** #368 — true when the registered channel may execute session commands:
+   *  skill delivery is confirmed for this socket. */
+  canExecute(agentId: string): boolean;
+  /** #368 — marks the CURRENT socket executable (called only after every
+   *  offering skill is confirmed). A replaced or closed socket is ignored. */
+  setExecuteAllowed(agentId: string, socket: WebSocket): void;
   /** #373 — epoch ms when the current channel registered (hello accepted);
    *  undefined when there is no OPEN channel. A replacement restarts it. */
   connectedSince(agentId: string): number | undefined;
@@ -71,6 +86,8 @@ interface ChannelEntry {
   queued: boolean;
   /** #374 (fix r10) — the channel's ordered outbox walk. */
   onDrainRequest: (() => void) | undefined;
+  /** #368 — offering skills are confirmed for this socket. */
+  executable: boolean;
 }
 
 const isOpen = (entry: ChannelEntry | undefined): entry is ChannelEntry =>
@@ -87,6 +104,8 @@ export function createChannelRegistry(): ChannelRegistry {
         ready: false,
         queued: false,
         onDrainRequest,
+        // #368 — a new channel starts gated: its skills are not confirmed.
+        executable: false,
       });
       return previous?.socket === socket ? undefined : previous?.socket;
     },
@@ -96,6 +115,16 @@ export function createChannelRegistry(): ChannelRegistry {
       }
       channels.delete(agentId);
       return true;
+    },
+    canExecute(agentId) {
+      const entry = channels.get(agentId);
+      return isOpen(entry) && entry.executable;
+    },
+    setExecuteAllowed(agentId, socket) {
+      const entry = channels.get(agentId);
+      if (isOpen(entry) && entry.socket === socket) {
+        entry.executable = true;
+      }
     },
     isCurrent(agentId, socket) {
       return channels.get(agentId)?.socket === socket;

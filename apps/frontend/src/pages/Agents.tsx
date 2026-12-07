@@ -27,10 +27,13 @@ import {
 } from '@patternfly/react-core';
 import CubesIcon from '@patternfly/react-icons/dist/esm/icons/cubes-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
+import FileImportIcon from '@patternfly/react-icons/dist/esm/icons/file-import-icon';
 import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router';
 import { AgentCard } from '../components/AgentCard';
 import { CreateAgentModal } from '../components/CreateAgentModal';
+import { CreateFromOfferingModal } from '../components/CreateFromOfferingModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { useAuth } from '../contexts/AuthContext';
@@ -67,7 +70,9 @@ export function Agents() {
   const { agents, loading, error, truncated } = useAgents();
   const { user, isAdmin } = useAuth();
   const { addNotification } = useNotifications();
+  const navigate = useNavigate();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [isFromOfferingOpen, setIsFromOfferingOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<AgentSummary | null>(null);
   // #195 — local copy only: what is typed and what is applied. The store
   // holds the actual query state (it is the single list source).
@@ -222,20 +227,32 @@ export function Agents() {
           </Flex>
           {!isEmpty && (
             <>
-              {/* #189 — the agent cap is visible before the create form's
-                  409. `isAriaDisabled` keeps the button focusable so the
-                  sibling-ref Tooltip is reachable by keyboard (the
-                  AgentLifecycleActions.tsx pattern — never a child-cloning
-                  Tooltip); PF suppresses the click itself. */}
-              <Button
-                ref={createButtonRef}
-                variant="primary"
-                icon={<PlusCircleIcon />}
-                isAriaDisabled={atAgentCap}
-                onClick={() => setIsCreateOpen(true)}
-              >
-                Create agent
-              </Button>
+              <Flex spaceItems={{ default: 'spaceItemsSm' }}>
+                {/* #189 — the agent cap is visible before the create form's
+                    409. `isAriaDisabled` keeps the button focusable so the
+                    sibling-ref Tooltip is reachable by keyboard (the
+                    AgentLifecycleActions.tsx pattern — never a child-cloning
+                    Tooltip); PF suppresses the click itself. */}
+                <Button
+                  ref={createButtonRef}
+                  variant="primary"
+                  icon={<PlusCircleIcon />}
+                  isAriaDisabled={atAgentCap}
+                  onClick={() => setIsCreateOpen(true)}
+                >
+                  Create agent
+                </Button>
+                {/* #370 — create from an offering file the user already has;
+                    the console reads no catalog (owner decision 2026-12-03). */}
+                <Button
+                  variant="secondary"
+                  icon={<FileImportIcon />}
+                  isAriaDisabled={atAgentCap}
+                  onClick={() => setIsFromOfferingOpen(true)}
+                >
+                  Create from file
+                </Button>
+              </Flex>
               {/* #189 — the cap hint. The Tooltip is mounted from the first
                   commit and only its trigger follows the cap: a Tooltip
                   mounted later (the quota read arrives after this commit)
@@ -305,6 +322,9 @@ export function Agents() {
                 >
                   Create agent
                 </Button>
+                <Button variant="secondary" onClick={() => setIsFromOfferingOpen(true)}>
+                  Create from file
+                </Button>
               </EmptyStateActions>
             </EmptyStateFooter>
           </EmptyState>
@@ -353,6 +373,19 @@ export function Agents() {
             setIsCreateOpen(false);
             addNotification({ variant: 'success', title: `${a.name} created` });
             void refresh();
+          }}
+        />
+      )}
+      {isFromOfferingOpen && (
+        <CreateFromOfferingModal
+          onClose={() => setIsFromOfferingOpen(false)}
+          onCreated={(a) => {
+            setIsFromOfferingOpen(false);
+            addNotification({ variant: 'success', title: `${a.name} created` });
+            void refresh();
+            // #370 — the destination is the agent's setup page (#369),
+            // where the remaining gaps are closed and the first task runs.
+            navigate(`/agents/${a.id}/setup`);
           }}
         />
       )}

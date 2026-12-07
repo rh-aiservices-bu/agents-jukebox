@@ -17,6 +17,7 @@ import {
   DEFAULT_OFFERING_CACHE_MAX_BYTES,
   DEFAULT_OFFERING_FETCH_TIMEOUT_MS,
   DEFAULT_OFFERING_MAX_DOCUMENT_BYTES,
+  DEFAULT_SKILL_BOUNDS,
   MAX_OFFERING_CACHE_ENTRIES,
   MAX_OFFERING_CACHE_MAX_BYTES,
   MAX_OFFERING_MAX_DOCUMENT_BYTES,
@@ -210,7 +211,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   },
   ocbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-19@sha256:d1a1252212555700cc479afb2af45e4c1d20889d04fe54ae5332d49fdf49d890',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-21@sha256:31af1e6a14606c5dffffaa8f7c574815f0c7a9d23ddb97a4b2eb34d6cfca565c',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -638,6 +639,52 @@ export function loadOfferingsConfig(env: Record<string, string | undefined>): Of
     approvedRegistries = registries;
   }
 
+  // #368 — the owner's skill-delivery bounds (decision 2026-12-03). Each is a
+  // deploy setting; a value outside its sanity range fails boot, never a
+  // silent clamp (a bound is an error, never a truncation).
+  const skillMaxBytes = positiveIntEnv(
+    env,
+    'OFFERING_SKILL_MAX_BYTES',
+    DEFAULT_SKILL_BOUNDS.maxBytesPerSkill,
+  );
+  if (skillMaxBytes < 1024 || skillMaxBytes > 64 * 1024 * 1024) {
+    throw new Error('OFFERING_SKILL_MAX_BYTES value must be an integer between 1024 and 67108864');
+  }
+  const skillMaxFiles = positiveIntEnv(
+    env,
+    'OFFERING_SKILL_MAX_FILES',
+    DEFAULT_SKILL_BOUNDS.maxFilesPerSkill,
+  );
+  if (skillMaxFiles > 1000) {
+    throw new Error('OFFERING_SKILL_MAX_FILES value must be within 1-1000');
+  }
+  const skillMaxDepth = positiveIntEnv(
+    env,
+    'OFFERING_SKILL_MAX_DEPTH',
+    DEFAULT_SKILL_BOUNDS.maxDepthPerSkill,
+  );
+  if (skillMaxDepth > 32) {
+    throw new Error('OFFERING_SKILL_MAX_DEPTH value must be within 1-32');
+  }
+  const skillsMax = positiveIntEnv(
+    env,
+    'OFFERING_SKILLS_MAX',
+    DEFAULT_SKILL_BOUNDS.maxSkillsPerOffering,
+  );
+  if (skillsMax > 200) {
+    throw new Error('OFFERING_SKILLS_MAX value must be within 1-200');
+  }
+  const skillsMaxBytes = positiveIntEnv(
+    env,
+    'OFFERING_SKILLS_MAX_BYTES',
+    DEFAULT_SKILL_BOUNDS.maxBytesPerOffering,
+  );
+  if (skillsMaxBytes < 1024 || skillsMaxBytes > 256 * 1024 * 1024) {
+    throw new Error(
+      'OFFERING_SKILLS_MAX_BYTES value must be an integer between 1024 and 268435456',
+    );
+  }
+
   return {
     sources,
     discovery,
@@ -647,6 +694,13 @@ export function loadOfferingsConfig(env: Record<string, string | undefined>): Of
     maxDocumentBytes,
     cacheEntries,
     cacheMaxBytes,
+    skills: {
+      maxBytesPerSkill: skillMaxBytes,
+      maxFilesPerSkill: skillMaxFiles,
+      maxDepthPerSkill: skillMaxDepth,
+      maxSkillsPerOffering: skillsMax,
+      maxBytesPerOffering: skillsMaxBytes,
+    },
   };
 }
 

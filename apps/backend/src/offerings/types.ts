@@ -44,7 +44,27 @@ export interface OfferingsConfig {
   cacheEntries: number;
   /** Total retained document bytes across the cache (the byte bound). */
   cacheMaxBytes: number;
+  /** #368 — the owner's skill-delivery bounds (decision 2026-12-03):
+   *  per skill 5 MB / 200 files / path depth 8; per offering 20 skills /
+   *  25 MB. Every one is a deploy setting; over a bound is an error. */
+  skills: SkillBounds;
 }
+
+export interface SkillBounds {
+  maxBytesPerSkill: number;
+  maxFilesPerSkill: number;
+  maxDepthPerSkill: number;
+  maxSkillsPerOffering: number;
+  maxBytesPerOffering: number;
+}
+
+export const DEFAULT_SKILL_BOUNDS: SkillBounds = {
+  maxBytesPerSkill: 5 * 1024 * 1024,
+  maxFilesPerSkill: 200,
+  maxDepthPerSkill: 8,
+  maxSkillsPerOffering: 20,
+  maxBytesPerOffering: 25 * 1024 * 1024,
+};
 
 export const DEFAULT_OFFERING_FETCH_TIMEOUT_MS = 10_000;
 export const DEFAULT_OFFERING_MAX_DOCUMENT_BYTES = 256 * 1024;
@@ -74,6 +94,7 @@ export const DEFAULT_OFFERINGS_CONFIG: OfferingsConfig = {
   maxDocumentBytes: DEFAULT_OFFERING_MAX_DOCUMENT_BYTES,
   cacheEntries: DEFAULT_OFFERING_CACHE_ENTRIES,
   cacheMaxBytes: DEFAULT_OFFERING_CACHE_MAX_BYTES,
+  skills: DEFAULT_SKILL_BOUNDS,
 };
 
 export interface OfferingErrorOptions {

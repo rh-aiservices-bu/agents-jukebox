@@ -17,6 +17,7 @@ import {
   AGENT_PRINCIPAL_MAX_LENGTH,
   AGENT_SHARES_MAX,
   hasControlChar,
+  isConnectionCredentialName,
   isFullGroupPath,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
@@ -183,6 +184,19 @@ export function validateCredentialName(name: string): string | undefined {
     return NAME_REQUIRED;
   }
   if (name.length > NAME_MAX_LENGTH || !NAME_PATTERN.test(name)) {
+    return NAME_INVALID;
+  }
+  return undefined;
+}
+
+/** #369 r4 — the fixed name of a setup-page credential is a DECLARED
+ *  connection id: it follows the offering schema's id pattern, which may end
+ *  in `-` (the backend still requires the id to be declared). */
+export function validateConnectionCredentialName(name: string): string | undefined {
+  if (name === '') {
+    return NAME_REQUIRED;
+  }
+  if (!isConnectionCredentialName(name)) {
     return NAME_INVALID;
   }
   return undefined;

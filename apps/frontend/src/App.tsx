@@ -44,8 +44,8 @@ import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclam
 import MoonIcon from '@patternfly/react-icons/dist/esm/icons/moon-icon';
 import SunIcon from '@patternfly/react-icons/dist/esm/icons/sun-icon';
 import UserIcon from '@patternfly/react-icons/dist/esm/icons/user-icon';
-import type { ComponentType, ReactNode } from 'react';
-import { useState } from 'react';
+import type { ComponentType, ReactElement, ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, Navigate, Outlet, Route, Routes, useLocation } from 'react-router';
 import { AlertToastGroup } from './components/AlertToastGroup';
 import { AppBrand, BrandMasthead } from './components/AppBrand';
@@ -54,12 +54,23 @@ import { ProtectedRoute } from './components/ProtectedRoute';
 import { useAuth } from './contexts/AuthContext';
 import { useConnection } from './contexts/ConnectionContext';
 import { useNotifications } from './contexts/NotificationContext';
+import { clearLoginReturn, readLoginReturn } from './lib/loginReturn';
 import { type Theme, ThemeContext, useTheme } from './lib/theme';
 import { AccessDenied } from './pages/AccessDenied';
 import { AgentPage } from './pages/AgentPage';
+import { AgentSetup } from './pages/AgentSetup';
 import { Login } from './pages/Login';
 import { NotFound } from './pages/NotFound';
 import { DEFAULT_ROUTE, LOGIN_ROUTE, routes } from './routes';
+
+/** #369 — the OAuth callback lands on `/`; restore the page a link pointed
+ *  at before the login round trip. Read once (StrictMode re-renders see the
+ *  same value) and cleared after the navigation. */
+function RootRedirect(): ReactElement {
+  const [target] = useState<string | undefined>(() => readLoginReturn());
+  useEffect(() => clearLoginReturn(), []);
+  return <Navigate to={target ?? DEFAULT_ROUTE} replace />;
+}
 
 function StatusPage({
   titleText,
@@ -101,6 +112,14 @@ function Shell({ theme, onThemeChange }: { theme: Theme; onThemeChange: (theme: 
   const { unreadCount } = useNotifications();
   const { user, isAdmin, hasRole, logout } = useAuth();
   const location = useLocation();
+
+  // #369 — the remembered post-login path is used by the `/` route only; once
+  // an authenticated page renders elsewhere it is stale.
+  useEffect(() => {
+    if (location.pathname !== '/') {
+      clearLoginReturn();
+    }
+  }, [location.pathname]);
 
   const toolbar = (
     <Toolbar isFullHeight isStatic>
@@ -287,7 +306,7 @@ export function App() {
             </ProtectedRoute>
           }
         >
-          <Route path="/" element={<Navigate to={DEFAULT_ROUTE} replace />} />
+          <Route path="/" element={<RootRedirect />} />
           {routes.map((route) => (
             <Route
               key={route.path}
@@ -302,6 +321,7 @@ export function App() {
             />
           ))}
           <Route path="/agents/:id" element={<AgentPage />} />
+          <Route path="/agents/:id/setup" element={<AgentSetup />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

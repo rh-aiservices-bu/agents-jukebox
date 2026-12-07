@@ -37,11 +37,14 @@ import {
 import type { SessionRow } from '../../db/stores/session-store.js';
 import type {
   ChannelKeyStore,
+  DeliveredFirstTask,
+  FirstTaskStore,
   SessionApiStores,
   SessionEventStore,
   SessionOutboxStore,
   SessionPermissionStore,
   SessionStore,
+  SkillInstallStore,
 } from '../../sessions/index.js';
 import { deferred } from './deferred.js';
 
@@ -61,6 +64,10 @@ export interface MemorySessions {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
+  skillInstalls: SkillInstallStore;
+  /** #369 — a functional in-memory delivery: the task becomes a session with
+   *  one user message and the two commands, once. */
+  firstTasks: FirstTaskStore;
   api: SessionApiStores;
   permissions: MemoryPermissionStore;
   rows: Map<string, SessionRow>;
@@ -507,11 +514,80 @@ export function createMemorySessions(opts?: {
     },
   };
 
+  const skillInstalls = {
+    async listConfirmed() {
+      return new Map<string, string>();
+    },
+    async record() {},
+  };
+
+  const firstTaskRows = new Map<string, { text: string; createdBy: string }>();
+  const firstTasks: FirstTaskStore = {
+    async record(agentId, text, createdBy) {
+      if (!firstTaskRows.has(agentId)) firstTaskRows.set(agentId, { text, createdBy });
+    },
+    async deliver(agentId, input) {
+      const task = firstTaskRows.get(agentId);
+      if (task === undefined) return undefined;
+      // The delivered marker: the next confirmation writes nothing.
+      firstTaskRows.delete(agentId);
+      const sessionId = randomUUID();
+      const at = new Date(now()).toISOString();
+      const draft: SessionEventDraft = {
+        sessionId,
+        hostEventId: `console:${randomUUID()}`,
+        type: 'message',
+        at,
+        payload: {
+          role: 'user',
+          text: task.text,
+          final: true,
+          author: { sub: task.createdBy, name: task.createdBy },
+        },
+      };
+      insertRow({ id: sessionId, agentId, title: input.title, createdBy: task.createdBy });
+      const appended = await append(draft);
+      const sessionNew = buildOutbox(
+        {
+          agentId,
+          sessionId,
+          kind: 'session_new',
+          payload: { kind: 'session_new', sessionId },
+          createdBy: task.createdBy,
+        },
+        randomUUID(),
+        0,
+      );
+      const prompt = buildOutbox(
+        {
+          agentId,
+          sessionId,
+          kind: 'prompt',
+          payload: { kind: 'prompt', sessionId, text: task.text },
+          createdBy: task.createdBy,
+        },
+        randomUUID(),
+        0,
+      );
+      outbox.push(sessionNew, prompt);
+      const delivered: DeliveredFirstTask = {
+        event: { ...draft, seq: appended.seq } as SessionEvent,
+        commands: [
+          { id: sessionNew.id, payload: sessionNew.payload },
+          { id: prompt.id, payload: prompt.payload },
+        ],
+      };
+      return delivered;
+    },
+  };
+
   return {
     keyStore,
     sessionStore,
     eventStore,
     outboxStore,
+    skillInstalls,
+    firstTasks,
     api,
     permissions,
     rows,
@@ -551,6 +627,8 @@ export function channelStubs(): {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
+  skillInstalls: SkillInstallStore;
+  firstTasks: FirstTaskStore;
 } {
   return {
     keyStore: {
@@ -595,6 +673,18 @@ export function channelStubs(): {
       },
       async markDelivered() {
         return false;
+      },
+    },
+    skillInstalls: {
+      async listConfirmed() {
+        return new Map<string, string>();
+      },
+      async record() {},
+    },
+    firstTasks: {
+      async record() {},
+      async deliver() {
+        return undefined;
       },
     },
   };

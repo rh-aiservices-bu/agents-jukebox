@@ -236,3 +236,13 @@ guarded writes emit nothing (the #372 amendment stands for everything else).
 line, like `session.permission`; the route↔event coverage bijection is
 unchanged. Names, ids, codes and outcomes only (invariant 3); no conversation
 content (invariant 9).
+
+## Amendment (2026-12-06, M33)
+
+No new audited route. The offering surface's rows are unchanged
+(`agent.provision` on create; `credential.create`/`.delete` when the setup
+page saves or removes a credential). Skill installation and first-task
+delivery write **no audit line**: they are channel traffic and session
+events, and ADR-017 § 6–§ 7 keeps their content out of every log and
+row outside the session tables (invariant 9). The coverage test's totals
+do not move.

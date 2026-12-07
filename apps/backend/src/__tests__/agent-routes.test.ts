@@ -10583,3 +10583,239 @@ describe('idle stop (#374)', () => {
     }
   });
 });
+
+describe('manual start setup gate (#369)', () => {
+  // #369 r2 — a manual start of an offering agent whose required connection
+  // has no credential is refused with the typed 409 and the missing entries
+  // (names/kinds only), before the runtime is touched.
+  it('manual start refuses an incomplete offering setup with 409 setup_incomplete', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      connections: [
+        {
+          id: 'gitlab',
+          kind: 'tool',
+          source: 'user',
+          required: true,
+          description: 'GitLab token',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      const body = res.json() as {
+        error: { code: string; message: string };
+        missing: unknown[];
+      };
+      expect(body.error.code).toBe('setup_incomplete');
+      expect(body.missing).toEqual([{ kind: 'connection', name: 'gitlab' }]);
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #369 r2 — a recoverable typed start failure is exactly what a retry
+  // fixes, so it never blocks the manual start.
+  it('manual start is allowed when the only setup entry is a typed start error', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    await store.setOfferingStartError(agentA.id, 'agent_runtime_failed');
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ startStatus: 'running' }),
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #368 r2 — a pending skill delivery keeps its typed error through a
+  // manual Start, and the start does not report the agent as running; only
+  // the channel's confirmation clears it.
+  it('manual start reports starting for an unconfirmed skill with no error row', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      skillRevisions: [
+        {
+          id: 'demo',
+          version: '1.0.0',
+          repository: 'https://github.com/example-org/skills',
+          revision: 'b'.repeat(40),
+          directory: 'skills/demo',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ startStatus: 'running' }),
+        skillInstalls: { listConfirmed: async () => new Map() },
+      },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('starting');
+    await app.close();
+  });
+
+  it('manual start reports running once the generation is confirmed', async () => {
+    const store = createMemoryAgentStore();
+    const revision = 'b'.repeat(40);
+    const offering = {
+      skillRevisions: [
+        {
+          id: 'demo',
+          version: '1.0.0',
+          repository: 'https://github.com/example-org/skills',
+          revision,
+          directory: 'skills/demo',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ startStatus: 'running' }),
+        skillInstalls: { listConfirmed: async () => new Map([['demo', revision]]) },
+      },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('running');
+    await app.close();
+  });
+
+  it('a typed skill failure written during the start survives and keeps starting', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      skillRevisions: [
+        {
+          id: 'demo',
+          version: '1.0.0',
+          repository: 'https://github.com/example-org/skills',
+          revision: 'b'.repeat(40),
+          directory: 'skills/demo',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    // #372 — the route writes the durable intent; the concurrent failure is
+    // what the channel writes after the intent read.
+    const runtime = createFakeAgentRuntime({ startStatus: 'running' });
+    runtime.requestStart = async () => {
+      await store.setOfferingStartError(agentA.id, 'skill_install_failed');
+      return 'running';
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        skillInstalls: { listConfirmed: async () => new Map([['demo', 'b'.repeat(40)]]) },
+      },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('starting');
+    const after = await store.getAgentWithShares(agentA.id);
+    expect(after?.agent.offeringStartError).toBe('skill_install_failed');
+    await app.close();
+  });
+
+  it('manual start keeps a pending skill error and reports starting', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      skillRevisions: [
+        {
+          id: 'demo',
+          version: '1.0.0',
+          repository: 'https://github.com/example-org/skills',
+          revision: 'b'.repeat(40),
+          directory: 'skills/demo',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    await store.setOfferingStartError(agentA.id, 'skill_install_failed');
+    const runtime = createFakeAgentRuntime({ startStatus: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe('starting');
+    const after = await store.getAgentWithShares(agentA.id);
+    expect(after?.agent.offeringStartError).toBe('skill_install_failed');
+    await app.close();
+  });
+
+  it('recreate on a row deleted out of band -> 404 agent_not_found', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const volumes = createFakeAgentVolumes();
+    // #372 — the recreate route commits the intent; a vanished row is the
+    // runtime's undefined answer.
+    const runtime = createFakeAgentRuntime({ requestRecreateUndefined: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
+    expect(res.statusCode).toBe(404);
+    expectErrorBody(res.json(), 'agent_not_found');
+    await app.close();
+  });
+});

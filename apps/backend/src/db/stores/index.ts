@@ -52,6 +52,7 @@ export {
   type AgentWithShares,
   bumpAgentGeneration,
   type CreateAgentInput,
+  clearAgentOfferingStartErrorUnlessSkillGated,
   countAgentsByOwner,
   countAllAgents,
   countVisibleAgents,
@@ -93,6 +94,12 @@ export {
   listChannelProviderNames,
   upsertChannelKey,
 } from './channel-key-store.js';
+export {
+  type CommittedFirstTask,
+  type DeliverFirstTaskInput,
+  deliverFirstTask,
+  recordFirstTask,
+} from './first-task-store.js';
 export {
   type GlobalNetworkPolicyRow,
   getGlobalNetworkPolicy,
@@ -233,6 +240,11 @@ export {
   SharedProviderMissingError,
   SharedRegistryConflictError,
 } from './shared-registry-store.js';
+export {
+  type AgentSkillInstallInput,
+  listAgentSkillInstalls,
+  recordAgentSkillInstall,
+} from './skill-install-store.js';
 export {
   consumeTermTicket,
   deleteExpiredTermTickets,

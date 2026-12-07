@@ -210,3 +210,22 @@ time; later edits apply only to the next create/recreate. The shared
 8-attempt budget names `session_channel_unavailable` at its bound; there is
 no readiness poll inside the step (the loop's observation is the readiness
 signal), and the create/start/recreate paths never exec the host.
+
+## Amendment (2026-12-06, M33 — the command set and the skill gate)
+
+The command set is the typed `SessionCommand` union — `prompt`,
+`session_new`, `session_load`, `cancel` and `permission_decision`
+(`packages/shared/src/sessions.ts`); anything else is refused by name.
+With offering skills present, `canExecute` is false from hello until every
+recorded skill confirms for the current generation, so `prompt` and
+`session_new` queue in the outbox (202, undelivered) and flush only after
+confirmation; `cancel`/`permission_decision` are accepted and act on the
+current session. Install
+traffic — `install_skills`, its chunk frames and the `skill_installed`
+ACKs (`<uuid>:<sequence>`) — is channel-internal: it never enters the
+session outbox, never becomes an event and never reaches a sandbox log.
+Channel protocol version 2 adds the install frames; a v1 host is refused
+at hello with `skill_install_unsupported` for a skills agent and still
+accepted for a no-skill agent. The first task is delivered as an ordinary
+`prompt` after the same confirmation (ADR-017 § 7), never as a new
+command.

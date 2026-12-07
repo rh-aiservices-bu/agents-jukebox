@@ -101,7 +101,7 @@ async function runningQuiet(pool: Pool, agentId: string): Promise<void> {
 
 /** #374 fix r9 — the transport the accept decides on: a live channel that
  *  records every frame, so a test can prove what was (not) flushed. */
-type ChannelSlice = Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
+type ChannelSlice = Pick<ChannelRegistry, 'has' | 'send' | 'canExecute' | 'requestDrain'>;
 
 function recordingChannels(): ChannelSlice & {
   sent: Array<{ agentId: string; frame: SessionFrame }>;
@@ -112,6 +112,7 @@ function recordingChannels(): ChannelSlice & {
   return {
     sent,
     drained,
+    canExecute: () => true,
     has: () => true,
     send: (agentId, frame) => {
       sent.push({ agentId, frame });
@@ -129,7 +130,12 @@ function recordingChannels(): ChannelSlice & {
  *  DB-free apps) — the accept's decision is what is under test. */
 function createService(
   pool: Pool,
-  channels: ChannelSlice = { has: () => false, send: () => false, requestDrain: () => false },
+  channels: ChannelSlice = {
+    has: () => false,
+    send: () => false,
+    canExecute: () => false,
+    requestDrain: () => false,
+  },
 ): SessionService {
   const runtime = bindAgentRuntimeStore(pool);
   return createSessionService({

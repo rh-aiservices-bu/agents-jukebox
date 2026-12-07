@@ -42,6 +42,7 @@ import { parseListLimit } from '../agents/validation.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
 import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
 import type { SessionBus } from './bus.js';
+import type { FirstTaskStore } from './channel.js';
 import {
   createPermissionDecision,
   PERMISSION_REQUEST_ID_MAX_LENGTH,
@@ -58,6 +59,7 @@ import {
   parseSessionMessageBody,
   SESSION_NOT_FOUND,
   type SessionApiStores,
+  type SessionService,
   toSessionSummary,
 } from './service.js';
 import type { SessionStreams } from './stream.js';
@@ -79,11 +81,15 @@ export interface SessionRouteDeps {
   wakeTimeoutMs: number;
   api: SessionApiStores;
   bus: SessionBus;
-  /** #374 (fix r10) — `requestDrain` is the accept's post-wake outbox walk. */
-  channels: Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute' | 'requestDrain'>;
   streams: SessionStreams;
   /** #356 — the permission state row's bound store (decision route). */
   permissions: SessionPermissionStore;
+  /** #369 r6 — the readiness-recovery delivery attempt (live executable
+   *  channel only). Absent = no attempt (test apps). */
+  firstTasks?: FirstTaskStore;
+  isSetupReady?: (agentId: string) => Promise<boolean>;
+  firstTaskAgent?: (agentId: string) => Promise<{ id: string; name: string } | undefined>;
 }
 
 const session500 = routeErrorHandlerFor('session', INVALID_BODY);
@@ -104,7 +110,10 @@ function sessionRouteErrorHandler(
   session500(err, req, reply);
 }
 
-export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDeps): void {
+export function registerSessionRoutes(
+  app: FastifyInstance,
+  deps: SessionRouteDeps,
+): SessionService {
   const service = createSessionService({
     stores: deps.api,
     bus: deps.bus,
@@ -115,6 +124,9 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     ...(deps.checkWakeCap === undefined ? {} : { checkWakeCap: deps.checkWakeCap }),
     wakeTimeoutMs: deps.wakeTimeoutMs,
     log: app.log,
+    ...(deps.firstTasks === undefined ? {} : { firstTasks: deps.firstTasks }),
+    ...(deps.isSetupReady === undefined ? {} : { isSetupReady: deps.isSetupReady }),
+    ...(deps.firstTaskAgent === undefined ? {} : { firstTaskAgent: deps.firstTaskAgent }),
   });
   const permissions = createPermissionDecision({
     stores: deps.permissions,
@@ -506,4 +518,8 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
   app.addHook('preClose', () => {
     deps.streams.closeAll('shutdown');
   });
+  // #369 r6 — the start route and the credential auto-start retry delivery
+  // through the same service instance when the setup becomes ready while a
+  // host is connected.
+  return service;
 }

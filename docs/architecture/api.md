@@ -274,7 +274,10 @@ storage `ResourceQuota` is full; the agent row is rolled back — #139);
 
 Who: any session or a delegated bearer client (the route is on the bearer
 allow-list; the owner is the token's `sub`). Creates an agent from a
-Record Store v0.2 offering — the document is the base form:
+Record Store v0.2 offering — the document is the base form. A client's
+integration guide — both request forms, the idempotency key, the setup
+status, the delegated token exchange and the reference client — is
+[`provisioning-guide.md`](provisioning-guide.md).
 
 ```json
 {
@@ -293,8 +296,32 @@ Record Store v0.2 offering — the document is the base form:
 blueprint's alias, never both) maps the offering's input
 properties to values and is validated against the declared schema with
 defaults applied.
-`firstTask` is accepted for later delivery and is not persisted with the
-body (M33).
+`firstTask` is stored once in `first_tasks` (migration `031`) and delivered
+after the agent's skills are confirmed AND its full setup status reports no
+missing entry (#369 r2): one transaction creates the session (title = the
+agent name), appends the owner's user `message` event, enqueues the
+`session_new` and `prompt` commands and sets the delivered marker, so a
+reconnect never delivers it twice. The attempt sites are the channel's
+welcome/confirmation path once that socket is executable, and a readiness
+retry (`tryDeliverFirstTask`) when the setup becomes ready while a live,
+executable host is connected (the credential-save auto-start after a start,
+and a successful manual start). A committed retry dispatches its two commands
+(`session_new`, then `prompt`) on that live channel through the same flush
+path every other command uses — the rows stay undelivered until the host's
+`command_ack`, and a second trigger has no delivery to dispatch. Every
+attempt re-checks the registry: with no connected executable channel nothing
+is written, so a start that never becomes ready (or a cap refusal) leaves the
+task undelivered and writes no marker. The delivered row records its originating `session_id` (migration
+`033`): the retention sweep and the owner's immediate session delete clear
+the archived text only for THAT session's content, never for another session
+of the same agent, and both paths take the session row before `first_tasks`
+so a concurrent erasure cannot deadlock. The
+text is conversation content — never in the agents row, a log or an audit
+line (invariant 9). The session content retention (#362) and the owner's
+session delete clear the archived text in the same transaction and only for
+the originating session (`first_tasks.session_id`): the row and its delivered
+marker stay, `content_deleted` records the wipe, and migration `032` makes
+the non-empty CHECK conditional on that flag.
 
 Idempotency is per owner: the request hash covers the offering form, name,
 inputs and first task, never the key. The insert-or-conflict IS the claim:
@@ -403,7 +430,14 @@ Who: owner, admin or shared — the same matrix as `GET /api/agents/:id`;
 a stranger gets the same 404.
 
 Success: 200 `{ ready: boolean, missing: [...] }` (`AgentSetupResponse`).
-`ready` is true when no required connection is missing. An organization
+`ready` is true when no required connection is missing AND every recorded
+offering skill has an `agent_skill_installs` confirmation for the current
+generation (#368). A missing confirmation (or a `skill_install_failed` /
+`skill_install_unsupported` value, which adds a `kind: 'start'` entry) keeps
+`ready: false`; a manual `POST …/start` answers `starting`, never `running`,
+and only the channel's confirmation clears the typed error. A same-key
+provision retry uses the same guarded clear: it never removes a typed skill
+failure and keeps answering not-ready until the confirmation row exists. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
 shared provider that is attached to the agent (a missing registration is
 `kind: 'shared-provider'`); a user connection is satisfied when a relayed
@@ -413,6 +447,22 @@ convention). Names, ids and refs only — never a credential value.
 
 Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
 answers `{ ready: true, missing: [] }`.
+
+The SPA's `/agents/:id/setup` page (#369) reads this route plus the agent
+detail's connection declarations and lists EVERY required connection by
+state (#369 r8): a satisfied one (a user connection with no missing entry, or
+an organization binding with no `shared-provider`/`binding` entry) renders
+read-only "Ready" with its name and kind; a missing user connection opens the
+shared credential form with the connection id as its prefilled read-only name
+and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
+`hosts`, `value` — the value never echoes); an unattached or unregistered
+organization binding shows its provider/binding copy with no form. Other
+missing kinds (a provider attach failure, a host write, a network opening, a
+typed start error) stay a separate issue list. When `ready`, "Start and
+open chat" posts the start route (a 409 shows the route's own cap copy) and
+navigates to the agent page, whose Chat tab is the default for a declared
+harness; "Finish later" leaves the agent stopped and returns to the agent
+page. An unauthenticated visit goes through login and returns to the page.
 
 ### `GET /api/agents/:id`
 
@@ -1316,6 +1366,15 @@ column is not an activity signal: a rename moves it too (#224).
 
 Errors: 401; 403 `origin_mismatch`; 404 `agent_not_found` (unknown
 agent, stranger, or the row vanished at the intent write); 409
+`setup_incomplete` (#369 r2 — an offering agent whose setup status still
+reports a blocking missing entry (a required connection/credential, an
+unresolved or unattached shared provider, a failed host write or attach).
+The body is the unified `{ error }` shape plus `missing: [{ kind, name,
+... }]` — names, ids and codes only, never a value. A recoverable typed
+`start` entry does not block the retry (a start is how it is retried), a
+recorded `network-opening` never blocks, and the provisioning/credential
+auto-start paths call the runtime directly so their semantics are
+unchanged); 409
 `running_limit_reached` (#94/#372 — the agent OWNER's durable running count
 (`running`/`starting`, or an observed `running`/`starting` sandbox whose
 display is `error` — [§ Status projection](#status-projection-80-372)) has
@@ -1552,7 +1611,12 @@ Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
 — authorization precedes validation.
 
 Request JSON: `{ name, envVar, hosts[], value }`
-(`CreateCredentialRequest`). `envVar` must match
+(`CreateCredentialRequest`). `name` follows
+`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` — except #369 r4: a name equal to one of
+the agent offering's DECLARED connection ids follows the schema's id pattern
+(`^[a-z][a-z0-9-]{0,62}$`, which may end in `-`), so the setup page's
+fixed-name form can save it; an undeclared connection-shaped name keeps the
+regular rules. `envVar` must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars) and must not be reserved: exact
 `HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, and every derived inference
 key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …) are rejected. The five

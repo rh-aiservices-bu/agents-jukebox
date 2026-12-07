@@ -15,6 +15,7 @@ import type {
   AgentListResponse,
   AgentPresence,
   AgentRole,
+  AgentSetupResponse,
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
@@ -69,6 +70,7 @@ import {
   RATE_LIMIT_BODY,
   routeErrorHandlerFor,
   SANDBOX_NAME_CONFLICT,
+  SETUP_INCOMPLETE,
   SHARED_PROVIDER_NOT_REGISTERED,
   SHARED_REGISTRY_UNAVAILABLE,
   SHARED_VOLUME_NOT_REGISTERED,
@@ -76,6 +78,7 @@ import {
   STORAGE_QUOTA_EXCEEDED,
 } from './access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
+import { blockingSetupEntries } from './agent-setup.js';
 import { registerApprovedRuleRoutes } from './approved-rules-routes.js';
 import {
   canFundCredentialTeardown,
@@ -146,6 +149,20 @@ export interface AgentRouteDeps {
   // an agent deletion re-decide the agent's attached terminals. Absent =
   // no live revocation (the connect-time re-check still runs).
   revocation?: TermRevocation;
+  // #368 r3 — the recorded offering-skill confirmations for a generation.
+  // Absent = an agent with recorded skills never reports `running` after a
+  // start (fail closed); production always wires it (index.ts).
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
+  /** #369 r2 — the full setup inspection (the same `GET /setup` computation).
+   *  Present = a manual start refuses a blocking missing entry; absent = the
+   *  pre-#369 behaviour (DB-free test apps). */
+  inspectSetup?: (agent: Agent) => Promise<AgentSetupResponse>;
+  /** #369 r6 — after a successful manual start, retry the first-task
+   *  delivery when the setup is ready and a live executable host is
+   *  connected (the callee writes nothing otherwise). */
+  onStarted?: (agent: Agent) => Promise<void>;
   // #90 — optional like the rest of the block; present = `POST /api/agents`
   // refuses a harness the admin disabled (invariant 8's server-side half).
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
@@ -270,6 +287,8 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_env_invalid: AGENT_ENV_INVALID,
   credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
   credential_env_var_conflict: CREDENTIAL_ENV_VAR_CONFLICT,
+  skill_install_failed: AGENT_RUNTIME_FAILED,
+  skill_install_unsupported: AGENT_RUNTIME_FAILED,
   // #373 — the supervision bound's code; no route path throws it today (the
   // projection answers `error`), the map stays exhaustive.
   session_channel_unavailable: agentError(
@@ -483,7 +502,20 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     credentials,
     presencePollMs,
     sessionChannel,
+    skillInstalls,
+    inspectSetup,
+    onStarted,
   } = deps;
+  /** #368 r3 — true while any recorded offering skill lacks a confirmation
+   *  row for the agent's current generation. A missing seam fails closed. */
+  async function skillsPending(agent: Agent): Promise<boolean> {
+    const revisions = agent.offering?.skillRevisions ?? [];
+    if (revisions.length === 0) return false;
+    if (skillInstalls === undefined) return true;
+    const confirmed = await skillInstalls.listConfirmed(agent.id, agent.generation);
+    return revisions.some((revision) => confirmed.get(revision.id) !== revision.revision);
+  }
+
   // #179 — one resolution for both locked routes (DELETE, config PUT);
   // the runtime resolves the same default in production (index.ts).
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
@@ -1718,6 +1750,23 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
       }
+      // #369 r2 — a manual start of an offering agent whose setup is
+      // incomplete is refused before the cap, the PVC heal or the runtime:
+      // the harness cannot run without its credentials. The missing entries
+      // are names/kinds only (never a value); a recoverable typed start error
+      // does not block the retry (a start is how it is retried), and the
+      // provisioning/auto-start paths call the runtime directly, so their
+      // semantics are unchanged.
+      if (inspectSetup !== undefined) {
+        const blocking = blockingSetupEntries(await inspectSetup(lookup.agent));
+        if (blocking.length > 0) {
+          req.log.info(
+            { agentId: lookup.agent.id, missing: blocking.length },
+            'agent start: setup incomplete',
+          );
+          return reply.code(409).send({ ...SETUP_INCOMPLETE, missing: blocking });
+        }
+      }
       // #94/#372 — the max-running cap, checked against the AGENT OWNER's
       // durable projection before the intent write (the route never calls
       // the gateway). `checkRunningCap` throws on a failed read (→ 500 via
@@ -1758,12 +1807,11 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       if (status === undefined) {
         return reply.code(404).send(AGENT_NOT_FOUND);
       }
-      // #367 r2 — an accepted start clears the offering auto-start's recorded
-      // failure, so the setup read no longer reports it. #372 — the reconciler
-      // owns the actual start; a failure now surfaces as the agent's projected
-      // `error`/`errorCode` instead of a `start` setup entry.
+      // #368 r3 — confirmation-only clear, one conditional UPDATE: it never
+      // removes a typed skill failure, including one written concurrently
+      // with this start. Only the channel's confirmation clears those.
       if (lookup.agent.offering !== undefined) {
-        await store.setOfferingStartError(lookup.agent.id, null).catch((err) => {
+        await store.clearOfferingStartError(lookup.agent.id).catch((err) => {
           req.log.warn({ agentId: lookup.agent.id, err }, 'agent start: start-error clear failed');
         });
       }
@@ -1781,7 +1829,20 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           );
           return undefined;
         })) ?? lookup;
+      // Until the `agent_skill_installs` row exists for the current
+      // generation a start answers `starting`, never `running`; the same
+      // holds while a typed skill failure is recorded.
+      const pendingSkills = await skillsPending(detail.agent);
+      const skillFailure =
+        detail.agent.offeringStartError === 'skill_install_failed' ||
+        detail.agent.offeringStartError === 'skill_install_unsupported';
+      const reportedStatus =
+        (pendingSkills || skillFailure) && status === 'running' ? 'starting' : status;
       auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
+      // #369 r6 — readiness may have become true while a host is connected;
+      // the callee requires a live executable channel and never fails the
+      // start.
+      await onStarted?.(detail.agent);
       return reply
         .code(200)
         .send(
@@ -1789,7 +1850,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             detail.agent,
             lookup.role,
             detail.shares,
-            status,
+            reportedStatus,
             await lifecycleExtrasOf(runtime, req.params.id),
           ),
         );

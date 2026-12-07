@@ -391,25 +391,115 @@ holder-loss cases), `packages/shared/src/offerings.ts`
    and binding refs — never a value.
    Evidence: `shared-registry-store.test.ts`, `provision-routes.test.ts`.
 
-### 6. Out of scope — M33 (25.8, #371)
+### 6. Skill delivery through the session channel (#368, 25.6)
 
-Skill delivery through the session channel, the first task and the setup
-page are **not** decided here. Skill revisions are recorded in the release
-columns but no skill is delivered in M25; the session layer (M22–M24) is
-where delivery will ride. ADR-017 gains those decisions with 25.8 (#371)
-in M33, in this same record and with their code. M25's gate stops at "the
-agent starts"; the first task is M33's.
+The M25 release columns record skill revisions; M33 makes them real. The
+delivery rides the session channel (ADR-016), never the sandbox create
+spec — invariant 6 keeps secrets and caller mounts out of specs, and a
+skill tree is content, not wiring.
 
-### 7. Evidence and gate
+1. **Expose, don't push.** The offering lists `skills`
+   (`{id, revision, source}`); the console fetches each once and installs
+   it over the agent's authenticated channel before the agent may execute
+   a prompt. The host is the only writer: the console sends a manifest
+   and bounded chunks; the host installer materialises the tree under the
+   agent home.
+2. **One pinned tarball per skill.** The transport is a single
+   `codeload.github.com/<owner>/<repo>/tar.gz/<40-hex commit>` request per
+   skill (owner decision, 2026-12-06, over trees + per-file raw GETs: one
+   request, one cap, one integrity point). The tarball is gunzipped with
+   `node:zlib` and parsed by the console's own ustar/PAX reader
+   (`offerings/tar.ts`; no new dependency) — regular files only, links
+   and unknown entry types refused, unsafe paths refused, path traversal
+   and empty names refused, and every cap enforced while scanning.
+3. **Bounded and validated.** Defaults 5 MB total, 200 files, depth 8;
+   the console sends its effective `limits` in the first `install_skills`
+   frame and the host enforces them under a compiled ceiling (64 MB,
+   1000 files, depth 32) — a deployment may raise the caps up to the
+   ceiling, never above. A missing root `SKILL.md`, a lying stream (bytes
+   beyond the declared size) and an over-cap tree are typed refusals
+   (`skill_path_invalid`, `skill_too_large`, `limit_exceeded`).
+4. **The protocol gate.** `SESSION_PROTOCOL_VERSION` is 2. The handshake
+   runs `install_skills` → chunked `install_chunk` frames (each ≤ the
+   256 KiB frame cap) → a `skill_installed` ACK per skill (the real ACK id
+   is `<install uuid>:<sequence>`; it never enters the outbox). The
+   console's registry is **not executable** from hello until every
+   recorded skill confirms for the current generation; prompts and
+   `session_new` arriving earlier queue in the outbox (202, undelivered)
+   and flush only after confirmation. The ACKs have their own bounded
+   budget (the count of chunks sent per connection, capped at 2× the
+   burst), so a 300-file skill at the production 100/s frame rate is not
+   rate-limited while a non-ACK flood still closes 4412. A v1 host is
+   refused at hello with `skill_install_unsupported` while still accepted
+   for no-skill agents.
+5. **The host installer owns the store.** Its root is anchored under the
+   agent home (realpath-resolved; an escaping root is refused); the
+   version store is `.jukebox/<id>/<40-hex revision>` and the discovery
+   path `skillDir/<id>` is a symlink into it. Only a real directory whose
+   name equals its marker's revision and whose marker names the same
+   skill is replaced or removed; every level is `lstat`ed and never
+   written or chmod-ed through a link; a revision change stages and swaps
+   the discovery link in one `rename(2)`. Installed skills are read-only
+   (directories 0444/0555, files 0444); the agent's `openCode`/`skills`
+   adapter sees `<home>/.../skills/<id>`.
+6. **The failure is typed and only confirmation clears it.** A rejected
+   fetch, an unsupported host, a refused archive or a failed install
+   records `skill_install_failed` / `skill_install_unsupported` with the
+   skill id; the agent is not reported running, the error survives a
+   manual Start and a provisioning retry (one conditional UPDATE, never
+   an unconditional clear), and only a channel confirmation for the
+   generation clears it. Setup reports the pending state as
+   `{kind: 'start', code: 'skill_install_pending'}` with
+   `ready: false`. Invariant 9: skill content never enters a log, an
+   audit line or a database row — ids, sizes and event types do.
 
-The code and tests cited above are the M25 evidence. The live rows (a
-delegated call lists its user's agents; provisioning records the release
-and pins the pod image; an unsupported offering is refused with named
-rules; a recreate after a catalog change keeps the digest; an old-way
-agent still works, plus the bearer negatives) run on `aj-dev` from
+### 7. The first task and the setup page (#369, 25.6)
+
+1. **Stored, then delivered once.** `first_tasks` (migration `031`,
+   one row per agent, `text`/`created_by`/`delivered_at`) records the
+   request's `firstTask` at provisioning. After the skill confirmation,
+   one transaction creates the session (title from the offering/agent),
+   appends the user message event attributed to `created_by`, enqueues
+   `session_new` + the `prompt` outbox row and sets `delivered_at`; a
+   reconnect or a second confirmation cannot deliver it twice (the
+   undelivered row is the guard), and a failed transaction leaves it for
+   the next confirmation. The text lives only in `first_tasks` and the
+   session events (invariant 9).
+2. **The setup page is the way each gap is closed.** `GET
+   /api/agents/:id/setup` drives a page that lists every missing kind
+   (the fixed list of § 4.8 plus `skill_install_pending`), renders the
+   credential form for each missing connection with the credential name
+   fixed to the connection id (read-only), and offers "Start and open
+   chat" (a cap refusal is a clear 409 message) or "Finish later" (the
+   agent stays stopped). An unauthenticated visit runs the login flow and
+   returns. Saving the last required credential keeps the existing
+   auto-start hook as the one path that starts the agent.
+3. **Create from file.** A caller can create from a local offering
+   document (JSON or YAML; the console parses YAML, so the browser sends
+   the raw text): the modal shows a client-side summary (JSON only — no
+   YAML parser in the browser, owner decision 2026-12-06), generates the
+   idempotency key in the client and reuses it on retry, and renders the
+   422 rule names. The reference client (`scripts/offering-client/`)
+   does the same from a terminal, prints the key for retry and never the
+   token, and supports `--status`. The guide is
+   [`docs/architecture/provisioning-guide.md`](../provisioning-guide.md).
+
+### 8. Evidence and gate
+
+The code and tests cited above are the M25 and M33 evidence. The M25 live
+rows (a delegated call lists its user's agents; provisioning records the
+release and pins the pod image; an unsupported offering is refused with
+named rules; a recreate after a catalog change keeps the digest; an
+old-way agent still works, plus the bearer negatives) run on `aj-dev` from
 [`docs/development/m25-gate.md`](../../development/m25-gate.md) and are
-recorded on issue #417. Any row not run is `DEFERRED (M25 gate)`, never
-"passed". No release is cut here; 0.8.0 is 25.8's.
+recorded on issue #417. The M33 live rows (a skill is installed and its
+`SKILL.md` is read by the agent before the first task runs; no
+sandbox→skill-source connection is open; a 300-file skill installs; the
+first task opens a chat exactly once; the setup page closes each gap in
+both themes; the reference client provisions with a delegated token) run
+from [`docs/development/m33-gate.md`](../../development/m33-gate.md) and
+are recorded on #371. Any row not run is `DEFERRED (M33 gate)`, never
+"passed". 0.8.0 is cut from this milestone.
 
 ## Invariants
 
@@ -495,7 +585,37 @@ recorded on issue #417. Any row not run is `DEFERRED (M25 gate)`, never
   agent with no offering is byte-identical to today; the #197 digest-pin
   rule is unchanged.
 
-## Future amendment
+## Residual risks (M33 additions)
 
-Skill delivery through the session channel and first-task semantics are
-M33 additions (25.8, #371), named in § 6 and not decided in this record.
+- **The tar reader is our own code.** A dependency-free ustar/PAX parser is
+  a small attack surface on hostile input; it is fuzzed by the validation
+  tests (paths, links, sizes, lying headers), but it is not a hardened
+  library. A malformed archive fails the skill install, never the console.
+- **The install ACK budget is a count, not an exact-id set.** A host that
+  sends ACKs for chunks it did not receive spends the general budget at
+  the cap; it can never confirm an install the console did not send.
+- **An incoherent managed leaf is refused, not reconciled.** A marker
+  naming another revision (a crash mid-swap on an older build, a torn
+  store) leaves the leaf untouched and the install fails; an operator
+  removes it. Never auto-deleted.
+- **First-task delivery can wait indefinitely.** An agent whose skills
+  never confirm keeps its task undelivered (the row is the guard); a
+  failure after the confirmation leaves the task for the next
+  confirmation, and there is no separate "deliver now" action.
+- **The browser summary is JSON-only.** A YAML document created from the
+  console shows name and size only before submission (no browser YAML
+  parser, owner decision 2026-12-06); the server's validation is the
+  authoritative check either way.
+
+## Amendment notes for ADR-016 and ADR-015 (M33)
+
+- **ADR-016 (session layer)** — an amendment section: the channel
+  command set is fixed to `prompt`/`session_new` for console-originated
+  work, `canExecute` is false until every offering skill confirms, and
+  install traffic (manifest, chunks, ACKs) is channel-internal and never
+  enters the session outbox.
+- **ADR-015 (audit lines)** — an amendment note: the offering routes'
+  existing rows (`agent.provision`; `credential.create`/`.delete` from the
+  setup page) are unchanged; skill installation and first-task delivery
+  write **no audit line** (channel traffic and session events, ids and
+  sizes only — invariant 9, as ADR-015 § vocabulary allows).
