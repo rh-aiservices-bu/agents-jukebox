@@ -3,31 +3,42 @@
 // The console delivers one skill as chunked `install_skills` commands. This
 // module assembles a skill in a temporary directory under the adapter's
 // skill directory, validates every path AGAIN (defence in depth: the console
-// already checked the fetched directory), normalizes modes, marks the
-// directory with the installed revision and renames it into place atomically.
-// A failure midway removes the temporary directory: no partial skill is ever
-// visible. A repeat of the same revision is a no-op; a different revision of
-// a directory the installer owns is staged beside it and swapped in (the
-// agent volume survives recreate, so a pin change must converge).
+// already checked the fetched directory), normalizes modes and publishes the
+// skill atomically.
+//
+// Layout: `<skillDir>/<id>` is a symlink to
+// `<skillDir>/.jukebox/<id>/<revision>/` (the version directory, marked and
+// read-only). A first install creates the version directory and renames a
+// staged symlink into place; a revision change stages the new version, then
+// swaps the symlink with one rename(2) — the discovery path
+// `<skillDir>/<id>/SKILL.md` is present at EVERY instant (a POSIX rename over
+// a non-empty directory is not atomic, a symlink swap is). An agent-written
+// directory (no marker) is never touched.
 //
 // The per-skill bounds are the CONSOLE's effective settings, carried on the
 // first chunk of the delivery and enforced here against a compiled ceiling
 // (the same maximum the backend config accepts). Absent limits use the
 // compiled defaults, so an old console keeps working.
 //
-// Installed skills are read-only (files 0444, directories 0555) and the
-// installer only manages directories that carry its marker, so an agent's own
-// skill directory is never overwritten. Paths, modes, bound names and
-// revisions are the only metadata; skill content is never logged (invariant 9).
+// Containment is checked on REAL paths after staging: the staging directory
+// must resolve under the adapter skill directory's real path, and every file
+// parent must resolve under the staging directory — a pre-existing symlink
+// cannot redirect a write. A failure midway removes everything staged.
+//
+// Modes, bound names, ids and revisions are the only metadata; skill content
+// is never logged (invariant 9).
 import { randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import {
   chmodSync,
-  existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -61,6 +72,9 @@ const REVISION_PATTERN = /^[0-9a-f]{40}$/;
  *  ones; only a directory carrying it may be replaced. */
 export const SKILL_MARKER = '.jukebox-skill.json';
 
+/** Where versioned skill directories live under the adapter skill directory. */
+export const SKILL_VERSIONS_DIR = '.jukebox';
+
 export type SkillBound = 'bytes' | 'files' | 'depth';
 export type SkillInstallCode = 'unsupported' | 'invalid_entry' | 'limit_exceeded' | 'io';
 
@@ -68,6 +82,12 @@ export type SkillInstallResult =
   | { status: 'pending' }
   | { status: 'installed'; ok: true }
   | { status: 'installed'; ok: false; code: SkillInstallCode; bound?: SkillBound };
+
+/** Test seam: called immediately before the ONE atomic symlink swap, so a
+ *  test can prove the discovery path is still present at that instant. */
+export interface SkillInstallerHooks {
+  beforeSwap?: () => void;
+}
 
 interface PendingFile {
   chunks: number;
@@ -118,11 +138,9 @@ function safeRelativePath(path: string, depth: number): boolean {
   return segments.length <= depth && segments.every((s) => s !== '' && s !== '.' && s !== '..');
 }
 
-/** A directory is removable only when the installer wrote it: its marker must
- *  parse and name the same skill id. */
-function installedRevision(root: string, skillId: string): string | undefined {
+function readMarker(directory: string, skillId: string): string | undefined {
   try {
-    const marker = JSON.parse(readFileSync(join(root, skillId, SKILL_MARKER), 'utf8')) as {
+    const marker = JSON.parse(readFileSync(join(directory, SKILL_MARKER), 'utf8')) as {
       id?: unknown;
       revision?: unknown;
     };
@@ -132,6 +150,37 @@ function installedRevision(root: string, skillId: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The installed revision of `<root>/<skillId>`, or undefined when the path is
+ *  absent, unmarked (agent-owned) or a link outside this installer's tree. */
+function installedRevision(root: string, skillId: string): string | undefined {
+  const final = join(root, skillId);
+  let stat: Stats;
+  try {
+    stat = lstatSync(final);
+  } catch {
+    return undefined;
+  }
+  if (stat.isSymbolicLink()) {
+    let real: string;
+    let realRoot: string;
+    try {
+      real = realpathSync(final);
+      realRoot = realpathSync(root);
+    } catch {
+      return undefined;
+    }
+    const versions = join(realRoot, SKILL_VERSIONS_DIR, skillId);
+    if (real !== versions && !real.startsWith(versions + sep)) {
+      return undefined;
+    }
+    return readMarker(real, skillId);
+  }
+  if (stat.isDirectory()) {
+    return readMarker(final, skillId);
+  }
+  return undefined;
 }
 
 /** The first bound a sent limit exceeds, if any. */
@@ -155,12 +204,14 @@ function validLimits(limits: SkillInstallLimits): boolean {
 
 export class SkillInstaller {
   private readonly root: string;
+  private readonly hooks: SkillInstallerHooks;
   private readonly pending = new Map<string, PendingInstall>();
   /** Installs already answered (the no-op repeat or a failed one). */
   private readonly settled = new Map<string, SkillInstallResult>();
 
-  constructor(root: string) {
+  constructor(root: string, hooks: SkillInstallerHooks = {}) {
     this.root = root;
+    this.hooks = hooks;
   }
 
   /** `install_skills` is chunked; return `pending` until the last chunk of a
@@ -286,17 +337,26 @@ export class SkillInstaller {
 
   private async write(install: PendingInstall): Promise<SkillInstallResult> {
     const temp = join(this.root, `.tmp-${randomUUID()}`);
+    let stagedVersion: string | undefined;
+    let stagedLink: string | undefined;
     try {
       mkdirSync(temp, { recursive: true, mode: 0o700 });
-      const rootResolved = resolve(temp);
+      // REAL-path containment: a pre-existing symlink under the skill root
+      // must not redirect the staging directory outside it.
+      const realRoot = realpathSync(this.root);
+      const realTemp = realpathSync(temp);
+      if (realTemp !== realRoot && !realTemp.startsWith(realRoot + sep)) {
+        throw new Error('staging_escape');
+      }
       for (const [path, file] of install.files) {
-        const target = resolve(rootResolved, ...path.split('/'));
-        if (!target.startsWith(rootResolved + sep)) {
+        const target = resolve(realTemp, ...path.split('/'));
+        mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+        const realParent = realpathSync(dirname(target));
+        if (realParent !== realTemp && !realParent.startsWith(realTemp + sep)) {
           throw new Error('path_escape');
         }
         const ordered = [...file.received.entries()].sort((a, b) => a[0] - b[0]);
         const bytes = Buffer.concat(ordered.map(([, chunk]) => chunk));
-        mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
         writeFileSync(target, bytes, { mode: 0o444 });
         chmodSync(target, 0o444);
       }
@@ -306,12 +366,16 @@ export class SkillInstaller {
         { mode: 0o444 },
       );
       chmodSync(join(temp, SKILL_MARKER), 0o444);
-      lockDirectories(temp);
-      const target = join(this.root, install.skillId);
-      if (existsSync(target)) {
-        const previousRevision = installedRevision(this.root, install.skillId);
-        if (previousRevision === undefined) {
-          // An agent's own directory: never overwritten (read-only contract).
+
+      const final = join(this.root, install.skillId);
+      let previousRevision: string | undefined;
+      let finalExists = false;
+      try {
+        const stat = lstatSync(final);
+        finalExists = true;
+        previousRevision = installedRevision(this.root, install.skillId);
+        if (previousRevision === undefined && !stat.isSymbolicLink()) {
+          // An agent-owned directory: never overwritten (read-only contract).
           forceRemove(temp);
           return { status: 'installed', ok: false, code: 'invalid_entry' };
         }
@@ -319,23 +383,52 @@ export class SkillInstaller {
           forceRemove(temp);
           return { status: 'installed', ok: true };
         }
-        // A pin change must converge: stage the old marked directory aside,
-        // swap the staged one in, then drop the old.
-        const previous = join(this.root, `.old-${randomUUID()}`);
-        renameSync(target, previous);
-        try {
-          renameSync(temp, target);
-        } catch (err) {
-          renameSync(previous, target);
-          throw err;
+        if (previousRevision === undefined) {
+          // A link this installer does not own.
+          forceRemove(temp);
+          return { status: 'installed', ok: false, code: 'invalid_entry' };
         }
-        forceRemove(previous);
-        return { status: 'installed', ok: true };
+        if (!stat.isSymbolicLink()) {
+          // The unreleased r1 layout (a marked real directory): it cannot be
+          // swapped atomically, so it is never replaced in place.
+          forceRemove(temp);
+          return { status: 'installed', ok: false, code: 'invalid_entry' };
+        }
+      } catch {
+        finalExists = false;
       }
-      renameSync(temp, target);
+
+      // Stage the version directory, then swap the discovery symlink with one
+      // atomic rename: `<root>/<id>` is never absent.
+      const versions = join(this.root, SKILL_VERSIONS_DIR, install.skillId);
+      mkdirSync(versions, { recursive: true, mode: 0o755 });
+      const version = join(versions, install.revision);
+      forceRemove(version);
+      renameSync(temp, version);
+      stagedVersion = version;
+      // Read-only only AFTER the move: Linux refuses to rename a directory
+      // whose own mode denies write (it updates the moved dir's `..`).
+      lockDirectories(version);
+      const linkTarget = `./${SKILL_VERSIONS_DIR}/${install.skillId}/${install.revision}`;
+      const linkTemp = join(this.root, `.link-${randomUUID()}`);
+      symlinkSync(linkTarget, linkTemp);
+      stagedLink = linkTemp;
+      if (finalExists) {
+        // The discovery path is present right now (the old link); the test
+        // hook proves the swap instant, and rename(2) makes the change atomic.
+        this.hooks.beforeSwap?.();
+        renameSync(linkTemp, final);
+      } else {
+        renameSync(linkTemp, final);
+      }
+      if (previousRevision !== undefined && previousRevision !== install.revision) {
+        forceRemove(join(versions, previousRevision));
+      }
       return { status: 'installed', ok: true };
     } catch {
       forceRemove(temp);
+      if (stagedLink !== undefined) forceRemove(stagedLink);
+      if (stagedVersion !== undefined) forceRemove(stagedVersion);
       return { status: 'installed', ok: false, code: 'io' };
     }
   }
@@ -349,7 +442,7 @@ function forceRemove(root: string): void {
       chmodSync(directory, 0o755);
     }
   } catch {
-    // Already gone or never created.
+    // Already gone, never created, or a symlink (rmSync removes it).
   }
   try {
     rmSync(root, { recursive: true, force: true });

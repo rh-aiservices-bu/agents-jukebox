@@ -24,9 +24,9 @@ import {
 
 /** The raw-content host the fetcher opens a TCP connection to. */
 export const OFFERING_RAW_HOST = 'raw.githubusercontent.com';
-/** The fixed Git-tree host (#368): one request lists a pinned directory so a
- *  skill fetches only its own files. Never a caller-supplied URL. */
-export const OFFERING_TREE_HOST = 'api.github.com';
+/** The fixed archive host (#368): ONE pinned-commit tarball request per skill
+ *  (the owner's Q4 decision, 2026-12-06). Never a caller-supplied URL. */
+export const OFFERING_TARBALL_HOST = 'codeload.github.com';
 
 const RAW_CONTENT_BASE: Readonly<Record<string, string>> = {
   'github.com': `https://${OFFERING_RAW_HOST}`,
@@ -93,18 +93,17 @@ export function rawContentUrl(
 }
 
 /**
- * The Git-tree URL for `<repository>/<commit>` on the fixed API host (#368).
- * The skill fetcher lists one directory with it, then downloads each blob
- * through `rawContentUrl` — the tarball would need a new tar reader, and the
- * lockfile has none (blueprint #368 § Fetch).
+ * The pinned-commit tarball URL for `<repository>` (#368): one request
+ * (`codeload.github.com/<repo>/tar.gz/<commit>`), no redirects, no branch or
+ * tag. The skill fetcher extracts only the pinned directory from the stream.
  */
-export function repositoryTreeUrl(source: OfferingSourceConfig, revision: string): string {
+export function repositoryTarballUrl(source: OfferingSourceConfig, revision: string): string {
   const repository = new URL(source.repository);
   if (repository.hostname !== 'github.com') {
     throw new Error('offering source host is not supported');
   }
   const [owner, name] = repository.pathname.replace(/^\//, '').split('/');
-  return `https://${OFFERING_TREE_HOST}/repos/${encodeURIComponent(owner ?? '')}/${encodeURIComponent(name ?? '')}/git/trees/${encodeURIComponent(revision)}?recursive=1`;
+  return `https://${OFFERING_TARBALL_HOST}/${encodeURIComponent(owner ?? '')}/${encodeURIComponent(name ?? '')}/tar.gz/${encodeURIComponent(revision)}`;
 }
 
 /** The token PATH for a source: its own, else the deployment-wide default. */

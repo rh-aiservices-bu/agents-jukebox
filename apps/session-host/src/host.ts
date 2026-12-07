@@ -13,7 +13,6 @@ import {
   checkSessionEventDraft,
   type PermissionOption,
   SESSION_FRAME_MAX_BYTES,
-  SESSION_PROTOCOL_VERSION,
   type SessionAckFrame,
   type SessionCommand,
   type SessionCommandFrame,
@@ -76,6 +75,10 @@ interface PendingPermission {
   resolve: (reply: AcpPermissionReply) => void;
   timer: NodeJS.Timeout;
 }
+
+/** ACP's own initialize version (S19 proved v1) — deliberately distinct from
+ *  the Jukebox channel protocol version (#368 r2 acceptance note). */
+export const ACP_PROTOCOL_VERSION = 1;
 
 /** The host's permission backstop: the console's setting + 30 s (S19: the
  *  harness never times out, so the host must). */
@@ -631,7 +634,7 @@ export class SessionHost {
       client.start();
       try {
         await client.request('initialize', {
-          protocolVersion: SESSION_PROTOCOL_VERSION,
+          protocolVersion: ACP_PROTOCOL_VERSION,
           clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
         });
       } catch (error) {

@@ -7,12 +7,15 @@
 
 import {
   chmodSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -125,6 +128,8 @@ describe('SkillInstaller (#368)', () => {
 
     expect(repeated).toEqual({ status: 'installed', ok: true });
     expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+    // The discovery path is a symlink into the versioned store.
+    expect(lstatSync(join(directory, SKILL)).isSymbolicLink()).toBe(true);
   });
 
   it('refuses to overwrite a directory it did not install', async () => {
@@ -181,7 +186,51 @@ describe('SkillInstaller (#368)', () => {
       revision: string;
     };
     expect(marker.revision).toBe(nextRevision);
-    expect(readdirSync(directory).filter((name) => name.startsWith('.old-'))).toEqual([]);
+    // One atomic symlink swap: the discovery path resolves to the new version
+    // and the old version directory is gone.
+    expect(lstatSync(join(directory, SKILL)).isSymbolicLink()).toBe(true);
+    const resolved = realpathSync(join(directory, SKILL));
+    expect(resolved.endsWith(`${SKILL}/${nextRevision}`)).toBe(true);
+    expect(readdirSync(join(directory, '.jukebox', SKILL))).toEqual([nextRevision]);
+    expect(readdirSync(directory).filter((name) => name.startsWith('.link-'))).toEqual([]);
+  });
+
+  it('keeps the discovery path present at the swap instant (one atomic rename)', async () => {
+    const directory = root();
+    await new SkillInstaller(directory).handle(command());
+    const final = join(directory, SKILL);
+    const nextRevision = 'c'.repeat(40);
+    let presentAtSwap = false;
+    const swapping = new SkillInstaller(directory, {
+      beforeSwap: () => {
+        // Called immediately before the ONE rename that swaps the symlink:
+        // the discovery path and the old content are still there.
+        presentAtSwap = lstatSync(final).isSymbolicLink();
+        expect(readFileSync(join(final, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+      },
+    });
+
+    const result = await swapping.handle(
+      command({ installId: 'install-swap', revision: nextRevision, data: '---\nv: 2\n' }),
+    );
+
+    expect(presentAtSwap).toBe(true);
+    expect(result).toEqual({ status: 'installed', ok: true });
+    expect(readFileSync(join(final, 'SKILL.md'), 'utf8')).toBe('---\nv: 2\n');
+  });
+
+  it('refuses a pre-existing symlink it does not own, leaving its target untouched', async () => {
+    const directory = root();
+    const outside = root();
+    writeFileSync(join(outside, 'SKILL.md'), 'outside');
+    symlinkSync(outside, join(directory, SKILL));
+    const installer = new SkillInstaller(directory);
+
+    const result = await installer.handle(command());
+
+    expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+    expect(readFileSync(join(outside, 'SKILL.md'), 'utf8')).toBe('outside');
+    expect(lstatSync(join(directory, SKILL)).isSymbolicLink()).toBe(true);
   });
 
   it("enforces the console's sent limits and names the bound", async () => {

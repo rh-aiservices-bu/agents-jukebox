@@ -69,6 +69,9 @@ const PING_INTERVAL_MS = 20_000;
 /** One skill's chunks must be confirmed within this window (#368); a host
  *  without the command never answers, so this is also the unsupported path. */
 const SKILL_INSTALL_TIMEOUT_MS = 60_000;
+/** An install chunk's command id: `<install uuid>:<sequence>`. The host acks
+ *  every chunk; those acks must never reach the UUID-only outbox (#368 r2). */
+const INSTALL_COMMAND_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]+$/;
 const PING_MISS_LIMIT = 2;
 
 /** The session stores the channel reads. The bound forms live in
@@ -364,20 +367,25 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     };
 
     // #368 — a skill install the console is waiting for, keyed by install id.
-    const pendingSkills = new Map<string, (outcome: SkillInstallOutcome) => void>();
+    // The expected identity rides along: a `skill_installed` that names a
+    // different skill or revision is ignored, never a confirmation.
+    const pendingSkills = new Map<
+      string,
+      { skillId: string; revision: string; resolve: (outcome: SkillInstallOutcome) => void }
+    >();
     const settleSkill = (installId: string, outcome: SkillInstallOutcome): boolean => {
-      const resolve = pendingSkills.get(installId);
-      if (resolve === undefined) {
+      const pending = pendingSkills.get(installId);
+      if (pending === undefined) {
         return false;
       }
       pendingSkills.delete(installId);
-      resolve(outcome);
+      pending.resolve(outcome);
       return true;
     };
     const settleAllSkills = (outcome: SkillInstallOutcome): void => {
-      for (const [installId, resolve] of [...pendingSkills]) {
+      for (const [installId, pending] of [...pendingSkills]) {
         pendingSkills.delete(installId);
-        resolve(outcome);
+        pending.resolve(outcome);
       }
     };
 
@@ -404,7 +412,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     ): Promise<AgentRuntimeErrorCode | undefined> => {
       const installId = randomUUID();
       const outcome = new Promise<SkillInstallOutcome>((resolve) => {
-        pendingSkills.set(installId, resolve);
+        pendingSkills.set(installId, { skillId: skill.id, revision: skill.revision, resolve });
       });
       const timer = setTimeout(() => {
         settleSkill(installId, { ok: false, code: 'timeout' });
@@ -518,6 +526,9 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             );
         }
       }
+      // #368 — only now may the session service execute commands on this
+      // socket; before this point its prompts/session_new stay in the outbox.
+      registry.setExecuteAllowed(agentId, ws);
       await flushOutbox();
     };
 
@@ -774,6 +785,12 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             close(SESSION_CLOSE_PROTOCOL, 'invalid_command_ack');
             return;
           }
+          // #368 — an install chunk's ack is delivery bookkeeping for a frame
+          // that is not an outbox row; forwarding its `<uuid>:<n>` id to the
+          // UUID-only outbox refused the frame and closed the channel.
+          if (INSTALL_COMMAND_ID.test(frame.id)) {
+            return;
+          }
           await deps.outboxStore.markDelivered(agentId, frame.id);
           return;
         }
@@ -784,6 +801,16 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             typeof frame.ok !== 'boolean'
           ) {
             close(SESSION_CLOSE_PROTOCOL, 'invalid_skill_installed');
+            return;
+          }
+          const pending = pendingSkills.get(frame.installId);
+          // A confirmation must name the skill and the revision this console
+          // delivered; anything else is ignored (no identity, no record).
+          if (
+            pending === undefined ||
+            frame.skillId !== pending.skillId ||
+            frame.revision !== pending.revision
+          ) {
             return;
           }
           const code = frame.code;

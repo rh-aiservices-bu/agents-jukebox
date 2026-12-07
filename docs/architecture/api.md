@@ -398,7 +398,11 @@ Who: owner, admin or shared — the same matrix as `GET /api/agents/:id`;
 a stranger gets the same 404.
 
 Success: 200 `{ ready: boolean, missing: [...] }` (`AgentSetupResponse`).
-`ready` is true when no required connection is missing. An organization
+`ready` is true when no required connection is missing AND no skill start
+failure is recorded (#368): a `skill_install_failed` / `skill_install_unsupported`
+value adds a `kind: 'start'` entry and keeps `ready: false` until the session
+channel confirms every recorded skill; a manual `POST …/start` keeps the value
+and reports the agent as `starting` meanwhile. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
 shared provider that is attached to the agent (a missing registration is
 `kind: 'shared-provider'`); a user connection is satisfied when a relayed

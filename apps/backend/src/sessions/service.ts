@@ -238,7 +238,7 @@ export interface SessionService {
 export function createSessionService(deps: {
   stores: SessionApiStores;
   bus: SessionBus;
-  channels: Pick<ChannelRegistry, 'has' | 'send'>;
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute'>;
   statusOf(agent: Agent): Promise<AgentStatus>;
   log: Pick<FastifyBaseLogger, 'warn'>;
 }): SessionService {
@@ -248,7 +248,10 @@ export function createSessionService(deps: {
    *  never a request failure: the row stays undelivered and #353's reconnect
    *  flush replays it, the host de-duplicating by command id. */
   function flushCommand(agentId: string, command: { id: string; payload: SessionCommand }): void {
-    if (!channels.has(agentId)) return;
+    // #368 — a live channel whose offering skills are not confirmed yet must
+    // not execute anything: the row stays queued and the channel's flush
+    // delivers it after the confirmations.
+    if (!channels.has(agentId) || !channels.canExecute(agentId)) return;
     try {
       channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
     } catch (err) {

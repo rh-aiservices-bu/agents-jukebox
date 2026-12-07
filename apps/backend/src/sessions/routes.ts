@@ -63,7 +63,7 @@ export interface SessionRouteDeps {
   statusOf(agent: Agent): Promise<AgentStatus>;
   api: SessionApiStores;
   bus: SessionBus;
-  channels: Pick<ChannelRegistry, 'has' | 'send'>;
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute'>;
   streams: SessionStreams;
   /** #356 — the permission state row's bound store (decision route). */
   permissions: SessionPermissionStore;

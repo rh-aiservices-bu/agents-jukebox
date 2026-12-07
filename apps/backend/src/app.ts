@@ -848,7 +848,14 @@ export async function registerRoutes(
             }
             try {
               await agents.runtime.start(row.agent);
-              await agents.store.setOfferingStartError(agentId, null);
+              // #368 — a skill start failure is cleared by the channel's
+              // confirmation only, never by a start that returned early.
+              if (
+                row.agent.offeringStartError !== 'skill_install_failed' &&
+                row.agent.offeringStartError !== 'skill_install_unsupported'
+              ) {
+                await agents.store.setOfferingStartError(agentId, null);
+              }
             } catch (err) {
               // Persist the failure so `GET setup` (and a same-key replay)
               // sees the `start` entry; the credential answer is unchanged.

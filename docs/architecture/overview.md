@@ -775,7 +775,13 @@ amendment; realm setup in
   (#368); the first frame carries the console's effective per-skill bounds
   (the host enforces them under a compiled 64 MB / 1000 / 32 ceiling), and a
   protocol-1 host is refused at hello for such an agent with
-  `skill_install_unsupported` before anything is sent. A failure fails the
+  `skill_install_unsupported` before anything is sent. Until the last
+  confirmation the registry marks the channel non-executable, so the session
+  service queues prompts and `session_new` in the outbox instead of sending
+  them, and the host's per-chunk install ACKs are ignored by the outbox path.
+  The host publishes each skill at `<skillDir>/<id>` as a symlink swapped by
+  one rename(2) into a versioned read-only directory, so the discovery path
+  is present at every instant. A failure fails the
   start with `skill_install_failed` / `skill_install_unsupported`
   (`agent_skill_installs`, migration `030`) and releases nothing. Because
   substitution is endpoint-scoped rather than binary-scoped (S18), the

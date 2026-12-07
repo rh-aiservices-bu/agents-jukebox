@@ -1,19 +1,19 @@
 // Offering skill delivery (#368, M33 item 25.5).
 //
 // The console fetches an offering's pinned skill directories BEFORE the
-// harness starts; the sandbox never talks to a skill repository. Transport:
-// the Git-tree API at the pinned 40-hex commit (one request lists the whole
-// tree) plus one raw fetch per regular-file blob. The tarball alternative
-// (one `codeload.github.com` request) would need a tar reader and the
-// lockfile has none; per-file raw fetches keep every path checked and every
-// byte capped before it is buffered.
+// harness starts; the sandbox never talks to a skill repository. Transport
+// (owner decision Q4, 2026-12-06): ONE pinned-commit tarball request
+// (`codeload.github.com/<repo>/tar.gz/<40-hex>`), decompressed with
+// `node:zlib` and parsed as ustar by `tar.ts` — the workspace has no tar
+// package, so the headers are read directly. Only regular files under the
+// pinned directory are extracted.
 //
 // Untrusted input rules (spec 2026-12-03): whole directory, path safety
-// (`..`, absolute, backslash, NUL, symlinks/executables), a bound per skill
-// and per offering (error, never truncation), modes normalized to 0644, and
-// content never logged (invariant 9). The approved-source check runs before
-// any network call; the cache is keyed by repository, revision and directory
-// and bounded exactly like the document cache.
+// (`..`, absolute, backslash, NUL, links/unknown entry types), a bound per
+// skill and per offering (error, never truncation), modes normalized to 0644,
+// and content never logged (invariant 9). The approved-source check runs
+// before any network call; the cache is keyed by repository, revision and
+// directory and bounded exactly like the document cache.
 
 import { request } from 'node:https';
 
@@ -26,11 +26,9 @@ import {
 import { registerSecret } from '../credentials/scrub.js';
 import { readSecretFileAt } from '../db/connection.js';
 import { type OfferingFetchDeps, type OfferingTransport, requestBytes } from './fetch.js';
-import { rawContentUrl, repositoryTreeUrl, resolveSource, sourceTokenPath } from './sources.js';
+import { repositoryTarballUrl, resolveSource, sourceTokenPath } from './sources.js';
+import { extractSkillDirectory, SKILL_TARBALL_MAX_COMPRESSED_BYTES } from './tar.js';
 import { OfferingError, type OfferingsConfig, offeringInvalid, type SkillBounds } from './types.js';
-
-/** One Git tree listing is metadata; 4 MiB bounds a hostile response. */
-export const SKILL_TREE_MAX_BYTES = 4 * 1024 * 1024;
 
 /** The compiled ceiling on in-flight skill blob fetches (the document cap). */
 export const MAX_CONCURRENT_SKILL_FETCHES = 4;
@@ -61,101 +59,12 @@ export interface SkillFetcher extends SkillDelivery {
   clearCache(): void;
 }
 
-interface TreeEntry {
-  path: string;
-  mode: string;
-  type: string;
-  size?: number;
-}
-
 function invalidPath(detail: string): OfferingError {
   return new OfferingError('skill_path_invalid', `skill path refused (${detail})`);
 }
 
 function tooLarge(detail: string): OfferingError {
   return new OfferingError('skill_too_large', `skill exceeds its size bound (${detail})`);
-}
-
-function tooManyFiles(): OfferingError {
-  return new OfferingError(
-    'skill_too_many_files',
-    'skill exceeds its file-count bound or its repository tree cannot be enumerated',
-  );
-}
-
-function tooDeep(): OfferingError {
-  return new OfferingError('skill_path_too_deep', 'skill path exceeds its depth bound');
-}
-
-/** Reject a relative path that could leave its directory, on any platform. */
-function assertSafeRelativePath(path: string): void {
-  if (
-    path.length === 0 ||
-    path.startsWith('/') ||
-    path.includes('\0') ||
-    path.includes('\\') ||
-    path.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')
-  ) {
-    throw invalidPath('unsafe entry');
-  }
-}
-
-function skillDirectoryPrefix(directory: string): string {
-  assertSafeRelativePath(directory);
-  return `${directory}/`;
-}
-
-/** The path relative to the skill directory, depth-bounded. */
-function relativeSkillPath(directory: string, path: string, maxDepth: number): string {
-  assertSafeRelativePath(path);
-  const prefix = skillDirectoryPrefix(directory);
-  if (!path.startsWith(prefix)) {
-    throw invalidPath('entry outside the skill directory');
-  }
-  const relative = path.slice(prefix.length);
-  assertSafeRelativePath(relative);
-  if (relative.split('/').length > maxDepth) {
-    throw tooDeep();
-  }
-  return relative;
-}
-
-function parseTree(text: string): { entries: TreeEntry[]; truncated: boolean } {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw offeringInvalid(['schema'], 'skill repository tree is not JSON');
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw offeringInvalid(['schema'], 'skill repository tree has an unexpected shape');
-  }
-  const record = parsed as Record<string, unknown>;
-  const tree = record.tree;
-  if (!Array.isArray(tree)) {
-    throw offeringInvalid(['schema'], 'skill repository tree has no entries');
-  }
-  const entries: TreeEntry[] = [];
-  for (const entry of tree) {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-      throw invalidPath('malformed tree entry');
-    }
-    const item = entry as Record<string, unknown>;
-    if (
-      typeof item.path !== 'string' ||
-      typeof item.mode !== 'string' ||
-      typeof item.type !== 'string'
-    ) {
-      throw invalidPath('malformed tree entry');
-    }
-    entries.push({
-      path: item.path,
-      mode: item.mode,
-      type: item.type,
-      ...(typeof item.size === 'number' ? { size: item.size } : {}),
-    });
-  }
-  return { entries, truncated: record.truncated === true };
 }
 
 /**
@@ -257,84 +166,31 @@ export function createSkillFetcher(
     const releaseSecret = token === undefined ? undefined : registerSecret(token);
     await acquire();
     try {
-      const treeText = await requestBytes(
-        transport,
-        repositoryTreeUrl(source, reference.revision),
-        token,
-        config.fetchTimeoutMs,
-        SKILL_TREE_MAX_BYTES,
-      ).then((bytes) => bytes.toString('utf8'));
-      const tree = parseTree(treeText);
-      if (tree.truncated) {
-        throw tooManyFiles();
-      }
-      const prefix = skillDirectoryPrefix(reference.directory);
-      const files: TreeEntry[] = [];
-      for (const entry of tree.entries) {
-        if (entry.type === 'tree') {
-          continue;
-        }
-        // Every listed path must be safe, even one outside the pinned
-        // directory: a hostile tree is refused, never silently skimmed.
-        assertSafeRelativePath(entry.path);
-        if (!entry.path.startsWith(prefix)) {
-          continue;
-        }
-        relativeSkillPath(reference.directory, entry.path, bounds.maxDepthPerSkill);
-        if (entry.type !== 'blob' || (entry.mode !== '100644' && entry.mode !== '100755')) {
-          // A symlink, submodule or special entry never enters the sandbox.
-          throw invalidPath('non-regular entry');
-        }
-        files.push(entry);
-        if (files.length > bounds.maxFilesPerSkill) {
-          throw tooManyFiles();
-        }
-      }
-      if (files.length === 0) {
-        throw invalidPath('skill directory has no files');
-      }
-      const declaredBytes = files.reduce((total, entry) => total + (entry.size ?? 0), 0);
-      if (declaredBytes > bounds.maxBytesPerSkill) {
-        throw tooLarge('per-skill byte bound');
-      }
-      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-
-      const collected: SkillFile[] = [];
-      let total = 0;
-      for (const entry of files) {
-        const relative = relativeSkillPath(
-          reference.directory,
-          entry.path,
-          bounds.maxDepthPerSkill,
+      let compressed: Buffer;
+      try {
+        compressed = await requestBytes(
+          transport,
+          repositoryTarballUrl(source, reference.revision),
+          token,
+          config.fetchTimeoutMs,
+          SKILL_TARBALL_MAX_COMPRESSED_BYTES,
         );
-        let bytes: Buffer;
-        try {
-          bytes = await requestBytes(
-            transport,
-            rawContentUrl(source, reference.revision, entry.path),
-            token,
-            config.fetchTimeoutMs,
-            bounds.maxBytesPerSkill - total + 1,
-          );
-        } catch (err) {
-          // A tree that lied about its sizes trips the stream cap: that is a
-          // skill-size refusal (#368 r1 low), never the document error code.
-          if (
-            err instanceof OfferingError &&
-            err.code === 'offering_invalid' &&
-            err.rules.includes('document_too_large')
-          ) {
-            throw tooLarge('per-skill byte bound');
-          }
-          throw err;
+      } catch (err) {
+        // The transport's document cap is the tarball download bound here.
+        if (
+          err instanceof OfferingError &&
+          err.code === 'offering_invalid' &&
+          err.rules.includes('document_too_large')
+        ) {
+          throw tooLarge('archive download bound');
         }
-        total += bytes.length;
-        if (total > bounds.maxBytesPerSkill) {
-          throw tooLarge('per-skill byte bound');
-        }
-        collected.push({ path: relative, mode: 0o644, bytes });
+        throw err;
       }
-      return collected;
+      return await extractSkillDirectory(compressed, reference.directory, {
+        maxBytes: bounds.maxBytesPerSkill,
+        maxFiles: bounds.maxFilesPerSkill,
+        maxDepth: bounds.maxDepthPerSkill,
+      });
     } finally {
       releaseSecret?.();
       release();

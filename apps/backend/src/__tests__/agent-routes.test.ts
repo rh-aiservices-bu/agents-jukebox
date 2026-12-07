@@ -3574,6 +3574,45 @@ describe('POST /api/agents/:id/recreate response shape', () => {
     expectErrorBody(res.json(), 'agent_not_found');
     await app.close();
   });
+  // #368 r2 — a pending skill delivery keeps its typed error through a
+  // manual Start, and the start does not report the agent as running; only
+  // the channel's confirmation clears it.
+  it('manual start keeps a pending skill error and reports starting', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      skillRevisions: [
+        {
+          id: 'demo',
+          version: '1.0.0',
+          repository: 'https://github.com/example-org/skills',
+          revision: 'b'.repeat(40),
+          directory: 'skills/demo',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    await store.setOfferingStartError(agentA.id, 'skill_install_failed');
+    const runtime = createFakeAgentRuntime({ startStatus: 'running' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    const res = await withSession(
+      app,
+      OWNER,
+    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+    expect(res.statusCode).toBe(202);
+    expect(res.json().status).toBe('starting');
+    const after = await store.getAgentWithShares(agentA.id);
+    expect(after?.agent.offeringStartError).toBe('skill_install_failed');
+    await app.close();
+  });
+
   it('recreate on a row deleted out of band -> 404 agent_not_found', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);

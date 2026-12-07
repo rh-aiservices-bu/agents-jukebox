@@ -13,22 +13,29 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 - feat(m33): deliver offering skills before the harness starts (#368, M33) —
   an agent that records `skill_revisions` now has every pinned skill
   directory installed before its first prompt is released. The console
-  fetches each directory at its 40-hex commit through `api.github.com` (one
-  Git-tree listing) and `raw.githubusercontent.com` (one GET per regular
-  file blob), checks every path again (no `..`, absolute path, backslash,
-  NUL, symlink or submodule; modes normalized to 0644; content never
-  logged), enforces the operator bounds per skill (5 MB / 200 files / depth
-  8) and per offering (20 skills / 25 MB) as typed errors, and caches by
-  repository, revision and directory. The session host assembles each
+  fetches ONE pinned-commit tarball per skill (`codeload.github.com`, the
+  owner's Q4 decision) and extracts only the directory with a ustar parser
+  over `node:zlib`, refusing links/unknown entry types and unsafe paths
+  (modes normalized to 0644; content never logged), enforces the operator
+  bounds per skill (5 MB / 200 files / depth 8) and per offering (20 skills
+  / 25 MB) as typed errors, and caches by repository, revision and
+  directory. A live channel is not executable until every skill confirms:
+  the session service queues prompts and `session_new` in the outbox, and
+  the host's per-chunk install ACKs (`<uuid>:<sequence>`) never reach the
+  UUID-only outbox. The session host assembles each
   `install_skills` delivery atomically under the adapter's skill directory
   (`$HOME/.config/opencode/skills/<id>/`), read-only and separate from
   agent-written skills, and answers `skill_installed`; the console's
   effective per-skill bounds ride the first frame and the host enforces them
   under a compiled 64 MB / 1000 files / depth-32 ceiling, naming the bound it
-  refused. A different revision of an installer-marked directory is staged
-  and swapped in (the volume survives recreate, so a pin change converges);
-  the session channel protocol is version 2 for a skills agent, and a
-  version-1 host is refused at hello with `skill_install_unsupported`. A
+  refused. Each skill is published as `<skillDir>/<id>` — a symlink swapped
+  by one rename(2) into a versioned read-only directory, so a pin change
+  converges on the volume that survives recreate while the discovery path is
+  present at every instant; staging is checked on real paths. The session
+  channel protocol is version 2 for a skills agent, and a version-1 host is
+  refused at hello with `skill_install_unsupported`. A manual Start keeps a
+  recorded skill failure and reports `starting`; only the channel's
+  confirmation clears it. A
   confirmation is recorded per (agent, generation, skill) in
   `030-agent-skill-installs.sql`, so a reconnect at the same generation does
   not reinstall. The new

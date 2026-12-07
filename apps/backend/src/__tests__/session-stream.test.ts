@@ -84,6 +84,10 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       has(agentId) {
         return live.has(agentId);
       },
+      canExecute(agentId) {
+        return live.has(agentId);
+      },
+      setExecuteAllowed() {},
       send() {
         return false;
       },

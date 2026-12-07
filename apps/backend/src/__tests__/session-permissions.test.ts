@@ -95,6 +95,10 @@ function createFakeRegistry(order: string[]): {
       has(agentId) {
         return live.has(agentId);
       },
+      canExecute(agentId) {
+        return live.has(agentId);
+      },
+      setExecuteAllowed() {},
       send(agentId, frame) {
         if (!live.has(agentId)) return false;
         order.push(`send:${frame.type}`);

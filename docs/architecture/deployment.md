@@ -705,13 +705,16 @@ rule-to-refusal checklist).
 
 **Skill delivery (#368).** A start for an agent that records
 `skill_revisions` fetches every pinned skill directory in the console before
-any prompt is released. The transport is two fixed hosts derived from the
-approved `github.com` source — `api.github.com` (one Git-tree listing at the
-40-hex commit) and `raw.githubusercontent.com` (one GET per regular file
-blob); the tarball alternative would need a tar reader the lockfile does not
-carry. Every tree path is checked again (`..`, absolute, backslash, NUL,
-path depth, symlinks and submodules refused), only regular files are
-collected, modes are normalized to 0644 and content is never logged. The
+any prompt is released. The transport is the owner's Q4 decision: ONE pinned
+commit tarball per skill directory (`codeload.github.com/<repo>/tar.gz/<40-hex>`),
+decompressed with `node:zlib` and parsed as ustar in the console (the
+workspace has no tar package); only regular files under the pinned directory
+are extracted, links and unknown entry types are refused, every path is
+checked (`..`, absolute, backslash, NUL, depth) and modes are normalized to
+0644. Content is never logged. Once a channel is live, the session service
+queues prompts and `session_new` until every skill for the current generation
+is confirmed (`canExecute`); the host's per-chunk `command_ack` ids
+(`<install uuid>:<sequence>`) never touch the UUID-only outbox. The
 console then sends chunked `install_skills` commands over the session
 channel, carrying the console's effective per-skill bounds on the first frame
 of each skill; the session host enforces those values against a compiled
@@ -734,7 +737,8 @@ prompt is released and there is no fallback to another revision.
 The cache for skill directories is keyed by repository, revision and
 directory and bounded by the same `offerings.cacheEntries` /
 `offerings.cacheMaxBytes` settings. An operator who restricts console egress
-must allow **both** `api.github.com` and `raw.githubusercontent.com`.
+must allow **both** `codeload.github.com` (skills) and
+`raw.githubusercontent.com` (offering documents).
 
 **Recorded release and pinned runtime (#366).** An agent created from an
 offering records that release on its row (`025-agent-offering.sql`): the
@@ -778,9 +782,9 @@ contract examples' `^https://` passes.
 restriction and no NetworkPolicy: the console pod carries none on the dev
 cluster, and an offering fetch from an approved source works without one. An
 operator who restricts console egress must allow the approved source hosts —
-today, `raw.githubusercontent.com` for documents and `api.github.com` plus
-`raw.githubusercontent.com` for skill directories (#368) — or every
-reference answers `offering_source_unavailable`.
+today, `raw.githubusercontent.com` for documents and `codeload.github.com`
+for skill directories (#368) — or every reference answers
+`offering_source_unavailable`.
 
 ### Session channel bound (#353)
 

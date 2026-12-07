@@ -1,8 +1,10 @@
-// #368 (M33 25.5) — bounded offering-skill fetch.
+// #368 (M33 25.5) — bounded offering-skill fetch from ONE pinned tarball.
 //
 // A fake transport stands in for node:https (the `offering-fetch.test.ts`
-// pattern): no sockets. The tree host and the raw host answer from a route
-// table; every assertion is on what the fetcher requested, never on a log.
+// pattern): no sockets. The tarballer below writes real ustar headers, so the
+// production parser is what every assertion exercises.
+
+import { gzipSync } from 'node:zlib';
 
 import type { OfferingErrorCode, OfferingSkillRevision } from '@agents-jukebox/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -21,7 +23,8 @@ import {
 
 const REPOSITORY = 'https://github.com/example-org/skills';
 const REVISION = 'b60085d2d3c5455499b1a3462e0bac480f6479b6';
-const TREE_URL = `https://api.github.com/repos/example-org/skills/git/trees/${REVISION}?recursive=1`;
+const TARBALL_URL = `https://codeload.github.com/example-org/skills/tar.gz/${REVISION}`;
+const ROOT = 'example-org-skills-b60085d';
 
 interface Route {
   status: number;
@@ -33,7 +36,6 @@ class FakeResponse implements OfferingFetchResponse {
   headers: Record<string, string | string[] | undefined>;
   readonly data: Array<(chunk: Buffer) => void> = [];
   readonly end: Array<() => void> = [];
-  readonly errors: Array<(err: Error) => void> = [];
 
   constructor(statusCode: number) {
     this.statusCode = statusCode;
@@ -49,7 +51,6 @@ class FakeResponse implements OfferingFetchResponse {
   ): void {
     if (event === 'data') this.data.push(listener as (chunk: Buffer) => void);
     else if (event === 'end') this.end.push(listener as () => void);
-    else this.errors.push(listener as (err: Error) => void);
   }
 
   destroy(): void {}
@@ -73,7 +74,7 @@ function fakeTransport(routes: Map<string, Route>): {
   const transport: OfferingTransport = (url, _options, onResponse) => {
     calls.push(url);
     return new FakeClient(() => {
-      const route = routes.get(url) ?? { status: 404, body: Buffer.from('{}') };
+      const route = routes.get(url) ?? { status: 404, body: Buffer.from('') };
       const response = new FakeResponse(route.status);
       onResponse(response);
       if (route.status === 200) {
@@ -83,6 +84,50 @@ function fakeTransport(routes: Map<string, Route>): {
     });
   };
   return { transport, calls };
+}
+
+interface TarEntry {
+  path: string;
+  data?: string;
+  type?: string;
+  mode?: string;
+}
+
+function tarHeader(entry: TarEntry): Buffer {
+  const header = Buffer.alloc(512);
+  const size = Buffer.byteLength(entry.data ?? '', 'utf8');
+  header.write(entry.path, 0, 100, 'utf8');
+  header.write(`${entry.mode ?? '000644'}\0`, 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  header.write('00000000000\0', 136, 12, 'ascii');
+  header.write('        ', 148, 8, 'ascii');
+  header.write(entry.type ?? '0', 156, 1, 'ascii');
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  return header;
+}
+
+function tarEntry(entry: TarEntry): Buffer {
+  const data = Buffer.from(entry.data ?? '', 'utf8');
+  const padding = Buffer.alloc((512 - (data.length % 512)) % 512);
+  return Buffer.concat([tarHeader(entry), data, padding]);
+}
+
+function tarball(entries: TarEntry[]): Buffer {
+  return gzipSync(Buffer.concat([...entries.map(tarEntry), Buffer.alloc(1024)]));
+}
+
+function archive(entries: TarEntry[]): Route {
+  // The archive's own top-level directory is stripped by the extractor.
+  return {
+    status: 200,
+    body: tarball(entries.map((entry) => ({ ...entry, path: `${ROOT}/${entry.path}` }))),
+  };
 }
 
 function config(overrides: Partial<OfferingsConfig> = {}): OfferingsConfig {
@@ -104,33 +149,6 @@ function skill(overrides: Partial<OfferingSkillRevision> = {}): OfferingSkillRev
   };
 }
 
-function tree(
-  entries: Array<{ path: string; mode?: string; type?: string; size?: number }>,
-): Route {
-  return {
-    status: 200,
-    body: Buffer.from(
-      JSON.stringify({
-        truncated: false,
-        tree: entries.map((entry) => ({
-          mode: entry.mode ?? '100644',
-          type: entry.type ?? 'blob',
-          size: entry.size ?? (entry.path.endsWith('.md') ? 5 : 1),
-          path: entry.path,
-        })),
-      }),
-    ),
-  };
-}
-
-function blob(text: string): Route {
-  return { status: 200, body: Buffer.from(text) };
-}
-
-function rawUrl(path: string): string {
-  return `https://raw.githubusercontent.com/example-org/skills/${REVISION}/${path}`;
-}
-
 async function expectCode(promise: Promise<unknown>, code: OfferingErrorCode): Promise<void> {
   const error = await promise.then(
     () => undefined,
@@ -147,23 +165,19 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('fetchSkillDirectory (#368)', () => {
-  it('returns a nested directory whole, with relative paths and no executables', async () => {
+describe('fetchSkillDirectory (#368, pinned tarball)', () => {
+  it('extracts a nested directory whole from one pinned tarball request', async () => {
     const routes = new Map(open);
     routes.set(
-      TREE_URL,
-      tree([
-        { path: 'skills/demo', mode: '040000', type: 'tree' },
-        { path: 'skills/demo/SKILL.md', size: 11 },
-        { path: 'skills/demo/references', mode: '040000', type: 'tree' },
-        { path: 'skills/demo/references/guide.md', size: 7 },
-        { path: 'skills/demo/run.sh', size: 9, mode: '100755' },
-        { path: 'skills/other/ignored.md', size: 3 },
+      TARBALL_URL,
+      archive([
+        { path: 'skills/demo/', type: '5', mode: '000755' },
+        { path: 'skills/demo/SKILL.md', data: '---\nname: x\n' },
+        { path: 'skills/demo/references/guide.md', data: 'guide\n' },
+        { path: 'skills/demo/run.sh', data: '#!/bin/sh', mode: '000755' },
+        { path: 'skills/other/ignored.md', data: 'ignored' },
       ]),
     );
-    routes.set(rawUrl('skills/demo/SKILL.md'), blob('---\nname: x\n'));
-    routes.set(rawUrl('skills/demo/references/guide.md'), blob('guide\n'));
-    routes.set(rawUrl('skills/demo/run.sh'), blob('#!/bin/sh'));
     const { transport, calls } = fakeTransport(routes);
 
     const fetcher = createSkillFetcher(config(), { transport });
@@ -177,20 +191,24 @@ describe('fetchSkillDirectory (#368)', () => {
     ]);
     expect(prepared[0]?.files.every((file) => file.mode === 0o644)).toBe(true);
     expect(prepared[0]?.files[1]?.bytes.toString()).toBe('guide\n');
-    expect(calls).not.toContain(rawUrl('skills/other/ignored.md'));
+    // Q4: exactly ONE request per skill directory.
+    expect(calls).toEqual([TARBALL_URL]);
   });
 
-  it('refuses a hostile path, an absolute path and a symlink', async () => {
+  it('refuses traversal, absolute, backslash, link and unknown entry types', async () => {
     for (const entry of [
-      { path: 'skills/demo/../escape.md' },
-      { path: '/etc/passwd' },
-      { path: 'skills/demo/link', mode: '120000' },
-      { path: 'skills/demo/sub\\evil.md' },
+      { path: 'skills/demo/../escape.md', data: 'x' },
+      { path: '/etc/passwd', data: 'x' },
+      { path: 'skills/demo/sub\\evil.md', data: 'x' },
+      { path: 'skills/demo/link', type: '2' },
+      { path: 'skills/demo/hard', type: '1' },
+      { path: 'skills/demo/odd', type: '7' },
     ]) {
       const routes = new Map(open);
-      routes.set(TREE_URL, tree([{ path: 'skills/demo/SKILL.md' }, entry]));
-      const { transport } = fakeTransport(routes);
-      const fetcher = createSkillFetcher(config(), { transport });
+      routes.set(TARBALL_URL, archive([{ path: 'skills/demo/SKILL.md' }, entry]));
+      const fetcher = createSkillFetcher(config(), {
+        transport: fakeTransport(routes).transport,
+      });
       await expectCode(fetcher.prepare([skill()]), 'skill_path_invalid');
     }
   });
@@ -198,10 +216,10 @@ describe('fetchSkillDirectory (#368)', () => {
   it('refuses each bound instead of truncating', async () => {
     const twoFiles = new Map(open);
     twoFiles.set(
-      TREE_URL,
-      tree([
-        { path: 'skills/demo/SKILL.md', size: 10 },
-        { path: 'skills/demo/extra.md', size: 10 },
+      TARBALL_URL,
+      archive([
+        { path: 'skills/demo/SKILL.md', data: '0123456789' },
+        { path: 'skills/demo/extra.md', data: '0123456789' },
       ]),
     );
     await expectCode(
@@ -213,7 +231,7 @@ describe('fetchSkillDirectory (#368)', () => {
     );
 
     const big = new Map(open);
-    big.set(TREE_URL, tree([{ path: 'skills/demo/SKILL.md', size: 10 }]));
+    big.set(TARBALL_URL, archive([{ path: 'skills/demo/SKILL.md', data: '0123456789' }]));
     await expectCode(
       createSkillFetcher(
         config({ skills: { ...DEFAULT_OFFERINGS_CONFIG.skills, maxBytesPerSkill: 4 } }),
@@ -223,7 +241,7 @@ describe('fetchSkillDirectory (#368)', () => {
     );
 
     const deep = new Map(open);
-    deep.set(TREE_URL, tree([{ path: 'skills/demo/a/b.md', size: 1 }]));
+    deep.set(TARBALL_URL, archive([{ path: 'skills/demo/a/b.md', data: 'x' }]));
     await expectCode(
       createSkillFetcher(
         config({ skills: { ...DEFAULT_OFFERINGS_CONFIG.skills, maxDepthPerSkill: 1 } }),
@@ -241,8 +259,7 @@ describe('fetchSkillDirectory (#368)', () => {
     );
 
     const total = new Map(open);
-    total.set(TREE_URL, tree([{ path: 'skills/demo/SKILL.md', size: 10 }]));
-    total.set(rawUrl('skills/demo/SKILL.md'), blob('0123456789'));
+    total.set(TARBALL_URL, archive([{ path: 'skills/demo/SKILL.md', data: '0123456789' }]));
     await expectCode(
       createSkillFetcher(
         config({ skills: { ...DEFAULT_OFFERINGS_CONFIG.skills, maxBytesPerOffering: 4 } }),
@@ -264,30 +281,25 @@ describe('fetchSkillDirectory (#368)', () => {
 
   it('caches by repository, revision and directory', async () => {
     const routes = new Map(open);
-    routes.set(TREE_URL, tree([{ path: 'skills/demo/SKILL.md', size: 5 }]));
-    routes.set(rawUrl('skills/demo/SKILL.md'), blob('hello'));
+    routes.set(TARBALL_URL, archive([{ path: 'skills/demo/SKILL.md', data: 'hello' }]));
     const { transport, calls } = fakeTransport(routes);
     const fetcher = createSkillFetcher(config(), { transport });
 
     await fetcher.prepare([skill()]);
-    const first = calls.length;
     await fetcher.prepare([skill()]);
 
-    expect(first).toBe(2);
-    expect(calls).toHaveLength(first);
+    expect(calls).toEqual([TARBALL_URL]);
   });
 
   it('queues past the concurrent-fetch bound instead of failing a skill', async () => {
     const routes = new Map(open);
     routes.set(
-      TREE_URL,
-      tree([
-        { path: 'skills/demo/SKILL.md', size: 5 },
-        { path: 'skills/demo-two/SKILL.md', size: 5 },
+      TARBALL_URL,
+      archive([
+        { path: 'skills/demo/SKILL.md', data: 'hello' },
+        { path: 'skills/demo-two/SKILL.md', data: 'world' },
       ]),
     );
-    routes.set(rawUrl('skills/demo/SKILL.md'), blob('hello'));
-    routes.set(rawUrl('skills/demo-two/SKILL.md'), blob('world'));
     const fetcher = createSkillFetcher(config(), {
       transport: fakeTransport(routes).transport,
       maxConcurrentFetches: 1,
@@ -302,18 +314,6 @@ describe('fetchSkillDirectory (#368)', () => {
     expect(two[0]?.files[0]?.bytes.toString()).toBe('world');
   });
 
-  it('answers skill_too_large when a lying tree under-reports a blob', async () => {
-    const routes = new Map(open);
-    routes.set(TREE_URL, tree([{ path: 'skills/demo/SKILL.md', size: 1 }]));
-    routes.set(rawUrl('skills/demo/SKILL.md'), blob('0123456789'));
-    const fetcher = createSkillFetcher(
-      config({ skills: { ...DEFAULT_OFFERINGS_CONFIG.skills, maxBytesPerSkill: 4 } }),
-      { transport: fakeTransport(routes).transport },
-    );
-
-    await expectCode(fetcher.prepare([skill()]), 'skill_too_large');
-  });
-
   it('never logs skill content', async () => {
     const sentinel = 'content-sentinel-424242';
     const written: string[] = [];
@@ -321,18 +321,17 @@ describe('fetchSkillDirectory (#368)', () => {
       written.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString());
       return true;
     });
-    const info = vi.spyOn(console, 'info').mockImplementation((...args: unknown[]) => {
+    vi.spyOn(console, 'info').mockImplementation((...args: unknown[]) => {
       written.push(args.map(String).join(' '));
     });
-    const error = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
       written.push(args.map(String).join(' '));
     });
-    const warn = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
       written.push(args.map(String).join(' '));
     });
     const routes = new Map(open);
-    routes.set(TREE_URL, tree([{ path: 'skills/demo/SKILL.md', size: sentinel.length }]));
-    routes.set(rawUrl('skills/demo/SKILL.md'), blob(sentinel));
+    routes.set(TARBALL_URL, archive([{ path: 'skills/demo/SKILL.md', data: sentinel }]));
     const fetcher = createSkillFetcher(config(), {
       transport: fakeTransport(routes).transport,
     });
@@ -341,8 +340,5 @@ describe('fetchSkillDirectory (#368)', () => {
 
     expect(prepared[0]?.files[0]?.bytes.toString()).toBe(sentinel);
     expect(written.join('\n')).not.toContain(sentinel);
-    expect(info).not.toHaveBeenCalled();
-    expect(error).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
   });
 });

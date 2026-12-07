@@ -1740,10 +1740,17 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
       if (replied) return; // the ensure already answered (500/502/507)
       try {
+        // #368 — a skill start failure is cleared ONLY by the channel's
+        // confirmation. A manual Start that returns before confirmation must
+        // not claim the agent is ready, and must keep the typed error.
+        const skillGatePending =
+          lookup.agent.offeringStartError === 'skill_install_failed' ||
+          lookup.agent.offeringStartError === 'skill_install_unsupported';
         const status = await runtime.start(lookup.agent);
         // #367 r2 — a successful start clears the offering auto-start's
-        // recorded failure, so the setup read no longer reports it.
-        if (lookup.agent.offering !== undefined) {
+        // recorded failure, so the setup read no longer reports it. A pending
+        // skill delivery keeps its error (the channel clears it on confirm).
+        if (lookup.agent.offering !== undefined && !skillGatePending) {
           await store.setOfferingStartError(lookup.agent.id, null).catch((err) => {
             req.log.warn(
               { agentId: lookup.agent.id, err },
@@ -1770,7 +1777,14 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
         return reply
           .code(202)
-          .send(toAgentDetail(detail.agent, lookup.role, detail.shares, status));
+          .send(
+            toAgentDetail(
+              detail.agent,
+              lookup.role,
+              detail.shares,
+              skillGatePending && status === 'running' ? 'starting' : status,
+            ),
+          );
       } catch (err) {
         // #179 — the runtime's in-lock re-check can 404 a start whose
         // pre-lock auth read predates a concurrent DELETE (the same

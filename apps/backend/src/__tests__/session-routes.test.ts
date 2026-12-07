@@ -72,12 +72,15 @@ function captureLogger(): CapturedLogs {
 function createFakeRegistry(): {
   registry: ChannelRegistry;
   live: Set<string>;
+  blocked: Set<string>;
   sent: Array<{ agentId: string; frame: SessionFrame }>;
 } {
   const live = new Set<string>();
+  const blocked = new Set<string>();
   const sent: Array<{ agentId: string; frame: SessionFrame }> = [];
   return {
     live,
+    blocked,
     sent,
     registry: {
       register() {
@@ -92,8 +95,12 @@ function createFakeRegistry(): {
       has(agentId) {
         return live.has(agentId);
       },
+      canExecute(agentId) {
+        return live.has(agentId) && !blocked.has(agentId);
+      },
+      setExecuteAllowed() {},
       send(agentId, frame) {
-        if (!live.has(agentId)) return false;
+        if (!live.has(agentId) || blocked.has(agentId)) return false;
         sent.push({ agentId, frame });
         return true;
       },
@@ -105,6 +112,8 @@ interface RouteFixture {
   app: FastifyInstance;
   memory: MemorySessions;
   live: Set<string>;
+  /** #368 — agents whose channel must not execute yet (skills unconfirmed). */
+  blocked: Set<string>;
   sent: Array<{ agentId: string; frame: SessionFrame }>;
   publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }>;
   timing: { responseSeen: boolean };
@@ -177,6 +186,7 @@ async function createRouteFixture(opts?: {
     app,
     memory,
     live: fake.live,
+    blocked: fake.blocked,
     sent: fake.sent,
     publishes,
     timing,
@@ -769,6 +779,41 @@ describe('#355 session API authorization', () => {
       expect(logged).not.toContain(sentinel);
       expect(logged).not.toContain(`${sentinel} world`);
       expect(logged).not.toContain('new title candidate');
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it('POST …/messages, channel up but skills unconfirmed: queued, delivered only once executable', async () => {
+    const f = await createRouteFixture();
+    try {
+      const owner = withSession(f.app, OWNER);
+      const created = await owner({ method: 'POST', url: sessionsUrl(f.agentA.id) });
+      const sessionId = (created.json() as { id: string }).id;
+
+      // The channel is live but its offering skills are not confirmed yet:
+      // the service must queue, never send the prompt.
+      f.live.add(f.agentA.id);
+      f.blocked.add(f.agentA.id);
+      const res = await owner({
+        method: 'POST',
+        url: sessionUrl(f.agentA.id, sessionId, '/messages'),
+        payload: { text: 'before confirmation' },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(
+        f.sent.filter(
+          (entry) => (entry.frame as { command?: { kind?: string } }).command?.kind === 'prompt',
+        ),
+      ).toHaveLength(0);
+      const prompt = f.memory.outbox.find((row) => row.kind === 'prompt');
+      expect(prompt?.deliveredAt).toBeNull();
+
+      // The confirmation marks the socket executable; the same prompt is now
+      // what the channel's post-confirmation flush delivers.
+      f.blocked.delete(f.agentA.id);
+      const pending = f.memory.listUndelivered(f.agentA.id).filter((row) => row.kind === 'prompt');
+      expect(pending.map((row) => row.id)).toContain(prompt?.id);
     } finally {
       await f.app.close();
     }
