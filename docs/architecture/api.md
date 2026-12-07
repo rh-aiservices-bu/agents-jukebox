@@ -1145,7 +1145,7 @@ work happens in the session host; the backend only carries frames
 | `PUT /api/agents/:id/memory-remote` | `{ url, credentialName? }` | owner only | `200 MemoryRemote`; `url: null` clears |
 | `POST /api/agents/:id/memory-remote/push` | — | owner only | `200 { pushed: true }` (a failure returns its mapped code and records `lastErrorCode`) |
 | `GET /api/agents/:id/files/export` | `dir=<home-relative>` | owner, shared | `200 application/x-tar` streamed with `Content-Length`, `no-store`, `nosniff` |
-| `POST /api/agents/:id/files/import` | `dir=<home-relative>`; raw `application/x-tar` body, `Content-Length` required | owner only | `201 { dir, bytes, entries, sha256 }` |
+| `POST /api/agents/:id/files/import` | `dir=<home-relative>`; raw tar body (`application/x-tar` recommended, any raw body is streamed), `Content-Length` required | owner only | `201 { dir, bytes, entries, sha256 }` |
 
 **Access.** `commit` must match `^[0-9a-f]{7,40}$` (`400 invalid_commit`
 before any frame) and a tag must match `SAVE_POINT_TAG_PATTERN` plus the
@@ -1190,7 +1190,7 @@ untouched and writes nothing outside it.
 (`agentId`, a 12-char commit, `outcome`), `save_point.tag` (`agentId`, commit,
 `tag`), `memory.remote.set` (`agentId`, `haveUrl`, `haveCredential`,
 `outcome`), `memory.remote.push` (`agentId`, booleans, `outcome`),
-`file.export` and `file.import` (`agentId`, `bytes`, `entries`). The remote
+`file.export` (`agentId`, `bytes`) and `file.import` (`agentId`, `bytes`, `entries`). The remote
 URL, a credential name+value pair and any file content never reach a line.
 
 ### `GET /api/agents/:id/approved-rules` (#193)
