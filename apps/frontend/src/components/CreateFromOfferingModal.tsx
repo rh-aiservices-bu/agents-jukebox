@@ -9,9 +9,11 @@
  * before upload, the existing name rules and the first-task bound. A JSON
  * document gets a client-side summary (the Q3 decision: JSON only, no new
  * frontend dependency; YAML shows the file name and size). A 422 renders the
- * refused rule names the server reports. The idempotency key is generated in
- * the browser once per open and reused on a retry, so a network failure never
- * creates a second agent.
+ * refused rule names the server reports. The idempotency key is minted in
+ * the browser for one exact submission and reused only by an identical
+ * resubmission, so a retry after a network failure never creates a second
+ * agent, while editing the document, the name or the first task rotates the
+ * key instead of answering 409 `idempotency_conflict`.
  *
  * The modal never shows or stores a credential value: an offering names
  * bindings, and the setup page (#369) is where the user provides what is
@@ -179,13 +181,20 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
   // late completion of a superseded read is discarded (round 2).
   const [isReading, setIsReading] = useState(false);
   const readSequence = useRef(0);
-  // The bytes currently shown. A selection whose content differs is a new
-  // creation and mints a new key; the same bytes keep the key so a retry
-  // after a network error still answers with the one recorded agent.
-  const lastDocument = useRef<string | undefined>(undefined);
-  // One key per confirmed creation. Replaced when the file content changes
-  // (a new creation) and reused on a retry of the same content.
-  const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
+  // The idempotency key belongs to ONE exact submission: the server's
+  // idempotency hash covers the offering document, the name and the first
+  // task (taskInputs is always `{}` here). An identical resubmission — the
+  // retry after an ambiguous failure — reuses the key; editing any of those
+  // three fields rotates it, because the old key would answer 409
+  // `idempotency_conflict` for the changed body. The first task is compared
+  // as it is sent (whitespace-only is absent).
+  const pendingKey = useRef<
+    | {
+        key: string;
+        submission: { document: string; name: string; firstTask: string | undefined };
+      }
+    | undefined
+  >(undefined);
 
   const onFileSelected = async (file: File | undefined): Promise<void> => {
     const readId = readSequence.current + 1;
@@ -232,10 +241,6 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
       // the document the modal would post.
       return;
     }
-    if (text !== lastDocument.current) {
-      lastDocument.current = text;
-      setIdempotencyKey(crypto.randomUUID());
-    }
     setDocument(text);
     setSummary(summarizeOffering(text));
     setIsReading(false);
@@ -264,6 +269,19 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
     setIsSubmitting(true);
     setFormError(undefined);
     setRules(undefined);
+    const firstTaskValue = firstTask.trim() === '' ? undefined : firstTask;
+    const current = pendingKey.current;
+    const key =
+      current !== undefined &&
+      current.submission.document === document &&
+      current.submission.name === name &&
+      current.submission.firstTask === firstTaskValue
+        ? current.key
+        : crypto.randomUUID();
+    pendingKey.current = {
+      key,
+      submission: { document, name, firstTask: firstTaskValue },
+    };
     try {
       const result = await createAgentFromOffering({
         offering: { document },
@@ -273,8 +291,8 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
         // error. The route defaults a missing `taskInputs` to `{}`; the wire
         // type requires the key, so it is sent empty.
         taskInputs: {},
-        ...(firstTask.trim() === '' ? {} : { firstTask }),
-        idempotencyKey,
+        ...(firstTaskValue === undefined ? {} : { firstTask: firstTaskValue }),
+        idempotencyKey: key,
       });
       onCreated(result.agent);
     } catch (err) {

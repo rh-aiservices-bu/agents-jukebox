@@ -322,10 +322,14 @@ describe('status', () => {
         missing: [{ kind: 'connection', name: 'github' }],
       },
     }));
-    const result = await cli(['--status', 'agent-1', '--base-url', baseUrl]);
+    const result = await cli(
+      ['--status', 'agent-1', '--base-url', baseUrl, '--token-env', 'AJ_STATUS_TOKEN'],
+      { AJ_STATUS_TOKEN: TOKEN },
+    );
     assert.equal(result.code, 0);
     assert.equal(requests[0]?.method, 'GET');
     assert.equal(requests[0]?.url, '/api/agents/agent-1/setup');
+    assert.equal(requests[0]?.headers.authorization, `Bearer ${TOKEN}`);
     assert.match(result.stdout, /agent: agent-1/);
     assert.match(result.stdout, /setup: not ready/);
     assert.match(result.stdout, /- connection github/);

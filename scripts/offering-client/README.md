@@ -9,13 +9,15 @@ setup status of an existing agent. The integration guide is
 Node only, no dependency. Usage:
 
 ```bash
-# create (the token is read from an environment variable or a file)
+# create (the delegated token is read from an environment variable or a file)
 AJ_TOKEN=... node scripts/offering-client/create.mjs \
   --file offering.yaml --name lisa-paul \
+  --token-env AJ_TOKEN \
   --base-url https://agents-jukebox-aj-dev.apps.cluster.example
 
-# read the setup status of the agent it created
-node scripts/offering-client/create.mjs --status <agentId> \
+# read the setup status of the agent it created (the same token source)
+AJ_TOKEN=... node scripts/offering-client/create.mjs --status <agentId> \
+  --token-env AJ_TOKEN \
   --base-url https://agents-jukebox-aj-dev.apps.cluster.example
 ```
 

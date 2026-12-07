@@ -183,6 +183,11 @@ different body or a different name.
 - Print or hold the key somewhere the user can reach: the reference client
   prints it before the request so a failed run can be retried with
   `--key <the key>`.
+- The console's create-from-file modal keeps the key while the document, the
+  name and the first task are unchanged, and mints a new one the moment one
+  of them is edited: the edited body under the old key would answer `409`
+  `idempotency_conflict`. An identical resubmission — the retry after a
+  network failure — keeps the key.
 
 ## The setup status and how the agent starts
 
@@ -274,8 +279,9 @@ node scripts/offering-client/create.mjs --file offering.json --name lisa-paul \
   --token-file ~/.config/agents-jukebox/delegated-token \
   --base-url https://agents-jukebox-aj-dev.apps.cluster.example
 
-# 5. Read the setup status later.
+# 5. Read the setup status later (the client always needs its token source).
 node scripts/offering-client/create.mjs --status 6b1f0f2e-... \
+  --token-file ~/.config/agents-jukebox/delegated-token \
   --base-url https://agents-jukebox-aj-dev.apps.cluster.example
 ```
 
@@ -288,10 +294,17 @@ the first task; it refuses a document larger than 256 KiB before uploading.
 client that already has a delegated token):
 
 ```bash
+# The Authorization header is read from stdin, never passed as an argument:
+# `-H "Authorization: Bearer $TOKEN"` expands the token into curl's argv,
+# where any local process can read it (`ps`, /proc/<pid>/cmdline). The
+# heredoc reaches curl over a pipe, so the token never appears on a command
+# line.
 curl -sS -X POST "$BASE_URL/api/agents/from-offering" \
-  -H "Authorization: Bearer $TOKEN" \
+  -H @- \
   -H 'Content-Type: application/json' \
-  --data @request.json
+  --data @request.json <<EOF
+Authorization: Bearer $TOKEN
+EOF
 ```
 
 ## What a client must never do

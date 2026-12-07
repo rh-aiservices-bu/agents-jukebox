@@ -43,9 +43,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   JSON offering, see a JSON-only summary (id, name, version, harness, image
   registry, interfaces, required connections, network openings; YAML shows the
   name and size and leaves the detail to the server), name the agent,
-  optionally give a first task and create it. The idempotency key is generated
-  once per open and reused on a retry, a 422 lists every refused rule name,
-  and success opens the new agent. `docs/architecture/provisioning-guide.md`
+  optionally give a first task and create it. The idempotency key is minted
+  for one exact submission (document, name, first task) and reused only by an
+  identical retry; editing any hashed field rotates it, a 422 lists every
+  refused rule name, and success opens the new agent. `docs/architecture/provisioning-guide.md`
   documents both request forms, the rules and their error codes, the
   idempotency key, the setup status and auto-start, the delegated identity
   (the S20 exchange; the owner is the token's `sub`; never an administrator)

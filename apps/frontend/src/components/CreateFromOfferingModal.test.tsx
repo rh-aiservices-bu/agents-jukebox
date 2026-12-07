@@ -277,6 +277,53 @@ describe('CreateFromOfferingModal', () => {
     expect(keys[1]).not.toBe(keys[0]);
   });
 
+  it('rotates the key on a name or first-task edit and reuses it for an identical retry (#370 round 3)', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        bodies.push(String(init?.body));
+        throw new TypeError('connection reset');
+      }),
+    );
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={vi.fn()} />);
+    chooseFile(JSON.stringify(OFFERING), 'paul.json');
+    await screen.findByText('Paul');
+    fillName('agent-one');
+
+    // Each submit fails at the network layer, so the modal stays open and the
+    // next click is a retry of the same creation.
+    const submit = async (expected: number): Promise<string | undefined> => {
+      const button = screen.getByRole('button', { name: 'Create' });
+      fireEvent.click(button);
+      await vi.waitFor(() => expect(bodies).toHaveLength(expected));
+      await vi.waitFor(() => expect(button).toBeEnabled());
+      expect(await screen.findByText('The server could not be reached.')).toBeInTheDocument();
+      const parsed = JSON.parse(bodies[expected - 1] ?? '') as { idempotencyKey?: unknown };
+      return typeof parsed.idempotencyKey === 'string' ? parsed.idempotencyKey : undefined;
+    };
+
+    const first = await submit(1);
+    expect(first).toBeDefined();
+    // An identical resubmission is the retry of that creation: same key.
+    expect(await submit(2)).toBe(first);
+    // The enemy of the recorded agent: the name is part of the server's
+    // idempotency hash, so an edited name must carry a new key.
+    fillName('agent-two');
+    const renamed = await submit(3);
+    expect(renamed).toBeDefined();
+    expect(renamed).not.toBe(first);
+    // The first task is hashed too.
+    fireEvent.change(screen.getByLabelText('First task'), {
+      target: { value: 'Review the repository.' },
+    });
+    const withTask = await submit(4);
+    expect(withTask).toBeDefined();
+    expect(withTask).not.toBe(renamed);
+    // And an identical resubmission of the edited form keeps ITS key.
+    expect(await submit(5)).toBe(withTask);
+  });
+
   it('does not send a create without a name or a file', () => {
     const mock = stubApi({ 'POST /api/agents/from-offering': { status: 201, body: AGENT } });
     render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={vi.fn()} />);
