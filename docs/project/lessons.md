@@ -2388,20 +2388,24 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   network row starts with `deployment.md` § Sandbox egress. Record the
   probes and quoted values in the milestone notes; this section is not a
   pass.
-- **The gate needs a rebuilt session host and ocbox.** #374's failed-turn
+- **The gate needs the rebuilt session host and ocbox.** #374's failed-turn
   fix is in `apps/session-host/src/host.ts`; the host is copied into the
   ocbox image from `images/ocbox/session-host.pin`, and `aj-hold` ships from
-  `images/ocbox/`. The pins committed in this tree predate M26, so a console
-  rebuild alone cannot prove host-side behaviour: the sequence is
+  `images/ocbox/`. The tree now pins the M26 chain (session-host `0.1.0-12`,
+  ocbox `1.19.3-19`), so a console rebuilt from it carries those defaults;
+  the live `harnesses.ocbox` row still needs saving with the new pin,
+  because the boot seed is `ON CONFLICT (key) DO NOTHING` and a committed
+  default is not proof the existing row changed. The chain remains
   session-host image → `session-host.pin` → harness-images `ocbox` →
   `DEFAULT_HARNESS_CATALOG.ocbox` (`apps/backend/src/config.ts`) → console
-  image, plus saving the live `harnesses.ocbox` row with the new pin. The
-  compiled catalog default is only a seed/fallback.
-- **The reconciler lease is derived, not configured.** At the compiled
-  defaults the supported step envelope is 2 950 000 ms and the lease rounds
-  to 3 000 000 ms (`reconciler/lease.ts`). The derivation sums the delete
-  admission plus the `waitDeleted` leg, seven create-class and six
-  read-class RPC deadlines plus the paginated profile list, the awaited
+  image.
+- **The reconciler lease is derived, not configured.** The TTL prices the
+  deployment's loaded deadlines (`index.ts`): the shipped 45 s delete
+  default gives a 2 880 000 ms envelope and a 2 940 000 ms (49 min) lease.
+  Only a loop built without those values falls back to the compiled 80 s
+  delete maximum — 2 950 000 ms → 3 000 000 ms (50 min). The derivation
+  sums the delete admission plus the `waitDeleted` leg, seven create-class
+  and six read-class RPC deadlines plus the paginated profile list, the awaited
   ConfigMap GET, 19 database statements under both statement and query
   timers, 16 pool checkouts and one minute of slack. Raising any deployment
   deadline lengthens the crash-recovery window, because an expired lease is
@@ -2416,10 +2420,16 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   the lease is priced from; the environment values are the contract.
 - **The session presence word is last-writer-wins.** `agent_status.session_state`
   is overwritten by whichever session reported last, so the idle rule tests
-  every session's latest lifecycle event. A `turn_started` counts only for
-  two idle sweeps (60 s); an `error` word is terminal evidence from its
-  stamp. The host now emits `turn_ended` on a recoverable prompt failure,
-  so a failed turn cannot pin an agent running forever.
+  every session's latest lifecycle event. A live turn — the latest lifecycle
+  event in the current run is `turn_started` with no `turn_ended` — blocks
+  regardless of age: a long turn is never stopped. Only a bare
+  `working`/`blocked` status word with no live marker ages, past the
+  two-sweep stale-word grace; an `error` word is terminal evidence from its
+  stamp. Turns end at the source: the host emits `turn_ended` on a
+  recoverable prompt failure, and at boot it appends `turn_ended` reason
+  `host_restart` for every turn the previous incarnation left in its journal
+  (idempotent on a second boot), so neither a failed prompt nor a killed
+  host pins an agent running forever.
 - **A refused wake keeps the message.** A cap-refused message commits its
   user event and prompt row with `delivered_at IS NULL`; that row is the
   durable undelivered mark, and the client's retry is a start, not a

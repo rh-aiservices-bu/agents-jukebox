@@ -770,11 +770,11 @@ caps are still per pod, so `replicaCount: 1` stays for those.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| poll | `3 s` | a due row is observed at most this late; a route's intent signals the loop immediately |
+| poll | `3 s` | cadence, not a latency bound: the next tick starts 3 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately |
 | re-observe | `5 s` / `2 s` | converged / transitional rows |
 | observation retry | `10 s` | a failed gateway read burns no attempt |
 | step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
-| lease TTL | derived | the next whole minute strictly above the full supported step envelope; 3 000 000 ms (50 min) at the compiled defaults |
+| lease TTL | derived | the next whole minute strictly above the full supported step envelope; 2 940 000 ms (49 min) at the shipped 45 s delete default, 3 000 000 ms (50 min) only at the compiled fallback bounds |
 
 The TTL is derived at boot from the deployment's own deadlines
 (`deriveReconcileLeaseTtlMs`): both delete legs
@@ -785,6 +785,11 @@ read-class calls plus the paginated profile list
 Kubernetes client's 10 s wall-clock deadline), 19 database statements under
 both `DATABASE_STATEMENT_TIMEOUT_MS` and `DATABASE_QUERY_TIMEOUT_MS`, 16
 pool checkouts under `DATABASE_CONNECT_TIMEOUT_MS`, and one minute of slack.
+With the shipped defaults (45 s delete, 15 s read, 30 s create; 10 s
+statement, 30 s query, 10 s connect) the envelope is 2 880 000 ms and the
+TTL 2 940 000 ms (49 min); the 50 min figure belongs to the compiled
+fallback used only by a loop built without the deployment values (80 s
+delete maximum).
 No renewal is needed for a supported step; the heartbeat only covers a
 pathological process pause. **A configurable deadline added to a step must
 be added to `ReconcileStepBounds`**, or the lease no longer covers it.
@@ -821,7 +826,16 @@ stops on the first sweeps, and its volume and session history remain. The
 rule is the reconciler's third path (a 30 s compiled cadence, no cron, no
 second scheduler); web-only agents never stop, and a missing catalog row, an
 unknown interface list or a chat-declared row without the channel wire
-degrades to web. Only an administrator's `0` disables a class.
+degrades to web. Only an administrator's `0` disables a class. A live turn —
+a `turn_started` with no `turn_ended` in the current run — blocks the stop
+regardless of age, so a long turn is never stopped; turns end at the source:
+a recoverable prompt failure emits `turn_ended`, and a booted host emits
+`turn_ended` reason `host_restart` for every turn its predecessor left in the
+journal. Only a bare `working`/`blocked` session word with no live marker
+ages, past the two-sweep stale-word grace. A chat agent that was never
+prompted still sleeps: with no live session word the clock runs from the
+later of `running_since` (the observed → `running` transition) and
+`last_activity_at`.
 
 The agent-side hold ships in the **ocbox** image: `aj-hold [<n><s|m|h|d>]`
 writes `$HOME/.jukebox/idle-hold` (one epoch-seconds expiry, capped at 24 h)
@@ -829,15 +843,18 @@ and `aj-hold release` removes it; the console reads it with one fixed-literal,
 5 s-bounded exec only when the deadline is due, and a read failure defers the
 stop. **Image chain (deploy-only).** Two changes of this milestone ride the
 sandbox images: `aj-hold` is added under `images/ocbox/`, and #374's
-failed-turn fix is in `apps/session-host/src/host.ts`, which ocbox copies
+turn-ending fixes (a recoverable prompt failure, and the boot-time
+`turn_ended` reason `host_restart` for a turn a crashed incarnation left in
+the journal) are in `apps/session-host/src/host.ts`, which ocbox copies
 from `images/ocbox/session-host.pin`. A live gate therefore needs the full
 chain — session-host image build → `session-host.pin` → harness-images
 `ocbox` build → `DEFAULT_HARNESS_CATALOG.ocbox` in
 `apps/backend/src/config.ts` → console image — and the live `harnesses.ocbox`
 row must be saved with the new pin (the compiled catalog default is a
-seed/fallback, not an override). The pins committed in this tree predate
-M26; bumping them and deploying are the owner's gate step, and neither is a
-chart value.
+seed/fallback, not an override — the boot seed is `ON CONFLICT (key) DO
+NOTHING`). The tree pins the M26 chain (session-host `0.1.0-12`, ocbox
+`1.19.3-19`); deploying it and saving the live catalog row are the owner's
+gate step, and neither is a chart value.
 
 A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
 and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry

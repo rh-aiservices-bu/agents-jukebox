@@ -729,7 +729,9 @@ most 32768 UTF-8 bytes (`400 invalid_message`). The session must be
 `running` and `starting` accept the message without a cap read; `off`,
 `error` and `stopping` are wakeable. For a wakeable agent the AGENT OWNER's
 running cap is checked before the append (`running`/`starting` occupy a
-slot, `error` does not). Over the cap: the user event and its `prompt`
+slot — and so does an observed `running`/`starting` sandbox whose display
+word is `error`; a genuinely stopped/errored sandbox is free — § Status
+projection). Over the cap: the user event and its `prompt`
 outbox row still commit (the row's `delivered_at IS NULL` is the durable
 "undelivered" mark) and the route answers `409 running_limit_reached` with
 the message kept; no wake is written. Under the cap: the event and prompt
@@ -2607,7 +2609,7 @@ settings; `0` disables a class). Web-only agents never stop.
 |---|---|---|
 | class | one catalog read: chat when the row passes `isChatCatalogDeclared` and the channel is wired; terminal when it declares `terminal` and is not chat; else web | web = never |
 | period | `quotas.idleStopMinutes` (chat) / `idleStopTerminalMinutes` (terminal), shortened only by `agents.offering_idle_stop_minutes` | `min(admin, offering)`; an offering can never disable, extend or outlive policy |
-| idle evidence | chat: the session tier — `idle` and `error` count (a failed turn is idle from its error stamp), a `working`/`blocked` word with no live turn marker blocks only while fresh, past the two-sweep stale-word grace it counts from its stamp; terminal: the session tier (same aging), else the reported tier, else the manifest tier — `idle` counts, `working`/`blocked` blocks, no aging; a null tier is not evidence | no evidence = no stop |
+| idle evidence | chat: the session tier — `idle` and `error` count (a failed turn is idle from its error stamp), a `working`/`blocked` word with no live turn marker blocks only while fresh, past the two-sweep stale-word grace it counts from its stamp; with no live session word the clock runs from the later of `running_since` and `last_activity_at`, so a never-prompted chat agent still warns and stops; terminal: the session tier (same aging), else the reported tier, else the manifest tier — `idle` counts, `working`/`blocked` blocks, no aging; a null terminal tier is not evidence | no evidence at all = no stop |
 | turn evidence | any session's latest lifecycle event is `turn_started` in this run (no `turn_ended`), regardless of age | any live turn = no stop — a long turn is never stopped, even when a reconnect ACK already marked its prompt delivered; a failed turn ends with `turn_ended` at the source, a booted host ends the turns its predecessor left in the journal (`turn_ended`, reason `host_restart`, fix r5), and a marker from a previous sandbox run is ignored |
 | idle-since | `agent_status.last_activity_at`, max'd with the last terminal detach | a lower bound on the true idle age (late, never early) |
 | terminal attached | the in-process attachment registry (one console replica) | any socket = no stop |
@@ -2616,6 +2618,12 @@ settings; `0` disables a class). Web-only agents never stop.
 | delivered prompt | `session_outbox` `kind = 'prompt'` the host acked (`delivered_at`) within two sweeps of the commit (60 s at the current 30 s cadence) | any = no stop — the turn's first `working` status event may still be in flight |
 | keep-running | `agents.keep_running_until > now()` | suppresses the stop until the expiry |
 | hold | `$HOME/.jukebox/idle-hold` in the sandbox, read by ONE bounded exec only when the deadline is due (`aj-hold`, 24 h cap; a missing/expired/unparsable value is no hold; a read failure defers) | suppresses the stop |
+
+`running_since` is the last durable observed → `running` transition (cleared
+when the row leaves running; the upgrade seed and migration 031 backfill it,
+`updated_at` as a lower bound). Chat with no live session word counts from
+the later of it and `last_activity_at`, so a wake does not inherit a stale
+idle age and a never-prompted agent still stops.
 
 The stop is the guarded system form of `setDesiredState`: under the `agents`
 row lock it re-checks the intent, the keep-running expiry, the queued

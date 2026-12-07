@@ -230,8 +230,12 @@
   reads that record, never the live catalog.
 - #374's idle sweep (`reconciler/idle.ts`, `db/stores/idle-store.ts`) runs
   after the seed and before the claim: 30 s cadence, no lease, one cached
-  catalog read, the session/terminal evidence and aging rules from ADR-018,
-  and the guarded system form of `setDesiredState` (the `agents` row lock
+  catalog read, the session/terminal evidence rules from ADR-018 (only a
+  bare `working`/`blocked` status word ages, past the two-sweep stale-word
+  grace; a live `turn_started` never ages, and turns end at the source —
+  `turn_ended` on a recoverable prompt failure or, at host boot, reason
+  `host_restart`), and the guarded system form of
+  `setDesiredState` (the `agents` row lock
   re-checks the volatile conditions). A committed stop writes exactly one
   `agent.stop` line with `reason: 'idle'` via `auditSystem`; observations,
   retries and failed guarded writes emit nothing.

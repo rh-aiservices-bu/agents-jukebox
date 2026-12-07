@@ -243,7 +243,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   wait (`SESSION_WAKE_TIMEOUT_S`, new chart key, default 300 s), with a Retry
   that starts the agent rather than re-sending the queued message. Cancel
   keeps `agent_not_running`; the message route no longer returns it, and no
-  `setup_incomplete` check ships in this milestone. Migration-free.
+  `setup_incomplete` check ships in this milestone. Migration 030 adds the
+  per-session outbox acceptance sequence (`accept_seq`) the 202 ack's
+  delivery order rides.
 
 - feat(lifecycle): idle stop (#374, M26) — agents now sleep when idle and
   wake on a message. Every 30 s the reconciler sweeps the running agents and
@@ -257,11 +259,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   permission, the activity stamp and the terminal attachment registry),
   writes exactly one `agent.stop` audit line with
   `reason: 'idle'` and `actor: 'system'`, and leaves the agent volume and
-  session history untouched. A recoverable prompt failure ends its turn in
-  the session host (`turn_ended`), and a `turn_started` or non-terminal
-  session word older than two sweep periods no longer counts as work, so a
-  failed prompt or a dead host cannot keep an agent awake; an errored turn is
-  idle from its error stamp. The API projects `stopReason: 'idle'`,
+  session history untouched. A live turn (a `turn_started` with no
+  `turn_ended` in the current run) blocks regardless of age, so a long turn
+  is never stopped; turns end at the source — a recoverable prompt failure
+  emits `turn_ended`, and a host boot emits `turn_ended` reason
+  `host_restart` for every turn its predecessor left in the journal, so a
+  failed prompt or a dead host cannot keep an agent awake. Only a bare
+  `working`/`blocked` session word with no live marker ages, past the
+  two-sweep stale-word grace; an errored turn is idle from its error stamp.
+  The API projects `stopReason: 'idle'`,
   `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a
   message" and a "Sleeps at …" warning, and the owner can pause the stop with
   a keep-running switch clamped to an administrator cap (`0` forbids it).
