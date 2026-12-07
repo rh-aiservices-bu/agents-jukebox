@@ -15,7 +15,14 @@ import {
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
-import { bindIdleStore, createAgent, getQuotas, runMigrations, upsertUser } from '../db/index.js';
+import {
+  bindIdleStore,
+  createAgent,
+  enqueueOutbox,
+  getQuotas,
+  runMigrations,
+  upsertUser,
+} from '../db/index.js';
 import { MIGRATIONS_DIR } from '../db/migrate.js';
 import {
   createTestSchema,
@@ -171,11 +178,13 @@ describeWithDatabase('idle store (integration, #374)', () => {
         current,
         'alice',
       ]);
-      await pool.query(
-        `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by)
-         VALUES ($1, $2, $3, 'prompt', '{}'::jsonb, 'alice')`,
-        [randomUUID(), current, sessionId],
-      );
+      await enqueueOutbox(pool, {
+        agentId: current,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'undelivered' },
+        createdBy: 'alice',
+      });
       await pool.query(
         `INSERT INTO session_permission_requests
            (session_id, request_id, agent_id, options, expires_at)

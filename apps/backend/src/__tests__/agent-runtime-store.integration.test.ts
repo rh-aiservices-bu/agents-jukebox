@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
-import { bindAgentRuntimeStore, createAgent, upsertUser } from '../db/index.js';
+import { bindAgentRuntimeStore, createAgent, enqueueOutbox, upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import {
   createTestSchema,
@@ -182,9 +182,15 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
         WHERE agent_id = $1`,
       [agentId],
     );
+    // Idempotent: a case that re-arranges a quiet row after a stop calls this
+    // again, and one agent has exactly one status row (#374).
     await pool.query(
       `INSERT INTO agent_status (agent_id, session_state, seen_at, last_activity_at)
-       VALUES ($1, 'idle', now(), $2)`,
+       VALUES ($1, 'idle', now(), $2)
+       ON CONFLICT (agent_id) DO UPDATE
+         SET session_state = EXCLUDED.session_state,
+             seen_at = EXCLUDED.seen_at,
+             last_activity_at = EXCLUDED.last_activity_at`,
       [agentId, IDLE_SINCE],
     );
   }
@@ -236,11 +242,15 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
         await runningQuiet(pool, agentId);
         if (condition === 'undelivered prompt') {
           const sessionId = await sessionRow(pool, agentId);
-          await pool.query(
-            `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by)
-             VALUES ($1, $2, $3, 'prompt', '{}'::jsonb, 'alice')`,
-            [randomUUID(), agentId, sessionId],
-          );
+          // The store's enqueue is the only writer: it assigns `accept_seq`
+          // under the session row lock (migration 030, #375).
+          await enqueueOutbox(pool, {
+            agentId,
+            sessionId,
+            kind: 'prompt',
+            payload: { kind: 'prompt', sessionId, text: 'undelivered' },
+            createdBy: 'alice',
+          });
         } else if (condition === 'requested permission') {
           const sessionId = await sessionRow(pool, agentId);
           await pool.query(
@@ -285,11 +295,17 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       const promptId = randomUUID();
       // The host acked the prompt five seconds ago: its first `working`
       // status event may still be in flight, so the stop must abort.
+      await enqueueOutbox(pool, {
+        id: promptId,
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'acked' },
+        createdBy: 'alice',
+      });
       await pool.query(
-        `INSERT INTO session_outbox
-           (id, agent_id, session_id, kind, payload, created_by, delivered_at)
-         VALUES ($1, $2, $3, 'prompt', '{}'::jsonb, 'alice', now() - interval '5 seconds')`,
-        [promptId, agentId, sessionId],
+        "UPDATE session_outbox SET delivered_at = now() - interval '5 seconds' WHERE id = $1",
+        [promptId],
       );
       const store = bindAgentRuntimeStore(pool);
       const guard = { ...GUARD, promptGraceSince: new Date(Date.now() - 60_000) };

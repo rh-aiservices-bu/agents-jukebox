@@ -364,13 +364,15 @@ describeWithDatabase('session stores (integration, #351)', () => {
       );
       expect(row.id).toBe(sessionId);
       expect((await getSessionForAgent(pool, agentId, sessionId))?.title).toBe('atomic');
-      expect(
-        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((r) => r.id),
-      ).toContain(outboxId);
+      const queued = await listUndeliveredOutbox(pool, agentId, sessionId, 10);
+      expect(queued.map((r) => r.id)).toContain(outboxId);
+      // #375: the eventless session_new still takes the session's next
+      // acceptance number from the store, under the same row lock.
+      expect(queued.map((r) => r.acceptSeq)).toEqual([1]);
 
       // A colliding outbox id rolls the session insert back.
       const colliding = randomUUID();
-      await enqueueOutbox(pool, {
+      const cancel = await enqueueOutbox(pool, {
         id: colliding,
         agentId,
         sessionId,
@@ -378,6 +380,8 @@ describeWithDatabase('session stores (integration, #351)', () => {
         payload: { kind: 'cancel', sessionId },
         createdBy: 'alice',
       });
+      // An eventless command follows the counter, not an event seq.
+      expect(cancel.acceptSeq).toBe(2);
       const rolledBack = randomUUID();
       await expect(
         createSessionWithOutbox(
@@ -976,9 +980,11 @@ describeWithDatabase('session stores (integration, #351)', () => {
       };
       const queued = await enqueueOutboxForActiveSession(pool, input);
       expect(queued.ok).toBe(true);
-      expect(
-        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).map((row) => row.kind),
-      ).toEqual(['cancel']);
+      if (!queued.ok) throw new Error('expected the cancel to queue');
+      expect(queued.row.acceptSeq).toBe(1);
+      const listed = await listUndeliveredOutbox(pool, agentId, sessionId, 10);
+      expect(listed.map((row) => row.kind)).toEqual(['cancel']);
+      expect(listed.map((row) => row.acceptSeq)).toEqual([1]);
 
       // Retention commits first: the row stays (FK intact) but is terminal.
       await pool.query(
