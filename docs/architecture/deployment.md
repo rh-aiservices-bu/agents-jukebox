@@ -730,7 +730,10 @@ symlink into a versioned read-only directory (0444 files, 0555 directories),
 never over a directory it did not mark; a different revision of a marked
 directory is swapped in by one atomic rename so a pin change converges on the
 volume that survives recreate, and only a 40-hex revision in a parseable
-marker is trusted. A
+marker is trusted. Every managed path is `lstat`ed before a mkdir/rm/rename/
+chmod: a foreign symlink at the skill root, at `skillDir/<id>` or at
+`.jukebox/<id>` is refused, and nothing is ever chmod'd or written through a
+link. A
 confirmation is recorded per (agent, generation, skill) in
 `030-agent-skill-installs.sql`, so a reconnect at the same generation does
 not reinstall. Any fetch or install failure fails the start with

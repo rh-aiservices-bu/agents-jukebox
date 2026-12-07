@@ -220,6 +220,11 @@ async function buildApp(deps: {
     gateway: ReturnType<typeof createFakeCredentialGateway>;
   };
   harnessStore?: ReturnType<typeof createMemoryHarnessStore>;
+  /** #368 r4 — confirmations; absent = the fixture offering's skills are
+   *  already confirmed (the pre-#368 readiness expectations). */
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
   lines: string[];
 }): Promise<FastifyInstance> {
   const stream = new Writable({
@@ -248,6 +253,19 @@ async function buildApp(deps: {
       harnessStore: deps.harnessStore ?? createMemoryHarnessStore(),
       sharedRegistry: deps.registry,
       networkGlobalAllow: deps.networkGlobalAllow ?? ['*'],
+      skillInstalls:
+        deps.skillInstalls ??
+        ({
+          async listConfirmed() {
+            // The fixture offering's two skills at their pinned revisions.
+            return new Map([
+              ['code-troubleshooting', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+              ['code-review', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+            ]);
+          },
+        } satisfies {
+          listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+        }),
       provisioning: {
         offerings: provisioningOfferings(),
         requests: deps.requests,
@@ -1272,6 +1290,85 @@ describe('#367 provisioning and setup', () => {
       expect(staleAttempts).toBe(0);
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
       expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a retry keeps a typed skill error and stays not-ready until confirmation', async () => {
+    const confirmed = new Map<string, string>();
+    const skillInstalls = {
+      async listConfirmed() {
+        return new Map(confirmed);
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      skillInstalls,
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0020'),
+      });
+      expect(first.statusCode).toBe(201);
+      const payload = first.json() as {
+        agent: { id: string };
+        setup: { ready: boolean; missing: Array<{ kind: string; name: string; code?: string }> };
+      };
+      // The sandbox still starts (its channel installs the skills), but the
+      // setup is not ready while the confirmation rows are absent.
+      expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(payload.setup.ready).toBe(false);
+      expect(payload.setup.missing).toContainEqual({
+        kind: 'start',
+        name: 'skills',
+        code: 'skill_install_pending',
+      });
+
+      // The channel's typed failure; the same key retries with no
+      // confirmation row.
+      await ctx.store.setOfferingStartError(payload.agent.id, 'skill_install_failed');
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0020'),
+      });
+      expect(retry.statusCode).toBe(200);
+      const retrySetup = (retry.json() as { setup: { ready: boolean; missing: unknown[] } }).setup;
+      expect(retrySetup.ready).toBe(false);
+      expect(retrySetup.missing).toContainEqual({
+        kind: 'start',
+        name: 'skills',
+        code: 'skill_install_pending',
+      });
+      expect(retrySetup.missing).toContainEqual({
+        kind: 'start',
+        name: 'start',
+        code: 'skill_install_failed',
+      });
+      expect((await ctx.store.getAgentWithShares(payload.agent.id))?.agent.offeringStartError).toBe(
+        'skill_install_failed',
+      );
+
+      // The channel confirms (rows recorded) and clears the typed error.
+      confirmed.set('code-troubleshooting', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66');
+      confirmed.set('code-review', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66');
+      await ctx.store.setOfferingStartError(payload.agent.id, null);
+      const setupRead = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${payload.agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setupRead.json()).toMatchObject({ ready: true, missing: [] });
     } finally {
       await app.close();
     }

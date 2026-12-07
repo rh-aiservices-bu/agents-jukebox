@@ -403,7 +403,9 @@ offering skill has an `agent_skill_installs` confirmation for the current
 generation (#368). A missing confirmation (or a `skill_install_failed` /
 `skill_install_unsupported` value, which adds a `kind: 'start'` entry) keeps
 `ready: false`; a manual `POST …/start` answers `starting`, never `running`,
-and only the channel's confirmation clears the typed error. An organization
+and only the channel's confirmation clears the typed error. A same-key
+provision retry uses the same guarded clear: it never removes a typed skill
+failure and keeps answering not-ready until the confirmation row exists. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
 shared provider that is attached to the agent (a missing registration is
 `kind: 'shared-provider'`); a user connection is satisfied when a relayed

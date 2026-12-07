@@ -146,7 +146,12 @@ function safeRelativePath(path: string, depth: number): boolean {
 
 function readMarker(directory: string, skillId: string): string | undefined {
   try {
-    const marker = JSON.parse(readFileSync(join(directory, SKILL_MARKER), 'utf8')) as {
+    const markerPath = join(directory, SKILL_MARKER);
+    // A marker reached through a link is never trusted (and never chmod'd).
+    if (!lstatSync(markerPath).isFile()) {
+      return undefined;
+    }
+    const marker = JSON.parse(readFileSync(markerPath, 'utf8')) as {
       id?: unknown;
       revision?: unknown;
     };
@@ -365,31 +370,30 @@ export class SkillInstaller {
   }
 
   private async write(install: PendingInstall): Promise<SkillInstallResult> {
-    const temp = join(this.root, `.tmp-${randomUUID()}`);
+    const realHome = realpathSync(this.home);
+    const realRoot = ensureRealRoot(this.root, realHome);
+    if (realRoot === undefined) {
+      return { status: 'installed', ok: false, code: 'unsupported' };
+    }
+    let temp: string | undefined;
     let stagedVersion: string | undefined;
     let stagedLink: string | undefined;
     try {
-      // REAL-path anchor BEFORE staging: the skill directory (and everything
-      // under it) must resolve inside the agent home. The root itself is
-      // created only at its lexically validated path.
-      const realHome = realpathSync(this.home);
-      mkdirSync(this.root, { recursive: true, mode: 0o755 });
-      const realRoot = realpathSync(this.root);
-      if (realRoot !== realHome && !realRoot.startsWith(realHome + sep)) {
-        return { status: 'installed', ok: false, code: 'unsupported' };
-      }
-      mkdirSync(temp, { recursive: true, mode: 0o700 });
+      temp = join(realRoot, `.tmp-${randomUUID()}`);
+      mkdirSync(temp, { mode: 0o700 });
       // A pre-existing symlink under the skill root must not redirect the
-      // staging directory outside it either.
+      // staging directory outside it.
       const realTemp = realpathSync(temp);
-      if (realTemp !== realRoot && !realTemp.startsWith(realRoot + sep)) {
+      if (!isUnder(realTemp, realRoot)) {
         throw new Error('staging_escape');
       }
       for (const [path, file] of install.files) {
         const target = resolve(realTemp, ...path.split('/'));
         mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+        // REAL parent containment: a symlink planted between the staging
+        // root and a file's directory cannot receive the write.
         const realParent = realpathSync(dirname(target));
-        if (realParent !== realTemp && !realParent.startsWith(realTemp + sep)) {
+        if (!isUnder(realParent, realTemp)) {
           throw new Error('path_escape');
         }
         const ordered = [...file.received.entries()].sort((a, b) => a[0] - b[0]);
@@ -404,50 +408,64 @@ export class SkillInstaller {
       );
       chmodSync(join(temp, SKILL_MARKER), 0o444);
 
-      const final = join(this.root, install.skillId);
+      const final = join(realRoot, install.skillId);
       let previousRevision: string | undefined;
       let finalExists = false;
       try {
         const stat = lstatSync(final);
         finalExists = true;
-        previousRevision = installedRevision(this.root, install.skillId);
-        if (previousRevision === undefined && !stat.isSymbolicLink()) {
-          // An agent-owned directory: never overwritten (read-only contract).
-          forceRemove(temp);
-          return { status: 'installed', ok: false, code: 'invalid_entry' };
-        }
-        if (previousRevision === install.revision) {
-          forceRemove(temp);
-          return { status: 'installed', ok: true };
-        }
-        if (previousRevision === undefined) {
-          // A link this installer does not own.
-          forceRemove(temp);
-          return { status: 'installed', ok: false, code: 'invalid_entry' };
-        }
-        if (!stat.isSymbolicLink()) {
-          // The unreleased r1 layout (a marked real directory): it cannot be
-          // swapped atomically, so it is never replaced in place.
-          forceRemove(temp);
+        // Never chmod or write THROUGH a managed entry: a foreign symlink is
+        // refused, and the installer's own link is read for its marker only.
+        if (stat.isSymbolicLink()) {
+          previousRevision = installedRevision(realRoot, install.skillId);
+          if (previousRevision === undefined) {
+            removeManaged(temp, realHome);
+            return { status: 'installed', ok: false, code: 'invalid_entry' };
+          }
+          if (previousRevision === install.revision) {
+            removeManaged(temp, realHome);
+            return { status: 'installed', ok: true };
+          }
+        } else {
+          // An agent-owned directory, or the unreleased r1 layout (a marked
+          // real directory): neither is overwritten in place.
+          removeManaged(temp, realHome);
           return { status: 'installed', ok: false, code: 'invalid_entry' };
         }
       } catch {
         finalExists = false;
       }
 
-      // Stage the version directory, then swap the discovery symlink with one
-      // atomic rename: `<root>/<id>` is never absent.
-      const versions = join(this.root, SKILL_VERSIONS_DIR, install.skillId);
-      mkdirSync(versions, { recursive: true, mode: 0o755 });
+      // Managed store: every level is created only after its parent resolves
+      // under the home, and a foreign symlink at `.jukebox/<id>` is refused.
+      const base = managedDir(join(realRoot, SKILL_VERSIONS_DIR), realHome);
+      if (base === undefined) {
+        removeManaged(temp, realHome);
+        return { status: 'installed', ok: false, code: 'invalid_entry' };
+      }
+      const versions = managedDir(join(base, install.skillId), realHome);
+      if (versions === undefined) {
+        removeManaged(temp, realHome);
+        return { status: 'installed', ok: false, code: 'invalid_entry' };
+      }
       const version = join(versions, install.revision);
-      forceRemove(version);
+      try {
+        if (lstatSync(version).isSymbolicLink()) {
+          removeManaged(temp, realHome);
+          return { status: 'installed', ok: false, code: 'invalid_entry' };
+        }
+      } catch {
+        // Absent: fine.
+      }
+      removeManaged(version, realHome);
       renameSync(temp, version);
+      temp = undefined;
       stagedVersion = version;
       // Read-only only AFTER the move: Linux refuses to rename a directory
       // whose own mode denies write (it updates the moved dir's `..`).
       lockDirectories(version);
       const linkTarget = `./${SKILL_VERSIONS_DIR}/${install.skillId}/${install.revision}`;
-      const linkTemp = join(this.root, `.link-${randomUUID()}`);
+      const linkTemp = join(realRoot, `.link-${randomUUID()}`);
       symlinkSync(linkTarget, linkTemp);
       stagedLink = linkTemp;
       if (finalExists) {
@@ -458,35 +476,135 @@ export class SkillInstaller {
       } else {
         renameSync(linkTemp, final);
       }
+      stagedLink = undefined;
       if (
         previousRevision !== undefined &&
         previousRevision !== install.revision &&
         REVISION_PATTERN.test(previousRevision)
       ) {
-        forceRemove(join(versions, previousRevision));
+        removeManaged(join(versions, previousRevision), realHome);
       }
       return { status: 'installed', ok: true };
     } catch {
-      forceRemove(temp);
-      if (stagedLink !== undefined) forceRemove(stagedLink);
-      if (stagedVersion !== undefined) forceRemove(stagedVersion);
+      if (temp !== undefined) removeManaged(temp, realHome);
+      if (stagedLink !== undefined) removeManaged(stagedLink, realHome);
+      if (stagedVersion !== undefined) removeManaged(stagedVersion, realHome);
       return { status: 'installed', ok: false, code: 'io' };
     }
   }
 }
 
-/** Remove a temporary directory even after it was made read-only. */
-function forceRemove(root: string): void {
-  try {
-    chmodSync(root, 0o755);
-    for (const directory of listDirectories(root)) {
-      chmodSync(directory, 0o755);
+/** True when `path` equals or sits under `root` (both real paths). */
+function isUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(root + sep);
+}
+
+/**
+ * Resolve the managed skill root WITHOUT creating anything first: the nearest
+ * existing ancestor must resolve under the agent home, then the root is made
+ * and re-checked. A root that is a link to a location inside the home is
+ * accepted; a link elsewhere is refused.
+ */
+function ensureRealRoot(root: string, realHome: string): string | undefined {
+  let probe = resolve(root);
+  for (;;) {
+    try {
+      lstatSync(probe);
+      break;
+    } catch {
+      const parent = dirname(probe);
+      if (parent === probe) {
+        return undefined;
+      }
+      probe = parent;
     }
-  } catch {
-    // Already gone, never created, or a symlink (rmSync removes it).
   }
   try {
-    rmSync(root, { recursive: true, force: true });
+    const realAncestor = realpathSync(probe);
+    if (!isUnder(realAncestor, realHome)) {
+      return undefined;
+    }
+    mkdirSync(root, { recursive: true, mode: 0o755 });
+    const realRoot = realpathSync(root);
+    return isUnder(realRoot, realHome) ? realRoot : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Create or validate ONE managed directory. Its parent must resolve under the
+ * home, and the path itself must be a real directory — never a symlink.
+ */
+function managedDir(path: string, realHome: string): string | undefined {
+  try {
+    const parentReal = realpathSync(dirname(path));
+    if (!isUnder(parentReal, realHome)) {
+      return undefined;
+    }
+    try {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        return undefined;
+      }
+    } catch {
+      mkdirSync(path, { mode: 0o755 });
+    }
+    const real = realpathSync(path);
+    return isUnder(real, realHome) ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Make a real directory tree writable without ever following a symlink. */
+function makeWritableNoFollow(root: string): void {
+  let stat: Stats;
+  try {
+    stat = lstatSync(root);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return;
+  }
+  try {
+    chmodSync(root, 0o755);
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const child = join(root, entry.name);
+      const childStat = lstatSync(child);
+      if (childStat.isSymbolicLink()) {
+        continue;
+      }
+      if (childStat.isDirectory()) {
+        makeWritableNoFollow(child);
+      }
+    }
+  } catch {
+    // Best effort.
+  }
+}
+
+/** Remove a managed path: refuse a foreign parent; never chmod THROUGH a
+ *  link (a symlink is unlinked, its target untouched). */
+function removeManaged(path: string, realHome: string): void {
+  let stat: Stats;
+  try {
+    const parentReal = realpathSync(dirname(path));
+    if (!isUnder(parentReal, realHome)) {
+      return;
+    }
+    stat = lstatSync(path);
+  } catch {
+    return;
+  }
+  try {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      rmSync(path, { force: true });
+      return;
+    }
+    makeWritableNoFollow(path);
+    rmSync(path, { recursive: true, force: true });
   } catch {
     // Best effort: the caller answers an error and never renames it in.
   }
@@ -502,7 +620,7 @@ function installBytes(install: PendingInstall): number {
   return total;
 }
 
-/** Read-only directories, deepest first. */
+/** Read-only directories, deepest first (staged tree only, ours by build). */
 function lockDirectories(root: string): void {
   const directories = new Set<string>();
   for (const line of listDirectories(root)) {

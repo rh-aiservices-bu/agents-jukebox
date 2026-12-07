@@ -222,6 +222,47 @@ describe('SkillInstaller (#368)', () => {
     expect(readFileSync(join(final, 'SKILL.md'), 'utf8')).toBe('---\nv: 2\n');
   });
 
+  it('refuses a foreign symlink at the managed `.jukebox/<id>` path', async () => {
+    const home = root();
+    const skillRoot = join(home, 'skills');
+    mkdirSync(skillRoot);
+    const outside = root();
+    mkdirSync(join(skillRoot, '.jukebox'));
+    symlinkSync(outside, join(skillRoot, '.jukebox', SKILL));
+    const installer = new SkillInstaller(skillRoot, { home });
+
+    const result = await installer.handle(command());
+
+    expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+    expect(readdirSync(outside)).toEqual([]);
+    expect(lstatSync(join(skillRoot, '.jukebox', SKILL)).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a skill root that is a link outside the agent home', async () => {
+    const home = root();
+    const outside = root();
+    symlinkSync(outside, join(home, 'skills'));
+    const installer = new SkillInstaller(join(home, 'skills'), { home });
+
+    expect(await installer.handle(command())).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'unsupported',
+    });
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it('accepts a skill root that is a link inside the agent home', async () => {
+    const home = root();
+    const real = join(home, 'real-skills');
+    mkdirSync(real);
+    symlinkSync(real, join(home, 'skills'));
+    const installer = new SkillInstaller(join(home, 'skills'), { home });
+
+    expect(await installer.handle(command())).toEqual({ status: 'installed', ok: true });
+    expect(readFileSync(join(real, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+  });
+
   it('refuses a pre-existing symlink it does not own, leaving its target untouched', async () => {
     const directory = root();
     const outside = root();

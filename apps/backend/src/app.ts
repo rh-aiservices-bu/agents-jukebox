@@ -692,6 +692,9 @@ export async function registerRoutes(
             : { publicOrigin: options.auth.config.publicOrigin },
         offerings: options.agents.provisioning.offerings,
         requests: options.agents.provisioning.requests,
+        ...(options.agents.skillInstalls === undefined
+          ? {}
+          : { skillInstalls: options.agents.skillInstalls }),
         ...(options.agents.provisioning.provisionPollMs !== undefined
           ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
           : {}),

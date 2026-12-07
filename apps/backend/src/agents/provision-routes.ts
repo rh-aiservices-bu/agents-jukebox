@@ -89,6 +89,12 @@ export interface ProvisionRouteDeps {
   sessionChannel?: { publicOrigin: string };
   offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
   requests: ProvisionRequestStore;
+  /** #368 r4 — the offering-skill confirmations for the setup readiness and
+   *  the confirmation-guarded retry clear. Absent = a skills agent is never
+   *  ready (fail closed). */
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
   /** The bounded concurrent-winner wait (#367 r1); absent = 7000 ms. */
   provisionPollMs?: number;
   /** The pending-claim lease (#367 r3); absent = 3x the poll window. */
@@ -330,6 +336,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     provisionPollMs,
     provisionLeaseMs,
     provisionHeartbeatMs,
+    skillInstalls,
   } = deps;
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
@@ -339,6 +346,19 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     }
     const rows = await sharedRegistry.getSharedProvidersByNames([bindingRef]);
     return rows[0]?.providerName;
+  }
+
+  /** #368 r4 — skills without a confirmation for the current generation. */
+  async function pendingSkillCount(agent: {
+    id: string;
+    generation: number;
+    offering?: { skillRevisions?: readonly { id: string; revision: string }[] };
+  }): Promise<number> {
+    const revisions = agent.offering?.skillRevisions ?? [];
+    if (revisions.length === 0) return 0;
+    if (skillInstalls === undefined) return revisions.length;
+    const confirmed = await skillInstalls.listConfirmed(agent.id, agent.generation);
+    return revisions.filter((revision) => confirmed.get(revision.id) !== revision.revision).length;
   }
 
   async function listAttachedProviderNames(agentId: string): Promise<readonly string[]> {
@@ -435,7 +455,8 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         recordAllowedHosts: (agentId, hosts) => store.setOfferingAllowedHosts(agentId, hosts),
         recordHostsError: (agentId, code) => store.setOfferingHostsError(agentId, code),
         recordStartError: (agentId, code) => store.setOfferingStartError(agentId, code),
-        clearStartError: (agentId) => store.setOfferingStartError(agentId, null),
+        clearStartError: (agentId) => store.clearOfferingStartError(agentId),
+        ...(skillInstalls === undefined ? {} : { skillInstalls }),
         ...(provisionPollMs !== undefined ? { provisionPollMs } : {}),
         ...(provisionLeaseMs !== undefined ? { provisionLeaseMs } : {}),
         ...(provisionHeartbeatMs !== undefined ? { provisionHeartbeatMs } : {}),
@@ -509,6 +530,15 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
           kind: 'start',
           name: 'start',
           code: lookup.agent.offeringStartError,
+        });
+      }
+      // #368 r4 — the skill-install state is part of readiness: an agent with
+      // recorded skills and no confirmation for this generation is not ready.
+      if ((await pendingSkillCount(lookup.agent)) > 0) {
+        setup.missing.push({
+          kind: 'start',
+          name: 'skills',
+          code: 'skill_install_pending',
         });
       }
       setup.ready = !setup.missing.some((entry) => entry.kind !== 'network-opening');
