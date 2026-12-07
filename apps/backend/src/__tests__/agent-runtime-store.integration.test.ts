@@ -396,7 +396,7 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       // out — a long turn is never stopped. The failed-turn case is closed at
       // the source: host.ts emits `turn_ended` on a recoverable prompt
       // failure (fix r3).
-      const promptId = await enqueueOutbox(pool, {
+      const prompt = await enqueueOutbox(pool, {
         agentId,
         sessionId,
         kind: 'prompt',
@@ -405,7 +405,7 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       });
       await pool.query(
         "UPDATE session_outbox SET delivered_at = now() - interval '2 hours' WHERE id = $1",
-        [promptId],
+        [prompt.id],
       );
       await pool.query(
         `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
