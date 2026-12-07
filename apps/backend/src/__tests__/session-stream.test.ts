@@ -103,6 +103,7 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       requestDrain() {
         return false;
       },
+      markStopHeld() {},
     },
   };
 }
@@ -167,6 +168,7 @@ async function createStreamFixture(opts?: {
       permissions: permissionsStub(),
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
+      isStopPending: async () => false,
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       frameRate: 100,

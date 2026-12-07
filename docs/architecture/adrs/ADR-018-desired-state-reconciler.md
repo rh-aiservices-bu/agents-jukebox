@@ -593,3 +593,33 @@ The fix makes the dispatch window durable and serialized on the same
 
 The marker is console-side state; the session-host protocol and the image
 chain are unchanged.
+
+**Amendment 2026-12-07, fix r12 (#462 acceptance round 1 — the drain paths).**
+The r11 token closed the accept's own flush window, but two ways to reach the
+old host with a prompt remained:
+
+- **A reconnect hello drained past the token.** The ordered outbox walk ran
+  on every hello without asking whether a stop was in flight, so an old host
+  that reconnected while `stopSandbox` was dispatching received the backlog.
+  The channel now reads the durable token (`isStopPending`) before every
+  walk; the walk returns and the registry records `stopHeld` for that socket.
+  A later drain request — the claim's aborted-stop drain after its finish
+  clears the token — starts the walk again instead of leaving a nudge no
+  walk would read.
+- **A stop step that failed before the gateway dispatch stranded its
+  prompt.** The step's own agent/sandbox reads can fail after the token is
+  written; the generic failure path finished (clearing the token) without a
+  drain, and the next healthy convergence left the prompt parked. `stop` now
+  throws `AgentStopError` with `dispatched = false` for every failure before
+  `stopSandbox` and `dispatched = true` for a dispatch whose outcome is
+  unknown. A pre-dispatch failure finishes and drains (the old host is still
+  the executor). An unknown dispatch does **not** finish: the lease and the
+  token stay until the lease expires, the accept keeps reading `stopping`,
+  and the next claim clears them and decides from the observed state (a
+  stopping/off sandbox routes the prompt to the replacement host's hello; a
+  still-running one is drained by the supervision path).
+
+`stopPending` is a token-presence read (`agent_runtime.stop_intent IS NOT
+NULL`); like the projection it deliberately ignores lease liveness, because a
+token left by a crashed holder still means the stop may have been dispatched
+and the next claim clears it before re-deciding.

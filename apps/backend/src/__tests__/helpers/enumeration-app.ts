@@ -205,6 +205,7 @@ export async function createEnumerationApp(deps?: {
       permissions: sessions.permissions,
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
+      isStopPending: async () => false,
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
     },

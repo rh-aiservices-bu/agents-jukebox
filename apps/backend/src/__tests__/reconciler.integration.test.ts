@@ -14,7 +14,7 @@ import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 
 import { bindHarnessStore } from '../admin/store.js';
-import { AgentRuntimeError, projectAgentStatus } from '../agents/runtime.js';
+import { AgentRuntimeError, AgentStopError, projectAgentStatus } from '../agents/runtime.js';
 import { bindAgentStore } from '../agents/store.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import {
@@ -63,6 +63,7 @@ function makeFakeRuntime(
   gate?: Promise<void>,
   failOp?: StepInterval['op'],
   failObserve?: ReadonlySet<string>,
+  stopFailure?: 'pre' | 'post',
 ) {
   const intervals: StepInterval[] = [];
   const mutating: string[] = [];
@@ -77,6 +78,9 @@ function makeFakeRuntime(
     entry.end = Date.now();
     if (op === failOp) {
       throw new AgentRuntimeError('agent_runtime_failed');
+    }
+    if (op === 'stop' && stopFailure !== undefined) {
+      throw new AgentStopError('agent_runtime_failed', stopFailure === 'post');
     }
   };
   const runtime: ReconcileLoopDeps['runtime'] = {
@@ -1588,6 +1592,66 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
       expect(after?.stop_intent).toBeNull();
       expect(after?.observed_state).toBe('stopping');
       expect(after?.lease_holder).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a stop that fails before dispatch finishes and drains the held prompt (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        undefined,
+        'pre',
+      );
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // Nothing reached the gateway: the old host is still the executor, so
+      // the claim finishes (clearing the token) and drains.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      expect(drain.drains).toEqual([agentId]);
+      expect(logs.some((line) => line.includes('step failed'))).toBe(true);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.attempts).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an unknown stop dispatch leaves the lease and token for the next claim (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        undefined,
+        'post',
+      );
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The admission may have been accepted: keep the projection `stopping`
+      // (lease + token) until the lease expires; the next claim clears and
+      // decides from the observed state.
+      expect(drain.drains).toEqual([]);
+      expect(logs.some((line) => line.includes('stop outcome unknown'))).toBe(true);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).not.toBeNull();
+      expect(after?.lease_holder).not.toBeNull();
+      expect(after?.attempts).toBe(0);
     } finally {
       await s.drop();
     }

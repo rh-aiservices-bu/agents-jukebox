@@ -59,6 +59,7 @@ import type { HarnessStore } from '../admin/store.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import {
   AgentRuntimeError,
+  AgentStopError,
   observedStateOf,
   RECONCILE_MAX_ATTEMPTS,
   SESSION_CHANNEL_UNAVAILABLE,
@@ -523,6 +524,38 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       const attempts = row.attempts + 1;
       const exhausted = attempts >= RECONCILE_MAX_ATTEMPTS;
       deps.log.warn(`reconciler: step failed for ${row.agentId} (${code}), attempt ${attempts}`);
+      // #462 — a stop that failed BEFORE the gateway dispatch leaves the old
+      // session host as the only executor: the prompts this claim's guard/token
+      // held back can drain now. A stop whose dispatch outcome is unknown may
+      // have started the teardown: do NOT finish. Leaving the lease and the
+      // token alone keeps the accept's projection `stopping` until the lease
+      // expires, and the next claim clears them and decides from the observed
+      // state (a stopped/stopping sandbox routes the prompt to the replacement
+      // host's hello; a still-running one is drained by the supervision path).
+      if (action === 'stop' && settled.error instanceof AgentStopError) {
+        if (settled.error.dispatched) {
+          deps.log.warn(
+            `reconciler: stop outcome unknown for ${row.agentId} (${code}); lease left to expire`,
+          );
+          return;
+        }
+        await lease.finish(deps.db, row.agentId, holder, intent, {
+          observedState: observed,
+          attempts: 'increment',
+          lastError: code,
+          channelState: row.channelState,
+          nextAttemptAt: new Date(
+            Date.now() +
+              (exhausted
+                ? RECONCILE_EXHAUSTED_RETRY_MS
+                : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
+          ),
+        });
+        if (deps.channels.connectedSince(row.agentId) !== undefined) {
+          deps.channels.requestDrain(row.agentId);
+        }
+        return;
+      }
       await lease.finish(deps.db, row.agentId, holder, intent, {
         observedState: observed,
         attempts: 'increment',

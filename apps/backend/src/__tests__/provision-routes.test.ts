@@ -2276,6 +2276,7 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        isStopPending: async () => false,
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2378,6 +2379,7 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        isStopPending: async () => false,
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2503,6 +2505,7 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        isStopPending: async () => false,
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,

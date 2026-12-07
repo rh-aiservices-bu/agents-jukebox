@@ -828,6 +828,7 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
         store.markStopIntent(agentId, HOLDER, expect1, 'tok-1', new Date(Date.now() - DAY)),
       ).resolves.toEqual({ outcome: 'marked' });
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBe('tok-1');
+      expect(await store.stopPending(agentId)).toBe(true);
 
       // A crashed holder's expired lease: the next claim re-decides the row
       // from SQL, so it clears the stale "a stop is in flight" read.
@@ -840,6 +841,7 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
       expect(claimed).toHaveLength(1);
       expect(claimed[0]?.droppedStopIntent).toBe(true);
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
+      expect(await store.stopPending(agentId)).toBe(false);
     } finally {
       await s.drop();
     }
@@ -926,6 +928,7 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
       );
       expect(finished).toBe(true);
       expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
+      expect(await store.stopPending(agentId)).toBe(false);
 
       // A crashed holder's marker (lease gone) must still keep the accept
       // from draining into the old socket until the next claim decides.

@@ -534,6 +534,9 @@ async function run(): Promise<void> {
       // closed to "no resume" (new session + divider), never to a load.
       sessionResumeSupported: async (agent) =>
         (await harnessStore.getHarness(agent.harness))?.sessionResume ?? false,
+      // #462 — the ordered drain refuses to send while a stop dispatch is in
+      // flight; the durable token is the cross-instance truth.
+      isStopPending: (agentId) => agentRuntimeStore.stopPending(agentId),
       // #375 — the deploy-time wake wait projected into the message 202
       // (the client's waking-state bound). Not enforced server-side.
       wakeTimeoutS: config.sessionWakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT,

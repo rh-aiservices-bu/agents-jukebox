@@ -195,6 +195,10 @@ export interface AgentRuntimeStore {
     token: string,
     promptGraceSince: Date,
   ): Promise<StopIntentResult>;
+  /** #462 — is a stop dispatch in flight (a non-null token)? The session
+   *  channel's hello drain reads this: while the sandbox is being retired the
+   *  old host must not receive a command, even on a reconnect. */
+  stopPending(agentId: string): Promise<boolean>;
   requestRecreate(
     agentId: string,
     actor: LifecycleActor,
@@ -310,6 +314,19 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       const result = await db.query<LifecycleRow>(`${LIFECYCLE_SELECT} WHERE a.id = $1`, [agentId]);
       const row = result.rows[0];
       return row === undefined ? undefined : toLifecycleState(row);
+    },
+
+    async stopPending(agentId) {
+      if (!AGENT_ID_PATTERN.test(agentId)) {
+        return false;
+      }
+      const result = await db.query<{ pending: boolean }>(
+        `SELECT (stop_intent IS NOT NULL) AS pending
+           FROM agent_runtime
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      return result.rows[0]?.pending ?? false;
     },
 
     async list(agentIds) {

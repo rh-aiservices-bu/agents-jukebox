@@ -974,6 +974,9 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     async markStopIntent() {
       return { outcome: 'marked' as const };
     },
+    async stopPending() {
+      return false;
+    },
     async ensureRunning(agentId, _actor, opts2) {
       const current = states.get(agentId);
       if (
@@ -2511,7 +2514,24 @@ describe('stop', () => {
       },
     });
     await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      name: 'AgentStopError',
       code: 'sandbox_name_conflict',
+      dispatched: false,
+    });
+  });
+
+  it('a sandbox read failure before dispatch is marked not dispatched (#462)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new Error('gateway down');
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      name: 'AgentStopError',
+      code: 'agent_runtime_failed',
+      dispatched: false,
     });
   });
 });
@@ -2992,7 +3012,11 @@ describe('abort-uncertain classification (#181)', () => {
         }),
       },
     });
-    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      name: 'AgentStopError',
+      code: 'agent_busy',
+      dispatched: true,
+    });
   });
 
   it('deleteAndWait throws the deadline marker -> recreate maps agent_busy', async () => {

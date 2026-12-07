@@ -210,6 +210,12 @@ export interface SessionChannelDeps {
   /** #369 r2 — the full setup readiness (the `GET /setup` computation). The
    *  task is delivered only when it is true; absent = fail closed. */
   isSetupReady?: (agentId: string) => Promise<boolean>;
+  /** #462 — a stop dispatch is in flight (the durable token is set). The
+   *  ordered drain refuses to send while it is: the old host is being retired,
+   *  so a prompt (or a reconnect hello) must wait for the replacement. Required:
+   *  a forgotten production wiring is a compile error; DB-free tests pass
+   *  `async () => false`. */
+  isStopPending: (agentId: string) => Promise<boolean>;
   /** The console-side fetcher; absent means every declared skill fails the
    *  start (`skill_install_failed`), never a prompt without its skills. */
   skills?: SkillDelivery;
@@ -502,6 +508,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // it is. A replaced socket must not drain either.
       if (!registry.isCurrent(agentId, ws) || !registry.canExecute(agentId)) {
         return;
+      }
+      // #462 — a stop dispatch is in flight: the old host is being retired,
+      // so its reconnect hello must not receive the backlog. The socket stays
+      // replay-pending; the claim's aborted-stop drain (after its finish
+      // clears the token) or the replacement host's hello delivers it.
+      if (await deps.isStopPending(agentId)) {
+        registry.markStopHeld(agentId, ws);
+        // A drain request can race this read (the stop's finish clears the
+        // token, then asks for the walk): the nudge was recorded while this
+        // walk was deciding, so consume it and re-check once.
+        if (!registry.takeQueued(agentId, ws) || (await deps.isStopPending(agentId))) {
+          return;
+        }
       }
       const sent = new Set<string>();
       for (;;) {

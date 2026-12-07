@@ -119,6 +119,7 @@ function createFakeRegistry(): {
       requestDrain() {
         return false;
       },
+      markStopHeld() {},
     },
   };
 }
@@ -205,6 +206,7 @@ async function createRouteFixture(opts?: {
       frameRate: 100,
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
+      isStopPending: async () => false,
       ...(opts?.wakeTimeoutS === undefined ? {} : { wakeTimeoutS: opts.wakeTimeoutS }),
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
