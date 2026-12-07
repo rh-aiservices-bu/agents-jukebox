@@ -157,7 +157,37 @@ export class SessionHost {
     if (this.options.singleInstance !== false) {
       this.acquireLock();
     }
+    this.endAbandonedTurns();
     this.channel.start();
+  }
+
+  /** #374 fix r5 — a host incarnation boundary ends every turn started before
+   *  it. On boot the journal is the new process's only memory: a session
+   *  whose last journaled lifecycle event is `turn_started` has no executor
+   *  here (the harness child died with the previous process), so append its
+   *  terminal event before serving any frame. The event is journaled like any
+   *  other: a second boot sees `turn_ended` as that session's last lifecycle
+   *  state and appends nothing (idempotent), while a live turn the new
+   *  incarnation starts later emits its own `turn_started` and blocks the
+   *  idle stop normally (the never-age rule is unchanged). */
+  private endAbandonedTurns(): void {
+    type LifecycleDraft = Extract<SessionEventDraft, { type: 'lifecycle' }>;
+    const lastLifecycle = new Map<string, LifecycleDraft>();
+    for (const record of this.journal.pendingEvents()) {
+      const event = record.event;
+      if (event.type === 'lifecycle') {
+        lastLifecycle.set(record.sessionId, event);
+      }
+    }
+    for (const [sessionId, event] of lastLifecycle) {
+      if (event.payload.state !== 'turn_started') {
+        continue;
+      }
+      this.log({ level: 'info', code: 'turn_ended_host_restart', sessionId });
+      this.emit(
+        this.event(sessionId, 'lifecycle', { state: 'turn_ended', reason: 'host_restart' }),
+      );
+    }
   }
 
   stop(): void {

@@ -250,19 +250,27 @@ describeWithDatabase('idle store (integration, #374)', () => {
       // fix r2 — the per-session turn evidence: a turn started in this run
       // blocks, its end clears, and a turn_started older than the run start
       // (a previous run whose host died mid-turn) is ignored.
-      const lifecycle = async (seq: number, state: string, createdAt: string): Promise<void> => {
+      const lifecycle = async (
+        seq: number,
+        payload: Record<string, unknown>,
+        createdAt: string,
+      ): Promise<void> => {
         await pool.query(
           `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
            VALUES ($1, $2, $3, 'lifecycle', $4::jsonb, $5::timestamptz)`,
-          [sessionId, seq, `h${seq}`, JSON.stringify({ state }), createdAt],
+          [sessionId, seq, `h${seq}`, JSON.stringify(payload), createdAt],
         );
         await pool.query('UPDATE sessions SET next_seq = $2 WHERE id = $1', [sessionId, seq + 1]);
       };
-      await lifecycle(1, 'turn_started', new Date().toISOString());
+      await lifecycle(1, { state: 'turn_started' }, new Date().toISOString());
       expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(true);
-      await lifecycle(2, 'turn_ended', new Date().toISOString());
+      await lifecycle(2, { state: 'turn_ended' }, new Date().toISOString());
       expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
-      await lifecycle(3, 'turn_started', new Date(IDLE_SINCE.getTime() - 3_600_000).toISOString());
+      await lifecycle(
+        3,
+        { state: 'turn_started' },
+        new Date(IDLE_SINCE.getTime() - 3_600_000).toISOString(),
+      );
       expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
       // fix r4 — a turn_started IN the current run blocks regardless of age:
       // a long turn is never stopped, however old its marker (no ageing
@@ -271,7 +279,15 @@ describeWithDatabase('idle store (integration, #374)', () => {
         "UPDATE agent_runtime SET running_since = now() - interval '3 hours' WHERE agent_id = $1",
         [current],
       );
-      await lifecycle(4, 'turn_started', new Date(Date.now() - 7_200_000).toISOString());
+      await lifecycle(4, { state: 'turn_started' }, new Date(Date.now() - 7_200_000).toISOString());
+      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(true);
+      // fix r5 — a booted host ends an abandoned turn from the previous
+      // incarnation with `turn_ended` reason `host_restart`: the candidate no
+      // longer blocks, so the reconciler may stop it. A turn the NEW
+      // incarnation starts blocks again.
+      await lifecycle(5, { state: 'turn_ended', reason: 'host_restart' }, new Date().toISOString());
+      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
+      await lifecycle(6, { state: 'turn_started' }, new Date().toISOString());
       expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(true);
     } finally {
       await s.drop();

@@ -369,9 +369,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       -- persist across stops).
                       -- fix r4: the marker never ages. A turn_started with no
                       -- turn_ended in this run blocks however old it is — a
-                      -- long turn is never stopped. The host emits turn_ended
-                      -- on a recoverable prompt failure; a host killed
-                      -- mid-turn is #373 supervision's case.
+                      -- long turn is never stopped. The host ends turns at
+                      -- the source: turn_ended on a recoverable prompt
+                      -- failure (fix r3) and, at boot, turn_ended reason
+                      -- host_restart for a turn the previous incarnation left
+                      -- in its journal (fix r5).
                       EXISTS (
                         SELECT 1 FROM sessions se
                         JOIN LATERAL (

@@ -23,10 +23,11 @@
 // #374 fix r4 — the turn marker never ages: a `turn_started` as the last
 // lifecycle event in the current run (no `turn_ended`) blocks the stop
 // however old it is — a long turn must never be stopped. The host emits
-// `turn_ended` on a recoverable prompt failure, so the failed-turn case is
-// closed at the source; a host that died mid-turn is #373 supervision's
-// case, not an evidence-ageing case. The guard duplicates the same predicate
-// under its row lock; keep the two in step.
+// `turn_ended` on a recoverable prompt failure (fix r3) and, at boot,
+// `turn_ended` reason `host_restart` for every turn the previous incarnation
+// left in its journal (fix r5), so the failed/abandoned cases are closed at
+// the source without an evidence-ageing cutoff. The guard duplicates the
+// same predicate under its row lock; keep the two in step.
 import type { AgentStatus, Harness } from '@agents-jukebox/shared';
 
 import type { Queryable } from '../connection.js';

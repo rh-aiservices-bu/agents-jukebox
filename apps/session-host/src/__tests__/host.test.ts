@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionEventDraft } from '@agents-jukebox/shared';
@@ -95,6 +95,37 @@ function noResumeAdapter(): HarnessAdapter {
     endTurn: () => [],
     reset: () => undefined,
   };
+}
+
+const JOURNAL_DIR = join('.jukebox', 'session-host');
+
+function lifecycleDraft(
+  sessionId: string,
+  hostEventId: string,
+  state: 'turn_started' | 'turn_ended',
+  reason?: string,
+): SessionEventDraft {
+  return {
+    sessionId,
+    hostEventId,
+    type: 'lifecycle',
+    at: new Date().toISOString(),
+    payload: { state, ...(reason === undefined ? {} : { reason }) },
+  };
+}
+
+/** #374 fix r5 — the journal a crashed incarnation leaves: no graceful stop,
+ *  so no prompt_failed/harness_exited follow-up records. */
+function seedJournal(
+  home: string,
+  records: Array<{ hostEventId: string; sessionId: string; event: SessionEventDraft }>,
+): void {
+  const dir = join(home, JOURNAL_DIR);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, `journal-${AGENT_ID}.ndjson`),
+    records.map((record) => `${JSON.stringify({ v: 1, ...record })}\n`).join(''),
+  );
 }
 
 describe('session host (#352)', () => {
@@ -1140,6 +1171,94 @@ describe('session host (#352)', () => {
     } finally {
       hostTwo.stop();
       await consoleTwo.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a boot ends the turns a crashed incarnation left open, once per session (#374 fix r5)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-turns-'));
+    const logs = captureLogs();
+    const ENDED = 'console-session-ended';
+    seedJournal(home, [
+      {
+        hostEventId: 'old-1',
+        sessionId: SESSION,
+        event: lifecycleDraft(SESSION, 'old-1', 'turn_started'),
+      },
+      {
+        hostEventId: 'old-2',
+        sessionId: SESSION_TWO,
+        event: lifecycleDraft(SESSION_TWO, 'old-2', 'turn_started'),
+      },
+      {
+        hostEventId: 'old-3',
+        sessionId: ENDED,
+        event: lifecycleDraft(ENDED, 'old-3', 'turn_started'),
+      },
+      {
+        hostEventId: 'old-4',
+        sessionId: ENDED,
+        event: lifecycleDraft(ENDED, 'old-4', 'turn_ended', 'end_turn'),
+      },
+    ]);
+    const boot = async (bootId: string) => {
+      const console = await FakeConsole.start();
+      const host = new SessionHost({
+        agentId: AGENT_ID,
+        channelUrl: console.url(AGENT_ID),
+        sessionCommand: [process.execPath, FAKE_ACP, 'full'],
+        home,
+        log: logs.log,
+        bootId,
+        singleInstance: false,
+      });
+      host.start();
+      await console.waitFor((frame) => frame.type === 'hello');
+      return { host, console };
+    };
+    const restartedTurns = (console: FakeConsole): SessionEventDraft[] =>
+      console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_ended' &&
+            payload<{ reason?: string }>(event).reason === 'host_restart',
+        );
+
+    // The first boot after the crash: one terminal event for each open turn,
+    // none for the session whose last lifecycle event already ended.
+    const first = await boot('boot-one');
+    try {
+      await waitUntil(() => restartedTurns(first.console).length >= 2);
+      await delay(100);
+      const emitted = restartedTurns(first.console);
+      expect(emitted.map((event) => event.sessionId).sort()).toEqual([SESSION, SESSION_TWO].sort());
+      for (const event of emitted) {
+        expect(event.hostEventId.startsWith('boot-one-')).toBe(true);
+      }
+    } finally {
+      first.host.stop();
+      await first.console.stop();
+    }
+
+    // Nothing was acked: the second boot replays the same events with their
+    // original ids and appends no second terminal event for any session.
+    const second = await boot('boot-two');
+    try {
+      await waitUntil(() => restartedTurns(second.console).length >= 2);
+      await delay(100);
+      const replayed = restartedTurns(second.console);
+      expect(replayed).toHaveLength(2);
+      for (const event of replayed) {
+        expect(event.hostEventId.startsWith('boot-one-')).toBe(true);
+      }
+      expect(
+        readFileSync(join(home, JOURNAL_DIR, `journal-${AGENT_ID}.ndjson`), 'utf8'),
+      ).not.toContain('boot-two-');
+    } finally {
+      second.host.stop();
+      await second.console.stop();
       rmSync(home, { recursive: true, force: true });
     }
   });

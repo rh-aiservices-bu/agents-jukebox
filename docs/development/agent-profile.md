@@ -248,7 +248,9 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   `helm template` renders, values documented in `docs/architecture/`.
 - **Session host:** `pnpm -C apps/session-host test` (fake ACP agent: a full
   turn, permission round trip, cancel, reconnect/resume, the failed-turn
-  `turn_ended`, the resume fallback that emits `continuesFrom`, journal cap,
+  `turn_ended`, the boot-time `turn_ended` `host_restart` for a turn a
+  crashed incarnation left in the journal (once per session, idempotent on a
+  second boot), the resume fallback that emits `continuesFrom`, journal cap,
   and the no-content-in-logs test); `node --build-sea` runs on Node 26 in CI
   (`session-host.yml`), never in-container.
 - **Session API matrix:** every route in

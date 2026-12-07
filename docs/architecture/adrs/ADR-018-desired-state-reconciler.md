@@ -381,3 +381,21 @@ the sweep and the guarded stop's predicates in step, as before. Fix r3's
 session-word half stays: `error` is terminal evidence and a `working` /
 `blocked` word with **no live turn marker** still ages past the two-sweep
 grace (`IDLE_STALE_WORD_GRACE_MS`), which now applies to status words only.
+
+**Amendment 2026-12-06, fix r5 (#374 acceptance — the abandoned turn after an
+in-place host restart).** A host incarnation boundary ends every turn started
+before it. On boot the host reads its journal — the new process's only memory
+— and, for each session whose last journaled `lifecycle` event is
+`turn_started`, appends one `lifecycle` event `{ state: 'turn_ended', reason:
+'host_restart' }` before serving any frame (fixed codes only; the journal
+write precedes the send like every event). The append is itself journaled, so
+the journal now ends that session with `turn_ended`: a second boot emits
+nothing and a replay of the boot event keeps its one id (idempotent). A live
+turn the new incarnation starts afterwards appends its own `turn_started`
+and blocks the idle stop normally — the r4 never-age rule is unchanged. The
+evidence basis is the unacknowledged journal, the state a replacement process
+actually inherits; the console ACKs persisted events, so a turn that was
+already ACKed before the crash leaves no boot record. The session-host image
+must be rebuilt for the live gate (session-host build → `session-host.pin` →
+harness-images ocbox build → catalog pin → console image), exactly as with
+r3.
