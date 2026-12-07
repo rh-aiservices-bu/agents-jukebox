@@ -668,7 +668,7 @@ database rows.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `sessions.wakeTimeoutSeconds` | `SESSION_WAKE_TIMEOUT_S` | `300` | How long the chat shows the waking state after a message to a stopped agent before reporting the failure (#375). Served to the client in the message 202; the stored message is never expired or dropped. Positive integer; the backend fails loud at boot on `0`/non-integers (`positiveIntEnv`) and `values.schema.json` rejects `< 1`. Nil-safe chart key: a release predating it renders nothing and the compiled default (300) applies. |
+| `sessions.wakeTimeoutSeconds` | `SESSION_WAKE_TIMEOUT_S` | `300` | How long the chat shows the waking state after a message to a stopped agent before reporting the failure (#375). Served to the client in the message 202 and in the cap refusal's 409 (so the retried start is bounded the same way); the stored message is never expired or dropped. Positive integer; the backend fails loud at boot on `0`/non-integers (`positiveIntEnv`) and `values.schema.json` rejects `< 1`. Nil-safe chart key: a release predating it renders nothing and the compiled default (300) applies. |
 
 ### `sessions.retentionDays` (#362)
 

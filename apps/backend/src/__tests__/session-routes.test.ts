@@ -1101,6 +1101,9 @@ describe('#355 session API authorization', () => {
       });
       expect(res.statusCode).toBe(409);
       expectError(res.json(), 'running_limit_reached');
+      // #375 fix — the refusal carries the deploy-time wait so the client's
+      // Retry (a start) is bounded even when the gateway never answers.
+      expect(res.json()).toMatchObject({ wakeTimeoutMs: 300_000 });
       // The message is kept: event + prompt row, delivered_at NULL.
       expect(f.memory.eventsBySession.get(sessionId)).toHaveLength(1);
       const prompts = f.memory.outbox.filter((row) => row.kind === 'prompt');

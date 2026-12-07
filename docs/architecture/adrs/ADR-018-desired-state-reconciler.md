@@ -277,6 +277,10 @@ answers 409 `running_limit_reached` without a wake. The 202 is
 `{ sessionId, seq, agentStatus, wakeTimeoutMs? }`; `wakeTimeoutMs` is
 `SESSION_WAKE_TIMEOUT_S` (deploy-time, default 300 s), served to the client
 that renders the waking state; the server never expires the stored message.
+The cap 409 keeps its unified `{ error: { code, message } }` body and adds
+the same `wakeTimeoutMs`: no wake was written, so the client's Retry (a
+start) carries the identical bound instead of waiting on an unreachable
+gateway.
 The reconciler is unchanged: the wake only calls the existing `notify` signal.
 No migration, route or command kind is added.
 

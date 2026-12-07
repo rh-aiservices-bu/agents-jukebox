@@ -681,7 +681,7 @@ when the page is empty — pass it back as `after` to continue.
 | `POST /api/agents/:id/sessions` | Create; queues `session_new` | owner/shared | `201 SessionSummary` |
 | `GET /api/agents/:id/sessions/:sid/events?after=<seq>&limit=` | Stored events after a sequence | owner/shared | `200 { events, nextSeq }` |
 | `GET /api/agents/:id/sessions/:sid/stream` | Server-sent events, live | owner/shared | `200 text/event-stream` |
-| `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues prompt, wakes a stopped agent | owner/shared | `202 { sessionId, seq, agentStatus, wakeTimeoutMs? }`; `409 running_limit_reached` keeps the message |
+| `POST /api/agents/:id/sessions/:sid/messages` | `{ text }`; appends a user event, queues prompt, wakes a stopped agent | owner/shared | `202 { sessionId, seq, agentStatus, wakeTimeoutMs? }`; `409 running_limit_reached` keeps the message and carries `wakeTimeoutMs` |
 | `POST /api/agents/:id/sessions/:sid/cancel` | Queues `cancel` | owner/shared | `202 { sessionId }` |
 | `DELETE /api/agents/:id/sessions/:sid` | Deletes the session row and its content | owner (shared 403, non-owner admin 403) | `204` |
 | `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `{ decision }`; decides a pending approval | owner/shared | `200 { requestId, option, seq }` |
@@ -743,7 +743,12 @@ wakeTimeoutMs? }`: `agentStatus` is `running` when the message did not wake,
 `starting` when it woke (or found a start in flight); `wakeTimeoutMs`
 (`SESSION_WAKE_TIMEOUT_S`, default 300 s) is present only with `starting` and
 is the client's waking-state bound — the server never expires the stored
-message. The user event (`role: 'user'`, `final: true`, `author: { sub,
+message. Over the cap the answer is `409 running_limit_reached`: the unified
+`{ error: { code, message } }` body plus the same `wakeTimeoutMs` at the top
+level, because the wake was not written and the client's Retry (a start)
+must arm the identical bound — a cap-refused message cannot wait past the
+configured time either, including while the gateway is unavailable. The user
+event (`role: 'user'`, `final: true`, `author: { sub,
 name }`, `hostEventId: console:<uuid>`) and the prompt outbox command commit
 in one transaction. A live channel is flushed immediately; a channel-down
 prompt stays queued and is replayed after the next `hello`, the host

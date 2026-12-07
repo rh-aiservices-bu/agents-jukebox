@@ -508,7 +508,10 @@ describe('Chat', () => {
       handlers({
         [`POST ${MESSAGES_PATH}`]: {
           status: 409,
-          body: { error: { code: 'running_limit_reached', message: limitCopy } },
+          body: {
+            error: { code: 'running_limit_reached', message: limitCopy },
+            wakeTimeoutMs: 60_000,
+          },
         },
       }),
     );
@@ -542,7 +545,227 @@ describe('Chat', () => {
       expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(1),
     );
     expect(mock.mock.calls.filter(([input]) => String(input) === MESSAGES_PATH)).toHaveLength(1);
+    // The 409's wait bounds the retried wake exactly like a 202's.
     expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+  });
+
+  it('a cap refusal bounds its Retry by the wait on the 409 and fails at the deadline', async () => {
+    vi.useFakeTimers();
+    const limitCopy = 'The maximum number of running agents has been reached (1).';
+    const mock = stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 409,
+          body: {
+            error: { code: 'running_limit_reached', message: limitCopy },
+            wakeTimeoutMs: 60_000,
+          },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await flushMicrotasks();
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Capped message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await flushMicrotasks();
+
+    // The refusal is already a bounded failure with Retry, never a spinner.
+    expect(screen.getByText(limitCopy)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(screen.queryByText('Waking the agent…')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await flushMicrotasks();
+    expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(1);
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    // The gateway is out: the start is accepted, no agent event ever arrives.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_999);
+    });
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+    expect(screen.queryByText(WAKE_TIMEOUT_MESSAGE)).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByText(WAKE_TIMEOUT_MESSAGE)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    // Retry started the agent; the message was never re-sent.
+    expect(mock.mock.calls.filter(([input]) => String(input) === MESSAGES_PATH)).toHaveLength(1);
+  });
+
+  it('an answer after a cap refusal clears the wake error', async () => {
+    const limitCopy = 'The maximum number of running agents has been reached (1).';
+    stubApi(
+      handlers({
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 409,
+          body: {
+            error: { code: 'running_limit_reached', message: limitCopy },
+            wakeTimeoutMs: 60_000,
+          },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Capped message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText(limitCopy)).toBeInTheDocument();
+
+    // The committed user event is not an answer: the error stays.
+    act(() =>
+      streams
+        .current()
+        ?.emit(messageEvent({ seq: 2, role: 'user', text: 'Capped message', final: true })),
+    );
+    expect(screen.getByText(limitCopy)).toBeInTheDocument();
+    // The agent's own first event means the queued message was answered.
+    act(() => streams.current()?.emit(statusEvent({ seq: 3, state: 'working' })));
+    await waitFor(() => expect(screen.queryByText(limitCopy)).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('a wake-on-open failure is replaced by a cap refusal, not shown twice', async () => {
+    const openCopy = 'The maximum number of running agents has been reached (1).';
+    const messageCopy =
+      'the agent owner has the maximum of 1 agents running; stop one to start another';
+    stubApi(
+      handlers({
+        [`POST ${START_PATH}`]: {
+          status: 409,
+          body: { error: { code: 'running_limit_reached', message: openCopy } },
+        },
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 409,
+          body: {
+            error: { code: 'running_limit_reached', message: messageCopy },
+            wakeTimeoutMs: 60_000,
+          },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        streamFactory={streams.factory}
+      />,
+    );
+    expect(await screen.findByText(openCopy)).toBeInTheDocument();
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Capped message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    expect(await screen.findByText(messageCopy)).toBeInTheDocument();
+    expect(screen.queryByText(openCopy)).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+  });
+
+  it('an accepted send clears a wake-on-open failure and enters the waking state', async () => {
+    const openCopy = 'The maximum number of running agents has been reached (1).';
+    stubApi(
+      handlers({
+        [`POST ${START_PATH}`]: {
+          status: 409,
+          body: { error: { code: 'running_limit_reached', message: openCopy } },
+        },
+        [`POST ${MESSAGES_PATH}`]: {
+          status: 202,
+          body: { sessionId: SESSION_ID, seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        streamFactory={streams.factory}
+      />,
+    );
+    expect(await screen.findByText(openCopy)).toBeInTheDocument();
+    await openStream(streams);
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Answer me' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    expect(await screen.findByText('Waking the agent…')).toBeInTheDocument();
+    expect(screen.queryByText(openCopy)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('a wake-on-open failure raised before load ignores history and clears on a new event', async () => {
+    const openCopy = 'The maximum number of running agents has been reached (1).';
+    const backlog = deferred<Response>();
+    const startReply = stubApi(
+      handlers({
+        [`POST ${START_PATH}`]: {
+          status: 409,
+          body: { error: { code: 'running_limit_reached', message: openCopy } },
+        },
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'GET' && String(input) === EVENTS_PATH) {
+          return backlog.promise;
+        }
+        return startReply(input, init);
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        streamFactory={streams.factory}
+      />,
+    );
+    // The failure lands while the backlog is still loading: no position yet.
+    expect(await screen.findByText(openCopy)).toBeInTheDocument();
+    await act(async () => {
+      backlog.resolve(
+        jsonResponse(200, {
+          events: [messageEvent({ seq: 5, role: 'agent', text: 'Earlier answer', final: true })],
+          nextSeq: 5,
+        }),
+      );
+    });
+    await openStream(streams);
+    expect(await screen.findByText('Earlier answer')).toBeInTheDocument();
+    // Stored history is not an answer to this attempt.
+    expect(screen.getByText(openCopy)).toBeInTheDocument();
+    // The first agent event after the loaded position is.
+    act(() => streams.current()?.emit(statusEvent({ seq: 6, state: 'working' })));
+    await waitFor(() => expect(screen.queryByText(openCopy)).toBeNull());
   });
 
   // #375 — wake on open: one start per Chat mount when the status at open is
