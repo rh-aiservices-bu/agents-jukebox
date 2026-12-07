@@ -11,6 +11,7 @@
 import {
   Content,
   ContentVariants,
+  Divider,
   EmptyState,
   EmptyStateBody,
   Flex,
@@ -22,6 +23,11 @@ import { ApprovalPrompt, NetworkApprovals } from './ApprovalPrompt';
 import { Message } from './Message';
 import { ToolActivity } from './ToolActivity';
 import type { ChatItem, ChatPermissionItem } from './viewModel';
+
+/** #376 — fixed copy for the restart boundary; exported for the tests and
+ *  never composed from a submitted value (invariant 9). */
+export const RESTART_NOTICE =
+  'The agent was restarted here and may not remember the conversation above.';
 
 function ChatItemView({
   item,
@@ -61,6 +67,13 @@ function ChatItemView({
     case 'permission':
       return (
         <ApprovalPrompt kind="permission" item={item} agentId={agentId} sessionId={sessionId} />
+      );
+    case 'boundary':
+      return (
+        <div className="aj-chat-boundary" role="note">
+          <Divider />
+          <Content component={ContentVariants.small}>{RESTART_NOTICE}</Content>
+        </div>
       );
   }
 }

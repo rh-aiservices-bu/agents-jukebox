@@ -118,6 +118,13 @@ async function onPrompt(message) {
       chunk(sessionId, 'agent', 'crash-1', 'text before crash');
       return undefined;
     }
+    case 'echo': {
+      // #374 fix r9 — the answer repeats the prompt text, so a replay test can
+      // prove which command produced which turn and in what order.
+      const text = message.params.prompt?.[0]?.text ?? '';
+      chunk(sessionId, 'agent', 'echo-1', text);
+      return respond(message.id, { stopReason: 'end_turn' });
+    }
     case 'fail': {
       promptCount += 1;
       if (promptCount === 1) {
@@ -228,6 +235,9 @@ async function handle(message) {
     return respond(message.id, { sessionId: `ses_fake_${sessionCounter}` });
   }
   if (message.method === 'session/load') {
+    if (scenario === 'load-fail') {
+      return respondError(message.id, -32000, 'unknown session');
+    }
     if (scenario === 'history') {
       const sessionId = message.params.sessionId;
       chunk(sessionId, 'user', 'old-1', 'old question');

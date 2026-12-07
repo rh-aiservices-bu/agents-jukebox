@@ -6,13 +6,13 @@
 // `{ error: { code, message } }` shape.
 
 import { Writable } from 'node:stream';
-import { agentSandboxName } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { RECONCILE_MAX_ATTEMPTS, SESSION_CHANNEL_UNAVAILABLE } from '../agents/runtime.js';
 import { createApp } from '../app.js';
-import type { SandboxSummary } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import {
+  agentLifecycleStates,
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
@@ -69,15 +69,18 @@ describe('GET /api/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
       ownedAgents: 0,
       runningAgents: 0,
       keptVolumes: 0,
     });
   });
 
-  // Review r1 M3: the usage projection with data — ownership (not
-  // visibility) drives ownedAgents, and only running/starting count as
-  // running (the ADR-010 #80 status model).
+  // Review r1 M3 / #372: the usage projection with data — ownership (not
+  // visibility) drives ownedAgents, and the durable projection's
+  // running/starting count as running (the ADR-018 status model).
   it('usage counts only OWNED rows, and only running/starting as running', async () => {
     const store = ctx.store;
     // Distinct 13-hex sandbox prefixes (a shared prefix collides on
@@ -86,11 +89,13 @@ describe('GET /api/quotas', () => {
     const startId = 'f0000002-0000-4000-8000-000000000002';
     const stopId = 'f0000003-0000-4000-8000-000000000003';
     const errId = 'f0000004-0000-4000-8000-000000000004';
+    const channelId = 'f0000006-0000-4000-8000-000000000006';
     for (const [id, name] of [
       [runId, 'owned-running'],
       [startId, 'owned-starting'],
       [stopId, 'owned-stopped'],
       [errId, 'owned-error'],
+      [channelId, 'owned-channel-down'],
     ] as const) {
       await store.createAgent({
         id,
@@ -122,33 +127,31 @@ describe('GET /api/quotas', () => {
       TEST_ADMIN.sub,
     );
 
-    const phases: Array<[string, SandboxSummary['phase']]> = [
-      [runId, 'ready'],
-      [startId, 'starting'],
-      [stopId, 'stopped'],
-      [errId, 'error'],
-      [sharedId, 'ready'],
-    ];
-    ctx.runtime.setStatusMap(
-      new Map(
-        phases.map(([id, phase], i) => {
-          const sandboxName = agentSandboxName(id);
-          return [
-            sandboxName,
-            {
-              id: `sbx-${i}`,
-              name: sandboxName,
-              workspace: 'default',
-              phase,
-              labels: { 'agents-jukebox.io/agent': id, 'agents-jukebox.io/kind': 'agent' },
-              resourceVersion: '1',
-              serviceUrls: {},
-              restartCount: 0,
-            },
-          ];
-        }),
-      ),
-    );
+    const states = agentLifecycleStates([
+      { agent: { id: runId, generation: 1 }, status: 'running' },
+      { agent: { id: startId, generation: 1 }, status: 'starting' },
+      { agent: { id: stopId, generation: 1 }, status: 'off' },
+      { agent: { id: errId, generation: 1 }, status: 'error' },
+      { agent: { id: sharedId, generation: 1 }, status: 'running' },
+    ]);
+    // #373 — observed ready, 8 attempts burned, channel unavailable: the
+    // display projects `error` but the sandbox still occupies the owner's
+    // slot (the cap follows the physical sandbox, not the display word).
+    states.set(channelId, {
+      agentId: channelId,
+      desiredState: 'running',
+      observedState: 'running',
+      appliedGeneration: 1,
+      generation: 1,
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      chatComposed: true,
+      channelState: 'unavailable',
+      stopReason: null,
+      idleStopAt: null,
+      keepRunningUntil: null,
+    });
+    ctx.runtime.setLifecycleStates(states);
 
     const res = await withSession(ctx.app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
     expect(res.statusCode).toBe(200);
@@ -156,10 +159,36 @@ describe('GET /api/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
-      ownedAgents: 4,
-      runningAgents: 2, // ready + starting; stopped and failed do not count
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
+      ownedAgents: 5,
+      // running + starting + the channel-down running sandbox; off/error do
+      // not count, shared is not owned.
+      runningAgents: 3,
       keptVolumes: 0,
     });
+  });
+
+  it('a failed durable projection read -> 500, never an invented usage number', async () => {
+    const runtime = createFakeAgentRuntime({ lifecycleStatesThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas: ctx.quotas,
+      },
+    });
+    try {
+      const res = await withSession(app, TEST_USER)({ method: 'GET', url: '/api/quotas' });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+    } finally {
+      await app.close();
+    }
   });
 
   it('keptVolumes is the caller OWN ledger count (#143)', async () => {
@@ -281,6 +310,9 @@ describe('PUT /api/admin/quotas', () => {
       maxAgentsPerUser: 8,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 5,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
     });
     expect(ctx.quotas.row).toMatchObject({
       maxAgentsPerUser: 8,
@@ -307,6 +339,9 @@ describe('PUT /api/admin/quotas', () => {
       maxAgentsPerUser: 5,
       maxRunningAgentsPerUser: 0,
       maxKeptVolumesPerUser: 3,
+      idleStopMinutes: 30,
+      idleStopTerminalMinutes: 120,
+      maxKeepRunningMinutes: 480,
     });
     // A field-only PUT keeps the other two (the partial-patch contract).
     expect(ctx.quotas.row).toMatchObject({
@@ -317,6 +352,97 @@ describe('PUT /api/admin/quotas', () => {
     expect(ctx.quotas.updates).toEqual([
       { input: { maxKeptVolumesPerUser: 3 }, updatedBy: TEST_ADMIN.sub },
     ]);
+  });
+
+  it('accepts the three idle settings, keeps the others and names the submitted fields', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app, quotas } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({
+        method: 'PUT',
+        url: '/api/admin/quotas',
+        payload: { idleStopMinutes: 0, idleStopTerminalMinutes: 45, maxKeepRunningMinutes: 120 },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({
+        maxAgentsPerUser: 5,
+        maxRunningAgentsPerUser: 0,
+        maxKeptVolumesPerUser: 5,
+        idleStopMinutes: 0,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+      expect(quotas.row).toMatchObject({
+        idleStopMinutes: 0,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = lines.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        event: 'quotas.update',
+        fields: ['idleStopMinutes', 'idleStopTerminalMinutes', 'maxKeepRunningMinutes'],
+      });
+
+      // A later partial patch keeps the rest.
+      const partial = await withSession(
+        app,
+        TEST_ADMIN,
+      )({ method: 'PUT', url: '/api/admin/quotas', payload: { idleStopMinutes: 15 } });
+      expect(partial.statusCode).toBe(200);
+      expect(partial.json()).toMatchObject({
+        idleStopMinutes: 15,
+        idleStopTerminalMinutes: 45,
+        maxKeepRunningMinutes: 120,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    [{ idleStopMinutes: -1 }, 'invalid_idle_stop_minutes'],
+    [{ idleStopTerminalMinutes: 1.5 }, 'invalid_idle_stop_terminal_minutes'],
+    [{ maxKeepRunningMinutes: 10_001 }, 'invalid_max_keep_running_minutes'],
+  ] as const)('rejects %j with %s (and no audit line)', async (payload, code) => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app } = await setup({ logStream: stream });
+    try {
+      const res = await withSession(
+        app,
+        TEST_ADMIN,
+      )({ method: 'PUT', url: '/api/admin/quotas', payload });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toEqual({ error: { code, message: expect.any(String) } });
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(lines.filter((line) => line.msg === 'audit')).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('an authenticated non-admin gets 403', async () => {

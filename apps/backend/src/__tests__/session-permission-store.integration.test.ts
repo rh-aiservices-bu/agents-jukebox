@@ -226,7 +226,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
         decision: 'allow_once',
         decidedBy: 'alice',
       });
-      const outbox = await listUndeliveredOutbox(pool, agentId, 10);
+      const outbox = await listUndeliveredOutbox(pool, agentId, sessionId, 10);
       expect(outbox).toHaveLength(1);
       expect(outbox[0]?.id).toBe(input.outbox.id);
       expect(outbox[0]?.payload).toEqual({
@@ -250,7 +250,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
         (await listSessionEvents(pool, sessionId)).filter((e) => e.type === 'permission'),
       ).toHaveLength(1);
       expect(
-        (await listUndeliveredOutbox(pool, agentId, 10)).filter(
+        (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).filter(
           (r) => r.kind === 'permission_decision',
         ),
       ).toHaveLength(1);
@@ -270,7 +270,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
       );
       expect(row.rows[0]).toEqual({ state: 'requested', option: null });
       expect(await listSessionEvents(pool, sessionId)).toHaveLength(0);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toHaveLength(0);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toHaveLength(0);
     });
   });
 
@@ -279,7 +279,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
       const input = decisionInput(sessionId, agentId, 'no-such-request', 'allow_once');
       expect(await decidePermissionRequest(pool, input)).toEqual({ outcome: 'not_found' });
       expect(await listSessionEvents(pool, sessionId)).toHaveLength(0);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toHaveLength(0);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toHaveLength(0);
     });
   });
 
@@ -328,7 +328,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
       );
       expect(events).toHaveLength(1);
       expect(events[0]?.seq).toBe(winner.seq);
-      const commands = (await listUndeliveredOutbox(setupPool, agentId, 10)).filter(
+      const commands = (await listUndeliveredOutbox(setupPool, agentId, sessionId, 10)).filter(
         (row) => row.kind === 'permission_decision',
       );
       expect(commands).toHaveLength(1);
@@ -391,7 +391,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
         (event) => event.type === 'permission',
       );
       expect(events.filter((event) => event.payload.state === 'expired')).toHaveLength(1);
-      const commands = (await listUndeliveredOutbox(pool, agentId, 10)).filter(
+      const commands = (await listUndeliveredOutbox(pool, agentId, sessionId, 10)).filter(
         (row) => row.kind === 'permission_decision',
       );
       expect(commands).toHaveLength(2);
@@ -433,7 +433,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
       // together.
       await expect(expireDuePermissionRequests(pool, 10)).resolves.toEqual([]);
       expect(await listSessionEvents(pool, sessionId)).toEqual([]);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toEqual([]);
     });
   });
 
@@ -480,7 +480,7 @@ describeWithDatabase('session permission store (integration, #356)', () => {
           : [],
       );
       expect(terminalEvents).toHaveLength(1);
-      const commands = (await listUndeliveredOutbox(setupPool, agentId, 10)).filter(
+      const commands = (await listUndeliveredOutbox(setupPool, agentId, sessionId, 10)).filter(
         (row) => row.kind === 'permission_decision',
       );
       expect(commands).toHaveLength(1);

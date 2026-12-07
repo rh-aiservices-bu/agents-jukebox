@@ -20,6 +20,13 @@ export {
   listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
+  type AgentRuntimeStore,
+  bindAgentRuntimeStore,
+  type LifecycleActor,
+  type LifecycleDesiredState,
+  type LifecycleState,
+} from './agent-runtime-store.js';
+export {
   type AgentStatusRow,
   clearAllSessionTiers,
   clearManifestTier,
@@ -108,6 +115,11 @@ export {
   updateHarness,
 } from './harness-store.js';
 export {
+  bindIdleStore,
+  type IdleCandidate,
+  type IdleStore,
+} from './idle-store.js';
+export {
   countKeptVolumes,
   deleteKeptVolume,
   getKeptVolume,
@@ -169,6 +181,7 @@ export {
   enqueueOutbox,
   enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
+  listUndeliveredOutboxSessions,
   markOutboxDelivered,
   type OutboxRow,
 } from './session-outbox-store.js';
@@ -194,6 +207,7 @@ export {
   getSessionForAgent,
   listExpiredSessionIds,
   listSessionsForAgent,
+  replaceHarnessSession,
   SESSION_CONTENT_DELETE_CHUNK,
   SESSION_RETENTION_LOCK_KEY,
   type SessionRow,

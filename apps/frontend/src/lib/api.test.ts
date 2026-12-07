@@ -123,4 +123,33 @@ describe('ApiError', () => {
     expect(err.code).toBe('agent_owner_required');
     expect(err.message).toBe('nope');
   });
+
+  it('carries the cap refusal’s wake wait only when the body supplies a positive one', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        json(409, {
+          error: { code: 'running_limit_reached', message: 'capped' },
+          wakeTimeoutMs: 60_000,
+        }),
+      ),
+    );
+    await expect(apiFetch('/api/agents/a/sessions/s/messages')).rejects.toMatchObject({
+      status: 409,
+      code: 'running_limit_reached',
+      wakeTimeoutMs: 60_000,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(409, { error: { code: 'running_limit_reached', message: 'capped' } })),
+    );
+    const err = await apiFetch('/api/agents/a/sessions/s/messages').catch(
+      (caught: unknown) => caught,
+    );
+    expect(err).toBeInstanceOf(ApiError);
+    if (!(err instanceof ApiError)) {
+      throw new Error('expected an ApiError');
+    }
+    expect(err.wakeTimeoutMs).toBeUndefined();
+  });
 });

@@ -59,7 +59,10 @@ export type AdapterMessage =
 
 export interface HarnessAdapter {
   readonly key: string;
-  /** True when the harness supports `session/load` (OpenCode does, S19). */
+  /** True when the harness supports `session/load` (OpenCode does, S19).
+   *  #376 — false makes every load (the connect gate and a prompt's hint)
+   *  start a new session carrying `continuesFrom`, so the console marks the
+   *  restart boundary instead of promising memory. */
   readonly canResume: boolean;
   toEvents(message: AdapterMessage): SessionEventDraft[];
   /** At most `allow_once`, `allow_session`, `deny`; `allow_always` is dropped. */

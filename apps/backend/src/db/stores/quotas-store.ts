@@ -9,6 +9,12 @@
 // never a credential value (invariant 3).
 
 import {
+  DEFAULT_IDLE_STOP_MINUTES,
+  DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+  DEFAULT_MAX_KEEP_RUNNING_MINUTES,
+} from '@agents-jukebox/shared';
+
+import {
   DEFAULT_MAX_AGENTS_PER_USER,
   DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
 } from '../../agents/limits.js';
@@ -23,6 +29,9 @@ interface QuotasRow {
   max_agents_per_user: number;
   max_running_agents_per_user: number;
   max_kept_volumes_per_user: number;
+  idle_stop_minutes: number;
+  idle_stop_terminal_minutes: number;
+  max_keep_running_minutes: number;
   updated_by: string | null;
   updated_at: Date;
 }
@@ -34,6 +43,9 @@ export interface Quotas {
   maxAgentsPerUser: number; // 0 = no cap
   maxRunningAgentsPerUser: number; // 0 = no cap
   maxKeptVolumesPerUser: number; // 0 = no bound
+  idleStopMinutes: number; // #374, 0 = disabled (chat)
+  idleStopTerminalMinutes: number; // #374, 0 = disabled (terminal-only)
+  maxKeepRunningMinutes: number; // #374, 0 = keep-running forbidden
   updatedBy: string | null; // null = never admin-edited (the env seed applies)
   updatedAt: string | null;
 }
@@ -44,6 +56,9 @@ export interface UpdateQuotasInput {
   maxAgentsPerUser?: number;
   maxRunningAgentsPerUser?: number;
   maxKeptVolumesPerUser?: number;
+  idleStopMinutes?: number;
+  idleStopTerminalMinutes?: number;
+  maxKeepRunningMinutes?: number;
 }
 
 /** No env counterpart for the running cap (spec 2026-11-03): it starts at 0
@@ -55,6 +70,9 @@ function toQuotas(row: QuotasRow): Quotas {
     maxAgentsPerUser: row.max_agents_per_user,
     maxRunningAgentsPerUser: row.max_running_agents_per_user,
     maxKeptVolumesPerUser: row.max_kept_volumes_per_user,
+    idleStopMinutes: row.idle_stop_minutes,
+    idleStopTerminalMinutes: row.idle_stop_terminal_minutes,
+    maxKeepRunningMinutes: row.max_keep_running_minutes,
     updatedBy: row.updated_by,
     updatedAt: row.updated_at.toISOString(),
   };
@@ -65,6 +83,9 @@ function defaults(): Quotas {
     maxAgentsPerUser: DEFAULT_MAX_AGENTS_PER_USER,
     maxRunningAgentsPerUser: DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
     maxKeptVolumesPerUser: DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
+    idleStopMinutes: DEFAULT_IDLE_STOP_MINUTES,
+    idleStopTerminalMinutes: DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+    maxKeepRunningMinutes: DEFAULT_MAX_KEEP_RUNNING_MINUTES,
     updatedBy: null,
     updatedAt: null,
   };
@@ -104,13 +125,18 @@ export async function updateQuotas(
 ): Promise<Quotas> {
   const result = await db.query<QuotasRow>(
     `INSERT INTO quotas
-       (id, max_agents_per_user, max_running_agents_per_user, max_kept_volumes_per_user, updated_by)
-     VALUES (1, COALESCE($1::integer, $4::integer), COALESCE($2::integer, $5::integer),
-                COALESCE($3::integer, $6::integer), $7)
+       (id, max_agents_per_user, max_running_agents_per_user, max_kept_volumes_per_user,
+        idle_stop_minutes, idle_stop_terminal_minutes, max_keep_running_minutes, updated_by)
+     VALUES (1, COALESCE($1::integer, $8::integer), COALESCE($2::integer, $9::integer),
+                COALESCE($3::integer, $10::integer), COALESCE($4::integer, $11::integer),
+                COALESCE($5::integer, $12::integer), COALESCE($6::integer, $13::integer), $7)
      ON CONFLICT (id) DO UPDATE
        SET max_agents_per_user = COALESCE($1::integer, quotas.max_agents_per_user),
            max_running_agents_per_user = COALESCE($2::integer, quotas.max_running_agents_per_user),
            max_kept_volumes_per_user = COALESCE($3::integer, quotas.max_kept_volumes_per_user),
+           idle_stop_minutes = COALESCE($4::integer, quotas.idle_stop_minutes),
+           idle_stop_terminal_minutes = COALESCE($5::integer, quotas.idle_stop_terminal_minutes),
+           max_keep_running_minutes = COALESCE($6::integer, quotas.max_keep_running_minutes),
            updated_by = EXCLUDED.updated_by,
            updated_at = now()
      RETURNING *`,
@@ -118,10 +144,16 @@ export async function updateQuotas(
       input.maxAgentsPerUser ?? null,
       input.maxRunningAgentsPerUser ?? null,
       input.maxKeptVolumesPerUser ?? null,
+      input.idleStopMinutes ?? null,
+      input.idleStopTerminalMinutes ?? null,
+      input.maxKeepRunningMinutes ?? null,
+      updatedBy,
       DEFAULT_MAX_AGENTS_PER_USER,
       DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
       DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
-      updatedBy,
+      DEFAULT_IDLE_STOP_MINUTES,
+      DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+      DEFAULT_MAX_KEEP_RUNNING_MINUTES,
     ],
   );
   const row = result.rows[0];

@@ -1,4 +1,4 @@
-import type { Harness } from '@agents-jukebox/shared';
+import type { Agent, Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -32,7 +32,8 @@ import {
   registerProvisionRoutes,
 } from './agents/index.js';
 import { computeOfferingSetup } from './agents/offering-setup.js';
-import { checkRunningCap } from './agents/routes.js';
+import { healAgentPvc } from './agents/pvc-heal.js';
+import { checkRunningCap } from './agents/running-cap.js';
 import { AgentRuntimeError } from './agents/runtime.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
@@ -44,6 +45,7 @@ import {
   DEFAULT_PROVIDERS,
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
   SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+  SESSION_WAKE_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
@@ -73,12 +75,13 @@ import {
   type SessionStreams,
 } from './sessions/index.js';
 import { registerStatic } from './static.js';
+import { createTermAttachments, type TermAttachments } from './term/attachments.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
-  term?: { gateway: GatewayClient; config: BackendConfig };
+  term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
   // #78/#79/#80/#139 — agent API; absent = no /api/agents routes. `limits`
   // and `runtime` are required (not optional within the block) so a
   // forgotten wiring is a compile error, not a silently uncapped/sandbox-
@@ -225,6 +228,13 @@ export interface CreateAppOptions {
     streamHeartbeatMs?: number;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
+    /** #376 — the harness catalog's `sessionResume` for the connect gate
+     *  (one read per hello). Required: production always wires it, and a
+     *  forgotten wiring must be a compile error, not a silent no-resume. */
+    sessionResumeSupported: (agent: Agent) => Promise<boolean>;
+    /** #375 — the deploy-time wake wait in seconds; absent = the compiled
+     *  300 (optional so the DB-free session blocks stay unchanged). */
+    wakeTimeoutS?: number;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -495,6 +505,10 @@ export async function registerRoutes(
     registerTermRoutes(app, {
       ...options.term,
       app,
+      // #374 — the one process-wide attachment registry: index.ts passes the
+      // instance it also gives the reconciler's idle sweep; a DB-free app
+      // gets its own (nothing else reads it).
+      attachments: options.term.attachments ?? createTermAttachments(),
       tickets: options.auth?.tickets,
       // The /term/:agentId upgrade needs a store lookup and a status
       // projection; absent when no agent API is wired. #198 — the bootstrap's
@@ -736,7 +750,25 @@ export async function registerRoutes(
       registerSessionRoutes(app, {
         loadAgentForUser,
         adminGroup,
-        statusOf: (agent) => runtime.statusOf(agent),
+        projectionOf: (agentId) => runtime.projectionOf(agentId),
+        wakeAgent: (agent, actor) => runtime.requestWake(agent, actor),
+        // #375 (security review) — the start/recreate routes' #180 PVC heal,
+        // reused before the wake intent (same volumes + catalog reader).
+        healAgentPvc: (agent) =>
+          healAgentPvc(agent, {
+            volumes,
+            ...(harnessStore === undefined
+              ? {}
+              : { getHarness: (h) => harnessStore.getHarness(h) }),
+            log: app.log,
+          }),
+        ...(quotas === undefined
+          ? {}
+          : {
+              checkWakeCap: (agent, caller) =>
+                checkRunningCap({ agent, caller, quotas, store, runtime }),
+            }),
+        wakeTimeoutMs: (options.sessions.wakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT) * 1000,
         api: options.sessions.api,
         bus: sessionBus,
         channels: channelRegistry,
@@ -839,7 +871,10 @@ export async function registerRoutes(
               }
             }
             try {
-              await agents.runtime.start(row.agent);
+              // #372 — write the durable running intent; the reconciler owns
+              // the gateway start (a synchronous start would be undone by the
+              // next reconcile, whose desired state is `stopped`).
+              await agents.runtime.requestStart(row.agent, { type: 'user', sub: caller.sub });
               await agents.store.setOfferingStartError(agentId, null);
             } catch (err) {
               // Persist the failure so `GET setup` (and a same-key replay)

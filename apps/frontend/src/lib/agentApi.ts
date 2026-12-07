@@ -17,6 +17,7 @@ import {
   adminQuotasPath,
   agentApprovedRuleRevokePath,
   agentApprovedRulesPath,
+  agentKeepRunningPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentPolicyOverridePath,
@@ -26,6 +27,8 @@ import {
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
+  type KeepRunningRequest,
+  type KeepRunningResponse,
   type KeptVolumeListResponse,
   keptVolumePath,
   keptVolumesPath,
@@ -39,6 +42,7 @@ import {
   type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
   type RevokeApprovedRuleResponse,
+  SESSION_CHANNEL_UNAVAILABLE_CODE,
   type SharedVolumeSummary,
   type ShareGrantRequest,
   sharedVolumesPath,
@@ -106,8 +110,10 @@ export async function deleteKeptVolume(pvcName: string): Promise<void> {
   await apiFetch(keptVolumePath(pvcName), { method: 'DELETE' });
 }
 
-// #80 — agent runtime lifecycle. All three answer 202 with the projected
-// post-action `AgentDetail` (D12); the body is always `{}` (no payload).
+// #80/#372 — agent runtime lifecycle. All three write the intent and answer
+// 200 with the durable projected `AgentDetail` (ADR-018: the route never
+// waits for the gateway — the store's 500 ms poll picks up the transition);
+// the body is always `{}` (no payload).
 export function startAgent(id: string): Promise<AgentDetail> {
   return apiJson<AgentDetail>(
     `/api/agents/${encodeURIComponent(id)}/start`,
@@ -127,6 +133,13 @@ export function recreateAgent(id: string): Promise<AgentDetail> {
     `/api/agents/${encodeURIComponent(id)}/recreate`,
     jsonRequest('POST', {}),
   );
+}
+
+// #374 — the owner keep-running switch (owner/admin; the backend clamps to
+// the admin cap and answers 403 keep_running_forbidden at a 0 cap).
+export function putKeepRunning(id: string, minutes: number): Promise<KeepRunningResponse> {
+  const req: KeepRunningRequest = { minutes };
+  return apiJson<KeepRunningResponse>(agentKeepRunningPath(id), jsonRequest('PUT', req));
 }
 
 // #89 — the Configuration tab's read/write surfaces (#85 config, #86
@@ -310,6 +323,13 @@ export const NETWORK_REQUEST_STALE_MESSAGE =
 export const NETWORK_REQUEST_UNAPPROVED_MESSAGE =
   'This request cannot be approved: its proposal carries network-policy fields the console cannot represent.';
 
+// #373 — the reconcile bound for a chat agent whose session service never
+// connected. No lifecycle route returns it today (the route answers the
+// projected `error` status); the mapping keeps the actionable copy ready for
+// any surface that does, and pins the backend's fixed message.
+export const SESSION_CHANNEL_UNAVAILABLE_MESSAGE =
+  'The agent started, but its session service did not connect. Try Recreate.';
+
 export function mapLifecycleError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 404) {
@@ -317,6 +337,10 @@ export function mapLifecycleError(err: unknown): string {
     }
     if (err.status === 409 && err.code === 'agent_busy') {
       return AGENT_BUSY_MESSAGE;
+    }
+    // #373 — a supervision-bound answer on any lifecycle surface.
+    if (err.status === 502 && err.code === SESSION_CHANNEL_UNAVAILABLE_CODE) {
+      return SESSION_CHANNEL_UNAVAILABLE_MESSAGE;
     }
     // #94 — the max-running cap: the backend's fixed copy names the limit and
     // the remedy (stop an agent); it also covers a shared user's start, which

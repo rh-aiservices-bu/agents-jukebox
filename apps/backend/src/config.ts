@@ -69,6 +69,12 @@ export interface BackendConfig {
   // (`JUKEBOX_PERMISSION_TIMEOUT_S`); #356 ships the chart value and the
   // sweeper. Optional with the compiled default (the `appProxy` precedent).
   sessionPermissionTimeoutS?: number; // SESSION_PERMISSION_TIMEOUT_S, default 300
+  // #375 — how long the chat shows the waking state before reporting a wake
+  // failure (SESSION_WAKE_TIMEOUT_S). Served in the message 202; the server
+  // never expires the stored message. Optional with the compiled default
+  // (the `sessionPermissionTimeoutS` precedent), so literal test configs
+  // stay unchanged.
+  sessionWakeTimeoutS?: number; // SESSION_WAKE_TIMEOUT_S, default 300
   // #355 — open SSE stream bounds per agent and per non-admin user
   // (`SESSION_MAX_STREAMS_PER_AGENT` / `SESSION_MAX_STREAMS_PER_USER`).
   // Optional with the compiled defaults so literal test configs stay
@@ -115,6 +121,9 @@ export const SESSION_CHANNEL_FRAME_RATE_DEFAULT = 100;
 
 /** #354 — the compiled production default of `SESSION_PERMISSION_TIMEOUT_S`. */
 export const SESSION_PERMISSION_TIMEOUT_S_DEFAULT = 300;
+
+/** #375 — the compiled production default of `SESSION_WAKE_TIMEOUT_S`. */
+export const SESSION_WAKE_TIMEOUT_S_DEFAULT = 300;
 
 /** #355 — the compiled defaults of the SSE stream caps. */
 export const SESSION_MAX_STREAMS_PER_AGENT_DEFAULT = 3;
@@ -201,7 +210,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   },
   ocbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-15@sha256:0a7c6a0900d7e72a7bd8c3f60d32f9558728cea70f47798fe694b81f9a15f719',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-19@sha256:d1a1252212555700cc479afb2af45e4c1d20889d04fe54ae5332d49fdf49d890',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -661,6 +670,11 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     'SESSION_PERMISSION_TIMEOUT_S',
     SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
   );
+  const sessionWakeTimeoutS = positiveIntEnv(
+    env,
+    'SESSION_WAKE_TIMEOUT_S',
+    SESSION_WAKE_TIMEOUT_S_DEFAULT,
+  );
   // #355 — the SSE stream caps: positive ints (positiveIntEnv rejects 0).
   const sessionMaxStreamsPerAgent = positiveIntEnv(
     env,
@@ -828,6 +842,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termIdleCloseMs,
     sessionChannelFrameRate,
     sessionPermissionTimeoutS,
+    sessionWakeTimeoutS,
     sessionMaxStreamsPerAgent,
     sessionMaxStreamsPerUser,
     sessionRetentionDays,

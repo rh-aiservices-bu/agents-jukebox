@@ -7,7 +7,7 @@
 // STARTED push settles.
 //
 // Candidate selection is one status sweep plus the exported projection
-// (`projectAgentStatus`), never a second phase mapping (`countActiveAgents`
+// (`observedStateOf`), never a second phase mapping (`countActiveAgents`
 // precedent). The sweep rides the #183 cache, so a WARM failure serves the
 // last-known map (≤ STATUS_MAP_TTL_MS = 3 s) — accepted: an agent started
 // concurrently with the save can be missing from a ≤3 s stale sweep, and
@@ -36,7 +36,7 @@ import type { Agent } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
 import { AgentLockWaitTimeoutError } from '../agents/agent-lock.js';
 import type { RecomposeOutcome } from '../agents/recompose.js';
-import { AgentRuntimeError, projectAgentStatus } from '../agents/runtime.js';
+import { AgentRuntimeError, observedStateOf } from '../agents/runtime.js';
 import type { SandboxSummary } from '../gateway/client.js';
 
 // The pool's width (hand-rolled, no p-limit — the DRAFT_READ_CONCURRENCY
@@ -148,8 +148,7 @@ export async function runPolicyPush(
   // so the attempted prefix under a bound is deterministic.
   const candidates = agents
     .filter(
-      (agent) =>
-        projectAgentStatus(statuses.get(agent.sandboxName) ?? null, agent.id) === 'running',
+      (agent) => observedStateOf(statuses.get(agent.sandboxName) ?? null, agent.id) === 'running',
     )
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 

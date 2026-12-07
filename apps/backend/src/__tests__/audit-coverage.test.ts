@@ -11,7 +11,7 @@ import type { FastifyRequest } from 'fastify';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 
-import { AUDIT_EVENTS, type AuditEvent, auditWrite } from '../audit.js';
+import { AUDIT_EVENTS, type AuditEvent, auditSystem, auditWrite } from '../audit.js';
 import { buildLoggerOptions } from '../logging.js';
 import { createEnumerationApp } from './helpers/enumeration-app.js';
 
@@ -51,6 +51,9 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'PUT /api/agents/:id/shares': AUDIT_EVENTS.agentShares,
   'POST /api/agents/:id/start': AUDIT_EVENTS.agentStart,
   'POST /api/agents/:id/stop': AUDIT_EVENTS.agentStop,
+  // #374 — the owner keep-running switch; the idle stop's own `agent.stop`
+  // line is the documented non-route emitter (auditSystem).
+  'PUT /api/agents/:id/keep-running': AUDIT_EVENTS.agentKeepRunning,
   'POST /api/agents/:id/recreate': AUDIT_EVENTS.agentRecreate,
   'PUT /api/agents/:id/shared-providers': AUDIT_EVENTS.agentSharedProviders,
   'POST /api/agents/:id/credentials': AUDIT_EVENTS.credentialCreate,
@@ -138,13 +141,15 @@ describe('#194 audit coverage', () => {
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('31 mapped + 6 exempt = 37 unsafe routes', async () => {
-    // 37 = 31 audited + 2 exemptions + #113's four-row transport class
+  it('32 mapped + 6 exempt = 38 unsafe routes', async () => {
+    // 38 = 32 audited + 2 exemptions + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
-    // a route also disappeared.
+    // a route also disappeared. The two lanes each added one row:
+    // `POST /api/agents/from-offering` (#367, M25) and
+    // `PUT /api/agents/:id/keep-running` (#374, M26).
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(37);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(31);
+    expect(routes).toHaveLength(38);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(32);
     expect(EXEMPT.size).toBe(6);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.
@@ -206,5 +211,33 @@ describe('#194 audit coverage', () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+// #374 — the system-actor emitter: `actor` is written LAST and is always the
+// literal, so an event field named `actor` cannot shadow it.
+describe('auditSystem (#374, ADR-015 amendment)', () => {
+  it('writes the literal system actor last and keeps the reserved keys', async () => {
+    const { stream, lines } = captureStream();
+    const app = Fastify({ logger: buildLoggerOptions('info', stream) });
+    try {
+      auditSystem(app.log, AUDIT_EVENTS.agentStop, {
+        agentId: 'a0000000-0000-4000-8000-000000000001',
+        status: 'stopping',
+        reason: 'idle',
+        actor: 'forged',
+      });
+    } finally {
+      await app.close();
+    }
+    const line = lines()[0];
+    expect(line).toMatchObject({
+      audit: true,
+      event: 'agent.stop',
+      agentId: 'a0000000-0000-4000-8000-000000000001',
+      status: 'stopping',
+      reason: 'idle',
+      actor: 'system',
+    });
   });
 });

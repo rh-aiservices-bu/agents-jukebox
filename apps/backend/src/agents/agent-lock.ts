@@ -1,4 +1,4 @@
-// #179 — the per-agent lifecycle/config lock: an in-process keyed mutex.
+// #179 — the per-agent config/delete lock: an in-process keyed mutex.
 //
 // Grounding: the console is ONE replica (docs/architecture/deployment.md
 // § Console topology, `replicaCount: 1`); every racing operation is a
@@ -7,11 +7,16 @@
 // default RollingUpdate runs the old and new pods concurrently during a
 // rollout window — one replica at steady state, two during that window —
 // and a lock held on one pod does not serialize operations landing on
-// the other (a DB-level lock guard is still unbuilt — #101 moved the
-// `/term` tickets to PostgreSQL, not these locks — and the per-process
-// mutexes are not shared across pods; documented residual, not built
-// here). Pinning `strategy: Recreate` in the chart is the literal
-// alternative if a rollout ever shows a cross-pod race.
+// the other (the per-process mutexes are not shared across pods;
+// documented residual, not built here). Pinning `strategy: Recreate` in
+// the chart is the literal alternative if a rollout ever shows a cross-pod
+// race.
+//
+// #372 — lifecycle no longer takes this lock: the reconciler's PostgreSQL
+// lease (reconciler/lease.ts, ADR-018) serializes lifecycle across replicas.
+// A reconcile step does not take this lock either; a DELETE's
+// `agent_runtime` discard narrows the delete-vs-claimed-step window (the
+// ADR-018 residual).
 //
 // Contract (hard):
 // - FIFO: a caller chains onto the key's current tail; queued fns run in
@@ -21,13 +26,14 @@
 //   it and deadlocks until the wait bound expires. Exactly ONE acquisition
 //   per HTTP operation (#179 deadlock audit; #176 adds the credential
 //   create; #175 the network-request approve route): DELETE, the config
-//   PUT and the credential create acquire at the route layer,
-//   start/stop/recreate inside runtime.ts, and remove/applyNetworkPolicy
-//   are holder-callees that never acquire. The approve route acquires on
-//   its OWN key space, `network-approval:<agentId>` (networkApprovalLockKey
-//   below), distinct from the raw-id lifecycle/config keys, so an approval
-//   never queues behind a DELETE's sandbox-removal admission and a
-//   lifecycle operation never waits on an approval's gateway RPC.
+//   PUT and the credential create acquire at the route layer; remove and
+//   applyNetworkPolicy are holder-callees that never acquire. Lifecycle
+//   (start/stop/recreate) acquires nothing here. The approve route acquires
+//   on its OWN key space, `network-approval:<agentId>`
+//   (networkApprovalLockKey below), distinct from the raw-id config/delete
+//   keys, so an approval never queues behind a DELETE's sandbox-removal
+//   admission and a config operation never waits on an approval's gateway
+//   RPC.
 // - Bounded wait: a caller whose wait exceeds `waitMs` rejects with
 //   AgentLockWaitTimeoutError and its queued fn is CANCELLED, not run
 //   (fix round 1: the tail replaces the fn with the same rejection) —
@@ -74,13 +80,13 @@ export class AgentLockWaitTimeoutError extends Error {
 }
 
 /** #175 — the approve route's lock key space (distinct from the raw-id
- *  lifecycle/config keys). One exported helper so the prefix exists once.
+ *  config/delete keys). One exported helper so the prefix exists once.
  *  Collision-free against a raw agent id: `AGENT_ID_PATTERN`
  *  (packages/shared/src/agents.ts) admits only lowercase hex and dashes,
  *  so no id can equal a prefixed key. Distinct on purpose: the approve
  *  route must not queue behind a DELETE's sandbox-removal admission (up to
- *  `agentRuntime.deleteTimeoutMs`, past the lock wait) or a start/stop,
- *  and a lifecycle operation must not wait on an approval's gateway RPC —
+ *  `agentRuntime.deleteTimeoutMs`, past the lock wait) or a config PUT,
+ *  and a config operation must not wait on an approval's gateway RPC —
  *  the invariant this key closes is approval-vs-approval. */
 export function networkApprovalLockKey(agentId: string): string {
   return `network-approval:${agentId}`;

@@ -20,12 +20,12 @@ import { parseUpdateQuotasBody } from './validation.js';
 
 export interface QuotaRouteDeps {
   quotasStore: QuotasStore;
-  // #94/#143 — the usage side of `GET /api/quotas`: the caller's owned rows
-  // (the count), the caller's kept-volume ledger rows (a live count) and one
-  // `statusMap()` projection (the running/starting count, a ≤ 3 s cached
-  // sweep — see the route comment below).
+  // #94/#143/#372 — the usage side of `GET /api/quotas`: the caller's owned
+  // rows (the count), the caller's kept-volume ledger rows (a live count) and
+  // one `lifecycleStates()` read (the durable running/starting projection —
+  // no gateway sweep, no 3 s cache; see the route comment below).
   store: Pick<AgentStore, 'listOwnedAgents' | 'countKeptVolumes'>;
-  runtime: Pick<AgentRuntime, 'statusMap'>;
+  runtime: Pick<AgentRuntime, 'lifecycleStates'>;
 }
 
 export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps): void {
@@ -33,21 +33,25 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
 
   // 1. Usage + limits — any session (the global gate is the authorization;
   // the caller reads only their OWN numbers, so there is no admin branch).
-  // A failed quotas read, or a status sweep with no cached map (cold), is a
-  // 500: an unknown usage number would be misleading. A WARM refresh
-  // failure (#183's single-flight cache) serves the last-known map — the
-  // 200 may under-report `runningAgents` until the next successful sweep.
+  // A failed quotas or projection read is a 500: an unknown usage number
+  // would be misleading. The running count is the durable projection (#372,
+  // ADR-018): `running`/`starting` occupy a slot, and so does an observed
+  // running/starting sandbox whose display word is `error` (the #373
+  // session-channel bound never releases a physical slot).
   app.get('/api/quotas', { errorHandler: adminRouteErrorHandler }, async (req, reply) => {
     const quotas = await quotasStore.getQuotas();
     const owned = await store.listOwnedAgents(req.user.sub);
-    const statusMap = await runtime.statusMap();
+    const states = await runtime.lifecycleStates(owned.map((agent) => agent.id));
     const keptVolumes = await store.countKeptVolumes(req.user.sub);
     const usage: QuotasUsage = {
       maxAgentsPerUser: quotas.maxAgentsPerUser,
       maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,
       maxKeptVolumesPerUser: quotas.maxKeptVolumesPerUser,
+      idleStopMinutes: quotas.idleStopMinutes,
+      idleStopTerminalMinutes: quotas.idleStopTerminalMinutes,
+      maxKeepRunningMinutes: quotas.maxKeepRunningMinutes,
       ownedAgents: owned.length,
-      runningAgents: countActiveAgents(owned, statusMap),
+      runningAgents: countActiveAgents(owned, states),
       keptVolumes,
     };
     return reply.code(200).send(usage);
@@ -70,6 +74,9 @@ export function registerQuotaRoutes(app: FastifyInstance, deps: QuotaRouteDeps):
         maxAgentsPerUser: quotas.maxAgentsPerUser,
         maxRunningAgentsPerUser: quotas.maxRunningAgentsPerUser,
         maxKeptVolumesPerUser: quotas.maxKeptVolumesPerUser,
+        idleStopMinutes: quotas.idleStopMinutes,
+        idleStopTerminalMinutes: quotas.idleStopTerminalMinutes,
+        maxKeepRunningMinutes: quotas.maxKeepRunningMinutes,
       };
       return reply.code(200).send(settings);
     },

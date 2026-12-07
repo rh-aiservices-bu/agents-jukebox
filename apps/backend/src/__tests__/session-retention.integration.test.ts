@@ -133,7 +133,7 @@ describeWithDatabase('session content retention (integration, #362)', () => {
       expect(stored?.nextSeq).toBe(3);
       expect(stored?.title).toBe('');
       expect(await listSessionEvents(pool, sessionId)).toEqual([]);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toEqual([]);
       expect(await permissionRows(pool, sessionId)).toBe(0);
 
       // The row is still listed (ended, empty history): no session delete.
@@ -174,7 +174,7 @@ describeWithDatabase('session content retention (integration, #362)', () => {
       expect(stored?.contentDeletedAt).toBeNull();
       expect(stored?.state).toBe('active');
       expect(await listSessionEvents(pool, sessionId)).toHaveLength(1);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toHaveLength(1);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toHaveLength(1);
       expect(await permissionRows(pool, sessionId)).toBe(1);
     } finally {
       await s.drop();
@@ -295,7 +295,7 @@ describeWithDatabase('session content retention (integration, #362)', () => {
         { role: 'user', text: 'first', final: true },
         { role: 'user', text: 'late but accepted', final: true },
       ]);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toEqual([]);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId, 10)).toEqual([]);
 
       // The same guard applies to a direct store call: the candidate list is
       // an optimization, never an authorization.

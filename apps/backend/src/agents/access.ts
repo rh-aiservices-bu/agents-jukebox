@@ -88,6 +88,11 @@ export const AGENT_OWNER_REQUIRED: AgentErrorBody = agentError(
   'agent_owner_required',
   'only the agent owner or an administrator can do this',
 );
+// #374 — the admin cap is 0: the keep-running switch is forbidden.
+export const KEEP_RUNNING_FORBIDDEN: AgentErrorBody = agentError(
+  'keep_running_forbidden',
+  'an administrator has forbidden the keep-running switch',
+);
 // One constant body for both name-collision sites (create, rename): #78.
 export const AGENT_NAME_TAKEN: AgentErrorBody = agentError(
   'agent_name_taken',

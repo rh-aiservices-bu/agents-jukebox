@@ -10,7 +10,7 @@ import type {
   SessionFrame,
 } from '@agents-jukebox/shared';
 import { WebSocket, WebSocketServer } from 'ws';
-
+import type { HarnessAdapter } from '../adapters/adapter.js';
 import { SessionHost } from '../host.js';
 import type { LogFields, Logger } from '../log.js';
 
@@ -163,6 +163,9 @@ export interface StartHostOptions {
   permissionBackstopMs?: number;
   journalMaxBytes?: number;
   bootId?: string;
+  /** #376 — production builds the catalog adapter; tests inject one to reach
+   *  the canResume=false fallback. */
+  adapter?: HarnessAdapter;
 }
 
 export async function startHost(

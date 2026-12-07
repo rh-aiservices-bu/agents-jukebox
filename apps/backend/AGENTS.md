@@ -36,7 +36,8 @@
   place of `app.inject({ ... })`.
 - Module layout (`docs/architecture/overview.md`
   § Backend modules): `gateway/`, `db/` (pool, `migrations/*.sql`,
-  stores), `auth/`, `agents/`, `policy/`, `credentials/`, `term/`,
+  stores), `auth/`, `agents/`, `reconciler/` (the desired-state loop,
+  ADR-018), `sessions/`, `policy/`, `credentials/`, `term/`,
   `admin/`, `kube/` (the single Kubernetes REST seam, #185), plus `ops/`
   (the dev-install operator CLI, below). The Phase 0–2 modules
   (repositories, git fetch flow, sandbox routes, legacy terminal) are retired as of
@@ -86,6 +87,13 @@
   | `DATABASE_STATEMENT_TIMEOUT_MS` | optional (#181) | 10000 |
   | `DATABASE_IDLE_TX_TIMEOUT_MS` | optional (#181) | 5000 |
   | `DATABASE_QUERY_TIMEOUT_MS` | optional (#181) | 30000 |
+
+  The pool's statement/query timers are authoritative (#372):
+  `loadDatabaseConfig` drops a `DATABASE_URL`'s
+  `statement_timeout`/`query_timeout` query parameters, so pg cannot
+  override the environment values. The reconciler's lease TTL is priced
+  from these values and the connect timeout (`reconciler/lease.ts`), so
+  raising one lengthens the crash-recovery window.
 
 - Startup order (`src/index.ts`): `loadConfig` → `loadAuthConfig` →
   `loadDatabaseConfig` → `createPool` → `verifyConnection` →
@@ -195,6 +203,47 @@
   the agent id plus a snapshot of the minting principal (`sub`, groups,
   admin flag) for the upgrade's re-authorization.
 
+## Lifecycle and reconciler
+
+- The lifecycle is declarative (#372, ADR-018): start/stop/recreate write
+  `agents.desired_state` through `agent-runtime-store.ts` (`setDesiredState`;
+  `ensureRunning` is #375's idempotent wake; `requestRecreate` bumps the
+  generation in one transaction) and answer 200 with the durable projection
+  (`projectionOf`/`lifecycleStates`). They never call the gateway, never take
+  the per-agent lock and never wait; the intent write calls the loop's
+  `notify()`. The routes audit the one committed intent
+  (`agent.start`/`agent.stop`/`agent.recreate`); a message's wake rides its
+  one `session.message` line as `woke: true`.
+- `reconciler/` owns every gateway step under a PostgreSQL lease:
+  `claimDueAgents` (`FOR UPDATE SKIP LOCKED`), `steps.ts`'s pure
+  desired-vs-observed table, `finishClaim` (holder-checked; it re-reads the
+  intent marker `intent_version` so a stale finish cannot undo a same-state
+  intent), and the observation intervals/backoff in `loop.ts`. `lease.ts`
+  derives the TTL at boot from `ReconcileStepBounds`; **a new configurable
+  deadline on the step path must be added there**, or the lease no longer
+  covers a supported step. `last_error` is a fixed code word only, never
+  gateway text (invariant 3); observation failures burn no attempt.
+- The upgrade seed writes a baseline `agent_runtime` row for every legacy
+  agent on each tick until `reconciler_state.seed_completed_at`; it starts
+  and stops nothing. #373's composition (`chat_composed`) is recorded by the
+  create/recreate step and never reset by an intent; session-host supervision
+  reads that record, never the live catalog.
+- #374's idle sweep (`reconciler/idle.ts`, `db/stores/idle-store.ts`) runs
+  after the seed and before the claim: 30 s cadence, no lease, one cached
+  catalog read, the session/terminal evidence rules from ADR-018 (only a
+  bare `working`/`blocked` status word ages, past the two-sweep stale-word
+  grace; a live `turn_started` never ages, and turns end at the source —
+  `turn_ended` on a recoverable prompt failure or, at host boot, reason
+  `host_restart` for the open turns in the unacknowledged journal), and the
+  guarded system form of `setDesiredState` (the `agents` row lock
+  re-checks the volatile conditions). A committed stop writes exactly one
+  `agent.stop` line with `reason: 'idle'` via `auditSystem`; observations,
+  retries and failed guarded writes emit nothing.
+- DELETE stays synchronous and locked: after `runtime.remove` succeeds it
+  clears the agent's `agent_runtime` row (restoring it in a `finally` on a
+  later failure). Configuration writes keep `agents/agent-lock.ts`; do not
+  add lifecycle work to that lock or a gateway call to a lifecycle route.
+
 ## Sessions
 
 - Tables and stores: `sessions` (`018`), `session_events` (`019`; the payload
@@ -213,6 +262,18 @@
   `channel-credential.ts` mints the
   `aj-channel-<agentId>` provider (hash-only row, reused on start, rotated on
   recreate, released by the agent DELETE and the orphan sweep).
+- Resume on connect (#376): after the resume acks the channel selects the
+  most recently active session (`lastEventAt ?? createdAt`, `lastSeq` then
+  `id`), sends ONE synthesized `session_load` when the catalog's
+  `sessionResume` is true or `session_new` with `continuesFrom` when not, and
+  holds the outbox drain for that command's ack (`RESUME_GATE_TIMEOUT_MS`,
+  30 s, fail-open). The host ignores either command while it still holds the
+  session; a load it cannot do falls back to a new session and its `started`
+  event carries `continuesFrom`. Only that event replaces the stored
+  `harness_session_id` (`replaceHarnessSession`); ordinary `started`/`resumed`
+  bindings stay first-wins. A recoverable prompt failure ends the turn in the
+  host (`lifecycle` `turn_ended`), so a failed turn cannot keep the idle
+  sweep from stopping the agent.
 - Endpoint exclusivity is load-bearing (S18): the console host is a
   `platform` network rule for the session-host binary only, emitted after the
   ceiling and blocklist; every other rule source naming it is refused

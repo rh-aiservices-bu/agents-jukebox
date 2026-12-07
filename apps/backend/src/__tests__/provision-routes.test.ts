@@ -21,7 +21,7 @@ import {
 } from '../offerings/provision.js';
 import { DEFAULT_OFFERINGS_CONFIG } from '../offerings/types.js';
 import {
-  agentStatusMap,
+  agentLifecycleStates,
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
@@ -368,7 +368,7 @@ describe('#367 provisioning and setup', () => {
       'org-model-default',
     ]);
     expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
-    expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+    expect(ctx.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
     const audits = ctx.log.filter((line) => line.includes('"event":"agent.provision"'));
     expect(audits).toHaveLength(1);
     expect(audits[0]).toContain('"offeringId":"paul"');
@@ -385,7 +385,7 @@ describe('#367 provisioning and setup', () => {
     expect(second.statusCode).toBe(200);
     expect((second.json() as { agent: { id: string } }).agent.id).toBe(firstId);
     expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
-    expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+    expect(ctx.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
     expect((await ctx.store.listOwnedAgents(OWNER.sub)).length).toBe(1);
   });
 
@@ -595,7 +595,7 @@ describe('#367 provisioning and setup', () => {
       expect(retry.statusCode).toBe(200);
       expect((retry.json() as { setup: { ready: boolean } }).setup.ready).toBe(true);
       expect(await local.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
-      expect(local.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(local.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
     } finally {
       await local.app.close();
     }
@@ -847,7 +847,7 @@ describe('#367 provisioning and setup', () => {
       expect(res.statusCode).toBe(200);
       expect((res.json() as { agent: { id: string } }).agent.id).toBe(seeded.id);
       expect(takenOver).toBe(1);
-      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
       const config = await ctx.store.getConfig(seeded.id);
       expect(config.allowedHosts).toContain('allowed.example');
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
@@ -907,7 +907,7 @@ describe('#367 provisioning and setup', () => {
       });
       expect(replay.statusCode).toBe(200);
       expect((replay.json() as { agent: { id: string } }).agent.id).toBe(id);
-      expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(ctx.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
       expect(base.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
     } finally {
@@ -1005,7 +1005,7 @@ describe('#367 provisioning and setup', () => {
         },
       });
       expect(res.statusCode).toBe(201);
-      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
       expect((await credentialStore.list(agent.id)).map((row) => row.name)).toEqual(['github']);
     } finally {
       await app.close();
@@ -1190,7 +1190,7 @@ describe('#367 provisioning and setup', () => {
       expect(res.statusCode).toBe(200);
       expect((res.json() as { agent: { id: string } }).agent.id).toBe(seeded.id);
       expect(staleTakeovers).toBe(1);
-      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
       expect(ctx.volumes.calls.filter((c) => c.op === 'provision')).toHaveLength(1);
       expect((await ctx.store.getConfig(seeded.id)).allowedHosts).toContain('allowed.example');
       expect(state).toBe('created');
@@ -1334,7 +1334,7 @@ describe('#367 provisioning and setup', () => {
         });
         expect(retry.statusCode).toBe(200);
         expect((retry.json() as { agent: { id: string } }).agent.id).toBe(payload.agent.id);
-        expect(retryRuntime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+        expect(retryRuntime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
         const setupRead = await retryApp.inject({
           method: 'GET',
           url: `/api/agents/${payload.agent.id}/setup`,
@@ -1392,7 +1392,9 @@ describe('#367 provisioning and setup', () => {
     const runtime = createFakeAgentRuntime({
       startStatus: 'running',
       statusOf: 'off',
-      statusMap: agentStatusMap([{ agent: seeded, phase: 'ready' }]),
+      // #372 — the cap counts the durable projection, not the gateway sweep:
+      // the seeded owner agent occupies its slot.
+      lifecycleStates: agentLifecycleStates([{ agent: seeded, status: 'running' }]),
     });
     const lines: string[] = [];
     const app = await buildApp({
@@ -1413,7 +1415,7 @@ describe('#367 provisioning and setup', () => {
       });
       expect(res.statusCode).toBe(409);
       expect(res.json()).toMatchObject({ error: { code: 'running_limit_reached' } });
-      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
+      expect(runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(0);
       const ownedAfter = await ctx.store.listOwnedAgents(OWNER.sub);
       expect(ownedAfter).toHaveLength(2);
       const createdAgent = ownedAfter.find((agent) => agent.name === 'paul-agent');
@@ -1895,7 +1897,7 @@ describe('#367 provisioning and setup', () => {
       const config = await ctx.store.getConfig(payload.agent.id);
       expect(config.allowedHosts).not.toContain('allowed.example');
       // The resumed host write completed the setup: the agent starts.
-      expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(ctx.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
     } finally {
       await app.close();
     }
@@ -2076,7 +2078,7 @@ describe('#367 provisioning and setup', () => {
       // The stalled attempt aborted at its next holder check: only the
       // winner attached and started.
       expect(attachCalls).toBe(1);
-      expect(runtime.calls.filter((c) => c.op === 'start')).toHaveLength(1);
+      expect(runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
     } finally {
       await app.close();
@@ -2106,7 +2108,7 @@ describe('#367 provisioning and setup', () => {
     };
     expect(payload.setup.ready).toBe(false);
     expect(payload.setup.missing).toEqual([{ kind: 'connection', name: 'github' }]);
-    expect(ctx.runtime.calls.filter((c) => c.op === 'start')).toHaveLength(0);
+    expect(ctx.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(0);
     const read = await ctx.app.inject({
       method: 'GET',
       url: `/api/agents/${payload.agent.id}/setup`,

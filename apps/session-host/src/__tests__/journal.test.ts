@@ -38,7 +38,8 @@ describe('journal (#352)', () => {
     const other = journal.appendEvent(draft('s2', journal.nextHostEventId()));
     const second = journal.appendEvent(draft('s1', journal.nextHostEventId()));
     const third = journal.appendEvent(draft('s1', journal.nextHostEventId()));
-    journal.appendCommand('cmd-1');
+    journal.appendCommandStarted('cmd-1');
+    journal.appendCommandCompleted('cmd-2');
 
     journal.acknowledge('s1', 2, second.hostEventId);
     expect(journal.pendingEvents('s1').map((record) => record.hostEventId)).toEqual([
@@ -47,7 +48,8 @@ describe('journal (#352)', () => {
     expect(journal.pendingEvents('s2').map((record) => record.hostEventId)).toEqual([
       other.hostEventId,
     ]);
-    expect(journal.hasCommand('cmd-1')).toBe(true);
+    expect(journal.commandState('cmd-1')).toBe('started');
+    expect(journal.commandState('cmd-2')).toBe('completed');
     expect(first.hostEventId).not.toBe(second.hostEventId);
 
     const reopened = Journal.open({ dir, agentId: 'a1', bootId: 'other-boot' });
@@ -57,23 +59,47 @@ describe('journal (#352)', () => {
     expect(reopened.pendingEvents('s2').map((record) => record.hostEventId)).toEqual([
       other.hostEventId,
     ]);
-    expect(reopened.hasCommand('cmd-1')).toBe(true);
+    expect(reopened.commandState('cmd-1')).toBe('started');
+    expect(reopened.commandState('cmd-2')).toBe('completed');
   });
 
-  it('revokes only one session’s events and keeps the other session and command ids', () => {
+  it('reads a pre-r9 command record as started and the last phase as current (#374 fix r9)', () => {
+    const dir = tempDir();
+    const path = join(dir, 'journal-a1.ndjson');
+    writeFileSync(
+      path,
+      `${[
+        JSON.stringify({ v: 1, commandId: 'legacy-1' }),
+        JSON.stringify({ v: 1, commandId: 'cmd-1', state: 'started' }),
+        JSON.stringify({ v: 1, commandId: 'cmd-1', state: 'completed' }),
+      ].join('\n')}\n`,
+    );
+    const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot' });
+    // The pre-r9 record was written before execution under the at-most-once
+    // rule; the replay re-executes it instead of presuming it ran.
+    expect(journal.commandState('legacy-1')).toBe('started');
+    expect(journal.commandState('cmd-1')).toBe('completed');
+    expect(journal.commandState('never-seen')).toBeUndefined();
+    journal.appendCommandStarted('cmd-2');
+    expect(Journal.open({ dir, agentId: 'a1', bootId: 'boot-2' }).commandState('cmd-2')).toBe(
+      'started',
+    );
+  });
+
+  it('revokes only one session’s events and keeps the other session and command phases', () => {
     const dir = tempDir();
     const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot' });
     const first = journal.appendEvent(draft('s1', journal.nextHostEventId()));
     const second = journal.appendEvent(draft('s1', journal.nextHostEventId()));
     const other = journal.appendEvent(draft('s2', journal.nextHostEventId()));
-    journal.appendCommand('cmd-1');
+    journal.appendCommandStarted('cmd-1');
 
     journal.revoke('s1');
     expect(journal.pendingEvents('s1')).toEqual([]);
     expect(journal.pendingEvents('s2').map((record) => record.hostEventId)).toEqual([
       other.hostEventId,
     ]);
-    expect(journal.hasCommand('cmd-1')).toBe(true);
+    expect(journal.commandState('cmd-1')).toBe('started');
 
     // The rewrite is durable: a restart must not replay the revoked session.
     const reopened = Journal.open({ dir, agentId: 'a1', bootId: 'other-boot' });
@@ -81,8 +107,32 @@ describe('journal (#352)', () => {
     expect(reopened.pendingEvents('s2').map((record) => record.hostEventId)).toEqual([
       other.hostEventId,
     ]);
-    expect(reopened.hasCommand('cmd-1')).toBe(true);
+    expect(reopened.commandState('cmd-1')).toBe('started');
     expect(first.hostEventId).not.toBe(second.hostEventId);
+  });
+
+  it('keeps a turn-ownership record through the ack that trims its event (#374 fix r6)', () => {
+    const dir = tempDir();
+    const journal = Journal.open({ dir, agentId: 'a1', bootId: 'boot-a' });
+    journal.appendTurn('s1', 'boot-a', true);
+    const start = journal.appendEvent(draft('s1', journal.nextHostEventId()));
+    journal.appendTurn('s1', 'boot-a', false);
+    journal.appendTurn('s1', 'boot-a', true);
+
+    // The console ACKs the persisted start: its event line goes, the record
+    // stays, and the bytes it occupies never count against the event cap.
+    journal.acknowledge('s1', 1, start.hostEventId);
+    expect(journal.pendingEvents('s1')).toEqual([]);
+    expect(journal.pendingBytes()).toBe(0);
+
+    // A restart parses the records; the latest per session is the evidence.
+    const reopened = Journal.open({ dir, agentId: 'a1', bootId: 'boot-b' });
+    expect(reopened.incarnationId).toBe('boot-b');
+    expect(reopened.latestTurns().get('s1')).toEqual({ hostId: 'boot-a', open: true });
+
+    reopened.revoke('s1');
+    expect(reopened.latestTurns().has('s1')).toBe(false);
+    expect(Journal.open({ dir, agentId: 'a1' }).latestTurns().size).toBe(0);
   });
 
   it('is a no-op for an ack whose hostEventId is no longer in the journal', () => {

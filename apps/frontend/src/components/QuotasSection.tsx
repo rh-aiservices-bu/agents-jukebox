@@ -8,6 +8,9 @@
  * semantics).
  */
 import {
+  DEFAULT_IDLE_STOP_MINUTES,
+  DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+  DEFAULT_MAX_KEEP_RUNNING_MINUTES,
   isValidQuotaValue,
   QUOTAS_MAX_VALUE,
   type QuotasSettings,
@@ -60,6 +63,9 @@ export function QuotasSection() {
   const [maxAgents, setMaxAgents] = useState('');
   const [maxRunning, setMaxRunning] = useState('');
   const [maxKept, setMaxKept] = useState('');
+  const [idleChat, setIdleChat] = useState('');
+  const [idleTerminal, setIdleTerminal] = useState('');
+  const [keepCap, setKeepCap] = useState('');
   const [saving, setSaving] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -74,6 +80,9 @@ export function QuotasSection() {
         setMaxAgents(String(next.maxAgentsPerUser));
         setMaxRunning(String(next.maxRunningAgentsPerUser));
         setMaxKept(String(next.maxKeptVolumesPerUser));
+        setIdleChat(String(next.idleStopMinutes));
+        setIdleTerminal(String(next.idleStopTerminalMinutes));
+        setKeepCap(String(next.maxKeepRunningMinutes));
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -87,14 +96,29 @@ export function QuotasSection() {
   const maxAgentsValid = parseQuotaInput(maxAgents) !== undefined;
   const maxRunningValid = parseQuotaInput(maxRunning) !== undefined;
   const maxKeptValid = parseQuotaInput(maxKept) !== undefined;
+  const idleChatValid = parseQuotaInput(idleChat) !== undefined;
+  const idleTerminalValid = parseQuotaInput(idleTerminal) !== undefined;
+  const keepCapValid = parseQuotaInput(keepCap) !== undefined;
   const dirty =
     usage !== undefined &&
     (maxAgents !== String(usage.maxAgentsPerUser) ||
       maxRunning !== String(usage.maxRunningAgentsPerUser) ||
-      maxKept !== String(usage.maxKeptVolumesPerUser));
+      maxKept !== String(usage.maxKeptVolumesPerUser) ||
+      idleChat !== String(usage.idleStopMinutes) ||
+      idleTerminal !== String(usage.idleStopTerminalMinutes) ||
+      keepCap !== String(usage.maxKeepRunningMinutes));
 
   async function save(): Promise<void> {
-    if (usage === undefined || !maxAgentsValid || !maxRunningValid || !maxKeptValid || !dirty) {
+    if (
+      usage === undefined ||
+      !maxAgentsValid ||
+      !maxRunningValid ||
+      !maxKeptValid ||
+      !idleChatValid ||
+      !idleTerminalValid ||
+      !keepCapValid ||
+      !dirty
+    ) {
       return;
     }
     // Only the changed fields: the backend's upsert keeps the stored value
@@ -103,11 +127,24 @@ export function QuotasSection() {
       maxAgentsPerUser?: number;
       maxRunningAgentsPerUser?: number;
       maxKeptVolumesPerUser?: number;
+      idleStopMinutes?: number;
+      idleStopTerminalMinutes?: number;
+      maxKeepRunningMinutes?: number;
     } = {};
     const nextAgents = parseQuotaInput(maxAgents);
     const nextRunning = parseQuotaInput(maxRunning);
     const nextKept = parseQuotaInput(maxKept);
-    if (nextAgents === undefined || nextRunning === undefined || nextKept === undefined) {
+    const nextIdleChat = parseQuotaInput(idleChat);
+    const nextIdleTerminal = parseQuotaInput(idleTerminal);
+    const nextKeepCap = parseQuotaInput(keepCap);
+    if (
+      nextAgents === undefined ||
+      nextRunning === undefined ||
+      nextKept === undefined ||
+      nextIdleChat === undefined ||
+      nextIdleTerminal === undefined ||
+      nextKeepCap === undefined
+    ) {
       return;
     }
     if (nextAgents !== usage.maxAgentsPerUser) {
@@ -119,6 +156,15 @@ export function QuotasSection() {
     if (nextKept !== usage.maxKeptVolumesPerUser) {
       patch.maxKeptVolumesPerUser = nextKept;
     }
+    if (nextIdleChat !== usage.idleStopMinutes) {
+      patch.idleStopMinutes = nextIdleChat;
+    }
+    if (nextIdleTerminal !== usage.idleStopTerminalMinutes) {
+      patch.idleStopTerminalMinutes = nextIdleTerminal;
+    }
+    if (nextKeepCap !== usage.maxKeepRunningMinutes) {
+      patch.maxKeepRunningMinutes = nextKeepCap;
+    }
     setSaving(true);
     try {
       const saved: QuotasSettings = await updateQuotas(patch);
@@ -126,6 +172,9 @@ export function QuotasSection() {
       setMaxAgents(String(saved.maxAgentsPerUser));
       setMaxRunning(String(saved.maxRunningAgentsPerUser));
       setMaxKept(String(saved.maxKeptVolumesPerUser));
+      setIdleChat(String(saved.idleStopMinutes));
+      setIdleTerminal(String(saved.idleStopTerminalMinutes));
+      setKeepCap(String(saved.maxKeepRunningMinutes));
       addNotification({ variant: 'success', title: 'Quotas saved' });
     } catch (err) {
       // #189 (Decision 2026-11-26) — a failed save keeps the draft: bumping
@@ -247,11 +296,89 @@ export function QuotasSection() {
               </HelperText>
             </FormHelperText>
           </FormGroup>
+          <FormGroup label="Idle stop for chat agents (minutes)" fieldId="quota-idle-chat">
+            <TextInput
+              id="quota-idle-chat"
+              type="number"
+              min={0}
+              value={idleChat}
+              aria-describedby="quota-idle-chat-helper"
+              validated={idleChatValid ? 'default' : 'error'}
+              onChange={(_event, value) => setIdleChat(value)}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="quota-idle-chat-helper"
+                  variant={idleChatValid ? 'default' : 'error'}
+                >
+                  {idleChatValid
+                    ? `0 disables the idle stop for chat agents. Default ${DEFAULT_IDLE_STOP_MINUTES}.`
+                    : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 disables).`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Idle stop for terminal agents (minutes)" fieldId="quota-idle-terminal">
+            <TextInput
+              id="quota-idle-terminal"
+              type="number"
+              min={0}
+              value={idleTerminal}
+              aria-describedby="quota-idle-terminal-helper"
+              validated={idleTerminalValid ? 'default' : 'error'}
+              onChange={(_event, value) => setIdleTerminal(value)}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="quota-idle-terminal-helper"
+                  variant={idleTerminalValid ? 'default' : 'error'}
+                >
+                  {idleTerminalValid
+                    ? `0 disables the idle stop for terminal-only agents. Default ${DEFAULT_IDLE_STOP_TERMINAL_MINUTES}.`
+                    : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 disables).`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
+          <FormGroup label="Keep-running cap (minutes)" fieldId="quota-keep-running-cap">
+            <TextInput
+              id="quota-keep-running-cap"
+              type="number"
+              min={0}
+              value={keepCap}
+              aria-describedby="quota-keep-running-cap-helper"
+              validated={keepCapValid ? 'default' : 'error'}
+              onChange={(_event, value) => setKeepCap(value)}
+            />
+            <FormHelperText>
+              <HelperText>
+                <HelperTextItem
+                  id="quota-keep-running-cap-helper"
+                  variant={keepCapValid ? 'default' : 'error'}
+                >
+                  {keepCapValid
+                    ? `The most an owner can pause the idle stop. 0 forbids the switch. Default ${DEFAULT_MAX_KEEP_RUNNING_MINUTES}.`
+                    : `Enter a whole number from 0 to ${QUOTAS_MAX_VALUE} (0 forbids).`}
+                </HelperTextItem>
+              </HelperText>
+            </FormHelperText>
+          </FormGroup>
           <ActionGroup>
             <Button
               type="submit"
               variant="primary"
-              isDisabled={!dirty || saving || !maxAgentsValid || !maxRunningValid || !maxKeptValid}
+              isDisabled={
+                !dirty ||
+                saving ||
+                !maxAgentsValid ||
+                !maxRunningValid ||
+                !maxKeptValid ||
+                !idleChatValid ||
+                !idleTerminalValid ||
+                !keepCapValid
+              }
               isLoading={saving}
             >
               Save

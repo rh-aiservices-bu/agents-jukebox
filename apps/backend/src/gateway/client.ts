@@ -62,6 +62,11 @@ import type { NetworkPolicyRule } from '@agents-jukebox/shared';
 import type { BackendConfig } from '../config.js';
 import { readSecretFileAt } from '../db/connection.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
+import {
+  PROFILE_LIST_MAX_PAGES,
+  SANDBOX_LIST_MAX_PAGES,
+  SERVICE_LIST_MAX_PAGES,
+} from './bounds.js';
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
  * proto enum (`gen/openshell_pb.d.ts:575`); it is set explicitly so the gateway
@@ -69,23 +74,6 @@ import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
  * Start/Stop are explicit, user-driven transitions (`agents/runtime.ts`).
  */
 export const AGENT_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.NEVER;
-
-// #118 (dev-install ops CLI) — raw-pagination defense-in-depth cap for
-// `listPlatformProfiles`'s loop: otherwise bounded only by the gateway's
-// `nextPageToken`, and a non-conformant gateway could loop forever. The
-// SDK's curated Pager guards the same class with a continuation-token
-// budget; 100 pages × the gateway-default page size (100) = 10 000
-// entries, far beyond any realistic profile set.
-const PROFILE_LIST_MAX_PAGES = 100;
-
-// #181 — defense-in-depth page cap for `listSandboxes`'s raw per-page loop
-// (the PROFILE_LIST_MAX_PAGES rationale, #118): otherwise bounded only by
-// the gateway's `nextPageToken`. 100 pages × the gateway-default page
-// size (100) = 10 000 sandboxes, far beyond any realistic workspace.
-const SANDBOX_LIST_MAX_PAGES = 100;
-
-// #113 — the same defense for `listServices`'s per-page loop.
-const SERVICE_LIST_MAX_PAGES = 100;
 
 /**
  * #113 — the numeric proto enum's STRIP value (`ServiceAuthorizationMode`

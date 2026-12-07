@@ -7,7 +7,12 @@ import {
   statusEvent,
   toolEvent,
 } from '../test/stream';
-import { type ChatMessageItem, type ChatToolItem, foldSessionEvents } from './viewModel';
+import {
+  type ChatMessageItem,
+  type ChatToolItem,
+  foldSessionEvents,
+  hasAgentEventAfter,
+} from './viewModel';
 
 describe('foldSessionEvents', () => {
   it('merges consecutive agent chunks into one final message', () => {
@@ -185,5 +190,81 @@ describe('foldSessionEvents', () => {
     expect(view.agentState).toBeUndefined();
     expect(view.turnRunning).toBe(false);
     expect(view.sessionEnded).toBe(false);
+  });
+});
+
+// #375 — the waking state's end condition: any agent-origin event after the
+// accepted user message's seq. A user-role message is the console's own
+// echo, never evidence the agent woke.
+describe('hasAgentEventAfter', () => {
+  it('ignores user messages and older events, counts every agent event', () => {
+    const events = [
+      messageEvent({ seq: 1, role: 'user', text: 'Hello', final: true }),
+      statusEvent({ seq: 2, state: 'working' }),
+      messageEvent({ seq: 3, role: 'agent', text: 'Hi', final: true }),
+    ];
+    expect(hasAgentEventAfter(events, 1)).toBe(true);
+    expect(hasAgentEventAfter(events, 2)).toBe(true);
+    expect(hasAgentEventAfter(events, 3)).toBe(false);
+    expect(hasAgentEventAfter(events, 0)).toBe(true);
+  });
+
+  it('a later user message alone does not end the wake', () => {
+    const events = [
+      messageEvent({ seq: 1, role: 'user', text: 'one', final: true }),
+      messageEvent({ seq: 2, role: 'user', text: 'two', final: true }),
+    ];
+    expect(hasAgentEventAfter(events, 1)).toBe(false);
+  });
+
+  it('a status event (including #450 session_not_loaded) ends the wake', () => {
+    const events = [statusEvent({ seq: 2, state: 'error' })];
+    expect(hasAgentEventAfter(events, 1)).toBe(true);
+  });
+});
+
+// #376 — the restart boundary: a `started` carrying `continuesFrom` folds to
+// one boundary item at its seq; the stored history stays whole and the turn
+// flags are untouched.
+describe('restart boundary (#376)', () => {
+  it('adds the boundary at its seq and keeps the messages around it', () => {
+    const view = foldSessionEvents([
+      messageEvent({ seq: 1, role: 'user', text: 'before', final: true }),
+      lifecycleEvent({ seq: 2, state: 'started', continuesFrom: 'ses_old' }),
+      messageEvent({ seq: 3, role: 'agent', text: 'after', final: true }),
+    ]);
+    expect(view.items.map((item) => item.kind)).toEqual(['message', 'boundary', 'message']);
+    expect(view.items[1]).toEqual({ kind: 'boundary', key: 'boundary:2' });
+    expect((view.items[0] as ChatMessageItem).text).toBe('before');
+    expect((view.items[2] as ChatMessageItem).text).toBe('after');
+  });
+
+  it('creates no item for the other lifecycle events', () => {
+    const view = foldSessionEvents([
+      lifecycleEvent({ seq: 1, state: 'started' }),
+      lifecycleEvent({ seq: 2, state: 'resumed' }),
+      lifecycleEvent({ seq: 3, state: 'turn_started' }),
+      lifecycleEvent({ seq: 4, state: 'turn_ended' }),
+      lifecycleEvent({ seq: 5, state: 'ended' }),
+    ]);
+    expect(view.items).toHaveLength(0);
+  });
+
+  it('a boundary alone leaves turnRunning, agentState and sessionEnded unchanged', () => {
+    const view = foldSessionEvents([
+      lifecycleEvent({ seq: 1, state: 'started', continuesFrom: 'ses_old' }),
+    ]);
+    expect(view.items).toEqual([{ kind: 'boundary', key: 'boundary:1' }]);
+    expect(view.turnRunning).toBe(false);
+    expect(view.agentState).toBeUndefined();
+    expect(view.sessionEnded).toBe(false);
+  });
+
+  it('collapses two boundary events that reuse a seq', () => {
+    const view = foldSessionEvents([
+      lifecycleEvent({ seq: 2, state: 'started', continuesFrom: 'ses_a' }),
+      lifecycleEvent({ seq: 2, state: 'started', continuesFrom: 'ses_b' }),
+    ]);
+    expect(view.items).toEqual([{ kind: 'boundary', key: 'boundary:2' }]);
   });
 });
