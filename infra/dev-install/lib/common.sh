@@ -556,30 +556,45 @@ _chart_name_version() {
 
 # helm_converge RELEASE CHART VALUES_FILE [extra helm flags...]
 #
-# Compares the live release's values (`helm get values -o json`, jq -S
-# normalized) and chart name+version against VALUES_FILE and CHART. Equal
-# on both → prints "unchanged" and performs no helm call (idempotency,
+# Compares the live release's DEPLOYED revision's values (`helm get values
+# -o json --revision <deployed>`, jq -S normalized) and chart name+version
+# against VALUES_FILE and CHART. Equal on both and the latest revision is
+# `deployed` → prints "unchanged" and performs no helm call (idempotency,
 # ADR-014). Otherwise runs `helm upgrade --install --reset-values`.
+#
+# #323 — `helm get values` without `--revision` answers with the LATEST
+# revision's user values, including a FAILED one: after a failed upgrade, the
+# retry would print `unchanged` while the release still runs the older
+# deployed revision. The deployed revision and its status come from
+# `helm status -o json`; when the latest revision is not `deployed`, the
+# comparison is skipped and the converge runs (or reports the failure).
 helm_converge() {
   local release="$1" chart="$2" values_file="$3"
   shift 3
   local extra=("$@")
   local want_json have_json live_chart want_chart
+  local status_json="" status_phase="" status_rev=""
 
   want_json=$(yq -o=json "$values_file" | jq -S .)
   want_chart=$(_chart_name_version "$chart")
 
-  if have_json=$(helm get values "$release" -n "$NS" -o json 2>/dev/null); then
-    have_json=$(printf '%s' "$have_json" | jq -S .)
-    live_chart=$(helm list -n "$NS" -o json | jq -r --arg r "$release" '.[] | select(.name==$r) | .chart')
+  if status_json=$(helm status "$release" -n "$NS" -o json 2>/dev/null); then
+    status_phase=$(printf '%s' "$status_json" | jq -r '.info.status // ""')
+    status_rev=$(printf '%s' "$status_json" | jq -r '.version // ""')
+    live_chart=$(printf '%s' "$status_json" |
+      jq -r '((.chart.metadata.name // "") + "-" + (.chart.metadata.version // ""))')
   else
-    have_json=""
     live_chart=""
   fi
 
-  if [ -n "$have_json" ] && [ "$have_json" = "$want_json" ] && [ "$live_chart" = "$want_chart" ]; then
-    log "unchanged"
-    return 0
+  if [ "$status_phase" = "deployed" ] && [ -n "$status_rev" ]; then
+    if have_json=$(helm get values "$release" -n "$NS" -o json --revision "$status_rev" 2>/dev/null); then
+      have_json=$(printf '%s' "$have_json" | jq -S .)
+      if [ "$have_json" = "$want_json" ] && [ "$live_chart" = "$want_chart" ]; then
+        log "unchanged"
+        return 0
+      fi
+    fi
   fi
 
   helm upgrade --install --reset-values -n "$NS" -f "$values_file" "${extra[@]}" "$release" "$chart"
