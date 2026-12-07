@@ -277,7 +277,7 @@ gatewayConfig:
     enable_gateway_service_routing: true
   openshell.gateway.oidc:
     issuer: "${issuer}"
-    audience: agents-jukebox-gateway
+    audience: $(client_id_gateway)
     roles_claim: ""
     admin_role: ""
     user_role: ""
@@ -397,9 +397,9 @@ _console_client_secret_values() {
 # public client, byte-identical to the pre-#285 render.
 _console_auth_client_id() {
   if console_client_confidential; then
-    printf '%s' 'agents-jukebox-console-web'
+    client_id_console_web
   else
-    printf '%s' 'agents-jukebox-console'
+    client_id_console
   fi
 }
 
@@ -444,8 +444,8 @@ console:
     gatewayUrl: "https://openshell.${NS}.svc.cluster.local:8080"
     oidc:
       issuer: "${issuer}"
-      clientId: agents-jukebox-gateway
-      audience: agents-jukebox-gateway
+      clientId: $(client_id_gateway)
+      audience: $(client_id_gateway)
       secretName: agents-jukebox-oidc
       secretKey: client-secret
   podSecurityContext:

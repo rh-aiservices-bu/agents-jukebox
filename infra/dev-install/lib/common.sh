@@ -151,7 +151,7 @@ PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
   STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
-  CONSOLE_CLIENT_CONFIDENTIAL
+  CONSOLE_CLIENT_CONFIDENTIAL CLIENT_ID_SUFFIX
   MAAS_HOST MAAS_MODEL MAAS_PROXY_ENABLED MAAS_PROXY_HOST TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
@@ -299,6 +299,14 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
       ;;
+    CLIENT_ID_SUFFIX)
+      # #400 (29.2) — suffix of the three OIDC client ids this instance owns
+      # in the shared realm (agents-jukebox-console, -console-web,
+      # -gateway). Empty = the development instance; e.g. -stable for a
+      # second instance in the same realm.
+      [ -z "$value" ] || [[ "$value" =~ ^-[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] ||
+        die "invalid CLIENT_ID_SUFFIX (expected empty or -<lowercase-dns-label>): $value"
+      ;;
     MAAS_PROXY_ENABLED)
       # #230 — opt-in MaaS Anthropic translating proxy; default false.
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
@@ -365,6 +373,9 @@ load_params() {
   : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
   # #255 — opt-in confidential console client (params.env.example).
   : "${CONSOLE_CLIENT_CONFIDENTIAL:=false}"
+  # #400 (29.2) — the second-instance client id suffix; empty = the
+  # development instance.
+  : "${CLIENT_ID_SUFFIX:=}"
   # #230 — opt-in MaaS Anthropic translating proxy (params.env.example).
   # MAAS_PROXY_HOST is deliberately NOT defaulted here: its default is
   # derived from APPS_DOMAIN and needs `oc`, which offline `check`/`list`
@@ -393,6 +404,14 @@ load_params() {
 console_client_confidential() {
   [ "${CONSOLE_CLIENT_CONFIDENTIAL:-false}" = "true" ]
 }
+
+# #400 (29.2) — the three OIDC client ids this instance owns in the shared
+# realm. The realm template's ids are the bare names; CLIENT_ID_SUFFIX
+# (empty = the development instance) is appended everywhere, so two
+# instances never reconcile each other's clients or redirect URIs.
+client_id_console() { printf 'agents-jukebox-console%s' "${CLIENT_ID_SUFFIX:-}"; }
+client_id_console_web() { printf 'agents-jukebox-console-web%s' "${CLIENT_ID_SUFFIX:-}"; }
+client_id_gateway() { printf 'agents-jukebox-gateway%s' "${CLIENT_ID_SUFFIX:-}"; }
 
 # #230 — the single reading of the MaaS proxy flag (same shape as #255's).
 maas_proxy_enabled() { [ "${MAAS_PROXY_ENABLED:-false}" = "true" ]; }

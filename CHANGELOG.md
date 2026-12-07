@@ -18,6 +18,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   listed nine static providers and no refresh metadata, and the renewal rows
   are owner-gated on a throwaway GitHub App key.
 
+- feat(dev-install): a second, independent instance on one cluster (#400,
+  M29 29.2) — `CLIENT_ID_SUFFIX` scopes the console/console-web/gateway
+  OIDC clients (and their audience mapper) to the instance, so a stable
+  instance shares the realm, the controller and the cluster without
+  reconciling the development instance's clients; `params.stable.env.example`
+  documents the second params file, `stable-commands.sh` prints the
+  owner-run install steps (no `controller`, digest-pinned image required)
+  and `check-stable.sh` runs the recipe's verify against it;
+  `docs/architecture/deployment.md` § Two instances on one cluster records
+  what is shared and what each instance owns.
+
 ### Fixed
 
 - fix(sessions): close the claimed-stop/wake interleavings (#462, M26) — a
@@ -36,7 +47,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   compares the **deployed** revision's values (`--revision <n>`) and its
   chart, and falls through to the converge when the latest revision is not
   deployed; a new shell case drives the failed-then-retried history.
-
 
 ## [0.8.1] — 2026-12-07
 
