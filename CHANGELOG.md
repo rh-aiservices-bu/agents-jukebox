@@ -29,7 +29,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `milestone/*` and deploys to the development namespace). The tool guard
   gains the pilot-seat exception (dev namespace only, gate-prefixed
   agents only, evaluated per simple command, with `oc` treated like
-  `kubectl`).
+  `kubectl`, and revoked by a `--context`/`--kubeconfig` redirection).
 
 - feat(volumes): agent home volumes on single-attach storage (#401, M29
   29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /
