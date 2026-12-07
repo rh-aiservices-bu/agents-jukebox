@@ -174,6 +174,8 @@ cluster_b=$(object_names "$render_b" | grep -E "$CLUSTER_KINDS" || true)
 check 'the cluster-scoped object names are disjoint across instances' test -z \
   "$(comm -12 <(printf '%s\n' "$cluster_a") <(printf '%s\n' "$cluster_b"))"
 
+check 'check-stable.sh runs the instance client check' grep -q '_verify_instance_clients' "$SCRIPT_DIR/../check-stable.sh"
+
 # 9. check-stable.sh refuses a suffix-less params file before the cluster.
 _write_params "$PARAMS_DIR/nosuffix.env" ''
 if (bash "$SCRIPT_DIR/../check-stable.sh" -p "$PARAMS_DIR/nosuffix.env") >/dev/null 2>&1; then

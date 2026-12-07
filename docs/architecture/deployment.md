@@ -1560,7 +1560,12 @@ shared realm:
 
 `CLIENT_ID_SUFFIX` (params file) is empty for the development instance and
 must be a distinct lowercase label starting with a dash (e.g. `-stable`)
-for a second instance. `realm` appends it to those three ids and to the
+for a second instance. **One instance per suffix:** two namespaces that
+pick the same suffix share all three clients (the recipe cannot detect a
+reused suffix), and changing or clearing a suffix leaves the old clients
+and their service accounts in the realm — the recipe never deletes a
+client; remove them through the Keycloak admin API when retiring an
+instance. `realm` appends it to those three ids and to the
 gateway-audience mapper's `included.client.audience`, so the two instances
 never reconcile each other's clients or redirect URIs; `console`,
 `oidc-secret` and the gateway values derive the same ids. The shared
@@ -1570,13 +1575,14 @@ never reconcile each other's clients or redirect URIs; `console`,
 **Shared, and owner-owned:** the cluster and its nodes, the storage class,
 the Keycloak instance and realm, the RHOAI MaaS endpoint, the Agent Sandbox
 controller and its CRD (`agent-sandbox-system`), and therefore the
-cluster-wide sandbox controller upgrade. Three
-cluster-scoped kinds are created per instance, all namespace-suffixed so
-two instances do not collide: the console chart's two
-`ValidatingAdmissionPolicy`/`Binding` objects (the console PVC guard,
+cluster-wide sandbox controller upgrade. Four
+cluster-scoped objects are created per instance, all namespace-suffixed so
+two instances do not collide: the console chart's
+`ValidatingAdmissionPolicy` and its `Binding` (the console PVC guard,
 `<release>-<namespace>-console-pvc-guard…`) and the gateway chart's
-`ClusterRole`/`ClusterRoleBinding` (`…-node-reader-<namespace>`). They are
-cluster-wide and stay with the owner. Do **not** run `install.sh controller` for the stable
+`ClusterRole`/`ClusterRoleBinding` (`…-node-reader-<namespace>`; the chart
+is pinned, its names were read from the pinned templates, not rendered
+here). They are cluster-wide and stay with the owner. Do **not** run `install.sh controller` for the stable
 instance: it is already installed and is not per-instance.
 
 **Install (owner-run).** Copy `infra/dev-install/params.stable.env.example`
@@ -1598,7 +1604,8 @@ namespace-scoped (console/gateway release, database, Route, clients,
 secrets, quota) is independent.
 
 **Live rows** (owner; a row without quoted output is owed, not passed):
-create an agent and run the egress preflight in the stable instance;
+open the Route, sign in via SSO and confirm `/api/auth/me`; create an
+agent and run the egress preflight in the stable instance;
 redeploy the development console while a stable agent runs (it must keep
 running); confirm each gateway lists only its own sandbox's agents.
 

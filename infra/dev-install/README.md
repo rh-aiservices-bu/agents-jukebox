@@ -59,6 +59,19 @@ cp infra/dev-install/params.env.example logs/dev-install/my-ns.env
 export AJ_NS=my-ns   # so install.sh finds logs/dev-install/my-ns.env by default
 ```
 
+### A second, stable instance (#400, M29 29.2)
+
+To run a stable instance side by side with the development one (its own
+namespace, gateway, database, Route and Keycloak clients; the same cluster,
+realm and Agent Sandbox controller), start from
+[`params.stable.env.example`](params.stable.env.example) and run
+[`stable-commands.sh`](stable-commands.sh) — it prints the ordered
+`install.sh` commands, omits the shared `controller` step and refuses an
+unpinned image — then [`check-stable.sh`](check-stable.sh). The split of
+what each instance owns and what stays shared is in
+[`docs/architecture/deployment.md`](../../docs/architecture/deployment.md)
+§ Two instances on one cluster.
+
 ## 2. Preflight
 
 ```bash

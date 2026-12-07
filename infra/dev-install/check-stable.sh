@@ -53,9 +53,21 @@ main() {
 
   "$SCRIPT_DIR/install.sh" -p "$params_file" verify
 
+  # The recipe's `verify` covers the console/gateway surface; the three
+  # suffixed clients are this script's addition (a wrong suffix would first
+  # surface as invalid_client at login). Secret-free: only ids and a
+  # `[]`-length cross the pipe.
+  if ! _verify_instance_clients; then
+    die "the stable instance's OIDC clients are not all present — run 'install.sh -p $params_file realm'"
+  fi
+  log "instance clients present: $(client_id_console), $(client_id_console_web), $(client_id_gateway)"
+
   cat <<'ROWS'
 
 Manual live rows (owner; quote the output in the gate ledger):
+  0. Open the console Route and sign in via Keycloak SSO (the automated check
+     only proves the /api/auth/login 302 to this realm); confirm
+     GET /api/auth/me shows the admin role.
   1. Create an agent in this instance, wait Ready, then run the sandbox
      egress preflight (docs/architecture/deployment.md § Sandbox egress):
      a `connect()` failure invalidates the row.
