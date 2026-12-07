@@ -977,7 +977,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         current.attempts < opts2.attemptBound
       ) {
         wakes.push({ agentId, wrote: false });
-        return { state: current, wrote: false };
+        return { state: current, wrote: false, stopClaimed: false };
       }
       wakes.push({ agentId, wrote: true });
       const prior = current ?? baseline(agentId);
@@ -989,7 +989,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         channelState: prior.chatComposed ? null : 'none',
       };
       states.set(agentId, next);
-      return { state: next, wrote: true };
+      return { state: next, wrote: true, stopClaimed: false };
     },
     async requestRecreate(agentId, actor) {
       writes.push({ agentId, desired: 'running', actor });
@@ -2683,12 +2683,14 @@ describe('intent methods (#372)', () => {
     expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
       status: 'starting',
       wrote: true,
+      stopClaimed: false,
     });
     // The burst guard's no-op reports no write: the route cannot claim a
     // transition this call did not commit (#375 acceptance).
     expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
       status: 'starting',
       wrote: false,
+      stopClaimed: false,
     });
     // One intent write (the second is the store's current-intent no-op) and
     // one signal per call: the loop must be woken even mid-tick.
@@ -2733,12 +2735,14 @@ describe('intent methods (#372)', () => {
     expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
       status: 'error',
       wrote: true,
+      stopClaimed: false,
     });
     expect(fake.states.get(AGENT_ID)?.attempts).toBe(0);
     expect(fake.states.get(AGENT_ID)?.lastError).toBeNull();
     expect(await runtime.requestWake(makeAgent(), actor)).toEqual({
       status: 'error',
       wrote: false,
+      stopClaimed: false,
     });
     expect(fake.wakes).toEqual([
       { agentId: AGENT_ID, wrote: true },

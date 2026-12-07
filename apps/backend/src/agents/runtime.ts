@@ -633,10 +633,14 @@ export type AgentRuntimeGateway = Pick<
 
 /** #375 — one wake call's outcome. `wrote` is false for the burst guard's
  *  no-op (the intent was already current and the budget intact), so the
- *  session route cannot claim a transition it did not commit. */
+ *  session route cannot claim a transition it did not commit. #374 (fix r10)
+ *  — `stopClaimed` reports a live reconciler lease on the runtime row: the
+ *  old host may be retiring with the claimed stop, so the accept must not
+ *  drain into it. */
 export interface WakeIntent {
   status: AgentStatus;
   wrote: boolean;
+  stopClaimed: boolean;
 }
 
 export interface AgentRuntime {
@@ -1772,7 +1776,11 @@ export function createAgentRuntime(deps: {
       return undefined;
     }
     notify();
-    return { status: projectAgentStatus(intent.state), wrote: intent.wrote };
+    return {
+      status: projectAgentStatus(intent.state),
+      wrote: intent.wrote,
+      stopClaimed: intent.stopClaimed,
+    };
   }
 
   async function requestStop(

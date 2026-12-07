@@ -101,17 +101,24 @@ async function runningQuiet(pool: Pool, agentId: string): Promise<void> {
 
 /** #374 fix r9 — the transport the accept decides on: a live channel that
  *  records every frame, so a test can prove what was (not) flushed. */
-type ChannelSlice = Pick<ChannelRegistry, 'has' | 'send'>;
+type ChannelSlice = Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
 
 function recordingChannels(): ChannelSlice & {
   sent: Array<{ agentId: string; frame: SessionFrame }>;
+  drained: string[];
 } {
   const sent: Array<{ agentId: string; frame: SessionFrame }> = [];
+  const drained: string[] = [];
   return {
     sent,
+    drained,
     has: () => true,
     send: (agentId, frame) => {
       sent.push({ agentId, frame });
+      return true;
+    },
+    requestDrain: (agentId) => {
+      drained.push(agentId);
       return true;
     },
   };
@@ -122,7 +129,7 @@ function recordingChannels(): ChannelSlice & {
  *  DB-free apps) — the accept's decision is what is under test. */
 function createService(
   pool: Pool,
-  channels: ChannelSlice = { has: () => false, send: () => false },
+  channels: ChannelSlice = { has: () => false, send: () => false, requestDrain: () => false },
 ): SessionService {
   const runtime = bindAgentRuntimeStore(pool);
   return createSessionService({
@@ -139,7 +146,11 @@ function createService(
       });
       return intent === undefined
         ? undefined
-        : { status: projectAgentStatus(intent.state), wrote: intent.wrote };
+        : {
+            status: projectAgentStatus(intent.state),
+            wrote: intent.wrote,
+            stopClaimed: intent.stopClaimed,
+          };
     },
     wakeTimeoutMs: WAKE_TIMEOUT_MS,
     log: { warn() {} },
@@ -248,10 +259,14 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
       expect(result.value.agentStatus).toBe('starting');
       expect(result.value.woke).toBe(true);
       expect(result.value.wakeTimeoutMs).toBe(WAKE_TIMEOUT_MS);
-      // The accept saw the committed stop and wrote the running intent; the
-      // prompt stays queued (no flush to the old socket) for the reconnect
-      // flush.
+      // The accept saw the committed stop and wrote the running intent, with
+      // no reconciler lease on it: the stop was never claimed, so the
+      // still-running sandbox keeps its socket and the accept asks for the
+      // ordered outbox walk — never a direct frame into the old socket, and
+      // the row itself stays undelivered until the host ACKs it (#374 fix
+      // r10).
       expect(channels.sent).toHaveLength(0);
+      expect(channels.drained).toEqual([agent.id]);
       expect(await desiredState(pool, agent.id)).toBe('running');
       expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
       expect(await stopReason(pool, agent.id)).toBeNull();
@@ -276,7 +291,7 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
         throw new Error(`expected an accepted message, got ${String(result.status)}`);
       }
       // The healthy path is unchanged: a running projection accepts and
-      // flushes the committed prompt once to the live channel.
+      // flushes the committed prompt once to the live channel (no drain).
       expect(result.value.agentStatus).toBe('running');
       expect(result.value.woke).toBeUndefined();
       expect(channels.sent).toHaveLength(1);
@@ -285,7 +300,43 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
         type: 'command',
         command: { kind: 'prompt', sessionId, text: 'healthy message' },
       });
+      expect(channels.drained).toEqual([]);
       // Only the host's ACK retires the outbox row; the flush does not.
+      expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('keeps the prompt and asks for no drain while a reconciler lease owns the stop (#374 fix r10)', async () => {
+    const { s, pool, agent, sessionId } = await setup();
+    try {
+      await runningQuiet(pool, agent.id);
+      // The idle stop committed, then the reconciler CLAIMED it: a live lease
+      // means the stop may already be dispatching, so the old host can be
+      // retiring. The accept wakes but must leave the prompt to the claim's
+      // aborted-stop drain or the replacement's hello — never a frame into a
+      // closing socket.
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agent.id, 'stopped', SYSTEM);
+      await pool.query(
+        `UPDATE agent_runtime SET lease_holder = 'reconciler-test',
+                lease_expires_at = now() + interval '60 seconds',
+                next_attempt_at = now() + interval '60 seconds'
+          WHERE agent_id = $1`,
+        [agent.id],
+      );
+      const channels = recordingChannels();
+      const service = createService(pool, channels);
+      const result = await send(service, agent, sessionId, 'claimed stop message');
+      if (!result.ok) {
+        throw new Error(`expected the wake branch, got ${String(result.status)}`);
+      }
+      expect(result.value.agentStatus).toBe('starting');
+      expect(result.value.woke).toBe(true);
+      expect(channels.sent).toHaveLength(0);
+      expect(channels.drained).toEqual([]);
+      expect(await desiredState(pool, agent.id)).toBe('running');
       expect(await undeliveredPrompts(pool, agent.id)).toBe(1);
     } finally {
       await s.drop();

@@ -983,6 +983,8 @@ describe('session channel — replay/live ordering (#375)', () => {
     firstRead: Promise<void>;
     release(): void;
     setProjection(status: AgentStatus): void;
+    /** #374 (fix r10) — the accept's wake outcome for the next messages. */
+    setWake(intent: { status: AgentStatus; wrote: boolean; stopClaimed: boolean }): void;
     message(text: string): ReturnType<ReturnType<typeof createSessionService>['message']>;
   }
 
@@ -1041,12 +1043,17 @@ describe('session channel — replay/live ordering (#375)', () => {
     };
 
     const registry = createChannelRegistry();
+    let wake: { status: AgentStatus; wrote: boolean; stopClaimed: boolean } = {
+      status: 'starting',
+      wrote: true,
+      stopClaimed: false,
+    };
     const service = createSessionService({
       stores: memory.api,
       bus: createSessionBus(),
       channels: registry,
       projectionOf: async () => projection,
-      wakeAgent: async () => ({ status: 'starting', wrote: true }),
+      wakeAgent: async () => wake,
       wakeTimeoutMs: 60_000,
       log: { warn() {} },
     });
@@ -1099,6 +1106,9 @@ describe('session channel — replay/live ordering (#375)', () => {
       release: () => gate.resolve(),
       setProjection(status) {
         projection = status;
+      },
+      setWake(intent) {
+        wake = intent;
       },
       message: (text) =>
         service.message({
@@ -1153,6 +1163,46 @@ describe('session channel — replay/live ordering (#375)', () => {
       // The prompt rows committed before their first send and the ack is
       // agent-scoped: the same one-shot flip the host retries against.
       expect(f.memory.markDelivered(f.agentId, prompts[0]?.id ?? '')).toBe(false);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('a post-wake drain request delivers a queued prompt with no second hello (#374 fix r10)', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // ONE hello for the whole test. The first prompt is queued before it
+      // and rides the hello replay.
+      const first = await f.message('one');
+      expect(first.ok).toBe(true);
+      socket.send(hello(f.agentId));
+      await f.firstRead;
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1));
+      // Retire the replayed row first: an un-ACKed row is legitimately
+      // re-offered by any later walk (the host deduplicates by id), and this
+      // test asserts the drain's own delivery, not the replay overlap.
+      const firstId = commandsOf(messages)[0]?.id as string;
+      socket.send(JSON.stringify({ type: 'command_ack', id: firstId }));
+      const firstRow = f.memory.outbox.find((row) => row.id === firstId);
+      await vi.waitFor(() => expect(firstRow?.deliveredAt).not.toBeNull());
+      // The wakeable accept: a stopping projection, and the wake restores
+      // running on the same sandbox (no claim, no restart, no hello). The
+      // accept must ask this channel for the ordered walk itself.
+      f.setProjection('stopping');
+      f.setWake({ status: 'running', wrote: true, stopClaimed: false });
+      const second = await f.message('two');
+      expect(second.ok).toBe(true);
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(2));
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual(['one', 'two']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(2);
     } finally {
       socket.close();
       await f.app.close();

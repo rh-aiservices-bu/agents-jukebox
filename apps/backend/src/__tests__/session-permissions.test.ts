@@ -110,6 +110,9 @@ function createFakeRegistry(order: string[]): {
       takeQueued() {
         return false;
       },
+      requestDrain() {
+        return false;
+      },
     },
   };
 }

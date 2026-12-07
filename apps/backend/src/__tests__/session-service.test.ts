@@ -47,6 +47,8 @@ interface Harness {
   sessionId: string;
   publishes: SessionEvent[];
   sends: Array<{ agentId: string; frame: SessionFrame }>;
+  /** #374 (fix r10) — channel drain requests. */
+  drains: string[];
   projectionOf: Mock;
   wakeAgent: Mock;
   healAgentPvc: Mock;
@@ -82,6 +84,7 @@ async function makeHarness(opts?: {
   const bus = createSessionBus();
   bus.subscribe(session.id, (event) => publishes.push(event));
   const sends: Array<{ agentId: string; frame: SessionFrame }> = [];
+  const drains: string[] = [];
   const projectionOf = vi.fn(
     async (_agentId: string): Promise<AgentStatus | undefined> => projection,
   );
@@ -89,6 +92,7 @@ async function makeHarness(opts?: {
     async (_agent: Agent, _actor: LifecycleActor): Promise<WakeIntent | undefined> => ({
       status: 'starting',
       wrote: true,
+      stopClaimed: false,
     }),
   );
   const checkWakeCap = vi.fn(
@@ -105,6 +109,10 @@ async function makeHarness(opts?: {
         sends.push({ agentId, frame });
         return true;
       },
+      requestDrain: (agentId) => {
+        drains.push(agentId);
+        return opts?.live ?? false;
+      },
     },
     projectionOf,
     wakeAgent,
@@ -120,6 +128,7 @@ async function makeHarness(opts?: {
     sessionId: session.id,
     publishes,
     sends,
+    drains,
     projectionOf,
     wakeAgent,
     healAgentPvc,
@@ -287,6 +296,8 @@ describe('#375 session message wake', () => {
       command: { kind: 'prompt', sessionId: h.sessionId, text: 'live' },
     });
     expect(prompts(h)[0]?.deliveredAt).toBeNull();
+    // The healthy path is unchanged: a direct flush, never a drain walk.
+    expect(h.drains).toEqual([]);
   });
 
   it('a wakeable projection never flushes to a live channel, whatever the status', async () => {
@@ -301,11 +312,68 @@ describe('#375 session message wake', () => {
         expect(result.value.woke, projection).toBe(true);
       }
       expect(h.sends, projection).toHaveLength(0);
+      // `starting` is a sandbox being created/replaced: the new host's hello
+      // replays the row; no live drain is asked for.
+      expect(h.drains, projection).toEqual([]);
       expect(h.wakeAgent, projection).toHaveBeenCalledTimes(1);
       const rows = prompts(h);
       expect(rows, projection).toHaveLength(1);
       expect(rows[0]?.deliveredAt, projection).toBeNull();
     }
+  });
+
+  it('a wake that superseded an unclaimed stop drains the live channel (#374 fix r10)', async () => {
+    // The reported interleaving: the idle stop committed `desired=stopped`
+    // while the sandbox still runs, the accept reads `stopping` (r9: no
+    // direct flush), and the wake restores `running` without restarting the
+    // host. No hello follows, so the accept must run the channel's ordered
+    // walk itself.
+    const h = await makeHarness({ projection: 'stopping', live: true, wakeTimeoutMs: 60_000 });
+    h.wakeAgent.mockResolvedValue({ status: 'running', wrote: true, stopClaimed: false });
+    const result = await message(h, 'stranded no more');
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      // The route contract is unchanged: the wake branch answers starting.
+      expect(result.value.agentStatus).toBe('starting');
+      expect(result.value.woke).toBe(true);
+    }
+    expect(h.drains).toEqual([h.agent.id]);
+    // Never a direct command frame: the drain walks the durable outbox.
+    expect(h.sends).toHaveLength(0);
+    expect(prompts(h)[0]?.deliveredAt).toBeNull();
+  });
+
+  it('a claimed stop keeps the prompt for the reconciler or the replacement (#374 fix r10)', async () => {
+    // A live lease means a reconciler claimed the stopped intent; the stop
+    // may already be dispatching, so the old host can be retiring. The row
+    // stays undelivered for the aborted-stop drain or the new hello.
+    for (const status of ['running', 'starting', 'stopping'] as const) {
+      const h = await makeHarness({ projection: 'stopping', live: true, wakeTimeoutMs: 60_000 });
+      h.wakeAgent.mockResolvedValue({ status, wrote: true, stopClaimed: true });
+      const result = await message(h, 'wait for the claim');
+      expect(result.ok, status).toBe(true);
+      expect(h.drains, status).toEqual([]);
+      expect(h.sends, status).toHaveLength(0);
+      expect(prompts(h)[0]?.deliveredAt, status).toBeNull();
+    }
+  });
+
+  it('a wake below the running projection (starting) does not drain (#374 fix r10)', async () => {
+    const h = await makeHarness({ projection: 'off', live: true, wakeTimeoutMs: 60_000 });
+    h.wakeAgent.mockResolvedValue({ status: 'starting', wrote: true, stopClaimed: false });
+    const result = await message(h, 'fresh sandbox');
+    expect(result.ok).toBe(true);
+    expect(h.drains).toEqual([]);
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it('a failed wake write never drains (#374 fix r10)', async () => {
+    const h = await makeHarness({ projection: 'stopping', live: true });
+    h.wakeAgent.mockRejectedValue(Object.assign(new Error('down'), { code: 'ECONNRESET' }));
+    const result = await message(h, 'queued anyway');
+    expect(result.ok).toBe(true);
+    expect(h.drains).toEqual([]);
+    expect(h.sends).toHaveLength(0);
   });
 
   it('the cap refusal commits the message undelivered, writes no wake and never flushes', async () => {

@@ -122,6 +122,18 @@ export interface DesiredStateResult extends LifecycleState {
 export interface WakeIntentState {
   state: LifecycleState;
   wrote: boolean;
+  /** #374 (fix r10) — a live reconciler lease owned the runtime row when the
+   *  wake wrote (or found) the `running` intent. On the wakeable path the
+   *  pre-wake intent was `stopped`, so that claim is processing a stopped
+   *  intent: a stop may already be dispatching and the old session host may
+   *  be retiring. The accept then leaves the committed prompt to the claim's
+   *  own aborted-stop drain or the replacement's hello; without a lease the
+   *  stop was never claimed, the wake supersedes it, and the live channel
+   *  drains now. On the burst path (an earlier wake already flipped the
+   *  intent) a lease belongs to a claim that saw `running`, so skipping is
+   *  conservative: that earlier wake's drain already covered every prompt the
+   *  wakeable projection could have committed. */
+  stopClaimed: boolean;
 }
 
 export interface AgentRuntimeStore {
@@ -646,9 +658,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             channel_state: string | null;
             stop_reason: string | null;
             idle_stop_at: Date | null;
+            leased: boolean;
           }>(
             `SELECT observed_state, applied_generation, attempts, last_error,
-                    chat_composed, channel_state, stop_reason, idle_stop_at
+                    chat_composed, channel_state, stop_reason, idle_stop_at,
+                    (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased
                FROM agent_runtime
               WHERE agent_id = $1`,
             [agentId],
@@ -678,7 +692,17 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             current.attempts < opts.attemptBound
           ) {
             await client.query('ROLLBACK');
-            return { state: toLifecycleState(current), wrote: false };
+            // #374 (fix r10) — a live lease here belongs to a claim whose
+            // intent was already `running` (any earlier wake committed the
+            // flip before this read), so the sandbox is not being retired.
+            // `leased` is still reported: the accept's drain is then the
+            // earlier wake's job, and skipping here can never strand a row
+            // (that wake's projection was the same wakeable one).
+            return {
+              state: toLifecycleState(current),
+              wrote: false,
+              stopClaimed: runtimeRow.leased,
+            };
           }
           // The same upsert/update as setDesiredState, under the already-held
           // agents lock: insert a baseline row or reset the budget, then set
@@ -691,6 +715,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             last_error: string | null;
             chat_composed: boolean;
             channel_state: string | null;
+            leased: boolean;
           }>(
             `${INTENT_UPSERT_HEAD}
              VALUES ($1, 'off', $2, now(), now())
@@ -703,7 +728,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                    stop_reason = NULL, idle_stop_at = NULL,
                    updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error,
-                       chat_composed, channel_state`,
+                       chat_composed, channel_state,
+                       (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased`,
             [agentId, current.generation],
           );
           await client.query("UPDATE agents SET desired_state = 'running' WHERE id = $1", [
@@ -734,6 +760,14 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                   : current.keep_running_until.toISOString(),
             },
             wrote: true,
+            // #374 (fix r10) — the lease the wake took over, read in the
+            // same locked row image the upsert returned. The pre-wake intent
+            // was `stopped` here (a wakeable projection is always a stopped
+            // intent), so a live lease names a claim that may already be
+            // dispatching its stop: the old host can be retiring, and the
+            // committed prompt must wait for the replacement's hello (or for
+            // the claim's own aborted-stop drain).
+            stopClaimed: runtime.leased,
           };
         } catch (err) {
           try {

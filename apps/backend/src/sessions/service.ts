@@ -275,7 +275,10 @@ export interface SessionService {
 export function createSessionService(deps: {
   stores: SessionApiStores;
   bus: SessionBus;
-  channels: Pick<ChannelRegistry, 'has' | 'send'>;
+  /** #374 (fix r10) — `requestDrain` runs the channel's ordered outbox walk
+   *  (the hello drain) after a wake restored `running` on a still-live
+   *  sandbox; the delivery decision is the pick's reason. */
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
   /** #375 — the durable projection (one DB read; no gateway call). The
    *  message accept reads it under its own agents-row lock instead (#374
    *  fix r8, `AppendSessionOptions.agentLock`), so this serves the cancel
@@ -320,6 +323,16 @@ export function createSessionService(deps: {
         'session command flush failed',
       );
     }
+  }
+
+  /** #374 (fix r10) — runs the channel's ordered outbox walk (the same one a
+   *  hello runs) after a wake left a live sandbox on its existing socket: a
+   *  prompt committed under a `stopping` projection would otherwise wait for
+   *  a hello that never comes, because nothing restarted the host. A
+   *  channel-less or closing socket is never woken (the row stays
+   *  undelivered), and a failure here is never a request failure. */
+  function requestDrain(agentId: string): void {
+    channels.requestDrain(agentId);
   }
 
   /** The stored row plus the canonical spelling of the id (the row's own id
@@ -523,6 +536,8 @@ export function createSessionService(deps: {
         }
       }
       let woke = false;
+      let wakeStatus: AgentStatus | undefined;
+      let stopClaimed = false;
       if (!healFailed) {
         try {
           const intent = await wakeAgent(input.agent, { type: 'user', sub: input.author.sub });
@@ -534,6 +549,12 @@ export function createSessionService(deps: {
           // The locked transaction's outcome, not "a wake was attempted": the
           // burst guard's no-op wrote nothing, so it carries no marker.
           woke = intent.wrote;
+          wakeStatus = intent.status;
+          // #374 (fix r10) — a live lease means a claimed stop may already be
+          // dispatching: the old host is retiring and the prompt must wait
+          // for the replacement's hello (or the claim's own aborted-stop
+          // drain). Without one the stop was never claimed.
+          stopClaimed = intent.stopClaimed;
         } catch (err) {
           // D5: the message is durable and queued; the UI's wait surfaces a
           // retry. Codes only (invariant 3).
@@ -542,6 +563,15 @@ export function createSessionService(deps: {
             'session message: wake intent write failed',
           );
         }
+      }
+      // #374 (fix r10) — the wake superseded an UNCLAIMED stop, so the same
+      // still-running sandbox keeps its socket and no hello follows to
+      // replay the prompt this accept left queued (r9). Run the channel's
+      // ordered outbox walk now, the same one a hello runs. A wake that
+      // leaves `starting`/`stopping` (the sandbox is being created, replaced
+      // or retired) leaves the row to the new host's hello.
+      if (wakeStatus === 'running' && !stopClaimed) {
+        requestDrain(input.agent.id);
       }
       return {
         ok: true,

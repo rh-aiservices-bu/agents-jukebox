@@ -181,7 +181,7 @@ function makeLoop(
     runtime,
     // Supervision reads the in-process registry; an integration test has no
     // socket, so absent = undefined (the "channel absent" branch).
-    channels: opts?.channels ?? { connectedSince: () => undefined },
+    channels: opts?.channels ?? { connectedSince: () => undefined, requestDrain: () => false },
     // #374 — this suite covers the lifecycle/lease SQL; the idle sweep's own
     // SQL and rule are covered by idle*.test.ts. A no-op keeps every tick
     // fast and side-effect free.
@@ -1349,6 +1349,7 @@ describeWithDatabase('reconciler (integration, #372)', () => {
         channelRecheckMs: 10_000,
         channels: {
           connectedSince: (id: string) => (connected.has(id) ? Date.now() : undefined),
+          requestDrain: () => false,
         },
       });
 

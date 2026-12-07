@@ -132,6 +132,8 @@ interface Harness {
   rows: Map<string, Row>;
   stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }>;
   ensureCalls: string[];
+  /** #374 (fix r10) — channels asked to run their ordered outbox walk. */
+  drainRequests: string[];
   observeCalls: string[];
   logs: string[];
   seedCalls: Array<
@@ -238,6 +240,7 @@ function makeHarness(opts?: {
   const logs: string[] = [];
   const stepCalls: Array<{ op: 'start' | 'stop' | 'recreate'; agentId: string }> = [];
   const ensureCalls: string[] = [];
+  const drainRequests: string[] = [];
   const observeCalls: string[] = [];
   const seedCalls: Harness['seedCalls'] = [];
   const finishCalls: Harness['finishCalls'] = [];
@@ -512,6 +515,10 @@ function makeHarness(opts?: {
       runtime,
       channels: {
         connectedSince: (agentId: string) => (connected.has(agentId) ? Date.now() : undefined),
+        requestDrain: (agentId: string) => {
+          drainRequests.push(agentId);
+          return connected.has(agentId);
+        },
       },
       idle: {
         sweep: async () => {
@@ -545,6 +552,7 @@ function makeHarness(opts?: {
     rows,
     stepCalls,
     ensureCalls,
+    drainRequests,
     observeCalls,
     logs,
     seedCalls,
@@ -1181,6 +1189,28 @@ describe('session host supervision (#373)', () => {
     expect(line).toContain('agent_runtime_failed');
     // Invariant 3: the fixed message text never reaches a log line.
     expect(line).not.toContain('the agent runtime operation failed');
+  });
+
+  it('aborts a stop whose intent flipped back to running, keeps the socket and drains (#374 fix r10)', async () => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'stopped', observed: 'running' });
+    harness.setPhase(A, 'ready');
+    harness.setChannel(A, true);
+    // The message wake commits while the claim observes: the intent flips
+    // back to running before the step would dispatch its gateway stop.
+    harness.control.onRenew = () => {
+      harness.setDesiredState(A, 'running');
+    };
+    await harness.loop.tickOnce();
+    // No stop was dispatched and no attempt burned: the running sandbox
+    // (and its session host socket) is kept, and the prompts the `stopping`
+    // projection held back go out through the channel's ordered walk.
+    expect(harness.stepCalls).toEqual([]);
+    expect(harness.rows.get(A)?.desired).toBe('running');
+    expect(harness.rows.get(A)?.observed).toBe('running');
+    expect(harness.finishCalls.at(-1)?.outcome.attempts).toBe('keep');
+    expect(harness.drainRequests).toEqual([A]);
+    expect(harness.logs.some((line) => line.includes('stop aborted'))).toBe(true);
   });
 
   it('lifecycle steps still win: stop and recreate never reach supervision', async () => {

@@ -44,7 +44,7 @@ export interface ReconcilerDeps {
     | 'idleClass'
     | 'readIdleHold'
   >;
-  channels: Pick<ChannelRegistry, 'connectedSince'>;
+  channels: Pick<ChannelRegistry, 'connectedSince' | 'requestDrain'>;
   // #374 — the idle rule's inputs and the one system-actor audit line.
   idleStore: IdleStore;
   termAttachments: Pick<TermAttachments, 'count' | 'lastDetachedAt'>;

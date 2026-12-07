@@ -109,6 +109,9 @@ function createFakeRegistry(): {
       takeQueued() {
         return false;
       },
+      requestDrain() {
+        return false;
+      },
     },
   };
 }

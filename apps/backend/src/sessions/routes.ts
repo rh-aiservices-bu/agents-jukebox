@@ -79,7 +79,8 @@ export interface SessionRouteDeps {
   wakeTimeoutMs: number;
   api: SessionApiStores;
   bus: SessionBus;
-  channels: Pick<ChannelRegistry, 'has' | 'send'>;
+  /** #374 (fix r10) — `requestDrain` is the accept's post-wake outbox walk. */
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
   streams: SessionStreams;
   /** #356 — the permission state row's bound store (decision route). */
   permissions: SessionPermissionStore;
