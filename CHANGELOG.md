@@ -8,6 +8,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-06
+
+Provisioning from offerings and delegated identity (M25), and offering
+skills, the first task and the setup page delivered through the session
+layer (M33): a machine client acting for its user creates an agent from a
+pinned offering, the sandbox installs the offering's skills over its
+authenticated channel before the first prompt runs, and the console's
+setup page closes each remaining gap.
+
 ### Added
 
 - feat(m33): deliver the first task after the skills and add the setup page
