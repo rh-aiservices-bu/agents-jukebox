@@ -246,11 +246,10 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     sessionResume: false,
   },
   hmbox: {
-    // #378: filled from the harness-images run's Pinned ref before merge
-    // (blueprint §6 step 6) — the digest is the CI build of this branch, so
-    // it cannot exist before that run. `config.test.ts` (invariant 5) is
-    // intentionally red on the dispatch commit.
-    image: '',
+    // #378: the CI build of this branch (harness-images run 47823030671,
+    // Pinned ref). A catalog image change is audited (#194).
+    image:
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-22@sha256:76c367c89d1ccaf5ef23afc11fc87e4a1c7df4a986564692e4e1694ec65e64c4',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
