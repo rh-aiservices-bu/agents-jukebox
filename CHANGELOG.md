@@ -243,7 +243,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   permission, the activity stamp and the terminal attachment registry),
   writes exactly one `agent.stop` audit line with
   `reason: 'idle'` and `actor: 'system'`, and leaves the agent volume and
-  session history untouched. The API projects `stopReason: 'idle'`,
+  session history untouched. A recoverable prompt failure ends its turn in
+  the session host (`turn_ended`), and a `turn_started` or non-terminal
+  session word older than two sweep periods no longer counts as work, so a
+  failed prompt or a dead host cannot keep an agent awake; an errored turn is
+  idle from its error stamp. The API projects `stopReason: 'idle'`,
   `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a
   message" and a "Sleeps at …" warning, and the owner can pause the stop with
   a keep-running switch clamped to an administrator cap (`0` forbids it).

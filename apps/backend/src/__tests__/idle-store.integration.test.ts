@@ -25,6 +25,7 @@ import {
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR } from '../db/migrate.js';
+import { IDLE_TURN_GRACE_MS } from '../reconciler/idle.js';
 import {
   createTestSchema,
   describeWithDatabase,
@@ -32,6 +33,8 @@ import {
 } from './helpers/test-database.js';
 
 const IDLE_SINCE = new Date(Date.now() - 120_000);
+/** fix r3 — the sweep's turn-freshness cutoff for the candidate read. */
+const TURN_GRACE_SINCE = new Date(Date.now() - IDLE_TURN_GRACE_MS);
 
 async function setup(): Promise<{ s: TestSchema; pool: Pool }> {
   const s = await createTestSchema();
@@ -230,7 +233,7 @@ describeWithDatabase('idle store (integration, #374)', () => {
       );
 
       const store = bindIdleStore(pool);
-      const candidates = await store.listIdleCandidates(8);
+      const candidates = await store.listIdleCandidates(8, TURN_GRACE_SINCE);
       expect(candidates.map((c) => c.agentId)).toEqual([current]);
       const row = candidates[0];
       expect(row?.harness).toBe('ccbox');
@@ -259,11 +262,21 @@ describeWithDatabase('idle store (integration, #374)', () => {
         await pool.query('UPDATE sessions SET next_seq = $2 WHERE id = $1', [sessionId, seq + 1]);
       };
       await lifecycle(1, 'turn_started', new Date().toISOString());
-      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(true);
+      expect((await store.listIdleCandidates(8, TURN_GRACE_SINCE))[0]?.hasActiveTurn).toBe(true);
       await lifecycle(2, 'turn_ended', new Date().toISOString());
-      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
+      expect((await store.listIdleCandidates(8, TURN_GRACE_SINCE))[0]?.hasActiveTurn).toBe(false);
       await lifecycle(3, 'turn_started', new Date(IDLE_SINCE.getTime() - 3_600_000).toISOString());
-      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
+      expect((await store.listIdleCandidates(8, TURN_GRACE_SINCE))[0]?.hasActiveTurn).toBe(false);
+      // fix r3 — a turn_started IN the current run but older than the grace
+      // is a failed/abandoned turn (a host that died before the terminal
+      // event, or a persisted event from a host predating fix r3): it must
+      // not pin the agent running forever.
+      await pool.query(
+        "UPDATE agent_runtime SET running_since = now() - interval '3 hours' WHERE agent_id = $1",
+        [current],
+      );
+      await lifecycle(4, 'turn_started', new Date(Date.now() - 7_200_000).toISOString());
+      expect((await store.listIdleCandidates(8, TURN_GRACE_SINCE))[0]?.hasActiveTurn).toBe(false);
     } finally {
       await s.drop();
     }

@@ -17,6 +17,7 @@ import {
   decideIdleStop,
   effectiveIdleMinutes,
   IDLE_PROMPT_GRACE_MS,
+  IDLE_TURN_GRACE_MS,
   IDLE_WARNING_GRACE_MS,
   type IdleEvidence,
   type IdleStopSweeper,
@@ -46,6 +47,15 @@ function evidence(over: Partial<IdleEvidence> = {}): IdleEvidence {
     undeliveredPrompt: false,
     ...over,
   };
+}
+
+/** The rule at the suite's fixed instant unless a case supplies its own. */
+function idleAt(
+  className: Parameters<typeof idleSinceOf>[0],
+  ev: IdleEvidence,
+  now: Date = T,
+): Date | undefined {
+  return idleSinceOf(className, ev, now);
 }
 
 function candidate(over: Partial<IdleCandidate> = {}): IdleCandidate {
@@ -82,76 +92,99 @@ describe('effectiveIdleMinutes (D5)', () => {
 });
 
 describe('idleSinceOf (D4 evidence)', () => {
-  it('chat: a live non-idle session word blocks; an idle word counts', () => {
-    expect(idleSinceOf('chat', evidence({ sessionState: 'idle' }))).toEqual(T);
-    for (const state of ['working', 'blocked', 'error']) {
-      expect(idleSinceOf('chat', evidence({ sessionState: state }))).toBeUndefined();
+  it('chat: an idle or errored session word counts; a recent working/blocked word blocks', () => {
+    expect(idleAt('chat', evidence({ sessionState: 'idle' }))).toEqual(T);
+    // #374 fix r3 — a failed turn is terminal: the period runs from the
+    // error stamp instead of blocking forever.
+    expect(idleAt('chat', evidence({ sessionState: 'error' }))).toEqual(T);
+    for (const state of ['working', 'blocked']) {
+      expect(idleAt('chat', evidence({ sessionState: state }))).toBeUndefined();
     }
+  });
+
+  it('fix r3: a stale non-terminal word is idle evidence past the turn grace', () => {
+    // Inside the grace the turn still counts as in progress.
+    expect(
+      idleAt(
+        'chat',
+        evidence({ sessionState: 'working', lastActivityAt: T }),
+        new Date(T.getTime() + IDLE_TURN_GRACE_MS - 1),
+      ),
+    ).toBeUndefined();
+    // At the grace (two sweeps) it is stale: the clock starts at the word.
+    expect(
+      idleAt(
+        'chat',
+        evidence({ sessionState: 'working', lastActivityAt: T }),
+        new Date(T.getTime() + IDLE_TURN_GRACE_MS),
+      ),
+    ).toEqual(T);
+    expect(
+      idleAt(
+        'terminal',
+        evidence({ sessionState: 'blocked', lastActivityAt: T }),
+        new Date(T.getTime() + IDLE_TURN_GRACE_MS),
+      ),
+    ).toEqual(T);
+    // The grace is never narrower than one sweep interval (a status write in
+    // flight always gets at least one full cadence).
+    expect(IDLE_TURN_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
   });
 
   it('chat fix r2: a cleared tier is idle from the run start (never-used agent)', () => {
     // No session, no activity, no run start: not evidence.
-    expect(
-      idleSinceOf('chat', evidence({ sessionState: null, lastActivityAt: null })),
-    ).toBeUndefined();
+    expect(idleAt('chat', evidence({ sessionState: null, lastActivityAt: null }))).toBeUndefined();
     // A fresh chat agent: the run start alone starts the clock.
     expect(
-      idleSinceOf('chat', evidence({ sessionState: null, lastActivityAt: null, runningSince: T })),
+      idleAt('chat', evidence({ sessionState: null, lastActivityAt: null, runningSince: T })),
     ).toEqual(T);
     // A stale activity stamp from a previous run never makes the agent
     // older than the current run.
     expect(
-      idleSinceOf(
-        'chat',
-        evidence({ sessionState: null, lastActivityAt: at(-10), runningSince: T }),
-      ),
+      idleAt('chat', evidence({ sessionState: null, lastActivityAt: at(-10), runningSince: T })),
     ).toEqual(T);
   });
 
   it('fix r2: any session active turn blocks chat and terminal', () => {
     for (const className of ['chat', 'terminal'] as const) {
-      expect(idleSinceOf(className, evidence({ hasActiveTurn: true }))).toBeUndefined();
+      expect(idleAt(className, evidence({ hasActiveTurn: true }))).toBeUndefined();
     }
   });
 
   it('fix r2: an idle stamp older than this run is clamped to the run start', () => {
-    expect(idleSinceOf('chat', evidence({ lastActivityAt: at(-5), runningSince: T }))).toEqual(T);
-    expect(idleSinceOf('terminal', evidence({ lastActivityAt: at(-5), runningSince: T }))).toEqual(
-      T,
-    );
+    expect(idleAt('chat', evidence({ lastActivityAt: at(-5), runningSince: T }))).toEqual(T);
+    expect(idleAt('terminal', evidence({ lastActivityAt: at(-5), runningSince: T }))).toEqual(T);
   });
 
   it('terminal: the M12 precedence without aging', () => {
-    expect(
-      idleSinceOf('terminal', evidence({ sessionState: null, reportedState: 'idle' })),
-    ).toEqual(T);
+    expect(idleAt('terminal', evidence({ sessionState: null, reportedState: 'idle' }))).toEqual(T);
     // A reported working blocks even when the manifest says idle.
     expect(
-      idleSinceOf(
+      idleAt(
         'terminal',
         evidence({ sessionState: null, reportedState: 'working', manifestState: 'idle' }),
       ),
     ).toBeUndefined();
     // Reported absent falls through to the manifest.
     expect(
-      idleSinceOf(
+      idleAt(
         'terminal',
         evidence({ sessionState: null, reportedState: null, manifestState: 'idle' }),
       ),
     ).toEqual(T);
     expect(
-      idleSinceOf(
+      idleAt(
         'terminal',
         evidence({ sessionState: null, reportedState: null, manifestState: 'working' }),
       ),
     ).toBeUndefined();
     // A stray live session tier wins over the other tiers.
     expect(
-      idleSinceOf('terminal', evidence({ sessionState: 'working', reportedState: 'idle' })),
+      idleAt('terminal', evidence({ sessionState: 'working', reportedState: 'idle' })),
     ).toBeUndefined();
     // No row at all is not evidence.
     expect(
-      idleSinceOf(
+      idleAt(
         'terminal',
         evidence({ sessionState: null, reportedState: null, manifestState: null }),
       ),
@@ -159,7 +192,7 @@ describe('idleSinceOf (D4 evidence)', () => {
   });
 
   it('web never stops, whatever the evidence', () => {
-    expect(idleSinceOf('web', evidence())).toBeUndefined();
+    expect(idleAt('web', evidence())).toBeUndefined();
   });
 
   it.each([
@@ -168,14 +201,14 @@ describe('idleSinceOf (D4 evidence)', () => {
     ['undeliveredPrompt', { undeliveredPrompt: true }],
   ] as const)('the exclude condition %s blocks chat and terminal', (_name, over) => {
     for (const className of ['chat', 'terminal'] as const) {
-      expect(idleSinceOf(className, evidence(over))).toBeUndefined();
+      expect(idleAt(className, evidence(over))).toBeUndefined();
     }
   });
 
   it('an idle word without the activity stamp is not evidence', () => {
-    expect(idleSinceOf('chat', evidence({ lastActivityAt: null }))).toBeUndefined();
+    expect(idleAt('chat', evidence({ lastActivityAt: null }))).toBeUndefined();
     expect(
-      idleSinceOf('terminal', evidence({ lastActivityAt: null, sessionState: null })),
+      idleAt('terminal', evidence({ lastActivityAt: null, sessionState: null })),
     ).toBeUndefined();
   });
 });
@@ -428,6 +461,8 @@ describe('the sweep shell', () => {
         idleSince: T,
         // #374 fix r1 — two sweeps of delivered-prompt grace.
         promptGraceSince: new Date(at(31).getTime() - IDLE_PROMPT_GRACE_MS),
+        // #374 fix r3 — two sweeps of turn freshness (stale turn_started).
+        turnGraceSince: new Date(at(31).getTime() - IDLE_TURN_GRACE_MS),
         // #374 fix r2 — the warning the sweep acted on.
         warnUntil: at(30),
         attached: expect.any(Function),
@@ -440,6 +475,36 @@ describe('the sweep shell', () => {
     expect(IDLE_PROMPT_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
     expect(s.audit).toHaveBeenCalledTimes(1);
     expect(s.audit).toHaveBeenCalledWith({ agentId: AGENT_A, status: 'stopping' });
+  });
+
+  it('fix r3: a failed turn older than the period stops; a recent or stuck working word ages', async () => {
+    // A recoverably failed turn is terminal evidence: the clock runs from
+    // the error stamp, so a failure older than the period may stop (the
+    // warning deadline was published by an earlier sweep and has arrived).
+    const failed = setup([
+      candidate({
+        sessionState: 'error',
+        lastActivityAt: at(-31),
+        idleStopAt: at(30),
+      }),
+    ]);
+    const stopped = await failed.sweep();
+    expect(stopped).toMatchObject({ candidates: 1, stopped: 1 });
+    expect(failed.intent).toHaveBeenCalledTimes(1);
+
+    // A recent working word is a turn in progress and blocks.
+    const working = setup([candidate({ sessionState: 'working', lastActivityAt: at(30) })], {
+      now: at(30.5),
+    });
+    expect(await working.sweep()).toMatchObject({ candidates: 1, stopped: 0, cleared: 1 });
+    expect(working.intent).not.toHaveBeenCalled();
+
+    // A genuinely stuck `working` with no event past the turn grace is
+    // treated as idle and warns at the period from its last word.
+    const stuck = setup([candidate({ sessionState: 'working', lastActivityAt: at(30) })]);
+    expect(await stuck.sweep()).toMatchObject({ candidates: 1, stopped: 0, waiting: 1 });
+    expect(stuck.lastDeadline(AGENT_A)).toEqual(at(60));
+    expect(stuck.intent).not.toHaveBeenCalled();
   });
 
   it('an attach during the hold exec aborts at the guarded write (fix r1)', async () => {
@@ -491,7 +556,9 @@ describe('the sweep shell', () => {
   );
 
   it('a working word clears a stale deadline', async () => {
-    const s = setup([candidate({ sessionState: 'working', idleStopAt: at(30) })]);
+    const s = setup([
+      candidate({ sessionState: 'working', lastActivityAt: at(31), idleStopAt: at(30) }),
+    ]);
     await s.sweep();
     expect(s.intent).not.toHaveBeenCalled();
     expect(s.deadlineWrites).toEqual([{ agentId: AGENT_A, at: null }]);

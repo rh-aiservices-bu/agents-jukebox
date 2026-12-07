@@ -266,12 +266,29 @@ describe('session host (#352)', () => {
       expect(firstFinals).toHaveLength(1);
       expect(first.at(-1)).toBe(firstFinals[0]);
 
+      // #374 fix r3 — a recoverable prompt failure is terminal: the turn end
+      // is emitted (fixed code only), after the error status, so the console
+      // never keeps the session classified as a turn in progress.
+      const failedTurnEnd = events.at(-1);
+      expect(failedTurnEnd?.type).toBe('lifecycle');
+      expect(failedTurnEnd && payload<{ state: string; reason?: string }>(failedTurnEnd)).toEqual({
+        state: 'turn_ended',
+        reason: 'prompt_failed',
+      });
+
       await prompt(harness, SESSION, 'recover');
-      await harness.console.waitForEvent(
-        (event) =>
-          event.sessionId === SESSION &&
-          event.type === 'lifecycle' &&
-          payload<{ state: string }>(event).state === 'turn_ended',
+      // The failed turn's terminal event already exists; wait for the second
+      // one, the recovered turn's own turn_ended.
+      await waitUntil(
+        () =>
+          harness.console
+            .eventFrames()
+            .filter(
+              (event) =>
+                event.sessionId === SESSION &&
+                event.type === 'lifecycle' &&
+                payload<{ state: string }>(event).state === 'turn_ended',
+            ).length >= 2,
       );
       events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
       errorIndex = events.indexOf(error);

@@ -338,3 +338,29 @@ in the first landing are closed:
   stored value, so a concurrent intent that cleared the warning aborts the
   write. The SQL `has_active_turn` predicate is duplicated in the guard on
   purpose (sweep snapshot vs. row-lock re-check); keep the two in step.
+
+**Amendment 2026-12-06, fix r3 (#374 acceptance — the failed-turn block).**
+A recoverable prompt failure does not leave the turn open: the session host's
+failure path emits the final message slice, the `status: error` word and a
+`lifecycle` event `{ state: 'turn_ended', reason: 'prompt_failed' }` (fixed
+codes only). Before that, the last lifecycle event stayed `turn_started` and
+the agent never slept. Both ends are defended:
+
+- **Turn evidence ages.** The candidate read's `hasActiveTurn` and the
+  guarded stop's duplicate predicate require the `turn_started` to be newer
+  than the sweep's turn grace (two sweeps, `IDLE_TURN_GRACE_MS`, like the
+  prompt and warning graces). A host that died mid-turn, or an event
+  persisted by a host predating this fix, is stale after the grace and no
+  longer blocks.
+- **The session word ages.** `error` is terminal evidence: the idle clock
+  starts at the error stamp and the period still has to elapse. `working` /
+  `blocked` block only while the state word is fresh; past the same grace a
+  genuinely stuck word is idle evidence and the period runs from its stamp.
+  A live turn therefore stays protected for the whole idle period after its
+  last state word — a turn with no status change for the period is the
+  documented limit. The M12 screen tiers keep their no-aging contract.
+- **The session-host image must be rebuilt for the live gate.** The fix is in
+  `apps/session-host/src/host.ts`; the host ships inside the ocbox image via
+  `images/ocbox/session-host.pin`, so the live gate needs the session-host
+  build → pin → harness-images ocbox build → catalog pin → console image
+  chain, not just a console rebuild.
