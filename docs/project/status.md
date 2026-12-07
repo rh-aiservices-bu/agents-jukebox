@@ -80,10 +80,10 @@ choice and no terminal window.
 
 ### Images pinned in the tree
 
-- `hmbox` `0.19.0-28@sha256:e88c5855…` (harness-images `Pinned ref`), base
-  `stream10-28@sha256:ed7c00e0…`.
-- session host `0.1.0-23@sha256:afb4a172…` (`images/ocbox/session-host.pin`);
-  `ocbox` rebuilt from it `1.19.3-25@sha256:0b592515…`.
+- `hmbox` `0.19.0-32@sha256:301dfb77…` (harness-images `Pinned ref`), base
+  `stream10-32@sha256:ed7c00e0…`.
+- session host `0.1.0-26@sha256:e39e1f6f…` (`images/ocbox/session-host.pin`);
+  `ocbox` rebuilt from it `1.19.3-31@sha256:1161b548…`.
 - `DEFAULT_HARNESS_CATALOG` (`apps/backend/src/config.ts`) carries all six
   rows; a deployed release does not re-seed catalog rows (the boot seed is
   `ON CONFLICT DO NOTHING`), so an existing install switches a row through

@@ -671,13 +671,13 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   Hermes adapter.
 - Pinned in the M27 tree (2026-12-07, verified in `config.ts`,
   `software.lock.yaml` and the pin): hmbox
-  `0.19.0-28@sha256:e88c5855c2945ec3a34b746c13656e837fb5033514f9bc9a76257a67e4f4b330`
-  (harness-images run 47823030671) on base
-  `base:stream10-28@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832`;
+  `0.19.0-32@sha256:301dfb77f5b615d51b1a440712bd841187ecb2d05b734e40e3de7b945ecfb55a`
+  (harness-images run 47862366111) on base
+  `base:stream10-32@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832`;
   the shared session host
-  `session-host:0.1.0-23@sha256:afb4a172118700323203b5198f7a77a0ef9cea950268b97bf4ff4f7bda595f45`
+  `session-host:0.1.0-26@sha256:e39e1f6f0677bb74330e157c05bcbc9c1407f4adce048c59dae81c2fbbcb09a5`
   and ocbox rebuilt from it
-  `1.19.3-25@sha256:0b59251533c6540e096fef0346f41367e8b8ce0c0d063e28ee2f1006949f544d`.
+  `1.19.3-31@sha256:1161b54811c0c89befbb5d1174a5787c68e9b13f9b3f96b8a156f4bf88d6628d`.
   The example offering pins the same hmbox digest and both skills to commit
   `9105fd927e0ef868981cb0b444a13555c9461c31` (the commit that introduced
   `examples/offerings/data-analysis/skills/`, reachable on the integration
