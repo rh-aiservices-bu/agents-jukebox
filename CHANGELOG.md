@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(m27): share an agent by exact Keycloak username and show names
+  for owners and share principals (`#135`, M27) — an owner/admin
+  `GET /api/agents/:id/user-lookup?username=` (exact, case-sensitive,
+  10/min, no listing; zero or multiple matches answer one 404
+  `user_not_found`), `ownerName` on agent summaries and `principalName`
+  on user shares resolved in one batch per response for principals the
+  caller can already read (never a group, never a per-UUID endpoint), and
+  a Sharing tab that accepts a username or a sub and explains the
+  never-signed-in case.
 - feat(m27): add the Hermes harness (`hmbox`, #378, M27) — a new
   repository-built image (`images/hmbox`) with `hermes-agent[acp]==0.19.0`
   in a Python 3.12 venv and the session host, a templated

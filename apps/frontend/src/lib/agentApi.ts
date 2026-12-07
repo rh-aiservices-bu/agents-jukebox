@@ -25,6 +25,7 @@ import {
   agentPolicyPath,
   agentSharedProvidersPath,
   agentTermTicketPath,
+  agentUserLookupPath,
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
@@ -53,6 +54,9 @@ import {
   type UpdateAgentConfigRequest,
   type UpdateAgentRequest,
   type UpdateQuotasRequest,
+  USER_LOOKUP_UNAVAILABLE_CODE,
+  USER_NOT_FOUND_CODE,
+  type UserLookupResponse,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
@@ -287,6 +291,49 @@ export async function replaceShares(
     jsonRequest('PUT', { shares }),
   );
   return res.shares;
+}
+
+// #135 — the exact-match lookup (owner/admin of the agent). The response is
+// a principal, never a directory page.
+export function lookupUser(agentId: string, username: string): Promise<UserLookupResponse> {
+  return apiJson<UserLookupResponse>(agentUserLookupPath(agentId, username));
+}
+
+export interface UserLookupFailure {
+  message: string;
+  /** true = "add the typed value as a sub" stays a valid escape hatch. */
+  offerSub: boolean;
+}
+
+export const USER_NOT_FOUND_MESSAGE =
+  'No unique account matches this username. The person may not have signed in yet, or more than one account uses this username. Ask them to sign in first, or add their Keycloak sub instead.';
+export const USER_LOOKUP_UNAVAILABLE_MESSAGE =
+  "Username lookup is unavailable right now. Add the person's Keycloak sub instead.";
+export const USER_LOOKUP_FORBIDDEN_MESSAGE =
+  'Only the owner or an administrator can look up users.';
+export const USER_LOOKUP_RATE_LIMITED_MESSAGE =
+  'Too many username lookups. Wait a minute, or add the Keycloak sub.';
+export const USER_LOOKUP_FAILED_MESSAGE = 'Unexpected error. Try again, or add the Keycloak sub.';
+
+export function mapUserLookupError(err: unknown): UserLookupFailure {
+  if (err instanceof ApiError) {
+    if (err.code === USER_NOT_FOUND_CODE) {
+      return { message: USER_NOT_FOUND_MESSAGE, offerSub: true };
+    }
+    if (err.code === USER_LOOKUP_UNAVAILABLE_CODE) {
+      return { message: USER_LOOKUP_UNAVAILABLE_MESSAGE, offerSub: true };
+    }
+    if (err.code === 'rate_limited') {
+      return { message: USER_LOOKUP_RATE_LIMITED_MESSAGE, offerSub: true };
+    }
+    if (err.code === 'agent_owner_required') {
+      return { message: USER_LOOKUP_FORBIDDEN_MESSAGE, offerSub: false };
+    }
+    if (err.code === 'agent_not_found') {
+      return { message: AGENT_GONE_MESSAGE, offerSub: false };
+    }
+  }
+  return { message: USER_LOOKUP_FAILED_MESSAGE, offerSub: true };
 }
 
 export interface AgentFormErrors {

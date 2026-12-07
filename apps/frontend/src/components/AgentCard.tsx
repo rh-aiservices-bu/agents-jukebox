@@ -61,6 +61,16 @@ function activityText(agent: AgentSummary): string | null {
   return age === 'just now' ? 'Updated just now' : `Updated ${age} ago`;
 }
 
+/** #135 — the owner's display name with the caller's own row reading "you"
+ *  and the sub as the never-logged-in / name-read-failed fallback. */
+function ownerLabel(
+  agent: Pick<AgentSummary, 'ownerSub' | 'ownerName'>,
+  currentSub: string | undefined,
+): string {
+  if (agent.ownerSub === currentSub) return 'you';
+  return agent.ownerName ?? agent.ownerSub;
+}
+
 /** #380 acceptance — the agent page URL that opens the recorded primary
  *  surface. Chat/Terminal name their tab explicitly (AgentPage validates the
  *  literal); web stays the external app link the `Open` button renders
@@ -143,7 +153,7 @@ function HomeCard({ agent, currentSub, onDelete }: Omit<AgentCardProps, 'variant
             </Label>
           )}
           <Content component={ContentVariants.small}>
-            Owner: {agent.ownerSub === currentSub ? 'you' : agent.ownerSub}
+            Owner: {ownerLabel(agent, currentSub)}
           </Content>
         </Flex>
       </CardBody>
@@ -243,9 +253,7 @@ function DenseCard({ agent, currentSub, onDelete }: Omit<AgentCardProps, 'varian
             </Label>
           )}
         </Flex>
-        <Content component={ContentVariants.small}>
-          Owner: {agent.ownerSub === currentSub ? 'you' : agent.ownerSub}
-        </Content>
+        <Content component={ContentVariants.small}>Owner: {ownerLabel(agent, currentSub)}</Content>
       </CardBody>
       <CardFooter>
         <Flex gap={{ default: 'gapSm' }}>

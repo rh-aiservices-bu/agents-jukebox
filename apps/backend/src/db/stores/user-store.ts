@@ -59,3 +59,53 @@ export async function getUser(db: Queryable, sub: string): Promise<User | undefi
   const row = result.rows[0];
   return row === undefined ? undefined : toUser(row);
 }
+
+export interface UserNameMatch {
+  sub: string;
+  username: string;
+}
+
+/** #135 — exact-match username lookup, at most TWO rows: 0 = no account,
+ *  1 = a unique account, 2 = ambiguous (the route answers the same 404 for
+ *  0 and 2). Case-sensitive `=` under the database collation; no prefix,
+ *  no wildcard, no listing. Parameterized. */
+export async function findUsersByUsername(
+  db: Queryable,
+  username: string,
+): Promise<UserNameMatch[]> {
+  const result = await db.query<UserNameMatch>(
+    'SELECT sub, username FROM users WHERE username = $1 LIMIT 2',
+    [username],
+  );
+  return result.rows;
+}
+
+/** #135 — one batch read of display names for subs the caller already sees
+ *  (an owner field or a user share principal). Empty input short-circuits
+ *  without a query. ONE round trip, never per sub. */
+export async function usernamesForSubs(
+  db: Queryable,
+  subs: readonly string[],
+): Promise<Map<string, string>> {
+  const unique = [...new Set(subs)];
+  if (unique.length === 0) return new Map();
+  const result = await db.query<UserNameMatch>(
+    'SELECT sub, username FROM users WHERE sub = ANY($1::text[])',
+    [unique],
+  );
+  return new Map(result.rows.map((row) => [row.sub, row.username]));
+}
+
+/** #135 — the agent routes' view of the users table (bound once in
+ *  index.ts; absent in DB-free test apps = the pre-#135 degraded mode). */
+export interface UserDirectory {
+  findByUsername(username: string): Promise<UserNameMatch[]>;
+  namesForSubs(subs: readonly string[]): Promise<Map<string, string>>;
+}
+
+export function bindUserDirectory(db: Queryable): UserDirectory {
+  return {
+    findByUsername: (username) => findUsersByUsername(db, username),
+    namesForSubs: (subs) => usernamesForSubs(db, subs),
+  };
+}

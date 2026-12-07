@@ -250,4 +250,13 @@ export {
   deleteExpiredTermTickets,
   insertTermTicket,
 } from './term-ticket-store.js';
-export { getUser, type User, upsertUser } from './user-store.js';
+export {
+  bindUserDirectory,
+  findUsersByUsername,
+  getUser,
+  type User,
+  type UserDirectory,
+  type UserNameMatch,
+  upsertUser,
+  usernamesForSubs,
+} from './user-store.js';

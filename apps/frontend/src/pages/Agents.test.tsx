@@ -75,7 +75,11 @@ describe('Agents page', () => {
 
   it('home, mixed roles: groups, provenance, owner text, menu gating and Open', async () => {
     const owned = { ...toSummary(AGENT_OWNED), status: 'off' as const };
-    const shared = { ...toSummary(AGENT_SHARED), status: 'running' as const };
+    const shared = {
+      ...toSummary(AGENT_SHARED),
+      status: 'running' as const,
+      ownerName: 'dana',
+    };
     const other = {
       ...toSummary(AGENT_ADMIN_VIEW),
       name: 'ops-agent',
@@ -101,7 +105,9 @@ describe('Agents page', () => {
       `/agents/${owned.id}`,
     );
     expect(screen.getByText('Owner: you')).toBeInTheDocument();
-    expect(screen.getByText(`Owner: ${shared.ownerSub}`)).toBeInTheDocument();
+    // #135 — the shared card shows the owner's username, not the sub.
+    expect(screen.getByText('Owner: dana')).toBeInTheDocument();
+    expect(screen.queryByText(`Owner: ${shared.ownerSub}`)).not.toBeInTheDocument();
     expect(screen.getByText(`Owner: ${other.ownerSub}`)).toBeInTheDocument();
     expect(screen.getByText('Shared with you')).toBeInTheDocument();
 

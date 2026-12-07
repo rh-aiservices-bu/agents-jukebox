@@ -51,7 +51,7 @@ import {
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
-import { checkDbReady } from './db/index.js';
+import { checkDbReady, type UserDirectory } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
@@ -123,6 +123,9 @@ export interface CreateAppOptions {
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
     harnessStore?: HarnessStore;
+    /** #135 — users-table reader (lookup + display names). Optional like the
+     *  rest of the block; production always wires it (index.ts). */
+    users?: UserDirectory;
     // #368 r3 — the offering-skill confirmations for the start route's
     // `starting` verdict. Optional like the rest of the block: absent = an
     // agent with recorded skills never reports `running` after a start.
@@ -719,6 +722,7 @@ export async function registerRoutes(
       pendingNetworkRequestCounts,
       revocation,
       harnessStore,
+      users: options.agents.users,
       quotas,
       // #368 r3 — confirmation-only start status.
       ...(options.agents.skillInstalls === undefined

@@ -46,6 +46,7 @@ import { deriveCredentialHosts } from './credentials/store.js';
 import {
   bindAgentRuntimeStore,
   bindIdleStore,
+  bindUserDirectory,
   clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
@@ -172,6 +173,8 @@ async function run(): Promise<void> {
   });
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
+  // #135 — the users table: exact username lookup + batched display names.
+  const userDirectory = bindUserDirectory(db);
   // #90 — bound once, shared by the admin routes, the create-path guard and
   // the runtime's harness read (the #87 credentialStore pattern).
   const harnessStore = bindHarnessStore(db);
@@ -385,6 +388,8 @@ async function run(): Promise<void> {
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
       harnessStore,
+      // #135 — the exact username lookup and the batched display names.
+      users: userDirectory,
       // #94 — the DB quotas: the create cap, the running cap and the quota
       // routes (app.ts registers them from this same field).
       quotas: quotasStore,

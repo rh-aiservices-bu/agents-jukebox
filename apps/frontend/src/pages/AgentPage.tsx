@@ -580,7 +580,7 @@ export function AgentPage() {
               <Content component={ContentVariants.p}>{agent.description}</Content>
             )}
             <Content component={ContentVariants.small}>
-              Owner: {agent.ownerSub === user?.sub ? 'you' : agent.ownerSub}
+              Owner: {agent.ownerSub === user?.sub ? 'you' : (agent.ownerName ?? agent.ownerSub)}
             </Content>
           </div>
           <Flex gap={{ default: 'gapSm' }}>

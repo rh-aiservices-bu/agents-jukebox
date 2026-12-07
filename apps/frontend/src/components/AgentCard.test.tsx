@@ -151,3 +151,28 @@ describe('AgentCard home (#380)', () => {
     expect(card.className).toContain('pf-v6-c-card');
   });
 });
+
+describe('AgentCard owner names (#135)', () => {
+  it.each(['home', 'dense'] as const)('%s: ownerName renders instead of the sub', (variant) => {
+    const agent = { ...toSummary(AGENT_OWNED), ownerSub: 'user-2', ownerName: 'dana' };
+    renderCard(agent, variant);
+    expect(screen.getByText('Owner: dana')).toBeInTheDocument();
+    expect(screen.queryByText('Owner: user-2')).not.toBeInTheDocument();
+  });
+
+  it.each(['home', 'dense'] as const)(
+    '%s: an absent ownerName falls back to the sub; the caller still reads "you"',
+    (variant) => {
+      const agent = { ...toSummary(AGENT_OWNED), ownerSub: 'user-2' };
+      renderCard(agent, variant);
+      expect(screen.getByText('Owner: user-2')).toBeInTheDocument();
+    },
+  );
+
+  it('the caller own row reads "you" even with a name present', () => {
+    const agent = { ...toSummary(AGENT_OWNED), ownerName: 'alice' };
+    renderCard(agent, 'home');
+    expect(screen.getByText('Owner: you')).toBeInTheDocument();
+    expect(screen.queryByText('Owner: alice')).not.toBeInTheDocument();
+  });
+});

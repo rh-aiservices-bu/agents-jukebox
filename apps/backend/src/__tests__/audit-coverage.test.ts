@@ -33,6 +33,9 @@ const EXEMPT = new Set([
   ...APPS_TRANSPORT_ROUTES,
 ]);
 const ROUTE_EVENTS: Record<string, AuditEvent> = {
+  // #135 — `GET /api/agents/:id/user-lookup` is a READ (exact-match lookup,
+  // no listing, no committed state): it stays outside this UNSAFE-only
+  // contract, so it has no event and no exemption row.
   'POST /api/admin/harnesses': AUDIT_EVENTS.harnessCreate,
   'PUT /api/admin/harnesses/:key': AUDIT_EVENTS.harnessUpdate,
   'DELETE /api/admin/harnesses/:key': AUDIT_EVENTS.harnessDelete,

@@ -1448,3 +1448,29 @@ describe('AgentPage tab deep links (#380)', () => {
     );
   });
 });
+
+describe('AgentPage owner name (#135)', () => {
+  it('the header shows the owner username when the agent carries one', async () => {
+    const shared = { ...AGENT_SHARED, ownerName: 'dana' };
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${shared.id}`]: { status: 200, body: shared },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${shared.id}` });
+    expect(await screen.findByRole('heading', { name: 'team-bot', level: 2 })).toBeInTheDocument();
+    expect(screen.getByText('Owner: dana')).toBeInTheDocument();
+    expect(screen.queryByText(`Owner: ${shared.ownerSub}`)).not.toBeInTheDocument();
+  });
+
+  it('an absent ownerName falls back to the sub', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_SHARED.id}` });
+    expect(await screen.findByRole('heading', { name: 'team-bot', level: 2 })).toBeInTheDocument();
+    expect(screen.getByText(`Owner: ${AGENT_SHARED.ownerSub}`)).toBeInTheDocument();
+  });
+});

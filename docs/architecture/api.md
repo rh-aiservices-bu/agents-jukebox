@@ -133,8 +133,12 @@ role are unreachable.
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
-`DELETE /api/agents/:id/credentials/:credId` and
-`DELETE /api/agents/:id/sessions/:sid` (#362). The session DELETE is
+`DELETE /api/agents/:id/credentials/:credId`,
+`DELETE /api/agents/:id/sessions/:sid` (#362) and
+`GET /api/agents/:id/user-lookup` (#135). The username lookup is a read,
+but it is scoped like a management action: it exists only for the sharing
+form, a shared principal gets `403 agent_owner_required` and a stranger
+the usual `404 agent_not_found`; a non-owner administrator is allowed. The session DELETE is
 owner-only: a shared principal gets `403 agent_owner_required` and a
 non-owner administrator `403 admin_metadata_only` (D1); an administrator
 who owns the agent is the owner. Shared principals may
@@ -180,6 +184,12 @@ Who: any session. Returns the agents the caller may see as the
 `error` (e.g. `session_channel_unavailable`, the session-host supervision
 bound). A fixed lowercase code only — a stored value that is not one is
 dropped (`null`), so no content ever rides the wire.
+`ownerName?` (#135) is the owner's `users.username` — the Keycloak
+`preferred_username` snapshot at their last login — resolved in ONE batch
+for the listed agents' owner subs (subs the caller already reads). It is
+absent when the owner has no `users` row (never signed in) or the names
+read failed, and the UI falls back to `ownerSub`. Never an email, and no
+name is resolved for a sub that is not in the response.
 An admin sees every agent (`listAllAgents`), role `owner` on their own
 agents and `admin` on the rest; anyone else sees their own and
 shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
@@ -484,14 +494,46 @@ list). The
 (every principal's `sub` or full group path and `grantedBy`) to every
 role that can read it, owner and admin and shared alike — a shared
 principal sees who else the agent is shared with, not just their own
-grant. Accepted for now (collaborators already share the volume,
-credentials and live session; subs and group paths are opaque or
-already Keycloak-visible); a future consumer that resolves subs to
-display names should only resolve subs already present in a share
-list the caller can read, so this does not turn into a lookup of
-arbitrary users by UUID.
+grant. #135 adds display names under the same rule: `ownerName?` and
+`shares[].principalName?` are resolved from `users.username` in ONE batch
+for the subs already present in this response (the owner and the USER
+share principals) — never a per-UUID endpoint, never a sub outside the
+response, never `grantedBy`, never an email. A group share keeps its full
+Keycloak path as the only display form (`principalName` is never set for
+a group); a user with no `users` row has no `principalName` and the UI
+falls back to the sub. A failed names read omits every name and keeps the
+200. The same decoration rides the `PUT /api/agents/:id/shares` 200
+response (the sharing tab replaces its state from it).
 
 Errors: 401; 404 `agent_not_found`; 500.
+
+### `GET /api/agents/:id/user-lookup` (#135)
+
+Who: owner or admin (`loadAgentForUser(req, id, { requireOwner: true })`).
+Shared principals get `403 agent_owner_required`, strangers the same
+`404 agent_not_found` as a missing agent, unauthenticated requests 401 —
+all decided BEFORE the query is read.
+
+Query: `?username=<value>` — one string, trimmed, bounded to 1–255
+characters after the trim, no control characters. Missing, repeated or
+non-string is `400 invalid_username`. The match is EXACT and
+case-sensitive against `users.username` (the Keycloak
+`preferred_username` snapshot; `WHERE username = $1 LIMIT 2`). There is
+deliberately **no listing, no prefix or substring search, no wildcard, no
+email or groups in the body, and no per-UUID name endpoint** — this is a
+principal resolution for the sharing form, not a user directory.
+
+Success: 200 `{ sub, username }` — the stored (canonical) username is
+echoed so the UI can show what matched. Every answer carries
+`cache-control: no-store`.
+
+Errors: `400 invalid_username`; `404 user_not_found` for BOTH zero rows
+and more than one row (byte-identical body: the never-signed-in case is
+the 0-row case, and the two causes stay indistinguishable; the SPA's copy
+names both); `503 user_lookup_unavailable` when the users directory is
+not wired; `429 rate_limited` (10 requests / 60 s per caller sub, admins
+included); the agent matrix above; `500`. A read: it writes no audit line
+(the audit contract covers committed unsafe mutations only).
 
 ### `GET /api/agents/:id/effective-policy` (#86)
 
