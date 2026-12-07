@@ -37,11 +37,23 @@ export const RECONCILE_IDLE_INTERVAL_MS = 30_000;
  *  that acked and then died from pinning the agent running forever. */
 export const IDLE_PROMPT_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
+/** #374 fix r2 — the visible-warning grace: a stop whose deadline was never
+ *  published (or was published further out than this, e.g. a period
+ *  shortened while the agent was idle) first republishes `idle_stop_at` at
+ *  now + this and defers. Two sweeps keep the warning visible for at least
+ *  one full poll of the UI before the stop commits. */
+export const IDLE_WARNING_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
+
 export interface IdleEvidence {
   sessionState: string | null;
   reportedState: string | null;
   manifestState: string | null;
   lastActivityAt: Date | null;
+  /** #374 fix r2 — the last observed -> running transition; the chat
+   *  baseline when the session tier is empty/cleared. */
+  runningSince: Date | null;
+  /** #374 fix r2 — any session of the agent has an in-progress turn. */
+  hasActiveTurn: boolean;
   terminalAttached: boolean;
   pendingPermission: boolean;
   undeliveredPrompt: boolean;
@@ -59,22 +71,75 @@ export function effectiveIdleMinutes(adminMinutes: number, offeringMinutes: numb
   return Math.min(adminMinutes, offeringMinutes);
 }
 
+/** #374 fix r2 — the provisioned interface declaration refines the catalog
+ *  class: an offering that declares only `web` on a terminal-capable harness
+ *  is web-only and exempt. A catalogue-only agent (no declaration) keeps its
+ *  catalog class; an agent provisioned for terminal-only/chat-only use gets
+ *  that interface's period. `chat` additionally requires the catalog/channel
+ *  support the runtime classifier already gated (a non-chat class never
+ *  becomes chat here). */
+export function refinedIdleClass(
+  catalogClass: AgentIdleClass,
+  provisionedInterfaces: readonly string[] | null,
+): AgentIdleClass {
+  if (catalogClass === 'web' || provisionedInterfaces === null) {
+    return catalogClass;
+  }
+  if (catalogClass === 'chat' && provisionedInterfaces.includes('chat')) {
+    return 'chat';
+  }
+  return provisionedInterfaces.includes('terminal') ? 'terminal' : 'web';
+}
+
 /** The idle-since stamp, or undefined when any condition is not idle (D4).
  *  `last_activity_at` is the shared state-word-change stamp — a lower bound
- *  on the true idle age (the rule may stop late, never early). */
+ *  on the true idle age (the rule may stop late, never early).
+ *
+ *  #374 fix r2:
+ *  - any session's in-progress turn blocks every class (the single
+ *    `session_state` word is only the last session to report);
+ *  - an activity stamp older than the current run's `running_since` belongs
+ *    to a previous run: the clock restarts at the observed -> running
+ *    transition (a wake/restart never inherits a stale idle age);
+ *  - chat with a cleared session tier (channel down, or never prompted) is
+ *    idle from the run's start — a fresh agent must warn and sleep without
+ *    an explicit `idle` word. */
 export function idleSinceOf(className: AgentIdleClass, evidence: IdleEvidence): Date | undefined {
   if (className === 'web') {
     return undefined;
   }
-  if (evidence.terminalAttached || evidence.pendingPermission || evidence.undeliveredPrompt) {
+  if (
+    evidence.hasActiveTurn ||
+    evidence.terminalAttached ||
+    evidence.pendingPermission ||
+    evidence.undeliveredPrompt
+  ) {
     return undefined;
   }
-  const stampFor = (state: string | null): Date | undefined =>
-    state === 'idle' && evidence.lastActivityAt !== null ? evidence.lastActivityAt : undefined;
+  const latest = (a: Date | null, b: Date | null): Date | null => {
+    if (a === null) {
+      return b;
+    }
+    if (b === null) {
+      return a;
+    }
+    return a.getTime() >= b.getTime() ? a : b;
+  };
+  const stampFor = (state: string | null): Date | undefined => {
+    if (state !== 'idle' || evidence.lastActivityAt === null) {
+      return undefined;
+    }
+    // A stamp from before this run's start is not evidence of idle time in
+    // this run; the start is the latest lower bound.
+    return latest(evidence.lastActivityAt, evidence.runningSince) ?? undefined;
+  };
   if (className === 'chat') {
-    // Chat: the session tier only. A cleared tier (channel down) is not
-    // evidence — no stop.
-    return stampFor(evidence.sessionState);
+    if (evidence.sessionState !== null) {
+      return stampFor(evidence.sessionState);
+    }
+    // No live session tier: idle from the run's start (never-used agent) or
+    // from the last activity stamp, whichever is later.
+    return latest(evidence.runningSince, evidence.lastActivityAt) ?? undefined;
   }
   // Terminal: a non-null session tier still wins (a stray host's live tier
   // must block); otherwise the M12 tiers with the resolver's precedence
@@ -233,7 +298,12 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
     terminalMinutes: number,
   ): Promise<keyof IdleSweepResult | undefined> {
     const now = deps.now?.() ?? new Date();
-    const className = await classOf(candidate.harness);
+    // The catalog read is cached per harness; the agent's provisioned
+    // declaration (fix r2) refines it per candidate without another read.
+    const className = refinedIdleClass(
+      await classOf(candidate.harness),
+      candidate.provisionedInterfaces,
+    );
     const periodMinutes = effectiveIdleMinutes(
       className === 'chat' ? chatMinutes : terminalMinutes,
       candidate.offeringIdleStopMinutes,
@@ -245,6 +315,8 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       reportedState: candidate.reportedState,
       manifestState: candidate.manifestState,
       lastActivityAt: candidate.lastActivityAt,
+      runningSince: candidate.runningSince,
+      hasActiveTurn: candidate.hasActiveTurn,
       terminalAttached: attached,
       pendingPermission: candidate.hasPendingPermission,
       undeliveredPrompt: candidate.hasUndeliveredPrompt,
@@ -270,10 +342,27 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       return pre.idleStopAt !== null ? 'waiting' : 'cleared';
     }
 
+    // #374 fix r2 — never stop without a visible warning deadline. A null
+    // deadline (never published, or cleared by an intent) or one further out
+    // than the grace (a period shortened while the agent was idle) is
+    // republished at now + the grace and the stop deferred; a deadline still
+    // in the future within that window is waited out. Only an arrived
+    // deadline — the warning was published, visible and its time came — may
+    // stop.
+    const published = candidate.idleStopAt;
+    const warnBy = new Date(now.getTime() + IDLE_WARNING_GRACE_MS);
+    if (published === null || published.getTime() > warnBy.getTime()) {
+      await deps.store.setDeadline(candidate.agentId, warnBy);
+      return 'waiting';
+    }
+    if (published.getTime() > now.getTime()) {
+      return 'waiting';
+    }
+
     // The deadline is due: read the agent-side hold — the sweep's ONE
     // gateway call, once per agent per hold. A read failure defers (fails
-    // closed for the stop): the warning deadline is mirrored and the next
-    // sweep retries.
+    // closed for the stop): the visible deadline stays and the next sweep
+    // retries.
     let holdUntil: Date | null = null;
     const cached = holdCache.get(candidate.agentId);
     if (cached !== undefined) {
@@ -291,7 +380,7 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
         deps.log.warn(`reconciler: idle hold read failed (${codeOf(err) ?? 'unexpected_error'})`, {
           agentId: candidate.agentId,
         });
-        await deps.store.setDeadline(candidate.agentId, pre.idleStopAt);
+        await deps.store.setDeadline(candidate.agentId, published);
         return 'failed';
       }
       if (holdUntil !== null) {
@@ -320,6 +409,10 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       // hold exec. The store re-checks both under the agents row lock;
       // either one aborts the write and the next sweep re-decides.
       promptGraceSince: new Date(now.getTime() - IDLE_PROMPT_GRACE_MS),
+      // #374 fix r2 — the warning the stop acts on, and (in the store) the
+      // per-session active turn / running_since evidence re-checked under
+      // the same lock.
+      warnUntil: published,
       attached: () => deps.attachments.count(candidate.agentId) > 0,
     });
     if (stopped === undefined) {
@@ -327,8 +420,8 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
     }
     if (!stopped.committed) {
       // The evidence moved under the lock: nothing written, no audit line;
-      // the next sweep re-decides. Mirror the deadline for the UI.
-      await deps.store.setDeadline(candidate.agentId, pre.idleStopAt);
+      // the next sweep re-decides. Keep the arrived deadline for the UI.
+      await deps.store.setDeadline(candidate.agentId, published);
       return undefined;
     }
     holdCache.delete(candidate.agentId);

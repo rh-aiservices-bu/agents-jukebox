@@ -910,6 +910,63 @@ describeWithDatabase('reconciler (integration, #372)', () => {
     }
   });
 
+  it('#374 fix r2: running_since records the observed -> running transition and clears on leave', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      const actor = { type: 'user' as const, sub: 'alice' };
+      await runtimeStore.setDesiredState(agentId, 'running', actor);
+      // The create records `starting` before the sandbox reports running.
+      await runtimeStore.setComposition(agentId, { chatComposed: true, channelState: null });
+      expect((await row(pool, agentId))?.running_since).toBeNull();
+
+      const claimAndFinish = async (holder: string, observedState: 'running' | 'stopping') => {
+        await pool.query(
+          `UPDATE agent_runtime SET next_attempt_at = now() - interval '1 second'
+            WHERE agent_id = $1`,
+          [agentId],
+        );
+        const claim = (await claimDueAgents(pool, { holder }))[0] as ClaimedRuntime;
+        expect(
+          await finishClaim(
+            pool,
+            agentId,
+            holder,
+            {
+              desiredState: claim.desiredState,
+              generation: claim.generation,
+              attempts: claim.attempts,
+              intentVersion: claim.intentVersion,
+            },
+            {
+              observedState,
+              attempts: 'reset',
+              lastError: null,
+              nextAttemptAt: new Date(Date.now() + 5_000),
+              channelState: undefined,
+            },
+          ),
+        ).toBe(true);
+      };
+
+      await claimAndFinish('run-1', 'running');
+      const running = (await row(pool, agentId))?.running_since;
+      expect(running).toBeInstanceOf(Date);
+
+      // A repeated running outcome keeps the run's start.
+      await claimAndFinish('run-2', 'running');
+      expect((await row(pool, agentId))?.running_since).toEqual(running);
+
+      // Leaving running clears it: the next start gets a fresh clock.
+      await claimAndFinish('run-3', 'stopping');
+      expect((await row(pool, agentId))?.running_since).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('#373: the composition markers bracket an accepted create (fail-closed, atomic status)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;

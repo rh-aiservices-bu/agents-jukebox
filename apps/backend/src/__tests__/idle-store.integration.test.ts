@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  type AgentOfferingRelease,
   DEFAULT_IDLE_STOP_MINUTES,
   DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
   DEFAULT_MAX_KEEP_RUNNING_MINUTES,
@@ -40,7 +41,11 @@ async function setup(): Promise<{ s: TestSchema; pool: Pool }> {
   return { s, pool };
 }
 
-async function makeAgent(pool: Pool, label: string): Promise<string> {
+async function makeAgent(
+  pool: Pool,
+  label: string,
+  offering?: AgentOfferingRelease,
+): Promise<string> {
   const id = randomUUID();
   await createAgent(pool, {
     id,
@@ -51,8 +56,34 @@ async function makeAgent(pool: Pool, label: string): Promise<string> {
     storageMode: 'private',
     volumeName: `agent-${id}`,
     sharedVolumeName: null,
+    ...(offering === undefined ? {} : { offering }),
   });
   return id;
+}
+
+/** #374 fix r2 — a recorded release declaring the given interfaces. */
+function offeringWith(supported: AgentOfferingRelease['runtime']['interface']['supported']) {
+  const release: AgentOfferingRelease = {
+    id: 'idle-offering',
+    version: '1.0.0',
+    source: { source: 'unverified', sha256: 'a'.repeat(64) },
+    image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+    imageDigest: `sha256:${'b'.repeat(64)}`,
+    runtime: {
+      cpu: '1',
+      memory: '2Gi',
+      volumeSize: '5Gi',
+      interface: { primary: 'web', supported },
+    },
+    policyBaseline: {
+      version: 1,
+      filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+      landlock: { compatibility: 'hard_requirement' },
+      networkPolicies: {},
+    },
+    skillRevisions: [],
+  };
+  return release;
 }
 
 async function arrange(
@@ -65,6 +96,7 @@ async function arrange(
     attempts?: number;
     keepRunningUntil?: Date | null;
     offering?: number | null;
+    runningSince?: Date | null;
     status?: { sessionState?: string | null; reportedState?: string | null } | null;
   } = {},
 ): Promise<void> {
@@ -80,13 +112,15 @@ async function arrange(
   );
   await pool.query(
     `INSERT INTO agent_runtime
-       (agent_id, observed_state, applied_generation, attempts, next_attempt_at, updated_at)
-     VALUES ($1, $2, $3, $4, now(), now())
+       (agent_id, observed_state, applied_generation, attempts, next_attempt_at, updated_at,
+        running_since)
+     VALUES ($1, $2, $3, $4, now(), now(), $5)
      ON CONFLICT (agent_id) DO UPDATE
        SET observed_state = EXCLUDED.observed_state,
            applied_generation = EXCLUDED.applied_generation,
-           attempts = EXCLUDED.attempts`,
-    [id, observed, applied, attempts],
+           attempts = EXCLUDED.attempts,
+           running_since = EXCLUDED.running_since`,
+    [id, observed, applied, attempts, opts.runningSince ?? null],
   );
   if (opts.status !== null) {
     await pool.query(
@@ -109,6 +143,7 @@ describeWithDatabase('idle store (integration, #374)', () => {
       const pool = s.createPool();
       const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(first.applied).toContain('029-idle-stop.sql');
+      expect(first.applied).toContain('031-idle-baseline.sql');
 
       const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(second.applied).toEqual([]);
@@ -152,10 +187,12 @@ describeWithDatabase('idle store (integration, #374)', () => {
   it('listIdleCandidates filters to running/current/not-errored rows with the evidence', async () => {
     const { s, pool } = await setup();
     try {
-      const current = await makeAgent(pool, 'current');
+      // fix r2 — the provisioned web+terminal declaration and the run start.
+      const current = await makeAgent(pool, 'current', offeringWith(['web', 'terminal']));
       await arrange(pool, current, {
         keepRunningUntil: new Date(Date.now() + 600_000),
         offering: 15,
+        runningSince: IDLE_SINCE,
         status: { sessionState: 'working', reportedState: 'idle' },
       });
       const stopped = await makeAgent(pool, 'stopped');
@@ -204,8 +241,29 @@ describeWithDatabase('idle store (integration, #374)', () => {
       expect(row?.sessionState).toBe('working');
       expect(row?.reportedState).toBe('idle');
       expect(row?.lastActivityAt).toEqual(IDLE_SINCE);
+      expect(row?.runningSince).toEqual(IDLE_SINCE);
+      expect(row?.provisionedInterfaces).toEqual(['web', 'terminal']);
+      expect(row?.hasActiveTurn).toBe(false);
       expect(row?.hasPendingPermission).toBe(true);
       expect(row?.hasUndeliveredPrompt).toBe(true);
+
+      // fix r2 — the per-session turn evidence: a turn started in this run
+      // blocks, its end clears, and a turn_started older than the run start
+      // (a previous run whose host died mid-turn) is ignored.
+      const lifecycle = async (seq: number, state: string, createdAt: string): Promise<void> => {
+        await pool.query(
+          `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
+           VALUES ($1, $2, $3, 'lifecycle', $4::jsonb, $5::timestamptz)`,
+          [sessionId, seq, `h${seq}`, JSON.stringify({ state }), createdAt],
+        );
+        await pool.query('UPDATE sessions SET next_seq = $2 WHERE id = $1', [sessionId, seq + 1]);
+      };
+      await lifecycle(1, 'turn_started', new Date().toISOString());
+      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(true);
+      await lifecycle(2, 'turn_ended', new Date().toISOString());
+      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
+      await lifecycle(3, 'turn_started', new Date(IDLE_SINCE.getTime() - 3_600_000).toISOString());
+      expect((await store.listIdleCandidates(8))[0]?.hasActiveTurn).toBe(false);
     } finally {
       await s.drop();
     }

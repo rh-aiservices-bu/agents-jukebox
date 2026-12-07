@@ -154,10 +154,17 @@ an intent reset, a dropped channel) gets its grace first, and a row without
 a recorded chat composition never execs) and never starts or stops a
 sandbox for it. Its third path is the idle stop (#374): every 30 s it sweeps
 running agents and writes the stopped intent as a system actor once the
-class period has elapsed with no terminal socket (re-checked under the row
-lock), pending permission, queued or freshly delivered prompt, keep-running
-switch or `aj-hold` hold; the sandbox stops, the agent volume and session
-history stay, and the next message wakes the agent (#375).
+class period has elapsed with no in-progress turn in any session, no terminal
+socket (re-checked under the row lock), pending permission, queued or freshly
+delivered prompt, keep-running switch or `aj-hold` hold. The chat clock is
+the session tier's idle word, or — before any session activity — the observed
+→ running transition, so a never-prompted agent still sleeps; an offering's
+provisioned interfaces refine the catalog class (a web-only provisioning on a
+terminal-capable harness is exempt). The visible `idle_stop_at` warning is
+always published and allowed to arrive before the stop commits (a period
+shortened while idle therefore grants one grace window first). The sandbox
+stops, the agent volume and session history stay, and the next message wakes
+the agent (#375).
 
 When the OSC tier is stale or absent, the collector falls back to a
 screen-manifest capture (one `sh -c` exec: pane titles + the bottom 25

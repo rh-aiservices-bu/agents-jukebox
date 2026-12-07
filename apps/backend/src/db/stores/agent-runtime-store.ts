@@ -80,7 +80,9 @@ export interface LifecycleState {
 /** #374 — the guarded system stop's volatile re-check (D7). */
 export interface IdleStopGuard {
   /** The sweep's idle-since stamp: `agent_status.last_activity_at` must
-   *  still be at or before it, i.e. no state-word change since the read. */
+   *  still be at or before it, i.e. no state-word change since the read,
+   *  and the observed -> running transition must not be newer (a restart
+   *  resets the clock). */
   idleSince: Date;
   /** #374 fix r1 — the delivered-prompt grace: a prompt the host ACKED
    *  (`session_outbox.delivered_at`) after this instant blocks the stop.
@@ -88,6 +90,10 @@ export interface IdleStopGuard {
    *  status event, so without the grace the guard sees no queued prompt and
    *  a quiet stamp and stops a just-delivered turn. */
   promptGraceSince: Date;
+  /** #374 fix r2 — the warning deadline the sweep acted on. A concurrent
+   *  intent (wake/start/stop) clears `idle_stop_at`, so a changed value
+   *  means the visible warning is gone: write nothing. */
+  warnUntil: Date;
   /** #374 fix r1 — the sweep's in-process terminal evidence, re-read here
    *  under the lock: the sweep's snapshot predates the hold exec (up to 5 s)
    *  and a socket attached in that window must abort the stop. Synchronous
@@ -314,6 +320,9 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               recent_prompt: boolean;
               has_permission: boolean;
               quiet: boolean;
+              running_since_current: boolean;
+              deadline_current: boolean;
+              has_active_turn: boolean;
             }>(
               `SELECT a.generation, a.desired_state,
                       (a.keep_running_until IS NOT NULL AND a.keep_running_until > now())
@@ -331,13 +340,45 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       EXISTS (SELECT 1 FROM session_permission_requests p
                                WHERE p.agent_id = a.id AND p.state = 'requested')
                         AS has_permission,
-                      EXISTS (SELECT 1 FROM agent_status s
-                               WHERE s.agent_id = a.id AND s.last_activity_at <= $2::timestamptz)
-                        AS quiet
+                      -- fix r2: no state-word change after the sweep's stamp.
+                      -- An absent row is quiet; the old EXISTS form required
+                      -- a row at exactly the stamp and aborted a never-used
+                      -- agent with no presence row.
+                      NOT EXISTS (SELECT 1 FROM agent_status s
+                                   WHERE s.agent_id = a.id AND s.last_activity_at > $2::timestamptz)
+                        AS quiet,
+                      -- fix r2: a restart after the sweep read resets the clock.
+                      (ar.running_since IS NULL OR ar.running_since <= $2::timestamptz)
+                        AS running_since_current,
+                      -- fix r2: the visible warning must still be the one the
+                      -- sweep acted on (any intent clears it).
+                      (ar.idle_stop_at IS NOT DISTINCT FROM $4::timestamptz)
+                        AS deadline_current,
+                      -- fix r2: any session's in-progress turn in THIS run.
+                      -- The single agent_status.session_state is overwritten
+                      -- by whichever session reported last, so a turn running
+                      -- in another session would otherwise look idle. The
+                      -- running_since scope ignores a turn_started left by a
+                      -- previous run whose host died mid-turn (session events
+                      -- persist across stops).
+                      EXISTS (
+                        SELECT 1 FROM sessions se
+                        JOIN LATERAL (
+                          SELECT e.payload->>'state' AS state, e.created_at
+                            FROM session_events e
+                           WHERE e.session_id = se.id AND e.type = 'lifecycle'
+                           ORDER BY e.seq DESC
+                           LIMIT 1
+                        ) last_turn ON true
+                        WHERE se.agent_id = a.id
+                          AND last_turn.state = 'turn_started'
+                          AND (ar.running_since IS NULL OR last_turn.created_at >= ar.running_since)
+                      ) AS has_active_turn
                  FROM agents a
+                 LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
                 WHERE a.id = $1
                   FOR UPDATE OF a`,
-              [agentId, guard.idleSince, guard.promptGraceSince],
+              [agentId, guard.idleSince, guard.promptGraceSince, guard.warnUntil],
             );
             const row = checked.rows[0];
             if (row === undefined) {
@@ -353,7 +394,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               row.has_prompt ||
               row.recent_prompt ||
               row.has_permission ||
+              row.has_active_turn ||
               !row.quiet ||
+              !row.running_since_current ||
+              !row.deadline_current ||
               guard.attached()
             ) {
               await client.query('ROLLBACK');
@@ -688,6 +732,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             SET chat_composed = $2,
                 channel_state = $3,
                 observed_state = 'starting',
+                -- #374 fix r2 — the run's clock starts only at the observed
+                -- running transition (finishClaim); a create/recreate is not
+                -- a running run yet.
+                running_since = NULL,
                 updated_at = now()
           WHERE agent_id = $1`,
         [agentId, composition.chatComposed, composition.channelState],
@@ -794,8 +842,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
           const result = await client.query(
             `WITH ins AS (
                INSERT INTO agent_runtime
-                 (agent_id, observed_state, applied_generation, next_attempt_at, updated_at)
-               SELECT s.id, s.observed, a.generation, now(), now()
+                 (agent_id, observed_state, applied_generation, next_attempt_at, updated_at,
+                  running_since)
+               SELECT s.id, s.observed, a.generation, now(), now(),
+                      CASE WHEN s.observed = 'running' THEN now() ELSE NULL END
                  FROM unnest($1::uuid[], $2::text[]) AS s(id, observed)
                  JOIN agents a ON a.id = s.id
                 WHERE NOT EXISTS (SELECT 1 FROM agent_runtime ar WHERE ar.agent_id = s.id)
