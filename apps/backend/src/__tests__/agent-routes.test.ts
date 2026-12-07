@@ -10226,14 +10226,14 @@ describe('#113 appPath is server-owned', () => {
     expect(res.json().appPath).toBe(`/apps/${ctx.agentA.id}/`);
   });
 
-  it('the list route leaves appPath absent (deliberate: detail only)', async () => {
+  it('the list route carries appPath only for a web-primary agent (#380)', async () => {
     await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { agents: Array<Record<string, unknown>> };
     const agent = body.agents.find((entry) => entry.id === ctx.agentA.id);
     expect(agent).toBeDefined();
-    expect(agent).not.toHaveProperty('appPath');
+    expect(agent).toMatchObject({ primaryInterface: 'web', appPath: `/apps/${ctx.agentA.id}/` });
   });
 
   it.each([
@@ -10257,6 +10257,130 @@ describe('#113 appPath is server-owned', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).not.toHaveProperty('appPath');
+  });
+});
+
+// #380 — the Agents home card's `Open` target, computed by the list route
+// from the recorded offering primary or the harness catalog declaration; an
+// unknown/read failure omits the field and keeps the 200.
+describe('#380 list primaryInterface', () => {
+  async function listAgents(): Promise<Array<Record<string, unknown>>> {
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { agents: Array<Record<string, unknown>> };
+    return body.agents;
+  }
+
+  async function createOfferingAgent(primary: 'chat' | 'terminal' | 'web', webValid = true) {
+    const offering: AgentOfferingRelease = {
+      id: 'example-offering',
+      version: '1.0.0',
+      source: { source: 'unverified', sha256: 'a'.repeat(64) },
+      image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      skillRevisions: [],
+      runtime: {
+        cpu: '1',
+        memory: '2Gi',
+        volumeSize: '5Gi',
+        interface: {
+          primary,
+          supported: [primary],
+          ...(primary === 'web' && webValid
+            ? { web: { serviceName: 'app', port: 8080 } as const }
+            : {}),
+        },
+      },
+      policyBaseline: {
+        version: 1,
+        filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+        landlock: { compatibility: 'hard_requirement' },
+        networkPolicies: {},
+      },
+    };
+    return ctx.store.createAgent({
+      id: randomUUID(),
+      name: `offering-${randomUUID()}`,
+      description: 'recorded role',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering,
+    });
+  }
+
+  it('a chat-declared harness row yields primaryInterface chat', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['chat', 'terminal'],
+      sessionCommand: ['omp'],
+    });
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
+      primaryInterface: 'chat',
+    });
+  });
+
+  it('a web-declared harness row yields web and the proxy path', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
+      primaryInterface: 'web',
+      appPath: `/apps/${ctx.agentA.id}/`,
+    });
+  });
+
+  it('a manual agent with no declaration yields terminal', async () => {
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
+      primaryInterface: 'terminal',
+    });
+    expect(rows.find((row) => row.id === ctx.agentA.id)).not.toHaveProperty('appPath');
+  });
+
+  it("an offering agent's recorded primary is projected when the harness row agrees", async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['chat', 'terminal'],
+      sessionCommand: ['omp'],
+    });
+    const chatAgent = await createOfferingAgent('chat');
+    const terminalAgent = await createOfferingAgent('terminal');
+    const webAgent = await createOfferingAgent('web');
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === chatAgent.id)).toMatchObject({ primaryInterface: 'chat' });
+    expect(rows.find((row) => row.id === terminalAgent.id)).toMatchObject({
+      primaryInterface: 'terminal',
+    });
+    expect(rows.find((row) => row.id === webAgent.id)).toMatchObject({
+      primaryInterface: 'web',
+      appPath: `/apps/${webAgent.id}/`,
+    });
+  });
+
+  it('a recorded chat primary whose harness row does not declare chat degrades to terminal', async () => {
+    const chatAgent = await createOfferingAgent('chat');
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === chatAgent.id)).toMatchObject({
+      primaryInterface: 'terminal',
+    });
+  });
+
+  it('a recorded web primary whose pair does not validate degrades to terminal and omits appPath', async () => {
+    const webAgent = await createOfferingAgent('web', false);
+    const rows = await listAgents();
+    const listed = rows.find((row) => row.id === webAgent.id);
+    expect(listed).toMatchObject({ primaryInterface: 'terminal' });
+    expect(listed).not.toHaveProperty('appPath');
+  });
+
+  it('a failed harness read omits primaryInterface/appPath and keeps the 200', async () => {
+    vi.spyOn(ctx.harnessStore, 'getHarness').mockRejectedValueOnce(new Error('db down'));
+    const rows = await listAgents();
+    const listed = rows.find((row) => row.id === ctx.agentA.id);
+    expect(listed).toBeDefined();
+    expect(listed).not.toHaveProperty('primaryInterface');
+    expect(listed).not.toHaveProperty('appPath');
   });
 });
 

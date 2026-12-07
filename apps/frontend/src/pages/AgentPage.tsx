@@ -46,8 +46,8 @@ import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external
 import PencilAltIcon from '@patternfly/react-icons/dist/esm/icons/pencil-alt-icon';
 import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
-import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Chat } from '../chat/Chat';
 import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentKeepRunningSection } from '../components/AgentKeepRunningSection';
@@ -67,6 +67,7 @@ import {
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
 import { refresh, useAgents } from '../lib/agentStore';
+import { AGENT_TAB_QUERY_PARAM, type AgentTab, parseAgentTab } from '../lib/agentTabs';
 import { ApiError } from '../lib/api';
 import { markSeen } from '../lib/presenceSeen';
 import { Terminal } from '../term/Terminal';
@@ -171,9 +172,14 @@ export function AgentPage() {
   // #369 r4 — the setup status drives a visible "Complete setup" action; an
   // unavailable status never blocks the page.
   const [setupMissing, setSetupMissing] = useState(false);
-  const [activeTab, setActiveTab] = useState<
-    'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
-  >('terminal');
+  // #380 — the `?tab=` deep link (Share/Configure from a card menu). It is
+  // read per render through a ref so the per-id reset effect can seed the
+  // tab without selecting a tab ever refetching the page.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = parseAgentTab(searchParams.get(AGENT_TAB_QUERY_PARAM));
+  const requestedTabRef = useRef(requestedTab);
+  requestedTabRef.current = requestedTab;
+  const [activeTab, setActiveTab] = useState<AgentTab>('terminal');
   // #361 — Chat tab visibility and default: only a positive catalog
   // declaration shows it (the spec: an agent without chat behaves exactly as
   // before; the enabled list omits disabled rows, and unknown is not a
@@ -235,8 +241,9 @@ export function AgentPage() {
       settled = true;
       clearTimeout(fallback);
       // Same batch as the tab bar's first paint: a chat-capable agent opens
-      // on Chat, never on Terminal-then-flip.
-      if (declared) {
+      // on Chat, never on Terminal-then-flip — unless the URL asked for a
+      // specific tab (#380's `?tab=` deep link wins).
+      if (declared && requestedTabRef.current === undefined) {
         setActiveTab('chat');
       }
       setChatKnown(declared);
@@ -275,6 +282,20 @@ export function AgentPage() {
     }
   }, [chatKnown, tabTouched, activeTab]);
 
+  // #380 — a hand-crafted `?tab=sharing` for a caller who cannot manage the
+  // agent falls back to Terminal (the tab does not exist for them).
+  const canManageNow =
+    view.kind === 'ready' ? view.agent.role === 'owner' || view.agent.role === 'admin' : undefined;
+  useEffect(() => {
+    if (canManageNow !== false || activeTab !== 'sharing') {
+      return;
+    }
+    setActiveTab('terminal');
+    const next = new URLSearchParams(searchParams);
+    next.delete(AGENT_TAB_QUERY_PARAM);
+    setSearchParams(next, { replace: true });
+  }, [canManageNow, activeTab, searchParams, setSearchParams]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
     let cancelled = false;
@@ -283,9 +304,10 @@ export function AgentPage() {
     // the param changes); reset per-agent UI state here so a tab or modal
     // left open for one agent cannot leak into the next (quality review
     // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
-    // turns out to be `shared`, which has no Sharing tab.
-    setActiveTab('terminal');
-    setTabTouched(false);
+    // turns out to be `shared`, which has no Sharing tab. #380 — a `?tab=`
+    // deep link seeds the tab and counts as a deliberate choice.
+    setActiveTab(requestedTabRef.current ?? 'terminal');
+    setTabTouched(requestedTabRef.current !== undefined);
     setIsEditOpen(false);
     setIsDeleteOpen(false);
     // #205 — a pane title minted for the previous agent must not survive
@@ -592,8 +614,19 @@ export function AgentPage() {
           <Tabs
             activeKey={activeTab}
             onSelect={(_e, k) => {
+              const next = k as AgentTab;
               setTabTouched(true);
-              setActiveTab(k as 'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy');
+              setActiveTab(next);
+              // #380 — mirror the selection into `?tab=` with `replace`, so
+              // the back button is not flooded and the Chat tab's `?session=`
+              // survives (its writer copies the current params the same way).
+              const nextParams = new URLSearchParams(searchParams);
+              if (next === 'terminal') {
+                nextParams.delete(AGENT_TAB_QUERY_PARAM);
+              } else {
+                nextParams.set(AGENT_TAB_QUERY_PARAM, next);
+              }
+              setSearchParams(nextParams, { replace: true });
             }}
             aria-label="Agent sections"
             mountOnEnter

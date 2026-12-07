@@ -9,6 +9,9 @@ export type AuthRole = 'admin';
 export interface AuthInfoResponse {
   mode: AuthMode;
   oauthLoginUrl: string;
+  /** #380 — the Record Store address the SPA links "New agent" to.
+   *  Non-secret operator configuration; absent = off. */
+  recordStoreUrl?: string;
 }
 
 export interface CurrentUserResponse {

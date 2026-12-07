@@ -380,6 +380,13 @@ spec:
             {{- end }}
             - name: LOG_LEVEL
               value: {{ .Values.console.logLevel | quote }}
+            # #380 — the public Record Store address the Agents page links
+            # "New agent" to. Non-secret chart config; empty = no link. The
+            # backend validates the value at startup.
+            {{- if .Values.console.recordStoreUrl }}
+            - name: RECORD_STORE_URL
+              value: {{ .Values.console.recordStoreUrl | quote }}
+            {{- end }}
             # Database (issue #73): the target as a non-secret value, the
             # secret material as a mounted-Secret file PATH only (the
             # OPENSHELL_CLIENT_* / OIDC_CLIENT_SECRET_PATH pattern above).

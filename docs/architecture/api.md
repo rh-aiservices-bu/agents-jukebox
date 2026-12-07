@@ -7,6 +7,14 @@ Every route below requires the browser session cookie described in
 routes listed there and the delegated-bearer routes below. A denied request
 answers 401 `unauthenticated` before any handler runs.
 
+**Public configuration (#380).** `GET /api/auth/info` is one of the public
+routes and answers `{ mode: 'oauth', oauthLoginUrl: '/api/auth/login',
+recordStoreUrl? }`. `recordStoreUrl` is the operator's non-secret Record
+Store address (chart `console.recordStoreUrl`, env `RECORD_STORE_URL`);
+it is absent (no key) when unset, and the SPA links `New agent` to it only
+after re-checking it is an absolute `http(s)` URL. It carries no per-user
+state or credential.
+
 **Delegated bearer (#364, M25).** When the console is configured with both
 `AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` (chart
 `console.auth.delegatedAudience` / `.delegatedClients`), a trusted client

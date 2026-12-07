@@ -171,4 +171,49 @@ describe('loadAuthConfig', () => {
       expect(() => loadAuthConfig(env), JSON.stringify(overrides)).toThrow(/AUTH_DELEGATED/);
     }
   });
+
+  // #380 — the public Record Store address: non-secret navigation config.
+  it('RECORD_STORE_URL absent leaves recordStoreUrl undefined', async () => {
+    const config = loadAuthConfig(await baseEnv());
+    expect(config).not.toHaveProperty('recordStoreUrl');
+  });
+
+  it('loads and trims a trailing slash from RECORD_STORE_URL', async () => {
+    const config = loadAuthConfig(
+      await baseEnv({ RECORD_STORE_URL: '  https://record-store.example.com/store///  ' }),
+    );
+    expect(config.recordStoreUrl).toBe('https://record-store.example.com/store');
+  });
+
+  it('rejects a relative RECORD_STORE_URL', async () => {
+    const env = await baseEnv({ RECORD_STORE_URL: '/record-store' });
+    expect(() => loadAuthConfig(env)).toThrow(/RECORD_STORE_URL is not a valid URL/);
+  });
+
+  it('rejects javascript: and data: RECORD_STORE_URL', async () => {
+    for (const value of ['javascript:alert(1)', 'data:text/html,hi']) {
+      const env = await baseEnv({ RECORD_STORE_URL: value });
+      expect(() => loadAuthConfig(env), value).toThrow(/RECORD_STORE_URL/);
+    }
+  });
+
+  it('rejects plain http RECORD_STORE_URL unless the host is loopback', async () => {
+    const remote = await baseEnv({ RECORD_STORE_URL: 'http://record-store.example.com' });
+    expect(() => loadAuthConfig(remote)).toThrow(/must use https:/);
+    for (const value of ['http://localhost:8080', 'http://127.0.0.1:8080']) {
+      const local = await baseEnv({ RECORD_STORE_URL: value });
+      expect(loadAuthConfig(local).recordStoreUrl, value).toBe(value);
+    }
+  });
+
+  it('rejects userinfo/query/fragment in RECORD_STORE_URL', async () => {
+    for (const value of [
+      'https://user:pass@record-store.example.com',
+      'https://record-store.example.com?x=1',
+      'https://record-store.example.com#frag',
+    ]) {
+      const env = await baseEnv({ RECORD_STORE_URL: value });
+      expect(() => loadAuthConfig(env), value).toThrow(/RECORD_STORE_URL/);
+    }
+  });
 });

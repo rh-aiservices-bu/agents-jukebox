@@ -195,9 +195,16 @@ export function isFullGroupPath(value: string): boolean {
 // The default `limit` IS this cap; larger values clamp to it.
 export const AGENTS_LIST_MAX = 500;
 
+/** #380 — the surface `Open` leads to on the Agents home card. */
+export type AgentPrimaryInterface = 'chat' | 'terminal' | 'web';
+
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
+  /** #380 — the surface `Open` leads to, computed by the LIST route from the
+   *  recorded offering primary or the harness catalog declaration. Absent =
+   *  not computed/degraded; the SPA falls back to the agent page. */
+  primaryInterface?: AgentPrimaryInterface;
   // #373 — the durable failure code behind the projected `error` (the
   // `agent_runtime.last_error` word, e.g. `session_channel_unavailable`), so
   // the UI can show the actionable remedy instead of a bare "Error". A fixed
@@ -224,8 +231,9 @@ export interface AgentSummary extends Agent {
   // #113 — the console proxy path of the agent's exposed web UI
   // (`/apps/<id>/`). Optional: absent = not computed. The DETAIL route
   // sets it (`null` = this agent's harness declares no exposure); the
-  // list route and the lifecycle responses deliberately omit it — the rule
-  // lives server-side (`isExposureDeclared`), the SPA never derives it.
+  // LIST route sets it only when `primaryInterface === 'web'` (#380); the
+  // lifecycle responses still omit it — the rule lives server-side
+  // (`isExposureDeclared`), the SPA never derives it.
   appPath?: string | null;
 }
 

@@ -35,6 +35,31 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `SESSION_FILES_RATE_PER_MINUTE` (60) deployment settings bound a transfer
   with `413`/`429`, and every committed upload writes one `file.upload` audit
   line carrying sizes and counts only — never the file name.
+- feat(m27): the Agents home and the Record Store create action (#380, M27) —
+  the Agents page is now a home for people who are not developers: cards
+  grouped as *Mine* / *Shared with me* (admins also see *Other users'
+  agents*) show the offering's recorded name and role (harness and
+  description fallbacks for rows created before the labels), a
+  presence-first status (Working / Needs you / Done / Error / Idle, or the
+  pod phase when no live presence is fresh) and last activity, and their
+  primary *Open* leads to the agent's primary interface — the chat or
+  terminal page, or the server-computed proxied app path for a running
+  web-declared agent. A secondary actions menu offers Start/Stop, Share,
+  Configure (`?tab=` deep links; Sharing falls back to Terminal for a
+  caller who cannot manage the agent) and Delete. Administrators keep
+  today's dense card view as an *All agents* option and default to it (the
+  owner filter lives there; switching to Home clears it). When the new
+  non-secret `console.recordStoreUrl` (`RECORD_STORE_URL`, validated as an
+  absolute https URL — http on loopback only — with no credentials, query
+  or fragment, and served publicly by `GET /api/auth/info` only when set)
+  the header and empty state offer a primary *New agent* link to the Record
+  Store in a new tab, with *Create manually* and *Create from file* beside
+  it; unset, exactly today's manual create stays. The offering labels are
+  recorded at provisioning in migration `037`
+  (`offering_name`/`offering_role`, a pair CHECK that rejects half-filled
+  labels and labels without an offering; pre-037 rows legitimately carry
+  none and are never backfilled). The list route now carries
+  `primaryInterface` and, only for a web primary, the `appPath`.
 
 ## [0.8.1] — 2026-12-07
 

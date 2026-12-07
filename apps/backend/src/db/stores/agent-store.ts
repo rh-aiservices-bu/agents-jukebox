@@ -36,6 +36,10 @@ interface AgentRow {
   runtime_resources: AgentOfferingRuntime | null;
   policy_baseline: OfferingOpenShellPolicy | null;
   skill_revisions: OfferingSkillRevision[] | null;
+  // #380 — display labels recorded at provisioning; null together (a pre-037
+  // offering row) or set together (the pair CHECK).
+  offering_name: string | null;
+  offering_role: string | null;
   // #367 — the offering's connection declarations (setup status) and the
   // provisioning state surfaces (pending ceiling-refused openings, the last
   // auto-start failure code).
@@ -107,6 +111,9 @@ function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
     runtime: row.runtime_resources as AgentOfferingRuntime,
     policyBaseline: row.policy_baseline as OfferingOpenShellPolicy,
     ...(row.offering_connections != null ? { connections: row.offering_connections } : {}),
+    // #380 — a hand-edited half-row degrades per field; never throws.
+    ...(row.offering_name != null ? { name: row.offering_name } : {}),
+    ...(row.offering_role != null ? { role: row.offering_role } : {}),
   };
 }
 
@@ -262,8 +269,9 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
     result = await db.query<AgentRow>(
       `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name,
                            offering_id, offering_version, offering_source, image_pin, runtime_resources,
-                           policy_baseline, skill_revisions, offering_connections)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                           policy_baseline, skill_revisions, offering_connections,
+                           offering_name, offering_role)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
        RETURNING *`,
       [
         input.id,
@@ -282,6 +290,8 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
         offering === undefined ? null : JSON.stringify(offering.policyBaseline),
         offering === undefined ? null : JSON.stringify(offering.skillRevisions),
         offering?.connections === undefined ? null : JSON.stringify(offering.connections),
+        offering?.name ?? null,
+        offering?.role ?? null,
       ],
     );
   } catch (err) {

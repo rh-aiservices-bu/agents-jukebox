@@ -1991,6 +1991,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.delegatedAudience` | `AUTH_DELEGATED_AUDIENCE` (#364): the ONE audience a delegated bearer token must carry, e.g. `agents-jukebox-api`. Empty = the bearer path is off. Must be set together with `delegatedClients`: the chart fails the render on a lone key and the backend refuses to start |
 | `console.auth.delegatedClients` | `AUTH_DELEGATED_CLIENTS` (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf, e.g. `record-store-artie`. Empty = off; each approved client is a deliberate configuration change (`keycloak-configuration.md` § Delegated API clients) |
 | `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
+| `console.recordStoreUrl` | `RECORD_STORE_URL` (#380): the public Record Store address the Agents page links `New agent` to. Empty = off (manual creation only). Absolute `https` (`http` only on loopback), no credentials/query/fragment; the backend validates it and refuses to start on an invalid value (`values.schema.json` still accepts the string — the backend is the validator). Served publicly by `GET /api/auth/info`; never a secret |
 
 **Public vs confidential client.** Public is the default: no Secret,
 Keycloak *Client authentication* off, the backend sends `client_id` in

@@ -396,6 +396,14 @@ describe('#367 provisioning and setup', () => {
     const created = await ctx.store.getAgentWithShares(payload.agent.id);
     expect(created?.agent.offering?.image).toContain('@sha256:');
     expect(created?.agent.offering?.source).toMatchObject({ source: 'unverified' });
+    // #380 — the home card's recorded labels; the response projection stays
+    // identity-only (asserted above).
+    expect(created?.agent.offering).toMatchObject({
+      id: 'paul',
+      version: '1.3.1',
+      name: 'Paul',
+      role: 'Coding Assistant',
+    });
     expect(ctx.registry.agentSharedProviders.get(payload.agent.id)?.sort()).toEqual([
       'org-gitlab',
       'org-model-default',

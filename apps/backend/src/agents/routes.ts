@@ -14,6 +14,7 @@ import type {
   AgentDetail,
   AgentListResponse,
   AgentPresence,
+  AgentPrimaryInterface,
   AgentRole,
   AgentSetupResponse,
   AgentSharedProvidersResponse,
@@ -25,7 +26,12 @@ import type {
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
-import { agentExposure, isChatCatalogDeclared, wireErrorCode } from '@agents-jukebox/shared';
+import {
+  agentExposure,
+  isChatCatalogDeclared,
+  isExposureDeclared,
+  wireErrorCode,
+} from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import { appPath as appPathFor } from '../apps/prefix.js';
@@ -399,6 +405,39 @@ function toAgentDetail(
   return { ...toAgentSummary(agent, role, status, extras, errorCode), shares };
 }
 
+/** #380 — the surface the Agents home card's `Open` leads to. A recorded
+ *  offering's primary is the authority, but the card must promise only what
+ *  AgentPage will show: chat needs the harness row's session command, web
+ *  needs a structurally valid recorded pair. Otherwise `terminal` is honest.
+ *  A manual agent uses the catalog declaration (chat, else web, else
+ *  terminal); an unknown row omits the field (the SPA falls back to the
+ *  agent page). */
+function primaryInterfaceOf(
+  agent: Agent,
+  catalogRow: HarnessCatalogEntry | undefined,
+): AgentPrimaryInterface | undefined {
+  if (agent.offering !== undefined) {
+    const recorded = agent.offering.runtime.interface.primary;
+    if (recorded === 'chat') {
+      return catalogRow !== undefined && isChatCatalogDeclared(catalogRow) ? 'chat' : 'terminal';
+    }
+    if (recorded === 'web') {
+      return agentExposure(agent, catalogRow) !== undefined ? 'web' : 'terminal';
+    }
+    return recorded;
+  }
+  if (catalogRow === undefined) {
+    return undefined;
+  }
+  if (isChatCatalogDeclared(catalogRow)) {
+    return 'chat';
+  }
+  if (isExposureDeclared(catalogRow)) {
+    return 'web';
+  }
+  return 'terminal';
+}
+
 /** #372/#373/#374 — the durable projection, the idle-stop extras and the
  *  fixed failure code for one agent, from ONE row read; a failed read or a
  *  vanished row degrades to `error` with no extras and no code and logs a
@@ -677,6 +716,23 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         ? undefined
         : await pendingNetworkRequestCounts.countsFor(agents);
     const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
+    // #380 — one catalog read per DISTINCT harness of the listed agents (never
+    // per agent; ≤ catalog size). A failed read omits `primaryInterface`/
+    // `appPath` everywhere and keeps the 200 (the degraded-projection pattern
+    // above). `getHarness` returns a disabled row too: an existing agent stays
+    // openable, and there is deliberately no enabled check here.
+    let catalogByHarness: Map<string, HarnessCatalogEntry> | undefined;
+    const harnessKeys = [...new Set(agents.map((a) => a.harness))];
+    if (harnessStore !== undefined && harnessKeys.length > 0) {
+      try {
+        const rows = await Promise.all(harnessKeys.map((h) => harnessStore.getHarness(h)));
+        catalogByHarness = new Map(
+          rows.flatMap((row) => (row === undefined ? [] : [[row.key, row] as const])),
+        );
+      } catch (err) {
+        req.log.warn({ err }, 'agent list: harness read failed; omitting primaryInterface');
+      }
+    }
     // #201 — one presence read for all listed agents, in ONE try/catch:
     // a failed read omits the field everywhere and keeps the 200 (the
     // degraded-projection pattern above). `presencePollMs` absent OR 0
@@ -704,6 +760,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     return reply.code(200).send({
       agents: agents.map((agent) => {
         const status = statusOfAgent(agent);
+        const catalogRow = catalogByHarness?.get(agent.harness);
+        const primaryInterface = primaryInterfaceOf(agent, catalogRow);
+        const appPath =
+          primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined
+            ? appPathFor(agent.id)
+            : undefined;
         return {
           ...toAgentSummary(
             agent,
@@ -716,6 +778,8 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             // no state the code is null.
             wireErrorCode(states?.get(agent.id)?.lastError),
           ),
+          ...(primaryInterface !== undefined ? { primaryInterface } : {}),
+          ...(appPath !== undefined ? { appPath } : {}),
           ...(pendingCounts?.has(agent.id)
             ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
             : {}),

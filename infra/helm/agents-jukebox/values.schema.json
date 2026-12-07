@@ -286,6 +286,10 @@
               "description": "AUTH_DELEGATED_CLIENTS (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf (e.g. record-store-artie). Empty = off; must be set together with delegatedAudience."
             }
           }
+        },
+        "recordStoreUrl": {
+          "type": "string",
+          "description": "RECORD_STORE_URL (#380): the public Record Store address the Agents page links \"New agent\" to. Non-secret; empty = no link. Absolute https (http only on loopback), no credentials/query/fragment; the backend validates it at startup (the schema accepts any string so an invalid value is a backend error, not a chart-type error)."
         }
       }
     }

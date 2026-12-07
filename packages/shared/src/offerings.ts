@@ -304,6 +304,11 @@ export interface AgentOfferingRelease extends OfferingProvenance {
    *  request that supplied the document is gone. Optional: a row written
    *  before the column existed carries none (setup then reports ready). */
   connections?: OfferingConnection[];
+  /** #380 — the offering's display name and role, recorded at provisioning.
+   *  Optional: rows written before migration 037 carry neither; the SPA
+   *  falls back to the harness key (name) and the agent description (role). */
+  name?: string;
+  role?: string;
 }
 
 /** #367 — one setup entry still missing before the agent can start. Names,

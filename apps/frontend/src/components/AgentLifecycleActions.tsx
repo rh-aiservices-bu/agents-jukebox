@@ -25,8 +25,9 @@ export const NOT_RUNNING_TOOLTIP = 'Not running.';
 export const STOPPING_TOOLTIP = 'Stopping…';
 export const ACTION_IN_PROGRESS_TOOLTIP = 'An action is already in progress.';
 
-const START_ENABLED_STATUSES: readonly AgentStatus[] = ['off', 'error'];
-const STOP_ENABLED_STATUSES: readonly AgentStatus[] = ['starting', 'running', 'error'];
+/** #380 — exported for `AgentCardMenu`, which mirrors the same enablement. */
+export const START_ENABLED_STATUSES: readonly AgentStatus[] = ['off', 'error'];
+export const STOP_ENABLED_STATUSES: readonly AgentStatus[] = ['starting', 'running', 'error'];
 
 export interface AgentLifecycleActionsProps {
   agent: Pick<AgentSummary, 'id' | 'name' | 'status'>;

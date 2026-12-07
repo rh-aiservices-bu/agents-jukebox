@@ -9,6 +9,7 @@ import {
   AGENT_SHARED,
   authenticatedApi,
   ME_ADMIN,
+  makeOfferingAgent,
   makePresence,
   toSummary,
 } from '../test/fixtures';
@@ -25,6 +26,13 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+// #380 — the home card's Delete lives in the actions menu (the dense card
+// keeps its visible Delete button).
+function deleteFromMenu(name: string) {
+  fireEvent.click(screen.getByRole('button', { name: `Actions for ${name}` }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+}
 
 describe('Agents page', () => {
   it('loading: shows the spinner', async () => {
@@ -65,64 +73,71 @@ describe('Agents page', () => {
     expect(document.getElementById('create-from-offering-file')).not.toBeNull();
   });
 
-  it('populated, mixed roles: cards, owner text, shared badge, delete gating, lifecycle actions', async () => {
+  it('home, mixed roles: groups, provenance, owner text, menu gating and Open', async () => {
     const owned = { ...toSummary(AGENT_OWNED), status: 'off' as const };
     const shared = { ...toSummary(AGENT_SHARED), status: 'running' as const };
-    const admin = { ...toSummary(AGENT_ADMIN_VIEW), status: 'error' as const };
+    const other = {
+      ...toSummary(AGENT_ADMIN_VIEW),
+      name: 'ops-agent',
+      role: 'owner' as const,
+      status: 'error' as const,
+    };
     stubApi(
       authenticatedApi(undefined, {
         'GET /api/agents': {
           status: 200,
-          body: { agents: [owned, shared, admin], total: 3, truncated: false },
+          body: { agents: [owned, shared, other], total: 3, truncated: false },
         },
       }),
     );
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
+    // #380 — a non-admin sees Mine and Shared with me only.
+    expect(screen.getByRole('heading', { name: 'Mine' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Shared with me' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: "Other users' agents" })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'demo' })).toHaveAttribute(
       'href',
       `/agents/${owned.id}`,
     );
     expect(screen.getByText('Owner: you')).toBeInTheDocument();
     expect(screen.getByText(`Owner: ${shared.ownerSub}`)).toBeInTheDocument();
-    expect(screen.getByText(`Owner: ${admin.ownerSub}`)).toBeInTheDocument();
+    expect(screen.getByText(`Owner: ${other.ownerSub}`)).toBeInTheDocument();
     expect(screen.getByText('Shared with you')).toBeInTheDocument();
 
-    expect(screen.getByRole('button', { name: 'Delete demo' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete ops-agent' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Delete team-bot' })).not.toBeInTheDocument();
+    // Menu role gating: the shared card has Configure only.
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${shared.name}` }));
+    expect(screen.getByRole('menuitem', { name: 'Configure' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Share' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: 'Delete' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${shared.name}` }));
 
-    // #80: Start/Stop reflect each card's live status (demo=off,
-    // team-bot=running, ops-agent=error); Open stays disabled until 8.5.
-    expect(screen.getByRole('button', { name: 'Start demo' })).not.toHaveAttribute('aria-disabled');
-    expect(screen.getByRole('button', { name: 'Stop demo' })).toHaveAttribute(
+    // Start/Stop enablement follows each card's live status (demo=off,
+    // team-bot=running).
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for demo' }));
+    expect(screen.getByRole('menuitem', { name: 'Start' })).not.toHaveAttribute('aria-disabled');
+    expect(screen.getByRole('menuitem', { name: 'Stop' })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: 'Share' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for demo' }));
+
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${shared.name}` }));
+    expect(screen.getByRole('menuitem', { name: 'Start' })).toHaveAttribute(
       'aria-disabled',
       'true',
     );
-    expect(screen.getByRole('button', { name: 'Start team-bot' })).toHaveAttribute(
-      'aria-disabled',
-      'true',
+    expect(screen.getByRole('menuitem', { name: 'Stop' })).not.toHaveAttribute('aria-disabled');
+    fireEvent.click(screen.getByRole('button', { name: `Actions for ${shared.name}` }));
+
+    // Open leads to the agent page (no web primary in these fixtures).
+    expect(screen.getByRole('link', { name: `Open ${shared.name}` })).toHaveAttribute(
+      'href',
+      `/agents/${shared.id}`,
     );
-    expect(screen.getByRole('button', { name: 'Stop team-bot' })).not.toHaveAttribute(
-      'aria-disabled',
+    expect(screen.getByRole('link', { name: 'Open demo' })).toHaveAttribute(
+      'href',
+      `/agents/${owned.id}`,
     );
-    expect(screen.getByRole('button', { name: 'Start ops-agent' })).not.toHaveAttribute(
-      'aria-disabled',
-    );
-    expect(screen.getByRole('button', { name: 'Stop ops-agent' })).not.toHaveAttribute(
-      'aria-disabled',
-    );
-    // #81: Open is enabled only for the running card (team-bot); the
-    // off/error cards (demo, ops-agent) keep it aria-disabled.
-    expect(screen.getByRole('button', { name: 'Open terminal of team-bot' })).not.toHaveAttribute(
-      'aria-disabled',
-    );
-    for (const name of ['demo', 'ops-agent']) {
-      expect(screen.getByRole('button', { name: `Open terminal of ${name}` })).toHaveAttribute(
-        'aria-disabled',
-        'true',
-      );
-    }
   });
 
   // #183 — the truncation notice: rendered iff the envelope says truncated.
@@ -266,7 +281,7 @@ describe('Agents page', () => {
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
-    fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
+    deleteFromMenu('demo');
     fireEvent.click(screen.getByLabelText("Also delete the agent's data"));
     handlers[`DELETE /api/agents/${owned.id}?deleteData=true`] = { status: 204 };
     handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
@@ -290,7 +305,7 @@ describe('Agents page', () => {
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
-    fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
+    deleteFromMenu('demo');
     handlers[`DELETE /api/agents/${owned.id}?deleteData=false`] = { status: 204 };
     handlers['GET /api/agents'] = {
       status: 200,
@@ -314,7 +329,7 @@ describe('Agents page', () => {
     stubApi(handlers);
     renderWithProviders(<App />, { route: '/agents' });
     await screen.findByText('demo');
-    fireEvent.click(screen.getByRole('button', { name: 'Delete demo' }));
+    deleteFromMenu('demo');
     handlers[`DELETE /api/agents/${owned.id}?deleteData=false`] = { status: 204 };
     handlers['GET /api/agents'] = { status: 200, body: { agents: [], total: 0, truncated: false } };
     fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
@@ -345,11 +360,13 @@ describe('Agents page', () => {
 
   // #203 — card vocabulary: every presence state renders its label beside
   // the pod-phase label; absent/null render the neutral "—".
-  it('presence labels on cards: blocked shows Needs you, absent shows —', async () => {
+  it('presence labels on cards: blocked shows Needs you, absent presence shows the pod status', async () => {
     const blocked = { ...toSummary(AGENT_OWNED), presence: makePresence() };
     const none = { ...toSummary(AGENT_SHARED), presence: null };
     const working = {
       ...toSummary(AGENT_ADMIN_VIEW),
+      name: 'worker',
+      role: 'owner' as const,
       presence: makePresence({ state: 'working', kind: undefined, msg: undefined }),
     };
     stubApi(
@@ -364,7 +381,7 @@ describe('Agents page', () => {
     await screen.findByText('demo');
     expect(screen.getByText('Needs you')).toBeInTheDocument();
     expect(screen.getByText('Working')).toBeInTheDocument();
-    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Off')).toBeInTheDocument();
   });
   // #204 — the state age rides beside the presence chip: a working card
   // with a 4-minute-old stamp renders the muted `· 4m` span in its own
@@ -393,10 +410,10 @@ describe('Agents page', () => {
     await screen.findByText('age-worker');
     const workingCard = screen.getByText('age-worker').closest('.pf-v6-c-card') as HTMLElement;
     expect(within(workingCard).getByText('Working')).toBeInTheDocument();
-    expect(within(workingCard).getByText('4m')).toBeInTheDocument();
+    expect(within(workingCard).getByText('Last activity 4m ago')).toBeInTheDocument();
     const noneCard = screen.getByText('age-none').closest('.pf-v6-c-card') as HTMLElement;
     expect(within(noneCard).queryByText('4m')).toBeNull();
-    expect(within(noneCard).getByText('—')).toBeInTheDocument();
+    expect(within(noneCard).getByText('Off')).toBeInTheDocument();
   });
 
   // #204 — the pulse is a long-turn-only signal: two working cards, the
@@ -992,5 +1009,130 @@ describe('Agents page — sleeping (#374)', () => {
     await screen.findByText('demo');
     expect(screen.getByText('Sleeping')).toBeInTheDocument();
     expect(screen.queryByText('Off')).not.toBeInTheDocument();
+  });
+});
+
+// #380 — the Agents home, the admin dense-view option and the Record Store
+// header action.
+describe('Agents home (#380)', () => {
+  it("home shows a manual agent's harness and an offering agent's recorded name and role", async () => {
+    const offering = { ...toSummary(makeOfferingAgent()), primaryInterface: 'chat' as const };
+    const manual = { ...toSummary(AGENT_OWNED), name: 'plain', harness: 'ompbox' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [offering, manual], total: 2, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    const paulLink = await screen.findByRole('link', { name: 'Paul' });
+    const offeringCard = paulLink.closest('.pf-v6-c-card') as HTMLElement;
+    expect(within(offeringCard).getByText('Coding Assistant')).toBeInTheDocument();
+    expect(within(offeringCard).getByText(/From/)).toHaveTextContent('From Paul');
+    const manualCard = screen.getByText('plain').closest('.pf-v6-c-card') as HTMLElement;
+    expect(within(manualCard).getByText(/From/)).toHaveTextContent('From ompbox');
+  });
+
+  it('admin defaults to All agents (dense), toggles to Home and Home clears an applied owner filter', async () => {
+    const owned = toSummary(AGENT_OWNED);
+    const mock = stubApi(
+      authenticatedApi(ME_ADMIN, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [owned], total: 1, truncated: false },
+        },
+        'GET /api/agents?owner=someone': {
+          status: 200,
+          body: { agents: [owned], total: 1, truncated: false },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('demo');
+    // Dense (today's card) by default: visible lifecycle buttons, no groups.
+    expect(screen.getByRole('button', { name: 'Start demo' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Mine' })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Filter by owner sub'), {
+      target: { value: 'someone' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Filter' }));
+    await vi.waitFor(() =>
+      expect(mock).toHaveBeenCalledWith('/api/agents?owner=someone', expect.anything()),
+    );
+
+    const unfilteredReads = mock.mock.calls.filter((call) => call[0] === '/api/agents').length;
+    fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+    expect(await screen.findByRole('heading', { name: 'Mine' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Filter by owner sub')).not.toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(mock.mock.calls.filter((call) => call[0] === '/api/agents').length).toBeGreaterThan(
+        unfilteredReads,
+      ),
+    );
+    expect(await screen.findByRole('button', { name: 'Actions for demo' })).toBeInTheDocument();
+  });
+
+  it('a non-admin sees no view toggle', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('No agents yet');
+    expect(screen.queryByRole('button', { name: 'Home' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'All agents' })).not.toBeInTheDocument();
+  });
+
+  it('Record Store configured: New agent is an external anchor and manual creation stays', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/auth/info': {
+          status: 200,
+          body: {
+            mode: 'oauth',
+            oauthLoginUrl: '/api/auth/login',
+            recordStoreUrl: 'https://record-store.example.com/store',
+          },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('No agents yet');
+    const link = screen.getByRole('link', { name: 'New agent' });
+    expect(link).toHaveAttribute('href', 'https://record-store.example.com/store');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(screen.getByRole('button', { name: 'Create manually' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create from file' })).toBeInTheDocument();
+    expect(screen.getByText(/Get one from the Record Store/)).toBeInTheDocument();
+  });
+
+  it('Record Store unset: no New agent link and the manual Create agent stays', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('No agents yet');
+    expect(screen.queryByRole('link', { name: 'New agent' })).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Create agent' })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Create from file' })).toBeInTheDocument();
+    expect(screen.queryByText(/Get one from the Record Store/)).not.toBeInTheDocument();
+  });
+
+  it('a Record Store value that is not an absolute http(s) URL renders no link', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/auth/info': {
+          status: 200,
+          body: {
+            mode: 'oauth',
+            oauthLoginUrl: '/api/auth/login',
+            recordStoreUrl: 'javascript:alert(1)',
+          },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: '/agents' });
+    await screen.findByText('No agents yet');
+    expect(screen.queryByRole('link', { name: 'New agent' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create agent' })).toBeInTheDocument();
   });
 });

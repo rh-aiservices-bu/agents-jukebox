@@ -66,6 +66,8 @@ function newOffering(): AgentOfferingRelease {
     source: { source: 'unverified', sha256: 'a'.repeat(64) },
     image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
     imageDigest: `sha256:${'b'.repeat(64)}`,
+    name: 'Ringo',
+    role: 'Data Analysis Assistant',
     skillRevisions: [
       {
         id: 'example-skill',
@@ -455,6 +457,70 @@ describeWithDatabase('agent store (integration)', () => {
           code: '23514',
           constraint: 'agents_offering_complete_ck',
         });
+      });
+    });
+  });
+
+  // #380 — migration 037's display labels: set together on an offering row,
+  // absent (NULL) on a pre-037 row, refused half-filled or on a manual agent.
+  describe('offering labels (#380, migration 037)', () => {
+    it('recorded offering release round-trips the label fields', async () => {
+      await withAgentsDb(async (pool) => {
+        const offering = newOffering();
+        const created = await createAgent(pool, newAgent({ offering }));
+        expect(created.offering).toMatchObject({
+          name: 'Ringo',
+          role: 'Data Analysis Assistant',
+        });
+        const fetched = await getAgent(pool, created.id);
+        expect(fetched?.offering).toMatchObject({
+          name: 'Ringo',
+          role: 'Data Analysis Assistant',
+        });
+      });
+    });
+
+    it('migration 037 re-runs cleanly; a half-label row is refused', async () => {
+      await withAgentsDb(async (pool) => {
+        const sql = readFileSync(join(MIGRATIONS_DIR, '037-agent-offering-labels.sql'), 'utf8');
+        await expect(pool.query(sql)).resolves.toBeDefined();
+        await expect(pool.query(sql)).resolves.toBeDefined();
+
+        const agent = await createAgent(pool, newAgent({ offering: newOffering() }));
+        await expect(
+          pool.query(`UPDATE agents SET offering_name = NULL WHERE id = $1`, [agent.id]),
+        ).rejects.toMatchObject({ code: '23514', constraint: 'agents_offering_labels_ck' });
+      });
+    });
+
+    it('a pre-037-shaped offering row with NULL labels is still accepted', async () => {
+      await withAgentsDb(async (pool) => {
+        const id = randomUUID();
+        await pool.query(
+          `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name,
+                               shared_volume_name, offering_id, offering_version, offering_source,
+                               image_pin, runtime_resources, policy_baseline, skill_revisions)
+           VALUES ($1, 'pre-037', '', 'alice', 'ccbox', 'private', $2, NULL,
+                   'example-offering', '1.0.0',
+                   '{"source":"unverified","sha256":"${'a'.repeat(64)}"}'::jsonb,
+                   'quay.io/example/ccbox:1@sha256:${'b'.repeat(64)}', '{}'::jsonb, '{}'::jsonb, '[]'::jsonb)`,
+          [id, `agent-${id}`],
+        );
+        const fetched = await getAgent(pool, id);
+        expect(fetched?.offering?.id).toBe('example-offering');
+        expect(fetched?.offering).not.toHaveProperty('name');
+        expect(fetched?.offering).not.toHaveProperty('role');
+      });
+    });
+
+    it('a manual agent cannot carry labels without offering_id', async () => {
+      await withAgentsDb(async (pool) => {
+        const agent = await createAgent(pool, newAgent({ name: 'manual' }));
+        await expect(
+          pool.query(`UPDATE agents SET offering_name = 'X', offering_role = 'Y' WHERE id = $1`, [
+            agent.id,
+          ]),
+        ).rejects.toMatchObject({ code: '23514', constraint: 'agents_offering_labels_ck' });
       });
     });
   });

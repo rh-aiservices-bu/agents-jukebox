@@ -21,17 +21,18 @@ import {
   GalleryItem,
   PageSection,
   Spinner,
+  Stack,
   TextInput,
   Title,
-  Tooltip,
+  ToggleGroup,
+  ToggleGroupItem,
 } from '@patternfly/react-core';
 import CubesIcon from '@patternfly/react-icons/dist/esm/icons/cubes-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
-import FileImportIcon from '@patternfly/react-icons/dist/esm/icons/file-import-icon';
-import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-icon';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { AgentCard } from '../components/AgentCard';
+import { AgentCreateActions } from '../components/AgentCreateActions';
 import { CreateAgentModal } from '../components/CreateAgentModal';
 import { CreateFromOfferingModal } from '../components/CreateFromOfferingModal';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
@@ -49,6 +50,7 @@ import {
   subscribeTransitions,
   useAgents,
 } from '../lib/agentStore';
+import { isAbsoluteHttpUrl } from '../lib/externalUrl';
 
 // #195 review r1 — a `sub` is unbounded (up to 255 chars), so rendering it
 // verbatim can wreck the empty-state and truncation-notice layout; bound it for
@@ -68,12 +70,20 @@ export function Agents() {
   useAgentStatusNotifications();
   useAgentPresenceNotifications();
   const { agents, loading, error, truncated } = useAgents();
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, recordStoreUrl } = useAuth();
   const { addNotification } = useNotifications();
   const navigate = useNavigate();
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isFromOfferingOpen, setIsFromOfferingOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<AgentSummary | null>(null);
+  // #380 — administrators default to today's dense view; everyone else gets
+  // the home. The choice is local state ("an option", not a preference
+  // system): no persistence across reloads.
+  const [layout, setLayout] = useState<'home' | 'dense'>(isAdmin ? 'dense' : 'home');
+  // The backend already validates and serves the address; re-check it is an
+  // absolute http(s) URL before it becomes an anchor (defense in depth).
+  const sanitizedStoreUrl =
+    recordStoreUrl !== undefined && isAbsoluteHttpUrl(recordStoreUrl) ? recordStoreUrl : undefined;
   // #195 — local copy only: what is typed and what is applied. The store
   // holds the actual query state (it is the single list source).
   const [ownerInput, setOwnerInput] = useState('');
@@ -151,6 +161,14 @@ export function Agents() {
     setAppliedFilter(null);
     applyOwnerFilter(null);
   };
+  // #380 — switching an admin to Home clears an applied owner filter: the
+  // filter mutates the shared store, and Home groups every visible role.
+  const selectLayout = (next: 'home' | 'dense') => {
+    setLayout(next);
+    if (next === 'home') {
+      clearFilter();
+    }
+  };
   // #195 — a filter must never leak into another page's poll (the agent page
   // shares this store).
   useEffect(() => () => applyOwnerFilter(null), []);
@@ -158,6 +176,21 @@ export function Agents() {
   const sorted = [...agents].sort(
     (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
   );
+  // #380 — the home groups: Mine, then Shared with me; admins also see other
+  // users' agents (the `admin` role the list assigns to a non-owned row).
+  const groups = [
+    { key: 'mine', title: 'Mine', rows: sorted.filter((a) => a.role === 'owner') },
+    { key: 'shared', title: 'Shared with me', rows: sorted.filter((a) => a.role === 'shared') },
+    ...(isAdmin
+      ? [
+          {
+            key: 'others',
+            title: "Other users' agents",
+            rows: sorted.filter((a) => a.role === 'admin'),
+          },
+        ]
+      : []),
+  ].filter((group) => group.rows.length > 0);
   const isEmpty = !loading && error === undefined && agents.length === 0;
   // #189 — "owned of limit agents · running of limit running"; a `0` limit is
   // "no cap", so its half shows the used count alone. The line renders only
@@ -195,9 +228,26 @@ export function Agents() {
             {!isAdmin && quotaCounts !== undefined && (
               <Content component={ContentVariants.small}>{quotaCounts}</Content>
             )}
-            {/* #195 — admin-only exact-sub filter. Hiding is not the
-                enforcement: the backend ignores a non-admin's `owner`. */}
+            {/* #380 — administrators keep today's dense view as an option;
+                everyone else has only the home. */}
             {isAdmin && (
+              <ToggleGroup aria-label="Agents view">
+                <ToggleGroupItem
+                  text="Home"
+                  isSelected={layout === 'home'}
+                  onChange={() => selectLayout('home')}
+                />
+                <ToggleGroupItem
+                  text="All agents"
+                  isSelected={layout === 'dense'}
+                  onChange={() => selectLayout('dense')}
+                />
+              </ToggleGroup>
+            )}
+            {/* #195 — admin-only exact-sub filter, dense view only (Home
+                clears it). Hiding is not the enforcement: the backend ignores
+                a non-admin's `owner`. */}
+            {isAdmin && layout === 'dense' && (
               <Flex
                 spaceItems={{ default: 'spaceItemsSm' }}
                 alignItems={{ default: 'alignItemsCenter' }}
@@ -226,47 +276,16 @@ export function Agents() {
             )}
           </Flex>
           {!isEmpty && (
-            <>
-              <Flex spaceItems={{ default: 'spaceItemsSm' }}>
-                {/* #189 — the agent cap is visible before the create form's
-                    409. `isAriaDisabled` keeps the button focusable so the
-                    sibling-ref Tooltip is reachable by keyboard (the
-                    AgentLifecycleActions.tsx pattern — never a child-cloning
-                    Tooltip); PF suppresses the click itself. */}
-                <Button
-                  ref={createButtonRef}
-                  variant="primary"
-                  icon={<PlusCircleIcon />}
-                  isAriaDisabled={atAgentCap}
-                  onClick={() => setIsCreateOpen(true)}
-                >
-                  Create agent
-                </Button>
-                {/* #370 — create from an offering file the user already has;
-                    the console reads no catalog (owner decision 2026-12-03). */}
-                <Button
-                  variant="secondary"
-                  icon={<FileImportIcon />}
-                  isAriaDisabled={atAgentCap}
-                  onClick={() => setIsFromOfferingOpen(true)}
-                >
-                  Create from file
-                </Button>
-              </Flex>
-              {/* #189 — the cap hint. The Tooltip is mounted from the first
-                  commit and only its trigger follows the cap: a Tooltip
-                  mounted later (the quota read arrives after this commit)
-                  cannot hook a `triggerRef` that already points at a mounted
-                  button, so hovering it stayed silent. `trigger="manual"`
-                  while the cap is not reached keeps hover/ focus inert. */}
-              {!isAdmin && (
-                <Tooltip
-                  triggerRef={createButtonRef}
-                  trigger={atAgentCap ? 'mouseenter focus' : 'manual'}
-                  content={`At your ${quota?.maxAgentsPerUser ?? 0}-agent limit. Delete an agent to create another.`}
-                />
-              )}
-            </>
+            <AgentCreateActions
+              recordStoreUrl={sanitizedStoreUrl}
+              atAgentCap={atAgentCap}
+              // Mounted from the first commit (0 = "no cap hint") so the
+              // tooltip can hook a ref that is already attached (#189).
+              capLimit={!isAdmin ? (quota?.maxAgentsPerUser ?? 0) : undefined}
+              manualButtonRef={createButtonRef}
+              onManualCreate={() => setIsCreateOpen(true)}
+              onFromFile={() => setIsFromOfferingOpen(true)}
+            />
           )}
         </Flex>
       </PageSection>
@@ -310,21 +329,23 @@ export function Agents() {
         ) : isEmpty ? (
           <EmptyState titleText="No agents yet" headingLevel="h3" icon={CubesIcon}>
             <EmptyStateBody>
-              Agents you create or that are shared with you will appear here. If an agent is
-              unshared from you or deleted, it is removed from this list.
+              Agents you create or that are shared with you will appear here.{' '}
+              {sanitizedStoreUrl !== undefined
+                ? 'Get one from the Record Store, create one manually, or create one from an offering file.'
+                : 'Create one manually or from an offering file.'}{' '}
+              If an agent is unshared from you or deleted, it is removed from this list.
             </EmptyStateBody>
             <EmptyStateFooter>
               <EmptyStateActions>
-                <Button
-                  ref={emptyCreateButtonRef}
-                  variant="primary"
-                  onClick={() => setIsCreateOpen(true)}
-                >
-                  Create agent
-                </Button>
-                <Button variant="secondary" onClick={() => setIsFromOfferingOpen(true)}>
-                  Create from file
-                </Button>
+                <AgentCreateActions
+                  inline
+                  recordStoreUrl={sanitizedStoreUrl}
+                  atAgentCap={atAgentCap}
+                  capLimit={!isAdmin ? (quota?.maxAgentsPerUser ?? 0) : undefined}
+                  manualButtonRef={emptyCreateButtonRef}
+                  onManualCreate={() => setIsCreateOpen(true)}
+                  onFromFile={() => setIsFromOfferingOpen(true)}
+                />
               </EmptyStateActions>
             </EmptyStateFooter>
           </EmptyState>
@@ -353,13 +374,42 @@ export function Agents() {
                 )}
               </Alert>
             )}
-            <Gallery hasGutter>
-              {sorted.map((a) => (
-                <GalleryItem key={a.id}>
-                  <AgentCard agent={a} currentSub={user?.sub} onDelete={setPendingDelete} />
-                </GalleryItem>
-              ))}
-            </Gallery>
+            {layout === 'dense' ? (
+              <Gallery hasGutter>
+                {sorted.map((a) => (
+                  <GalleryItem key={a.id}>
+                    <AgentCard
+                      agent={a}
+                      currentSub={user?.sub}
+                      onDelete={setPendingDelete}
+                      variant="dense"
+                    />
+                  </GalleryItem>
+                ))}
+              </Gallery>
+            ) : (
+              <Stack hasGutter>
+                {groups.map((group) => (
+                  <div key={group.key}>
+                    <Title headingLevel="h3" size="md">
+                      {group.title}
+                    </Title>
+                    <Gallery hasGutter>
+                      {group.rows.map((a) => (
+                        <GalleryItem key={a.id}>
+                          <AgentCard
+                            agent={a}
+                            currentSub={user?.sub}
+                            onDelete={setPendingDelete}
+                            variant="home"
+                          />
+                        </GalleryItem>
+                      ))}
+                    </Gallery>
+                  </div>
+                ))}
+              </Stack>
+            )}
           </>
         )}
         {/* #143 — kept volumes are visible in every list state: a user with no

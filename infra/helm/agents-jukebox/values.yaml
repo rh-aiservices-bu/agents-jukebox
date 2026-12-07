@@ -119,6 +119,10 @@ console:
   # Backend pino log level; redaction of cookie/authorization headers is
   # unconditional regardless of level (src/logging.ts).
   logLevel: info
+  # #380 — the Record Store address the SPA links "New agent" to. Non-secret,
+  # empty = no link (manual creation only). Absolute https:// (http only on
+  # loopback); the backend refuses to start on an invalid value.
+  recordStoreUrl: ""
 # Shared NON-SECRET env (ADR-006 channel 1): the console reads this
 # ConfigMap via its own ServiceAccount and composes the entries into
 # every new agent sandbox's inline create spec at the moment the

@@ -1240,3 +1240,93 @@ describe('AgentPage — idle stop (#374)', () => {
     expect(screen.queryByText(/Sleeps at /)).not.toBeInTheDocument();
   });
 });
+
+// #380 — the card menu's Share/Configure deep links and the shared-caller
+// clamp.
+describe('AgentPage tab deep links (#380)', () => {
+  it('?tab=sharing opens the Sharing tab for an owner', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=sharing`,
+    });
+    expect(await screen.findByRole('tab', { name: 'Sharing', selected: true })).toBeInTheDocument();
+  });
+
+  it('?tab=configuration opens Configuration', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=configuration`,
+    });
+    expect(
+      await screen.findByRole('tab', { name: 'Configuration', selected: true }),
+    ).toBeInTheDocument();
+  });
+
+  it('?tab=configuration wins over a chat-declared default tab', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: 'ompbox',
+              interfaces: ['chat', 'terminal'],
+              sessionCommand: ['omp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=configuration`,
+    });
+    expect(
+      await screen.findByRole('tab', { name: 'Configuration', selected: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Chat' })).toBeInTheDocument();
+  });
+
+  it('selecting Terminal removes tab but keeps session', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=configuration&session=abc`,
+    });
+    fireEvent.click(await screen.findByRole('tab', { name: 'Terminal' }));
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(
+        `/agents/${AGENT_OWNED.id}?session=abc`,
+      ),
+    );
+  });
+
+  it('a shared caller on ?tab=sharing falls back to Terminal', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_SHARED.id}`]: { status: 200, body: AGENT_SHARED },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_SHARED.id}?tab=sharing`,
+    });
+    expect(
+      await screen.findByRole('tab', { name: 'Terminal', selected: true }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Sharing' })).not.toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_SHARED.id}`),
+    );
+  });
+});
