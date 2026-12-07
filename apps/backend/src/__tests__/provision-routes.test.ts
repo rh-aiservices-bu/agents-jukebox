@@ -2276,6 +2276,10 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2330,8 +2334,11 @@ describe('#367 provisioning and setup', () => {
     await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
     const runtime = createFakeAgentRuntime({ statusOf: 'running', startStatus: 'running' });
     const registry = createChannelRegistry();
+    const memory = createMemorySessions();
     // A connected, skill-confirmed host (a sentinel socket: the registry only
-    // reads `readyState`/`send` and `send` records the frames).
+    // reads `readyState`/`send` and `send` records the frames). The drain
+    // handler is the channel's own ordered outbox walk (#374 r10): the
+    // readiness retry delivers through `requestDrain`, never a direct send.
     const sentinel = () => {
       const frames: Array<{ type: string; id?: string; command?: { kind: string } }> = [];
       const socket = {
@@ -2339,7 +2346,12 @@ describe('#367 provisioning and setup', () => {
         send: (data: string) => frames.push(JSON.parse(data)),
         close: () => undefined,
       } as unknown as import('ws').WebSocket;
-      registry.register(agent.id, socket);
+      const onDrainRequest = () => {
+        for (const row of memory.listUndelivered(agent.id)) {
+          registry.send(agent.id, { type: 'command', id: row.id, command: row.payload });
+        }
+      };
+      registry.register(agent.id, socket, onDrainRequest);
       // #375 — a command frame waits for the hello drain; a live host that
       // already drained is the state the readiness retry sees.
       registry.markReady(agent.id, socket);
@@ -2347,7 +2359,6 @@ describe('#367 provisioning and setup', () => {
       return { socket, frames };
     };
     const { frames } = sentinel();
-    const memory = createMemorySessions();
     await memory.firstTasks.record(agent.id, 'Deliver on readiness', OWNER.sub);
     const app = await createApp({
       auth: await testAuthDeps(),
@@ -2378,6 +2389,10 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2503,6 +2518,10 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,

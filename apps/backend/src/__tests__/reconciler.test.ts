@@ -277,7 +277,10 @@ function makeHarness(opts?: {
 
   const db = { query: async () => ({ rows: [] }) } as unknown as TransactionalDb;
 
-  const runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'> = {
+  const runtimeStore: Pick<
+    AgentRuntimeStore,
+    'isSeeded' | 'seed' | 'markSeeded' | 'discard' | 'markStopIntent'
+  > = {
     isSeeded: vi.fn(async () => seedState.marked),
     markSeeded: vi.fn(async () => {
       seedState.marked = true;
@@ -313,6 +316,22 @@ function makeHarness(opts?: {
     discard: vi.fn(async (agentId) => {
       rows.delete(agentId);
       return undefined;
+    }),
+    // #462 — the DB-free fixture's guard: the intent tuple is the whole
+    // contract here; the prompt/turn evidence is PostgreSQL-only.
+    markStopIntent: vi.fn(async (agentId, _holder, expect) => {
+      const row = rows.get(agentId);
+      if (row === undefined) {
+        return { outcome: 'lost' as const };
+      }
+      if (
+        row.desired !== expect.desiredState ||
+        row.generation !== expect.generation ||
+        row.intentVersion !== expect.intentVersion
+      ) {
+        return { outcome: 'intent_moved' as const };
+      }
+      return { outcome: 'marked' as const };
     }),
   };
 
@@ -421,6 +440,7 @@ function makeHarness(opts?: {
           chatComposed: row.chatComposed,
           channelState: row.channelState,
           intentVersion: row.intentVersion,
+          stopIntentPending: false,
         });
       }
       control.afterClaim?.();
