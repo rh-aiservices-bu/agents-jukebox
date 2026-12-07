@@ -435,6 +435,56 @@ describe('FileService — upload', () => {
     }
   });
 
+  it('a destination created mid-transfer (absent at begin) fails the publish, every time', async () => {
+    const body = Buffer.from('genuine body');
+    for (let round = 0; round < 20; round += 1) {
+      const fixture = createFixture();
+      try {
+        mkdirSync(join(fixture.home, 'uploads'), { recursive: true });
+        putBegin(fixture, 'uploads/x.txt', body.length);
+        await until(() => results(fixture.frames).length === 1);
+        putChunk(fixture, body.subarray(0, 4));
+        // The name was absent at begin; the entry that holds it now is one
+        // the caller never saw, so the rename must not replace it.
+        writeFileSync(join(fixture.home, 'uploads', 'x.txt'), 'intruder');
+        putChunk(fixture, body.subarray(4), { index: 1 });
+        putEnd(fixture, sha256(body));
+        await until(() => results(fixture.frames).length === 2);
+
+        expect(results(fixture.frames)[1]).toMatchObject({ ok: false, code: 'invalid_path' });
+        expect(fixture.emitted).toHaveLength(0);
+        expect(readFileSync(join(fixture.home, 'uploads', 'x.txt'), 'utf8')).toBe('intruder');
+        expect(existsSync(join(fixture.home, 'uploads', `${FILE_TEMP_PREFIX}t1.part`))).toBe(false);
+      } finally {
+        fixture.cleanup();
+      }
+    }
+  });
+
+  it('a target deleted mid-transfer fails the publish instead of recreating it', async () => {
+    const fixture = createFixture();
+    try {
+      mkdirSync(join(fixture.home, 'uploads'), { recursive: true });
+      writeFileSync(join(fixture.home, 'uploads', 'x.txt'), 'original');
+      const body = Buffer.from('resurrected');
+      putBegin(fixture, 'uploads/x.txt', body.length);
+      await until(() => results(fixture.frames).length === 1);
+      putChunk(fixture, body);
+      // Present at begin but gone at publish: publishing would recreate the
+      // name with a different entry, so the transfer fails closed.
+      unlinkSync(join(fixture.home, 'uploads', 'x.txt'));
+      putEnd(fixture, sha256(body));
+      await until(() => results(fixture.frames).length === 2);
+
+      expect(results(fixture.frames)[1]).toMatchObject({ ok: false, code: 'invalid_path' });
+      expect(fixture.emitted).toHaveLength(0);
+      expect(existsSync(join(fixture.home, 'uploads', 'x.txt'))).toBe(false);
+      expect(existsSync(join(fixture.home, 'uploads', `${FILE_TEMP_PREFIX}t1.part`))).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
   it('a staging name swapped mid-transfer fails the commit: no file, no success frame, no event', async () => {
     const fixture = createFixture();
     try {
@@ -453,6 +503,33 @@ describe('FileService — upload', () => {
       await until(() => results(fixture.frames).length === 2);
 
       expect(results(fixture.frames)[1]).toMatchObject({ ok: false, code: 'io' });
+      expect(fixture.emitted).toHaveLength(0);
+      expect(existsSync(join(fixture.home, 'uploads', 'x.txt'))).toBe(false);
+      expect(existsSync(staging)).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('staging bytes rewritten in place after the last chunk fail the publish', async () => {
+    const fixture = createFixture();
+    try {
+      const body = Buffer.from('genuine body');
+      const tampered = Buffer.from('tampered bod'); // Same length, same inode.
+      putBegin(fixture, 'uploads/x.txt', body.length);
+      await until(() => results(fixture.frames).length === 1);
+      putChunk(fixture, body);
+      const staging = join(fixture.home, 'uploads', `${FILE_TEMP_PREFIX}t1.part`);
+      // Chunks are written behind the frame chain: wait until the full body
+      // landed, then rewrite the same inode through its name (no unlink). The
+      // name, inode and size checks all pass; only a read-back bound to the
+      // verified descriptor sees the bytes the console never declared.
+      await until(() => statSync(staging).size === body.length);
+      writeFileSync(staging, tampered);
+      putEnd(fixture, sha256(body));
+      await until(() => results(fixture.frames).length === 2);
+
+      expect(results(fixture.frames)[1]).toMatchObject({ ok: false, code: 'digest_mismatch' });
       expect(fixture.emitted).toHaveLength(0);
       expect(existsSync(join(fixture.home, 'uploads', 'x.txt'))).toBe(false);
       expect(existsSync(staging)).toBe(false);

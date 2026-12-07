@@ -12,13 +12,18 @@
 //   hang the host) and refuses anything outside the home or not a regular file
 //   (symlinks are followed and then checked);
 // - an upload stages into `.jukebox-upload-<id>.part` in the target directory,
-//   verifies the console-declared SHA-256, verifies that the staging NAME still
+//   verifies the console-declared SHA-256 on the chunk stream, and at publish
+//   re-reads the bytes from the verified staging descriptor (a writer sharing
+//   the sandbox can alter the staging inode after the last chunk) requiring the
+//   declared digest and length, verifies that the staging NAME still
 //   denotes the inode the descriptor wrote (dev/ino/size), re-checks at publish
 //   that the requested parent pathname still resolves to the verified parent
-//   inode and the target name is not a different entry (a directory renamed
-//   mid-transfer fails instead of reporting a path that no longer denotes the
-//   written entry), then renames over the target (same directory, atomic,
-//   never follows a link);
+//   inode and the target name still denotes the entry begin saw (the target is
+//   pinned with an O_PATH descriptor at begin so the kernel cannot recycle its
+//   inode and forge the dev/ino; a target created mid-transfer fails, and a
+//   directory renamed mid-transfer fails instead of reporting a path that no
+//   longer denotes the written entry), then renames over the target (same
+//   directory, atomic, never follows a link);
 // - one transfer at a time: a second begin/get answers `busy`;
 // - memory is bounded: one 128 KiB chunk is decoded at a time, a download
 //   keeps at most `SESSION_FILE_CHUNK_WINDOW` unacked chunks in flight;
@@ -75,6 +80,11 @@ import type { Logger } from './log.js';
 export const FILE_TRANSFER_IDLE_MS = 120_000;
 /** Staging prefix in the target directory; renamed over the target on commit. */
 export const FILE_TEMP_PREFIX = '.jukebox-upload-';
+/** Linux `O_PATH` (asm-generic/fcntl.h): a bare reference to an entry that
+ *  needs no read permission. Node does not export it. Holding one keeps the
+ *  entry's inode from being freed, so its dev/ino cannot be recycled while the
+ *  transfer runs (ext4 reuses a just-unlinked inode number immediately). */
+const O_PATH = 0o10000000;
 
 export interface FileServiceOptions {
   home: string;
@@ -107,6 +117,10 @@ interface PutState {
   /** The entry the target name held at begin (dev/ino), when it existed. A
    *  different entry at publish time fails the transfer. */
   targetEntry: { dev: number; ino: number } | undefined;
+  /** O_PATH reference pinning the entry `targetEntry` describes until publish:
+   *  while it is open the kernel cannot free or recycle that inode, so an
+   *  unlink/recreate mid-transfer always presents a different dev/ino. */
+  targetFd: number | undefined;
   fd: number;
   closed: boolean;
   expected: number;
@@ -384,7 +398,16 @@ export class FileService {
       // harness swapping the directory pathname after the checks cannot
       // redirect the temp create, the rename or the cleanup.
       let fd: number | undefined;
+      let targetFd: number | undefined;
       const refuse = (code: FileTransferCode): void => {
+        if (targetFd !== undefined) {
+          try {
+            closeSync(targetFd);
+          } catch {
+            // Already closed.
+          }
+          targetFd = undefined;
+        }
         if (fd !== undefined) {
           try {
             closeSync(fd);
@@ -407,18 +430,37 @@ export class FileService {
         this.reject('upload', frame.bytes);
       };
       let targetEntry: { dev: number; ino: number } | undefined;
+      let existing: Stats | undefined;
       try {
-        const existing = lstatSync(atDirectory(dirFd, targetName));
+        existing = lstatSync(atDirectory(dirFd, targetName));
+      } catch {
+        // Absent: a new file. `wx` below never follows a link either.
+      }
+      if (existing !== undefined) {
         if (existing.isSymbolicLink() || !existing.isFile()) {
           refuse('invalid_path');
           return;
         }
-        targetEntry = { dev: existing.dev, ino: existing.ino };
-      } catch {
-        // Absent: a new file. `wx` below never follows a link either.
+        try {
+          // Pin the entry the name holds: while this descriptor is open the
+          // kernel cannot reuse the inode, so an unlink/recreate on a
+          // filesystem that recycles inode numbers (ext4) cannot hand the
+          // replacement the same dev/ino and slip past the publish check.
+          targetFd = openSync(atDirectory(dirFd, targetName), O_PATH | fsConstants.O_NOFOLLOW);
+          const pinned = fstatSync(targetFd);
+          if (!pinned.isFile() || pinned.dev !== existing.dev || pinned.ino !== existing.ino) {
+            refuse('invalid_path');
+            return;
+          }
+          targetEntry = { dev: pinned.dev, ino: pinned.ino };
+        } catch {
+          refuse('invalid_path');
+          return;
+        }
       }
       try {
-        fd = openSync(atDirectory(dirFd, tempName), 'wx', 0o600);
+        // Read-write so publish can re-read the bytes through this descriptor.
+        fd = openSync(atDirectory(dirFd, tempName), 'wx+', 0o600);
       } catch {
         refuse('io');
         return;
@@ -446,6 +488,7 @@ export class FileService {
         tempName,
         targetName,
         targetEntry,
+        targetFd,
         fd,
         closed: false,
         expected: frame.bytes,
@@ -514,6 +557,42 @@ export class FileService {
       return;
     }
     try {
+      // Flush the chunk writes, then bind publication to the bytes the
+      // descriptor actually holds: the declared digest was checked against
+      // the chunk stream before it was written, but a writer that shares the
+      // sandbox can alter the staging inode in place after the last chunk.
+      // Read the file back through `state.fd` (never through the name) and
+      // require the declared digest and length immediately before the rename,
+      // with no await in between, so the verify→rename window is the runtime's
+      // minimum.
+      fsyncSync(state.fd);
+      const published = createHash('sha256');
+      const scratch = Buffer.allocUnsafe(
+        Math.min(SESSION_FILE_CHUNK_BYTES, Math.max(state.expected, 1)),
+      );
+      let verified = 0;
+      while (verified < state.expected) {
+        const read = readSync(
+          state.fd,
+          scratch,
+          0,
+          Math.min(scratch.length, state.expected - verified),
+          verified,
+        );
+        if (read <= 0) {
+          break;
+        }
+        published.update(scratch.subarray(0, read));
+        verified += read;
+      }
+      if (
+        verified !== state.expected ||
+        fstatSync(state.fd).size !== state.expected ||
+        published.digest('hex') !== frame.sha256
+      ) {
+        this.failPut(state, 'digest_mismatch');
+        return;
+      }
       // The success frame reports the path the console asked for, so publish
       // must still be able to name the written entry by that path. Require the
       // requested parent PATHNAME to resolve to the verified parent inode (a
@@ -534,13 +613,18 @@ export class FileService {
       } catch {
         targetNow = undefined;
       }
+      // The destination must still be what begin saw. `targetFd` pins the
+      // begin-time inode for the whole transfer, so a delete/recreate cannot
+      // present the same dev/ino: any other entry is a mid-transfer
+      // replacement and the rename would silently drop it.
       const targetChanged =
-        targetNow !== undefined &&
-        (targetNow.isSymbolicLink() ||
-          !targetNow.isFile() ||
-          state.targetEntry === undefined ||
-          targetNow.dev !== state.targetEntry.dev ||
-          targetNow.ino !== state.targetEntry.ino);
+        state.targetEntry === undefined
+          ? targetNow !== undefined // absent at begin: any entry now is new
+          : targetNow === undefined || // present at begin: it must still exist
+            targetNow.isSymbolicLink() ||
+            !targetNow.isFile() ||
+            targetNow.dev !== state.targetEntry.dev ||
+            targetNow.ino !== state.targetEntry.ino;
       if (
         parentNow.isSymbolicLink() ||
         !parentNow.isDirectory() ||
@@ -560,7 +644,13 @@ export class FileService {
       // runtime offers — the remaining race is narrowed to the syscall gap
       // between the check and the rename, not eliminated.
       const opened = fstatSync(state.fd);
-      const staged = lstatSync(atDirectory(state.dirFd, state.tempName));
+      let staged: Stats;
+      try {
+        staged = lstatSync(atDirectory(state.dirFd, state.tempName));
+      } catch {
+        this.failPut(state, 'io');
+        return;
+      }
       if (
         !opened.isFile() ||
         !staged.isFile() ||
@@ -572,7 +662,6 @@ export class FileService {
         this.failPut(state, 'io');
         return;
       }
-      fsyncSync(state.fd);
       closeSync(state.fd);
       state.closed = true;
       // Rename through the verified descriptor: the target name resolves in
@@ -594,6 +683,14 @@ export class FileService {
     } catch {
       // The file is committed; a leaked directory descriptor must not turn
       // the upload into a reported failure.
+    }
+    if (state.targetFd !== undefined) {
+      try {
+        closeSync(state.targetFd);
+      } catch {
+        // The file is committed; releasing the pin must not fail the upload.
+      }
+      state.targetFd = undefined;
     }
     this.clearIdle(state);
     this.active = undefined;
@@ -617,6 +714,14 @@ export class FileService {
         // Already closed.
       }
       state.closed = true;
+    }
+    if (state.targetFd !== undefined) {
+      try {
+        closeSync(state.targetFd);
+      } catch {
+        // Already closed.
+      }
+      state.targetFd = undefined;
     }
     try {
       unlinkSync(atDirectory(state.dirFd, state.tempName));
