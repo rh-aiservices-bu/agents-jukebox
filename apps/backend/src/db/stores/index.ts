@@ -88,6 +88,7 @@ export {
   upsertChannelKey,
 } from './channel-key-store.js';
 export {
+  type CommittedFirstTask,
   type DeliverFirstTaskInput,
   deliverFirstTask,
   recordFirstTask,

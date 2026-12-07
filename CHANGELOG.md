@@ -32,8 +32,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   stopped agent (the agent page carries a "Complete setup" action while the
   status reports missing entries). The first task is delivered only from the
   channel's executable welcome, or by a readiness retry when the setup
-  becomes ready while a live executable host is connected — a start that
-  never becomes ready or is cap-refused leaves it undelivered with no marker;
+  becomes ready while a live executable host is connected (the retry also
+  dispatches the two committed commands on that socket in order) — a start
+  that never becomes ready or is cap-refused leaves it undelivered with no
+  marker;
   the pending page refreshes a bounded number of times with a stable ready
   view, and a credential named after a declared connection id (which may end
   in `-`) is accepted. The delivered row records its originating session

@@ -146,6 +146,7 @@ export function bindSessionRetention(db: TransactionalDb): {
 export { createSessionBus, type SessionBus } from './bus.js';
 export {
   type ChannelLog,
+  type DeliveredFirstTask,
   type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,

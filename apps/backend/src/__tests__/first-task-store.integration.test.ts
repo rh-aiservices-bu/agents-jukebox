@@ -54,7 +54,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
       await recordFirstTask(pool, agentId, 'Summarize the repository', 'alice');
 
       const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
-      expect(delivered).toMatchObject({
+      expect(delivered?.event).toMatchObject({
         type: 'message',
         seq: 1,
         payload: {
@@ -64,7 +64,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
           author: { sub: 'alice' },
         },
       });
-      const sessionId = delivered?.sessionId;
+      const sessionId = delivered?.event.sessionId;
       expect(sessionId).toBeDefined();
 
       const sessions = await listSessionsForAgent(pool, agentId, 10);
@@ -101,7 +101,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
     await withAgentDb(async (pool, agentId) => {
       await recordFirstTask(pool, agentId, 'private first task', 'alice');
       const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
-      const sessionId = delivered?.sessionId ?? '';
+      const sessionId = delivered?.event.sessionId ?? '';
       expect(sessionId).not.toBe('');
 
       // Age the session past a one-day retention window (deterministic).
@@ -169,7 +169,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
     await withAgentDb(async (pool, agentId) => {
       await recordFirstTask(pool, agentId, 'delete with me', 'alice');
       const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
-      const sessionId = delivered?.sessionId ?? '';
+      const sessionId = delivered?.event.sessionId ?? '';
       expect(sessionId).not.toBe('');
       // The marker carries the originating session (migration 033).
       const linked = await pool.query<{ session_id: string | null }>(
@@ -199,7 +199,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
     await withAgentDb(async (pool, agentId) => {
       await recordFirstTask(pool, agentId, 'race me', 'alice');
       const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
-      const sessionId = delivered?.sessionId ?? '';
+      const sessionId = delivered?.event.sessionId ?? '';
       await pool.query(
         `UPDATE sessions
             SET created_at = now() - interval '2 days',
@@ -287,7 +287,7 @@ describeWithDatabase('first-task store (integration, #369)', () => {
       expect(pending.rows[0]?.delivered).toBe(false);
 
       const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
-      expect(delivered?.payload).toMatchObject({ text: 'Retry me' });
+      expect(delivered?.event.payload).toMatchObject({ text: 'Retry me' });
       expect(await listSessionsForAgent(pool, agentId, 10)).toHaveLength(1);
     });
   });

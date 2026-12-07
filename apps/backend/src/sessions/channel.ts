@@ -28,6 +28,7 @@ import {
   SESSION_CLOSE_REPLACED,
   SESSION_FRAME_MAX_BYTES,
   SESSION_PROTOCOL_VERSION,
+  type SessionCommand,
   type SessionEvent,
   type SessionEventDraft,
   type SessionFrame,
@@ -115,9 +116,16 @@ export interface SkillInstallStore {
 /** #369 — the first task (migration 031): stored at provisioning, delivered
  *  once after the skill confirmation. `deliver` returns the published user
  *  event, or undefined when there is nothing left to deliver. */
+/** #369 r7 — one committed delivery: the published user event plus the two
+ *  commands (in replay order) a live executable channel must receive. */
+export interface DeliveredFirstTask {
+  event: SessionEvent;
+  commands: readonly { id: string; payload: SessionCommand }[];
+}
+
 export interface FirstTaskStore {
   record(agentId: string, text: string, createdBy: string): Promise<void>;
-  deliver(agentId: string, input: { title: string }): Promise<SessionEvent | undefined>;
+  deliver(agentId: string, input: { title: string }): Promise<DeliveredFirstTask | undefined>;
 }
 
 /** An install result the console waits for. `unsupported` (an adapter or host

@@ -5,17 +5,18 @@ import { randomUUID } from 'node:crypto';
 import type { SessionEvent } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
-import type { FirstTaskStore } from '../sessions/channel.js';
+import type { DeliveredFirstTask, FirstTaskStore } from '../sessions/channel.js';
 import { deliverGatedFirstTask } from '../sessions/first-task.js';
 
 function countingStore(): FirstTaskStore & { calls: number } {
   const store = {
     calls: 0,
     async record() {},
-    async deliver(agentId: string): Promise<SessionEvent> {
+    async deliver(agentId: string): Promise<DeliveredFirstTask> {
       store.calls += 1;
-      return {
-        sessionId: randomUUID(),
+      const sessionId = randomUUID();
+      const event: SessionEvent = {
+        sessionId,
         seq: 1,
         hostEventId: `console:${randomUUID()}`,
         type: 'message',
@@ -26,6 +27,13 @@ function countingStore(): FirstTaskStore & { calls: number } {
           final: true,
           author: { sub: agentId, name: agentId },
         },
+      };
+      return {
+        event,
+        commands: [
+          { id: randomUUID(), payload: { kind: 'session_new', sessionId } },
+          { id: randomUUID(), payload: { kind: 'prompt', sessionId, text: 'the task' } },
+        ],
       };
     },
   };

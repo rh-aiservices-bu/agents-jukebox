@@ -31,6 +31,7 @@ import {
 import type { SessionRow } from '../../db/stores/session-store.js';
 import type {
   ChannelKeyStore,
+  DeliveredFirstTask,
   FirstTaskStore,
   SessionApiStores,
   SessionEventStore,
@@ -467,25 +468,29 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       };
       insertRow({ id: sessionId, agentId, title: input.title, createdBy: task.createdBy });
       const appended = await append(draft);
-      outbox.push(
-        buildOutbox({
-          agentId,
-          sessionId,
-          kind: 'session_new',
-          payload: { kind: 'session_new', sessionId },
-          createdBy: task.createdBy,
-        }),
-      );
-      outbox.push(
-        buildOutbox({
-          agentId,
-          sessionId,
-          kind: 'prompt',
-          payload: { kind: 'prompt', sessionId, text: task.text },
-          createdBy: task.createdBy,
-        }),
-      );
-      return { ...draft, seq: appended.seq } as SessionEvent;
+      const sessionNew = buildOutbox({
+        agentId,
+        sessionId,
+        kind: 'session_new',
+        payload: { kind: 'session_new', sessionId },
+        createdBy: task.createdBy,
+      });
+      const prompt = buildOutbox({
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: task.text },
+        createdBy: task.createdBy,
+      });
+      outbox.push(sessionNew, prompt);
+      const delivered: DeliveredFirstTask = {
+        event: { ...draft, seq: appended.seq } as SessionEvent,
+        commands: [
+          { id: sessionNew.id, payload: sessionNew.payload },
+          { id: prompt.id, payload: prompt.payload },
+        ],
+      };
+      return delivered;
     },
   };
 

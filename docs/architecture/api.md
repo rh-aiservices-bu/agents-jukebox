@@ -300,10 +300,13 @@ reconnect never delivers it twice. The attempt sites are the channel's
 welcome/confirmation path once that socket is executable, and a readiness
 retry (`tryDeliverFirstTask`) when the setup becomes ready while a live,
 executable host is connected (the credential-save auto-start after a start,
-and a successful manual start). Every attempt re-checks the registry: with no
-connected executable channel nothing is written, so a start that never
-becomes ready (or a cap refusal) leaves the task undelivered and writes no
-marker. The delivered row records its originating `session_id` (migration
+and a successful manual start). A committed retry dispatches its two commands
+(`session_new`, then `prompt`) on that live channel through the same flush
+path every other command uses — the rows stay undelivered until the host's
+`command_ack`, and a second trigger has no delivery to dispatch. Every
+attempt re-checks the registry: with no connected executable channel nothing
+is written, so a start that never becomes ready (or a cap refusal) leaves the
+task undelivered and writes no marker. The delivered row records its originating `session_id` (migration
 `033`): the retention sweep and the owner's immediate session delete clear
 the archived text only for THAT session's content, never for another session
 of the same agent, and both paths take the session row before `first_tasks`

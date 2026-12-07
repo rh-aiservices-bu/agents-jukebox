@@ -31,6 +31,7 @@ import type { PreparedSkill } from '../offerings/skills.js';
 import {
   type ChannelKeyStore,
   type ChannelLog,
+  type DeliveredFirstTask,
   type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
@@ -174,31 +175,39 @@ async function createFixture(opts?: {
         createdAt,
         deliveredAt: null,
       };
-      outbox.push({
+      const sessionNew: OutboxRow = {
         ...command,
         id: randomUUID(),
         kind: 'session_new',
         payload: { kind: 'session_new', sessionId },
-      });
-      outbox.push({
+      };
+      const prompt: OutboxRow = {
         ...command,
         id: randomUUID(),
         kind: 'prompt',
         payload: { kind: 'prompt', sessionId, text: task.text },
-      });
-      return {
-        sessionId,
-        seq: 1,
-        hostEventId: `console:${randomUUID()}`,
-        type: 'message',
-        at: createdAt,
-        payload: {
-          role: 'user',
-          text: task.text,
-          final: true,
-          author: { sub: task.createdBy, name: task.createdBy },
-        },
-      } as SessionEvent;
+      };
+      outbox.push(sessionNew, prompt);
+      const delivered: DeliveredFirstTask = {
+        event: {
+          sessionId,
+          seq: 1,
+          hostEventId: `console:${randomUUID()}`,
+          type: 'message',
+          at: createdAt,
+          payload: {
+            role: 'user',
+            text: task.text,
+            final: true,
+            author: { sub: task.createdBy, name: task.createdBy },
+          },
+        } as SessionEvent,
+        commands: [
+          { id: sessionNew.id, payload: sessionNew.payload },
+          { id: prompt.id, payload: prompt.payload },
+        ],
+      };
+      return delivered;
     },
   };
 

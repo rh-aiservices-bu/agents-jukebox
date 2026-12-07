@@ -2328,14 +2328,19 @@ describe('#367 provisioning and setup', () => {
     const runtime = createFakeAgentRuntime({ statusOf: 'running', startStatus: 'running' });
     const registry = createChannelRegistry();
     // A connected, skill-confirmed host (a sentinel socket: the registry only
-    // reads `readyState`/`send`).
-    const socket = {
-      readyState: 1,
-      send: () => undefined,
-      close: () => undefined,
-    } as unknown as import('ws').WebSocket;
-    registry.register(agent.id, socket);
-    registry.setExecuteAllowed(agent.id, socket);
+    // reads `readyState`/`send` and `send` records the frames).
+    const sentinel = () => {
+      const frames: Array<{ type: string; id?: string; command?: { kind: string } }> = [];
+      const socket = {
+        readyState: 1,
+        send: (data: string) => frames.push(JSON.parse(data)),
+        close: () => undefined,
+      } as unknown as import('ws').WebSocket;
+      registry.register(agent.id, socket);
+      registry.setExecuteAllowed(agent.id, socket);
+      return { socket, frames };
+    };
+    const { frames } = sentinel();
     const memory = createMemorySessions();
     await memory.firstTasks.record(agent.id, 'Deliver on readiness', OWNER.sub);
     const app = await createApp({
@@ -2393,22 +2398,24 @@ describe('#367 provisioning and setup', () => {
       expect(res.statusCode).toBe(201);
       expect(memory.rows.size).toBe(1);
       expect(memory.outbox).toHaveLength(2);
+      // #369 r7 — the committed commands reached the live socket in replay
+      // order without a reconnect, under the same command ids as the rows.
+      expect(frames.map((frame) => frame.command?.kind)).toEqual(['session_new', 'prompt']);
+      expect(frames.map((frame) => frame.id)).toEqual(memory.outbox.map((row) => row.id));
+      // Exactly one user-message event was written.
+      expect([...memory.eventsBySession.values()].flat()).toHaveLength(1);
 
       // A reconnect (a fresh gated socket, re-confirmed) and another trigger
-      // never deliver a second time.
-      const reconnected = {
-        readyState: 1,
-        send: () => undefined,
-        close: () => undefined,
-      } as unknown as import('ws').WebSocket;
-      registry.register(agent.id, reconnected);
-      registry.setExecuteAllowed(agent.id, reconnected);
+      // never dispatch or deliver a second time.
+      const reconnected = sentinel();
       const start = await app.inject({
         method: 'POST',
         url: `/api/agents/${agent.id}/start`,
         headers: sessionHeaders(app, OWNER),
       });
       expect(start.statusCode).toBe(202);
+      expect(reconnected.frames).toHaveLength(0);
+      expect(frames).toHaveLength(2);
       expect(memory.rows.size).toBe(1);
       expect(memory.outbox).toHaveLength(2);
     } finally {

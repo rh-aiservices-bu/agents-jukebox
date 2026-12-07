@@ -9,7 +9,7 @@
 // exactly once.
 import type { Agent, SessionEvent } from '@agents-jukebox/shared';
 
-import type { FirstTaskStore } from './channel.js';
+import type { DeliveredFirstTask, FirstTaskStore } from './channel.js';
 import type { ChannelRegistry } from './registry.js';
 
 export interface FirstTaskDeliveryDeps {
@@ -28,27 +28,30 @@ export interface FirstTaskDeliveryDeps {
 export async function deliverGatedFirstTask(
   deps: FirstTaskDeliveryDeps,
   agent: Pick<Agent, 'id' | 'name'>,
-): Promise<void> {
+): Promise<DeliveredFirstTask | undefined> {
   try {
     // A connected, executable channel is the proof that the sandbox is up:
     // the welcome arrived and the skill gate released execution. Without it
     // (a `starting` sandbox, a dead host, a replaced socket) the task is not
     // delivered and no marker is written.
     if (!deps.channels.has(agent.id) || !deps.channels.canExecute(agent.id)) {
-      return;
+      return undefined;
     }
     if (deps.isSetupReady === undefined || !(await deps.isSetupReady(agent.id))) {
-      return;
+      return undefined;
     }
-    const event = await deps.firstTasks.deliver(agent.id, { title: agent.name });
-    if (event !== undefined) {
-      deps.publish?.(event);
+    const delivered = await deps.firstTasks.deliver(agent.id, { title: agent.name });
+    if (delivered === undefined) {
+      return undefined;
     }
+    deps.publish?.(delivered.event);
+    return delivered;
   } catch (err) {
     // The code only — never the task text (invariant 9).
     deps.log.warn(
       { agentId: agent.id, code: (err as NodeJS.ErrnoException).code ?? null },
       'first task delivery failed; left undelivered',
     );
+    return undefined;
   }
 }

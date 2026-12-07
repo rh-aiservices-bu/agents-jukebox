@@ -496,7 +496,7 @@ export function createSessionService(deps: {
         }
         // The helper itself requires a connected, executable channel before
         // writing, so a `starting` sandbox with no host writes nothing.
-        await deliverGatedFirstTask(
+        const delivered = await deliverGatedFirstTask(
           {
             firstTasks: deps.firstTasks,
             channels,
@@ -506,6 +506,16 @@ export function createSessionService(deps: {
           },
           agent,
         );
+        // #369 r7 — the committed commands go out now on the live channel
+        // (the welcome's own flush cannot run again without a reconnect).
+        // The shared flush path re-checks the channel and leaves the rows
+        // undelivered until the host's `command_ack`, exactly like every
+        // other command. A second trigger has no delivery to dispatch.
+        if (delivered !== undefined) {
+          for (const command of delivered.commands) {
+            flushCommand(agentId, command);
+          }
+        }
       } catch (err) {
         log.warn(
           { agentId, code: (err as NodeJS.ErrnoException).code ?? null },

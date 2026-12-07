@@ -7,7 +7,7 @@
 // never logged, audited or copied into the agents row (invariant 9).
 import { randomUUID } from 'node:crypto';
 
-import type { SessionEvent } from '@agents-jukebox/shared';
+import type { SessionCommand, SessionEvent } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../connection.js';
 import { appendSessionEventTo } from './session-event-store.js';
@@ -36,6 +36,13 @@ export interface DeliverFirstTaskInput {
   title: string;
 }
 
+/** The committed delivery: the user event plus the two commands (replay
+ *  order) a live executable channel must receive (#369 r7). */
+export interface CommittedFirstTask {
+  event: SessionEvent;
+  commands: readonly { id: string; payload: SessionCommand }[];
+}
+
 /** Deliver the agent's undelivered first task, or undefined when there is
  *  none (no task, or already delivered). The caller publishes the returned
  *  event and lets the normal outbox flush send the two commands. */
@@ -43,7 +50,7 @@ export async function deliverFirstTask(
   db: TransactionalDb,
   agentId: string,
   input: DeliverFirstTaskInput,
-): Promise<SessionEvent | undefined> {
+): Promise<CommittedFirstTask | undefined> {
   const client = await db.connect();
   let destroy = false;
   try {
@@ -83,7 +90,7 @@ export async function deliverFirstTask(
         createdBy: row.created_by,
       });
       const appended = await appendSessionEventTo(client, draft, { requireActive: true });
-      await enqueueOutbox(client, {
+      const sessionNew = await enqueueOutbox(client, {
         agentId,
         sessionId,
         kind: 'session_new',
@@ -91,7 +98,7 @@ export async function deliverFirstTask(
         createdBy: row.created_by,
         createdAt: now,
       });
-      await enqueueOutbox(client, {
+      const prompt = await enqueueOutbox(client, {
         agentId,
         sessionId,
         kind: 'prompt',
@@ -108,7 +115,13 @@ export async function deliverFirstTask(
         [agentId, sessionId],
       );
       await client.query('COMMIT');
-      return { ...draft, seq: appended.seq } as SessionEvent;
+      return {
+        event: { ...draft, seq: appended.seq } as SessionEvent,
+        commands: [
+          { id: sessionNew.id, payload: sessionNew.payload },
+          { id: prompt.id, payload: prompt.payload },
+        ],
+      };
     } catch (err) {
       try {
         await client.query('ROLLBACK');
