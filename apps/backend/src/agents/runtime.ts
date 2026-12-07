@@ -1481,9 +1481,10 @@ export function createAgentRuntime(deps: {
     // NON-DESTRUCTIVE (owner decision 2026-12-07): the pinned gateway's
     // `DeleteSandbox` admits by sandbox NAME only (no id precondition), so
     // an automatic rollback could delete a sandbox that replaced this one's
-    // name during the bind wait. The sandbox is left in place; the user's
-    // Stop deletes it (the Stop path carries the desired-state intent and
-    // the #373 attribution rules), and the next Start re-runs the claim.
+    // name during the bind wait. The sandbox is left in place: Stop only
+    // halts its workload and Start reuses it (its composition marker stays
+    // fail-closed because the catch precedes setComposition), so the
+    // operator's Recreate replaces it — or the agent Delete discards it.
     try {
       await volumes.awaitBound(agent.volumeName);
     } catch (err) {

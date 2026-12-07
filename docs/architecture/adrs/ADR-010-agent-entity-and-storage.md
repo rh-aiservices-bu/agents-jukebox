@@ -644,8 +644,11 @@ nothing new may require shared storage or a snapshot class):
   sandbox in place. Recovery is NON-DESTRUCTIVE by the owner's 2026-12-07
   decision: the pinned gateway's `DeleteSandbox` admits by sandbox NAME
   only (no id precondition), so an automatic rollback could delete a
-  sandbox that replaced this one's name during the bind wait; the user's
-  Stop deletes it. A current-generation `starting` sandbox re-enters the
+  sandbox that replaced this one's name during the bind wait. The sandbox
+  is left in place: Stop only halts its workload and Start reuses it (its
+  composition marker stays fail-closed), so a Recreate replaces it — or the
+  agent Delete discards it. A current-generation `starting` sandbox
+  re-enters the
   start step on the next reconcile, so the claim re-check runs again after
   a crash between the create and the bind wait.
 - **No two pods on one volume.** On single-attach storage a replacement

@@ -221,10 +221,6 @@ export function reconcileStepEnvelopeMs(bounds: ReconcileStepBounds): number {
     podReapRetryCreateRpcCalls(bounds.deleteTimeoutMs) * bounds.rpcCreateTimeoutMs +
     bounds.bindTimeoutMs +
     BIND_POLL_MS +
-    // #401 — a bind-timeout rollback deletes the sandbox the step accepted:
-    // one more deleteAndWait (admission + whole-second wait leg).
-    bounds.deleteTimeoutMs +
-    deleteWaitMs +
     KUBERNETES_TIMEOUT_MS +
     RECONCILE_STEP_SHARED_ENV_READ_MS +
     RECONCILE_STEP_DB_STATEMENTS * (bounds.dbStatementTimeoutMs + bounds.dbQueryTimeoutMs) +

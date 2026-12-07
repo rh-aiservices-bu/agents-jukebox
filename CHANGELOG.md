@@ -17,9 +17,10 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `AGENT_VOLUME_BINDING_MODE`; the console's namespaced Role cannot read
   StorageClass). With `WaitForFirstConsumer` the create no longer waits for
   `Bound` before the sandbox exists: it answers with the claim Pending and
-  the first start waits after the sandbox is created, rolling the sandbox
-  back and recording the named `volume_provision_failed` state on a timeout,
-  so a pod that cannot schedule for the volume is never a silent pending.
+  the first start waits after the sandbox is created, recording the named
+  `volume_provision_failed` state on a timeout and leaving the sandbox for a
+  Recreate (the pinned gateway deletes by name only), so a pod that cannot
+  schedule for the volume is never a silent pending.
   The create leg also waits (bounded by `agentRuntime.deleteTimeoutMs`) while
   the gateway reports the previous sandbox's workload Pod still holds the
   volume, so a single-attach claim is never mounted by two pods. The

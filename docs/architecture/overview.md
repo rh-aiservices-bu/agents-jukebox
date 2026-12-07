@@ -1125,7 +1125,7 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   before `POST /api/agents` answers; a `WaitForFirstConsumer` claim stays
   `Pending` until the first start's sandbox exists, and that step waits for
   `Bound`; a timeout fails with `volume_provision_failed` and leaves the
-  sandbox for the user's Stop (the pinned gateway deletes by name only;
+  sandbox for a Recreate (the pinned gateway deletes by name only;
   non-destructive recovery, ADR-010 amendment, #401). Deleting an agent with
   `deleteData=false` labels
   its PVC `agents-jukebox.io/orphaned=true`, strips the attachable label
