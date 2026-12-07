@@ -149,15 +149,21 @@ write_postgresql_ca_values() {
 # documents them in.
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
-  STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
+  STORAGE_CLASS_RWX STORAGE_CLASS_RWO
+  AGENT_VOLUME_STORAGE_CLASS AGENT_VOLUME_ACCESS_MODE AGENT_VOLUME_BINDING_MODE
+  CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
-  CONSOLE_CLIENT_CONFIDENTIAL
+  CONSOLE_CLIENT_CONFIDENTIAL CLIENT_ID_SUFFIX
   MAAS_HOST MAAS_MODEL MAAS_PROXY_ENABLED MAAS_PROXY_HOST TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
+# #401 — STORAGE_CLASS_RWX is optional: agent volumes run on ordinary
+# single-attach storage, and a params file that points them at an RWO class
+# (AGENT_VOLUME_STORAGE_CLASS) needs no shared class at all. RWO stays
+# required — it backs PostgreSQL.
 PARAM_REQUIRED=(
-  NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
+  NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWO
   CONSOLE_TAG MAAS_HOST
 )
 
@@ -192,6 +198,20 @@ _param_validate() {
     STORAGE_CLASS_RWX | STORAGE_CLASS_RWO)
       [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
         die "invalid $key (expected a Kubernetes storage class name): $value"
+      ;;
+    # #401 — the agent-volume class (empty = the cluster's default class)
+    # and the two settings the console cannot read from the class itself.
+    AGENT_VOLUME_STORAGE_CLASS)
+      [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
+        die "invalid AGENT_VOLUME_STORAGE_CLASS (expected a Kubernetes storage class name or empty): $value"
+      ;;
+    AGENT_VOLUME_ACCESS_MODE)
+      [ -z "$value" ] || [[ "$value" =~ ^(ReadWriteOnce|ReadWriteMany)$ ]] ||
+        die "invalid AGENT_VOLUME_ACCESS_MODE (expected ReadWriteOnce or ReadWriteMany): $value"
+      ;;
+    AGENT_VOLUME_BINDING_MODE)
+      [ -z "$value" ] || [[ "$value" =~ ^(Immediate|WaitForFirstConsumer)$ ]] ||
+        die "invalid AGENT_VOLUME_BINDING_MODE (expected Immediate or WaitForFirstConsumer): $value"
       ;;
     CONSOLE_TAG)
       [[ "$value" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "invalid CONSOLE_TAG: $value"
@@ -299,6 +319,22 @@ _param_validate() {
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
         die "invalid CONSOLE_CLIENT_CONFIDENTIAL (expected true or false): $value"
       ;;
+    CLIENT_ID_SUFFIX)
+      # #400 (29.2) — suffix of the three OIDC client ids this instance owns
+      # in the shared realm (agents-jukebox-console, -console-web,
+      # -gateway). Empty = the development instance; e.g. -stable for a
+      # second instance in the same realm.
+      [ -z "$value" ] || [[ "$value" =~ ^-[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$ ]] ||
+        die "invalid CLIENT_ID_SUFFIX (expected empty or -<lowercase-dns-label>): $value"
+      # #400 (acceptance) — `agents-jukebox-console` + suffix `-web…` lands on
+      # `agents-jukebox-console-web…`, the confidential web client's id (bare
+      # for the development instance, or another instance's `-web<suffix>`
+      # form). Two instances would then reconcile one client with opposite
+      # publicClient flags. Reserve the whole -web prefix.
+      case "$value" in
+        -web*) die "invalid CLIENT_ID_SUFFIX: the -web prefix collides with the agents-jukebox-console-web client id — pick a different suffix: $value" ;;
+      esac
+      ;;
     MAAS_PROXY_ENABLED)
       # #230 — opt-in MaaS Anthropic translating proxy; default false.
       [ -z "$value" ] || [[ "$value" =~ ^(true|false)$ ]] ||
@@ -325,8 +361,15 @@ _param_validate() {
 # `$(...)`/backtick in a value that later lands inside a heredoc or template
 # would be a trap for the next person who changes this file).
 load_params() {
-  local file="$1" line key value
+  local file="$1" line key value k
   [ -f "$file" ] || die "params file not found: $file"
+  # #400 (acceptance) — the params file is the ONLY source of these values:
+  # clear every allowlisted key first, so an inherited/exported
+  # CLIENT_ID_SUFFIX (or any other param) can never leak into an instance
+  # whose file does not mention it. Defaults are applied after the read.
+  for k in "${PARAM_KEYS[@]}"; do
+    unset "$k"
+  done
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] && continue
     case "$line" in
@@ -358,6 +401,24 @@ load_params() {
   # quota; see params.env.example for the sizing formula.
   : "${AGENT_MAX_PER_USER:=5}"
   : "${AGENT_MAX_KEPT_VOLUMES_PER_USER:=5}"
+  # #401 — agent volumes. An OMITTED class inherits the legacy shared
+  # STORAGE_CLASS_RWX (the pre-#401 pair); an EXPLICIT EMPTY class means the
+  # cluster's default class and must not fall back to it. The access mode
+  # follows the legacy pair (RWX) only when the effective class IS the
+  # STORAGE_CLASS_RWX value, so every pre-#401 params file keeps today's
+  # behaviour while a params file naming its own single-attach class gets
+  # ReadWriteOnce. An explicit AGENT_VOLUME_ACCESS_MODE always wins.
+  if [ -z "${AGENT_VOLUME_STORAGE_CLASS+x}" ]; then
+    AGENT_VOLUME_STORAGE_CLASS="${STORAGE_CLASS_RWX:-}"
+  fi
+  if [ -z "${AGENT_VOLUME_ACCESS_MODE:-}" ]; then
+    if [ -n "${STORAGE_CLASS_RWX:-}" ] && [ "$AGENT_VOLUME_STORAGE_CLASS" = "$STORAGE_CLASS_RWX" ]; then
+      AGENT_VOLUME_ACCESS_MODE=ReadWriteMany
+    else
+      AGENT_VOLUME_ACCESS_MODE=ReadWriteOnce
+    fi
+  fi
+  : "${AGENT_VOLUME_BINDING_MODE:=Immediate}"
   : "${STORAGE_QUOTA_ENABLED:=true}"
   : "${STORAGE_QUOTA_PVCS:=30}"
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"
@@ -365,6 +426,9 @@ load_params() {
   : "${POSTGRESQL_NETWORK_POLICY_ENABLED:=true}"
   # #255 — opt-in confidential console client (params.env.example).
   : "${CONSOLE_CLIENT_CONFIDENTIAL:=false}"
+  # #400 (29.2) — the second-instance client id suffix; empty = the
+  # development instance.
+  : "${CLIENT_ID_SUFFIX:=}"
   # #230 — opt-in MaaS Anthropic translating proxy (params.env.example).
   # MAAS_PROXY_HOST is deliberately NOT defaulted here: its default is
   # derived from APPS_DOMAIN and needs `oc`, which offline `check`/`list`
@@ -393,6 +457,14 @@ load_params() {
 console_client_confidential() {
   [ "${CONSOLE_CLIENT_CONFIDENTIAL:-false}" = "true" ]
 }
+
+# #400 (29.2) — the three OIDC client ids this instance owns in the shared
+# realm. The realm template's ids are the bare names; CLIENT_ID_SUFFIX
+# (empty = the development instance) is appended everywhere, so two
+# instances never reconcile each other's clients or redirect URIs.
+client_id_console() { printf 'agents-jukebox-console%s' "${CLIENT_ID_SUFFIX:-}"; }
+client_id_console_web() { printf 'agents-jukebox-console-web%s' "${CLIENT_ID_SUFFIX:-}"; }
+client_id_gateway() { printf 'agents-jukebox-gateway%s' "${CLIENT_ID_SUFFIX:-}"; }
 
 # #230 — the single reading of the MaaS proxy flag (same shape as #255's).
 maas_proxy_enabled() { [ "${MAAS_PROXY_ENABLED:-false}" = "true" ]; }
@@ -556,30 +628,45 @@ _chart_name_version() {
 
 # helm_converge RELEASE CHART VALUES_FILE [extra helm flags...]
 #
-# Compares the live release's values (`helm get values -o json`, jq -S
-# normalized) and chart name+version against VALUES_FILE and CHART. Equal
-# on both → prints "unchanged" and performs no helm call (idempotency,
+# Compares the live release's DEPLOYED revision's values (`helm get values
+# -o json --revision <deployed>`, jq -S normalized) and chart name+version
+# against VALUES_FILE and CHART. Equal on both and the latest revision is
+# `deployed` → prints "unchanged" and performs no helm call (idempotency,
 # ADR-014). Otherwise runs `helm upgrade --install --reset-values`.
+#
+# #323 — `helm get values` without `--revision` answers with the LATEST
+# revision's user values, including a FAILED one: after a failed upgrade, the
+# retry would print `unchanged` while the release still runs the older
+# deployed revision. The deployed revision and its status come from
+# `helm status -o json`; when the latest revision is not `deployed`, the
+# comparison is skipped and the converge runs (or reports the failure).
 helm_converge() {
   local release="$1" chart="$2" values_file="$3"
   shift 3
   local extra=("$@")
   local want_json have_json live_chart want_chart
+  local status_json="" status_phase="" status_rev=""
 
   want_json=$(yq -o=json "$values_file" | jq -S .)
   want_chart=$(_chart_name_version "$chart")
 
-  if have_json=$(helm get values "$release" -n "$NS" -o json 2>/dev/null); then
-    have_json=$(printf '%s' "$have_json" | jq -S .)
-    live_chart=$(helm list -n "$NS" -o json | jq -r --arg r "$release" '.[] | select(.name==$r) | .chart')
+  if status_json=$(helm status "$release" -n "$NS" -o json 2>/dev/null); then
+    status_phase=$(printf '%s' "$status_json" | jq -r '.info.status // ""')
+    status_rev=$(printf '%s' "$status_json" | jq -r '.version // ""')
+    live_chart=$(printf '%s' "$status_json" |
+      jq -r '((.chart.metadata.name // "") + "-" + (.chart.metadata.version // ""))')
   else
-    have_json=""
     live_chart=""
   fi
 
-  if [ -n "$have_json" ] && [ "$have_json" = "$want_json" ] && [ "$live_chart" = "$want_chart" ]; then
-    log "unchanged"
-    return 0
+  if [ "$status_phase" = "deployed" ] && [ -n "$status_rev" ]; then
+    if have_json=$(helm get values "$release" -n "$NS" -o json --revision "$status_rev" 2>/dev/null); then
+      have_json=$(printf '%s' "$have_json" | jq -S .)
+      if [ "$have_json" = "$want_json" ] && [ "$live_chart" = "$want_chart" ]; then
+        log "unchanged"
+        return 0
+      fi
+    fi
   fi
 
   helm upgrade --install --reset-values -n "$NS" -f "$values_file" "${extra[@]}" "$release" "$chart"

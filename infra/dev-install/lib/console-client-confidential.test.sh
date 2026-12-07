@@ -529,6 +529,11 @@ render_console_case() {
     CONSOLE_DIGEST=""
     STORAGE_CLASS_RWX="rwx-test"
     STORAGE_CLASS_RWO="rwo-test"
+    # #401 — the resolved agent-volume knobs the values render reads (the
+    # real caller runs load_params first).
+    AGENT_VOLUME_STORAGE_CLASS="rwx-test"
+    AGENT_VOLUME_ACCESS_MODE="ReadWriteMany"
+    AGENT_VOLUME_BINDING_MODE="Immediate"
     AGENT_MAX_PER_USER="5"
     AGENT_MAX_KEPT_VOLUMES_PER_USER="5"
     STORAGE_QUOTA_ENABLED="true"

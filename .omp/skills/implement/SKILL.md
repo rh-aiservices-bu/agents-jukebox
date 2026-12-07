@@ -9,6 +9,39 @@ You orchestrate one ad-hoc task the way `implement-milestone` orchestrates one m
 
 **Task:** the user's prompt text after the skill name is your task description. Quote it verbatim in the spec file as the task's source text.
 
+## Distributed mode (orchestrated implementer)
+
+When `JUKEBOX_SEAT` names an implementer seat (`omp-1`, `omp-2`, `omp-3`,
+`strong`), this session is one issue of the coding orchestra
+(`docs/development/coding-orchestra.md`, #403). The deltas:
+
+- **One issue, one session.** The loop already claimed the issue and its
+  prompt names it; read the issue and every comment — the latest Spec
+  comment is the construction contract and the dated Decision comments are
+  authoritative. When the pull request is open (or the issue is blocked),
+  stop. Never keep context between issues.
+- **No worktree, no branch dance.** Work in the sandbox's checkout on an
+  issue branch cut from the milestone branch the prompt names
+  (`.omp/RULES.md` § The coding orchestra). There is no `wt/*` branch and
+  no local orchestrator to hand a worktree to.
+- **Pipeline from the label.** The issue's `pipeline/*` label is the plan's
+  decision; run that pipeline's gates. No user confirmation step exists in
+  the orchestra — the owner approved the milestone plan before the wave.
+- **Push and open the pull request without asking** (the orchestra
+  amendment). Never merge, never close the issue, never touch another
+  issue's branch. Post the status as an issue comment.
+- **Model and effort** come from the launch overlay the loop passed
+  (`omp --config`); never choose one in the prompt and never edit the
+  model configuration at all — the overlay, `.omp/config.yml` or a
+  provider config: not to add, replace, reorder or remove a model, raise
+  an effort or thinking level, or fall back to another model. On a model
+  error (`model not found`, a provider refusal) stop and report it on the
+  issue instead of repairing it — a free seat that reaches a paid model is
+  a cost breach (29.6, #404).
+- **The chain of custody still holds**: you write, the pilot's fresh
+  reviewers review, the pilot (or its acceptance seat) accepts. Answer
+  review comments on the pull request and push the fix commits there.
+
 ## Step 1: Branch
 
 1. **Resume.** The report scratchpad is wiped on session restart. First look for an existing `wt/*` branch or `/workspace/.omp/worktrees/task-*` worktree. If one exists, name its slug to the user and ask whether this invocation resumes it. If yes, reuse the slug. If the spec or blueprint file is gone from the scratchpad, ask the user for the original task text and, with their OK, discard `wt/<slug>` and re-run steps 2–4 (new spec, re-confirm, then L1/F1); never continue from its commits without the blueprint. Otherwise continue from the worktree's commits. If no, stop until the user discards it (one task at a time). Discard, from the main checkout and after the user confirms its uncommitted edits can go: `git worktree remove --force <W>` (an abandoned worktree usually holds uncommitted edits), `git branch -f wt/<slug> HEAD`, `git branch -d wt/<slug>`. On the *no* path, if the current branch then has no commits beyond `dev`, check out `dev` before step 4 so the new task does not land on the discarded task's branch.

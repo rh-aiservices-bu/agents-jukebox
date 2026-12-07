@@ -86,7 +86,7 @@ _realm_reconcile_client() {
   # console) need the callback and post-logout entries.
   local redirect_uri="" post_logout="" web_origin=""
   case "$client_id" in
-    agents-jukebox-console | agents-jukebox-console-web)
+    "$(client_id_console)" | "$(client_id_console_web)")
       redirect_uri="${PUBLIC_URL}/api/auth/callback"
       post_logout="${PUBLIC_URL}/"
       web_origin="${PUBLIC_URL}"
@@ -487,6 +487,43 @@ _realm_ensure_nonadmin_test_user() {
   _realm_ensure_single_test_user "$username" "$(nonadmin_test_user_password_path "$NS" "$username")" ""
 }
 
+# #400 (29.2) — the template's clients with this instance's suffix applied.
+# Only the three client ids the instance owns are touched (and the
+# gateway-audience mapper's `included.client.audience` that names the
+# gateway client); the shared api/audience clients and the groups are
+# reconciled as-is, so two instances in one realm never overwrite each
+# other's client or redirect configuration.
+_realm_clients_json() {
+  local tpl="$1"
+  jq -c --arg suffix "${CLIENT_ID_SUFFIX:-}" '
+    .clients[]?
+    | if (.clientId == "agents-jukebox-console"
+          or .clientId == "agents-jukebox-console-web"
+          or .clientId == "agents-jukebox-gateway")
+      then .clientId = (.clientId + $suffix)
+           | (.protocolMappers // []) |= map(
+               if (.config["included.client.audience"]? // "") == "agents-jukebox-gateway"
+               then .config["included.client.audience"] = "agents-jukebox-gateway" + $suffix
+               else . end)
+      else . end' "$tpl"
+}
+
+# #400 (29.2) — proves this instance's three OIDC clients exist in the
+# shared realm. Secret-free: only `[]`-length crosses the pipe, and the ids
+# are computed from CLIENT_ID_SUFFIX. A wrong suffix would otherwise surface
+# as an invalid_client at the first console login.
+_verify_instance_clients() {
+  kc_token
+  local id
+  for id in "$(client_id_console)" "$(client_id_console_web)" "$(client_id_gateway)"; do
+    if ! kc_api GET "/clients?clientId=${id}" | jq -e 'length > 0' >/dev/null; then
+      log "verify: client ${id} not found in realm ${REALM}"
+      return 1
+    fi
+  done
+  return 0
+}
+
 # --- the `realm` step ------------------------------------------------------
 
 step_realm() {
@@ -529,7 +566,7 @@ step_realm() {
     if _realm_reconcile_client "$client_json"; then
       changed=1
     fi
-  done < <(jq -c '.clients[]' "$tpl")
+  done < <(_realm_clients_json "$tpl")
 
   if console_client_confidential; then
     # Reverse sync (#255, retargeted by #285): the template's confidential
@@ -541,9 +578,9 @@ step_realm() {
     # its template `publicClient: true` also heals a realm an earlier
     # flag-on run left confidential.
     local web_id
-    web_id=$(kc_api GET '/clients?clientId=agents-jukebox-console-web' | jq -r '.[0].id // empty') ||
-      die "failed to look up client agents-jukebox-console-web after the reconcile"
-    [ -n "$web_id" ] || die "client agents-jukebox-console-web not found after the reconcile"
+    web_id=$(kc_api GET "/clients?clientId=$(client_id_console_web)" | jq -r '.[0].id // empty') ||
+      die "failed to look up client $(client_id_console_web) after the reconcile"
+    [ -n "$web_id" ] || die "client $(client_id_console_web) not found after the reconcile"
     if _realm_sync_console_client_secret "$web_id"; then
       changed=1
     fi
@@ -618,8 +655,8 @@ _realm_sync_console_client_secret() {
     # flag) is not the same failure as a client that is genuinely still
     # public. The second read is still pipe-only.
     kc_api GET "/clients/${id}" | jq -e '.publicClient != null' >/dev/null ||
-      die "failed to read client agents-jukebox-console-web while syncing its secret"
-    die "client agents-jukebox-console-web is still public; it has no client secret — re-run the 'realm' step (it reconciles the web client from the realm template)"
+      die "failed to read client $(client_id_console_web) while syncing its secret"
+    die "client $(client_id_console_web) is still public; it has no client secret — re-run the 'realm' step (it reconciles the web client from the realm template)"
   fi
 
   # Validation-first read (the step_oidc_secret pattern): an absent or
@@ -685,14 +722,14 @@ _verify_console_client_confidential() {
   # drops `false`, which is exactly the value that proves the web client
   # confidential. The type guard emits the boolean as `true`/`false` and
   # nothing for a missing field or an empty list.
-  if ! web_public=$(kc_api GET '/clients?clientId=agents-jukebox-console-web' |
+  if ! web_public=$(kc_api GET "/clients?clientId=$(client_id_console_web)" |
     jq -r '.[0].publicClient | if type == "boolean" then tostring else empty end') ||
     [ -z "$web_public" ]; then
-    log "verify: could not read client agents-jukebox-console-web from Keycloak"
+    log "verify: could not read client $(client_id_console_web) from Keycloak"
     return 1
   fi
   if [ "$web_public" != "false" ]; then
-    log "verify: console web client agents-jukebox-console-web is not confidential"
+    log "verify: console web client $(client_id_console_web) is not confidential"
     return 1
   fi
   oc -n "$NS" get secret agents-jukebox-console-client -o json |
@@ -710,15 +747,15 @@ _verify_console_client_confidential() {
   # the secret read is validated first so an unreadable value is not
   # misreported as staleness.
   local web_id
-  if ! web_id=$(kc_api GET '/clients?clientId=agents-jukebox-console-web' |
+  if ! web_id=$(kc_api GET "/clients?clientId=$(client_id_console_web)" |
     jq -r '.[0].id | if type == "string" then . else empty end') ||
     [ -z "$web_id" ]; then
-    log "verify: could not read client agents-jukebox-console-web from Keycloak"
+    log "verify: could not read client $(client_id_console_web) from Keycloak"
     return 1
   fi
   if ! kc_api GET "/clients/${web_id}/client-secret" |
     jq -e '(.value // "") | strings | length > 0' >/dev/null; then
-    log "verify: could not read the client secret of agents-jukebox-console-web from Keycloak"
+    log "verify: could not read the client secret of $(client_id_console_web) from Keycloak"
     return 1
   fi
   if ! kc_api GET "/clients/${web_id}/client-secret" |
@@ -727,14 +764,14 @@ _verify_console_client_confidential() {
     log "verify: Secret agents-jukebox-console-client/client-secret is stale — it is not the current agents-jukebox-console-web secret; run 'install.sh realm console' (the 'realm' step owns the value)"
     return 1
   fi
-  if ! console_public=$(kc_api GET '/clients?clientId=agents-jukebox-console' |
+  if ! console_public=$(kc_api GET "/clients?clientId=$(client_id_console)" |
     jq -r '.[0].publicClient | if type == "boolean" then tostring else empty end') ||
     [ -z "$console_public" ]; then
-    log "verify: could not read client agents-jukebox-console from Keycloak"
+    log "verify: could not read client $(client_id_console) from Keycloak"
     return 1
   fi
   [ "$console_public" = "true" ] || {
-    log "verify: console client agents-jukebox-console is not public — the openshell CLI device grant needs it public"
+    log "verify: console client $(client_id_console) is not public — the openshell CLI device grant needs it public"
     return 1
   }
 }
@@ -751,8 +788,8 @@ step_oidc_secret() {
   kc_token
 
   local gw_id secret_key
-  gw_id=$(kc_api GET '/clients?clientId=agents-jukebox-gateway' | jq -r '.[0].id // empty')
-  [ -n "$gw_id" ] || die "client agents-jukebox-gateway not found; run the 'realm' step first"
+  gw_id=$(kc_api GET "/clients?clientId=$(client_id_gateway)" | jq -r '.[0].id // empty')
+  [ -n "$gw_id" ] || die "client $(client_id_gateway) not found; run the 'realm' step first"
 
   # The chart's Secret key name for the gateway client secret (values.yaml
   # console.openshell.oidc.secretKey has no default — console-deployment.yaml

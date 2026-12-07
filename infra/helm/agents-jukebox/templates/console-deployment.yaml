@@ -81,6 +81,15 @@ spec:
             - name: LAUNCH_PROVIDER_{{ $harness | upper }}
               value: {{ $providerName | quote }}
             {{- end }}
+            {{- $volumes := .Values.agentVolumes | default dict }}
+            {{- if not (kindIs "invalid" $volumes.accessMode) }}
+            - name: AGENT_VOLUME_ACCESS_MODE
+              value: {{ $volumes.accessMode | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" $volumes.bindingMode) }}
+            - name: AGENT_VOLUME_BINDING_MODE
+              value: {{ $volumes.bindingMode | quote }}
+            {{- end }}
             - name: AGENT_VOLUME_STORAGE_CLASS
               value: {{ .Values.agentVolumes.storageClass | quote }}
             - name: AGENT_VOLUME_SIZE

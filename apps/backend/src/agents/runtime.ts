@@ -44,6 +44,7 @@ import {
   composeAgentDriverConfig,
   SHARED_MOUNT_ROOT,
 } from '../driver-config.js';
+import { POD_REAP_RETRY_MS } from '../gateway/bounds.js';
 import {
   AGENT_RESTART_POLICY,
   type AgentCreateRequest,
@@ -73,7 +74,7 @@ import {
 } from '../policy/override.js';
 import { type ChannelKeyStore, ensureChannelCredential } from '../sessions/index.js';
 import type { AgentStore } from './store.js';
-import { AGENT_LABEL_KEY } from './volumes.js';
+import { AGENT_LABEL_KEY, type AgentVolumes } from './volumes.js';
 
 export { AGENT_LABEL_KEY };
 export const AGENT_KIND_LABEL_KEY = 'agents-jukebox.io/kind';
@@ -523,6 +524,7 @@ export type AgentRuntimeErrorCode =
   | 'agent_runtime_failed'
   | 'agent_runtime_timeout'
   | 'agent_env_invalid'
+  | 'volume_provision_failed' // #401 — the agent's claim did not reach Bound after its sandbox existed
   | 'credential_rule_l4_only' // #212 — create legs only: start (absent) / recreate
   | 'credential_env_var_conflict' // #334 — create legs only: start (absent) / recreate
   | 'skill_install_failed' // #368 — a declared offering skill could not be delivered
@@ -536,6 +538,7 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
   agent_runtime_failed: 502,
   agent_runtime_timeout: 504,
   agent_env_invalid: 500,
+  volume_provision_failed: 502,
   credential_rule_l4_only: 502,
   credential_env_var_conflict: 502,
   skill_install_failed: 502,
@@ -554,6 +557,8 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
   agent_runtime_failed: 'the agent runtime operation failed',
   agent_runtime_timeout: 'the agent runtime operation timed out',
   agent_env_invalid: 'the agent environment could not be composed',
+  volume_provision_failed:
+    'the agent volume could not be provisioned; the claim did not bind and the sandbox was rolled back',
   credential_rule_l4_only:
     'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host',
   credential_env_var_conflict:
@@ -865,6 +870,14 @@ export function createAgentRuntime(deps: {
   // wiring is a compile error, not a silently stale image.
   getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   deleteTimeoutMs: number;
+  // #401 — the agent's own claim: `awaitBound` re-checks (one GET) an
+  // Immediate claim and owns the wait for a `WaitForFirstConsumer` claim,
+  // which binds only once its first pod schedules. Required: a forgotten
+  // wiring must be a compile error, not a silently skipped wait that leaves
+  // a pod pending forever (the silent state this issue removes). The same
+  // `deleteTimeoutMs` above bounds the create retry while the gateway reports
+  // the previous sandbox's workload Pod still holds the volume.
+  volumes: Pick<AgentVolumes, 'awaitBound'>;
   // #183 — the statusMap cache's TTL, test-injectable like
   // network-request-counts.ts's ttlMs. Optional with the compiled-in
   // 3000 default; production never passes it (index.ts unchanged).
@@ -908,6 +921,7 @@ export function createAgentRuntime(deps: {
     listSharedProviders,
     getHarness,
     deleteTimeoutMs,
+    volumes,
     runtimeStore,
     notify,
     statusMapCacheMs,
@@ -934,6 +948,61 @@ export function createAgentRuntime(deps: {
   function assertOwnedByAgent(sandbox: SandboxSummary, agentId: string): void {
     if (sandbox.labels[AGENT_LABEL_KEY] !== agentId) {
       throw new AgentRuntimeError('sandbox_name_conflict');
+    }
+  }
+
+  // #401 — the create leg waits (bounded by the delete budget) while the
+  // gateway reports that the previous sandbox's workload Pod still owns the
+  // volume. That precondition is the only pod-level signal the console has:
+  // its namespaced Role cannot read Pods, and the sandbox name being absent
+  // (deleteAndWait) does not prove the Pod was reaped (#224). Each wait is
+  // followed by a create under a FRESH requestId — replaying the failed id
+  // answers the recorded outcome — and the loop stops at the bound, where
+  // the existing 409 `agent_busy` classification is the named error.
+  // `already_exists` is never retried: the attempt may already have created
+  // the sandbox, and the caller's replay/attribution guard owns that case.
+  async function createSandboxWaitingForPodReap(
+    req: AgentCreateRequest,
+    sandboxName: string,
+  ): Promise<{ sandboxId: string }> {
+    const deadline = Date.now() + deleteTimeoutMs;
+    let attempt = 0;
+    for (;;) {
+      try {
+        return await gateway.createAgentSandbox(req);
+      } catch (err) {
+        if (!isWorkloadPodUidMismatch(err) || Date.now() >= deadline) {
+          throw err;
+        }
+        attempt += 1;
+        const wait = Math.min(POD_REAP_RETRY_MS, Math.max(0, deadline - Date.now()));
+        warn(
+          `agent create: ${sandboxName}: a workload Pod from an earlier sandbox still holds the volume; ` +
+            `waiting ${wait}ms for it to be reaped (retry ${attempt})`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        // The deadline bounds the RETRIES, not the create RPC: never issue a
+        // fresh create after the delete window has closed (a short configured
+        // delete timeout must not be stretched to one full retry interval).
+        if (Date.now() >= deadline) {
+          throw err;
+        }
+        req = { ...req, requestId: randomUUID() };
+      }
+    }
+  }
+
+  // #401 — the claim must be Bound before a create/start step reports the
+  // sandbox as starting. With `WaitForFirstConsumer` this is the first moment
+  // it can bind (its first pod exists); with `Immediate` it is already Bound
+  // and this is one GET. A claim that does not bind is the volume-specific
+  // failure (the pod cannot schedule), reported as the named
+  // `volume_provision_failed` — never a silent `starting`.
+  async function awaitVolumeBound(agent: Agent): Promise<void> {
+    try {
+      await volumes.awaitBound(agent.volumeName);
+    } catch (err) {
+      throw new AgentRuntimeError('volume_provision_failed', err);
     }
   }
 
@@ -1388,7 +1457,7 @@ export function createAgentRuntime(deps: {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
     try {
-      acceptedSandboxId = (await gateway.createAgentSandbox(req)).sandboxId;
+      acceptedSandboxId = (await createSandboxWaitingForPodReap(req, agent.sandboxName)).sandboxId;
     } catch (err) {
       if (errorCode(err) !== 'already_exists') {
         throw mapCreateError(err);
@@ -1404,8 +1473,12 @@ export function createAgentRuntime(deps: {
       try {
         // #373 r4 — a fresh requestId cannot be replayed, so an ACCEPT here
         // is attributable to the sandbox this operation created.
-        acceptedSandboxId = (await gateway.createAgentSandbox({ ...req, requestId: randomUUID() }))
-          .sandboxId;
+        acceptedSandboxId = (
+          await createSandboxWaitingForPodReap(
+            { ...req, requestId: randomUUID() },
+            agent.sandboxName,
+          )
+        ).sandboxId;
       } catch (err) {
         if (errorCode(err) !== 'already_exists') {
           throw mapCreateError(err);
@@ -1423,6 +1496,25 @@ export function createAgentRuntime(deps: {
       // or another actor created the replacement): its composition is
       // unknown here and must not be claimed.
       acceptedSandboxId = null;
+    }
+    // #401 — the claim must be Bound before this step reports the sandbox as
+    // starting. With `WaitForFirstConsumer` the first pod exists only now, so
+    // this is the first moment the claim can bind; with `Immediate` it is
+    // already Bound (one GET). A claim that never binds — the pod cannot
+    // schedule for the volume — fails with the route's named 502
+    // `volume_provision_failed`, so the row reaches `error` at the attempt
+    // bound instead of a silent indefinite starting (design 4). Recovery is
+    // NON-DESTRUCTIVE (owner decision 2026-12-07): the pinned gateway's
+    // `DeleteSandbox` admits by sandbox NAME only (no id precondition), so
+    // an automatic rollback could delete a sandbox that replaced this one's
+    // name during the bind wait. The sandbox is left in place: Stop only
+    // halts its workload and Start reuses it (its composition marker stays
+    // fail-closed because the catch precedes setComposition), so the
+    // operator's Recreate replaces it — or the agent Delete discards it.
+    try {
+      await volumes.awaitBound(agent.volumeName);
+    } catch (err) {
+      throw new AgentRuntimeError('volume_provision_failed', err);
     }
     if (acceptedSandboxId !== null) {
       // #373 — record what this create ACTUALLY composed, in the same
@@ -1554,8 +1646,15 @@ export function createAgentRuntime(deps: {
         return 'starting';
       }
       case 'provisioning':
-      case 'starting':
+      case 'starting': {
+        // #401 — an existing sandbox is still provisioning/starting, but its
+        // claim may not have bound yet (a WaitForFirstConsumer pod that
+        // cannot schedule for the volume). Re-check here so a later attempt
+        // re-waits and fails with the named code instead of answering a
+        // silent `starting` forever; an Immediate claim returns on one GET.
+        await awaitVolumeBound(fresh.agent);
         return 'starting';
+      }
       case 'ready':
         return 'running';
       case 'stopping':

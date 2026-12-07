@@ -18,6 +18,7 @@ harmful — prune it.
 | Status | Where are we right now? | [`project/status.md`](project/status.md) |
 | Spikes | What is unverified, and what did we learn? | [`project/spikes/`](project/spikes/) |
 | Workflow | How do we work? | [`../CONTRIBUTING.md`](../CONTRIBUTING.md); several sessions on one checkout: [`development/parallel-sessions.md`](development/parallel-sessions.md) |
+| Coding orchestra | How does a milestone run across sandboxes? | [`development/coding-orchestra.md`](development/coding-orchestra.md) — the distributed mode of the milestone skills (#403) |
 | Changelog | What changed? | [`../CHANGELOG.md`](../CHANGELOG.md) |
 
 ## Rules

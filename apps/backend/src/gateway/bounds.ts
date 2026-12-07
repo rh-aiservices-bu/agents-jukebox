@@ -14,3 +14,13 @@ export const SANDBOX_LIST_MAX_PAGES = 100;
 
 /** `listServices`'s per-page loop (#113). */
 export const SERVICE_LIST_MAX_PAGES = 100;
+
+/** #401 — the create leg's retry interval while the gateway's kubernetes
+ *  driver reports the previous sandbox's workload Pod still holds the volume
+ *  (`agents/runtime.ts` `createSandboxWaitingForPodReap`). The retry window is
+ *  the deployment's `AGENT_SANDBOX_DELETE_TIMEOUT_MS` (the delete whose Pod is
+ *  being reaped), and the reconciler lease envelope prices the resulting
+ *  create calls (`reconciler/lease.ts`), so the interval lives here — this
+ *  module has no imports. 10 s keeps a 45 s delete budget at ~5 retries
+ *  (`lessons.md`: the Pod was gone within a minute, #224). */
+export const POD_REAP_RETRY_MS = 10_000;

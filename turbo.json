@@ -1,6 +1,7 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "agentGuidance": false,
+  "globalEnv": ["JUKEBOX_SEAT", "JUKEBOX_DEV_NAMESPACE"],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],

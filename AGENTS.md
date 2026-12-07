@@ -123,3 +123,11 @@ task needs, don't guess.
   shared test database, live-cluster lock, message bus, merge claim. The
   CPU-lock line is restated in every subagent brief. Never merge to `dev`
   without the owner.
+- **The coding orchestra:** a milestone can instead run across sandboxes —
+  a pilot and implementer seats. Read
+  [`docs/development/coding-orchestra.md`](docs/development/coding-orchestra.md);
+  the permission delta is in `.omp/RULES.md` § The coding orchestra
+  (implementers push and open their pull request without asking, the
+  pilot merges into `milestone/*` and deploys to the development
+  namespace; `dev`/`main`, the stable namespace and Helm uninstall stay
+  with the owner).

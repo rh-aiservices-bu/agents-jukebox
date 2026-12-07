@@ -3779,6 +3779,7 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
     const calls: string[] = [];
     const volumes: AgentVolumes = {
       async provision() {},
+      async awaitBound() {},
       async remove() {
         calls.push('volume-remove');
       },
@@ -4097,6 +4098,7 @@ describe('DELETE /api/agents/:id lifecycle outcome (#224)', () => {
     const calls: string[] = [];
     const volumes: AgentVolumes = {
       async provision() {},
+      async awaitBound() {},
       async remove() {
         calls.push('volume-remove');
       },
@@ -4326,6 +4328,7 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
     };
     const volumes: AgentVolumes = {
       async provision() {},
+      async awaitBound() {},
       async remove() {
         calls.push('volume-remove');
       },

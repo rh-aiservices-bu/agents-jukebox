@@ -278,6 +278,10 @@ async function run(): Promise<void> {
     listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
     getHarness: (harness) => harnessStore.getHarness(harness),
     deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+    // #401 — the same AgentVolumes instance the routes use: the create/start
+    // steps wait for the agent claim to bind after the sandbox exists (a
+    // WaitForFirstConsumer claim's first pod is what binds it).
+    volumes: agentVolumes,
     // #372 — the intent writes and the runtime row; the reconciler shares
     // the same bound store.
     runtimeStore: agentRuntimeStore,
@@ -622,6 +626,7 @@ async function run(): Promise<void> {
       deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
       rpcTimeoutMs: config.rpcTimeoutMs,
       rpcCreateTimeoutMs: config.rpcCreateTimeoutMs,
+      bindTimeoutMs: agentVolumeConfig.bindTimeoutMs,
       dbStatementTimeoutMs: dbConfig.statementTimeoutMs,
       dbQueryTimeoutMs: dbConfig.queryTimeoutMs,
       dbConnectTimeoutMs: dbConfig.connectTimeoutMs,
