@@ -13,6 +13,19 @@ makes the minimal change (a realm-resource `PUT`, a `helm upgrade
 else changed is the idempotency check — the second run should print
 `unchanged` at every step.
 
+`unchanged` for a Helm step means the release's **deployed** revision
+carries the same values and chart. A failed latest revision never
+short-circuits: the retry runs `helm upgrade --install` and reports
+Helm's own error, instead of claiming success while the pod still runs
+the previous image (#323). If that retry fails with
+`Apply failed … conflict with "<field manager>"`, an earlier
+`kubectl set image`/`patch` left a foreign field manager on the object;
+the recovery is to hand ownership back before re-running the step
+(`kubectl apply --server-side --force-conflicts --field-manager=helm`,
+or Helm's `--take-ownership`). The recipe does not pass `--take-ownership`
+itself yet: its no-op behaviour on a clean release has not been verified
+live.
+
 ## Prerequisites
 
 - An OpenShift cluster, with an `oc` session that passes `oc auth can-i

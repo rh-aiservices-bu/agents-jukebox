@@ -1038,7 +1038,11 @@ Each step below names the `install.sh` step that performs it
 order, top to bottom, with a provider-credentials reminder printed at
 the end). Every step converges: re-running it with nothing changed
 prints `unchanged` and makes no API call that would show up as a new
-Helm revision or a Keycloak write.
+Helm revision or a Keycloak write. A Helm step prints `unchanged` only
+when the release's **deployed** revision carries the same values and
+chart; a failed latest revision always re-runs the converge, so a retry
+can never report success while the release still runs the previous image
+(#323, `lib/helm-converge.test.sh`).
 
 ### 0. Preflight — `check`
 
