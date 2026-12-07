@@ -302,3 +302,35 @@ by the sweep and cleared by every intent. The audit line is the committed
 intent's, never a retry's (ADR-015 amendment 2026-12-06). No env knob, no
 chart value: the cadence, the 24 h hold cap and the 5 s hold-exec bound are
 compiled constants with test seams.
+
+**Amendment 2026-12-06, fix r2 (#374 acceptance gaps).** Four evidence gaps
+in the first landing are closed:
+
+- **Baseline without a session word.** Migration `031-idle-baseline.sql` adds
+  `agent_runtime.running_since`, written by the reconciler's finish on the
+  observed → `running` transition (cleared when the row leaves running, set
+  by the upgrade seed, backfilled from `updated_at` for already-running
+  rows). Chat with no live session tier is idle from the latest of that
+  stamp and `last_activity_at`, so an agent started and never prompted warns
+  and sleeps at the period. An activity stamp older than the current run is
+  clamped to the run start: a wake never inherits a stale idle age.
+- **All sessions, not the last reporter.** `agent_status.session_state` is
+  overwritten by whichever session reported last. The sweep and the guarded
+  stop both test every session's last lifecycle event: a session whose last
+  transition is `turn_started` in the current run (the event is not older
+  than `running_since`) blocks the stop. A `turn_started` left by a previous
+  run whose host died mid-turn is ignored, so a restart cannot pin the agent
+  running forever.
+- **Provisioned interfaces.** `agents.runtime_resources->'interface'->'supported'`
+  refines the catalog class: an offering that declares only `web` on a
+  terminal-capable harness is web-only and never stops; an agent with no
+  offering declaration keeps its catalog class. The cached class read stays
+  per harness.
+- **A visible warning always precedes the stop.** A due decision with no
+  published deadline, or one more than the warning grace away (a period
+  shortened while the agent was idle), republishes `idle_stop_at` at
+  now + two sweeps and defers; a deadline within the grace is waited out.
+  The guarded stop also requires the deadline it acted on to still be the
+  stored value, so a concurrent intent that cleared the warning aborts the
+  write. The SQL `has_active_turn` predicate is duplicated in the guard on
+  purpose (sweep snapshot vs. row-lock re-check); keep the two in step.

@@ -471,6 +471,16 @@ export async function finishClaim(
             SET lease_holder = NULL,
                 lease_expires_at = NULL,
                 observed_state = $3,
+                -- #374 fix r2 — the observed -> running transition's durable
+                -- stamp, the chat class's baseline when no session activity
+                -- exists yet. A repeated running outcome keeps it; leaving
+                -- running clears it (SET expressions read the old row).
+                running_since = CASE
+                  WHEN $3::text = 'running' AND observed_state IS DISTINCT FROM 'running'
+                    THEN now()
+                  WHEN $3::text <> 'running' THEN NULL
+                  ELSE running_since
+                END,
                 applied_generation = GREATEST(applied_generation, $4::int),
                 attempts = $5,
                 last_error = $6,

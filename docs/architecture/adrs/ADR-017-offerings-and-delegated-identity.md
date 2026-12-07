@@ -216,7 +216,7 @@ document. Evidence: `__tests__/offering-validate.test.ts`,
    `offering_start_error`. *Flag:* the spec expected `025` for the release
    and `026` for the ledger; the ledger ships as
    `027-provision-requests.sql` (`026-agent-runtime.sql` lands with M26, so
-   that lane's later migrations are `028`–`030`).
+   that lane's later migrations are `028`–`031`).
 2. **The recorded release is the runtime on every create and recreate.**
    `resolveAgentRuntime` (`agents/runtime.ts`) uses the recorded
    `image_pin`/`runtime_resources` when present: image, CPU/memory and the

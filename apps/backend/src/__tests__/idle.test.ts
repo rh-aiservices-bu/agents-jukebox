@@ -17,11 +17,13 @@ import {
   decideIdleStop,
   effectiveIdleMinutes,
   IDLE_PROMPT_GRACE_MS,
+  IDLE_WARNING_GRACE_MS,
   type IdleEvidence,
   type IdleStopSweeper,
   type IdleSweepResult,
   idleSinceOf,
   RECONCILE_IDLE_INTERVAL_MS,
+  refinedIdleClass,
 } from '../reconciler/idle.js';
 
 const T = new Date('2026-01-01T00:00:00.000Z');
@@ -37,6 +39,8 @@ function evidence(over: Partial<IdleEvidence> = {}): IdleEvidence {
     reportedState: null,
     manifestState: null,
     lastActivityAt: T,
+    runningSince: null,
+    hasActiveTurn: false,
     terminalAttached: false,
     pendingPermission: false,
     undeliveredPrompt: false,
@@ -57,6 +61,9 @@ function candidate(over: Partial<IdleCandidate> = {}): IdleCandidate {
     reportedState: null,
     manifestState: null,
     lastActivityAt: T,
+    runningSince: null,
+    hasActiveTurn: false,
+    provisionedInterfaces: null,
     hasPendingPermission: false,
     hasUndeliveredPrompt: false,
     ...over,
@@ -75,11 +82,43 @@ describe('effectiveIdleMinutes (D5)', () => {
 });
 
 describe('idleSinceOf (D4 evidence)', () => {
-  it('chat: the session tier idle word is required', () => {
+  it('chat: a live non-idle session word blocks; an idle word counts', () => {
     expect(idleSinceOf('chat', evidence({ sessionState: 'idle' }))).toEqual(T);
-    for (const state of ['working', 'blocked', 'error', null]) {
+    for (const state of ['working', 'blocked', 'error']) {
       expect(idleSinceOf('chat', evidence({ sessionState: state }))).toBeUndefined();
     }
+  });
+
+  it('chat fix r2: a cleared tier is idle from the run start (never-used agent)', () => {
+    // No session, no activity, no run start: not evidence.
+    expect(
+      idleSinceOf('chat', evidence({ sessionState: null, lastActivityAt: null })),
+    ).toBeUndefined();
+    // A fresh chat agent: the run start alone starts the clock.
+    expect(
+      idleSinceOf('chat', evidence({ sessionState: null, lastActivityAt: null, runningSince: T })),
+    ).toEqual(T);
+    // A stale activity stamp from a previous run never makes the agent
+    // older than the current run.
+    expect(
+      idleSinceOf(
+        'chat',
+        evidence({ sessionState: null, lastActivityAt: at(-10), runningSince: T }),
+      ),
+    ).toEqual(T);
+  });
+
+  it('fix r2: any session active turn blocks chat and terminal', () => {
+    for (const className of ['chat', 'terminal'] as const) {
+      expect(idleSinceOf(className, evidence({ hasActiveTurn: true }))).toBeUndefined();
+    }
+  });
+
+  it('fix r2: an idle stamp older than this run is clamped to the run start', () => {
+    expect(idleSinceOf('chat', evidence({ lastActivityAt: at(-5), runningSince: T }))).toEqual(T);
+    expect(idleSinceOf('terminal', evidence({ lastActivityAt: at(-5), runningSince: T }))).toEqual(
+      T,
+    );
   });
 
   it('terminal: the M12 precedence without aging', () => {
@@ -138,6 +177,30 @@ describe('idleSinceOf (D4 evidence)', () => {
     expect(
       idleSinceOf('terminal', evidence({ lastActivityAt: null, sessionState: null })),
     ).toBeUndefined();
+  });
+});
+
+describe('refinedIdleClass (fix r2, provisioned interfaces)', () => {
+  it('a web-only offering on a terminal-capable harness is web', () => {
+    expect(refinedIdleClass('terminal', ['web'])).toBe('web');
+    expect(refinedIdleClass('chat', ['web'])).toBe('web');
+  });
+
+  it('a catalog web-only harness stays web whatever the declaration', () => {
+    expect(refinedIdleClass('web', ['terminal', 'chat'])).toBe('web');
+    expect(refinedIdleClass('web', null)).toBe('web');
+  });
+
+  it('chat and terminal follow the provisioned declaration', () => {
+    expect(refinedIdleClass('chat', ['chat', 'terminal', 'web'])).toBe('chat');
+    expect(refinedIdleClass('chat', ['terminal', 'web'])).toBe('terminal');
+    expect(refinedIdleClass('terminal', ['terminal', 'web'])).toBe('terminal');
+    expect(refinedIdleClass('terminal', ['chat', 'web'])).toBe('web');
+  });
+
+  it('no declaration falls back to the catalog class', () => {
+    expect(refinedIdleClass('chat', null)).toBe('chat');
+    expect(refinedIdleClass('terminal', null)).toBe('terminal');
   });
 });
 
@@ -299,7 +362,9 @@ function setup(
   const warn = vi.fn();
   const sweeper = createIdleStopSweeper({
     store: {
-      listIdleCandidates: async () => [...candidates],
+      // Each sweep re-reads the persisted deadline, as the SQL store would.
+      listIdleCandidates: async () =>
+        candidates.map((c) => ({ ...c, idleStopAt: deadlines.get(c.agentId) ?? null })),
       setDeadline,
     },
     runtime: { idleClass: classRead, readIdleHold: readHold },
@@ -344,7 +409,7 @@ function setup(
 
 describe('the sweep shell', () => {
   it('a due chat agent commits one guarded system stop and one audit line', async () => {
-    const s = setup([candidate()]);
+    const s = setup([candidate({ idleStopAt: at(30) })]);
     const result = await s.sweep();
     expect(result).toEqual({
       candidates: 1,
@@ -363,6 +428,8 @@ describe('the sweep shell', () => {
         idleSince: T,
         // #374 fix r1 — two sweeps of delivered-prompt grace.
         promptGraceSince: new Date(at(31).getTime() - IDLE_PROMPT_GRACE_MS),
+        // #374 fix r2 — the warning the sweep acted on.
+        warnUntil: at(30),
         attached: expect.any(Function),
       },
     );
@@ -376,7 +443,7 @@ describe('the sweep shell', () => {
   });
 
   it('an attach during the hold exec aborts at the guarded write (fix r1)', async () => {
-    const s = setup([candidate()], {
+    const s = setup([candidate({ idleStopAt: at(30) })], {
       attachDuringHold: true,
       // The store re-reads the attachment predicate under its lock; here the
       // fake commits only when the guard still sees no socket.
@@ -395,7 +462,7 @@ describe('the sweep shell', () => {
 
   it('a second sweep whose guarded write did not commit audits nothing', async () => {
     let commits = true;
-    const s = setup([candidate()], {
+    const s = setup([candidate({ idleStopAt: at(30) })], {
       intent: (agentId) =>
         commits ? committedState(agentId) : { ...committedState(agentId), committed: false },
     });
@@ -410,6 +477,7 @@ describe('the sweep shell', () => {
     ['terminal socket attached', candidate({ idleStopAt: at(30) }), { attached: true }],
     ['pending permission', candidate({ idleStopAt: at(30), hasPendingPermission: true }), {}],
     ['undelivered prompt', candidate({ idleStopAt: at(30), hasUndeliveredPrompt: true }), {}],
+    ['active turn in another session', candidate({ idleStopAt: at(30), hasActiveTurn: true }), {}],
   ] as const)(
     'the exclude condition %s writes no intent and clears the deadline',
     async (_n, c, o) => {
@@ -430,7 +498,7 @@ describe('the sweep shell', () => {
   });
 
   it('holds: an active hold suppresses the stop and publishes its expiry', async () => {
-    const s = setup([candidate()], { hold: at(35) });
+    const s = setup([candidate({ idleStopAt: at(30) })], { hold: at(35) });
     const result = await s.sweep();
     expect(s.intent).not.toHaveBeenCalled();
     expect(result.held).toBe(1);
@@ -438,7 +506,7 @@ describe('the sweep shell', () => {
   });
 
   it('a hold read failure defers, warns with a code and retries next sweep', async () => {
-    const s = setup([candidate()], { hold: new Error('gateway down') });
+    const s = setup([candidate({ idleStopAt: at(30) })], { hold: new Error('gateway down') });
     await s.sweep();
     await s.sweep();
     expect(s.intent).not.toHaveBeenCalled();
@@ -450,7 +518,7 @@ describe('the sweep shell', () => {
   });
 
   it('an expired/absent hold stops normally', async () => {
-    const s = setup([candidate()]);
+    const s = setup([candidate({ idleStopAt: at(30) })]);
     await s.sweep();
     expect(s.intent).toHaveBeenCalledTimes(1);
   });
@@ -465,7 +533,7 @@ describe('the sweep shell', () => {
     expect(notDue.intent).not.toHaveBeenCalled();
     expect(notDue.lastDeadline(AGENT_A)).toEqual(at(120));
 
-    const due = setup([candidate({ harness: 'qcbox' })], {
+    const due = setup([candidate({ harness: 'qcbox', idleStopAt: at(120) })], {
       idleClass: () => 'terminal',
       quotas: { idleStopMinutes: 30, idleStopTerminalMinutes: 120 },
       now: at(120),
@@ -517,14 +585,17 @@ describe('the sweep shell', () => {
   });
 
   it('a catalog read failure skips one agent and evaluates the rest', async () => {
-    const s = setup([candidate(), candidate({ agentId: AGENT_B, harness: 'qcbox' })], {
-      idleClass: (harness) => {
-        if (harness === 'qcbox') {
-          throw new Error('catalog down');
-        }
-        return 'chat';
+    const s = setup(
+      [candidate({ idleStopAt: at(30) }), candidate({ agentId: AGENT_B, harness: 'qcbox' })],
+      {
+        idleClass: (harness) => {
+          if (harness === 'qcbox') {
+            throw new Error('catalog down');
+          }
+          return 'chat';
+        },
       },
-    });
+    );
     const result = await s.sweep();
     expect(result.failed).toBe(1);
     expect(result.stopped).toBe(1);
@@ -533,9 +604,105 @@ describe('the sweep shell', () => {
   });
 
   it('a vanished row counts failed and writes nothing', async () => {
-    const s = setup([candidate()], { intent: () => undefined });
+    const s = setup([candidate({ idleStopAt: at(30) })], { intent: () => undefined });
     const result = await s.sweep();
     expect(result.failed).toBe(1);
     expect(s.audit).not.toHaveBeenCalled();
+  });
+
+  it('fix r2: a never-used chat agent warns at its start and stops at the period', async () => {
+    const s = setup([candidate({ sessionState: null, lastActivityAt: null, runningSince: T })], {
+      now: at(29),
+    });
+    await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.lastDeadline(AGENT_A)).toEqual(at(30));
+
+    s.setNow(at(30));
+    const result = await s.sweep();
+    expect(result.stopped).toBe(1);
+    expect(s.intent).toHaveBeenCalledTimes(1);
+    const guard = s.intent.mock.calls[0]?.[3] as IdleStopGuard;
+    expect(guard.idleSince).toEqual(T);
+  });
+
+  it('fix r2: an active turn in another session blocks the stop after a reconnect', async () => {
+    // Session B last reported idle at at(5); session A's turn is still
+    // running (its prompt was ACKed by the resumed channel, so the outbox
+    // looks delivered).
+    const active = candidate({
+      sessionState: 'idle',
+      lastActivityAt: at(5),
+      hasActiveTurn: true,
+      idleStopAt: at(35),
+    });
+    const s = setup([active], { now: at(40) });
+    const blocked = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(blocked.cleared).toBe(1);
+    expect(s.lastDeadline(AGENT_A)).toBeNull();
+
+    // All sessions idle: the decision is due, but a fresh warning comes
+    // first (fix r2), then the stop.
+    active.hasActiveTurn = false;
+    await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    const grace = new Date(at(40).getTime() + IDLE_WARNING_GRACE_MS);
+    expect(s.lastDeadline(AGENT_A)).toEqual(grace);
+    s.setNow(grace);
+    const stopped = await s.sweep();
+    expect(stopped.stopped).toBe(1);
+    expect(s.intent).toHaveBeenCalledTimes(1);
+  });
+
+  it('fix r2: a terminal+web harness provisioned web-only never stops', async () => {
+    const s = setup(
+      [candidate({ harness: 'qcbox', provisionedInterfaces: ['web'], idleStopAt: at(30) })],
+      { idleClass: () => 'terminal', now: at(10 * 120) },
+    );
+    const result = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.readHold).not.toHaveBeenCalled();
+    expect(result.cleared).toBe(1);
+    expect(s.lastDeadline(AGENT_A)).toBeNull();
+  });
+
+  it('fix r2: a period shortened while idle publishes a deadline and defers', async () => {
+    // Automatic stop was disabled, then a 2-minute chat period is enabled on
+    // an agent idle for ten minutes: no deadline was ever published.
+    const s = setup([candidate()], {
+      quotas: { idleStopMinutes: 2, idleStopTerminalMinutes: 120 },
+      now: at(10),
+    });
+    const first = await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(first.waiting).toBe(1);
+    const grace = new Date(at(10).getTime() + IDLE_WARNING_GRACE_MS);
+    expect(s.deadlineWrites).toEqual([{ agentId: AGENT_A, at: grace }]);
+
+    // Inside the grace: still no stop, and the deadline does not churn.
+    s.setNow(new Date(grace.getTime() - RECONCILE_IDLE_INTERVAL_MS));
+    await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.deadlineWrites).toHaveLength(1);
+
+    // At the published deadline: the warning arrived, the stop commits.
+    s.setNow(grace);
+    const last = await s.sweep();
+    expect(last.stopped).toBe(1);
+    expect(s.intent).toHaveBeenCalledTimes(1);
+  });
+
+  it('fix r2: a far-out published deadline is shortened to the grace', async () => {
+    // A 30-minute period's deadline was published; the period is now 2 min
+    // and already due. Stopping before the visible deadline would be
+    // silent, so the deadline moves to now + grace.
+    const s = setup([candidate({ idleStopAt: at(30) })], {
+      quotas: { idleStopMinutes: 2, idleStopTerminalMinutes: 120 },
+      now: at(10),
+    });
+    await s.sweep();
+    expect(s.intent).not.toHaveBeenCalled();
+    expect(s.lastDeadline(AGENT_A)).toEqual(new Date(at(10).getTime() + IDLE_WARNING_GRACE_MS));
   });
 });

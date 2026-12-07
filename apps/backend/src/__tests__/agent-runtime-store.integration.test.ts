@@ -164,12 +164,15 @@ describeWithDatabase('agent runtime store — ensureRunning (#375)', () => {
 // sweeps/replicas and a moved row writes nothing.
 describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
   const IDLE_SINCE = new Date(Date.now() - 60_000);
+  // #374 fix r2 — the published, arrived warning deadline the sweep acts on.
+  const WARN_UNTIL = new Date(Date.now() - 30_000);
   const SYSTEM = { type: 'system', reason: 'idle' } as const;
   // The grace threshold is an hour back: no prompt ack can sit inside it in
   // the ordinary cases; a case that wants the grace arranges its own ack.
   const GUARD = {
     idleSince: IDLE_SINCE,
     promptGraceSince: new Date(Date.now() - 3_600_000),
+    warnUntil: WARN_UNTIL,
     attached: () => false,
   };
 
@@ -178,9 +181,9 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
     await store.setDesiredState(agentId, 'running', ACTOR);
     await pool.query(
       `UPDATE agent_runtime SET observed_state = 'running', applied_generation = 1,
-              attempts = 2, next_attempt_at = now()
+              attempts = 2, next_attempt_at = now(), idle_stop_at = $2
         WHERE agent_id = $1`,
-      [agentId],
+      [agentId, WARN_UNTIL],
     );
     // Idempotent: a case that re-arranges a quiet row after a stop calls this
     // again, and one agent has exactly one status row (#374).
@@ -209,10 +212,6 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
     const { s, pool, agentId } = await setup();
     try {
       await runningQuiet(pool, agentId);
-      // A warning deadline the stop must clear.
-      await pool.query('UPDATE agent_runtime SET idle_stop_at = now() WHERE agent_id = $1', [
-        agentId,
-      ]);
       const store = bindAgentRuntimeStore(pool);
       const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
       expect(result?.committed).toBe(true);
@@ -236,6 +235,9 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       'newer activity',
       'future keep-running',
       'already stopped',
+      'active turn in another session',
+      'restarted since the sweep',
+      'warning deadline cleared',
     ] as const) {
       const { s, pool, agentId } = await setup();
       try {
@@ -269,6 +271,24 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
             "UPDATE agents SET keep_running_until = now() + interval '10 minutes' WHERE id = $1",
             [agentId],
           );
+        } else if (condition === 'active turn in another session') {
+          // Session B's last word is idle (the store's row says quiet); the
+          // turn running in session A is only visible in the lifecycle log.
+          const sessionId = await sessionRow(pool, agentId);
+          await pool.query(
+            `INSERT INTO session_events (session_id, seq, host_event_id, type, payload)
+             VALUES ($1, 1, 'turn-1', 'lifecycle', '{"state":"turn_started"}'::jsonb)`,
+            [sessionId],
+          );
+          await pool.query('UPDATE sessions SET next_seq = 2 WHERE id = $1', [sessionId]);
+        } else if (condition === 'restarted since the sweep') {
+          await pool.query('UPDATE agent_runtime SET running_since = now() WHERE agent_id = $1', [
+            agentId,
+          ]);
+        } else if (condition === 'warning deadline cleared') {
+          await pool.query('UPDATE agent_runtime SET idle_stop_at = NULL WHERE agent_id = $1', [
+            agentId,
+          ]);
         } else {
           await pool.query("UPDATE agents SET desired_state = 'stopped' WHERE id = $1", [agentId]);
         }
@@ -280,7 +300,11 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
         }
         const row = await runtimeRow(pool, agentId);
         expect(row?.stop_reason, condition).toBeNull();
-        expect(row?.idle_stop_at, condition).toBeNull();
+        if (condition === 'warning deadline cleared') {
+          expect(row?.idle_stop_at, condition).toBeNull();
+        } else {
+          expect(row?.idle_stop_at, condition).toEqual(WARN_UNTIL);
+        }
       } finally {
         await s.drop();
       }
