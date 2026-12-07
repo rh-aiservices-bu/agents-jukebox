@@ -1172,7 +1172,12 @@ credential only to the git child (`GIT_CONFIG_COUNT` / `http.extraHeader`);
 the value is relayed from the credential-create handler's in-memory relay,
 never stored, logged or audited, and a push after a backend restart answers
 `credential_unavailable` until the owner saves it again (`https`/`http` URLs
-only — an ssh URL with a credential is refused the same way).
+only — an ssh URL with a credential is refused the same way). The host asks
+for that value with the credential NAME and the exact remote URL it is about
+to push; the console answers only when the configured remote's name and URL
+both match, so a remote the owner changed meanwhile never lends an older URL
+a newer credential (a mismatch returns no value and the push reports
+`credential_unavailable`).
 
 **Archives.** One directory under the home travels as a ustar stream over
 the #379 file channel (`file_export` → `file_export_begin` → chunks →
@@ -1184,7 +1189,13 @@ tar bytes are capped by `sessions.filesMaxBytes` in both directions and the
 entry count/depth by code constants (10,000 / 8). Import parses into a fresh
 temp directory inside the target, re-walks it for link entries and merges it
 through the verified target descriptor; a refused entry leaves the target
-untouched and writes nothing outside it.
+untouched and writes nothing outside it. A failure after entries were already
+replaced still rolls every operation back in reverse; if one of those
+originals cannot be restored and verified (its anchored parent is gone, or the
+backup is not the inode the apply recorded), the host never deletes that
+backup: it stays in a `.jukebox-upload-backup-<id>` directory inside the
+target and the import answers `500 import_rollback_incomplete`, so the target
+is inspected rather than trusted.
 
 **Audit.** Exactly one line per accepted write: `save_point.revert`
 (`agentId`, a 12-char commit, `outcome`), `save_point.tag` (`agentId`, commit,

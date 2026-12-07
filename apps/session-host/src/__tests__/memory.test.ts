@@ -396,6 +396,134 @@ describe('MemoryRepo — per-turn push', () => {
   });
 });
 
+describe('MemoryRepo — one status state', () => {
+  /** Real git except the push: fail while `failPush`, hold while `holdPush`. */
+  function statusSpawn(control: { failPush: boolean; holdPush: boolean }): {
+    spawn: SpawnFn;
+    release: () => void;
+    held: () => number;
+  } {
+    const real = realSpawn();
+    let release: () => void = () => {};
+    let held = 0;
+    const spawn: SpawnFn = (command, args, options) => {
+      if (args.includes('push')) {
+        if (control.failPush) {
+          return Promise.resolve({ code: 1, stdout: '', stderr: 'authentication failed' });
+        }
+        if (control.holdPush) {
+          const { promise, resolve } = Promise.withResolvers<SpawnResult>();
+          held += 1;
+          release = () => resolve({ code: 0, stdout: '', stderr: '' });
+          return promise;
+        }
+      }
+      return real(command, args, options);
+    };
+    return { spawn, release: () => release(), held: () => held };
+  }
+
+  function statusesIn(
+    frames: SessionFrame[],
+  ): Array<Extract<SessionFrame, { type: 'memory_status' }>> {
+    return frames.filter(
+      (frame): frame is Extract<SessionFrame, { type: 'memory_status' }> =>
+        frame.type === 'memory_status',
+    );
+  }
+
+  it('a commit after a failed push reports ready, and a reconnect replays that state, not the failure', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-status-ready-'));
+    const bare = mkdtempSync(join(tmpdir(), 'jukebox-memory-status-bare-'));
+    execFileSync('git', ['init', '--bare', '-q', bare]);
+    const frames: SessionFrame[] = [];
+    const control = { failPush: true, holdPush: false };
+    const { spawn, release, held } = statusSpawn(control);
+    const repo = new MemoryRepo({
+      home,
+      memoryDir: '.hermes',
+      send: (frame) => frames.push(frame),
+      log: captureLogs().log,
+      spawn,
+    });
+    try {
+      await repo.init();
+      repo.handleFrame({ type: 'memory_remote_set', url: bare, credentialName: null });
+      writeMemory(home, '.hermes/memories/a.md', 'one');
+      repo.afterTurn(SESSION_A);
+      await repo.drain();
+      expect(statusesIn(frames).at(-1)).toEqual({
+        type: 'memory_status',
+        state: 'push_failed',
+        code: 'auth',
+      });
+      // The next turn's commit reports ready while its push is still in
+      // flight: a reconnect here must replay ready, not the cached failure.
+      control.failPush = false;
+      control.holdPush = true;
+      writeMemory(home, '.hermes/memories/a.md', 'two');
+      repo.afterTurn(SESSION_B);
+      await until(() => held() === 1);
+      expect(statusesIn(frames).at(-1)).toEqual({ type: 'memory_status', state: 'ready' });
+      repo.resendStatus();
+      expect(statusesIn(frames).at(-1)).toEqual({ type: 'memory_status', state: 'ready' });
+      release();
+      await repo.drain();
+      expect(statusesIn(frames).at(-1)).toEqual({ type: 'memory_status', state: 'ready' });
+    } finally {
+      repo.close();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(bare, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual push success clears the cached failure for the next reconnect', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-status-manual-'));
+    const bare = mkdtempSync(join(tmpdir(), 'jukebox-memory-status-manual-bare-'));
+    execFileSync('git', ['init', '--bare', '-q', bare]);
+    const frames: SessionFrame[] = [];
+    const control = { failPush: true, holdPush: false };
+    const { spawn } = statusSpawn(control);
+    const repo = new MemoryRepo({
+      home,
+      memoryDir: '.hermes',
+      send: (frame) => frames.push(frame),
+      log: captureLogs().log,
+      spawn,
+    });
+    try {
+      await repo.init();
+      repo.handleFrame({ type: 'memory_remote_set', url: bare, credentialName: null });
+      writeMemory(home, '.hermes/memories/a.md', 'one');
+      repo.afterTurn(SESSION_A);
+      await repo.drain();
+      expect(statusesIn(frames).at(-1)).toEqual({
+        type: 'memory_status',
+        state: 'push_failed',
+        code: 'auth',
+      });
+      control.failPush = false;
+      repo.handleFrame({
+        type: 'memory_push',
+        requestId: '00000000-0000-4000-8000-00000000000a',
+        url: bare,
+      });
+      await repo.drain();
+      expect(frames.find((frame) => frame.type === 'memory_push_result')).toMatchObject({
+        type: 'memory_push_result',
+        ok: true,
+      });
+      expect(statusesIn(frames).at(-1)).toEqual({ type: 'memory_status', state: 'ready' });
+      repo.resendStatus();
+      expect(statusesIn(frames).at(-1)).toEqual({ type: 'memory_status', state: 'ready' });
+    } finally {
+      repo.close();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(bare, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('MemoryRepo — deletions are commits', () => {
   it('commits the deletion of a tracked skill directory and of SOUL.md', async () => {
     const f = createFixture();
@@ -598,6 +726,58 @@ describe('MemoryRepo — push credential handling', () => {
       const result = frames.find((frame) => frame.type === 'memory_push_result');
       expect(result).toMatchObject({ type: 'memory_push_result', ok: true });
       expect(JSON.stringify(logs.lines)).not.toContain('super-secret-value');
+    } finally {
+      repo.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('names the exact remote URL it is about to push when asking for the credential', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-credential-url-'));
+    const frames: SessionFrame[] = [];
+    const pushes: Array<{ env: NodeJS.ProcessEnv }> = [];
+    const real = realSpawn();
+    const repo = new MemoryRepo({
+      home,
+      memoryDir: '.hermes',
+      send: (frame) => frames.push(frame),
+      log: captureLogs().log,
+      spawn: (command, args, options) => {
+        if (args.includes('push')) {
+          pushes.push({ env: options.env });
+          return Promise.resolve({ code: 0, stdout: '', stderr: '' });
+        }
+        return real(command, args, options);
+      },
+      opTimeoutMs: 5_000,
+    });
+    const url = 'https://git.example.test/team/memory.git';
+    try {
+      await repo.init();
+      repo.handleFrame({ type: 'memory_remote_set', url, credentialName: 'memory-token' });
+      writeMemory(home, '.hermes/memories/a.md', 'one');
+      repo.afterTurn(SESSION_A);
+      await until(() => frames.some((frame) => frame.type === 'memory_credential_request'));
+      const request = frames.find(
+        (frame): frame is Extract<SessionFrame, { type: 'memory_credential_request' }> =>
+          frame.type === 'memory_credential_request',
+      );
+      if (request === undefined) {
+        throw new Error('the host sent no credential request');
+      }
+      expect(request).toMatchObject({
+        type: 'memory_credential_request',
+        credentialName: 'memory-token',
+        url,
+      });
+      repo.handleFrame({
+        type: 'memory_credential_reply',
+        requestId: request.requestId,
+        credential: 'relayed-token',
+      });
+      await repo.drain();
+      // The answered request's value is what the push to that same URL used.
+      expect(pushes[0]?.env.GIT_CONFIG_VALUE_0).toBe('Authorization: Bearer relayed-token');
     } finally {
       repo.close();
       rmSync(home, { recursive: true, force: true });

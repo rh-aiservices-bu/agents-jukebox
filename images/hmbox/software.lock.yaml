@@ -17,8 +17,8 @@ packages:
     extra: acp
     source: 'PyPI wheel; pip index hash and --only-binary=:all:'
   - name: session-host
-    version: 0.1.0-23
-    digest: sha256:afb4a172118700323203b5198f7a77a0ef9cea950268b97bf4ff4f7bda595f45
+    version: 0.1.0-25
+    digest: sha256:820293daed33bf2f95352737d6ba3a873c75b3ad4e924b0c902b37d4ad1b8d38
     source: images/ocbox/session-host.pin
   - name: pandas
     version: '3.1.2'

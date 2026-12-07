@@ -493,7 +493,11 @@ export type FileTransferCode =
   | 'not_found'
   | 'not_regular'
   | 'io'
-  | 'aborted';
+  | 'aborted'
+  /** The import failed after replacing entries and at least one original
+   *  could not be restored and verified: its backup was left in place for
+   *  inspection. The target is not guaranteed to be what it was. */
+  | 'rollback_incomplete';
 
 const FILE_TRANSFER_CODES: readonly FileTransferCode[] = [
   'busy',
@@ -505,6 +509,7 @@ const FILE_TRANSFER_CODES: readonly FileTransferCode[] = [
   'not_regular',
   'io',
   'aborted',
+  'rollback_incomplete',
 ];
 
 /** Console → host. The path is home-relative and its first segment is
@@ -702,11 +707,15 @@ export interface MemoryRemoteSetFrame {
   credentialName: string | null;
 }
 /** Host → console: the console resumes a push that found no in-memory value
- *  by requesting the named credential over the authenticated channel. */
+ *  by requesting the named credential over the authenticated channel. The
+ *  frame names the exact remote URL the host is about to push: the console
+ *  answers only when its configured remote matches both, so a remote the
+ *  owner changed meanwhile cannot lend its credential to an older URL. */
 export interface MemoryCredentialRequestFrame {
   type: 'memory_credential_request';
   requestId: string;
   credentialName: string;
+  url: string;
 }
 export interface MemoryCredentialReplyFrame {
   type: 'memory_credential_reply';
@@ -1099,7 +1108,8 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       return (
         isRequestId(value.requestId) &&
         isNonEmptyString(value.credentialName) &&
-        value.credentialName.length <= 128
+        value.credentialName.length <= 128 &&
+        parseMemoryRemoteUrl(value.url) !== undefined
       );
     case 'memory_credential_reply':
       return isRequestId(value.requestId) && isOptionalCredential(value.credential);

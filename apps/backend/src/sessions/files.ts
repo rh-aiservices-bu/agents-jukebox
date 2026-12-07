@@ -655,6 +655,10 @@ export const FILE_TRANSFER_FAILED: AgentErrorBody = agentError(
   'file_transfer_failed',
   'the file transfer failed',
 );
+export const IMPORT_ROLLBACK_INCOMPLETE: AgentErrorBody = agentError(
+  'import_rollback_incomplete',
+  'the import failed and could not be fully rolled back; inspect the agent’s files before retrying',
+);
 export const FILE_TRANSFER_TIMEOUT: AgentErrorBody = agentError(
   'file_transfer_timeout',
   'the agent did not answer the file transfer',
@@ -692,6 +696,8 @@ export function fileFailureResponse(code: FileFailureCode): {
       return { status: 504, body: FILE_TRANSFER_TIMEOUT };
     case 'unavailable':
       return { status: 409, body: FILES_UNSUPPORTED };
+    case 'rollback_incomplete':
+      return { status: 500, body: IMPORT_ROLLBACK_INCOMPLETE };
     default:
       return { status: 502, body: FILE_TRANSFER_FAILED };
   }

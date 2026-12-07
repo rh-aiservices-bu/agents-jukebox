@@ -2646,9 +2646,11 @@ describe('session channel — memory remote resync (#381)', () => {
 
 describe('#381 — the memory credential reply is scoped to the configured remote', () => {
   type Remote = { url: string; credentialName: string | null } | undefined;
+  const CONFIGURED_URL = 'https://git.example.test/memory.git';
   async function ask(
     remote: () => Promise<Remote>,
     credentialName: string,
+    url = CONFIGURED_URL,
   ): Promise<{
     reply: Record<string, unknown>;
     calls: Array<{ agentId: string; name: string }>;
@@ -2688,6 +2690,7 @@ describe('#381 — the memory credential reply is scoped to the configured remot
           type: 'memory_credential_request',
           requestId: randomUUID(),
           credentialName,
+          url,
         }),
       );
       const reply = await frames.until((frame) => frame.type === 'memory_credential_reply');
@@ -2699,7 +2702,7 @@ describe('#381 — the memory credential reply is scoped to the configured remot
 
   it('answers the configured credential name with the relayed value', async () => {
     const { reply, calls } = await ask(
-      async () => ({ url: 'https://git.example.test/memory.git', credentialName: 'memory-token' }),
+      async () => ({ url: CONFIGURED_URL, credentialName: 'memory-token' }),
       'memory-token',
     );
     expect(reply).toMatchObject({ type: 'memory_credential_reply', credential: 'relayed-secret' });
@@ -2710,12 +2713,12 @@ describe('#381 — the memory credential reply is scoped to the configured remot
   it.each([
     [
       'another name',
-      async () => ({ url: 'https://git.example.test/memory.git', credentialName: 'memory-token' }),
+      async () => ({ url: CONFIGURED_URL, credentialName: 'memory-token' }),
       'other-token',
     ],
     [
       'the same name in another case',
-      async () => ({ url: 'https://git.example.test/memory.git', credentialName: 'Memory-Token' }),
+      async () => ({ url: CONFIGURED_URL, credentialName: 'Memory-Token' }),
       'memory-token',
     ],
     ['no configured remote', async () => undefined, 'memory-token'],
@@ -2726,11 +2729,25 @@ describe('#381 — the memory credential reply is scoped to the configured remot
     ],
     [
       'a remote with no credential name',
-      async () => ({ url: 'https://git.example.test/memory.git', credentialName: null }),
+      async () => ({ url: CONFIGURED_URL, credentialName: null }),
       'memory-token',
     ],
   ])('refuses %s without reading the relay', async (_label, remote, name) => {
     const { reply, calls } = await ask(remote, name);
+    expect(reply.type).toBe('memory_credential_reply');
+    expect('credential' in reply).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['a different URL', 'https://git.example.test/other.git'],
+    ['a URL that only differs by a trailing slash', `${CONFIGURED_URL}/`],
+  ])('refuses the same name for %s without reading the relay', async (_label, url) => {
+    const { reply, calls } = await ask(
+      async () => ({ url: CONFIGURED_URL, credentialName: 'memory-token' }),
+      'memory-token',
+      url,
+    );
     expect(reply.type).toBe('memory_credential_reply');
     expect('credential' in reply).toBe(false);
     expect(calls).toHaveLength(0);

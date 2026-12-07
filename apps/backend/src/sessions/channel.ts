@@ -1234,8 +1234,11 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           }
           // #381 r3 — the reply is scoped to the agent's configured remote:
           // only the exact credential NAME that remote row carries (and only
-          // while the row has a URL) may be answered. Any other name is
-          // refused with no value, and the relay is never consulted for it.
+          // while the row has a URL) may be answered. The host also names the
+          // exact URL it is about to push: a row the owner changed meanwhile
+          // (same name, new URL) must never lend its credential to the older
+          // URL, so both must match. Any other case is refused with no value,
+          // and the relay is never consulted for it.
           const remote = await deps
             .memoryRemoteConfig?.(agentId)
             .catch(() => undefined as { url: string; credentialName: string | null } | undefined);
@@ -1243,7 +1246,8 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             remote !== undefined &&
             remote.url.length > 0 &&
             remote.credentialName !== null &&
-            remote.credentialName === frame.credentialName
+            remote.credentialName === frame.credentialName &&
+            remote.url === frame.url
               ? deps.memoryCredential?.(agentId, frame.credentialName)
               : undefined;
           send(ws, {
