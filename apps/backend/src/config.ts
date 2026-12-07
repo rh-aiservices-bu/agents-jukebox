@@ -226,7 +226,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   },
   ocbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-31@sha256:1161b54811c0c89befbb5d1174a5787c68e9b13f9b3f96b8a156f4bf88d6628d',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-33@sha256:bd952cb630f7c52a3df3e71e45d1929666c7e140eb5902e52847f36ad5f3716e',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -268,7 +268,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // #378: the CI build of this branch (harness-images run 47823030671,
     // Pinned ref). A catalog image change is audited (#194).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-32@sha256:301dfb77f5b615d51b1a440712bd841187ecb2d05b734e40e3de7b945ecfb55a',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-34@sha256:e531cad6b9cbd67cb121e99aa6a9679f69a3ab8daf354c37863c8d8364f8b4c2',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],

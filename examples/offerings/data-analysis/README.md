@@ -63,7 +63,7 @@ changed behaviour or resource declaration needs a new `release.version`
 (`1.0.0` → `1.0.1` for a fix, a minor bump for new behaviour).
 
 This directory is pinned: `runtime.image` carries the final `hmbox` build of
-the milestone (`0.19.0-32@sha256:301dfb77…`, the harness-images `Pinned ref`)
+the milestone (`0.19.0-34@sha256:e531cad6…`, the harness-images `Pinned ref`)
 and `software.lock.yaml` its matching `Base`. Re-pin both together when the
 image is rebuilt; that single `runtime.image` value is the only
 consumer-visible harness pin.

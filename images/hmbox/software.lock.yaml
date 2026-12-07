@@ -7,7 +7,7 @@
 # baseImage is the `Base` value of the same harness-images run as the hmbox
 # image pin (the `-pending` tag and all-zero digest are replaced together with
 # the offering's runtime.image).
-baseImage: quay.io/rh-aiservices-bu/agents-jukebox-images/base:stream10-32@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832
+baseImage: quay.io/rh-aiservices-bu/agents-jukebox-images/base:stream10-34@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832
 packages:
   - name: python
     version: '3.12'
@@ -17,8 +17,8 @@ packages:
     extra: acp
     source: 'PyPI wheel; pip index hash and --only-binary=:all:'
   - name: session-host
-    version: 0.1.0-26
-    digest: sha256:e39e1f6f0677bb74330e157c05bcbc9c1407f4adce048c59dae81c2fbbcb09a5
+    version: 0.1.0-27
+    digest: sha256:8e5afdcdf760b1e8073a2d8dbc9f504737766dab169d04fa7c3286eb4b241b6e
     source: images/ocbox/session-host.pin
   - name: pandas
     version: '3.1.2'
