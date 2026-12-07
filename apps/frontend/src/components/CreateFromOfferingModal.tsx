@@ -41,7 +41,7 @@ import {
   TextArea,
   TextInput,
 } from '@patternfly/react-core';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createAgentFromOffering } from '../lib/agentApi';
 import { validateAgentName } from '../lib/agentValidation';
 import { ApiError } from '../lib/api';
@@ -173,44 +173,78 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
   // The 422 refusal's rule names (`ApiError.requirements`).
   const [rules, setRules] = useState<string[] | undefined>(undefined);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  // One key per open (= one confirmed creation). A retry after a failure —
-  // a network error, a 502, a 409 provisioning_in_progress — reuses it, so the
-  // console records one agent. A new creation opens the modal again and gets
-  // a new key.
-  const [idempotencyKey] = useState(() => crypto.randomUUID());
+  // A file read is asynchronous; until the LATEST selection's read resolves,
+  // nothing of the previous file may be submitted. Submit is disabled while
+  // `isReading`, and every read carries a monotonically increasing token so a
+  // late completion of a superseded read is discarded (round 2).
+  const [isReading, setIsReading] = useState(false);
+  const readSequence = useRef(0);
+  // The bytes currently shown. A selection whose content differs is a new
+  // creation and mints a new key; the same bytes keep the key so a retry
+  // after a network error still answers with the one recorded agent.
+  const lastDocument = useRef<string | undefined>(undefined);
+  // One key per confirmed creation. Replaced when the file content changes
+  // (a new creation) and reused on a retry of the same content.
+  const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
 
   const onFileSelected = async (file: File | undefined): Promise<void> => {
+    const readId = readSequence.current + 1;
+    readSequence.current = readId;
+    // A new selection invalidates everything the previous file showed: its
+    // bytes, its summary, its refusal and its in-flight state. The document
+    // goes undefined first, so a submit can never post the previous file's
+    // bytes while the replacement is still reading.
+    setDocument(undefined);
+    setSummary(undefined);
     setFileError(undefined);
     setFormError(undefined);
     setRules(undefined);
+    setIsReading(false);
     if (file === undefined) {
-      setDocument(undefined);
       setFileName(undefined);
       setFileSize(undefined);
-      setSummary(undefined);
       return;
     }
     setFileName(file.name);
     setFileSize(file.size);
-    setSummary(undefined);
     if (file.size > OFFERING_DOCUMENT_MAX_BYTES) {
-      setDocument(undefined);
       setFileError(
         `The offering document is ${formatSize(file.size)}; the limit is ${formatSize(OFFERING_DOCUMENT_MAX_BYTES)}.`,
       );
       return;
     }
+    setIsReading(true);
+    let text: string;
     try {
-      const text = await file.text();
-      setDocument(text);
-      setSummary(summarizeOffering(text));
+      text = await file.text();
     } catch {
-      setDocument(undefined);
+      // Only the latest read owns the state; a superseded failure must not
+      // overwrite the newer selection's progress or errors.
+      if (readSequence.current !== readId) {
+        return;
+      }
+      setIsReading(false);
       setFileError('The file could not be read.');
+      return;
     }
+    if (readSequence.current !== readId) {
+      // A newer selection superseded this read: its bytes must never become
+      // the document the modal would post.
+      return;
+    }
+    if (text !== lastDocument.current) {
+      lastDocument.current = text;
+      setIdempotencyKey(crypto.randomUUID());
+    }
+    setDocument(text);
+    setSummary(summarizeOffering(text));
+    setIsReading(false);
   };
 
   const submit = async (): Promise<void> => {
+    if (isReading) {
+      return;
+    }
     const nextNameError = validateAgentName(name);
     const nextFirstTaskError =
       firstTask.length > FIRST_TASK_MAX_LENGTH
@@ -312,7 +346,9 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
                   variant={fileError === undefined ? 'default' : 'error'}
                 >
                   {fileError ??
-                    `YAML or JSON, at most ${formatSize(OFFERING_DOCUMENT_MAX_BYTES)}. The console validates the document.`}
+                    (isReading
+                      ? 'Reading the file…'
+                      : `YAML or JSON, at most ${formatSize(OFFERING_DOCUMENT_MAX_BYTES)}. The console validates the document.`)}
                 </HelperTextItem>
               </HelperText>
             </FormHelperText>
@@ -405,7 +441,7 @@ export function CreateFromOfferingModal({ onClose, onCreated }: CreateFromOfferi
           form="create-from-offering-form"
           variant="primary"
           isLoading={isSubmitting}
-          isDisabled={isSubmitting}
+          isDisabled={isSubmitting || isReading}
         >
           Create
         </Button>

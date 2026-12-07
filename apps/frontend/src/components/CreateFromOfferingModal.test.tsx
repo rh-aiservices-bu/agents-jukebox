@@ -6,6 +6,7 @@ import { CreateFromOfferingModal } from './CreateFromOfferingModal';
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const OFFERING = {
@@ -169,6 +170,111 @@ describe('CreateFromOfferingModal', () => {
     });
     expect(keys[0]).toBeDefined();
     expect(keys[0]).toBe(keys[1]);
+  });
+
+  it('discards a stale read and posts only the newest file (#370 round 2)', async () => {
+    const pending: Array<(text: string) => void> = [];
+    // `Promise.withResolvers` is ES2024; the app's lib target is older.
+    vi.spyOn(Blob.prototype, 'text').mockImplementation(
+      () => new Promise<string>((resolve) => pending.push(resolve)),
+    );
+    const mock = stubApi({ 'POST /api/agents/from-offering': { status: 201, body: AGENT } });
+    const onCreated = vi.fn();
+    const documentText = (id: string, name: string): string =>
+      JSON.stringify({
+        ...OFFERING,
+        metadata: { ...OFFERING.metadata, id, name },
+      });
+    const alpha = documentText('alpha', 'Alpha');
+    const beta = documentText('beta', 'Beta');
+    const charlie = documentText('charlie', 'Charlie');
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={onCreated} />);
+
+    // A completes, so the modal has a summary to clear later.
+    chooseFile(alpha, 'alpha.json');
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    pending[0]?.(alpha);
+    expect(await screen.findByText('Alpha')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled();
+
+    // B starts reading: A's summary and bytes are gone immediately, and
+    // submit is disabled until the replacement read resolves.
+    chooseFile(beta, 'beta.json');
+    expect(screen.queryByText('Alpha')).not.toBeInTheDocument();
+    expect(screen.queryByText('alpha')).not.toBeInTheDocument();
+    expect(screen.getByText('Reading the file…')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    // C supersedes B while both are in flight; C resolves first, B never
+    // applies.
+    chooseFile(charlie, 'charlie.json');
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    pending[2]?.(charlie);
+    expect(await screen.findByText('Charlie')).toBeInTheDocument();
+    pending[1]?.(beta);
+    await Promise.resolve();
+    expect(screen.queryByText('Beta')).not.toBeInTheDocument();
+    expect(screen.getByText('Charlie')).toBeInTheDocument();
+
+    fillName('charlie-agent');
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+    const post = mock.mock.calls.find(([, init]) => init?.method === 'POST');
+    const body = JSON.parse(String(post?.[1]?.body)) as { offering: { document: string } };
+    expect(body.offering.document).toBe(charlie);
+  });
+
+  it('resets the idempotency key when the file content changes (#370 round 2)', async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        bodies.push(String(init?.body));
+        if (bodies.length === 1) {
+          return {
+            ok: false,
+            status: 502,
+            json: async () => ({
+              error: { code: 'offering_source_unavailable', message: 'retry the same key' },
+            }),
+          };
+        }
+        return { ok: true, status: 201, json: async () => AGENT };
+      }),
+    );
+    const onCreated = vi.fn();
+    render(<CreateFromOfferingModal onClose={vi.fn()} onCreated={onCreated} />);
+    chooseFile(
+      JSON.stringify({
+        ...OFFERING,
+        metadata: { ...OFFERING.metadata, id: 'alpha', name: 'Alpha' },
+      }),
+      'alpha.json',
+    );
+    await screen.findByText('Alpha');
+    fillName('agent-one');
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await vi.waitFor(() => expect(bodies).toHaveLength(1));
+
+    // A different file is a new creation: its key must differ from the key
+    // the previous file's attempt used (a reused key + new bytes would be a
+    // 409 or, worse, a replay of the old request).
+    chooseFile(
+      JSON.stringify({ ...OFFERING, metadata: { ...OFFERING.metadata, id: 'beta', name: 'Beta' } }),
+      'beta.json',
+    );
+    await screen.findByText('Beta');
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+
+    const keys = bodies.map((body) => {
+      const parsed = JSON.parse(body) as { idempotencyKey?: unknown };
+      return typeof parsed.idempotencyKey === 'string' ? parsed.idempotencyKey : undefined;
+    });
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(/^[A-Za-z0-9._~-]{8,128}$/);
+    expect(keys[1]).toMatch(/^[A-Za-z0-9._~-]{8,128}$/);
+    expect(keys[1]).not.toBe(keys[0]);
   });
 
   it('does not send a create without a name or a file', () => {
