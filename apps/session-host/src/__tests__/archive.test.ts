@@ -689,6 +689,91 @@ describe('FileService archives', () => {
     }
   });
 
+  it('refuses an export whose directory path crosses a symlink, streaming nothing', async () => {
+    const fixture = importFixture();
+    try {
+      mkdirSync(join(fixture.home, 'real-tree', 'project'), { recursive: true });
+      writeFileSync(join(fixture.home, 'real-tree', 'project', 'note.md'), 'behind a link');
+      symlinkSync(join(fixture.home, 'real-tree'), join(fixture.home, 'alias'));
+      for (const [transferId, dir] of [
+        ['export-alias', 'alias'],
+        ['export-alias-nested', 'alias/project'],
+      ] as const) {
+        fixture.service.handleFrame({
+          type: 'file_export',
+          transferId,
+          dir,
+          limits: { maxBytes: 1024 * 1024 },
+        });
+      }
+      await until(
+        () => fixture.frames.filter((frame) => frame.type === 'file_export_begin').length === 2,
+      );
+      for (const transferId of ['export-alias', 'export-alias-nested']) {
+        expect(
+          fixture.frames.find(
+            (frame) => frame.type === 'file_export_begin' && frame.transferId === transferId,
+          ),
+          transferId,
+        ).toMatchObject({ ok: false, code: 'invalid_path' });
+      }
+      // Nothing of the linked subtree was streamed.
+      expect(
+        fixture.frames.filter((frame) => frame.type === 'file_chunk' || frame.type === 'file_end'),
+      ).toEqual([]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('exports a nested requested directory from its own root', async () => {
+    const fixture = importFixture();
+    try {
+      mkdirSync(join(fixture.home, 'work', 'project'), { recursive: true });
+      writeFileSync(join(fixture.home, 'work', 'project', 'note.md'), 'nested');
+      const transferId = 'export-nested';
+      fixture.service.handleFrame({
+        type: 'file_export',
+        transferId,
+        dir: 'work/project',
+        limits: { maxBytes: 1024 * 1024 },
+      });
+      await until(() =>
+        fixture.frames.some(
+          (frame) => frame.type === 'file_export_begin' && frame.transferId === transferId,
+        ),
+      );
+      const begin = fixture.frames.find(
+        (frame): frame is Extract<SessionFrame, { type: 'file_export_begin' }> =>
+          frame.type === 'file_export_begin' && frame.transferId === transferId,
+      );
+      expect(begin?.ok).toBe(true);
+      for (let acked = 0; acked < 20; acked += 1) {
+        if (
+          fixture.frames.some(
+            (frame) => frame.type === 'file_end' && frame.transferId === transferId,
+          )
+        ) {
+          break;
+        }
+        fixture.service.handleFrame({ type: 'file_chunk_ack', transferId, chunkIndex: acked });
+        await delay(5);
+      }
+      const chunks = fixture.frames.filter(
+        (frame): frame is Extract<SessionFrame, { type: 'file_chunk' }> =>
+          frame.type === 'file_chunk' && frame.transferId === transferId,
+      );
+      const body = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.data, 'base64')));
+      expect(body.length).toBe(begin?.bytes);
+      const parsed = readTar(body, { maxBytes: 1024 * 1024 });
+      expect(parsed.map((entry) => entry.relPath)).toEqual(['note.md']);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+});
+
+describe('FileService archives — export path confinement', () => {
   it('refuses an export of a directory holding a symlink', async () => {
     const fixture = importFixture();
     try {

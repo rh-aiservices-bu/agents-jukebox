@@ -14,7 +14,7 @@ import type {
 } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
-import { MemoryRepo, type SpawnFn, type SpawnResult } from '../memory.js';
+import { MemoryRepo, type SpawnFn, type SpawnResult, spawnChild } from '../memory.js';
 import { captureLogs } from './helpers.js';
 
 const SESSION_A = '11111111-1111-4111-8111-111111111111';
@@ -687,7 +687,7 @@ describe('MemoryRepo — list, revert, tag', () => {
 });
 
 describe('MemoryRepo — push credential handling', () => {
-  it('passes the credential only as GIT_CONFIG_VALUE_0 in the child env; argv and logs never contain it', async () => {
+  it('never puts the credential in the git child env or argv; the fd 3 helper answers git', async () => {
     const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-push-'));
     const frames: SessionFrame[] = [];
     const logs = captureLogs();
@@ -719,10 +719,37 @@ describe('MemoryRepo — push credential handling', () => {
       await repo.drain();
       const push = calls.find((call) => call.args.includes('push'));
       expect(push).toBeDefined();
+      // The value is in neither the child's argv nor any environment value.
       expect(push?.args.join(' ')).not.toContain('super-secret-value');
-      expect(push?.env.GIT_CONFIG_COUNT).toBe('1');
-      expect(push?.env.GIT_CONFIG_KEY_0).toBe('http.extraHeader');
-      expect(push?.env.GIT_CONFIG_VALUE_0).toBe('Authorization: Bearer super-secret-value');
+      expect(JSON.stringify(push?.env)).not.toContain('super-secret-value');
+      expect(push?.env.GIT_ASKPASS).toBe('/bin/false');
+      expect(push?.env.GIT_TERMINAL_PROMPT).toBe('0');
+      // Only the helper PATH rides argv; the helper file holds no secret.
+      const helperArg = push?.args.find((arg) => arg.startsWith('credential.helper=!'));
+      expect(helperArg).toBeDefined();
+      const helperPath = (helperArg as string).slice('credential.helper=!'.length);
+      expect(readFileSync(helperPath, 'utf8')).not.toContain('super-secret-value');
+      const env = push?.env ?? process.env;
+      // The spawn helper delivers the value on the inherited fd 3 …
+      const direct = await spawnChild('sh', ['-c', 'IFS= read -r value <&3; printf %s "$value"'], {
+        cwd: home,
+        env,
+        timeoutMs: 5_000,
+        secret: 'super-secret-value',
+      });
+      expect(direct.stdout).toBe('super-secret-value');
+      // … and real git answers its credential prompt from that same fd 3.
+      const fill = await spawnChild(
+        'sh',
+        [
+          '-c',
+          `printf 'protocol=https\\nhost=example.test\\n\\n' | git -c credential.helper= -c 'credential.helper=!${helperPath}' credential fill`,
+        ],
+        { cwd: home, env, timeoutMs: 5_000, secret: 'super-secret-value' },
+      );
+      expect(fill.code).toBe(0);
+      expect(fill.stdout).toContain('username=x-access-token');
+      expect(fill.stdout).toContain('password=super-secret-value');
       const result = frames.find((frame) => frame.type === 'memory_push_result');
       expect(result).toMatchObject({ type: 'memory_push_result', ok: true });
       expect(JSON.stringify(logs.lines)).not.toContain('super-secret-value');
@@ -735,7 +762,7 @@ describe('MemoryRepo — push credential handling', () => {
   it('names the exact remote URL it is about to push when asking for the credential', async () => {
     const home = mkdtempSync(join(tmpdir(), 'jukebox-memory-credential-url-'));
     const frames: SessionFrame[] = [];
-    const pushes: Array<{ env: NodeJS.ProcessEnv }> = [];
+    const pushes: Array<{ args: string[]; env: NodeJS.ProcessEnv }> = [];
     const real = realSpawn();
     const repo = new MemoryRepo({
       home,
@@ -744,7 +771,7 @@ describe('MemoryRepo — push credential handling', () => {
       log: captureLogs().log,
       spawn: (command, args, options) => {
         if (args.includes('push')) {
-          pushes.push({ env: options.env });
+          pushes.push({ args, env: options.env });
           return Promise.resolve({ code: 0, stdout: '', stderr: '' });
         }
         return real(command, args, options);
@@ -776,8 +803,13 @@ describe('MemoryRepo — push credential handling', () => {
         credential: 'relayed-token',
       });
       await repo.drain();
-      // The answered request's value is what the push to that same URL used.
-      expect(pushes[0]?.env.GIT_CONFIG_VALUE_0).toBe('Authorization: Bearer relayed-token');
+      // The answered request's value reached the push to that same URL, but
+      // only over fd 3: neither the child's env nor its argv carries it.
+      expect(pushes[0]?.args.at(-1)).toBe('HEAD');
+      expect(pushes[0]?.args.some((arg) => arg.includes(url))).toBe(true);
+      expect(JSON.stringify(pushes[0]?.env)).not.toContain('relayed-token');
+      expect(pushes[0]?.args.join(' ')).not.toContain('relayed-token');
+      expect(pushes[0]?.args.some((arg) => arg.startsWith('credential.helper=!'))).toBe(true);
     } finally {
       repo.close();
       rmSync(home, { recursive: true, force: true });
@@ -811,6 +843,38 @@ describe('MemoryRepo — push credential handling', () => {
     } finally {
       repo.close();
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('pushes to a local bare repository through the real spawn (a prompt would have failed)', async () => {
+    const f = createFixture();
+    const bare = mkdtempSync(join(tmpdir(), 'jukebox-memory-bare-'));
+    try {
+      execFileSync('git', ['init', '--bare', '-q', bare]);
+      await f.repo.init();
+      writeMemory(f.home, '.hermes/memories/a.md', 'one');
+      f.repo.afterTurn(SESSION_A);
+      await f.repo.drain();
+      f.repo.handleFrame({
+        type: 'memory_push',
+        requestId: '00000000-0000-4000-8000-000000000009',
+        url: bare,
+      });
+      const result = await f.waitFor(
+        (frame): frame is Extract<SessionFrame, { type: 'memory_push_result' }> =>
+          frame.type === 'memory_push_result' &&
+          frame.requestId === '00000000-0000-4000-8000-000000000009',
+      );
+      expect(result.ok).toBe(true);
+      // The bare repository holds the pushed commit; the child ran with
+      // GIT_ASKPASS=/bin/false and GIT_TERMINAL_PROMPT=0, so a prompt would
+      // have failed the push instead of succeeding.
+      expect(git(bare, ['rev-parse', 'HEAD']).trim()).toBe(
+        git(f.dir, ['rev-parse', 'HEAD']).trim(),
+      );
+    } finally {
+      f.cleanup();
+      rmSync(bare, { recursive: true, force: true });
     }
   });
 });

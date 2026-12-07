@@ -265,6 +265,53 @@ function splitLastSegment(relPath: string): { parentSegs: string[]; name: string
 }
 
 /**
+ * Resolve an archive-export directory from its REQUESTED relative components
+ * through the anchored walk: every component is opened `O_DIRECTORY |
+ * O_NOFOLLOW` from the previous descriptor, so a symlink (even one pointing
+ * inside the home) or a non-directory component can never select another
+ * subtree. The returned path is the kernel-resolved target of the verified
+ * final descriptor; a present component that is not a real in-home directory
+ * is `invalid_path`, a missing one `not_found`.
+ */
+function resolveExportDir(
+  realHome: string,
+  relative: string,
+): { dir: string } | { code: 'not_found' | 'invalid_path' } {
+  const anchor = openDirContained(realHome, realHome);
+  if (anchor === undefined) {
+    return { code: 'not_found' };
+  }
+  let fd = anchor;
+  let owned = false;
+  for (const segment of relative.split('/')) {
+    const next = openDirContained(atDirectory(fd, segment), realHome);
+    if (next === undefined) {
+      let present = false;
+      try {
+        lstatSync(atDirectory(fd, segment));
+        present = true;
+      } catch {
+        // A missing component is a plain not-found.
+      }
+      if (owned) {
+        closeSync(fd);
+      }
+      return { code: present ? 'invalid_path' : 'not_found' };
+    }
+    if (owned) {
+      closeSync(fd);
+    }
+    fd = next;
+    owned = true;
+  }
+  const dir = descriptorTarget(fd);
+  if (owned) {
+    closeSync(fd);
+  }
+  return dir !== undefined && isUnder(dir, realHome) ? { dir } : { code: 'not_found' };
+}
+
+/**
  * Create or validate ONE managed directory component anchored to a verified
  * parent descriptor. The entry is created (or adopted) through
  * `/proc/self/fd/<parentFd>/<name>`, so a parent pathname swapped for a
@@ -1093,13 +1140,13 @@ export class FileService {
     let realDir: string;
     try {
       const realHome = realpathSync(this.options.home);
-      const resolved = realpathSync(join(realHome, ...relative.split('/')));
-      if (!isUnder(resolved, realHome) || !lstatSync(resolved).isDirectory()) {
-        this.replyExportBegin(frame.transferId, false, undefined, undefined, 'not_found');
+      const resolved = resolveExportDir(realHome, relative);
+      if ('code' in resolved) {
+        this.replyExportBegin(frame.transferId, false, undefined, undefined, resolved.code);
         this.reject('download');
         return;
       }
-      realDir = resolved;
+      realDir = resolved.dir;
     } catch {
       this.replyExportBegin(frame.transferId, false, undefined, undefined, 'not_found');
       this.reject('download');

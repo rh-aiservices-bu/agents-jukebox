@@ -1167,9 +1167,12 @@ non-empty: the subject is `turn <sessionId> <n>` and it never carries content.
 It stages `memories/`, `SOUL.md` and only real marker-less directories under
 `skills/` (a managed offering skill carries `.jukebox-skill.json` and is not
 versioned). Revert is `git restore` plus one new commit — history is never
-rewritten and an identical tree is a no-op. A push passes the named
-credential only to the git child (`GIT_CONFIG_COUNT` / `http.extraHeader`);
-the value is relayed from the credential-create handler's in-memory relay,
+rewritten and an identical tree is a no-op. A push hands the named credential to the git child over an inherited pipe
+(fd 3) that a private credential helper reads to answer git's credential
+prompt; the value is never in the child's environment, argv, a log line or a
+file. Git presents it as HTTP basic auth with an `x-access-token` username
+(the point of the helper is that no header, environment value or config file
+may carry it). The value is relayed from the credential-create handler's in-memory relay,
 never stored, logged or audited, and a push after a backend restart answers
 `credential_unavailable` until the owner saves it again (`https`/`http` URLs
 only — an ssh URL with a credential is refused the same way). The host asks
@@ -1186,7 +1189,11 @@ the #379 file channel (`file_export` → `file_export_begin` → chunks →
 a symlink, hardlink, device, FIFO, GNU longname or PAX header is `400
 invalid_file_path`; an absolute or `..` name is refused the same way. The total
 tar bytes are capped by `sessions.filesMaxBytes` in both directions and the
-entry count/depth by code constants (10,000 / 8). Import parses into a fresh
+entry count/depth by code constants (10,000 / 8). An export's `dir` is walked
+from the requested components through verified descriptors (`O_DIRECTORY |
+O_NOFOLLOW`): a symlinked or non-directory component is refused
+(`invalid_path`) instead of selecting another subtree, even one inside the
+home. Import parses into a fresh
 temp directory inside the target, re-walks it for link entries and merges it
 through the verified target descriptor; a refused entry leaves the target
 untouched and writes nothing outside it. A failure after entries were already
