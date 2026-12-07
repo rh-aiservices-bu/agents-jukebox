@@ -469,6 +469,11 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       // cutoff is passed.
       warnUntil: published,
       attached: () => deps.attachments.count(candidate.agentId) > 0,
+      // #374 fix r7 — the detach stamp, re-read under the lock: a terminal
+      // that attached AND detached during the hold exec leaves the count at
+      // zero, but the fresh idle period starts at that detach, so an
+      // arrived deadline that predates it must not commit.
+      lastDetachedAt: () => deps.attachments.lastDetachedAt(candidate.agentId),
     });
     if (stopped === undefined) {
       return 'failed';

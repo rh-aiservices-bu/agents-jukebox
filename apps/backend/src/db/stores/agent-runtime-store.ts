@@ -101,6 +101,13 @@ export interface IdleStopGuard {
    *  and a socket attached in that window must abort the stop. Synchronous
    *  by contract — it runs inside the open transaction. */
   attached: () => boolean;
+  /** #374 fix r7 — the latest terminal detach, re-read under the lock: a
+   *  terminal that attached AND detached during the sweep's hold exec leaves
+   *  the socket count at zero again, so only this stamp shows the visit. A
+   *  detach newer than `idleSince` restarts the idle period there and the
+   *  arrived deadline predates it. Synchronous by contract, read after
+   *  `attached`. */
+  lastDetachedAt: () => Date | undefined;
 }
 
 export interface DesiredStateResult extends LifecycleState {
@@ -299,10 +306,11 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
     // agents row first, then the runtime upsert. The single-statement CTE
     // this replaced locked the runtime row before the agents row, which
     // deadlocked a concurrent requestRecreate (agents → runtime) on the same
-    // agent. A guarded call (only a system stop) re-checks the volatile
-    // conditions under the agents lock — the delivered-prompt grace and the
-    // in-process terminal attachment included (#374 fix r1) — and writes
-    // nothing when the row moved: one commit across sweeps/replicas
+    // agent. A guarded call (only a system stop) locks the agents row first
+    // and then re-checks the volatile conditions under it — the delivered
+    // prompt, the outbox prompt committed during the lock wait, and the
+    // in-process terminal attachment/detach included (#374 fix r1/r7) — and
+    // writes nothing when the row moved: one commit across sweeps/replicas
     // (ADR-018 amendment #374).
     async setDesiredState(agentId, desired, actor, guard) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
@@ -318,6 +326,25 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
         try {
           let generation: number;
           if (guarded) {
+            // #374 fix r7 — the lock BEFORE the guard reads, as two
+            // statements. A message's outbox row holds the outbox FK's
+            // key-share lock on this agents row until its transaction
+            // commits, and FOR UPDATE conflicts with it. Read together with
+            // the lock, the guard would take its snapshot first, wait for
+            // that transaction, and then keep the pre-wait view: the prompt
+            // committed under the wait stayed invisible. Locking first makes
+            // the wait explicit, and the second statement's fresh snapshot
+            // sees the prompt. Once the lock is held no outbox row can
+            // commit (the FK check blocks too), so the guard stays true to
+            // the write.
+            const locked = await client.query<{ generation: number }>(
+              'SELECT generation FROM agents WHERE id = $1 FOR UPDATE',
+              [agentId],
+            );
+            if (locked.rows[0] === undefined) {
+              await client.query('ROLLBACK');
+              return undefined;
+            }
             const checked = await client.query<{
               generation: number;
               desired_state: string;
@@ -415,8 +442,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       ) AS has_active_turn
                  FROM agents a
                  LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
-                WHERE a.id = $1
-                  FOR UPDATE OF a`,
+                WHERE a.id = $1`,
               [agentId, guard.idleSince, guard.promptGraceSince, guard.warnUntil],
             );
             const row = checked.rows[0];
@@ -424,9 +450,16 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               await client.query('ROLLBACK');
               return undefined;
             }
-            // The in-process attachment predicate runs last, under the lock
-            // and immediately before the write: a terminal attached during
-            // the sweep's gateway hold read aborts the stop (fix r1).
+            // The in-process terminal predicates run last, under the lock and
+            // immediately before the write: a terminal attached during the
+            // sweep's gateway hold read aborts the stop (fix r1), and one
+            // that attached AND detached leaves the count at zero again — the
+            // detach stamp proves the visit and the idle period restarts
+            // there, so an arrived deadline that predates it is premature
+            // (fix r7). `attached` is read first: a detach landing between
+            // the two reads is still seen by the stamp.
+            const attached = guard.attached();
+            const lastDetachedAt = guard.lastDetachedAt();
             if (
               row.desired_state !== 'running' ||
               row.keep_running ||
@@ -437,7 +470,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
               !row.quiet ||
               !row.running_since_current ||
               !row.deadline_current ||
-              guard.attached()
+              attached ||
+              (lastDetachedAt !== undefined && lastDetachedAt.getTime() > guard.idleSince.getTime())
             ) {
               await client.query('ROLLBACK');
               const current = await client.query<LifecycleRow>(

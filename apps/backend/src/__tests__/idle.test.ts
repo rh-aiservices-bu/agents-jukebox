@@ -365,6 +365,10 @@ function setup(
      *  attach lands after the sweep's evidence snapshot (the race the guard
      *  must catch). */
     attachDuringHold?: boolean;
+    /** #374 fix r7 — records a detach while the hold exec runs: a terminal
+     *  opened and dropped after the sweep's evidence snapshot, so the count
+     *  is zero again and only the stamp shows it. */
+    detachDuringHold?: Date;
     lastDetach?: Date;
     intent?: (
       agentId: string,
@@ -376,6 +380,7 @@ function setup(
 ): Setup {
   let now = opts.now ?? at(31);
   let attached = opts.attached === true;
+  let lastDetach = opts.lastDetach;
   const deadlines = new Map<string, Date | null>();
   for (const c of candidates) {
     deadlines.set(c.agentId, c.idleStopAt);
@@ -400,6 +405,9 @@ function setup(
   const readHold = vi.fn(async () => {
     if (opts.attachDuringHold === true) {
       attached = true;
+    }
+    if (opts.detachDuringHold !== undefined) {
+      lastDetach = opts.detachDuringHold;
     }
     if (opts.hold instanceof Error) {
       throw opts.hold;
@@ -436,7 +444,7 @@ function setup(
     },
     attachments: {
       count: () => (attached ? 1 : 0),
-      lastDetachedAt: () => opts.lastDetach,
+      lastDetachedAt: () => lastDetach,
     },
     audit,
     log: { info: vi.fn(), warn },
@@ -485,10 +493,12 @@ describe('the sweep shell', () => {
         // takes no turn cutoff — a live turn marker never ages).
         warnUntil: at(30),
         attached: expect.any(Function),
+        lastDetachedAt: expect.any(Function),
       },
     );
     const guard = s.intent.mock.calls[0]?.[3] as IdleStopGuard;
     expect(guard.attached()).toBe(false);
+    expect(guard.lastDetachedAt()).toBeUndefined();
     // The grace must never be narrower than one sweep interval (fix r1: a
     // delivered prompt always gets at least one full cadence to report).
     expect(IDLE_PROMPT_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
@@ -574,6 +584,53 @@ describe('the sweep shell', () => {
     expect(guard.attached()).toBe(true);
     expect(s.audit).not.toHaveBeenCalled();
     expect(result).toMatchObject({ candidates: 1, stopped: 0, waiting: 0, failed: 0 });
+  });
+
+  it('fix r7: a terminal that detaches during the hold exec delays the stop a period', async () => {
+    // An arrived deadline with no attached socket at the sweep's read, then a
+    // brief terminal opens and drops while the hold exec runs: the socket
+    // count is zero again, so only the detach stamp shows the visit. The
+    // guard reads the stamp under its lock and aborts the write.
+    const s = setup([candidate({ idleStopAt: at(30) })], {
+      detachDuringHold: at(30.5),
+      // The store's guard predicate, mirrored: commit only when no socket is
+      // attached AND no detach is newer than the idle-since stamp.
+      intent: (agentId, _desired, _actor, guard) => {
+        const detachedAt = guard?.lastDetachedAt();
+        const freshDetach =
+          guard !== undefined &&
+          detachedAt !== undefined &&
+          detachedAt.getTime() > guard.idleSince.getTime();
+        return {
+          ...committedState(agentId),
+          committed: guard?.attached() !== true && !freshDetach,
+        };
+      },
+    });
+    const blocked = await s.sweep();
+    expect(s.intent).toHaveBeenCalledTimes(1);
+    expect(blocked).toMatchObject({ candidates: 1, stopped: 0, failed: 0 });
+    expect(s.audit).not.toHaveBeenCalled();
+    // Nothing committed: the arrived deadline stays visible for the UI.
+    expect(s.lastDeadline(AGENT_A)).toEqual(at(30));
+
+    // The next sweep starts the period at the detach: a full period out.
+    s.setNow(at(31));
+    await s.sweep();
+    expect(s.lastDeadline(AGENT_A)).toEqual(at(60.5));
+
+    // Silence since: the republished deadline arrives and the stop commits.
+    s.setNow(at(60.5));
+    const stopped = await s.sweep();
+    expect(stopped.stopped).toBe(1);
+    expect(s.audit).toHaveBeenCalledTimes(1);
+  });
+
+  it('fix r7: a detach older than the idle-since stamp still stops', async () => {
+    const s = setup([candidate({ idleStopAt: at(30) })], { lastDetach: at(-5) });
+    const result = await s.sweep();
+    expect(result).toMatchObject({ candidates: 1, stopped: 1 });
+    expect(s.audit).toHaveBeenCalledTimes(1);
   });
 
   it('a second sweep whose guarded write did not commit audits nothing', async () => {

@@ -434,3 +434,25 @@ The session-host image must be rebuilt for the live gate (session-host build
 → `session-host.pin` → harness-images ocbox build → catalog pin → console
 image), exactly as with r3. The ledger keeps r5's idempotence: a second boot
 sees the closing record and appends nothing.
+
+**Amendment 2026-12-06, fix r7 (#374 acceptance — the two guarded-stop
+interleavings).** The guarded system stop keeps two ordering guarantees:
+
+- **The lock precedes the guard reads.** A message's `session_outbox` row
+  holds the outbox FK's key-share lock on the `agents` row until its
+  transaction commits. A guard that selected its evidence and locked the row
+  in one statement took its snapshot before waiting, so a prompt committed
+  under the wait stayed invisible and the stop could commit with a message
+  queued. The guard now locks the agents row first (`FOR UPDATE` conflicts
+  with the FK's key-share lock, so an in-flight prompt is waited for) and
+  reads every volatile predicate in a second statement with a fresh snapshot;
+  once the lock is held no outbox row can commit, so the evidence is stable
+  to the write.
+- **A fresh detach restarts the idle period.** A terminal that attaches and
+  detaches during the sweep's bounded hold read leaves the in-process socket
+  count at zero, so the count alone cannot see the visit. The guard re-reads
+  the last detach under the lock and aborts when it is newer than the
+  `idleSince` stamp the sweep decided on: the clock starts at the latest
+  detach, exactly as with an attach that is still open. The next sweep
+  re-decides from the detach and publishes the deadline a full period out;
+  a detach older than the stamp changes nothing.
