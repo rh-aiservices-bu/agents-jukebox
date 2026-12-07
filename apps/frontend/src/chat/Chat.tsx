@@ -246,6 +246,9 @@ interface ConversationViewProps {
    *  historical backlog event. The view's id keys the report, so an attempt
    *  made for another conversation never adopts this one's position. */
   onLatestSeq: (sessionId: string, seq: number) => void;
+  /** This view is gone: from its unmount on, nobody reads its events, so a
+   *  wake deadline must not be judged from here (#375). */
+  onUnobserved: (sessionId: string) => void;
   /** A send settled with the message committed (202 or the cap's 409). */
   onMessageSettled: (outcome: MessageSettled) => void;
   streamFactory?: SessionStreamFactory;
@@ -262,6 +265,7 @@ function ConversationView({
   onRetry,
   onWakeCleared,
   onLatestSeq,
+  onUnobserved,
   onMessageSettled,
   streamFactory,
   ended,
@@ -346,6 +350,11 @@ function ConversationView({
     if (stream.state !== 'live') return;
     onLatestSeq(sessionId, stream.events.at(-1)?.seq ?? 0);
   }, [stream.state, stream.events, onLatestSeq, sessionId]);
+
+  // #375 — once this view unmounts, its events (and its backlog) are no longer
+  // read: the page defers a wake deadline while that is so. Mount-scoped so a
+  // reconnect does not masquerade as leaving the conversation.
+  useEffect(() => () => onUnobserved(sessionId), [onUnobserved, sessionId]);
 
   const agentPresentation =
     view.agentState === undefined ? undefined : AGENT_STATE_PRESENTATION[view.agentState];
@@ -610,6 +619,27 @@ export function Chat({
   // session per page load is enough to show the backend-written title.
   const titledRef = useRef(new Set<string>());
 
+  // The prop always wins; a create clears the selected entry and vice versa.
+  const activeSessionId =
+    sessionId ??
+    (selected !== undefined && selected.agentId === agentId ? selected.sessionId : undefined) ??
+    (created !== undefined && created.agentId === agentId ? created.sessionId : undefined);
+  activeSessionIdRef.current = activeSessionId;
+  // #375 — a seq means nothing across sessions: an attempt made before the
+  // new conversation reported its position must not inherit the old one's.
+  const previousWakeSessionRef = useRef(activeSessionId);
+  if (previousWakeSessionRef.current !== activeSessionId) {
+    previousWakeSessionRef.current = activeSessionId;
+    latestSeqRef.current = undefined;
+  }
+  // #375 — the conversation whose backlog the page is actually reading: set
+  // when the mounted view turns live (its backlog loaded) and cleared when
+  // that view unmounts. A wake deadline may only be judged while its target
+  // is this conversation; otherwise an expiry cannot tell the answer sitting
+  // in a backlog nobody reads from a real outage, so the failure waits until
+  // the target is observed again — its backlog decides first.
+  const [observedSession, setObservedSession] = useState<string | undefined>(undefined);
+
   // #375 — wake on open uses the existing start route: the same committed
   // intent, cap check and audit as any other start. Its failure and a
   // message's cap refusal are the same state, so a Retry (whichever surface
@@ -658,8 +688,18 @@ export function Chat({
   }, [agentStatus, wake?.phase, wake?.preStatus]);
 
   // #375 — the deploy-time bound; keyed to the attempt, cleared on change.
+  // While the attempt's conversation is not the observed one, nobody reads its
+  // events, so an expiry here cannot tell the stored answer from an outage:
+  // the deadline stays due but is not judged. Selecting the target observes
+  // it, the backlog's agent events clear the attempt first, and only a target
+  // observed with no answer fails — a return after the deadline included.
+  // The absolute deadline is never reset by the pause.
+  const wakeTargetObserved =
+    wake?.sessionId === undefined ||
+    (wake.sessionId === activeSessionId && observedSession === activeSessionId);
   useEffect(() => {
     if (wake?.phase !== 'waking' || wake.deadline === undefined) return;
+    if (!wakeTargetObserved) return;
     const remaining = wake.deadline - Date.now();
     if (remaining <= 0) {
       setWake((current) =>
@@ -677,7 +717,7 @@ export function Chat({
       );
     }, remaining);
     return () => clearTimeout(timer);
-  }, [wake]);
+  }, [wake, wakeTargetObserved]);
 
   // #375 — Retry is a start. A known wait (the 202's, or the cap 409's now)
   // re-arms the attempt with the same bound and target conversation; with no
@@ -773,6 +813,11 @@ export function Chat({
   };
 
   const clearWake = useCallback(() => setWake(null), []);
+  // #375 — the mounted view that is live is the conversation the page reads:
+  // only it may judge a wake deadline, and only after its backlog loaded.
+  const noteUnobserved = useCallback((forSession: string) => {
+    setObservedSession((current) => (current === forSession ? undefined : current));
+  }, []);
   // #375 — a state created before its conversation had a position (the mount
   // wake can fail while the backlog loads) adopts the first reported seq, so a
   // later agent event still clears it while the already-loaded history does
@@ -782,6 +827,7 @@ export function Chat({
   // backlog or live events.
   const noteLatestSeq = useCallback((forSession: string, seq: number) => {
     latestSeqRef.current = seq;
+    setObservedSession((current) => (current === forSession ? current : forSession));
     setWake((current) => {
       if (current === null) return current;
       // Another conversation's position is not this attempt's.
@@ -825,6 +871,7 @@ export function Chat({
     setWake(null);
     setRetrying(false);
     latestSeqRef.current = undefined;
+    setObservedSession(undefined);
     localSessionsRef.current = [];
     deletedIdsRef.current.clear();
     pendingDeleteCountsRef.current.clear();
@@ -994,20 +1041,6 @@ export function Chat({
       }
     })();
   }, [agentId, listVersion, sessionId]);
-
-  // The prop always wins; a create clears the selected entry and vice versa.
-  const activeSessionId =
-    sessionId ??
-    (selected !== undefined && selected.agentId === agentId ? selected.sessionId : undefined) ??
-    (created !== undefined && created.agentId === agentId ? created.sessionId : undefined);
-  activeSessionIdRef.current = activeSessionId;
-  // #375 — a seq means nothing across sessions: an attempt made before the
-  // new conversation reported its position must not inherit the old one's.
-  const previousWakeSessionRef = useRef(activeSessionId);
-  if (previousWakeSessionRef.current !== activeSessionId) {
-    previousWakeSessionRef.current = activeSessionId;
-    latestSeqRef.current = undefined;
-  }
 
   const activeSummary = sessions.find((session) => session.id === activeSessionId);
   const activeEnded = activeSummary?.state === 'ended';
@@ -1190,6 +1223,7 @@ export function Chat({
             onRetry={() => void retryWake()}
             onWakeCleared={clearWake}
             onLatestSeq={noteLatestSeq}
+            onUnobserved={noteUnobserved}
             onMessageSettled={settleMessage}
             streamFactory={streamFactory}
             ended={activeEnded}
