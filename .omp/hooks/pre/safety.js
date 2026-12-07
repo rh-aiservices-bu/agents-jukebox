@@ -59,7 +59,7 @@ function devNamespace() {
 
 function simpleCommands(command) {
   return command
-    .split(/(?:&&|\|\||[;|])/)
+    .split(/(?:&&|\|\||[;|\n])/)
     .map((segment) => segment.trim())
     .filter(Boolean);
 }

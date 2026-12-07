@@ -186,6 +186,14 @@ else
 fi
 run_check "the holder releases" "$LOOP" lock release --holder pilot-a --namespace aj-dev
 check "the released lease has no holder" "" "$(jq -r '.spec.holderIdentity' "$FAKE_LEASE")"
+jq '.spec.holderIdentity = "pilot-b" | .spec.renewTime = "not-a-time"' \
+  "$FAKE_LEASE" >"$FAKE_LEASE.tmp" && mv "$FAKE_LEASE.tmp" "$FAKE_LEASE"
+if "$LOOP" lock acquire --holder pilot-a --namespace aj-dev >/dev/null 2>&1; then
+  bad "a held lease with an unparseable renewTime was taken over (must fail closed)"
+else
+  ok "a held lease with an unparseable renewTime is refused (fail closed)"
+fi
+check "the refused lease keeps its holder" "pilot-b" "$(jq -r '.spec.holderIdentity' "$FAKE_LEASE")"
 jq '.spec.holderIdentity = "pilot-b" | .spec.renewTime = "2000-01-01T00:00:00Z"' \
   "$FAKE_LEASE" >"$FAKE_LEASE.tmp" && mv "$FAKE_LEASE.tmp" "$FAKE_LEASE"
 run_check "an expired lease is taken over" "$LOOP" lock acquire --holder pilot-a --namespace aj-dev

@@ -108,6 +108,8 @@ test('the pilot seat may deploy and delete only its gate agents in the developme
       'helm upgrade agents-jukebox chart -n aj-dev; rm -rf /',
       // a compound command may not smuggle a denied namespace past the check
       'kubectl -n aj-dev get pods && kubectl -n prod delete sandbox gate-374-a',
+      // a newline is a separator too
+      'kubectl -n aj-dev get pods\nkubectl -n prod delete sandbox gate-374-a',
       'helm upgrade a c -n aj-dev && helm upgrade b c -n aj-stable',
       // a trailing namespace flag wins at the CLI; it must fail the check
       'kubectl -n aj-dev delete sandbox gate-374-a --namespace=prod',

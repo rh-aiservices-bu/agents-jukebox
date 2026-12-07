@@ -176,10 +176,15 @@ cmd_lock() {
         log "renewed ${LEASE_NAME} in ${namespace}"
         return 0
       fi
-      renew_epoch=$(date -u -d "$renew_ts" +%s 2>/dev/null || echo 0)
-      now_epoch=$(date -u -d "$now" +%s)
-      if [ "$current" != "" ] && [ $((renew_epoch + duration)) -gt "$now_epoch" ]; then
-        die "the cluster lock is held by ${current} until $((renew_epoch + duration)) (epoch)"
+      if [ "$current" != "" ]; then
+        # A held lease with an unreadable renewTime fails CLOSED: never take
+        # over a lease whose expiry cannot be proven.
+        renew_epoch=$(date -u -d "$renew_ts" +%s 2>/dev/null) ||
+          die "the lease's renewTime ('$renew_ts') is unparseable; refusing to take it over"
+        now_epoch=$(date -u -d "$now" +%s)
+        if [ $((renew_epoch + duration)) -gt "$now_epoch" ]; then
+          die "the cluster lock is held by ${current} until $((renew_epoch + duration)) (epoch)"
+        fi
       fi
       lease_manifest "$holder" "$seconds" "$now" |
         oc -n "$namespace" replace -f - >/dev/null || die "could not take over the lease"
