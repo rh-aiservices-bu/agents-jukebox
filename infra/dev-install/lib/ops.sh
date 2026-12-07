@@ -31,7 +31,7 @@ ops_orphans() {
 }
 
 # Substitutes the MaaS host placeholder (`maas.invalid`) in every repo
-# profile YAML and converts the lot to the six-element JSON array the ops
+# profile YAML and converts the lot to the seven-element JSON array the ops
 # CLI's `profiles` and `status` subcommands both read on stdin. No profile
 # value here is secret (profiles carry env var NAMES only, never credential
 # material — invariant 3). Shared by `step_profiles` and `ops_status` so
@@ -80,8 +80,8 @@ step_profiles() {
 
 # Used by `verify`. Feeds the same desired profile bundle `step_profiles`
 # converges to, so `status` reports content drift, not just id presence.
-# Prints the CLI's own summary and propagates its exit code (0 = 6/6 and
-# 6/6, non-zero otherwise — the CLI's own contract).
+# Prints the CLI's own summary and propagates its exit code (0 = 7/7 and
+# 7/7, non-zero otherwise — the CLI's own contract).
 ops_status() {
   profile_bundle | ops_exec status
 }

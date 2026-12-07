@@ -3,14 +3,21 @@ import { describe, expect, it } from 'vitest';
 import { HARNESS_NAMES, HARNESS_STATE_DIRS } from '../index.js';
 
 describe('HARNESS_NAMES', () => {
-  it('is exactly the five fixed harnesses in order', () => {
-    expect(HARNESS_NAMES).toEqual(['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox']);
+  it('is exactly the six fixed harnesses in order', () => {
+    expect(HARNESS_NAMES).toEqual(['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox', 'hmbox']);
   });
 });
 
 describe('HARNESS_STATE_DIRS', () => {
   it('has one key per harness, matching the HARNESS_NAMES order', () => {
-    expect(Object.keys(HARNESS_STATE_DIRS)).toEqual(['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox']);
+    expect(Object.keys(HARNESS_STATE_DIRS)).toEqual([
+      'ccbox',
+      'ocbox',
+      'qcbox',
+      'cxbox',
+      'ompbox',
+      'hmbox',
+    ]);
     for (const harness of HARNESS_NAMES) {
       expect(HARNESS_STATE_DIRS[harness]).toBeDefined();
     }
@@ -38,6 +45,8 @@ describe('HARNESS_STATE_DIRS', () => {
     expect(HARNESS_STATE_DIRS.qcbox).toEqual(['/sandbox/.qwen']);
     expect(HARNESS_STATE_DIRS.cxbox).toEqual(['/sandbox/.codex']);
     expect(HARNESS_STATE_DIRS.ompbox).toEqual(['/sandbox/.omp']);
+    // #378 — under the agent volume so config/skills/state survive a recreate.
+    expect(HARNESS_STATE_DIRS.hmbox).toEqual(['/sandbox/home/.hermes']);
   });
 
   it('no entry is /sandbox itself, and none lies under /sandbox/repos', () => {

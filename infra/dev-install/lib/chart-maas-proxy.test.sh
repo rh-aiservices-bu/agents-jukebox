@@ -535,10 +535,10 @@ else
 fi
 off_count=$(printf '%s' "$OFF_BUNDLE" | jq 'length')
 on_count=$(printf '%s' "$ON_BUNDLE" | jq 'length')
-if [ "$off_count" = "6" ] && [ "$on_count" = "6" ]; then
-  echo "ok: both bundles still carry the six profiles"
+if [ "$off_count" = "7" ] && [ "$on_count" = "7" ]; then
+  echo "ok: both bundles still carry the seven profiles"
 else
-  echo "FAIL: bundle lengths off=$off_count on=$on_count (want 6/6)" >&2
+  echo "FAIL: bundle lengths off=$off_count on=$on_count (want 7/7)" >&2
   fail=1
 fi
 

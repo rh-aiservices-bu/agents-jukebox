@@ -1,0 +1,19 @@
+#!/bin/bash
+# images/hmbox/hmbox-session — the catalog session command (#378, M27).
+#
+# Writes the first-start config through hmbox-init, then fails loud (exit
+# 78) if any of the three names Hermes's config template references is
+# empty. Only the variable NAME is printed, never its value. Finally execs
+# `hermes acp` so the session host's ACP client talks to Hermes directly.
+set -euo pipefail
+: "${HOME:?HOME is required}"
+HERMES_HOME="$HOME/.hermes"
+export HERMES_HOME
+/usr/local/bin/hmbox-init
+for name in OPENAI_BASE_URL OPENAI_MODEL OPENAI_API_KEY; do
+  if [ -z "${!name:-}" ]; then
+    printf 'hmbox-session: %s is not set\n' "$name" >&2
+    exit 78
+  fi
+done
+exec /usr/local/bin/hermes acp

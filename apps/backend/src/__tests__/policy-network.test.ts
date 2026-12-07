@@ -355,7 +355,7 @@ describe('withinRuleBudget (#171)', () => {
   });
 
   it('true for every harness baseline', () => {
-    const harnesses: Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'];
+    const harnesses: Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox', 'hmbox'];
     for (const harness of harnesses) {
       expect(withinRuleBudget({ harness, agentHosts: [], approvedRules: [] })).toBe(true);
     }
@@ -395,7 +395,7 @@ describe('composeNetworkPolicies (gateway mapper)', () => {
   });
 
   it('every harness baseline composes within MAX_RULES unblocked', () => {
-    const harnesses: Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'];
+    const harnesses: Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox', 'hmbox'];
     for (const harness of harnesses) {
       const result = composeEffectiveNetworkPolicy({
         harness,

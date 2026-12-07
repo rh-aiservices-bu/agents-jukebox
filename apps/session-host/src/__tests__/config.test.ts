@@ -20,6 +20,7 @@ describe('composed env (#352)', () => {
       home: '/tmp/session-host-home',
       permissionTimeoutS: 300,
       journalMaxBytes: 67_108_864,
+      harness: 'ocbox',
       channelToken: 'openshell:resolve:env:1_JUKEBOX_CHANNEL_TOKEN',
     });
     // The supervisor's placeholder is the only token shape this process sees.
@@ -42,6 +43,13 @@ describe('composed env (#352)', () => {
     expect(() =>
       readConfig({ ...BASE, JUKEBOX_CHANNEL_URL: 'wss://console.example/agent-channel/a2' }),
     ).toThrow(ConfigError);
+  });
+
+  it('parses JUKEBOX_HARNESS and rejects an unknown key (#378)', () => {
+    expect(readConfig({ ...BASE, JUKEBOX_HARNESS: 'hmbox' }).harness).toBe('hmbox');
+    // Absent or empty is a pre-#378 console: keep the OpenCode behaviour.
+    expect(readConfig({ ...BASE, JUKEBOX_HARNESS: '' }).harness).toBe('ocbox');
+    expect(() => readConfig({ ...BASE, JUKEBOX_HARNESS: 'foobox' })).toThrow(ConfigError);
   });
 
   it('rejects missing fields and a non-JSON command', () => {

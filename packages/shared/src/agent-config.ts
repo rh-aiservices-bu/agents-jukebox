@@ -62,7 +62,7 @@ export const AGENT_ENV_RESERVED_NAMES: readonly string[] = [
   'OPENAI_BASE_URL',
   'OPENAI_MODEL',
   'AIAND_BASE_URL',
-]; // verified verbatim against derivedEnvFor's five harness branches
+]; // verified verbatim against derivedEnvFor's six harness branches
 export const AGENT_ENV_RESERVED_PREFIXES: readonly string[] = ['TMUX', 'JUKEBOX_'];
 
 // Exact match or startsWith any prefix.

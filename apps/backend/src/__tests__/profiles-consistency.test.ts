@@ -68,6 +68,7 @@ const PROFILE_BY_HARNESS: Record<Harness, string> = {
   qcbox: 'qcbox-qwen.yaml',
   cxbox: 'cxbox-codex.yaml',
   ompbox: 'ompbox-omp.yaml',
+  hmbox: 'hmbox-hermes.yaml',
 };
 
 // #334 — the YAML side is compared to the shared table (the credential
@@ -86,6 +87,7 @@ const EXPECTED_PROFILE_ID: Record<string, string> = {
   'qcbox-qwen.yaml': DEFAULT_PROVIDERS.qcbox,
   'cxbox-codex.yaml': DEFAULT_PROVIDERS.cxbox,
   'ompbox-omp.yaml': DEFAULT_PROVIDERS.ompbox,
+  'hmbox-hermes.yaml': DEFAULT_PROVIDERS.hmbox,
 };
 
 function readProfile(file: string): string {
@@ -173,9 +175,11 @@ describe('credential relay drift guards (#87)', () => {
 
   // S18: substitution is endpoint-scoped, not binary-scoped, so the host must
   // never enter the MaaS allow-list; only #353's channel profile may list it.
-  it('keeps the session host out of the MaaS binaries (#357)', () => {
+  it('keeps the session host out of the MaaS binaries (#357, #378)', () => {
     expect(HARNESS_BINARIES.ocbox).not.toContain(SESSION_HOST_PATH);
     expect(extractBinaries(readProfile('ocbox-opencode.yaml'))).not.toContain(SESSION_HOST_PATH);
+    expect(HARNESS_BINARIES.hmbox).not.toContain(SESSION_HOST_PATH);
+    expect(extractBinaries(readProfile('hmbox-hermes.yaml'))).not.toContain(SESSION_HOST_PATH);
   });
 
   it('AUTH_STYLE_BY_HARNESS equals the auth_style/header_name read out of each profile', () => {

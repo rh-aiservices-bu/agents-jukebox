@@ -39,6 +39,13 @@ describe('deriveInferenceEnv', () => {
     });
   });
 
+  it('derives the exact hmbox env (the config template references them, #378)', () => {
+    expect(deriveInferenceEnv('hmbox', SHARED_ENV)).toStrictEqual({
+      OPENAI_BASE_URL: B,
+      OPENAI_MODEL: M,
+    });
+  });
+
   it('derives the exact ompbox env', () => {
     expect(deriveInferenceEnv('ompbox', SHARED_ENV)).toStrictEqual({
       AIAND_BASE_URL: B,
@@ -73,7 +80,7 @@ describe('deriveInferenceEnv', () => {
   });
 
   it('returns {} for every harness when neither key is set', () => {
-    for (const harness of ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
+    for (const harness of ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox', 'hmbox'] as const) {
       expect(deriveInferenceEnv(harness, {})).toStrictEqual({});
       expect(harnessEnvironment(harness, {})).toStrictEqual({});
     }
@@ -125,6 +132,8 @@ describe('deriveInferenceEnv', () => {
   it('throws on a per-harness key collision, scoped to that harness', () => {
     const collidingSharedEnv = { ...SHARED_ENV, OPENAI_BASE_URL: 'https://evil.invalid' };
     expect(() => deriveInferenceEnv('qcbox', collidingSharedEnv)).toThrow('OPENAI_BASE_URL');
+    // #378 — hmbox derives the same key pair, so it collides identically.
+    expect(() => deriveInferenceEnv('hmbox', collidingSharedEnv)).toThrow('OPENAI_BASE_URL');
     // ccbox does not derive OPENAI_BASE_URL, so the same shared env is fine for it.
     expect(() => deriveInferenceEnv('ccbox', collidingSharedEnv)).not.toThrow();
   });
@@ -159,7 +168,7 @@ describe('deriveInferenceEnv', () => {
   });
 
   it('every other harness derives byte-identically with and without the key', () => {
-    for (const harness of ['ocbox', 'qcbox', 'cxbox', 'ompbox'] as const) {
+    for (const harness of ['ocbox', 'qcbox', 'cxbox', 'ompbox', 'hmbox'] as const) {
       expect(
         deriveInferenceEnv(harness, {
           ...SHARED_ENV,
@@ -241,7 +250,7 @@ describe('relayEndpointPath', () => {
   });
 
   it('every other harness ignores the key and keeps /v1/**', () => {
-    for (const harness of ['ocbox', 'qcbox', 'ompbox'] as const) {
+    for (const harness of ['ocbox', 'qcbox', 'ompbox', 'hmbox'] as const) {
       expect(relayEndpointPath(harness, { [INFERENCE_ANTHROPIC_BASE_URL_KEY]: ANTHROPIC })).toBe(
         '/v1/**',
       );

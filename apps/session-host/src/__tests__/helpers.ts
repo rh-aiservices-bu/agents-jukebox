@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  Harness,
   SessionCommand,
   SessionCommandFrame,
   SessionEventDraft,
@@ -159,6 +160,8 @@ export interface TestHarness {
 }
 
 export interface StartHostOptions {
+  /** #378 — the harness key the composed env would carry. */
+  harness?: Harness;
   permissionTimeoutS?: number;
   permissionBackstopMs?: number;
   journalMaxBytes?: number;

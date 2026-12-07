@@ -18,10 +18,11 @@ Anyone in an organization should be able to log in to a portal, pick or
 create an AI agent, and work with it in the browser, without knowing
 harness names, models or API keys. The agents run as NVIDIA OpenShell
 sandboxes on an OpenShift cluster: each one a harness image (Claude Code,
-Qwen Code, Codex CLI and Oh My Pi built in this repository under
-`images/<key>`; OpenCode still from the ccbox family, #357), its own
-persistent volume, a governed network allowlist, and credentials
-substituted by the OpenShell supervisor so the agent never sees them.
+OpenCode, Qwen Code, Codex CLI, Oh My Pi and Hermes, all built in this
+repository under `images/<key>`; Hermes is the general-purpose harness,
+of #378), its own persistent volume, a governed network allowlist, and
+credentials substituted by the OpenShell supervisor so the agent never sees
+them.
 agents-jukebox is the console and backend that make this a product;
 scenario helpers come later.
 
@@ -74,7 +75,8 @@ the marker is left untouched (restart required stays true).
 
 A harness whose catalog row declares `chat` (with its `sessionCommand`
 argv and `sessionResume` flag) additionally gets the `aj-channel-<agentId>`
-provider, the four non-secret `JUKEBOX_CHANNEL_*` values and one platform
+provider, the five non-secret session values (including `JUKEBOX_HARNESS`)
+and one platform
 network rule for the console's own host — `/agent-channel/**` on the
 session-host binary only. Every other source naming that host is refused at
 write time (`400 console_host_reserved`) and dropped at compose time, so
@@ -184,7 +186,8 @@ the stored conversation above it stays.
 When the OSC tier is stale or absent, the collector falls back to a
 screen-manifest capture (one `sh -c` exec: pane titles + the bottom 25
 lines of every live pane) classified against herdr-derived per-harness
-rule packs (`agents/presence/manifests/`) — a fallback that writes
+rule packs (`agents/presence/manifests/`; hmbox's pack is a repo-local
+fallback manifest, not a herdr port) — a fallback that writes
 `idle|working|blocked` from herdr's rules (plus, for a harness whose tap
 has no state frames, the pack's explicitly heuristic `done`/`error` —
 see #229) and never `unknown`, and never logs the captured screen (#202).
@@ -252,6 +255,15 @@ different name:
 - cxbox: codex ignores base-URL env entirely, so its wiring is a fixed
   CLI shim in the term bootstrap's wrapper script
   (`apps/backend/src/term/bootstrap.ts`), not inline spec env — see below.
+- hmbox: `OPENAI_BASE_URL`/`OPENAI_MODEL` derived from the two generic
+  keys, but the image's `$HERMES_HOME/config.yaml` is authoritative on the
+  ACP path (spike S24): the config holds `${OPENAI_BASE_URL}`,
+  `${OPENAI_MODEL}` and `${OPENAI_API_KEY}` and Hermes expands them from
+  the sandbox environment at load. `OPENAI_BASE_URL`/`OPENAI_MODEL` env
+  alone is not enough, and `config.yaml` is written once, idempotently, by
+  the image's `hmbox-init` wrapper; `OPENAI_API_KEY` rides the credential
+  profile. `HERMES_HOME=/sandbox/home/.hermes` is inside the agent volume,
+  so config, skills and state survive a recreate.
 
 Neither key set is the "inference wiring off" state (today's behaviour,
 unchanged); setting exactly one, or a value that fails validation, or a
@@ -310,8 +322,8 @@ still wins.
 
 The MaaS credential rides channel 2 (an OpenShell provider), named per
 profile to match the env var the CLI reads natively: `ANTHROPIC_AUTH_TOKEN`
-(ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox), `CODEX_API_KEY`,
-`AIAND_API_KEY` (ompbox) — `infra/openshell/profiles/*.yaml`.
+(ccbox), `OPENCODE_API_KEY`, `OPENAI_API_KEY` (qcbox, hmbox),
+`CODEX_API_KEY`, `AIAND_API_KEY` (ompbox) — `infra/openshell/profiles/*.yaml`.
 
 For qcbox, cxbox and ompbox, the CLI also needs flags the inline spec env
 alone cannot provide (`qwen --auth-type openai`, codex's `-c
@@ -321,7 +333,9 @@ compile-time-literal shell function of the CLI's own name
 time and falls back to the bare CLI when it is unset; the bootstrap also
 sets it as the tmux server's `default-command`, so a later window or pane
 opened without a command of its own gets it too (#154) — never a config
-coupling in `term.ts`.
+coupling in `term.ts`. hmbox needs no CLI flag shim: its shim only runs
+`hmbox-init` (the template writer) and then the bare `hermes`, which reads
+`$HERMES_HOME/config.yaml`.
 
 ccbox is wired (derived env, profile credential, binary) and its prompt
 works, but no turn completes: Claude Code 2.1.303 sends
@@ -408,7 +422,7 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `/sandbox/home` | The agent volume's mount point AND `HOME` (inline spec `environment.HOME`); harness state (`.claude`, `.config/opencode`, ...) |
+| `/sandbox/home` | The agent volume's mount point AND `HOME` (inline spec `environment.HOME`); harness state (`.claude`, `.config/opencode`, `.hermes`, ...) |
 | `/sandbox/home/work` (convention) | Repositories and files the agent works on; the agent fetches its repositories here itself |
 | `/sandbox/shared/<name>` | Optional admin-registered shared volume, read-write |
 | `/sandbox` itself | The image's own directory (not a mount); ephemeral — anything a harness writes outside `HOME` here does not persist, where it is even writable (see below) |
@@ -1139,12 +1153,13 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   them (no repository, git-fetch, sandbox or legacy terminal endpoints, and no
   shared `repos-pvc` mount). They are neither migrated nor deleted
   (ADR-010); an operator removes them with the `openshell` CLI.
-- Harness images: the shipped defaults for all five harnesses are
+- Harness images: the shipped defaults for all six harnesses are
   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>@sha256:<digest>`,
-  built in this repository (`images/<key>`, #398, #357) on the shared base
-  (#397); ocbox also carries the session host. All are seeded from `config.ts`
-  `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary uid (#68):
-  per-harness state dirs pre-created 0777 under `/sandbox` (manifest
+  built in this repository (`images/<key>`, #398, #357, #378) on the shared
+  base (#397); ocbox and hmbox also carry the session host. All are seeded
+  from `config.ts` `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary
+  uid (#68): per-harness state dirs pre-created 0777 under `/sandbox`
+  (hmbox's under the mounted `/sandbox/home`; manifest
   `/etc/codebox/sandbox-state-dirs`, matching `HARNESS_STATE_DIRS`) and
   `claude` and omp natives relocated under `/usr/local` (Landlock needs
   `/home` ungranted). The rule is one catalog entry per harness key,

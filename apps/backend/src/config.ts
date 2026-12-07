@@ -189,16 +189,16 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
   sessionResume: boolean;
 }
 
-// D8 five-entry catalog (ratified Decision 2026-10-13), pins updated for
-// #68 (invariant 5: `tag@sha256` digest, not a bare tag). The five harness
-// images are built in this repository (#398, #357); ocbox also carries the
-// session host.
+// D8 six-entry catalog (ratified Decision 2026-10-13, sixth key #378),
+// pins updated for #68 (invariant 5: `tag@sha256` digest, not a bare tag).
+// The six harness images are built in this repository (#398, #357, #378);
+// ocbox and hmbox also carry the session host.
 //
 // #354 — the chat declaration: `interfaces` names how the harness can be
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Only ocbox declares chat; the other four rows are terminal-only.
+// Only ocbox and hmbox declare chat; the other four rows are terminal-only.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
     image:
@@ -245,6 +245,18 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     sessionCommand: [],
     sessionResume: false,
   },
+  hmbox: {
+    // #378: filled from the harness-images run's Pinned ref before merge
+    // (blueprint §6 step 6) — the digest is the CI build of this branch, so
+    // it cannot exist before that run. `config.test.ts` (invariant 5) is
+    // intentionally red on the dispatch commit.
+    image: '',
+    cpu: '2',
+    memory: '4Gi',
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/hmbox-session'],
+    sessionResume: true,
+  },
 };
 
 // M3-b (D6, ratified Decision 2026-10-15): per-harness inference provider
@@ -256,6 +268,7 @@ export const DEFAULT_PROVIDERS: Record<Harness, string> = {
   qcbox: 'm8-qcbox-qwen-maas',
   cxbox: 'm8-cxbox-codex-maas',
   ompbox: 'm8-ompbox-omp-maas',
+  hmbox: 'm8-hmbox-hermes-maas',
 };
 
 /** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist

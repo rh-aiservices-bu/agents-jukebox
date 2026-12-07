@@ -70,6 +70,10 @@ export interface HarnessAdapter {
   fromDecision(request: AcpPermissionRequest, decision: PermissionOption): AcpPermissionReply;
   /** Harness skill directory (#25.5); undefined when the harness has none. */
   skillDir(home: string): string | undefined;
+  /** Opt-in (#378): validate a harness `session/load` response. Absent =
+   *  every non-throwing response is a load (the OpenCode behaviour). A false
+   *  answer falls through to a fresh session carrying `continuesFrom`. */
+  isLoadResultValid?(result: unknown): boolean;
   /** Mark the session's turn open so harness chunks are accepted again. The
    *  host calls this before it sends `session/prompt` (#438). */
   beginTurn(sessionId: string): void;

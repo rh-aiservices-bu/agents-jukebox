@@ -794,6 +794,39 @@ describe('session host (#352)', () => {
     }
   });
 
+  it('a Hermes session/load that answers {} falls back to a new session (#378)', async () => {
+    // The fake harness always answers session/load with {}; the Hermes
+    // adapter's isLoadResultValid turns that into the fresh-session path.
+    const harness = await startHost('history', { harness: 'hmbox' });
+    try {
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+      );
+      const body = payload<{ harnessSessionId: string; continuesFrom?: string }>(started);
+      expect(body.harnessSessionId).toMatch(/^ses_fake_/);
+      expect(body.continuesFrom).toBe('ses_old');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toBe(false);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.logs.lines.some((line) => line.code === 'session_load_failed')).toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('loads once and no-ops a repeated session_load on a live host (#376)', async () => {
     const harness = await startHost('history');
     try {

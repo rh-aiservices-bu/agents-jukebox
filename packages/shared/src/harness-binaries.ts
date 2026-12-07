@@ -38,4 +38,19 @@ export const HARNESS_BINARIES: Record<Harness, readonly string[]> = {
     '/usr/local/lib/node_modules/@openai/codex/**',
   ],
   ompbox: ['/usr/bin/curl', '/usr/local/bin/curl', '/usr/local/bin/omp'],
+  // #378 — Hermes is a Python program: the venv interpreter opens the TLS
+  // connection. The `--copies` venv makes `/usr/local/lib/hermes/venv/bin/
+  // python3.12` the real `/proc/<pid>/exe` path (a symlink venv would
+  // resolve to /usr/bin/python3.12); the glob covers the rest of the
+  // image-owned tree, and `/usr/local/bin/hermes` is the console-script
+  // entry the profile names like qcbox's `qwen`. The `hmbox-init` /
+  // `hmbox-session` wrappers are not egress binaries and are deliberately
+  // absent.
+  hmbox: [
+    '/usr/bin/curl',
+    '/usr/local/bin/curl',
+    '/usr/local/bin/hermes',
+    '/usr/local/lib/hermes/**',
+    '/usr/local/lib/hermes/venv/bin/python3.12',
+  ],
 };

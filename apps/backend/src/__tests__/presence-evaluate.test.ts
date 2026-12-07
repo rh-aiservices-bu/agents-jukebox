@@ -1,6 +1,6 @@
 // #202 (12.3) — unit tests for `agents/presence/evaluate.ts` (the pure
 // classifier) and `agents/presence/packs.ts` (the fail-loud loader),
-// against the five REAL rule packs in `agents/presence/manifests/`.
+// against the six REAL rule packs in `agents/presence/manifests/`.
 // Exemplar: `policy-network.test.ts` (flat describe, happy/edge/failure).
 //
 // FIXTURE PROVENANCE (handoff § S16 V4 evidence):
@@ -565,15 +565,22 @@ describe('normalizedPaneTitle — the pod-name fallback is no title signal', () 
 // --- drift guard: the committed packs vs the loader ------------------------------
 
 describe('presence packs — drift guard (real loader over the shipped packs)', () => {
-  it('all five packs load via the REAL loader (fail-loud deploy gate)', () => {
+  it('all six packs load via the REAL loader (fail-loud deploy gate)', () => {
     expect(Object.keys(PACKS).sort()).toEqual([...HARNESS_NAMES].sort());
   });
 
   it('one pack per HARNESS key, with attribution + version + rules', () => {
     for (const harness of HARNESS_NAMES) {
       const pack = PACKS[harness];
-      expect(pack.attribution, harness).toContain('herdrdev/herdr');
-      expect(pack.attribution, harness).toContain('Apache-2.0');
+      if (harness === 'hmbox') {
+        // #378 — no herdr manifest exists for Hermes Agent 0.19.0; the pack
+        // is a repo-local fallback whose strings come from the pinned wheel.
+        expect(pack.attribution, harness).toContain('Repo-local');
+        expect(pack.attribution, harness).toContain('hermes_cli/tui_dist/entry.js');
+      } else {
+        expect(pack.attribution, harness).toContain('herdrdev/herdr');
+        expect(pack.attribution, harness).toContain('Apache-2.0');
+      }
       expect(pack.version.trim(), harness).not.toBe('');
       expect(pack.rules.length, harness).toBeGreaterThan(0);
     }

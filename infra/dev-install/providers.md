@@ -102,9 +102,9 @@ rotating providers: editing profile YAML alone does not update the
 gateway catalog, and a provider whose placement/catalog entry changed
 may need delete + re-create (0.1.8+).
 
-## 4. MaaS providers (five inference profiles)
+## 4. MaaS providers (six inference profiles)
 
-All five inference profiles take the same MaaS API key, each under its
+All six inference profiles take the same MaaS API key, each under its
 own provider id and credential env var name:
 
 ```bash
@@ -116,6 +116,7 @@ for p in \
   m8-ocbox-opencode-maas:OPENCODE_API_KEY \
   m8-qcbox-qwen-maas:OPENAI_API_KEY \
   m8-ompbox-omp-maas:AIAND_API_KEY \
+  m8-hmbox-hermes-maas:OPENAI_API_KEY \
 ; do
   id=${p%%:*}
   key=${p#*:}
@@ -181,7 +182,7 @@ which the proxy forwards verbatim.
 
 ## 4b. After a credential env var rename (upgrading a pre-#70 install)
 
-Issue #70 renamed two of the five profiles' credential env vars to match what
+Issue #70 renamed two of the six inference profiles' credential env vars to match what
 the CLI actually reads natively: `m8-ccbox-claude-maas` moved from
 `MAAS_API_KEY` to `ANTHROPIC_AUTH_TOKEN`, and `m8-qcbox-qwen-maas` from
 `QWEN_API_KEY` to `OPENAI_API_KEY`. The other three are unchanged.
@@ -240,7 +241,7 @@ delete + create, if the CLI build lacks `update`).
 
 Nothing else to re-run on the `install.sh` side — `profiles` and
 `verify` already ran as part of `all` and don't depend on providers
-existing. With the gateway added and all six providers
+existing. With the gateway added and all seven providers
 created, you're ready for the manual acceptance pass in the main
 `README.md` (sign in through the console, create a sandbox from each
 harness).

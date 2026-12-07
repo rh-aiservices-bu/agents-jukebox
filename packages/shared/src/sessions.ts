@@ -572,12 +572,15 @@ export const SESSION_HOST_PATH = '/usr/local/bin/jukebox-session-host';
 /** The channel provider's binary allow-list — NOT `HARNESS_BINARIES`. */
 export const SESSION_CHANNEL_BINARIES = [SESSION_HOST_PATH] as const;
 
-/** Composed non-secret env (#354). No `JUKEBOX_SESSION_HOST`. */
+/** Composed non-secret env (#354). No `JUKEBOX_SESSION_HOST`.
+ *  `harnessKey` (#378) lets one session host binary select its ACP adapter;
+ *  an old console that never sets it leaves the host on its ocbox default. */
 export const SESSION_ENV_NAMES = {
   channelUrl: 'JUKEBOX_CHANNEL_URL',
   agentId: 'JUKEBOX_AGENT_ID',
   sessionCommand: 'JUKEBOX_SESSION_COMMAND', // JSON argv array
   permissionTimeout: 'JUKEBOX_PERMISSION_TIMEOUT_S', // mirrors the deploy setting
+  harnessKey: 'JUKEBOX_HARNESS',
 } as const;
 
 /** The provider-injected placeholder key; never set by the composer. */

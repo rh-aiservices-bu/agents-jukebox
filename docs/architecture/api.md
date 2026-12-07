@@ -1976,7 +1976,8 @@ Errors: 401; 403 `forbidden`; 500.
 ### `POST /api/admin/harnesses` (#90)
 
 Who: administrator. Request JSON `CreateHarnessRequest`: `key` (one of the
-fixed five — the catalog curates them and never adds a sixth), `image`
+fixed `HARNESS_NAMES` keys — the catalog curates them and never adds a key
+outside the union), `image`
 (required; the full `name:tag@sha256:<digest>` pin, invariant 5), `cpu`
 (required; whole cores or millicores, e.g. `2` / `500m`), `memory`
 (required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63
