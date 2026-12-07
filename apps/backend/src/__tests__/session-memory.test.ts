@@ -210,7 +210,7 @@ async function createFixture(opts?: {
     markReady: () => false,
     takeQueued: () => false,
     requestDrain: () => false,
-        markStopHeld: () => undefined,
+    markStopHeld: () => undefined,
   };
   const chunks: string[] = [];
   const stream = new Writable({
