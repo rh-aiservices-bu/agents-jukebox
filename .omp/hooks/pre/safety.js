@@ -68,8 +68,11 @@ function simpleCommands(command) {
 function namespaceValues(segment) {
   const values = [];
   const pattern = /(?:^|\s)(?:-n|--namespace)(?:=|\s+)([^\s;&|]+)/g;
-  let match;
-  while ((match = pattern.exec(segment)) !== null) values.push(match[1]);
+  let match = pattern.exec(segment);
+  while (match !== null) {
+    values.push(match[1]);
+    match = pattern.exec(segment);
+  }
   return values;
 }
 

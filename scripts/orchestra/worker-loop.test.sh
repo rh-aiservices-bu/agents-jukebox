@@ -79,6 +79,7 @@ case "$cmd" in
     printf 'edited #%s +%s\n' "$number" "$label" >>"${FAKE_GH_LOG:-/dev/null}"
     ;;
   "pr list") printf '%s\n' "${FAKE_PR_STATE:-[]}" ;;
+  "issue view") printf '%s\n' "${FAKE_TRACKING_STATE:-}" ;;
   "api "*) printf '%s\n' "${FAKE_RUN_STATE:-[]}" ;;
   *)
     echo "fake gh: unsupported: $*" >&2
@@ -205,17 +206,27 @@ rm -f "$WAKE_STATE"
 : >"$FAKE_OMP_LOG"
 export FAKE_PR_STATE='[{"number":1,"headRefOid":"aaa","updatedAt":"t1"}]'
 export FAKE_RUN_STATE='[{"id":1,"status":"completed","conclusion":"success"}]'
+export FAKE_TRACKING_STATE='2026-12-07T00:00:00Z'
 run_check "wake completes a poll" \
-  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --once --state "$WAKE_STATE"
+  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --tracking 999 \
+  --once --state "$WAKE_STATE"
 check "wake starts one pilot session on the first poll" 1 "$(wc -l <"$FAKE_OMP_LOG")"
 run_check "wake polls again" \
-  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --once --state "$WAKE_STATE"
+  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --tracking 999 \
+  --once --state "$WAKE_STATE"
 check "an unchanged state starts no pilot session" 1 "$(wc -l <"$FAKE_OMP_LOG")"
 export FAKE_PR_STATE='[{"number":1,"headRefOid":"bbb","updatedAt":"t2"}]'
 export FAKE_RUN_STATE='[{"id":2,"status":"completed","conclusion":"success"}]'
 run_check "wake polls after the change" \
-  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --once --state "$WAKE_STATE"
+  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --tracking 999 \
+  --once --state "$WAKE_STATE"
 check "a changed state starts one pilot session" 2 "$(wc -l <"$FAKE_OMP_LOG")"
+# A new comment on the tracking issue is a change on its own.
+export FAKE_TRACKING_STATE='2026-12-07T01:00:00Z'
+run_check "wake polls after a tracking-issue comment" \
+  "$LOOP" wake --branch milestone/test --config "$SEAT_CONFIG" --repo o/r --tracking 999 \
+  --once --state "$WAKE_STATE"
+check "a new tracking-issue comment starts one pilot session" 3 "$(wc -l <"$FAKE_OMP_LOG")"
 
 # --- the script's own shape --------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then

@@ -64,9 +64,13 @@ from a clean context.
 scripts/orchestra/worker-loop.sh wake \
   --branch milestone/m29-coding-orchestra \
   --config /path/to/pilot-launch.yml \
+  --tracking 1234 \
   --interval 120
 ```
 
+- The state is the open pull requests against the branch, the branch's
+  recent check runs, and — with `--tracking <issue>` — the last comment
+  on the milestone's tracking issue.
 - `--once` runs one poll (dry run and tests).
 - `--state <file>` overrides the state file (default
   `${TMPDIR:-/tmp}/orchestra-wake-<branch>.state`).

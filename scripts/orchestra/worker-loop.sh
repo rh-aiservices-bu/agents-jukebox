@@ -216,17 +216,23 @@ cmd_lock() {
 }
 
 milestone_state() {
-  local repo="$1" branch="$2"
+  local repo="$1" branch="$2" tracking="${3:-}"
   {
     gh pr list --repo "$repo" --base "$branch" --state open --limit 50 \
       --json number,headRefOid,updatedAt --jq 'sort_by(.number) | tostring'
     gh api "repos/${repo}/actions/runs?branch=${branch}&per_page=5" \
       --jq '[.workflow_runs[] | {id,status,conclusion,head_sha}] | tostring'
+    # The pilot's own state is the tracking issue: a new comment there is a
+    # reason to wake (the 2026-12-03 polling decision).
+    if [ -n "$tracking" ]; then
+      gh issue view "$tracking" --repo "$repo" --json comments \
+        --jq '.comments | last | .createdAt // ""'
+    fi
   } 2>/dev/null
 }
 
 cmd_wake() {
-  local branch="" config="" repo="" interval=120 once=0 state=""
+  local branch="" config="" repo="" interval=120 once=0 state="" tracking=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --branch) branch="$2"; shift 2 ;;
@@ -235,6 +241,7 @@ cmd_wake() {
       --interval) interval="$2"; shift 2 ;;
       --once) once=1; shift ;;
       --state) state="$2"; shift 2 ;;
+      --tracking) tracking="$2"; shift 2 ;;
       *) die "unknown option: $1" ;;
     esac
   done
@@ -248,7 +255,7 @@ cmd_wake() {
   local hash previous prompt
   prompt=$(pilot_prompt "$branch" "$repo")
   while :; do
-    hash=$(milestone_state "$repo" "$branch" | sha256sum | cut -d' ' -f1)
+    hash=$(milestone_state "$repo" "$branch" "$tracking" | sha256sum | cut -d' ' -f1)
     previous=$(cat "$state" 2>/dev/null || true)
     if [ -z "$previous" ] || [ "$hash" != "$previous" ]; then
       log "milestone state changed; starting one fresh pilot session"
