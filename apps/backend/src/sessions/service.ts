@@ -1,10 +1,12 @@
 // Session API service (#355, M23; ADR-016). The message flow lives here so
-// #375 (wake on message) changes one place: validate, read the durable
-// projection, wake when needed, append the user event and the prompt outbox
-// row in ONE transaction, publish, then flush the command when a channel is
-// live. `delivered_at` is never set here — only the host's `command_ack`
-// flips it (#353), so a channel-down message is queued and replayed exactly
-// once on reconnect.
+// #375 (wake on message) changes one place: validate, then append the user
+// event and the prompt outbox row in ONE transaction whose first statement
+// takes the agent's intent-row lock and reads the durable projection under
+// it (#374 fix r8: the idle stop contends for that row, so the accept and the
+// stop serialize), wake when the locked projection is not running/starting,
+// publish, then flush the command when a channel is live. `delivered_at` is
+// never set here — only the host's `command_ack` flips it (#353), so a
+// channel-down message is queued and replayed exactly once on reconnect.
 //
 // Invariant 9: ids, seqs, byte counts, event types and statuses are the only
 // things this module may log. Message text, event payloads and command
@@ -33,6 +35,7 @@ import {
 import type { PvcHealOutcome } from '../agents/pvc-heal.js';
 import type { WakeIntent } from '../agents/runtime.js';
 import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
+import { AgentNotFoundError } from '../db/stores/agent-store.js';
 import {
   type AppendSessionEventResult,
   type AppendSessionOptions,
@@ -190,6 +193,9 @@ export interface SessionApiStores {
   ): Promise<SessionRow>;
   get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
   list(agentId: string, limit: number): Promise<SessionRow[]>;
+  /** #374 (fix r8) — the message accept passes `agentLock`: the transaction
+   *  locks that agent's intent row before the projection read, appends under
+   *  it, and returns the projection as `acceptedAgent`. */
   appendEvent(
     draft: SessionEventDraft,
     outbox: EnqueueOutboxInput,
@@ -269,7 +275,10 @@ export function createSessionService(deps: {
   stores: SessionApiStores;
   bus: SessionBus;
   channels: Pick<ChannelRegistry, 'has' | 'send'>;
-  /** #375 — the durable projection (one DB read; no gateway call). */
+  /** #375 — the durable projection (one DB read; no gateway call). The
+   *  message accept reads it under its own agents-row lock instead (#374
+   *  fix r8, `AppendSessionOptions.agentLock`), so this serves the cancel
+   *  pre-check. */
   projectionOf(agentId: string): Promise<AgentStatus | undefined>;
   /** #375 — the wake intent (runtime.requestWake); `wrote` is the transition
    *  the audit marker records. */
@@ -375,14 +384,6 @@ export function createSessionService(deps: {
       if (session.state !== 'active') {
         return failure(409, SESSION_ENDED);
       }
-      // #375 — the durable projection decides. `running`/`starting` accept
-      // without a cap read; off/error/stopping are wakeable.
-      const projected = await projectionOf(input.agent.id);
-      if (projected === undefined) {
-        return failure(404, AGENT_NOT_FOUND);
-      }
-      const needsWake = projected === 'off' || projected === 'error' || projected === 'stopping';
-      const refusal = needsWake ? await checkWakeCap?.(input.agent, input.caller) : undefined;
       const draft: SessionEventDraft = {
         sessionId,
         hostEventId: `console:${randomUUID()}`,
@@ -418,15 +419,27 @@ export function createSessionService(deps: {
       const textBytes = Buffer.byteLength(input.text, 'utf8');
       let appended: AppendSessionEventResult;
       try {
-        // `requireActive`: re-check the state under the append's row lock, so
-        // an expiry tick that committed between the read above and here
-        // answers session_ended instead of stranding an event on deleted
-        // content (the `state` check above stays the common-path fast no).
         appended = await stores.appendEvent(
           draft,
           outbox,
           sessionTitle === undefined ? undefined : { sessionTitle },
-          { requireActive: true },
+          {
+            // `requireActive`: re-check the state under the append's row
+            // lock, so an expiry tick that committed between the read above
+            // and here answers session_ended instead of stranding an event
+            // on deleted content (the `state` check above stays the
+            // common-path fast no).
+            requireActive: true,
+            // #374 (fix r8) — the accept takes the agents row lock BEFORE
+            // its projection read and holds it through this commit. The idle
+            // stop locks the same row first, so the two serialize: an accept
+            // that wins makes the guard's post-lock re-read see the queued
+            // prompt (the stop aborts), and an accept that loses reads
+            // `stopped` in its own locked snapshot and wakes the agent. The
+            // old read-before-append could commit the prompt AFTER the stop
+            // and still answer 202 `running` with no wake (stranded prompt).
+            agentLock: { agentId: input.agent.id },
+          },
         );
       } catch (err) {
         if (err instanceof SessionEndedError) {
@@ -437,8 +450,26 @@ export function createSessionService(deps: {
         if (err instanceof SessionNotFoundError) {
           return failure(404, SESSION_NOT_FOUND);
         }
+        // #374 (fix r8) — the agents row vanished during the lock wait (a
+        // delete raced the message): the transaction rolled back, so this
+        // 404 commits nothing, exactly as the old projection read did.
+        if (err instanceof AgentNotFoundError) {
+          return failure(404, AGENT_NOT_FOUND);
+        }
         throw err;
       }
+      if (appended.acceptedAgent === undefined) {
+        // The store always answers it when the lock is requested; a missing
+        // value is a wiring bug, never a request outcome.
+        throw new Error('session message: appendEvent returned no locked agent projection');
+      }
+      // #375 — the locked projection decides. `running`/`starting` accept
+      // without a cap read; off/error/stopping are wakeable. The cap read
+      // now rides AFTER the durable commit: it can only refuse the wake (the
+      // message is kept, D4), never the message itself.
+      const projected = appended.acceptedAgent.status;
+      const needsWake = projected === 'off' || projected === 'error' || projected === 'stopping';
+      const refusal = needsWake ? await checkWakeCap?.(input.agent, input.caller) : undefined;
       if (!appended.duplicate) {
         // Before the 202 reaches the caller, so a live stream sees it first.
         bus.publish(sessionId, { ...draft, seq: appended.seq } as SessionEvent);

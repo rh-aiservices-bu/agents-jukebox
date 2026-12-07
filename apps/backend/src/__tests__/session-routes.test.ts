@@ -154,7 +154,19 @@ async function createRouteFixture(opts?: {
     sharedVolumeName: null,
   });
   let nowMs = Date.parse('2026-12-04T00:00:00.000Z');
-  const memory = createMemorySessions({ now: () => (nowMs += 1000) });
+  const runtime = createFakeAgentRuntime({
+    statusOf: opts?.statusOf ?? 'running',
+    ...(opts?.lifecycleStates === undefined ? {} : { lifecycleStates: opts.lifecycleStates }),
+    ...(opts?.projectionThrows === undefined ? {} : { projectionThrows: opts.projectionThrows }),
+    ...(opts?.wakeWrote === undefined ? {} : { wakeWrote: opts.wakeWrote }),
+  });
+  // #374 (fix r8) — the message accept's decision is the append's locked
+  // projection; the double reads the fake runtime's (the production store
+  // reads the same rows under the agents row lock).
+  const memory = createMemorySessions({
+    now: () => (nowMs += 1000),
+    agentStatusOf: (agentId) => runtime.projectionOf(agentId),
+  });
   const busImpl = createSessionBus();
   const timing = { responseSeen: false };
   const publishes: Array<{ sessionId: string; event: SessionEvent; beforeResponse: boolean }> = [];
@@ -167,12 +179,6 @@ async function createRouteFixture(opts?: {
   };
   const fake = createFakeRegistry();
   const logs = captureLogger();
-  const runtime = createFakeAgentRuntime({
-    statusOf: opts?.statusOf ?? 'running',
-    ...(opts?.lifecycleStates === undefined ? {} : { lifecycleStates: opts.lifecycleStates }),
-    ...(opts?.projectionThrows === undefined ? {} : { projectionThrows: opts.projectionThrows }),
-    ...(opts?.wakeWrote === undefined ? {} : { wakeWrote: opts.wakeWrote }),
-  });
   const app = await createApp({
     auth: await testAuthDeps(),
     agents: {

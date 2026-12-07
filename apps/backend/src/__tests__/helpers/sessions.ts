@@ -9,8 +9,14 @@
 // Invariant 9 still applies to the tests: nothing here prints an event.
 import { randomUUID } from 'node:crypto';
 
-import type { SessionCommand, SessionEvent, SessionEventDraft } from '@agents-jukebox/shared';
+import type {
+  AgentStatus,
+  SessionCommand,
+  SessionEvent,
+  SessionEventDraft,
+} from '@agents-jukebox/shared';
 
+import { AgentNotFoundError } from '../../db/stores/agent-store.js';
 import {
   type AppendSessionEventResult,
   type AppendSessionOptions,
@@ -80,8 +86,18 @@ export interface MemorySessions {
   listEventsStarted: Promise<void>;
 }
 
-export function createMemorySessions(opts?: { now?: () => number }): MemorySessions {
+export function createMemorySessions(opts?: {
+  now?: () => number;
+  /** #374 (fix r8) — the locked projection an `agentLock` append reports, the
+   *  way the SQL store reads it under the agents row lock. Defaults to
+   *  `running` (the common pre-#374 message fixture); a suite that exercises
+   *  the wake branch binds its runtime's `projectionOf`. `undefined` is the
+   *  vanished agent row: the double throws `AgentNotFoundError` before it
+   *  writes anything, as the SQL transaction rolls back. */
+  agentStatusOf?: (agentId: string) => AgentStatus | undefined | Promise<AgentStatus | undefined>;
+}): MemorySessions {
   const now = opts?.now ?? (() => Date.now());
+  const agentStatusOf = opts?.agentStatusOf ?? (() => 'running' as const);
   const rows = new Map<string, SessionRow>();
   const eventsBySession = new Map<string, SessionEvent[]>();
   const outbox: OutboxRow[] = [];
@@ -166,11 +182,25 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     if (row === undefined) {
       throw new Error('session not found');
     }
+    // #374 (fix r8) — the accept's locked projection, read before the append
+    // as the SQL transaction does. The double holds no row lock; the suite's
+    // hook is the single source, and a vanished agent row is the production
+    // rollback (nothing written).
+    let acceptedAgent: AppendSessionEventResult['acceptedAgent'];
+    if (options?.agentLock !== undefined) {
+      const status = await agentStatusOf(options.agentLock.agentId);
+      if (status === undefined) {
+        throw new AgentNotFoundError();
+      }
+      acceptedAgent = { status };
+    }
+    const withAgent = (result: AppendSessionEventResult): AppendSessionEventResult =>
+      acceptedAgent === undefined ? result : { ...result, acceptedAgent };
     const existing = (eventsBySession.get(draft.sessionId) ?? []).find(
       (event) => event.hostEventId === draft.hostEventId,
     );
     if (existing !== undefined) {
-      return { seq: existing.seq, duplicate: true };
+      return withAgent({ seq: existing.seq, duplicate: true });
     }
     // Validate the command id first: a duplicate throws before any write, so
     // the memory "transaction" leaves neither row behind.
@@ -213,7 +243,7 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     if (effects?.sessionTitle !== undefined && current.title === '') {
       current.title = effects.sessionTitle;
     }
-    return { seq, duplicate: false };
+    return withAgent({ seq, duplicate: false });
   }
 
   async function listEvents(

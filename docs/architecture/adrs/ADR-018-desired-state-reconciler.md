@@ -456,3 +456,34 @@ interleavings).** The guarded system stop keeps two ordering guarantees:
   detach, exactly as with an attach that is still open. The next sweep
   re-decides from the detach and publishes the deadline a full period out;
   a detach older than the stamp changes nothing.
+
+**Amendment 2026-12-06, fix r8 (#374 acceptance — the stop-first accept).**
+The message accept and the guarded idle stop serialize on the `agents` row,
+and the accept does not decide before it locks:
+
+- **The accept locks before it decides and appends.** The message's
+  transaction takes the agent's `agents` row `FOR NO KEY UPDATE` as its first
+  statement, reads the desired/observed projection in a second statement (a
+  fresh snapshot after any lock wait), appends the user event and the prompt
+  under that lock, and returns the projection with the commit. The caller
+  takes the transport decision on that value afterwards: `running`/`starting`
+  accept without a wake; `off`/`error`/`stopping` take the wake branch. The
+  old read-before-append left a window in which the stop committed between
+  the projection read and the append: the prompt then committed after the
+  stop and the route still answered `202 running` with no wake — a prompt
+  stranded on the old channel.
+- **The lock modes compose with the other writers.** `FOR NO KEY UPDATE`
+  conflicts with every lifecycle intent's `FOR UPDATE` (the guarded stop's
+  lock-first read therefore waits and re-reads the committed prompt — its
+  `has_prompt`/grace re-check is unchanged from r7) and with another accept,
+  but not with the outbox FK's key-share check: a cancel's session-row lock
+  followed by its outbox insert cannot deadlock against the accept's
+  agents-row-then-session-row order. The agent-owner running cap is now read
+  after the durable commit (a refusal withholds only the wake; the message
+  stays queued).
+- **The projection rule has one pure home.** `projectAgentStatus` and its
+  attempt bound moved to `agents/lifecycle-projection.ts` (re-exported by
+  `runtime.ts`), so the store can project the rows it read under its own lock
+  without importing the gateway. The regression pair — a stop committed while
+  the accept waits on its lock, and an accept parked mid-transaction while
+  the stop waits on the same row — runs on the CI `postgres:16` job.

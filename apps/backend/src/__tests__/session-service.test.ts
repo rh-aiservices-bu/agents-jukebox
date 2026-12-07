@@ -62,7 +62,11 @@ async function makeHarness(opts?: {
 }): Promise<Harness> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
-  const memory = createMemorySessions();
+  let projection: AgentStatus | undefined = opts?.projection ?? 'running';
+  // #374 (fix r8) — the accept's decision comes from the append's locked
+  // projection: the double reads the same live value the service's cancel
+  // pre-check does.
+  const memory = createMemorySessions({ agentStatusOf: () => projection });
   const sessionId = '11111111-1111-4111-8111-111111111111';
   const session = await memory.api.create(
     { id: sessionId, agentId: agentA.id, createdBy: OWNER.sub },
@@ -77,7 +81,6 @@ async function makeHarness(opts?: {
   const publishes: SessionEvent[] = [];
   const bus = createSessionBus();
   bus.subscribe(session.id, (event) => publishes.push(event));
-  let projection: AgentStatus | undefined = opts?.projection ?? 'running';
   const sends: Array<{ agentId: string; frame: SessionFrame }> = [];
   const projectionOf = vi.fn(
     async (_agentId: string): Promise<AgentStatus | undefined> => projection,

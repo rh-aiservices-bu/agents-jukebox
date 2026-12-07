@@ -725,20 +725,24 @@ owner/shared callers see it in the list, a non-owner administrator sees
 
 Message (`POST …/messages`): `{ text }` must be a non-empty string of at
 most 32768 UTF-8 bytes (`400 invalid_message`). The session must be
-`active` (`409 session_ended`). The agent's **durable projection** decides:
-`running` and `starting` accept the message without a cap read; `off`,
-`error` and `stopping` are wakeable. For a wakeable agent the AGENT OWNER's
-running cap is checked before the append (`running`/`starting` occupy a
-slot — and so does an observed `running`/`starting` sandbox whose display
-word is `error`; a genuinely stopped/errored sandbox is free — § Status
-projection). Over the cap: the user event and its `prompt`
-outbox row still commit (the row's `delivered_at IS NULL` is the durable
-"undelivered" mark) and the route answers `409 running_limit_reached` with
-the message kept; no wake is written. Under the cap: the event and prompt
-commit, then the route writes `desired_state = 'running'` through the
-idempotent wake (`ensureRunning`: a burst of messages writes one intent) and
-signals the reconciler. Before the intent the route runs the same #180 PVC
-self-heal as start/recreate (once the cap has allowed the wake, so a refusal
+`active` (`409 session_ended`). The accept's transaction first takes the
+agent's intent-row lock and reads the agent's **durable projection** under it
+(#374 fix r8), so an idle stop either commits before that read — the message
+then wakes — or waits for the accept's prompt, which the stop's post-lock
+re-read sees and aborts. `running` and `starting` accept the message without
+a cap read; `off`, `error` and `stopping` are wakeable. For a wakeable agent
+the AGENT OWNER's running cap is read after the durable commit and before the
+wake (`running`/`starting` occupy a slot — and so does an observed
+`running`/`starting` sandbox whose display word is `error`; a genuinely
+stopped/errored sandbox is free — § Status projection). Over the cap: the
+user event and its `prompt` outbox row still commit (the row's
+`delivered_at IS NULL` is the durable "undelivered" mark) and the route
+answers `409 running_limit_reached` with the message kept; no wake is
+written. Under the cap: the event and prompt commit, then the route writes
+`desired_state = 'running'` through the idempotent wake (`ensureRunning`: a
+burst of messages writes one intent) and signals the reconciler. Before the
+intent the route runs the same #180 PVC self-heal as start/recreate (once the
+cap has allowed the wake, so a refusal
 stays zero-volume); a failed heal writes no intent, leaves the message queued
 and answers `202 starting` like a failed intent write — the UI's retry hits
 the start route. The 202 is `{ sessionId, seq, agentStatus,

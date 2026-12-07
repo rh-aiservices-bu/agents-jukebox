@@ -4,9 +4,23 @@
 // under concurrent appends (the row lock serialises them). A duplicate
 // `hostEventId` returns the first `seq` and rolls the counter bump back — no
 // gap. The payload is conversation content: never log it (invariant 9).
-import type { SessionEvent, SessionEventDraft, SessionEventType } from '@agents-jukebox/shared';
+//
+// #374 (fix r8) — a message accept asks for the agent's `agents` row lock
+// (`AppendSessionOptions.agentLock`) and takes it BEFORE its projection read
+// and append: the idle stop locks that same row first, so the two serialize.
+// The accept either commits its prompt while holding the lock (the stop's
+// post-lock re-read sees it and aborts) or waits for a committed stop and
+// reads `stopped` in its own locked snapshot (the caller wakes the agent).
+import type {
+  AgentStatus,
+  SessionEvent,
+  SessionEventDraft,
+  SessionEventType,
+} from '@agents-jukebox/shared';
 
+import { projectAgentStatus } from '../../agents/lifecycle-projection.js';
 import type { Queryable, TransactionalDb } from '../connection.js';
+import { AgentNotFoundError } from './agent-store.js';
 import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
 import { setSessionTitleIfEmpty } from './session-store.js';
 
@@ -43,6 +57,11 @@ export interface AppendSessionEventResult {
   seq: number;
   /** True when `(session_id, host_event_id)` already existed. */
   duplicate: boolean;
+  /** #374 (fix r8) — present only when the caller asked for `agentLock`: the
+   *  durable projection read under that locked `agents` row. The transport
+   *  decision (`running`/`starting` accept, off/error/stopping wake) is taken
+   *  on THIS value by the caller after the commit. */
+  acceptedAgent?: { status: AgentStatus };
 }
 
 /** #362 — append options. `requireActive` makes the `next_seq` bump succeed
@@ -59,6 +78,14 @@ export interface AppendSessionEventResult {
 export interface AppendSessionOptions {
   requireActive?: boolean;
   requireContent?: boolean;
+  /** #374 (fix r8) — the message accept's serialization against the
+   *  lifecycle intents: lock this agent's `agents` row BEFORE the projection
+   *  read and hold the lock through the commit. `FOR NO KEY UPDATE` (the
+   *  `agent-store` precedent): two such locks serialize the accepts
+   *  themselves and still conflict with every intent's `FOR UPDATE`, while a
+   *  cancel's guarded insert (session row, then the outbox FK's key-share on
+   *  this row) cannot deadlock the other way around. */
+  agentLock?: { agentId: string };
 }
 
 /** #362 — side writes that ride the same transaction as the new event row. */
@@ -167,6 +194,53 @@ export async function appendSessionEventTo(
   return { seq: Number(stored.seq), duplicate: true };
 }
 
+interface LockedProjectionRow {
+  desired_state: string;
+  generation: number;
+  observed_state: string;
+  applied_generation: number | null;
+  attempts: number;
+}
+
+/** #374 (fix r8) — the accept's locked decision: lock the `agents` row
+ *  FIRST, then read the projection inputs in a SECOND statement. A lock wait
+ *  re-checks only the row the waiting statement locked, so a single joined
+ *  `… FOR NO KEY UPDATE` would keep its pre-wait snapshot of
+ *  `agent_runtime`; `ensureRunning`/`setDesiredState` use the same two-step
+ *  shape. A vanished row throws `AgentNotFoundError` (the caller's 404): the
+ *  transaction then rolls back, so a message to a deleted agent writes
+ *  nothing. */
+async function lockAgentAndProject(client: Queryable, agentId: string): Promise<AgentStatus> {
+  const locked = await client.query('SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE', [
+    agentId,
+  ]);
+  if (locked.rowCount === 0) {
+    throw new AgentNotFoundError();
+  }
+  const projected = await client.query<LockedProjectionRow>(
+    `SELECT a.desired_state, a.generation,
+            COALESCE(ar.observed_state, 'off') AS observed_state,
+            ar.applied_generation,
+            COALESCE(ar.attempts, 0) AS attempts
+       FROM agents a
+       LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
+      WHERE a.id = $1`,
+    [agentId],
+  );
+  const row = projected.rows[0];
+  if (row === undefined) {
+    // The lock above proved the row exists; only a bug reaches this.
+    throw new AgentNotFoundError();
+  }
+  return projectAgentStatus({
+    desiredState: row.desired_state === 'running' ? 'running' : 'stopped',
+    observedState: row.observed_state as AgentStatus,
+    appliedGeneration: row.applied_generation,
+    generation: row.generation,
+    attempts: row.attempts,
+  });
+}
+
 /** The one transaction body. `afterInsert` runs only in the new-row branch,
  *  between the INSERT and the COMMIT — #355's prompt command and #356's
  *  permission row ride there so the event and its side row are atomic. It
@@ -189,14 +263,25 @@ export async function appendSessionEventWithEffect(
   try {
     await client.query('BEGIN');
     try {
+      // #374 (fix r8) — the lock BEFORE the projection read and the append:
+      // a concurrent stop either waits here and re-reads the committed
+      // prompt, or commits first and is what this read sees.
+      const acceptedAgent =
+        guarded.agentLock === undefined
+          ? undefined
+          : await lockAgentAndProject(client, guarded.agentLock.agentId);
       const appended = await appendSessionEventTo(client, draft, guarded);
+      const result =
+        acceptedAgent === undefined
+          ? appended
+          : { ...appended, acceptedAgent: { status: acceptedAgent } };
       if (!appended.duplicate) {
         await afterInsert?.(client, appended);
         await client.query('COMMIT');
-        return appended;
+        return result;
       }
       await client.query('ROLLBACK');
-      return appended;
+      return result;
     } catch (err) {
       try {
         await client.query('ROLLBACK');

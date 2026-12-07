@@ -993,7 +993,13 @@ describe('session channel — replay/live ordering (#375)', () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     let clock = Date.parse('2026-12-04T00:00:00.000Z');
-    const memory = createMemorySessions({ now: () => (clock += 1000) });
+    let projection: AgentStatus = 'off';
+    const memory = createMemorySessions({
+      now: () => (clock += 1000),
+      // #374 (fix r8) — the accept's decision is the append's locked
+      // projection, the same value the cancel pre-check reads.
+      agentStatusOf: () => projection,
+    });
     await memory.api.create(
       { id: SESSION_ID, agentId: AGENT_ID, createdBy: 'owner-sub' },
       {
@@ -1010,7 +1016,6 @@ describe('session channel — replay/live ordering (#375)', () => {
       memory.markDelivered(AGENT_ID, row.id);
     }
 
-    let projection: AgentStatus = 'off';
     const firstReadStarted = deferred<void>();
     const gate = deferred<void>();
     let reads = 0;
