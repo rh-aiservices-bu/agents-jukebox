@@ -172,6 +172,7 @@ async function createFixture(opts?: {
     markReady: () => false,
     takeQueued: () => false,
     requestDrain: () => false,
+        markStopHeld: () => undefined,
   };
   const chunks: string[] = [];
   const stream = new Writable({
@@ -200,6 +201,10 @@ async function createFixture(opts?: {
       registry,
       files,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
     },
     logger: buildLoggerOptions('info', stream),
   });

@@ -3195,7 +3195,8 @@ describe('Chat', () => {
     fireEvent.change(textarea, { target: { value: 'racing message' } });
     fireEvent.keyDown(textarea, { key: 'Enter' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Conversation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for Conversation' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(screen.queryByText('Conversation')).toBeNull());
     // The user opens another conversation while the send is still in flight.
@@ -3278,7 +3279,8 @@ describe('Chat', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' });
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Conversation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for Conversation' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(screen.queryByText('Conversation')).toBeNull());
     fireEvent.click(screen.getByTitle('Survivor topic'));
