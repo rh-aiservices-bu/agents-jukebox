@@ -105,3 +105,16 @@ export function deriveCredentialHosts(store: {
 }): (agentId: string) => Promise<readonly string[]> {
   return (agentId: string) => store.list(agentId).then((rows) => rows.flatMap((row) => row.hosts));
 }
+
+/** #342 — the relayed credentials' env-var NAMES for one agent, read
+ *  through the same store the relay routes write. The
+ *  `deriveCredentialHosts` shape (one derivation so app.ts cannot drift
+ *  from the store the attachment guard must see); feeds the
+ *  shared-provider attachment guard's `takenEnvVars` row source. Names
+ *  only, never a value (invariant 3). */
+export function deriveCredentialEnvVars(store: {
+  list(agentId: string): Promise<AgentCredential[]>;
+}): (agentId: string) => Promise<readonly { name: string; envVar: string }[]> {
+  return (agentId: string) =>
+    store.list(agentId).then((rows) => rows.map((row) => ({ name: row.name, envVar: row.envVar })));
+}

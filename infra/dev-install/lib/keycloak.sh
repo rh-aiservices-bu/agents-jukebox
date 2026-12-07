@@ -97,14 +97,20 @@ _realm_reconcile_client() {
   existing=$(kc_api GET "/clients?clientId=${client_id}" | jq -c '.[0] // empty') ||
     die "failed to look up client $client_id"
 
-  local tpl_no_mappers
+  local tpl_no_mappers tpl_create
   tpl_no_mappers=$(jq -c 'del(.protocolMappers)' <<<"$tpl_client")
+  # #364 round 3 — a fresh client is created WITHOUT scope name arrays:
+  # Keycloak 26.4 treats the arrays as the complete set and drops the realm's
+  # inherited basic/roles scopes. The audience scope is attached afterwards
+  # through the dedicated additive endpoint, for new and existing clients
+  # alike.
+  tpl_create=$(jq -c 'del(.protocolMappers, .optionalClientScopes, .defaultClientScopes)' <<<"$tpl_client")
 
   local client_changed=1
   if [ -z "$existing" ]; then
     local create_body
     create_body=$(jq -c -n \
-      --argjson tpl "$tpl_no_mappers" \
+      --argjson tpl "$tpl_create" \
       --arg redirect "$redirect_uri" \
       --arg origin "$web_origin" \
       --arg postlogout "$post_logout" \
@@ -134,6 +140,10 @@ _realm_reconcile_client() {
         | $base
         | .redirectUris = (($live.redirectUris // []) + ($tpl.redirectUris // []) + (if $redirect == "" then [] else [$redirect] end) | unique)
         | .webOrigins   = (($live.webOrigins // [])   + ($tpl.webOrigins // [])   + (if $origin == "" then [] else [$origin] end)   | unique)
+        # #364 — union, never replace: the template adds the
+        # agents-jukebox-api-audience assignment to record-store-artie and a
+        # re-run must not prune an optional scope the realm already carries.
+        | .optionalClientScopes = (($live.optionalClientScopes // []) + ($tpl.optionalClientScopes // []) | unique)
         | .attributes   = (($live.attributes // {}) * ($tpl.attributes // {}))
         | if $postlogout == "" then . else
             .attributes["post.logout.redirect.uris"] = (
@@ -144,7 +154,12 @@ _realm_reconcile_client() {
         | del(.secret)
         | .id = $live.id
       ')
-    if [ "$(jq -S -c . <<<"$existing" | jq -S -c 'del(.secret)')" = "$(jq -S -c . <<<"$merged")" ]; then
+    # #364 round 2 — Keycloak reports the attached optional scopes in its own
+    # order, so the convergence check treats that list as a set: only a
+    # membership change is a change (the merged body above still writes the
+    # sorted union).
+    if [ "$(jq -S -c 'del(.secret) | .optionalClientScopes = ((.optionalClientScopes // []) | sort)' <<<"$existing")" = \
+      "$(jq -S -c '.optionalClientScopes = ((.optionalClientScopes // []) | sort)' <<<"$merged")" ]; then
       client_changed=0
     else
       printf '%s' "$merged" | kc_api PUT "/clients/${id}" --data-binary @- ||
@@ -161,7 +176,12 @@ _realm_reconcile_client() {
     fi
   done < <(jq -c '.protocolMappers[]? // empty' <<<"$tpl_client")
 
-  [ "$client_changed" = "1" ] || [ "$mapper_changed" = "1" ]
+  local scope_changed=0
+  if _realm_attach_optional_client_scopes "$id" "$tpl_client"; then
+    scope_changed=1
+  fi
+
+  [ "$client_changed" = "1" ] || [ "$mapper_changed" = "1" ] || [ "$scope_changed" = "1" ]
 }
 
 # Reconciles one protocol mapper by name under client id $1. Returns 0 if
@@ -191,6 +211,127 @@ _realm_reconcile_mapper() {
   fi
   printf '%s' "$merged" | kc_api PUT "/clients/${client_id}/protocol-mappers/models/${id}" --data-binary @- ||
     die "failed to update protocol mapper $name on client $client_id"
+}
+
+# --- client scopes (#364) --------------------------------------------------
+
+# Reconciles one client scope from the template's top-level `clientScopes`
+# array (S20 §8: the audience scope `agents-jukebox-api-audience`). Returns
+# 0 if it created or updated the scope, 1 if it was already in sync. Called
+# from inside step_realm's own `if`, so (review finding B4) every mutating/
+# relied-upon call needs its own `|| die` too. Like a client, the scope's
+# protocolMappers are reconciled per name, never by replacing the scope's
+# whole mapper list (an admin-added mapper must survive a re-run).
+_realm_reconcile_client_scope() {
+  local tpl_scope="$1" name existing id
+  name=$(jq -r '.name' <<<"$tpl_scope")
+
+  existing=$(kc_api GET '/client-scopes' |
+    jq -c --arg n "$name" '[.[] | select(.name==$n)][0] // empty') ||
+    die "failed to look up client scope $name"
+
+  local scope_changed=1
+  if [ -z "$existing" ]; then
+    printf '%s' "$tpl_scope" | kc_api POST '/client-scopes' --data-binary @- ||
+      die "failed to create client scope $name"
+    existing=$(kc_api GET '/client-scopes' |
+      jq -c --arg n "$name" '[.[] | select(.name==$n)][0] // empty') ||
+      die "failed to re-fetch client scope $name after creating it"
+    [ -n "$existing" ] || die "client scope $name not found immediately after creating it"
+  else
+    local merged tpl_no_mappers
+    id=$(jq -r '.id' <<<"$existing")
+    tpl_no_mappers=$(jq -c 'del(.protocolMappers)' <<<"$tpl_scope")
+    # $live * $tpl keeps the live protocolMappers (the client reconcile's
+    # pattern): the per-name reconcile below owns their content, and a PUT
+    # that omitted them would ask Keycloak to interpret a null mapper list.
+    merged=$(jq -c -n --argjson live "$existing" --argjson tpl "$tpl_no_mappers" \
+      '$live * $tpl | .id = $live.id')
+    if [ "$(jq -S -c . <<<"$existing")" = "$(jq -S -c . <<<"$merged")" ]; then
+      scope_changed=0
+    else
+      printf '%s' "$merged" | kc_api PUT "/client-scopes/${id}" --data-binary @- ||
+        die "failed to update client scope $name"
+    fi
+  fi
+
+  local mapper mapper_changed=0
+  id=$(jq -r '.id' <<<"$existing")
+  while IFS= read -r mapper; do
+    [ -z "$mapper" ] && continue
+    if _realm_reconcile_client_scope_mapper "$id" "$mapper"; then
+      mapper_changed=1
+    fi
+  done < <(jq -c '.protocolMappers[]? // empty' <<<"$tpl_scope")
+
+  [ "$scope_changed" = "1" ] || [ "$mapper_changed" = "1" ]
+}
+
+# Reconciles one protocol mapper by name under client-scope id $1 — the
+# client-scope twin of _realm_reconcile_mapper (same return contract and
+# B4 `|| die` rules; endpoints under /client-scopes/{id}/protocol-mappers/).
+_realm_reconcile_client_scope_mapper() {
+  local scope_id="$1" tpl_mapper="$2" name
+  name=$(jq -r '.name' <<<"$tpl_mapper")
+
+  local existing
+  existing=$(kc_api GET "/client-scopes/${scope_id}/protocol-mappers/models" |
+    jq -c --arg n "$name" '[.[] | select(.name==$n)][0] // empty') ||
+    die "failed to look up protocol mapper $name on client scope $scope_id"
+
+  if [ -z "$existing" ]; then
+    printf '%s' "$tpl_mapper" | kc_api POST "/client-scopes/${scope_id}/protocol-mappers/models" --data-binary @- ||
+      die "failed to create protocol mapper $name on client scope $scope_id"
+    return 0
+  fi
+
+  local id merged
+  id=$(jq -r '.id' <<<"$existing")
+  merged=$(jq -c -n --argjson live "$existing" --argjson tpl "$tpl_mapper" '$live * $tpl | .id = $live.id')
+  if [ "$(jq -S -c . <<<"$existing")" = "$(jq -S -c . <<<"$merged")" ]; then
+    return 1
+  fi
+  printf '%s' "$merged" | kc_api PUT "/client-scopes/${scope_id}/protocol-mappers/models/${id}" --data-binary @- ||
+    die "failed to update protocol mapper $name on client scope $scope_id"
+}
+
+# --- optional client-scope attachments (#364) ------------------------------
+
+# Resolves a client scope id by name; the client-scopes reconcile runs first.
+_client_scope_id() {
+  local name="$1" id
+  id=$(kc_api GET '/client-scopes' |
+    jq -r --arg n "$name" '[.[] | select(.name==$n) | .id][0] // empty') ||
+    die "failed to look up client scope $name"
+  [ -n "$id" ] || die "client scope $name not found; run the client-scopes reconcile first"
+  printf '%s' "$id"
+}
+
+# Attaches a template client's `optionalClientScopes` through Keycloak's
+# dedicated endpoint. A client PUT's scope name arrays do not attach a scope
+# to an EXISTING client (Keycloak 26.4 ignores them on update — acceptance
+# #364 round 2), so this is the load-bearing call for a realm that already
+# has the client. Additive only: never removes an assigned scope. Returns 0
+# if it attached one (changed), 1 if all were already assigned. Called from
+# inside _realm_reconcile_client's own `if`, so (review finding B4) every
+# call needs its own `|| die` too.
+_realm_attach_optional_client_scopes() {
+  local client_id="$1" tpl_client="$2" name scope_id
+  local assigned changed=1
+  assigned=$(kc_api GET "/clients/${client_id}/optional-client-scopes" | jq -r '.[].name') ||
+    die "failed to list optional client scopes on client $client_id"
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    if grep -qxF "$name" <<<"$assigned"; then
+      continue
+    fi
+    scope_id=$(_client_scope_id "$name")
+    kc_api PUT "/clients/${client_id}/optional-client-scopes/${scope_id}" --data-binary '{}' ||
+      die "failed to attach optional client scope $name to client $client_id"
+    assigned=$(printf '%s\n%s\n' "$assigned" "$name")
+    changed=0
+  done < <(jq -r '.optionalClientScopes[]? // empty' <<<"$tpl_client")
+  return "$changed"
 }
 
 # --- groups --------------------------------------------------------------
@@ -369,6 +510,18 @@ step_realm() {
     printf '%s' "$merged" | _kc_raw POST "${KEYCLOAK_URL}/admin/realms" --data-binary @-
     changed=1
   fi
+
+  # #364 — client scopes BEFORE clients: the record-store-artie client's
+  # template assignment (`optionalClientScopes`) names
+  # agents-jukebox-api-audience, which must exist when the client is created
+  # or updated (S20 §8).
+  local scope_json
+  while IFS= read -r scope_json; do
+    [ -z "$scope_json" ] && continue
+    if _realm_reconcile_client_scope "$scope_json"; then
+      changed=1
+    fi
+  done < <(jq -c '.clientScopes[]? // empty' "$tpl")
 
   local client_json
   while IFS= read -r client_json; do

@@ -38,6 +38,30 @@ describe('SharedProvidersSection', () => {
     expect(screen.getAllByText('ANTHROPIC_AUTH_TOKEN')).toHaveLength(2);
   });
 
+  // #342 — the registration warning: a row whose env var a harness platform
+  // provider supplies is labelled with the harnesses and the consequence;
+  // a non-colliding row carries neither.
+  it('warns on a row whose env var collides with a harness platform provider', async () => {
+    stubApi({
+      'GET /api/admin/shared-providers': {
+        status: 200,
+        body: [
+          makeSharedProvider({ displayName: 'Claude (MaaS)', harness: null }),
+          makeSharedProvider({
+            providerName: 'm8-custom-tool-maas',
+            displayName: 'Custom tool',
+            envVar: 'CUSTOM_TOOL_KEY',
+          }),
+        ],
+      },
+    });
+    render(<SharedProvidersSection />);
+    expect(await screen.findByText('platform var: ccbox')).toBeInTheDocument();
+    expect(screen.getByText(/An agent of ccbox cannot attach this provider/)).toBeInTheDocument();
+    // Only the colliding row carries the warning.
+    expect(screen.getAllByText(/cannot attach this provider/)).toHaveLength(1);
+  });
+
   it('the register modal opens over unregistered profiles only and submits the expected body', async () => {
     const handlers: Record<string, StubReply> = {
       'GET /api/admin/shared-providers': {
@@ -376,5 +400,50 @@ describe('SharedProviderModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Register' }));
     expect(await screen.findByText('a shared provider with this name exists')).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // #342 — a picked env var carried by a harness platform provider shows
+  // the warning inline; registration still submits (warn, never block).
+  it('warns when the picked env var collides with a platform provider, and still saves', async () => {
+    const { onSaved } = await mountAndPick({
+      'POST /api/admin/shared-providers': {
+        status: 201,
+        body: makeSharedProvider({ displayName: 'Claude shared' }),
+      },
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'maas.example.com' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Credential env var' }));
+    fireEvent.click(
+      await screen
+        .findByRole('listbox', { name: 'Credential env vars' })
+        .then((l) => within(l).getByText('ANTHROPIC_AUTH_TOKEN')),
+    );
+    expect(
+      await screen.findByText('This env var collides with a platform provider'),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/An agent of ccbox cannot attach this provider/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Display name', { exact: false }), {
+      target: { value: 'Claude shared' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+  });
+
+  it('shows no warning for a non-colliding env var', async () => {
+    await mountAndPick({
+      'GET /api/admin/shared-providers/available': {
+        status: 200,
+        body: [makeAvailableProfile({ envVars: ['CUSTOM_TOOL_KEY'] })],
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Credential env var' }));
+    fireEvent.click(
+      await screen
+        .findByRole('listbox', { name: 'Credential env vars' })
+        .then((l) => within(l).getByText('CUSTOM_TOOL_KEY')),
+    );
+    expect(
+      screen.queryByText('This env var collides with a platform provider'),
+    ).not.toBeInTheDocument();
   });
 });

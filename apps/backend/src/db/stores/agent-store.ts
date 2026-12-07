@@ -1,8 +1,15 @@
 import {
   AGENT_ID_PATTERN,
   type Agent,
+  type AgentOfferingRelease,
+  type AgentOfferingRuntime,
   type AgentShare,
   type Harness,
+  type OfferingConnection,
+  type OfferingOpenShellPolicy,
+  type OfferingRecordedSource,
+  type OfferingSkillRevision,
+  offeringImageDigest,
   type PrincipalType,
   type StorageMode,
 } from '@agents-jukebox/shared';
@@ -20,6 +27,24 @@ interface AgentRow {
   shared_volume_name: string | null;
   generation: number;
   sandbox_name: string;
+  // #366 — the recorded offering release; all seven are null together or set
+  // together (migration 025's CHECK), so a partial row is a bug, never data.
+  offering_id: string | null;
+  offering_version: string | null;
+  offering_source: OfferingRecordedSource | null;
+  image_pin: string | null;
+  runtime_resources: AgentOfferingRuntime | null;
+  policy_baseline: OfferingOpenShellPolicy | null;
+  skill_revisions: OfferingSkillRevision[] | null;
+  // #367 — the offering's connection declarations (setup status) and the
+  // provisioning state surfaces (pending ceiling-refused openings, the last
+  // auto-start failure code).
+  offering_connections: OfferingConnection[] | null;
+  offering_pending_openings: string[] | null;
+  offering_start_error: string | null;
+  offering_attach_failure: { code: string; providers: string[] } | null;
+  offering_allowed_hosts: string[] | null;
+  offering_hosts_error: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -47,7 +72,46 @@ interface AgentWithSharesRow extends AgentRow {
   shares: AgentShareAggRow[];
 }
 
+// #366 (round 5) — `jsonb 'null'` is not SQL NULL, so a hand-edited JSON
+// null/non-object can survive the column-presence half of migration 025's
+// CHECK on an older row. The read must never throw an untyped 500 for it:
+// constrained writes are refused by the DB, and a constraint-bypassed value is
+// passed through as-is — the creation composer's validators
+// (`validateOfferingRuntime`/`validateOfferingBaseline`) refuse it with the
+// typed `offering_unsupported` (mapped to `agent_runtime_failed`), and the
+// shared exposure helper is null-safe. The digest is derived best-effort for
+// the same reason; a malformed pin is refused by the composer's image check.
+function recordedImageDigest(image: string): string {
+  try {
+    return offeringImageDigest(image);
+  } catch {
+    return '';
+  }
+}
+
+function toAgentOffering(row: AgentRow): AgentOfferingRelease | undefined {
+  // A row without the recorded release (old-way agents, and the unit fakes
+  // that predate migration 025) carries null — or, in a fake, the column is
+  // absent entirely: both mean "no offering".
+  if (row.offering_id === null || row.offering_id === undefined) {
+    return undefined;
+  }
+  const image = row.image_pin ?? '';
+  return {
+    id: row.offering_id,
+    version: row.offering_version ?? '',
+    source: row.offering_source as OfferingRecordedSource,
+    image,
+    imageDigest: recordedImageDigest(image),
+    skillRevisions: row.skill_revisions as OfferingSkillRevision[],
+    runtime: row.runtime_resources as AgentOfferingRuntime,
+    policyBaseline: row.policy_baseline as OfferingOpenShellPolicy,
+    ...(row.offering_connections != null ? { connections: row.offering_connections } : {}),
+  };
+}
+
 function toAgent(row: AgentRow): Agent {
+  const offering = toAgentOffering(row);
   return {
     id: row.id,
     name: row.name,
@@ -60,6 +124,18 @@ function toAgent(row: AgentRow): Agent {
     sharedVolumeName: row.shared_volume_name,
     generation: row.generation,
     sandboxName: row.sandbox_name,
+    ...(offering !== undefined ? { offering } : {}),
+    ...(Array.isArray(row.offering_pending_openings) && row.offering_pending_openings.length > 0
+      ? { offeringPendingOpenings: row.offering_pending_openings }
+      : {}),
+    ...(row.offering_start_error != null ? { offeringStartError: row.offering_start_error } : {}),
+    ...(row.offering_attach_failure != null
+      ? { offeringAttachFailure: row.offering_attach_failure }
+      : {}),
+    ...(Array.isArray(row.offering_allowed_hosts)
+      ? { offeringAllowedHosts: row.offering_allowed_hosts }
+      : {}),
+    ...(row.offering_hosts_error != null ? { offeringHostsError: row.offering_hosts_error } : {}),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -106,6 +182,10 @@ export interface CreateAgentInput {
   storageMode: StorageMode;
   volumeName: string;
   sharedVolumeName: string | null;
+  // #366 — the offering release this agent is created from (#367's route
+  // passes it after resolution). Absent = an agent created the old way; the
+  // INSERT then writes seven NULLs and every composed value stays as before.
+  offering?: AgentOfferingRelease;
 }
 
 export interface AgentPatch {
@@ -176,11 +256,14 @@ function isConstraintViolation(err: unknown, code: string, constraint: string): 
 }
 
 export async function createAgent(db: Queryable, input: CreateAgentInput): Promise<Agent> {
+  const offering = input.offering;
   let result: { rows: AgentRow[] };
   try {
     result = await db.query<AgentRow>(
-      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name,
+                           offering_id, offering_version, offering_source, image_pin, runtime_resources,
+                           policy_baseline, skill_revisions, offering_connections)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
        RETURNING *`,
       [
         input.id,
@@ -191,6 +274,14 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
         input.storageMode,
         input.volumeName,
         input.sharedVolumeName,
+        offering?.id ?? null,
+        offering?.version ?? null,
+        offering === undefined ? null : JSON.stringify(offering.source),
+        offering?.image ?? null,
+        offering === undefined ? null : JSON.stringify(offering.runtime),
+        offering === undefined ? null : JSON.stringify(offering.policyBaseline),
+        offering === undefined ? null : JSON.stringify(offering.skillRevisions),
+        offering?.connections === undefined ? null : JSON.stringify(offering.connections),
       ],
     );
   } catch (err) {
@@ -210,6 +301,64 @@ export async function createAgent(db: Queryable, input: CreateAgentInput): Promi
     throw new Error('createAgent: no row returned');
   }
   return toAgent(row);
+}
+
+/** #367 — record the offering hosts the admin ceiling refused (never
+ *  composed; the setup read names them) and the last auto-start failure
+ *  code. Both are per-agent provisioning state, not policy. */
+export async function setAgentOfferingPendingOpenings(
+  db: Queryable,
+  agentId: string,
+  hosts: readonly string[],
+): Promise<void> {
+  await db.query(
+    'UPDATE agents SET offering_pending_openings = $2, updated_at = now() WHERE id = $1',
+    [agentId, hosts.length === 0 ? null : JSON.stringify(hosts)],
+  );
+}
+
+export async function setAgentOfferingAttachFailure(
+  db: Queryable,
+  agentId: string,
+  failure: { code: string; providers: string[] } | null,
+): Promise<void> {
+  await db.query(
+    'UPDATE agents SET offering_attach_failure = $2, updated_at = now() WHERE id = $1',
+    [agentId, failure === null ? null : JSON.stringify(failure)],
+  );
+}
+
+export async function setAgentOfferingAllowedHosts(
+  db: Queryable,
+  agentId: string,
+  hosts: readonly string[],
+): Promise<void> {
+  await db.query(
+    'UPDATE agents SET offering_allowed_hosts = $2, updated_at = now() WHERE id = $1',
+    [agentId, hosts.length === 0 ? null : JSON.stringify(hosts)],
+  );
+}
+
+export async function setAgentOfferingHostsError(
+  db: Queryable,
+  agentId: string,
+  error: string | null,
+): Promise<void> {
+  await db.query('UPDATE agents SET offering_hosts_error = $2, updated_at = now() WHERE id = $1', [
+    agentId,
+    error,
+  ]);
+}
+
+export async function setAgentOfferingStartError(
+  db: Queryable,
+  agentId: string,
+  error: string | null,
+): Promise<void> {
+  await db.query('UPDATE agents SET offering_start_error = $2, updated_at = now() WHERE id = $1', [
+    agentId,
+    error,
+  ]);
 }
 
 // #139 D6: one transaction per capped create. A row lock on the caller's

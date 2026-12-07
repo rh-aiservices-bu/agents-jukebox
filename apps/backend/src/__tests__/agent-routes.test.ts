@@ -3,29 +3,33 @@ import { Writable } from 'node:stream';
 import {
   AGENTS_LIST_MAX,
   type Agent,
+  type AgentOfferingRelease,
   HARNESS_BINARIES,
   SHARED_PROVIDERS_MAX,
 } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentRuntimeError } from '../agents/runtime.js';
+import { RECONCILE_MAX_ATTEMPTS, SESSION_CHANNEL_UNAVAILABLE } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
 import { parseListLimit, parseOwnerFilter } from '../agents/validation.js';
 import type { AgentVolumeErrorCode, AgentVolumes } from '../agents/volumes.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
+import { DEFAULT_PROVIDERS } from '../config.js';
 import { credentialProviderName } from '../credentials/profiles.js';
 import type { CredentialStore } from '../credentials/store.js';
 import { AgentNotFoundError } from '../db/index.js';
+import { type ProfileLive, ProviderProfileCategory } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import type { CeilingState, NetworkCeilingProvider } from '../policy/network-ceiling.js';
 import {
-  agentStatusMap,
+  agentLifecycleStates,
   createFakeAgentRuntime,
   createFakeAgentVolumes,
   createMemoryAgentStore,
   GROUP_MEMBER,
+  lifecycleStateFor,
   type MemoryAgentStore,
   NO_AGENT_LIMIT,
   OWNER,
@@ -55,6 +59,33 @@ function expectErrorBody(body: unknown, code: string): void {
 function must<T>(value: T | undefined, message: string): T {
   if (value === undefined) throw new Error(message);
   return value;
+}
+
+/** #342 r1 — one live platform profile carrying exactly `envVars`: the
+ *  attach guard's live read resolves provider instance → `type` → this
+ *  profile and judges every credential env var on it. */
+function liveProfile(id: string, envVars: string[]): ProfileLive {
+  return {
+    id,
+    displayName: id,
+    description: '',
+    category: ProviderProfileCategory.INFERENCE,
+    credentials: envVars.map((envVar) => ({
+      name: envVar,
+      description: '',
+      envVars: [envVar],
+      required: true,
+      authStyle: 'bearer',
+      headerName: 'authorization',
+      queryParam: '',
+      pathTemplate: '',
+    })),
+    endpoints: [],
+    binaries: [],
+    inferenceCapable: false,
+    discovery: { credentials: [] },
+    resourceVersion: 1n,
+  };
 }
 
 interface Ctx {
@@ -3030,7 +3061,7 @@ describe('GET /api/agents badge fill (#111)', () => {
       const { agentA } = ctx;
       const store = storeWithPresence(ctx.store, { [agentA.id]: liveRow(agentA.id) });
       const runtime = createFakeAgentRuntime({
-        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+        lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
       });
       const app = await makeApp(store, runtime);
       try {
@@ -3054,7 +3085,7 @@ describe('GET /api/agents badge fill (#111)', () => {
       const { agentA } = ctx;
       const store = storeWithPresence(ctx.store, {});
       const runtime = createFakeAgentRuntime({
-        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+        lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
       });
       const app = await makeApp(store, runtime);
       try {
@@ -3079,7 +3110,7 @@ describe('GET /api/agents badge fill (#111)', () => {
       });
       const store = storeWithPresence(ctx.store, {}, [agentA.id]);
       const runtime = createFakeAgentRuntime({
-        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+        lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
       });
       const app = await createApp({
         auth: authPromise,
@@ -3166,7 +3197,7 @@ describe('GET /api/agents badge fill (#111)', () => {
       });
       const store = storeWithPresence(ctx.store, {}, [agentA.id]);
       const runtime = createFakeAgentRuntime({
-        statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+        lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
       });
       const app = await createApp({
         auth: authPromise,
@@ -3400,12 +3431,12 @@ describe.each([
     ['SHARED_USER', SHARED_USER],
     ['GROUP_MEMBER', GROUP_MEMBER],
     ['ADMIN', ADMIN],
-  ] as const)('%s -> 202 with the projected AgentDetail', async (_label, principal) => {
+  ] as const)('%s -> 200 with the projected AgentDetail', async (_label, principal) => {
     const res = await withSession(
       ctx.app,
       principal,
     )({ method: 'POST', url: `/api/agents/${ctx.agentA.id}${suffix}` });
-    expect(res.statusCode).toBe(202);
+    expect(res.statusCode).toBe(200);
     expect(res.json().id).toBe(ctx.agentA.id);
   });
 
@@ -3462,41 +3493,39 @@ describe.each([
     expect(res.statusCode).toBe(404);
   });
 
-  it.each([
-    ['agent_busy', 409],
-    ['sandbox_name_conflict', 409],
-    ['agent_runtime_failed', 502],
-    ['agent_runtime_timeout', 504],
-    ['agent_env_invalid', 500],
-    ['credential_rule_l4_only', 502],
-    ['credential_env_var_conflict', 502],
-  ] as const)(
-    'runtime error %s -> %s, the gateway message never appears in the body',
-    async (code, status) => {
-      const store = createMemoryAgentStore();
-      const { agentA } = await seedAgentFixture(store);
-      const volumes = createFakeAgentVolumes();
-      const sentinel = 'SENTINEL-gateway-detail-should-not-leak';
-      const runtime = createFakeAgentRuntime({
-        failCause: new Error(sentinel),
-        ...(opName === 'start' ? { failStart: code } : {}),
-        ...(opName === 'stop' ? { failStop: code } : {}),
-        ...(opName === 'recreate' ? { failRecreate: code } : {}),
-      });
-      const app = await createApp({
-        auth: await testAuthDeps(),
-        agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
-      });
+  // #372 — the routes never call the gateway: a route-level runtime failure
+  // class no longer exists (the reconciler records `last_error` and the
+  // projection surfaces `error` after the attempt bound). The old
+  // failStart/failStop/failRecreate -> 502/504/agent_busy matrix is covered by
+  // agent-runtime.test.ts (the facade) and reconciler.test.ts (step
+  // outcomes).
+
+  it('every lifecycle request records only the intent op, never a step', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
       const res = await withSession(
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}${suffix}` });
-      expect(res.statusCode).toBe(status);
-      expect(res.json().error.code).toBe(code);
-      expect(JSON.stringify(res.json())).not.toContain(sentinel);
+      expect(res.statusCode).toBe(200);
+      const ops = runtime.calls.map((call) => call.op);
+      expect(ops).toContain(`request${opName[0]?.toUpperCase()}${opName.slice(1)}`);
+      expect(ops).not.toContain(opName);
+    } finally {
       await app.close();
-    },
-  );
+    }
+  });
 });
 
 describe('POST /api/agents/:id/recreate response shape', () => {
@@ -3515,212 +3544,53 @@ describe('POST /api/agents/:id/recreate response shape', () => {
       app,
       OWNER,
     )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-    expect(res.statusCode).toBe(202);
+    expect(res.statusCode).toBe(200);
     expect(res.json().generation).toBe(agentA.generation + 1);
     await app.close();
   });
 
-  // #179 fix round 1 (spec L3): the start route maps the runtime's
-  // in-lock AgentNotFoundError (a row deleted while the start waited for
-  // the per-agent lock) to 404 — the same mapping the recreate pin below
-  // carries. Without the branch the vanish would surface as 502.
-  it('start on a row deleted out of band -> 404 agent_not_found', async () => {
+  // #372 — a row that vanished between the auth read and the intent write
+  // answers 404 (the store's write returns undefined); nothing was audited.
+  it.each([
+    ['start', 'requestStartUndefined'],
+    ['stop', 'requestStopUndefined'],
+    ['recreate', 'requestRecreateUndefined'],
+  ] as const)('%s on a vanished row -> 404 agent_not_found', async (segment, option) => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
-    const volumes = createFakeAgentVolumes();
-    const runtime = createFakeAgentRuntime();
-    runtime.start = async () => {
-      throw new AgentNotFoundError();
-    };
+    const runtime = createFakeAgentRuntime({ [option]: true });
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
-    });
-    const res = await withSession(
-      app,
-      OWNER,
-    )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-    expect(res.statusCode).toBe(404);
-    expectErrorBody(res.json(), 'agent_not_found');
-    await app.close();
-  });
-  it('recreate on a row deleted out of band -> 404 agent_not_found', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const volumes = createFakeAgentVolumes();
-    const runtime = createFakeAgentRuntime();
-    runtime.recreate = async () => {
-      throw new AgentNotFoundError();
-    };
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
-    });
-    const res = await withSession(
-      app,
-      OWNER,
-    )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-    expect(res.statusCode).toBe(404);
-    expectErrorBody(res.json(), 'agent_not_found');
-    await app.close();
-  });
-});
-
-// #212 — the credentialed-L4-only create refusal answers its own fixed 502
-// body on both create legs; the cause rides err.cause into the log only.
-describe('credentialed L4-only create refusal (#212)', () => {
-  const L4_ONLY_COPY =
-    'the gateway refuses credentialed rules for hosts it has not been configured to inspect; an administrator must enable L7 inspection or set allow_uninspected_credentials for the host';
-  const SENTINEL = 'SENTINEL-gateway-detail-should-not-leak';
-
-  it('start -> 502 credential_rule_l4_only with the fixed copy, cause never in the body', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime({
-      failStart: 'credential_rule_l4_only',
-      failCause: new Error(SENTINEL),
-    });
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime,
-      },
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
     });
     try {
       const res = await withSession(
         app,
         OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(502);
-      expect(res.json()).toEqual({
-        error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY },
-      });
-      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('recreate -> the same fixed body', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime({
-      failRecreate: 'credential_rule_l4_only',
-      failCause: new Error(SENTINEL),
-    });
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime,
-      },
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(502);
-      expect(res.json()).toEqual({
-        error: { code: 'credential_rule_l4_only', message: L4_ONLY_COPY },
-      });
-      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/${segment}` });
+      expect(res.statusCode).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
     } finally {
       await app.close();
     }
   });
 });
 
-// #334 — a platform env-var collision on a create leg answers its own fixed
-// 502 body; the cause rides err.cause into the log only.
-describe('platform env collision create refusal (#334)', () => {
-  const CONFLICT_COPY =
-    'a credential uses an environment variable that the platform provider also provides; delete and recreate the credential with a different variable name';
-  const SENTINEL = 'SENTINEL-gateway-detail-should-not-leak';
+// #212/#334 — the create-leg refusals (credential_rule_l4_only,
+// credential_env_var_conflict) are produced by the reconciler's create step
+// now, never by a route: their fixed bodies and cause containment are pinned
+// in agent-runtime.test.ts (the facade) and reconciler.test.ts.
 
-  it('start -> 502 credential_env_var_conflict with the fixed copy, cause never in the body', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime({
-      failStart: 'credential_env_var_conflict',
-      failCause: new Error(SENTINEL),
-    });
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime,
-      },
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(502);
-      expect(res.json()).toEqual({
-        error: { code: 'credential_env_var_conflict', message: CONFLICT_COPY },
-      });
-      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('recreate -> the same fixed body', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime({
-      failRecreate: 'credential_env_var_conflict',
-      failCause: new Error(SENTINEL),
-    });
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime,
-      },
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(502);
-      expect(res.json()).toEqual({
-        error: { code: 'credential_env_var_conflict', message: CONFLICT_COPY },
-      });
-      expect(JSON.stringify(res.json())).not.toContain(SENTINEL);
-    } finally {
-      await app.close();
-    }
-  });
-});
-
-describe('GET /api/agents status projection (#80)', () => {
-  it('list: every row carries the runtime statusMap status, not a hardcoded one', async () => {
+describe('GET /api/agents status projection (#80/#372)', () => {
+  it('list: every row carries its durable projection, not a hardcoded one', async () => {
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
     const volumes = createFakeAgentVolumes();
-    // Only agentA's sandbox is in the map (ready); agentB's absence must
-    // project to 'off', not share agentA's status — a test that only
-    // checked `toBeDefined()` would pass even with the old hardcoded 'off'.
-    const statusMap = new Map([
-      [
-        agentA.sandboxName,
-        { phase: 'ready', labels: { 'agents-jukebox.io/agent': agentA.id } } as never,
-      ],
-    ]);
-    const runtime = createFakeAgentRuntime({ statusMap });
+    // Only agentA has a lifecycle row (desired running, observed running);
+    // agentB's absence must project 'off', not share agentA's status.
+    const runtime = createFakeAgentRuntime({
+      lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
+    });
     const app = await createApp({
       auth: await testAuthDeps(),
       agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
@@ -3733,14 +3603,35 @@ describe('GET /api/agents status projection (#80)', () => {
     await app.close();
   });
 
-  it('list: statusMap rejecting degrades every row to error (D3) and warns', async () => {
+  it('list: a desired-running/observed-off row projects starting', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({
+      lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'starting' }]),
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const row = (res.json().agents as Array<{ id: string; status: string }>).find(
+      (a) => a.id === agentA.id,
+    );
+    expect(row?.status).toBe('starting');
+    await app.close();
+  });
+
+  it('list: a failed durable read degrades every row to error and warns', async () => {
     const store = createMemoryAgentStore();
     const { agentA, agentB } = await seedAgentFixture(store);
     const volumes = createFakeAgentVolumes();
-    const runtime = createFakeAgentRuntime();
-    runtime.statusMap = async () => {
-      throw new Error('gateway unreachable');
-    };
+    const runtime = createFakeAgentRuntime({ lifecycleStatesThrows: true });
     const app = await createApp({
       auth: await testAuthDeps(),
       agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
@@ -3753,7 +3644,7 @@ describe('GET /api/agents status projection (#80)', () => {
     await app.close();
   });
 
-  it('detail: status comes from statusOf', async () => {
+  it('detail: status comes from the durable projection', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const volumes = createFakeAgentVolumes();
@@ -3768,11 +3659,11 @@ describe('GET /api/agents status projection (#80)', () => {
     await app.close();
   });
 
-  it('detail: statusOf rejecting degrades to error rather than failing the request', async () => {
+  it('detail: a failed projection read degrades to error rather than failing the request', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const volumes = createFakeAgentVolumes();
-    const runtime = createFakeAgentRuntime({ statusOfThrows: true });
+    const runtime = createFakeAgentRuntime({ projectionThrows: true });
     const app = await createApp({
       auth: await testAuthDeps(),
       agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
@@ -3781,6 +3672,93 @@ describe('GET /api/agents status projection (#80)', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().status).toBe('error');
     await app.close();
+  });
+
+  it('#373: the list exposes the durable code word only — never last_error text', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([
+      { agent: agentA, status: 'running' },
+      { agent: agentB, status: 'running' },
+    ]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
+    // A corrupted/legacy row carrying text must be dropped, not echoed.
+    states.set(agentB.id, {
+      ...lifecycleStateFor(agentB, 'running'),
+      lastError: 'gateway said: boom at /tmp/secret',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const body = res.json().agents as Array<{ id: string; status: string; errorCode: unknown }>;
+      const bound = body.find((a) => a.id === agentA.id);
+      expect(bound?.status).toBe('error');
+      expect(bound?.errorCode).toBe(SESSION_CHANNEL_UNAVAILABLE);
+      const text = body.find((a) => a.id === agentB.id);
+      expect(text?.errorCode).toBeNull();
+      expect(JSON.stringify(body)).not.toContain('boom');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#373: the detail exposes the durable code word only — never last_error text', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([{ agent: agentA, status: 'running' }]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().status).toBe('error');
+      expect(res.json().errorCode).toBe(SESSION_CHANNEL_UNAVAILABLE);
+      // Codes only: the fixed human message never rides the wire.
+      expect(JSON.stringify(res.json())).not.toContain('did not connect');
+
+      // The same route drops a legacy text value.
+      states.set(agentA.id, {
+        ...lifecycleStateFor(agentA, 'running'),
+        lastError: 'gateway said: boom at /tmp/secret',
+      });
+      const textRes = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(textRes.statusCode).toBe(200);
+      expect(textRes.json().errorCode).toBeNull();
+      expect(JSON.stringify(textRes.json())).not.toContain('boom');
+    } finally {
+      await app.close();
+    }
   });
 });
 
@@ -3824,6 +3802,178 @@ describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {
     expect(calls).toEqual(['runtime-remove', 'volume-remove']);
     await app.close();
   });
+
+  // #372 — the reconciler must stop touching an agent under deletion: the
+  // runtime row is cleared after `remove` succeeds and before the volume.
+  it('discards the lifecycle row after remove and keeps it discarded on success', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const order: string[] = [];
+    const volumes = createFakeAgentVolumes();
+    volumes.remove = async () => {
+      order.push('volume-remove');
+    };
+    const runtime = createFakeAgentRuntime();
+    runtime.remove = async () => {
+      order.push('runtime-remove');
+    };
+    const originalDiscard = runtime.discardLifecycleState;
+    runtime.discardLifecycleState = async (agentId) => {
+      order.push('discard');
+      return originalDiscard(agentId);
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(204);
+      expect(order).toEqual(['runtime-remove', 'discard', 'volume-remove']);
+      expect(runtime.calls.some((call) => call.op === 'restoreLifecycleState')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a delete with no prior runtime row discards undefined and restores nothing', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    const originalDiscard = runtime.discardLifecycleState;
+    runtime.discardLifecycleState = async (agentId) => {
+      await originalDiscard(agentId); // record the call, then report no row
+      return undefined;
+    };
+    // A later delete step fails: the finally must not restore an absent row.
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes({ failRemove: true }),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expect(runtime.calls.some((call) => call.op === 'discardLifecycleState')).toBe(true);
+      expect(runtime.calls.some((call) => call.op === 'restoreLifecycleState')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a remove failure discards nothing', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ failRemove: 'agent_runtime_failed' });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'DELETE', url: `/api/agents/${agentA.id}?deleteData=true` });
+      expect(res.statusCode).toBe(502);
+      expect(runtime.calls.some((call) => call.op === 'discardLifecycleState')).toBe(false);
+      expect(runtime.calls.some((call) => call.op === 'restoreLifecycleState')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    ['volume', { failVolume: true }],
+    ['credential teardown', { failTeardown: true }],
+    ['ledger', { failLedger: true }],
+  ] as const)(
+    'a %s failure after the discard restores the prior lifecycle state',
+    async (_kind, opts) => {
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const credStore = createMemoryCredentialStore();
+      const credId = randomUUID();
+      await credStore.insert({
+        id: credId,
+        agentId: agentA.id,
+        name: 'key',
+        providerName: credentialProviderName(credId),
+        hosts: ['maas.example.com'],
+        envVar: 'OPENAI_API_KEY',
+      });
+      if ('failLedger' in opts) {
+        vi.spyOn(store, 'recordKeptVolume').mockRejectedValueOnce(new Error('ledger down'));
+      }
+      const runtime = createFakeAgentRuntime({
+        discardState: {
+          agentId: agentA.id,
+          desiredState: 'running',
+          observedState: 'running',
+          appliedGeneration: agentA.generation,
+          generation: agentA.generation,
+          attempts: 3,
+          lastError: 'agent_runtime_failed',
+          chatComposed: false,
+          channelState: null,
+          stopReason: null,
+          idleStopAt: null,
+          keepRunningUntil: null,
+        },
+      });
+      const app = await createApp({
+        auth: await testAuthDeps(),
+        agents: {
+          store,
+          volumes: createFakeAgentVolumes('failVolume' in opts ? { failRemove: true } : undefined),
+          limits: NO_AGENT_LIMIT,
+          runtime,
+          credentials: {
+            store: credStore,
+            gateway: createFakeCredentialGateway(
+              'failTeardown' in opts ? { failDeleteProvider: true } : undefined,
+            ),
+            credentialMaxPerAgent: 20,
+          },
+          listCredentialProviderNames: (agentId) =>
+            credStore
+              .list(agentId)
+              .then((rows) => rows.map((row) => credentialProviderName(row.id))),
+        },
+      });
+      try {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'DELETE',
+          url: `/api/agents/${agentA.id}?deleteData=${'failLedger' in opts ? 'false' : 'true'}`,
+        });
+        // A volume/teardown failure answers its fixed 502; the ledger write
+        // rethrows to the generic handler (500 internal). All leave the row.
+        expect(res.statusCode).toBe('failLedger' in opts ? 500 : 502);
+        const restored = runtime.calls.find((call) => call.op === 'restoreLifecycleState');
+        expect(restored?.state).toMatchObject({
+          agentId: agentA.id,
+          desiredState: 'running',
+          observedState: 'running',
+          attempts: 3,
+          lastError: 'agent_runtime_failed',
+        });
+      } finally {
+        await app.close();
+      }
+    },
+  );
 
   it('a runtime.remove failure -> 502, the row and volume are untouched', async () => {
     const store = createMemoryAgentStore();
@@ -4797,10 +4947,10 @@ describe('DELETE /api/agents/:id credential teardown (#176)', () => {
   });
 });
 
-// #224 — `updatedAt` means the last lifecycle ATTEMPT: a success or a failure
-// after queueing moves it; a row-gone 404 or a pre-runtime refusal does not.
+// #224/#372 — `updatedAt` means the last lifecycle ATTEMPT; the intent write
+// is the attempt now (there is no synchronous gateway call left to fail).
 describe('lifecycle attempts stamp updatedAt (#224)', () => {
-  it('start success -> the 202 body carries a newer updatedAt and the row moved', async () => {
+  it('start success -> the 200 body carries a newer updatedAt and the row moved', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const app = await createApp({
@@ -4817,7 +4967,7 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(res.json().updatedAt).not.toBe(agentA.updatedAt);
       expect(Date.parse(res.json().updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
       const row = must(
@@ -4830,38 +4980,7 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
     }
   });
 
-  it('start failure (agent_runtime_failed) -> the shipped 502 body and the row moved', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime: createFakeAgentRuntime({ failStart: 'agent_runtime_failed' }),
-      },
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(502);
-      expect(res.json()).toMatchObject({
-        error: { code: 'agent_runtime_failed', message: 'the agent runtime operation failed' },
-      });
-      const row = must(
-        await store.getAgentWithShares(agentA.id),
-        'agent row missing after the lifecycle attempt',
-      );
-      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('stop success -> the 202 body carries a newer updatedAt and the row moved', async () => {
+  it('stop success -> the 200 body carries a newer updatedAt and the row moved', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const app = await createApp({
@@ -4878,74 +4997,9 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/stop` });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(res.json().updatedAt).not.toBe(agentA.updatedAt);
       expect(Date.parse(res.json().updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
-      const row = must(
-        await store.getAgentWithShares(agentA.id),
-        'agent row missing after the lifecycle attempt',
-      );
-      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('stop failure -> the 504 body is unchanged and the row moved', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime: createFakeAgentRuntime({ failStop: 'agent_runtime_timeout' }),
-      },
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/stop` });
-      expect(res.statusCode).toBe(504);
-      expect(res.json()).toMatchObject({
-        error: {
-          code: 'agent_runtime_timeout',
-          message: 'the agent runtime operation timed out',
-        },
-      });
-      const row = must(
-        await store.getAgentWithShares(agentA.id),
-        'agent row missing after the lifecycle attempt',
-      );
-      expect(Date.parse(row.agent.updatedAt)).toBeGreaterThan(Date.parse(agentA.updatedAt));
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('recreate failure -> the 502 body is unchanged and the row moved', async () => {
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: {
-        store,
-        volumes: createFakeAgentVolumes(),
-        limits: NO_AGENT_LIMIT,
-        runtime: createFakeAgentRuntime({ failRecreate: 'agent_runtime_failed' }),
-      },
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(502);
-      expect(res.json()).toMatchObject({
-        error: { code: 'agent_runtime_failed', message: 'the agent runtime operation failed' },
-      });
       const row = must(
         await store.getAgentWithShares(agentA.id),
         'agent row missing after the lifecycle attempt',
@@ -4985,14 +5039,11 @@ describe('lifecycle attempts stamp updatedAt (#224)', () => {
     }
   });
 
-  it('a row-gone start (AgentNotFoundError from the runtime) -> 404 and no stamp', async () => {
+  it('a row-gone start (the intent write answers undefined) -> 404 and no stamp', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const stamp = vi.spyOn(store, 'stampUpdatedAt');
-    const runtime = createFakeAgentRuntime();
-    runtime.start = async () => {
-      throw new AgentNotFoundError();
-    };
+    const runtime = createFakeAgentRuntime({ requestStartUndefined: true });
     const app = await createApp({
       auth: await testAuthDeps(),
       agents: {
@@ -5463,24 +5514,24 @@ describe('rate limits (#184)', () => {
     }
   });
 
-  it('below the window all four routes behave unchanged (one 202/202/202 + 200, no 429)', async () => {
+  it('below the window all four routes behave unchanged (one 200/200/200 + 200, no 429)', async () => {
     const c = await setupRateApp();
     try {
       const start = await withSession(
         c.app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${c.agentA.id}/start`, payload: {} });
-      expect(start.statusCode).toBe(202);
+      expect(start.statusCode).toBe(200);
       const stop = await withSession(
         c.app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${c.agentA.id}/stop`, payload: {} });
-      expect(stop.statusCode).toBe(202);
+      expect(stop.statusCode).toBe(200);
       const recreate = await withSession(
         c.app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${c.agentA.id}/recreate`, payload: {} });
-      expect(recreate.statusCode).toBe(202);
+      expect(recreate.statusCode).toBe(200);
       const mint = await withSession(
         c.app,
         OWNER,
@@ -6212,7 +6263,8 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
   });
 
   it('a bump landing between the config re-read and the stamp leaves the marker at the written version', async () => {
-    // A lockless bumper (PUT /api/agents/:id/shared-providers) lands inside
+    // An out-of-process/legacy bumper (the shared-providers PUT now takes
+    // this lock, #342 r1 — simulated here at the store level) lands inside
     // the residual one-round-trip window: the gate's re-read still sees the
     // write fully applied, but the conditional stamp refuses the moved
     // version. Order matters — seed first, THEN wrap: a wrapper installed
@@ -6222,7 +6274,7 @@ describe('PUT /api/agents/:id/config live apply (#86)', () => {
     const realMark = store.markConfigApplied.bind(store);
     store.markConfigApplied = async (id, generation, composedVersion) => {
       if (markCalls.length === 0) {
-        // The lockless shared-providers bump lands inside the residual window.
+        // The concurrent bump lands inside the residual window.
         await store.bumpConfigVersion(id);
       }
       markCalls.push({ generation, composedVersion });
@@ -6801,7 +6853,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
     }
   });
 
-  it('start under the running limit -> 202', async () => {
+  it('start under the running limit -> 200', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 2 });
@@ -6815,8 +6867,10 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(202);
-      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+      expect(res.statusCode).toBe(200);
+      expect(runtime.calls.some((c) => c.op === 'requestStart' && c.agentId === agentA.id)).toBe(
+        true,
+      );
     } finally {
       await app.close();
     }
@@ -6839,7 +6893,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       sharedVolumeName: null,
     });
     const runtime = createFakeAgentRuntime({
-      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+      lifecycleStates: agentLifecycleStates([{ agent: running, status: 'running' }]),
     });
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
     const app = await createApp({
@@ -6853,7 +6907,97 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'running_limit_reached');
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#373: a channel-down sandbox still consumes its owner’s slot at the cap', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    // The #373 exhaustion row: the sandbox is observed ready but the session
+    // host never connected and the 8-attempt budget is burned — the display
+    // projects `error` while the sandbox keeps running. It must keep
+    // occupying the owner's only slot, or a second agent's start would pass.
+    const states = agentLifecycleStates([{ agent: agentA, status: 'off' }]);
+    states.set(running.id, {
+      ...lifecycleStateFor(running, 'running'),
+      attempts: RECONCILE_MAX_ATTEMPTS,
+      lastError: SESSION_CHANNEL_UNAVAILABLE,
+      channelState: 'unavailable',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'running_limit_reached');
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("#373: the channel-down agent's own start is still allowed at the cap", async () => {
+    const store = createMemoryAgentStore();
+    const runningId = 'c0000000-0000-4000-8000-000000000003';
+    const running = await store.createAgent({
+      id: runningId,
+      name: 'running-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${runningId}`,
+      sharedVolumeName: null,
+    });
+    // The display error must not deadlock the remedy: the agent's own slot
+    // is the one it already occupies, so its start adds no new slot.
+    const states = new Map([
+      [
+        running.id,
+        {
+          ...lifecycleStateFor(running, 'running'),
+          attempts: RECONCILE_MAX_ATTEMPTS,
+          lastError: SESSION_CHANNEL_UNAVAILABLE,
+          channelState: 'unavailable',
+        },
+      ],
+    ]);
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime, quotas },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${running.id}/start` });
+      expect(res.statusCode).toBe(200);
+      expect(runtime.calls.some((c) => c.op === 'requestStart' && c.agentId === running.id)).toBe(
+        true,
+      );
     } finally {
       await app.close();
     }
@@ -6883,9 +7027,9 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
         runtime: createFakeAgentRuntime({
-          statusMap: agentStatusMap([
-            { agent: agentA, phase: 'stopped' },
-            { agent: running, phase: 'ready' },
+          lifecycleStates: agentLifecycleStates([
+            { agent: agentA, status: 'off' },
+            { agent: running, status: 'running' },
           ]),
         }),
         quotas,
@@ -6926,9 +7070,9 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
         runtime: createFakeAgentRuntime({
-          statusMap: agentStatusMap([
-            { agent: agentA, phase: 'stopped' },
-            { agent: running, phase: 'ready' },
+          lifecycleStates: agentLifecycleStates([
+            { agent: agentA, status: 'off' },
+            { agent: running, status: 'running' },
           ]),
         }),
         quotas,
@@ -6983,7 +7127,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
         runtime: createFakeAgentRuntime({
-          statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+          lifecycleStates: agentLifecycleStates([{ agent: running, status: 'running' }]),
         }),
         quotas,
       },
@@ -6993,7 +7137,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         app,
         ADMIN,
       )({ method: 'POST', url: `/api/agents/${adminAgent.id}/start` });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
     } finally {
       await app.close();
     }
@@ -7031,7 +7175,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
         runtime: createFakeAgentRuntime({
-          statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+          lifecycleStates: agentLifecycleStates([{ agent: running, status: 'running' }]),
         }),
         quotas,
       },
@@ -7067,7 +7211,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
     } finally {
       await app.close();
     }
@@ -7097,16 +7241,16 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       expect(res.statusCode).toBe(500);
       expectErrorBody(res.json(), 'internal');
       // "never an uncapped start": the quota read fails BEFORE the gateway.
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
     } finally {
       await app.close();
     }
   });
 
-  it('a failed status sweep -> 500, never an uncapped start', async () => {
+  it('a failed durable projection read -> 500, never an uncapped start', async () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime({ statusMapThrows: true });
+    const runtime = createFakeAgentRuntime({ lifecycleStatesThrows: true });
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
     const app = await createApp({
       auth: await testAuthDeps(),
@@ -7119,7 +7263,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
       expect(res.statusCode).toBe(500);
       expectErrorBody(res.json(), 'internal');
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
     } finally {
       await app.close();
     }
@@ -7142,7 +7286,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       sharedVolumeName: null,
     });
     const runtime = createFakeAgentRuntime({
-      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+      lifecycleStates: agentLifecycleStates([{ agent: running, status: 'running' }]),
     });
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
     const app = await createApp({
@@ -7156,7 +7300,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'running_limit_reached');
-      expect(runtime.calls.some((c) => c.op === 'recreate')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestRecreate')).toBe(false);
       expect(runtime.calls.some((c) => c.op === 'remove')).toBe(false);
     } finally {
       await app.close();
@@ -7178,7 +7322,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       sharedVolumeName: null,
     });
     const runtime = createFakeAgentRuntime({
-      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+      lifecycleStates: agentLifecycleStates([{ agent: running, status: 'running' }]),
     });
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
     const app = await createApp({
@@ -7192,7 +7336,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
       )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
       expect(res.statusCode).toBe(409);
       expectErrorBody(res.json(), 'running_limit_reached');
-      expect(runtime.calls.some((c) => c.op === 'recreate')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestRecreate')).toBe(false);
     } finally {
       await app.close();
     }
@@ -7202,7 +7346,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
     const runtime = createFakeAgentRuntime({
-      statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+      lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
     });
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
     const app = await createApp({
@@ -7214,7 +7358,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
     } finally {
       await app.close();
     }
@@ -7231,7 +7375,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
         runtime: createFakeAgentRuntime({
-          statusMap: agentStatusMap([{ agent: agentA, phase: 'ready' }]),
+          lifecycleStates: agentLifecycleStates([{ agent: agentA, status: 'running' }]),
         }),
         quotas,
       },
@@ -7241,7 +7385,7 @@ describe('per-user caps over the DB quotas singleton (#94)', () => {
         app,
         OWNER,
       )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
     } finally {
       await app.close();
     }
@@ -7628,6 +7772,17 @@ describe('#92 per-agent shared providers', () => {
         expect(
           res.json().available.map((p: { providerName: string }) => p.providerName),
         ).not.toContain('ocbox-only');
+        // #342 — the registration warning rides every summary row.
+        const available = res.json().available as Array<{
+          providerName: string;
+          platformEnvConflicts: string[];
+        }>;
+        expect(
+          available.find((p) => p.providerName === 'ccbox-only')?.platformEnvConflicts,
+        ).toEqual(['ccbox']);
+        expect(
+          available.find((p) => p.providerName === 'any-harness')?.platformEnvConflicts,
+        ).toEqual(['ocbox']);
       }
       const stranger = await withSession(app, STRANGER)({ method: 'GET', url: url(agentA.id) });
       expect(stranger.statusCode).toBe(404);
@@ -7684,6 +7839,8 @@ describe('#92 per-agent shared providers', () => {
       expect(ownerRes.json().attached.map((p: { providerName: string }) => p.providerName)).toEqual(
         ['any-harness'],
       );
+      // #342 — the PUT response is a fresh read, warnings included.
+      expect(ownerRes.json().attached[0].platformEnvConflicts).toEqual(['ocbox']);
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
       // restartRequired flipped true (the always-bump).
       const config = await withSession(
@@ -7843,6 +8000,654 @@ describe('#92 per-agent shared providers', () => {
       )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
       expect(config.json().restartRequired).toBe(false);
     } finally {
+      await app.close();
+    }
+  });
+
+  // #342 (M30 30.3) — the attachment guard: a shared provider whose env var
+  // is already taken on the agent can never attach (the gateway would answer
+  // the next create with a duplicate-env 502). Each source is one test; the
+  // refusal precedes the write and the config bump.
+  it('#342 refuses a candidate whose env var the agent harness platform provider supplies, attaching nothing', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['ccbox-only'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider ccbox-only sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      // The refusal precedes the write and the bump.
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 attaches the same variable to an agent of a harness it does not collide with', async () => {
+    const { app, store, registry } = await setupWithRegistry();
+    try {
+      const ocboxAgent = await store.createAgent({
+        id: 'c0000000-0000-4000-8000-000000000003',
+        name: 'agent-c',
+        description: '',
+        ownerSub: OWNER.sub,
+        harness: 'ocbox',
+        storageMode: 'private',
+        volumeName: 'agent-c0000000-0000-4000-8000-000000000003',
+        sharedVolumeName: null,
+      });
+      // A null-harness row: `ccbox-only` is harness-scoped and would stop at
+      // the harness-compatibility check before the env guard runs.
+      await registry.insertSharedProvider({
+        providerName: 'any-auth-token',
+        displayName: 'Any auth token',
+        harness: null,
+        hosts: ['any.example.com'],
+        envVar: 'ANTHROPIC_AUTH_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(ocboxAgent.id),
+        payload: { providerNames: ['any-auth-token'] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(registry.agentSharedProviders.get(ocboxAgent.id)).toEqual(['any-auth-token']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 refuses two candidates that set the same env var, naming both provider names', async () => {
+    const { app, registry, agentA } = await setupWithRegistry();
+    try {
+      for (const [providerName, host] of [
+        ['dup-one', 'one.example.com'],
+        ['dup-two', 'two.example.com'],
+      ] as const) {
+        await registry.insertSharedProvider({
+          providerName,
+          displayName: `Dup ${providerName}`,
+          harness: null,
+          hosts: [host],
+          envVar: 'OPENAI_API_KEY',
+          createdBy: 'admin-sub',
+        });
+      }
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['dup-one', 'dup-two'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider dup-two sets OPENAI_API_KEY, which the shared provider dup-one in the same set already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 refuses a candidate whose env var an existing relayed credential uses, naming the credential', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const credStore = createMemoryCredentialStore();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: credStore,
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      const seededId = randomUUID();
+      await credStore.insert({
+        id: seededId,
+        agentId: agentA.id,
+        name: 'relayed-key',
+        providerName: credentialProviderName(seededId),
+        hosts: ['maas.example.com'],
+        envVar: 'MY_MAAS_KEY',
+      });
+      await registry.insertSharedProvider({
+        providerName: 'squatting',
+        displayName: 'Squatting provider',
+        harness: null,
+        hosts: ['squat.example.com'],
+        envVar: 'MY_MAAS_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['squatting'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider squatting sets MY_MAAS_KEY, which the agent credential relayed-key already uses; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 refuses a candidate that squats the reserved session-channel variable on a chat harness', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const harnessStore = createMemoryHarnessStore();
+    await harnessStore.updateHarness('ccbox', {
+      interfaces: ['terminal', 'chat'],
+      sessionCommand: ['opencode', 'acp'],
+    });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        harnessStore,
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'channel-squatter',
+        displayName: 'Channel squatter',
+        harness: null,
+        hosts: ['chan.example.com'],
+        envVar: 'JUKEBOX_CHANNEL_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['channel-squatter'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        "the shared provider channel-squatter sets JUKEBOX_CHANNEL_TOKEN, which the console reserves for the agent's session channel; choose a different environment variable name",
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r1 — the guard's LIVE env-var read: a custom platform provider's
+  // keys beyond the committed tables, a multi-key candidate instance, and
+  // the fail-closed 502. The dep is wired from the credential gateway in
+  // app.ts, so these apps carry the credential block.
+  it('#342 r1 refuses a candidate colliding with a live platform key beyond the committed tables', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push({
+      name: 'custom-platform',
+      type: 'custom-profile',
+      credentialKeys: ['CUSTOM_LIVE_KEY'],
+    });
+    gateway.liveProfiles.push(liveProfile('custom-profile', ['CUSTOM_LIVE_KEY']));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+          platformProviders: { ...DEFAULT_PROVIDERS, ccbox: 'custom-platform' },
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'custom-squatter',
+        displayName: 'Custom squatter',
+        harness: null,
+        hosts: ['custom.example.com'],
+        envVar: 'CUSTOM_LIVE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['custom-squatter'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider custom-squatter sets CUSTOM_LIVE_KEY, which the platform provider custom-platform already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 r1 judges a multi-key candidate instance on every env var it injects', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push(
+      {
+        name: 'm8-ccbox-claude-maas',
+        type: 'ccbox-platform-profile',
+        credentialKeys: ['ANTHROPIC_AUTH_TOKEN'],
+      },
+      { name: 'two-key', type: 'two-key-profile', credentialKeys: ['SAFE_KEY'] },
+    );
+    gateway.liveProfiles.push(
+      liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
+      // The registry row records SAFE_KEY; the live instance injects a
+      // second, colliding key the row does not name.
+      liveProfile('two-key-profile', ['SAFE_KEY', 'ANTHROPIC_AUTH_TOKEN']),
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'two-key',
+        displayName: 'Two key provider',
+        harness: null,
+        hosts: ['two.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['two-key'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      // The recorded SAFE_KEY passes; the live instance's second key is the
+      // refusal, naming the candidate and that variable.
+      expect(res.json().error.message).toBe(
+        'the shared provider two-key sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 r1 a failed live env-var read answers 502 shared_provider_env_check_unavailable and writes nothing', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway({ failListProviders: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'safe-provider',
+        displayName: 'Safe provider',
+        harness: null,
+        hosts: ['safe.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['safe-provider'] },
+      });
+      expect(res.statusCode).toBe(502);
+      expectErrorBody(res.json(), 'shared_provider_env_check_unavailable');
+      expect(res.json().error.message).toBe(
+        "the platform provider's environment variables could not be read; retry",
+      );
+      // Fail closed: nothing attached, no config bump.
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#342 r2 an unresolved or drifted live profile never drops the recorded key (the check is a union)', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push(
+      {
+        name: 'm8-ccbox-claude-maas',
+        type: 'ccbox-platform-profile',
+        credentialKeys: ['ANTHROPIC_AUTH_TOKEN'],
+      },
+      { name: 'drifted', type: 'drifted-profile', credentialKeys: ['SAFE_KEY'] },
+    );
+    gateway.liveProfiles.push(
+      liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
+      // The instance's profile was edited and no longer lists the key the
+      // registry row recorded; the old instance may still inject it, so the
+      // recorded key stays in the checked set.
+      liveProfile('drifted-profile', ['SAFE_KEY']),
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'drifted',
+        displayName: 'Drifted provider',
+        harness: null,
+        hosts: ['drift.example.com'],
+        envVar: 'ANTHROPIC_AUTH_TOKEN',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['drifted'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider drifted sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r4 — the STORED credential key names are authoritative: the live
+  // instance keeps a key its current profile no longer declares, and the
+  // attach guard must still refuse a collision on it (the stored keys come
+  // from `listProviders`, values redacted by the gateway).
+  it('#342 r4 refuses a collision on a stored key the current profile no longer declares', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway();
+    gateway.providers.push(
+      {
+        name: 'm8-ccbox-claude-maas',
+        type: 'ccbox-platform-profile',
+        credentialKeys: ['ANTHROPIC_AUTH_TOKEN'],
+      },
+      // The instance still stores ANTHROPIC_AUTH_TOKEN; the current profile
+      // declares only SAFE_KEY (a drift the profile read alone would miss).
+      {
+        name: 'stored-drift',
+        type: 'stored-drift-profile',
+        credentialKeys: ['SAFE_KEY', 'ANTHROPIC_AUTH_TOKEN'],
+      },
+    );
+    gateway.liveProfiles.push(
+      liveProfile('ccbox-platform-profile', ['ANTHROPIC_AUTH_TOKEN']),
+      liveProfile('stored-drift-profile', ['SAFE_KEY']),
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'stored-drift',
+        displayName: 'Stored drift provider',
+        harness: null,
+        hosts: ['stored.example.com'],
+        envVar: 'SAFE_KEY',
+        createdBy: 'admin-sub',
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['stored-drift'] },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'shared_provider_env_var_conflict');
+      expect(res.json().error.message).toBe(
+        'the shared provider stored-drift sets ANTHROPIC_AUTH_TOKEN, which the platform provider m8-ccbox-claude-maas already supplies; choose a different environment variable name',
+      );
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r2 — a pure detach has no candidate to check: it performs no live
+  // env read at all, so a gateway outage cannot turn the empty replace into
+  // a 502. The normal replace path (bump) still runs.
+  it('#342 r2 an empty replace performs no live env read and succeeds during a gateway outage', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    const gateway = createFakeCredentialGateway({ failListProviders: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway,
+          credentialMaxPerAgent: 20,
+        },
+      },
+    });
+    try {
+      await registry.insertSharedProvider({
+        providerName: 'attached-before',
+        displayName: 'Attached before',
+        harness: null,
+        hosts: ['attached.example.com'],
+        envVar: 'OPENCODE_API_KEY',
+        createdBy: 'admin-sub',
+      });
+      registry.agentSharedProviders.set(agentA.id, ['attached-before']);
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: [] },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().attached).toEqual([]);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual([]);
+      // No gateway read at all — not even for the configured platform
+      // provider.
+      expect(
+        gateway.calls.filter(
+          (call) => call.op === 'listProviders' || call.op === 'listPlatformProfiles',
+        ),
+      ).toEqual([]);
+      // The normal replace path still bumped the config version.
+      const config = await withSession(
+        app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${agentA.id}/config` });
+      expect(config.json().restartRequired).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #342 r1 — the per-agent lock: two replace-sets cannot interleave their
+  // DELETE-then-INSERT transactions. A lock held by another operation makes
+  // this PUT answer 409 agent_busy with nothing written (the config-PUT
+  // contention pattern).
+  it('#342 r1 a held per-agent lock answers 409 agent_busy with nothing written', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['any.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    const gate = deferred();
+    const runtime = createFakeAgentRuntime({ statusOf: 'running' });
+    const realApply = runtime.applyNetworkPolicy.bind(runtime);
+    runtime.applyNetworkPolicy = async (agent, rules) => {
+      await realApply(agent, rules);
+      await gate.promise;
+    };
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: registry,
+        lockWaitMs: 200,
+      },
+    });
+    let putPromise!: Promise<LightMyRequestResponse>;
+    try {
+      putPromise = withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      await vi.waitFor(() => {
+        expect(runtime.calls.some((c) => c.op === 'applyNetworkPolicy')).toBe(true);
+      });
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: url(agentA.id),
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(res.statusCode).toBe(409);
+      expectErrorBody(res.json(), 'agent_busy');
+      // The queued fn was cancelled on timeout: no replace ran.
+      expect(registry.agentSharedProviders.has(agentA.id)).toBe(false);
+    } finally {
+      gate.resolve();
+      await putPromise.catch(() => undefined);
       await app.close();
     }
   });
@@ -8098,14 +8903,25 @@ describe('#92 per-agent shared providers', () => {
       expectErrorBody(over.json(), 'shared_provider_rule_budget_exceeded');
       // The stored set is unchanged (the guard runs before the write).
       expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
-      // A fitting set is still accepted after the refusal.
+      // A fitting set is still accepted after the refusal. `ccbox-only`
+      // supplies ANTHROPIC_AUTH_TOKEN, which the ccbox platform provider
+      // already supplies — #342 refuses that attachment, so this case uses
+      // a provider whose variable does not collide on ccbox.
+      await registry.insertSharedProvider({
+        providerName: 'budget-fit',
+        displayName: 'Budget fit',
+        harness: null,
+        hosts: ['fit.example.com'],
+        envVar: 'OPENAI_API_KEY',
+        createdBy: 'admin-sub',
+      });
       const fit = await owner({
         method: 'PUT',
         url: url(agentA.id),
-        payload: { providerNames: ['ccbox-only'] },
+        payload: { providerNames: ['budget-fit'] },
       });
       expect(fit.statusCode).toBe(200);
-      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['ccbox-only']);
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['budget-fit']);
     } finally {
       await app.close();
     }
@@ -8350,6 +9166,30 @@ describe('#180 start/recreate PVC self-heal', () => {
   /** The seeded agent A's own claim name (agentVolumeName shape). */
   const AGENT_CLAIM = 'agent-a0000000-0000-4000-8000-000000000001';
 
+  /** #366 — a recorded offering release with its own volume size. */
+  function offeringFixture(volumeSize = '7Gi'): AgentOfferingRelease {
+    return {
+      id: 'example-offering',
+      version: '1.0.0',
+      source: { source: 'unverified', sha256: 'a'.repeat(64) },
+      image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      skillRevisions: [],
+      runtime: {
+        cpu: '1',
+        memory: '2Gi',
+        volumeSize,
+        interface: { primary: 'terminal', supported: ['terminal'] },
+      },
+      policyBaseline: {
+        version: 1,
+        filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+        landlock: { compatibility: 'hard_requirement' },
+        networkPolicies: {},
+      },
+    };
+  }
+
   async function setup(opts?: {
     missingAgentPvc?: boolean;
     failGetPvc?: boolean;
@@ -8410,11 +9250,116 @@ describe('#180 start/recreate PVC self-heal', () => {
         method: 'POST',
         url: `/api/agents/${agentA.id}/start`,
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(volumes.provisionCalls).toEqual([
         { agentId: agentA.id, volumeName: AGENT_CLAIM, size: '20Gi' },
       ]);
-      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+      expect(runtime.calls.some((c) => c.op === 'requestStart' && c.agentId === agentA.id)).toBe(
+        true,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #366 — the recorded release pins the volume size; the catalog row is the
+  // fallback for an agent created the old way only.
+  it('happy: an offering agent heals with the RECORDED volume size, not the catalog row', async () => {
+    const { app, store, volumes, runtime } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: '20Gi',
+    });
+    const id = 'c0000000-0000-4000-8000-000000000003';
+    const agent = await store.createAgent({
+      id,
+      name: 'offering-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${id}`,
+      sharedVolumeName: null,
+      offering: offeringFixture('7Gi'),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/start`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(volumes.provisionCalls).toEqual([
+        { agentId: agent.id, volumeName: `agent-${id}`, size: '7Gi' },
+      ]);
+      expect(runtime.calls.some((c) => c.op === 'requestStart' && c.agentId === agent.id)).toBe(
+        true,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #366 — an offering agent NEVER falls back to the catalog volume size: a
+  // missing or invalid recorded runtime is the typed sanitized refusal before
+  // any PVC call (create/recreate would refuse it later at composition too).
+  it('an offering agent with a missing/invalid recorded size is refused before provisioning', async () => {
+    const { app, store, volumes, runtime } = await setup({
+      missingAgentPvc: true,
+      harnessVolumeSize: '20Gi',
+    });
+    const corruptions: Array<{ id: string; runtime: unknown }> = [
+      {
+        id: 'd0000000-0000-4000-8000-000000000004',
+        runtime: {
+          cpu: '1',
+          memory: '2Gi',
+          interface: { primary: 'terminal', supported: ['terminal'] },
+        },
+      },
+      {
+        id: 'e0000000-0000-4000-8000-000000000005',
+        runtime: {
+          cpu: '1',
+          memory: '2Gi',
+          volumeSize: '7GB',
+          interface: { primary: 'terminal', supported: ['terminal'] },
+        },
+      },
+      // A whole-column JSON null (jsonb 'null', not SQL NULL): the store read
+      // passes it through and the route refuses it typed, never a 500.
+      { id: 'f0000000-0000-4000-8000-000000000006', runtime: null },
+    ];
+    try {
+      for (const corruption of corruptions) {
+        const offering = offeringFixture();
+        offering.runtime = corruption.runtime as unknown as AgentOfferingRelease['runtime'];
+        const agent = await store.createAgent({
+          id: corruption.id,
+          name: `offering-${corruption.id.slice(-1)}`,
+          description: '',
+          ownerSub: OWNER.sub,
+          harness: 'ccbox',
+          storageMode: 'private',
+          volumeName: `agent-${corruption.id}`,
+          sharedVolumeName: null,
+          offering,
+        });
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'POST',
+          url: `/api/agents/${agent.id}/start`,
+        });
+        expect(res.statusCode).toBe(502);
+        expectErrorBody(res.json(), 'agent_runtime_failed');
+      }
+      // No catalog fallback, no PVC call, no runtime start.
+      expect(volumes.calls).toEqual([]);
+      expect(volumes.provisionCalls).toEqual([]);
+      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
     } finally {
       await app.close();
     }
@@ -8430,10 +9375,10 @@ describe('#180 start/recreate PVC self-heal', () => {
         method: 'POST',
         url: `/api/agents/${agentA.id}/start`,
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(volumes.calls).toEqual([]);
       expect(volumes.provisionCalls).toEqual([]);
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(true);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(true);
     } finally {
       await app.close();
     }
@@ -8451,12 +9396,12 @@ describe('#180 start/recreate PVC self-heal', () => {
         method: 'POST',
         url: `/api/agents/${agentA.id}/start`,
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       // Only the agent's OWN claim was provisioned — `team-data` (the
       // shared claim, absent from the fake's map) is never named.
       expect(volumes.provisionCalls).toEqual([{ agentId: agentA.id, volumeName: AGENT_CLAIM }]);
       expect(JSON.stringify(volumes.provisionCalls)).not.toContain('team-data');
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(true);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(true);
     } finally {
       await app.close();
     }
@@ -8475,7 +9420,7 @@ describe('#180 start/recreate PVC self-heal', () => {
       expect(res.statusCode).toBe(500);
       expectErrorBody(res.json(), 'internal');
       expect(volumes.calls).toEqual([]);
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
     } finally {
       await app.close();
     }
@@ -8500,7 +9445,7 @@ describe('#180 start/recreate PVC self-heal', () => {
       // failed re-provision rolls back NOTHING.
       expect((await store.listAllAgents()).some((a) => a.id === agentA.id)).toBe(true);
       expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
-      expect(runtime.calls.some((c) => c.op === 'start')).toBe(false);
+      expect(runtime.calls.some((c) => c.op === 'requestStart')).toBe(false);
     } finally {
       await app.close();
     }
@@ -8530,7 +9475,7 @@ describe('#180 start/recreate PVC self-heal', () => {
     }
   });
 
-  it('edge: a 409 create_failed is treated as healed-by-racer -> 202', async () => {
+  it('edge: a 409 create_failed is treated as healed-by-racer -> 200', async () => {
     const { app, volumes, runtime, agentA } = await setup({
       missingAgentPvc: true,
       failProvision: true,
@@ -8545,9 +9490,11 @@ describe('#180 start/recreate PVC self-heal', () => {
         method: 'POST',
         url: `/api/agents/${agentA.id}/start`,
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(volumes.calls.map((c) => c.op)).toEqual(['provision']);
-      expect(runtime.calls.some((c) => c.op === 'start' && c.agentId === agentA.id)).toBe(true);
+      expect(runtime.calls.some((c) => c.op === 'requestStart' && c.agentId === agentA.id)).toBe(
+        true,
+      );
     } finally {
       await app.close();
     }
@@ -8566,7 +9513,7 @@ describe('#180 start/recreate PVC self-heal', () => {
         method: 'POST',
         url: `/api/agents/${agentA.id}/start`,
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(volumes.provisionCalls).toEqual([{ agentId: agentA.id, volumeName: AGENT_CLAIM }]);
     } finally {
       await app.close();
@@ -8586,11 +9533,11 @@ describe('#180 start/recreate PVC self-heal', () => {
         method: 'POST',
         url: `/api/agents/${agentA.id}/recreate`,
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       expect(volumes.provisionCalls).toEqual([
         { agentId: agentA.id, volumeName: AGENT_CLAIM, size: '20Gi' },
       ]);
-      expect(runtime.calls.some((c) => c.op === 'recreate')).toBe(true);
+      expect(runtime.calls.some((c) => c.op === 'requestRecreate')).toBe(true);
     } finally {
       await app.close();
     }
@@ -8612,7 +9559,7 @@ describe('#180 start/recreate PVC self-heal', () => {
       sharedVolumeName: null,
     });
     const runtime = createFakeAgentRuntime({
-      statusMap: agentStatusMap([{ agent: running, phase: 'ready' }]),
+      lifecycleStates: agentLifecycleStates([{ agent: running, status: 'running' }]),
     });
     const volumes = createFakeAgentVolumes({ missingAgentPvc: true });
     const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
@@ -8731,13 +9678,13 @@ describe('#194 audit lines', () => {
       ).toBe(200);
       expect(
         (await owner({ method: 'POST', url: `/api/agents/${agentA.id}/start` })).statusCode,
-      ).toBe(202);
+      ).toBe(200);
       expect(
         (await owner({ method: 'POST', url: `/api/agents/${agentA.id}/stop` })).statusCode,
-      ).toBe(202);
+      ).toBe(200);
       expect(
         (await owner({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` })).statusCode,
-      ).toBe(202);
+      ).toBe(200);
 
       const pvcName = `agent-${randomUUID()}`;
       await store.recordKeptVolume({
@@ -8803,10 +9750,12 @@ describe('#194 audit lines', () => {
         agentId: agentA.id,
         status: 'stopping',
       });
+      // #372 — the recreate line carries the committed generation.
       expect(audit[7]).toMatchObject({
         audit: true,
         event: 'agent.recreate',
         agentId: agentA.id,
+        generation: agentA.generation + 1,
         status: 'starting',
       });
       expect(audit[7]).not.toHaveProperty('outcome');
@@ -8952,62 +9901,25 @@ describe('#194 audit lines', () => {
     }
   });
 
-  it('a recreate create failure after the bump emits one agent.recreate line with the committed generation', async () => {
+  // #275 — a committed config PUT whose final read (the response body's
+  // source) fails still emits its one success-shaped line, with the
+  // committed count already in hand, and answers today's 500.
+  it('a config PUT whose final read fails after the commit emits one agent.config line and keeps the 500', async () => {
     const { stream, lines } = capture();
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime();
-    // The route's commit signal: generation 7 committed, then the create leg
-    // failed. The real runtime invokes the callback between the bump and
-    // `createSandbox` (covered by agent-runtime.test.ts).
-    runtime.recreate = async (_agent, onCommitted) => {
-      onCommitted?.(7);
-      throw new AgentRuntimeError('agent_runtime_failed');
-    };
-    const app = await createApp({
-      auth: await testAuthDeps(),
-      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
-      logger: buildLoggerOptions('info', stream),
-    });
-    try {
-      const res = await withSession(
-        app,
-        OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(502);
-      expectErrorBody(res.json(), 'agent_runtime_failed');
-      const audit = lines();
-      expect(audit).toHaveLength(1);
-      expect(audit[0]).toMatchObject({
-        audit: true,
-        event: 'agent.recreate',
-        agentId: agentA.id,
-        generation: 7,
-        outcome: 'create-failed',
-        actor: OWNER.sub,
-        actorName: OWNER.username,
-      });
-      // The success-only `status` field never rides the failure line.
-      expect(audit[0]).not.toHaveProperty('status');
-    } finally {
-      await app.close();
-    }
-  });
-
-  it.each([
-    ['agent_runtime_timeout', 504],
-    ['agent_busy', 409],
-  ] as const)('a recreate %s before the bump emits no audit line', async (code, status) => {
-    const { stream, lines } = capture();
-    const store = createMemoryAgentStore();
-    const { agentA } = await seedAgentFixture(store);
+    const realGetConfig = store.getConfig.bind(store);
+    // Call 1 is the pre-write `before` read; call 2 is the response read.
+    vi.spyOn(store, 'getConfig')
+      .mockImplementationOnce((id) => realGetConfig(id))
+      .mockRejectedValueOnce(new Error('db down'));
     const app = await createApp({
       auth: await testAuthDeps(),
       agents: {
         store,
         volumes: createFakeAgentVolumes(),
         limits: NO_AGENT_LIMIT,
-        runtime: createFakeAgentRuntime({ failRecreate: code }),
+        runtime: createFakeAgentRuntime(),
       },
       logger: buildLoggerOptions('info', stream),
     });
@@ -9015,40 +9927,263 @@ describe('#194 audit lines', () => {
       const res = await withSession(
         app,
         OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(status);
-      expectErrorBody(res.json(), code);
-      expect(lines()).toEqual([]);
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com', 'api.example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The write committed: the row carries the request's hosts.
+      expect((await realGetConfig(agentA.id)).allowedHosts).toEqual([
+        'api.example.com',
+        'example.com',
+      ]);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.config',
+        agentId: agentA.id,
+        allowedHosts: 2,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      // The success shape, not the committed-then-502 shape.
+      expect(audit[0]).not.toHaveProperty('outcome');
     } finally {
       await app.close();
     }
   });
 
-  it('a recreate AgentNotFoundError emits no audit line', async () => {
+  // #275 review r1 — the running (applied) branch's re-read and conditional
+  // stamp run after the commit too: a failed stamp emits the same single
+  // success-shaped line with the committed count and keeps today's 500.
+  it('a config PUT whose applied-branch stamp fails after the commit emits one agent.config line and keeps the 500', async () => {
     const { stream, lines } = capture();
     const store = createMemoryAgentStore();
     const { agentA } = await seedAgentFixture(store);
-    const runtime = createFakeAgentRuntime();
-    runtime.recreate = async () => {
-      throw new AgentNotFoundError();
-    };
+    // The applied baseline: config_version 1, applied 1, restartRequired
+    // false, so the route's successful live apply reaches the stamp.
+    await store.replaceConfig(agentA.id, { allowedHosts: ['old.example.com'], env: {} });
+    await store.markConfigApplied(agentA.id, agentA.generation, 1);
+    vi.spyOn(store, 'markConfigApplied').mockRejectedValueOnce(new Error('db down'));
     const app = await createApp({
       auth: await testAuthDeps(),
-      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime({ statusOf: 'running' }),
+      },
       logger: buildLoggerOptions('info', stream),
     });
     try {
       const res = await withSession(
         app,
         OWNER,
-      )({ method: 'POST', url: `/api/agents/${agentA.id}/recreate` });
-      expect(res.statusCode).toBe(404);
-      expectErrorBody(res.json(), 'agent_not_found');
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com', 'api.example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The write committed before the stamp failed.
+      expect((await store.getConfig(agentA.id)).allowedHosts).toEqual([
+        'api.example.com',
+        'example.com',
+      ]);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.config',
+        agentId: agentA.id,
+        allowedHosts: 2,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      expect(audit[0]).not.toHaveProperty('outcome');
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #275 review r1 — the guard starts after the commit: a throw from the
+  // committing write itself is not an audit event.
+  it('a config PUT whose replace fails before the commit emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    vi.spyOn(store, 'replaceConfig').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/config`,
+        payload: { allowedHosts: ['example.com'], env: {} },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // Nothing committed.
+      expect((await store.getConfig(agentA.id)).allowedHosts).toEqual([]);
       expect(lines()).toEqual([]);
     } finally {
       await app.close();
     }
   });
+
+  // #275 — the shared-providers line follows the committed replace and
+  // precedes the `config_version` bump, so a failed bump cannot pre-empt it;
+  // the answer is today's 500.
+  it('a shared-providers PUT whose bump fails after the commit emits one agent.shared-providers line and keeps the 500', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['ocbox.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    vi.spyOn(store, 'bumpConfigVersion').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/shared-providers`,
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // The replace committed before the bump failed.
+      expect(registry.agentSharedProviders.get(agentA.id)).toEqual(['any-harness']);
+      const audit = lines();
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.shared-providers',
+        agentId: agentA.id,
+        count: 1,
+        actor: OWNER.sub,
+        actorName: OWNER.username,
+      });
+      // Invariant 3: the count only — never the names or the request body.
+      expect(audit[0]).not.toHaveProperty('providerNames');
+      expect(audit[0]).not.toHaveProperty('body');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a shared-providers PUT whose replace fails before the commit emits no audit line', async () => {
+    const { stream, lines } = capture();
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'any-harness',
+      displayName: 'Any provider',
+      harness: null,
+      hosts: ['ocbox.example.com'],
+      envVar: 'OPENCODE_API_KEY',
+      createdBy: 'admin-sub',
+    });
+    vi.spyOn(registry, 'replaceAgentSharedProviders').mockRejectedValueOnce(new Error('db down'));
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        sharedRegistry: registry,
+      },
+      logger: buildLoggerOptions('info', stream),
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/shared-providers`,
+        payload: { providerNames: ['any-harness'] },
+      });
+      expect(res.statusCode).toBe(500);
+      expectErrorBody(res.json(), 'internal');
+      // Nothing committed.
+      expect(registry.agentSharedProviders.get(agentA.id)).toBeUndefined();
+      expect(lines()).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // #372 — the audit line is the COMMITTED INTENT; the reconciler's retries
+  // never audit. A vanished row (undefined intent) emits nothing.
+  it.each([
+    ['start', 'requestStartUndefined'],
+    ['stop', 'requestStopUndefined'],
+    ['recreate', 'requestRecreateUndefined'],
+  ] as const)(
+    'a %s whose intent write finds no row emits no audit line',
+    async (segment, option) => {
+      const { stream, lines } = capture();
+      const store = createMemoryAgentStore();
+      const { agentA } = await seedAgentFixture(store);
+      const app = await createApp({
+        auth: await testAuthDeps(),
+        agents: {
+          store,
+          volumes: createFakeAgentVolumes(),
+          limits: NO_AGENT_LIMIT,
+          runtime: createFakeAgentRuntime({ [option]: true }),
+        },
+        logger: buildLoggerOptions('info', stream),
+      });
+      try {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({ method: 'POST', url: `/api/agents/${agentA.id}/${segment}` });
+        expect(res.statusCode).toBe(404);
+        expectErrorBody(res.json(), 'agent_not_found');
+        expect(lines()).toEqual([]);
+      } finally {
+        await app.close();
+      }
+    },
+  );
 });
 
 describe('#113 appPath is server-owned', () => {
@@ -9120,7 +10255,331 @@ describe('#113 appPath is server-owned', () => {
       url,
       payload: action === 'PATCH' ? { description: 'renamed' } : {},
     });
-    expect([200, 202]).toContain(res.statusCode);
+    expect(res.statusCode).toBe(200);
     expect(res.json()).not.toHaveProperty('appPath');
+  });
+});
+
+// #374 — the idle-stop projection extras and the owner keep-running switch.
+describe('idle stop (#374)', () => {
+  async function setupWithQuotas(opts?: {
+    logStream?: Writable;
+    maxKeepRunningMinutes?: number;
+  }): Promise<{
+    app: FastifyInstance;
+    store: MemoryAgentStore;
+    runtime: ReturnType<typeof createFakeAgentRuntime>;
+    quotas: MemoryQuotasStore;
+    agentA: Agent;
+  }> {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime();
+    const quotas = createMemoryQuotasStore(
+      opts?.maxKeepRunningMinutes === undefined
+        ? undefined
+        : { maxKeepRunningMinutes: opts.maxKeepRunningMinutes },
+    );
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas,
+      },
+      logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
+    });
+    return { app, store, runtime, quotas, agentA };
+  }
+
+  it('the owner turns the switch on, off, and the admin cap clamps the value', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas({ maxKeepRunningMinutes: 120 });
+    try {
+      const on = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 60 },
+      });
+      expect(on.statusCode).toBe(200);
+      expect(on.json()).toEqual({
+        keepRunningUntil: '2026-01-01T01:00:00.000Z',
+        maxKeepRunningMinutes: 120,
+      });
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning')).toEqual([
+        { op: 'requestKeepRunning', agentId: agentA.id, minutes: 60 },
+      ]);
+
+      // Over the cap: stored value is the cap, not the request.
+      const clamped = await withSession(
+        app,
+        ADMIN,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 10_000 },
+      });
+      expect(clamped.statusCode).toBe(200);
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning').at(-1)?.minutes).toBe(120);
+
+      // 0 turns it off (null expiry).
+      const off = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 0 },
+      });
+      expect(off.statusCode).toBe(200);
+      expect(off.json()).toEqual({ keepRunningUntil: null, maxKeepRunningMinutes: 120 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the keep-running switch carries the lifecycle 10/60 s rate limit (fix r1)', async () => {
+    const { app, agentA } = await setupWithQuotas();
+    try {
+      const put = () =>
+        withSession(
+          app,
+          OWNER,
+        )({
+          method: 'PUT',
+          url: `/api/agents/${agentA.id}/keep-running`,
+          payload: { minutes: 0 },
+        });
+      for (let i = 0; i < 10; i++) {
+        expect((await put()).statusCode, `request ${i}`).toBe(200);
+      }
+      const over = await put();
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+      expect(over.headers['retry-after']).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a shared user gets 403 agent_owner_required and a stranger 404', async () => {
+    const { app, agentA } = await setupWithQuotas();
+    try {
+      const shared = await withSession(
+        app,
+        SHARED_USER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 30 },
+      });
+      expect(shared.statusCode).toBe(403);
+      expectErrorBody(shared.json(), 'agent_owner_required');
+      const stranger = await withSession(
+        app,
+        STRANGER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 30 },
+      });
+      expect(stranger.statusCode).toBe(404);
+      expectErrorBody(stranger.json(), 'agent_not_found');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses a bad body (400) before writing', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas();
+    try {
+      for (const [payload, code] of [
+        [{ minutes: 'soon' }, 'invalid_minutes'],
+        [{ minutes: -1 }, 'invalid_minutes'],
+        [{ minutes: 10, extra: true }, 'invalid_body'],
+        [{}, 'invalid_minutes'],
+      ] as const) {
+        const res = await withSession(
+          app,
+          OWNER,
+        )({
+          method: 'PUT',
+          url: `/api/agents/${agentA.id}/keep-running`,
+          payload,
+        });
+        expect(res.statusCode).toBe(400);
+        expectErrorBody(res.json(), code);
+      }
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning')).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a 0 admin cap forbids the switch (403) and audits nothing', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas({ maxKeepRunningMinutes: 0 });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 30 },
+      });
+      expect(res.statusCode).toBe(403);
+      expectErrorBody(res.json(), 'keep_running_forbidden');
+      expect(runtime.calls.filter((c) => c.op === 'requestKeepRunning')).toEqual([]);
+      // 0 (off) is still accepted at a 0 cap: only turning it ON is forbidden.
+      const off = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 0 },
+      });
+      expect(off.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('audits one agent.keep-running line with the effective minutes', async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const { app, agentA } = await setupWithQuotas({
+      logStream: stream,
+      maxKeepRunningMinutes: 120,
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${agentA.id}/keep-running`,
+        payload: { minutes: 10_000 },
+      });
+      expect(res.statusCode).toBe(200);
+      const lines = chunks
+        .join('')
+        .split('\n')
+        .filter((l) => l.trim().length > 0)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const audit = lines.filter((line) => line.msg === 'audit');
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        audit: true,
+        event: 'agent.keep-running',
+        agentId: agentA.id,
+        minutes: 120,
+        enabled: true,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('list and get carry the idle-stop extras; idleStopAt is null while stopped', async () => {
+    const { app, runtime, agentA } = await setupWithQuotas();
+    try {
+      const deadline = '2026-01-01T00:30:00.000Z';
+      const until = '2026-01-01T02:00:00.000Z';
+      const running = {
+        ...lifecycleStateFor(agentA, 'running'),
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      };
+      runtime.setLifecycleStates(new Map([[agentA.id, running]]));
+
+      const list = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+      expect(list.statusCode).toBe(200);
+      const listed = must(
+        (list.json() as { agents: Array<Record<string, unknown>> }).agents.find(
+          (a) => a.id === agentA.id,
+        ),
+        'agentA is listed',
+      );
+      expect(listed).toMatchObject({
+        stopReason: null,
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      });
+
+      const detail = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json()).toMatchObject({
+        stopReason: null,
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      });
+
+      // A stale deadline on a stopped row never rides the wire; the idle
+      // reason does.
+      const stopped = {
+        ...lifecycleStateFor(agentA, 'off'),
+        stopReason: 'idle' as const,
+        idleStopAt: deadline,
+        keepRunningUntil: until,
+      };
+      runtime.setLifecycleStates(new Map([[agentA.id, stopped]]));
+      const slept = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(slept.json()).toMatchObject({
+        status: 'off',
+        stopReason: 'idle',
+        idleStopAt: null,
+        keepRunningUntil: until,
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a degraded list read keeps its 200, the status error and no extras', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const runtime = createFakeAgentRuntime({ lifecycleStatesThrows: true });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(app, OWNER)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const listed = must(
+        (res.json() as { agents: Array<Record<string, unknown>> }).agents.find(
+          (a) => a.id === agentA.id,
+        ),
+        'agentA is listed',
+      );
+      expect(listed.status).toBe('error');
+      expect(listed).not.toHaveProperty('stopReason');
+      expect(listed).not.toHaveProperty('idleStopAt');
+      expect(listed).not.toHaveProperty('keepRunningUntil');
+    } finally {
+      await app.close();
+    }
   });
 });

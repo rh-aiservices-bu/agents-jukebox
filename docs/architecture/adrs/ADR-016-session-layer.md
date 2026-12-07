@@ -174,3 +174,39 @@ in `docs/project/plans/phase-5.md` § Decisions.
 - **Protocol downgrade.** The hello version check refuses an old host by
   name; there is no negotiated downgrade, and the console must keep a minimum
   version per release.
+
+## Amendment (2026-12-06, #373 — supervised start)
+
+§7's image-entrypoint start remains unimplemented (audit 2026-12-06: the
+ocbox image has no CMD/entrypoint for the host). The console's fixed literal
+is the only start path and is owned by the reconciler (ADR-018): the
+create/recreate step records the sandbox's composition in the durable
+`agent_runtime.chat_composed` marker (`true` = chat env composed, `false` =
+terminal-only or unknown) beside the resettable supervision phase
+(`channel_state`), and supervision decides from that record, never from the
+live catalog row — a catalog edit applies to the next create/recreate. The
+step brackets its gateway create with a fail-closed pre-create marker and
+the accepted record (written in the same statement as that create's runtime
+status), so a replacement whose record did not commit can only under-claim
+chat and is never exec'd. Only a create ACCEPTED for the sandbox the name
+now resolves to records a composition: a replayed success naming a
+different sandbox id, or a fresh-id retry that collides with a sandbox this
+operation did not create, leaves the fail-closed marker
+(non-chat/unsupervised) for the next create/recreate to recompute. The
+lifecycle intents reset the phase only, never the composition, so a Start
+on an existing chat sandbox keeps supervision armed. Every absence on a
+composed sandbox — a fresh create/recreate, an
+intent reset or a dropped channel — first spends a 20 s grace, then one
+idempotent `has-session || new-session` exec runs; a connected channel is
+proof and executes nothing, and the pre-exec check is re-sampled after the
+lease renewal so a hello landing during that await suppresses the exec and
+the same check compares the intent marker and phase, so a same-state Start
+that commits during that renewal is requeued for its fresh grace instead of
+exec'ing. A row without a recorded chat composition (a restore, a refused
+create, or a seeded legacy row whose catalog declaration is missing,
+disabled or terminal-only) is never exec'd — fail-closed. A seeded legacy
+row's composition is derived once from the catalog declaration at upgrade
+time; later edits apply only to the next create/recreate. The shared
+8-attempt budget names `session_channel_unavailable` at its bound; there is
+no readiness poll inside the step (the loop's observation is the readiness
+signal), and the create/start/recreate paths never exec the host.

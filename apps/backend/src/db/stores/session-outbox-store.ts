@@ -18,6 +18,13 @@ export interface OutboxRow {
   /** The whole command body; `kind` above mirrors `payload.kind`. */
   payload: SessionCommand;
   createdBy: string;
+  /** #375 — the per-session acceptance order (migration `030`): the accepting
+   *  event's `seq` when the command rides one, otherwise the next number of
+   *  the session's counter. Both are assigned under the session row lock
+   *  inside the accepting transaction, so it orders by the accepting commit
+   *  (the `202` follows it), not by the transaction start `createdAt`. */
+  acceptSeq: number;
+  /** The transaction start; kept for display/tests, never the drain order. */
   createdAt: string;
   deliveredAt: string | null;
 }
@@ -39,12 +46,13 @@ interface OutboxDbRow {
   kind: SessionCommandKind;
   payload: SessionCommand;
   created_by: string;
+  accept_seq: string;
   created_at: Date;
   delivered_at: Date | null;
 }
 
 const OUTBOX_COLUMNS =
-  'id, agent_id, session_id, kind, payload, created_by, created_at, delivered_at';
+  'id, agent_id, session_id, kind, payload, created_by, accept_seq, created_at, delivered_at';
 
 function toOutbox(row: OutboxDbRow): OutboxRow {
   return {
@@ -54,15 +62,41 @@ function toOutbox(row: OutboxDbRow): OutboxRow {
     kind: row.kind,
     payload: row.payload,
     createdBy: row.created_by,
+    // `bigint` arrives as a string from `pg`; one agent would need 2^53
+    // acceptances before this conversion could lose an ordering step.
+    acceptSeq: Number(row.accept_seq),
     createdAt: row.created_at.toISOString(),
     deliveredAt: row.delivered_at === null ? null : row.delivered_at.toISOString(),
   };
 }
 
-export async function enqueueOutbox(db: Queryable, input: EnqueueOutboxInput): Promise<OutboxRow> {
+/** #375 — one statement: bump the session's acceptance counter and insert
+ *  the row with it. The counter is a column on the session row the accepting
+ *  transaction already holds (`appendSessionEventTo`'s `UPDATE sessions`, the
+ *  cancel path's `SELECT … FOR UPDATE`, the create path's `INSERT`), so the
+ *  write adds no second lock and cannot invert lock order against another
+ *  transaction. `eventSeq` is the `seq` the same transaction's event got under
+ *  that lock; an event-backed command takes it, and a command without an
+ *  event takes the next number. A later acceptance therefore cannot take its
+ *  number before an earlier one ends: the sequence is the per-session commit
+ *  order (the `202` is answered only after that commit) and a committed row's
+ *  number is a complete prefix (see `030`). Callers pass the accepting
+ *  transaction's client, never the pool. */
+export async function enqueueOutbox(
+  db: Queryable,
+  input: EnqueueOutboxInput,
+  eventSeq?: number,
+): Promise<OutboxRow> {
   const result = await db.query<OutboxDbRow>(
-    `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `WITH accepted AS (
+       UPDATE sessions
+          SET outbox_seq = GREATEST(outbox_seq + 1, $7::bigint)
+        WHERE id = $3 AND agent_id = $2
+        RETURNING outbox_seq
+     )
+     INSERT INTO session_outbox
+       (id, agent_id, session_id, kind, payload, created_by, accept_seq)
+     SELECT $1, $2, $3, $4, $5, $6, accepted.outbox_seq FROM accepted
      RETURNING ${OUTBOX_COLUMNS}`,
     [
       input.id ?? randomUUID(),
@@ -71,6 +105,7 @@ export async function enqueueOutbox(db: Queryable, input: EnqueueOutboxInput): P
       input.kind,
       JSON.stringify(input.payload),
       input.createdBy,
+      eventSeq ?? null,
     ],
   );
   const row = result.rows[0];
@@ -131,18 +166,45 @@ export async function enqueueOutboxForActiveSession(
   }
 }
 
-/** Oldest first; the channel replays this list after every `hello`. */
+/** #375 — the sessions with at least one undelivered command. Acceptance
+ *  order is per session, so the channel walks each session's keyset
+ *  separately. Session ids are uuids, hence a deterministic (if arbitrary)
+ *  cross-session order. */
+export async function listUndeliveredOutboxSessions(
+  db: Queryable,
+  agentId: string,
+): Promise<string[]> {
+  const result = await db.query<{ session_id: string }>(
+    `SELECT DISTINCT session_id
+       FROM session_outbox
+      WHERE agent_id = $1 AND delivered_at IS NULL
+      ORDER BY session_id`,
+    [agentId],
+  );
+  return result.rows.map((row) => row.session_id);
+}
+
+/** Acceptance order within one session (#375); the channel replays this list
+ *  after every `hello`, one page at a time. `after` is the previous page's
+ *  last row's `acceptSeq` — a monotone number unique within the session, so
+ *  the boundary is exact and a row that commits later can never sort behind
+ *  the cursor (the session row lock serialises acceptance with commit,
+ *  migration `030`). */
 export async function listUndeliveredOutbox(
   db: Queryable,
   agentId: string,
+  sessionId: string,
   limit: number,
+  after?: number,
 ): Promise<OutboxRow[]> {
   const result = await db.query<OutboxDbRow>(
-    `SELECT ${OUTBOX_COLUMNS} FROM session_outbox
-      WHERE agent_id = $1 AND delivered_at IS NULL
-      ORDER BY created_at, id
-      LIMIT $2`,
-    [agentId, limit],
+    `SELECT ${OUTBOX_COLUMNS}
+       FROM session_outbox
+      WHERE agent_id = $1 AND session_id = $2 AND delivered_at IS NULL
+        AND ($4::bigint IS NULL OR accept_seq > $4)
+      ORDER BY accept_seq
+      LIMIT $3`,
+    [agentId, sessionId, limit, after ?? null],
   );
   return result.rows.map(toOutbox);
 }

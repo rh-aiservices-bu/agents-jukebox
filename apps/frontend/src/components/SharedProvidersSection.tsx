@@ -182,7 +182,19 @@ export function SharedProvidersSection() {
                             <Label isCompact variant="outline">
                               {provider.envVar}
                             </Label>
+                            {provider.platformEnvConflicts.length > 0 && (
+                              <Label isCompact color="orange">
+                                platform var: {provider.platformEnvConflicts.join(', ')}
+                              </Label>
+                            )}
                           </Flex>
+                          {provider.platformEnvConflicts.length > 0 && (
+                            <Content component={ContentVariants.small}>
+                              An agent of {provider.platformEnvConflicts.join(', ')} cannot attach
+                              this provider: its platform provider already supplies{' '}
+                              {provider.envVar}.
+                            </Content>
+                          )}
                         </DataListCell>,
                       ]}
                     />

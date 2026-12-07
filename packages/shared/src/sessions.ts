@@ -11,7 +11,10 @@
 // types and sizes are the allowed metadata.
 //
 // Like term.ts this module stands alone: no import from the package barrel
-// (harness-catalog.ts:74-76 states the rule) and no runtime cycle.
+// (harness-catalog.ts:74-76 states the rule) and no runtime cycle. The one
+// type-only import below is erased and mirrors `term.ts`'s type imports.
+
+import type { AgentStatus } from './agents.js';
 
 export const SESSION_EVENT_TYPES = [
   'message',
@@ -115,6 +118,21 @@ export interface SessionLifecycleEvent extends SessionEventBase {
     state: 'started' | 'resumed' | 'ended' | 'turn_started' | 'turn_ended';
     harnessSessionId?: string;
     reason?: string;
+    /** #376 — present only on a `started` event that replaced a harness
+     *  session: the id the host was asked to load and could not (adapter
+     *  `canResume` false, `session/load` failed) or was not asked to load
+     *  (`sessionResume: false`). It marks the restart boundary the chat
+     *  renders; the conversation above it may be outside the agent's
+     *  memory. Never carries content (an opaque harness id). */
+    continuesFrom?: string;
+    /** #374 fix r6 — the session-host incarnation that owns the turn: the
+     *  process's boot id on a `turn_started`, and the turn's own starting
+     *  incarnation on the `turn_ended` that closes it. The idle evidence
+     *  pairs an end with the start it may close, so a delayed replay of a
+     *  boot's `host_restart` end can never close a turn another incarnation
+     *  started. Opaque, never content; absent on session-level states and on
+     *  events written by a host predating the field. */
+    hostId?: string;
   };
 }
 
@@ -281,7 +299,9 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
           payload.state === 'turn_started' ||
           payload.state === 'turn_ended') &&
         isOptionalString(payload.harnessSessionId) &&
-        isOptionalString(payload.reason)
+        isOptionalString(payload.reason) &&
+        isOptionalString(payload.continuesFrom) &&
+        isOptionalString(payload.hostId)
       );
   }
 }
@@ -337,7 +357,15 @@ export type SessionFrame =
   | SessionCommandAckFrame;
 
 export type SessionCommand =
-  | { kind: 'session_new'; sessionId: string }
+  | {
+      kind: 'session_new';
+      sessionId: string;
+      /** #376 — the harness session this start replaces (the connect gate's
+       *  catalog-declined path). The host echoes it on the `started` event
+       *  only when it actually created a session; a host that still holds the
+       *  console session ignores it. Omitted by the session-create route. */
+      continuesFrom?: string;
+    }
   | { kind: 'session_load'; sessionId: string; harnessSessionId: string }
   | { kind: 'prompt'; sessionId: string; harnessSessionId?: string; text: string }
   | { kind: 'cancel'; sessionId: string }
@@ -399,7 +427,7 @@ export function isSessionCommand(value: unknown): value is SessionCommand {
   }
   switch (value.kind) {
     case 'session_new':
-      return isNonEmptyString(value.sessionId);
+      return isNonEmptyString(value.sessionId) && isOptionalString(value.continuesFrom);
     case 'session_load':
       return isNonEmptyString(value.sessionId) && isNonEmptyString(value.harnessSessionId);
     case 'prompt':
@@ -459,6 +487,12 @@ export const SESSION_ENV_NAMES = {
 /** The provider-injected placeholder key; never set by the composer. */
 export const SESSION_CHANNEL_TOKEN_ENV = 'JUKEBOX_CHANNEL_TOKEN';
 export const OPENSHELL_ENV_PLACEHOLDER_PREFIX = 'openshell:resolve:env:';
+
+/** #373 — the durable `agent_runtime.last_error` code of the session-host
+ *  supervision bound (8 failed ensures). The code WORD is the wire contract
+ *  (`AgentSummary.errorCode`); the UI maps it to the "try Recreate" copy.
+ *  Never carries content: it is a fixed identifier, not gateway text. */
+export const SESSION_CHANNEL_UNAVAILABLE_CODE = 'session_channel_unavailable';
 
 /** One argv token of `JUKEBOX_SESSION_COMMAND`: a bare word, or a flag with an
  *  optional value (`-x`, `--model`, `--flag=value`); no whitespace/shell chars. */
@@ -563,6 +597,15 @@ export interface SessionMessageRequest {
 export interface SessionAcceptedResponse {
   sessionId: string;
   seq: number;
+  /** #375 — the agent status the message route acted on: `running` when it
+   *  did not wake, `starting` when it wrote (or found in flight) the wake
+   *  intent. Additive; a pre-#375 server omits it. */
+  agentStatus?: AgentStatus;
+  /** #375 — the deploy-time wake wait in milliseconds
+   *  (`SESSION_WAKE_TIMEOUT_S`); present only with `agentStatus:
+   *  'starting'`. The client shows the waking state for at most this long;
+   *  the server never expires the stored message. */
+  wakeTimeoutMs?: number;
 }
 export interface SessionActionResponse {
   sessionId: string;

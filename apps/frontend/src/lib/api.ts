@@ -15,12 +15,19 @@ export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
 export class ApiError extends Error {
   readonly status: number; // 0 for a network failure
   readonly code: string; // API error.code, or 'network_error' / `http_${status}`
+  /** #375 — carried by the message route's cap refusal (409): the
+   *  deploy-time wake wait, so the client bounds its retried start exactly as
+   *  it would the 202's waking state. Absent on every other error. */
+  readonly wakeTimeoutMs?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, wakeTimeoutMs?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    if (wakeTimeoutMs !== undefined) {
+      this.wakeTimeoutMs = wakeTimeoutMs;
+    }
   }
 }
 
@@ -29,7 +36,11 @@ export class ApiError extends Error {
 // per-status message.
 async function toApiError(res: Response): Promise<ApiError> {
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string } | string };
+    const body = (await res.json()) as {
+      error?: { code?: string; message?: string } | string;
+      /** #375 — additive on the cap refusal only. */
+      wakeTimeoutMs?: unknown;
+    };
     const error =
       body.error !== undefined && typeof body.error === 'object' && body.error !== null
         ? body.error
@@ -39,7 +50,13 @@ async function toApiError(res: Response): Promise<ApiError> {
       typeof error.code === 'string' &&
       typeof error.message === 'string'
     ) {
-      return new ApiError(res.status, error.code, error.message);
+      const wait = body.wakeTimeoutMs;
+      return new ApiError(
+        res.status,
+        error.code,
+        error.message,
+        typeof wait === 'number' && Number.isFinite(wait) && wait > 0 ? wait : undefined,
+      );
     }
   } catch {
     // non-JSON or missing body — fall through to the fixed message

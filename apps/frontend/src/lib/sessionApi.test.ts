@@ -102,8 +102,13 @@ describe('sessionApi routes', () => {
     expect(url).toBe('/api/agents/a/sessions/s/events');
   });
 
-  it('sendMessage POSTs { text } and returns { sessionId, seq }', async () => {
-    const body: SessionAcceptedResponse = { sessionId: 's', seq: 4 };
+  it('sendMessage POSTs { text } and returns the accepted body with wake fields', async () => {
+    const body: SessionAcceptedResponse = {
+      sessionId: 's',
+      seq: 4,
+      agentStatus: 'starting',
+      wakeTimeoutMs: 300_000,
+    };
     const mock = stubApi({
       'POST /api/agents/a/sessions/s/messages': { status: 202, body },
     });
@@ -165,6 +170,14 @@ describe('mapSessionError', () => {
     ['permission_already_decided', PERMISSION_DECIDED_MESSAGE],
   ] as const)('%s maps to its fixed copy', (code, message) => {
     expect(mapSessionError(new ApiError(400, code, 'backend copy'))).toBe(message);
+  });
+
+  it('running_limit_reached surfaces the server copy (#375)', () => {
+    expect(
+      mapSessionError(
+        new ApiError(409, 'running_limit_reached', 'at most 1 agent may run at once'),
+      ),
+    ).toBe('at most 1 agent may run at once');
   });
 
   it('network_error keeps the wrapper message', () => {

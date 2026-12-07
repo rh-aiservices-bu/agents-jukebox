@@ -13,7 +13,7 @@
  * value exists anywhere in this flow (invariant 3).
  */
 import type { AvailableProviderProfile, Harness } from '@agents-jukebox/shared';
-import { HARNESS_NAMES } from '@agents-jukebox/shared';
+import { HARNESS_NAMES, platformEnvConflicts } from '@agents-jukebox/shared';
 import {
   Alert,
   Button,
@@ -99,6 +99,9 @@ export function SharedProviderModal({ onClose, onSaved }: SharedProviderModalPro
   }, [reloadKey]);
 
   const picked = available?.find((row) => row.providerName === providerName);
+  // #342 — the picked env var's harness conflicts (warn only: registration
+  // stays allowed, the attachment is what is refused).
+  const conflictingHarnesses = envVar === undefined ? [] : platformEnvConflicts(envVar);
 
   const submit = async (): Promise<void> => {
     const next: SharedProviderFormErrors = {
@@ -386,6 +389,18 @@ export function SharedProviderModal({ onClose, onSaved }: SharedProviderModalPro
                 </HelperText>
               </FormHelperText>
             </FormGroup>
+            {conflictingHarnesses.length > 0 && (
+              <Alert
+                variant="warning"
+                isInline
+                isLiveRegion
+                title="This env var collides with a platform provider"
+              >
+                An agent of {conflictingHarnesses.join(', ')} cannot attach this provider: its
+                platform provider already supplies {envVar}. Registration is allowed; attaching it
+                to such an agent is refused.
+              </Alert>
+            )}
           </Form>
         )}
       </ModalBody>

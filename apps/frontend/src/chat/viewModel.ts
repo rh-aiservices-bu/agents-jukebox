@@ -46,7 +46,15 @@ export interface ChatPermissionItem {
   decidedByName?: string;
 }
 
-export type ChatItem = ChatMessageItem | ChatToolItem | ChatPermissionItem;
+/** #376 — the restart boundary: the host started a new harness session where
+ *  a load failed or was not declared. A list item, not a message: the history
+ *  above it stays exactly as stored. */
+export interface ChatBoundaryItem {
+  kind: 'boundary';
+  key: string;
+}
+
+export type ChatItem = ChatMessageItem | ChatToolItem | ChatPermissionItem | ChatBoundaryItem;
 
 export interface ChatView {
   items: ChatItem[];
@@ -219,9 +227,15 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
         break;
       }
       case 'lifecycle': {
-        if (event.payload.state === 'turn_started') {
+        const payload = event.payload;
+        if (payload.state === 'started' && payload.continuesFrom !== undefined) {
+          // #376 — the marker sits at its seq, between the events stored
+          // before and after the restart; it never touches turnRunning or the
+          // session state.
+          items.push({ kind: 'boundary', key: `boundary:${event.seq}` });
+        } else if (payload.state === 'turn_started') {
           turnRunning = true;
-        } else if (event.payload.state === 'turn_ended') {
+        } else if (payload.state === 'turn_ended') {
           turnRunning = false;
         } else if (event.payload.state === 'ended') {
           sessionEnded = true;
@@ -238,4 +252,15 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
   }
 
   return { items, agentState, turnRunning, sessionEnded };
+}
+
+/** #375 — true when an agent-origin event arrived after `afterSeq` (the
+ *  accepted user message's seq). Any event kind except a user-role `message`
+ *  counts, so the host's `status` (including #450's
+ *  `session_not_loaded` error), `lifecycle`, `tool`, `permission`, `usage`
+ *  or agent `message` ends the waking state. */
+export function hasAgentEventAfter(events: readonly SessionEvent[], afterSeq: number): boolean {
+  return events.some(
+    (event) => event.seq > afterSeq && !(event.type === 'message' && event.payload.role === 'user'),
+  );
 }

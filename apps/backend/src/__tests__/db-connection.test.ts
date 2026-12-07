@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { Pool } from 'pg';
+import { Client, type Pool } from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../app.js';
@@ -146,6 +146,43 @@ describe('loadDatabaseConfig timeouts (#181)', () => {
     expect(() => loadDatabaseConfig({ ...base, [envName]: 'abc' })).toThrow(
       `${envName} value abc is not a valid positive integer`,
     );
+  });
+
+  // #372 — pg parses URI parameters over the explicit Pool options, so a
+  // URL could silently raise the deadlines the reconciler lease is priced
+  // from. The loader drops the two timeout parameters; the effective pg
+  // values are then exactly the priced env values.
+  it('a URL statement_timeout/query_timeout cannot override the priced env bounds', async () => {
+    const config = loadDatabaseConfig({
+      DATABASE_URL:
+        'postgresql://u:p@db:5432/app?statement_timeout=120000&query_timeout=120000&sslmode=require',
+      DATABASE_STATEMENT_TIMEOUT_MS: '1000',
+      DATABASE_QUERY_TIMEOUT_MS: '1000',
+    });
+    const url = new URL(config.connectionString);
+    expect(url.searchParams.get('statement_timeout')).toBeNull();
+    expect(url.searchParams.get('query_timeout')).toBeNull();
+    expect(url.searchParams.get('sslmode')).toBe('require'); // other params survive
+
+    // What pg actually resolves from the exact options `createPool` forwards:
+    const pool = createPool(config);
+    const client = new Client(pool.options);
+    // `connectionParameters` is pg runtime state, absent from @types/pg;
+    // read it reflectively and narrow the two fields instead of casting.
+    const params: unknown = Reflect.get(client, 'connectionParameters');
+    if (
+      typeof params !== 'object' ||
+      params === null ||
+      !('statement_timeout' in params) ||
+      !('query_timeout' in params)
+    ) {
+      throw new Error('pg Client exposes no connectionParameters');
+    }
+    expect(Number(params.statement_timeout)).toBe(config.statementTimeoutMs);
+    expect(Number(params.query_timeout)).toBe(config.queryTimeoutMs);
+    expect(config.statementTimeoutMs).toBe(1000);
+    expect(config.queryTimeoutMs).toBe(1000);
+    await pool.end();
   });
 });
 

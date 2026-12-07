@@ -15,6 +15,14 @@ export interface FakeIdp {
   fetch: typeof fetch;
   /** Parses the 302 Location from /api/auth/login, records nonce + challenge, returns an authorization code. */
   authorize(location: string): Promise<string>;
+  /** #364 — mints an access token with the RS256 key/kid the JWKS endpoint
+   *  serves. `iss`, `iat` and `exp` are defaulted (`exp` from
+   *  `expiresInSeconds`, negative = already expired); `claims` override
+   *  them. `wrongKey` signs with a foreign key. */
+  signAccessToken(
+    claims: Record<string, unknown>,
+    opts?: { expiresInSeconds?: number; wrongKey?: boolean },
+  ): Promise<string>;
   overrides: FakeIdpOverrides;
   discoveryDown: boolean;
 }
@@ -56,6 +64,18 @@ export async function createFakeIdp(opts: {
       const code = `code-${codeCounter++}`;
       pendingByCode.set(code, { codeChallenge, nonce, redirectUri });
       return code;
+    },
+    async signAccessToken(claims, opts): Promise<string> {
+      const now = Math.floor(Date.now() / 1000);
+      const payload = {
+        iss: issuer,
+        iat: now,
+        exp: now + (opts?.expiresInSeconds ?? 300),
+        ...claims,
+      };
+      return new SignJWT(payload)
+        .setProtectedHeader({ alg: 'RS256', kid: 'fake-idp-key' })
+        .sign(opts?.wrongKey === true ? foreignPrivateKey : privateKey);
     },
     fetch: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input.toString();

@@ -20,6 +20,13 @@ export {
   listAllAgentCredentialProviderNames,
 } from './agent-credential-store.js';
 export {
+  type AgentRuntimeStore,
+  bindAgentRuntimeStore,
+  type LifecycleActor,
+  type LifecycleDesiredState,
+  type LifecycleState,
+} from './agent-runtime-store.js';
+export {
   type AgentStatusRow,
   clearAllSessionTiers,
   clearManifestTier,
@@ -63,6 +70,11 @@ export {
   resolveAgentAccess,
   SharedVolumeRegistryMissingError,
   type ShareGrant,
+  setAgentOfferingAllowedHosts,
+  setAgentOfferingAttachFailure,
+  setAgentOfferingHostsError,
+  setAgentOfferingPendingOpenings,
+  setAgentOfferingStartError,
   stampAgentUpdatedAt,
   updateAgent,
 } from './agent-store.js';
@@ -103,6 +115,11 @@ export {
   updateHarness,
 } from './harness-store.js';
 export {
+  bindIdleStore,
+  type IdleCandidate,
+  type IdleStore,
+} from './idle-store.js';
+export {
   countKeptVolumes,
   deleteKeptVolume,
   getKeptVolume,
@@ -122,6 +139,20 @@ export {
   type PutPolicyOverrideInput,
   putPolicyOverride,
 } from './policy-override-store.js';
+export {
+  getProvisionRequest,
+  holdsProvisionAttempt,
+  insertProvisionRequestIfAbsent,
+  markProvisionRequestFailed,
+  type ProvisionRequestRow,
+  type ProvisionRequestState,
+  recordIntendedProvisionAgent,
+  recordProvisionAgent,
+  rollbackProvisionClaim,
+  takeOverFailedProvisionRequest,
+  takeOverStaleProvisionRequest,
+  touchProvisionRequest,
+} from './provision-request-store.js';
 export {
   DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
   getQuotas,
@@ -150,6 +181,7 @@ export {
   enqueueOutbox,
   enqueueOutboxForActiveSession,
   listUndeliveredOutbox,
+  listUndeliveredOutboxSessions,
   markOutboxDelivered,
   type OutboxRow,
 } from './session-outbox-store.js';
@@ -175,6 +207,7 @@ export {
   getSessionForAgent,
   listExpiredSessionIds,
   listSessionsForAgent,
+  replaceHarnessSession,
   SESSION_CONTENT_DELETE_CHUNK,
   SESSION_RETENTION_LOCK_KEY,
   type SessionRow,

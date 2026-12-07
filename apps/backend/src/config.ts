@@ -6,8 +6,31 @@ import {
   HARNESS_NAMES,
   type Harness,
   type HarnessInterface,
+  isOfferingSourcePath,
   normalizeAgentHost,
+  normalizeOfferingRepository,
 } from '@agents-jukebox/shared';
+
+import {
+  DEFAULT_APPROVED_OFFERING_REGISTRIES,
+  DEFAULT_OFFERING_CACHE_ENTRIES,
+  DEFAULT_OFFERING_CACHE_MAX_BYTES,
+  DEFAULT_OFFERING_FETCH_TIMEOUT_MS,
+  DEFAULT_OFFERING_MAX_DOCUMENT_BYTES,
+  MAX_OFFERING_CACHE_ENTRIES,
+  MAX_OFFERING_CACHE_MAX_BYTES,
+  MAX_OFFERING_MAX_DOCUMENT_BYTES,
+  MIN_OFFERING_CACHE_MAX_BYTES,
+  MIN_OFFERING_MAX_DOCUMENT_BYTES,
+  type OfferingDiscoveryConfig,
+  type OfferingSourceConfig,
+  type OfferingsConfig,
+} from './offerings/types.js';
+
+/** #366 — an approved registry is a registry/repository prefix: `host[:port]`
+ *  plus optional path segments (the shipped default names the console's own
+ *  image project, not merely its host). */
+export const OFFERING_REGISTRY_PATTERN = /^[a-z0-9.-]+(?::[0-9]{1,5})?(?:\/[a-z0-9._-]+)*$/;
 
 // Provider names only, never values (invariant 3). Empty entries are
 // rejected by the pattern; '' as a stored per-harness value means opt-out.
@@ -46,6 +69,12 @@ export interface BackendConfig {
   // (`JUKEBOX_PERMISSION_TIMEOUT_S`); #356 ships the chart value and the
   // sweeper. Optional with the compiled default (the `appProxy` precedent).
   sessionPermissionTimeoutS?: number; // SESSION_PERMISSION_TIMEOUT_S, default 300
+  // #375 — how long the chat shows the waking state before reporting a wake
+  // failure (SESSION_WAKE_TIMEOUT_S). Served in the message 202; the server
+  // never expires the stored message. Optional with the compiled default
+  // (the `sessionPermissionTimeoutS` precedent), so literal test configs
+  // stay unchanged.
+  sessionWakeTimeoutS?: number; // SESSION_WAKE_TIMEOUT_S, default 300
   // #355 — open SSE stream bounds per agent and per non-admin user
   // (`SESSION_MAX_STREAMS_PER_AGENT` / `SESSION_MAX_STREAMS_PER_USER`).
   // Optional with the compiled defaults so literal test configs stay
@@ -80,6 +109,11 @@ export interface BackendConfig {
   // unchanged. No chart value: a deployment that needs different bounds
   // sets the env vars.
   appProxy?: AppProxyConfig;
+  // #365 — approved offering sources, the trusted discovery location and the
+  // bounded fetch settings. Optional with `DEFAULT_OFFERINGS_CONFIG` for the
+  // many literal test `BackendConfig` objects (the `appProxy` precedent);
+  // `loadConfig` always computes it.
+  offerings?: OfferingsConfig;
 }
 
 /** #353 — the compiled production default of `SESSION_CHANNEL_FRAME_RATE`. */
@@ -87,6 +121,9 @@ export const SESSION_CHANNEL_FRAME_RATE_DEFAULT = 100;
 
 /** #354 — the compiled production default of `SESSION_PERMISSION_TIMEOUT_S`. */
 export const SESSION_PERMISSION_TIMEOUT_S_DEFAULT = 300;
+
+/** #375 — the compiled production default of `SESSION_WAKE_TIMEOUT_S`. */
+export const SESSION_WAKE_TIMEOUT_S_DEFAULT = 300;
 
 /** #355 — the compiled defaults of the SSE stream caps. */
 export const SESSION_MAX_STREAMS_PER_AGENT_DEFAULT = 3;
@@ -173,7 +210,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   },
   ocbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-15@sha256:0a7c6a0900d7e72a7bd8c3f60d32f9558728cea70f47798fe694b81f9a15f719',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-19@sha256:d1a1252212555700cc479afb2af45e4c1d20889d04fe54ae5332d49fdf49d890',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
@@ -444,6 +481,175 @@ export function loadNetworkPolicyPushBudgetMs(env: Record<string, string | undef
   return value;
 }
 
+// #365 — the offering sources are platform configuration: a JSON array of
+// approved repositories plus a trusted discovery location (#365's contract
+// rule) and the bounds of the one outbound fetch. Token entries are mounted-
+// Secret PATHS, never material (invariant 3). Fail loud on anything else: a
+// silently ignored source would answer `source_not_approved` at runtime.
+function optionalConfigJson(env: Record<string, string | undefined>, name: string): unknown {
+  const raw = env[name];
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`${name} is not valid JSON`);
+  }
+}
+
+function absoluteFilePath(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value.startsWith('/')) {
+    throw new Error(`${label} must be an absolute file path`);
+  }
+  return value;
+}
+
+export function loadOfferingsConfig(env: Record<string, string | undefined>): OfferingsConfig {
+  const sourcesRaw = optionalConfigJson(env, 'OFFERING_SOURCES');
+  const sources: OfferingSourceConfig[] = [];
+  if (sourcesRaw !== undefined) {
+    if (!Array.isArray(sourcesRaw)) {
+      throw new Error('OFFERING_SOURCES must be a JSON array');
+    }
+    for (const [index, entry] of sourcesRaw.entries()) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+        throw new Error(`OFFERING_SOURCES[${index}] must be a JSON object`);
+      }
+      const record = entry as Record<string, unknown>;
+      const repository = normalizeOfferingRepository(record.repository);
+      if (repository === null) {
+        throw new Error(
+          `OFFERING_SOURCES[${index}].repository must be https://github.com/<owner>/<repo>`,
+        );
+      }
+      if (sources.some((source) => source.repository === repository)) {
+        throw new Error(`OFFERING_SOURCES[${index}] duplicates ${repository}`);
+      }
+      const source: OfferingSourceConfig = { repository };
+      if (record.tokenPath !== undefined) {
+        source.tokenPath = absoluteFilePath(
+          record.tokenPath,
+          `OFFERING_SOURCES[${index}].tokenPath`,
+        );
+      }
+      sources.push(source);
+    }
+  }
+
+  let discovery: OfferingDiscoveryConfig | undefined;
+  const discoveryRaw = optionalConfigJson(env, 'OFFERING_DISCOVERY');
+  if (discoveryRaw !== undefined) {
+    if (typeof discoveryRaw !== 'object' || discoveryRaw === null || Array.isArray(discoveryRaw)) {
+      throw new Error('OFFERING_DISCOVERY must be a JSON object');
+    }
+    const record = discoveryRaw as Record<string, unknown>;
+    const repository = normalizeOfferingRepository(record.repository);
+    if (repository === null) {
+      throw new Error('OFFERING_DISCOVERY.repository must be https://github.com/<owner>/<repo>');
+    }
+    if (!isOfferingSourcePath(record.path)) {
+      throw new Error(
+        'OFFERING_DISCOVERY.path must be a repository-relative path without .. or a leading slash',
+      );
+    }
+    discovery = { repository, path: record.path };
+  }
+
+  const tokenPathRaw = env.OFFERING_SOURCE_TOKEN_PATH;
+  const tokenPath =
+    tokenPathRaw === undefined || tokenPathRaw.trim().length === 0
+      ? undefined
+      : absoluteFilePath(tokenPathRaw.trim(), 'OFFERING_SOURCE_TOKEN_PATH');
+
+  const fetchTimeoutMs = positiveIntEnv(
+    env,
+    'OFFERING_FETCH_TIMEOUT_MS',
+    DEFAULT_OFFERING_FETCH_TIMEOUT_MS,
+  );
+  if (fetchTimeoutMs < 1000 || fetchTimeoutMs > 120_000) {
+    throw new Error(
+      `OFFERING_FETCH_TIMEOUT_MS value ${fetchTimeoutMs} is not an integer between 1000 and 120000`,
+    );
+  }
+  const maxDocumentBytes = positiveIntEnv(
+    env,
+    'OFFERING_MAX_DOCUMENT_BYTES',
+    DEFAULT_OFFERING_MAX_DOCUMENT_BYTES,
+  );
+  if (
+    maxDocumentBytes < MIN_OFFERING_MAX_DOCUMENT_BYTES ||
+    maxDocumentBytes > MAX_OFFERING_MAX_DOCUMENT_BYTES
+  ) {
+    throw new Error(
+      `OFFERING_MAX_DOCUMENT_BYTES value ${maxDocumentBytes} is not an integer between ${MIN_OFFERING_MAX_DOCUMENT_BYTES} and ${MAX_OFFERING_MAX_DOCUMENT_BYTES}`,
+    );
+  }
+  const cacheEntries = positiveIntEnv(
+    env,
+    'OFFERING_CACHE_ENTRIES',
+    DEFAULT_OFFERING_CACHE_ENTRIES,
+  );
+  if (cacheEntries > MAX_OFFERING_CACHE_ENTRIES) {
+    throw new Error(
+      `OFFERING_CACHE_ENTRIES value ${cacheEntries} must be within 1-${MAX_OFFERING_CACHE_ENTRIES}`,
+    );
+  }
+  const cacheMaxBytes = positiveIntEnv(
+    env,
+    'OFFERING_CACHE_MAX_BYTES',
+    DEFAULT_OFFERING_CACHE_MAX_BYTES,
+  );
+  if (
+    cacheMaxBytes < MIN_OFFERING_CACHE_MAX_BYTES ||
+    cacheMaxBytes > MAX_OFFERING_CACHE_MAX_BYTES
+  ) {
+    throw new Error(
+      `OFFERING_CACHE_MAX_BYTES value ${cacheMaxBytes} is not an integer between ${MIN_OFFERING_CACHE_MAX_BYTES} and ${MAX_OFFERING_CACHE_MAX_BYTES}`,
+    );
+  }
+
+  // #366 — the approved image registries. Absent = the shipped default (the
+  // registry/repository the console's own harness images come from); an
+  // explicit empty array is a valid lockdown (every offering image refused),
+  // never a silent fallback to the default.
+  const approvedRaw = optionalConfigJson(env, 'OFFERING_APPROVED_REGISTRIES');
+  let approvedRegistries: readonly string[] = DEFAULT_APPROVED_OFFERING_REGISTRIES;
+  if (approvedRaw !== undefined) {
+    if (!Array.isArray(approvedRaw)) {
+      throw new Error('OFFERING_APPROVED_REGISTRIES must be a JSON array');
+    }
+    const registries: string[] = [];
+    for (const [index, entry] of approvedRaw.entries()) {
+      if (typeof entry !== 'string') {
+        throw new Error(`OFFERING_APPROVED_REGISTRIES[${index}] must be a string`);
+      }
+      const registry = entry.trim().replace(/\/+$/, '').toLowerCase();
+      if (!OFFERING_REGISTRY_PATTERN.test(registry)) {
+        throw new Error(
+          `OFFERING_APPROVED_REGISTRIES[${index}] must be a registry/repository prefix`,
+        );
+      }
+      if (registries.includes(registry)) {
+        throw new Error(`OFFERING_APPROVED_REGISTRIES[${index}] duplicates ${registry}`);
+      }
+      registries.push(registry);
+    }
+    approvedRegistries = registries;
+  }
+
+  return {
+    sources,
+    discovery,
+    tokenPath,
+    approvedRegistries,
+    fetchTimeoutMs,
+    maxDocumentBytes,
+    cacheEntries,
+    cacheMaxBytes,
+  };
+}
+
 export function loadConfig(env: Record<string, string | undefined>): BackendConfig {
   const portRaw = env.PORT ?? '3000';
   const port = Number(portRaw);
@@ -463,6 +669,11 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     env,
     'SESSION_PERMISSION_TIMEOUT_S',
     SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+  );
+  const sessionWakeTimeoutS = positiveIntEnv(
+    env,
+    'SESSION_WAKE_TIMEOUT_S',
+    SESSION_WAKE_TIMEOUT_S_DEFAULT,
   );
   // #355 — the SSE stream caps: positive ints (positiveIntEnv rejects 0).
   const sessionMaxStreamsPerAgent = positiveIntEnv(
@@ -631,6 +842,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termIdleCloseMs,
     sessionChannelFrameRate,
     sessionPermissionTimeoutS,
+    sessionWakeTimeoutS,
     sessionMaxStreamsPerAgent,
     sessionMaxStreamsPerUser,
     sessionRetentionDays,
@@ -642,5 +854,6 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     termMaxSocketsPerAgent,
     termMaxSocketsPerUser,
     appProxy,
+    offerings: loadOfferingsConfig(env),
   };
 }

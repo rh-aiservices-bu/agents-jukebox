@@ -93,12 +93,14 @@ function profileLive(
 }
 
 const FAKE_PROFILES: ProfileLive[] = [
+  // #342 — the base fixtures are single-credential; the multi-credential
+  // fixture below proves a selected key from a larger profile registers.
   profileLive(
     'm8-ccbox-claude-maas',
     'Claude (MaaS)',
     ProviderProfileCategory.INFERENCE,
     ['maas.example.com', 'api.example.com'],
-    ['ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY'],
+    ['ANTHROPIC_AUTH_TOKEN'],
   ),
   profileLive(
     'm8-ocbox-opencode-maas',
@@ -106,6 +108,24 @@ const FAKE_PROFILES: ProfileLive[] = [
     ProviderProfileCategory.SOURCE_CONTROL,
     ['ocbox.example.com'],
     ['OPENCODE_API_KEY'],
+  ),
+  // #342 — a profile whose credential env var is in no harness's platform
+  // or harness-consumed table: the empty-conflict registration case.
+  profileLive(
+    'm8-custom-tool-maas',
+    'Custom tool (MaaS)',
+    ProviderProfileCategory.SOURCE_CONTROL,
+    ['custom.example.com'],
+    ['CUSTOM_TOOL_KEY'],
+  ),
+  // #342 r5 — a multi-credential profile: registration is allowed with a
+  // selected key (the row records it; the guards read the stored names).
+  profileLive(
+    'm8-multi-key-maas',
+    'Multi key (MaaS)',
+    ProviderProfileCategory.SOURCE_CONTROL,
+    ['multi.example.com'],
+    ['MULTI_B_KEY', 'MULTI_A_KEY'],
   ),
 ];
 
@@ -196,7 +216,14 @@ async function setup(opts?: {
       return FAKE_PROFILES;
     },
     // #92 r2 — the /available instance list (the modal's data source).
-    listProviders: async () => [...instanceTypes.entries()].map(([name, type]) => ({ name, type })),
+    // #342 r4 — the facade projects the stored credential key names too;
+    // these fixtures declare none (values never exist here).
+    listProviders: async () =>
+      [...instanceTypes.entries()].map(([name, type]) => ({
+        name,
+        type,
+        credentialKeys: [],
+      })),
     // The identity check + profile resolver: NOT_FOUND for a name no
     // instance carries (SdkError code, what the real facade throws); the
     // answer carries the instance's `type`, which the route joins to the
@@ -333,10 +360,15 @@ describe('GET /api/admin/shared-providers', () => {
       'envVar',
       'harness',
       'hosts',
+      'platformEnvConflicts',
       'providerName',
     ]);
     expect(row.createdBy).toBe(TEST_ADMIN.sub);
     expect(new Date(row.createdAt as string).toString()).not.toBe('Invalid Date');
+    // #342 — the computed warning rides every row: the ccbox row collides
+    // with ccbox's platform env, the ocbox row with ocbox's.
+    expect(row.platformEnvConflicts).toEqual(['ccbox']);
+    expect((rows[0] as Record<string, unknown>).platformEnvConflicts).toEqual(['ocbox']);
   });
 });
 
@@ -370,7 +402,7 @@ describe('GET /api/admin/shared-providers/available', () => {
       displayName: 'Claude (MaaS)',
       category: 'inference',
       hosts: ['api.example.com', 'maas.example.com'],
-      envVars: ['ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY'],
+      envVars: ['ANTHROPIC_AUTH_TOKEN'],
       profileFound: true,
       registered: true,
     });
@@ -521,8 +553,105 @@ describe('POST /api/admin/shared-providers', () => {
       harness: null,
       hosts: ['maas.example.com'],
       envVar: 'ANTHROPIC_AUTH_TOKEN',
+      // #342 — the registration response carries the computed warning.
+      platformEnvConflicts: ['ccbox'],
       createdBy: TEST_ADMIN.sub,
     });
+  });
+
+  // #342 — a variable in no harness's platform/consumed table warns about
+  // nothing (registration stays allowed either way; the attachment is the
+  // refusal).
+  it('#342 registers a non-colliding env var with an empty warning list', async () => {
+    const local = await setup({
+      providerInstances: [{ name: 'custom-inst', type: 'm8-custom-tool-maas' }],
+    });
+    try {
+      const res = await withSession(
+        local.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: '/api/admin/shared-providers',
+        payload: {
+          providerName: 'custom-inst',
+          displayName: 'Custom shared',
+          hosts: ['custom.example.com'],
+          envVar: 'CUSTOM_TOOL_KEY',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json().platformEnvConflicts).toEqual([]);
+    } finally {
+      await local.app.close();
+    }
+  });
+
+  // #342 r5 — a multi-credential profile is registrable: the row records
+  // the SELECTED env var, and the collision guards read the instance's
+  // stored credential names, so the profile's other keys are still checked
+  // at attach and at credential create.
+  it('#342 r5 registers a multi-credential profile with the selected env var', async () => {
+    const local = await setup({
+      providerInstances: [{ name: 'multi-inst', type: 'm8-multi-key-maas' }],
+    });
+    try {
+      const res = await withSession(
+        local.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: '/api/admin/shared-providers',
+        payload: {
+          providerName: 'multi-inst',
+          displayName: 'Multi shared',
+          hosts: ['multi.example.com'],
+          envVar: 'MULTI_A_KEY',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(res.json()).toMatchObject({
+        providerName: 'multi-inst',
+        displayName: 'Multi shared',
+        envVar: 'MULTI_A_KEY',
+      });
+      // MULTI_A_KEY is in no harness's platform table: no warning.
+      expect(res.json().platformEnvConflicts).toEqual([]);
+      const rows = await local.store.listSharedProviders();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.envVar).toBe('MULTI_A_KEY');
+    } finally {
+      await local.app.close();
+    }
+  });
+
+  it('#342 r5 refuses a selected env var the multi-credential profile does not declare', async () => {
+    const local = await setup({
+      providerInstances: [{ name: 'multi-inst', type: 'm8-multi-key-maas' }],
+    });
+    try {
+      const res = await withSession(
+        local.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: '/api/admin/shared-providers',
+        payload: {
+          providerName: 'multi-inst',
+          displayName: 'Multi shared',
+          hosts: ['multi.example.com'],
+          envVar: 'MULTI_C_KEY',
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_shared_provider');
+      expect(res.json().error.message).toBe(
+        'envVar must be one of the provider profile credential env vars',
+      );
+      expect(await local.store.listSharedProviders()).toEqual([]);
+    } finally {
+      await local.app.close();
+    }
   });
 
   // #354 — endpoint exclusivity (S18): the console's own host (the
@@ -819,7 +948,9 @@ describe('POST /api/admin/shared-providers', () => {
     const volumes = createFakeAgentVolumes();
     const gateway = {
       listPlatformProfiles: async () => TLS_ONLY_PROFILE,
-      listProviders: async () => [{ name: 'm8-ccbox-claude-maas', type: 'm8-ccbox-claude-maas' }],
+      listProviders: async () => [
+        { name: 'm8-ccbox-claude-maas', type: 'm8-ccbox-claude-maas', credentialKeys: [] },
+      ],
       getProvider: async (name: string) => ({ name, type: 'm8-ccbox-claude-maas' }),
     };
     const app = await createApp({

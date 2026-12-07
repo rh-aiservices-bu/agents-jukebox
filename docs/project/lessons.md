@@ -79,6 +79,17 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   checks it).** A profile `env_vars` rename does not migrate an existing
   provider's injected name; recovery is delete + re-create
   (`providers.md` §4b).
+- **`ListProviders` keeps the stored credential KEY NAMES (0.1.11,
+  #342).** The returned `Provider.credentials` map is keyed by the stored
+  env-var name: the gateway keeps the keys, clears the credential handles
+  and redacts every value
+  (`@ai-openshell/sdk@0.1.11/dist/gen/datamodel_pb.d.ts:216-272`, the
+  `map<string, string> credentials` field; upstream v0.1.11
+  `crates/openshell-server/src/grpc/provider.rs` preserves the key names
+  while redacting values). The console therefore enumerates an instance's
+  injected names without ever reading a value: `listProviders` in
+  `apps/backend/src/gateway/client.ts` projects
+  `Object.keys(provider.credentials)` as `credentialKeys` (invariant 3).
 - **Any mount under `/sandbox` replaces the default workspace PVC** for
   that sandbox (S4). Caller PVC mounts require `allow_driver_config=true`
   and the PVC labels `openshell.ai/sandbox-attachable=true` plus the
@@ -1687,6 +1698,12 @@ model serves which role is the launch profile's business
   chart never lints clean; the gate command names a tag, and
   `infra/dev-install/lib/chart-lint.test.sh` encodes both directions
   (measured on Helm 4.2.2, #267, 2026-11-27).
+- Helm 4.2.2 validates a `values.schema.json` `pattern` with RE2, which
+  has no lookahead: a regex using `(?!...)` fails `helm lint` with
+  "not valid regex … invalid or unsupported Perl syntax". Keep shape-only
+  expressions in the chart schema and put exclusion rules (`..` segments,
+  leading slash) in the backend loader that reads the same value
+  (measured with the #365 discovery path, 2026-12-06).
 - A StatefulSet's `volumeClaimTemplates` are immutable: any label that
   changes per release (chart version, `app.kubernetes.io/version`) placed
   there makes every `helm upgrade` fail. Keep only stable selector labels
@@ -2300,3 +2317,133 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   non-empty id made the host reject the first frame after every reconnect
   (`channel_invalid_frame`, close 1005) so the outbox never flushed (#353,
   gate 2026-12-05).
+
+## Offerings and delegated identity (M25, code-verified 2026-12-06)
+
+- **Keycloak's single audience is a bare string, and the fallback login
+  token carries `account`.** Any `aud` check looser than "exactly one
+  entry equal to the Jukebox API audience" admits a login token
+  (S20 §4/§9). `azp` is the only claim separating a delegated token from a
+  login token minted by a fallback-mapper client, so the client allow-list
+  is the client gate (`auth/oidc.ts` `verifyDelegatedToken`).
+- **Token exchange is a client switch, not a realm feature.** The
+  requesting client needs `standard.token.exchange.enabled=true`; the
+  exchanged token's single audience comes from the
+  `agents-jukebox-api-audience` client scope's audience mapper
+  (S20 §5–§6). The dev realm ships five clients:
+  `agents-jukebox-console`, `agents-jukebox-console-web`,
+  `agents-jukebox-gateway`, `record-store-artie`, `agents-jukebox-api`.
+- **Migration numbers are not reserved.** The offering release is
+  `025-agent-offering.sql` and the idempotency ledger is
+  `027-provision-requests.sql`; `026-agent-runtime.sql` lands with the M26
+  lane, whose later files are `028`/`029`/`030`/`031` after integration (a
+  branch's numbers can move). Cite the file name, not a plan number.
+- **The idempotency key must not be part of the request hash.** Three
+  identical agents are three keys; a replay under the same key returns the
+  recorded agent only because the hash excludes the key and covers the
+  canonicalised offering form, name, task inputs and first task
+  (`offerings/provision.ts` `provisionRequestHash`).
+- **A ledger row outlives its agent.** The FK is `ON DELETE SET NULL`, so
+  `created` + NULL id means "the agent was deleted; use a new key" (409
+  `provisioning_agent_deleted`), never a second provision. A `failed` row
+  is re-claimable by one atomic takeover; the other retry answers 409
+  `provisioning_in_progress`.
+- **The binding is a provider-name match.** `bindingRef` resolves through
+  `getSharedProvidersByNames([bindingRef])` — the logical binding equals
+  the registered `shared_providers.provider_name`; M25 adds no binding
+  column. An unresolved required binding is requirement
+  `configuration.connections` on the 422, not a `binding_unresolved` code.
+- **A ceiling-refused host is recorded, not granted.** The offering's
+  `allowedHosts` are filtered by the admin ceiling before they reach
+  `agent_config`; the refused hosts land in `agents.offering_pending_openings`
+  and come back as `network-opening` setup entries — never composed, never
+  silently dropped (`offerings/provision.ts` `applyAllowedHosts`).
+- **The offering image comes from the live catalog, never from the
+  contract's examples.** The Record Store example document carries
+  fictional digests; fetch the exact digest-pinned ocbox image from the
+  live catalog row (or the compiled default) for any live row. The console
+  validates against the vendored schemas at
+  `record-store@df1085a3…` (contract v0.2) because the contract repo is
+  private — its files arrived through the authenticated API, not
+  `raw.githubusercontent.com`.
+- **A real `read_write` refusal names a rule, not a value.** Below the
+  mandatory set (`/sandbox`, `/sandbox/shared/<name>` for a shared agent,
+  `/tmp`, `/dev/null`, `/dev/pts`; `/sandbox/home` is under the `/sandbox`
+  parent) an offering baseline is `422 offering_unsupported`
+  with a dotted requirement (`openshell.policy.filesystem.readWrite`), and
+  `networkPolicies` must be empty — the composer owns the network
+  (`policy/offering-baseline.ts`).
+
+## Declarative lifecycle (M26, code-verified 2026-12-06)
+
+- **The M26 live gate is owed, not proved.** The reconciler, idle stop,
+  wake and resume are covered by unit and store suites and were not
+  exercised against the dev gateway from this branch at documentation time.
+  The rows that need live evidence: a chat agent idles to
+  `stopReason: 'idle'` behind the visible `idleStopAt` warning; a message
+  wakes it, OpenCode answers, and the earlier turn is remembered; a message
+  at the running cap is refused `409 running_limit_reached` with the message
+  kept; a gateway outage during a start converges with no user action; a
+  killed session host is restored; and an upgrade restarts no agent. Every
+  network row starts with `deployment.md` § Sandbox egress. Record the
+  probes and quoted values in the milestone notes; this section is not a
+  pass.
+- **The gate needs the rebuilt session host and ocbox.** #374's turn-ending
+  and `host_restart` fixes are in `apps/session-host/src/host.ts`; the host
+  is copied into the ocbox image from `images/ocbox/session-host.pin`, and
+  `aj-hold` ships from `images/ocbox/`. The committed pins (session-host
+  `0.1.0-12`, ocbox `1.19.3-19`) were built from an earlier tree and
+  **predate** the `host_restart` fix, so they are deploy/boot evidence only:
+  a live gate must rebuild the whole chain from the final tip — session-host
+  image → `session-host.pin` → harness-images `ocbox` →
+  `DEFAULT_HARNESS_CATALOG.ocbox` (`apps/backend/src/config.ts`) → console
+  image — then save the live `harnesses.ocbox` row with the new pin, because
+  the boot seed is `ON CONFLICT (key) DO NOTHING` and a committed default is
+  not proof the existing row changed.
+- **The reconciler lease is derived, not configured.** The TTL prices the
+  deployment's loaded deadlines (`index.ts`): the shipped 45 s delete
+  default gives a 2 880 000 ms envelope and a 2 940 000 ms (49 min) lease.
+  Only a loop built without those values falls back to the compiled 80 s
+  delete maximum — 2 950 000 ms → 3 000 000 ms (50 min). The derivation
+  sums the delete admission plus the `waitDeleted` leg, seven create-class
+  and six read-class RPC deadlines plus the paginated profile list, the awaited
+  ConfigMap GET, 19 database statements under both statement and query
+  timers, 16 pool checkouts and one minute of slack. Raising any deployment
+  deadline lengthens the crash-recovery window, because an expired lease is
+  the only takeover.
+- **`waitDeleted` takes whole seconds.** The SDK poll is called with
+  `Math.ceil(deleteTimeoutMs / 1000)` (`gateway/client.ts`), which is why the
+  lease envelope prices the wait leg as a ceil, not the raw millisecond
+  value.
+- **The database pool's timers are authoritative.** `loadDatabaseConfig`
+  deletes a `DATABASE_URL`'s `statement_timeout` and `query_timeout` query
+  parameters, so pg's URI-over-options precedence cannot raise the deadlines
+  the lease is priced from; the environment values are the contract.
+- **The session presence word is last-writer-wins.** `agent_status.session_state`
+  is overwritten by whichever session reported last, so the idle rule tests
+  every session's newest `turn_started` in the current run, closed only by a
+  `turn_ended` carrying the same host incarnation (`hostId`). An open turn
+  blocks regardless of age: a long turn is never stopped. Only a bare
+  `working`/`blocked` status word with no live marker ages, past the
+  two-sweep stale-word grace; an `error` word is terminal evidence from its
+  stamp. Turns end at the source: the host emits `turn_ended` on a
+  recoverable prompt failure and on a harness exit mid-turn, and at boot it
+  appends `turn_ended` reason `host_restart` for every turn another
+  incarnation left open (idempotent on a second boot). The boot evidence is
+  the journal's turn-ownership record, which survives the event ACK that
+  trims a persisted `turn_started`, so an ACKed turn cannot escape the rule;
+  the boot end repeats the starting incarnation's id, so SQL pairs it with
+  that start and a delayed replay of it can never close a newer turn
+  (ADR-018 r6). The same rule makes the host defer live frames until the
+  boot replay flush: seq order is emission order.
+- **A refused wake keeps the message.** A cap-refused message commits its
+  user event and prompt row with `delivered_at IS NULL`; that row is the
+  durable undelivered mark, and the client's retry is a start, not a
+  re-send. The wake itself is one idempotent running intent per burst.
+- **Resume is a catalog + adapter decision, and a failed load is not a
+  command failure.** The console sends `session_load` only when the harness
+  catalog's `sessionResume` is true (ocbox seeds true and
+  `OpenCodeAdapter.canResume` is true); otherwise, or when the load fails,
+  the host starts a new harness session and marks it with `continuesFrom`,
+  which is the chat's restart boundary. A live multi-turn resume proof is
+  the gate's, not this section's.

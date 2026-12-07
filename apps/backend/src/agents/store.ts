@@ -49,6 +49,11 @@ import {
   replaceAgentConfig,
   replaceShares,
   type ShareGrant,
+  setAgentOfferingAllowedHosts,
+  setAgentOfferingAttachFailure,
+  setAgentOfferingHostsError,
+  setAgentOfferingPendingOpenings,
+  setAgentOfferingStartError,
   stampAgentUpdatedAt,
   updateAgent,
 } from '../db/index.js';
@@ -146,6 +151,17 @@ export interface AgentStore {
   // admin panel and by the create compose; written by the PUT-override
   // route. Applies at the NEXT recreate only — never a live apply.
   getPolicyOverride(agentId: string): Promise<PolicyOverrideRow | undefined>;
+  // #367 — the offering provisioning state surfaces: the hosts the ceiling
+  // refused (pending network openings; never composed) and the last
+  // auto-start failure code (cleared on the next successful start).
+  setOfferingPendingOpenings(agentId: string, hosts: readonly string[]): Promise<void>;
+  setOfferingAttachFailure(
+    agentId: string,
+    failure: { code: string; providers: string[] } | null,
+  ): Promise<void>;
+  setOfferingAllowedHosts(agentId: string, hosts: readonly string[]): Promise<void>;
+  setOfferingHostsError(agentId: string, error: string | null): Promise<void>;
+  setOfferingStartError(agentId: string, error: string | null): Promise<void>;
   putPolicyOverride(input: {
     agentId: string;
     rawYaml: string;
@@ -195,5 +211,12 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     listApprovedRuleAudit: (agentId) => listApprovedRuleAudit(db, agentId),
     getPolicyOverride: (agentId) => getPolicyOverride(db, agentId),
     putPolicyOverride: (input) => putPolicyOverride(db, input),
+    setOfferingPendingOpenings: (agentId, hosts) =>
+      setAgentOfferingPendingOpenings(db, agentId, hosts),
+    setOfferingAttachFailure: (agentId, failure) =>
+      setAgentOfferingAttachFailure(db, agentId, failure),
+    setOfferingAllowedHosts: (agentId, hosts) => setAgentOfferingAllowedHosts(db, agentId, hosts),
+    setOfferingHostsError: (agentId, error) => setAgentOfferingHostsError(db, agentId, error),
+    setOfferingStartError: (agentId, error) => setAgentOfferingStartError(db, agentId, error),
   };
 }

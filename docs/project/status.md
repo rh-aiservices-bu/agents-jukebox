@@ -4,24 +4,80 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-06 (**M24 — Chat interface is merged into `dev`**; the
-0.7.0 stable step follows). `dev` = `eaa4a5ae` = `origin/dev` (PR #441);
-`main` = `d010411d` with tag **`v0.6.0`** until the 0.7.0 release PR. The
-version surfaces on `dev` are 0.7.0; `aj-dev` runs the M24 gate console
-image (`86cb9f5`, rev 26), gateway **OpenShell 0.1.11**.
+Updated: 2026-12-06 (**0.7.0 is released; M30 and M25 are merged**).
+`main` = `a17e7d129` with annotated tag **`v0.7.0`** (release console image
+`0.7.0@sha256:0f5cb6bf…`); `dev` = `35c4ccfc4` (M24, the release
+back-merge, M30 and M25). `aj-dev` runs the M25 milestone image
+(`milestone-m25-offerings-c3ad64b@sha256:56099e3a…`, chart 0.7.0, helm
+rev 31) with delegated identity on; gateway **OpenShell 0.1.11**.
 
 ## Repository
 
-- `dev` = `eaa4a5ae` = `origin/dev` — PR #441 merged
-  `milestone/m24-chat-interface` (`86cb9f57`; base `9bdd01d3`), 2026-12-06,
-  CI green (Quality + Test incl. the `postgres:16` job). Earlier Phase 5
-  merges: M23 PR #435 (`ec06dda4`) + #436, M22 (`6cf3395f`), M32
-  (`7e8247ef`).
-- `milestone/m24-chat-interface` — #359–#363 + #438; the five feature
-  issues closed with the merge, #363 closes with the stable step.
-  Milestone #28.
-- `main` = `d010411d`, annotated tag `v0.6.0`. The 0.7.0 release PR
-  (`dev` → `main`), tag and back-merge are the remaining release steps.
+- `dev` = `35c4ccfc4` = `origin/dev` — the M24 merge (PR #441, `eaa4a5ae`),
+  the release docs (#446, `3972a962`), the `main` back-merge (PR #449), M30
+  (PR #448) and M25 (PR #459). CI green throughout.
+- `milestone/m30-credential-guards` — #275, #343, #342 and #443; merged by
+  PR #448; milestone #34 closed 4/4.
+- `milestone/m25-offerings` — #364, #365, #366, #367 and #417; merged by PR
+  #459; milestone #29 closed 5/5.
+- `main` = `a17e7d129` — the 0.7.0 release merge (PR #447) with annotated
+  tag `v0.7.0`; the tag built the release console image
+  (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`) and
+  the release session host.
+- `milestone/m24-chat-interface` — #359–#363 + #438; merged by PR #441.
+  Milestone #28: all issues closed.
+
+## M25 — Offerings and delegated identity (delivered)
+
+Merged by PR #459 (`35c4ccfc4`); milestone #29 closed 5/5. A trusted client
+(`record-store-artie`) can act for a signed-in user on a reviewed route list
+with a Keycloak access token whose audience is exactly `agents-jukebox-api`
+(`azp` allow-listed, never admin, `via` on the audit binding; the cookie
+path and its Origin rule are unchanged). The console resolves and validates
+a Record Store v0.2 offering itself (platform-configured sources, a pinned
+40-hex commit, the vendored schemas at `df1085a3`, strict YAML, a bounded
+input-pattern subset), records the release on the agent (migration 025:
+offering id/version/source, image pin, resources, interface list, skill
+revisions, filesystem baseline) and composes the recorded image/resources on
+create and recreate (approved registries, no catalog fallback for offering
+agents). `POST /api/agents/from-offering` takes the document or a reference
+with an idempotency key backed by `provision_requests` (migration 027: claim
+token, holder fencing, states `pending`/`created`/`failed`, 409 on a
+different body, same-key resume), attaches shared providers through the one
+env-var guard under the per-agent lock, records ceiling-refused openings as
+setup entries (never grants), is cap-aware on start and reports
+`GET /api/agents/:id/setup` names-only. ADR-017 (`decided`) amends ADR-011
+(bearer path) and ADR-010 (provenance). Gate 2026-12-06 on the branch image
+(rev 31): realm reconciled, delegated exchange + identical agent list,
+provision from an offering (recorded release, pinned pod image, running),
+unsupported 422, recreate keeps the release across a catalog change, old-way
+agent starts, 409 / 403 off-list / 401 wrong-audience negatives. The
+follow-ups (#454–#458) cover the binding-ref column, the credential link,
+an actionable pending request, and the provisioning retry/fencing edge
+cases.
+
+## M30 — Credential and audit guards (delivered)
+
+Merged by PR #448 (`3e7ba070f`); milestone #34 closed 4/4. Every audited
+route now keeps its line after a committed write whatever the HTTP answer:
+the config PUT's post-commit span emits `agent.config` exactly once before
+rethrowing today's 500, the shared-providers PUT and the credential
+create/delete routes write their line before the `config_version` bump
+(#275, #443; ADR-015 gained the 2026-12-06 amendment). One pure
+`taken-env-vars` function composes every variable already taken on an
+agent — existing relayed credentials, the session channel's reserved key,
+the platform provider's committed and stored keys, and attached shared
+providers — and both the credential create and the shared-provider attach
+refuse collisions with `400 credential_env_var_conflict` /
+`shared_provider_env_var_conflict`, naming the variable and a non-secret
+source (#343, #342). The attach path holds the per-agent lock, an empty
+replace performs no gateway read, registration warns via
+`platformEnvConflicts` (admin UI, both themes) instead of refusing, and the
+guards read a provider instance's stored credential key names (values
+redacted by the gateway, never read). Gate 2026-12-06 on the branch image
+(rev 29): four credential rows and the provider rows — colliding attach
+refused, non-colliding attach + start `running`, warning UI in both themes.
+No schema, runtime-composition or chart change.
 
 ## M24 — Chat interface (delivered)
 
@@ -85,22 +141,27 @@ ADR-016 and S18/S19.
 
 ## Live state (`aj-dev`)
 
-- Console runs the M24 gate image
-  (`quay.io/rh-aiservices-bu/agents-jukebox:milestone-m24-chat-interface-86cb9f5@sha256:afa1d72c…`,
-  helm rev 26); `/api/health` and `/api/ready` 200; the boot log shows
-  `session presence tiers cleared`.
-- The ocbox catalog row was updated through the admin API (audited):
-  `ocbox:1.19.3-15@sha256:0a7c6a09…` with the chat interface and the
-  session command; the previous row is saved in the gate evidence.
-- Gate agents: `a-m24-ocbox` (stopped; kept as the demo agent), the
-  qcbox test agent deleted, the egress probe deleted. No `m32-*` agents
-  remain.
+- Console runs the **M30 milestone image**
+  (`milestone-m30-credential-guards-2612a2a@sha256:17e69d94…`, chart 0.7.0,
+  helm rev 29) — the 0.7.0 release image was rev 28; `/api/health` and
+  `/api/ready` 200, no ERROR in the boot log.
+- The 0.7.0 demonstration passed on this deploy: open the ocbox agent,
+  talk, approve once, reload, find the history (session `b928e279…`, seq
+  1–18 before and after).
+- The ocbox catalog row is `ocbox:1.19.3-15@sha256:0a7c6a09…` with the
+  chat interface and the session command; the session-host pin is
+  `0.1.0-10`. The previous row is saved in the gate evidence.
+- Gate agents: `a-m24-ocbox` (the demo agent); the qcbox test agent and
+  the egress probe were deleted.
 - Gateway **OpenShell 0.1.11**, `maasProxy` enabled; the `aj-dev`
   registration and port-forward are session artifacts of the ephemeral
   container.
 
 ## Known limitations and open work
 
+- **#450** — the first message of a brand-new session can fail with
+  `session_not_loaded` (the outbox can deliver before the host loads the
+  session; a resend works) — seen once in the 0.7.0 demo.
 - **#373** — declarative lifecycle/reconciler: the M24 gate's cold start
   (image pull > 30 s) left the session host unstarted until a recreate;
   also the console-restart-during-host-start window.
@@ -108,9 +169,18 @@ ADR-016 and S18/S19.
 - **#423** — browser rows that load the console URL from a sandbox fail
   DNS resolution; **#424** — `install.sh profiles` rewrites only ccbox for
   the MaaS proxy.
-- **#393** (advisor API proposals approve to an inert rule), **#343**
-  (relayed-credential collision), **#323** (`helm_converge`), **#275**,
-  **#274**, **#271**, **#135** remain backlog.
+- **#393** (advisor API proposals approve to an inert rule), **#323**
+  (`helm_converge`), **#274**, **#271**, **#135** remain backlog. **#444**
+  (a DB constraint for one env var per agent, for the multi-replica work)
+  is in M28; the standalone #334 platform guard stays profile-based while
+  the #342 shared-provider guards read stored credential names.
+- **#454–#458** — M25 offering follow-ups: a logical `binding_ref` on the
+  registry, a credential-to-connection link, an actionable pending network
+  request for a refused opening, and the provisioning retry/fencing edge
+  cases (the last two from #367's acceptance).
+- An offering's `model` connection cannot bind to the harness's own platform
+  provider (the #342 guard refuses the duplicate env var); it must bind a
+  registered provider whose key differs. Documented in the M25 gate notes.
 - 200 DB-gated backend tests skip in-container; CI's `postgres:16` job is
   their evidence.
 - Reload with no session id opens the newest session (a recorded
@@ -118,9 +188,7 @@ ADR-016 and S18/S19.
 
 ## Owner actions
 
-1. **0.7.0 stable step** — dev → main PR, tag `v0.7.0`, release image,
-   deploy and the demonstration scenario (open an agent, talk, approve,
-   reload, find the history). Lane A holds the owner's 2026-12-06 grant
-   for this run.
-2. Nothing else outstanding; the next milestones are M26 (lane A) and
-   M30/M25/M33 (lane B).
+None outstanding for 0.7.0, M30 or M25. The next milestones are M26
+(declarative lifecycle, lane A) and M33 (offerings on sessions) then M27
+(lane B); the gate findings #445 (sidebar layout), #450 (first-message race),
+the #373 supervision gap and #454–#458 are backlog.

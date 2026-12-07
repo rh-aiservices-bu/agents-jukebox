@@ -217,7 +217,7 @@ describe('AgentConfigTab', () => {
 
   it('Restart fires the recreate POST once, toasts, refreshes the store and re-runs the loader', async () => {
     const handlers = configHandlers({ restartRequired: true });
-    handlers[`POST /api/agents/${AGENT_OWNED.id}/recreate`] = { status: 202, body: {} };
+    handlers[`POST /api/agents/${AGENT_OWNED.id}/recreate`] = { status: 200, body: {} };
     handlers['GET /api/agents'] = {
       status: 200,
       body: { agents: [], total: 0, truncated: false },

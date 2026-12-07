@@ -1,0 +1,56 @@
+#!/bin/sh
+# aj-hold — the agent-side idle hold (#374, M26 26.3).
+#
+# The console stops an idle agent unless a hold is in effect. This command is
+# the sandbox's way to ask for one: it writes ONE epoch-seconds expiry line to
+# $HOME/.jukebox/idle-hold, which the reconciler reads with one bounded exec
+# only when the idle deadline is due. Releases are `release`/`off`/`0`.
+#
+#   usage: aj-hold [<n><s|m|h|d>]   (default 1h, max 24h)
+#          aj-hold release|off|0    (remove the hold)
+#
+# No secrets, no network, no console value: the argument is a duration.
+set -eu
+
+HOLD_FILE="${HOME:?HOME is not set}/.jukebox/idle-hold"
+
+case "${1:-1h}" in
+  release|off|0)
+    rm -f "$HOLD_FILE"
+    exit 0
+    ;;
+esac
+
+spec="${1:-1h}"
+case "$spec" in
+  *s) n="${spec%s}" mult=1 ;;
+  *m) n="${spec%m}" mult=60 ;;
+  *h) n="${spec%h}" mult=3600 ;;
+  *d) n="${spec%d}" mult=86400 ;;
+  *)
+    echo "usage: aj-hold [<n><s|m|h|d>] | release" >&2
+    exit 2
+    ;;
+esac
+case "$n" in
+  ''|*[!0-9]*)
+    echo "usage: aj-hold [<n><s|m|h|d>] | release" >&2
+    exit 2
+    ;;
+esac
+
+seconds=$((n * mult))
+if [ "$seconds" -le 0 ]; then
+  echo "aj-hold: the duration must be positive" >&2
+  exit 2
+fi
+# The console ignores a hold more than 24 h ahead (a hand-written far-future
+# file cannot hold); cap here so `aj-hold 7d` still means "the maximum".
+if [ "$seconds" -gt 86400 ]; then
+  seconds=86400
+fi
+
+mkdir -p "$(dirname "$HOLD_FILE")"
+expiry=$(( $(date +%s) + seconds ))
+printf '%s\n' "$expiry" > "$HOLD_FILE"
+echo "idle hold until $expiry"

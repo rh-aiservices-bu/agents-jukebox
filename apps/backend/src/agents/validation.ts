@@ -17,11 +17,13 @@ import {
   isConsoleChannelHost,
   isFullGroupPath,
   isReservedAgentEnvName,
+  isValidQuotaValue,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
   PRINCIPAL_TYPES,
   type PrincipalType,
+  QUOTAS_MAX_VALUE,
   SHARED_PROVIDERS_MAX,
   SHARED_REGISTRY_TEXT_MAX_LENGTH,
   STORAGE_MODES,
@@ -381,4 +383,23 @@ export function parseReplaceSharedProvidersBody(
     }
   }
   return ok({ providerNames: names });
+}
+
+/** #374 — `PUT /api/agents/:id/keep-running`: exactly one integer `minutes`
+ *  (0 = off, 1..QUOTAS_MAX_VALUE). The route clamps it to the admin cap
+ *  before the store write. */
+export function parseKeepRunningBody(body: unknown): Validated<{ minutes: number }> {
+  if (!isPlainObject(body)) {
+    return fail('invalid_body', 'request body must be a JSON object');
+  }
+  if (!hasOnlyKeys(body, ['minutes'])) {
+    return fail('invalid_body', 'request body contains an unsupported field');
+  }
+  if (!isValidQuotaValue(body.minutes)) {
+    return fail(
+      'invalid_minutes',
+      `minutes must be an integer between 0 and ${QUOTAS_MAX_VALUE} (0 = off)`,
+    );
+  }
+  return ok({ minutes: body.minutes });
 }

@@ -53,6 +53,13 @@ export interface SharedProviderSummary {
   harness: Harness | null; // null = available for any harness
   hosts: string[]; // exact lowercase hostnames, no wildcards
   envVar: string; // the provider's credential env-var NAME (never a value)
+  // #342 — the harnesses whose platform/harness-consumed credential env
+  // table contains `envVar` (`platformEnvConflicts`), never stored. A
+  // non-empty list is a registration warning: an agent of that harness
+  // cannot attach this provider (the attachment is refused with
+  // `shared_provider_env_var_conflict`), because its platform provider
+  // already supplies the name.
+  platformEnvConflicts: Harness[];
 }
 
 export interface SharedProvider extends SharedProviderSummary {

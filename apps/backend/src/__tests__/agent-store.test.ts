@@ -63,6 +63,22 @@ function agentRowFixture(shares: unknown[]): Record<string, unknown> {
     shared_volume_name: null,
     generation: 1,
     sandbox_name: agentSandboxName(AGG_AGENT_ID),
+    // #366 — the SELECT * row shape: all seven offering columns are NULL for
+    // an agent created the old way.
+    offering_id: null,
+    offering_version: null,
+    offering_source: null,
+    image_pin: null,
+    runtime_resources: null,
+    policy_baseline: null,
+    skill_revisions: null,
+    // #367 — the SELECT * shape's offering status columns, NULL for an old-way agent.
+    offering_connections: null,
+    offering_pending_openings: null,
+    offering_start_error: null,
+    offering_attach_failure: null,
+    offering_allowed_hosts: null,
+    offering_hosts_error: null,
     created_at: new Date('2026-01-01T00:00:00.000Z'),
     updated_at: new Date('2026-01-01T00:00:00.000Z'),
     shares,
@@ -338,6 +354,13 @@ describe('listAllAgents', () => {
       volume_name: 'agent-a0000000-0000-4000-8000-000000000001',
       shared_volume_name: null,
       generation: 1,
+      offering_id: null,
+      offering_version: null,
+      offering_source: null,
+      image_pin: null,
+      runtime_resources: null,
+      policy_baseline: null,
+      skill_revisions: null,
       created_at: new Date('2026-01-01T00:00:00.000Z'),
       updated_at: new Date('2026-01-01T00:00:00.000Z'),
     };
@@ -358,6 +381,32 @@ describe('listAllAgents', () => {
         updatedAt: '2026-01-01T00:00:00.000Z',
       },
     ]);
+  });
+
+  // #366 (round 5) — a JSON-null/non-object offering column (jsonb 'null' is
+  // not SQL NULL, so an old hand-edited row can carry one) maps WITHOUT an
+  // untyped throw; the creation composer's validators refuse it typed.
+  it('maps a JSON-null offering column without throwing', async () => {
+    const row = {
+      ...agentRowFixture([]),
+      offering_id: 'example-offering',
+      offering_version: '1.0.0',
+      offering_source: { source: 'unverified', sha256: 'a'.repeat(64) },
+      image_pin: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0@sha256:${'b'.repeat(64)}`,
+      runtime_resources: null,
+      policy_baseline: {
+        version: 1,
+        filesystem: { readOnly: [], readWrite: ['/sandbox'] },
+        landlock: { compatibility: 'hard_requirement' },
+        networkPolicies: {},
+      },
+      skill_revisions: [],
+    };
+    const fake = { query: vi.fn().mockResolvedValue({ rows: [row] }) };
+    const [agent] = await listAllAgents(fake);
+    expect(agent?.offering?.id).toBe('example-offering');
+    expect(agent?.offering?.runtime).toBeNull();
+    expect(agent?.offering?.imageDigest).toBe(`sha256:${'b'.repeat(64)}`);
   });
 
   // #183 — the LIMIT param: appended AFTER the load-bearing ORDER BY.

@@ -11,8 +11,8 @@
 // catalog answer is deterministic regardless of the agent's state.
 import { randomUUID } from 'node:crypto';
 import type { Agent, Harness, HarnessCatalogEntry } from '@agents-jukebox/shared';
-import { isExposureDeclared } from '@agents-jukebox/shared';
-import { AGENT_LABEL_KEY, projectAgentStatus } from '../agents/runtime.js';
+import { agentExposure } from '@agents-jukebox/shared';
+import { AGENT_LABEL_KEY, observedStateOf } from '../agents/runtime.js';
 import {
   errorCode,
   type GatewayClient,
@@ -73,7 +73,7 @@ export function readSandboxState(
     onForeign?.(sandbox.name);
     return { kind: 'unknown' };
   }
-  if (projectAgentStatus(sandbox, agent.id) !== 'running') {
+  if (observedStateOf(sandbox, agent.id) !== 'running') {
     return { kind: 'not_running' };
   }
   return { kind: 'running', sandbox };
@@ -178,11 +178,14 @@ export function createAppExposure(deps: {
     agent: Agent,
     readSandbox: () => Promise<SandboxState>,
   ): Promise<AppDecision> {
-    const row = await catalogRow(agent.harness, true);
-    if (row === undefined || !isExposureDeclared(row)) {
+    // #366 — an offering agent's recorded `web` interface is the exposure
+    // authority; only an old-way agent reads the harness catalog row.
+    const row = agent.offering === undefined ? await catalogRow(agent.harness, true) : undefined;
+    const exposure = agentExposure(agent, row);
+    if (exposure === undefined) {
       return { kind: 'none' };
     }
-    const serviceName = row.serviceName as string;
+    const serviceName = exposure.serviceName;
     const state = await readSandbox();
     if (state.kind === 'unknown') {
       return unavailable('status_unknown', agent);
@@ -246,19 +249,13 @@ export function createAppExposure(deps: {
   }
 
   async function ensure(agent: Agent): Promise<ServiceEndpointView | undefined> {
-    const row = await catalogRow(agent.harness, false);
-    if (
-      row === undefined ||
-      row.exposedPort === null ||
-      row.exposedPort === undefined ||
-      row.serviceName === null ||
-      row.serviceName === undefined ||
-      !isExposureDeclared(row)
-    ) {
+    const row = agent.offering === undefined ? await catalogRow(agent.harness, false) : undefined;
+    const exposure = agentExposure(agent, row);
+    if (exposure === undefined) {
       return undefined;
     }
-    const serviceName: string = row.serviceName;
-    const targetPort: number = row.exposedPort;
+    const serviceName: string = exposure.serviceName;
+    const targetPort: number = exposure.targetPort;
     let listed: ServiceEndpointView[];
     try {
       listed = await gateway.listServices(agent.sandboxName);

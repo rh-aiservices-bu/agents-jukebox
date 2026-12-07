@@ -16,7 +16,11 @@
 //   reads happen inside the call, so an injected test fake touches no
 //   filesystem.
 // - A 10 s timeout fails loud — a hung API server must never hang seeding or
-//   a PVC provision. The timeout text is per caller (greppable).
+//   a PVC provision. It is a WALL-CLOCK deadline over the whole request (a
+//   timer from call start to settle), not only the socket-inactivity
+//   `setTimeout`: a response that trickles below the byte cap can otherwise
+//   outlive any per-step budget (the reconciler lease prices this call as a
+//   fixed 10 s bound). The timeout text is per caller (greppable).
 // - The response body is capped at 4 MiB (etcd caps one object at 1 MiB, so
 //   a max-size ConfigMap fits; 4 MiB is generous) — an unbounded read of a
 //   misrouted response is not an option.
@@ -120,14 +124,24 @@ export function createKubernetesRequest(options: {
   return (req) => {
     const { promise, resolve, reject } = withResolvers<{ status: number; body: string }>();
     let settled = false;
+    let deadline: NodeJS.Timeout | undefined;
+    let response: KubeResponse | undefined;
+    const clearDeadline = (): void => {
+      if (deadline !== undefined) {
+        clearTimeout(deadline);
+        deadline = undefined;
+      }
+    };
     const succeed = (value: { status: number; body: string }): void => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       resolve(value);
     };
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       reject(err);
     };
 
@@ -155,6 +169,7 @@ export function createKubernetesRequest(options: {
       req.url,
       { method: req.method, ca, rejectUnauthorized: true, headers },
       (res) => {
+        response = res;
         const chunks: Buffer[] = [];
         let total = 0;
         res.on('data', (chunk: Buffer) => {
@@ -179,11 +194,25 @@ export function createKubernetesRequest(options: {
     // Fail loud on a hung API — seeding and PVC provisioning must never
     // hang. The caller supplies the text (ConfigMap name/URL, or PVC
     // method/path) so every timeout is greppable like its sibling failures.
+    // Two bounds, both 10 s: the socket-inactivity `setTimeout` (a dead
+    // peer) and the WALL-CLOCK timer below (a peer that keeps trickling
+    // below the byte cap). The wall clock is what the reconciler lease
+    // prices; without it a slow response could outlive the whole step.
     clientReq.setTimeout(KUBERNETES_TIMEOUT_MS, () => {
       const err = new Error(options.timeoutMessage({ method: req.method, url: req.url, pathname }));
       fail(err);
       clientReq.destroy(err);
     });
+    if (!settled) {
+      deadline = setTimeout(() => {
+        const err = new Error(
+          options.timeoutMessage({ method: req.method, url: req.url, pathname }),
+        );
+        fail(err);
+        clientReq.destroy(err);
+        response?.destroy(err);
+      }, KUBERNETES_TIMEOUT_MS);
+    }
     if (bodyStr !== undefined) {
       clientReq.write(bodyStr);
     }

@@ -32,6 +32,7 @@ import {
   Label,
   PageSection,
   Spinner,
+  Stack,
   Tab,
   Tabs,
   TabTitleText,
@@ -39,7 +40,6 @@ import {
   Tooltip,
   Truncate,
 } from '@patternfly/react-core';
-import CommentIcon from '@patternfly/react-icons/dist/esm/icons/comment-icon';
 import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
 import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
 import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external-link-alt-icon';
@@ -50,11 +50,12 @@ import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Chat } from '../chat/Chat';
 import { AgentConfigTab } from '../components/AgentConfigTab';
+import { AgentKeepRunningSection } from '../components/AgentKeepRunningSection';
 import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
 import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
 import { AgentSharingTab } from '../components/AgentSharingTab';
-import { AgentStatusLabel } from '../components/AgentStatusLabel';
+import { AgentStatusLabel, SLEEPING_COPY } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
 import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
@@ -98,30 +99,6 @@ const TERMINAL_EMPTY_STATE: Record<
   error: {
     titleText: 'The agent is in an error state',
     body: 'Stop and start it again; the terminal opens when it is running.',
-  },
-};
-
-// #361 (24.3) — the Chat tab's start prompt for every non-`running` status
-// (the running case renders #359's streamed view instead).
-const CHAT_EMPTY_STATE: Record<
-  Exclude<AgentStatus, 'running'>,
-  { titleText: string; body: string }
-> = {
-  off: {
-    titleText: 'The agent is not running',
-    body: 'Start the agent to chat with it.',
-  },
-  starting: {
-    titleText: 'The agent is starting',
-    body: 'Chat opens as soon as the agent is running.',
-  },
-  stopping: {
-    titleText: 'The agent is stopping',
-    body: 'Start it again once it is off to chat with it.',
-  },
-  error: {
-    titleText: 'The agent is in an error state',
-    body: 'Stop and start it again; chat opens when it is running.',
   },
 };
 
@@ -450,9 +427,29 @@ export function AgentPage() {
 
   const { agent } = view;
   // Same projection as `liveStatus` above (which the pane-title effect
-  // reads); `view.kind` is `ready` past the early returns.
+  // reads); `view.kind` is `ready` past the early returns. #373 — the code
+  // follows its status source: the polled summary's when it exists (beyond
+  // the list cap the detail's own read stands in).
   const status = liveStatus ?? agent.status;
+  const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
+  // #374 — the idle-stop projection follows the polled list when it carries
+  // the fields (the detail is the fallback). An explicit null from the list
+  // is authoritative: no stale "Sleeping" or warning from a lagging detail.
+  const stopReason =
+    storeSummary !== undefined && storeSummary.stopReason !== undefined
+      ? storeSummary.stopReason
+      : agent.stopReason;
+  const idleStopAt =
+    storeSummary !== undefined && storeSummary.idleStopAt !== undefined
+      ? storeSummary.idleStopAt
+      : (agent.idleStopAt ?? null);
+  const keepRunningUntil =
+    storeSummary !== undefined && storeSummary.keepRunningUntil !== undefined
+      ? storeSummary.keepRunningUntil
+      : (agent.keepRunningUntil ?? null);
+  const idleStopDue =
+    status === 'running' && idleStopAt !== null && new Date(idleStopAt).getTime() > Date.now();
 
   return (
     <>
@@ -474,7 +471,7 @@ export function AgentPage() {
           <div>
             <Title headingLevel="h2">{agent.name}</Title>
             <Flex gap={{ default: 'gapSm' }}>
-              <AgentStatusLabel status={status} />
+              <AgentStatusLabel status={status} errorCode={errorCode} stopReason={stopReason} />
               {/* #361 — the page's agent-level presence, outside the selected
                   conversation: a chat-declared agent's header follows the
                   session tier on the same 500 ms poll as the cards. A
@@ -544,6 +541,19 @@ export function AgentPage() {
             )}
           </Flex>
         </Flex>
+        {/* #374 — the idle-stop copy: a sleeping agent wakes on a message;
+            a running agent publishes its warning deadline (≤ 30 s stale). */}
+        {status === 'off' && stopReason === 'idle' && (
+          <Alert variant="info" isInline isLiveRegion title={`${SLEEPING_COPY}.`} />
+        )}
+        {idleStopDue && idleStopAt !== null && (
+          <Alert
+            variant="info"
+            isInline
+            isLiveRegion
+            title={`Sleeps at ${new Date(idleStopAt).toLocaleString()} unless it gets a message.`}
+          />
+        )}
       </PageSection>
       <PageSection isFilled>
         {chatResolved ? (
@@ -567,21 +577,21 @@ export function AgentPage() {
                   isPlain
                   title="Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress."
                 />
-                {status === 'running' ? (
-                  // Rendered only while selected: the Tabs block keeps mounted
-                  // children in the DOM across switches, and a hidden Chat
-                  // would hold a stream slot; unmounting closes its EventSource.
-                  activeTab === 'chat' && (
-                    <Chat agentId={agent.id} canDelete={agent.role === 'owner'} />
-                  )
-                ) : (
-                  <EmptyState
-                    titleText={CHAT_EMPTY_STATE[status].titleText}
-                    headingLevel="h3"
-                    icon={CommentIcon}
-                  >
-                    <EmptyStateBody>{CHAT_EMPTY_STATE[status].body}</EmptyStateBody>
-                  </EmptyState>
+                {/*
+                  #375 — the Chat tab opens for every status: a stopped
+                  agent's chat is woken by opening it (one start intent) and
+                  a message. Rendered only while selected: the Tabs block
+                  keeps mounted children in the DOM across switches, and a
+                  hidden Chat would hold a stream slot; unmounting closes
+                  its EventSource. A metadata-only administrator never wakes.
+                */}
+                {activeTab === 'chat' && (
+                  <Chat
+                    agentId={agent.id}
+                    agentStatus={status}
+                    wakeOnOpen={agent.role !== 'admin'}
+                    canDelete={agent.role === 'owner'}
+                  />
                 )}
               </Tab>
             )}
@@ -660,12 +670,21 @@ export function AgentPage() {
               config GET lazy; the per-agent reset above unmounts the tab
               on id change. */}
             <Tab eventKey="configuration" title={<TabTitleText>Configuration</TabTitleText>}>
-              <AgentConfigTab
-                agent={agent}
-                status={status}
-                canManage={canManage}
-                isAdmin={isAdmin}
-              />
+              <Stack hasGutter>
+                <AgentKeepRunningSection
+                  agent={{ ...agent, keepRunningUntil }}
+                  canManage={canManage}
+                  onChanged={(until) =>
+                    setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
+                  }
+                />
+                <AgentConfigTab
+                  agent={agent}
+                  status={status}
+                  canManage={canManage}
+                  isAdmin={isAdmin}
+                />
+              </Stack>
             </Tab>
             {/* #93 — the admin-only advanced policy panel. Session-gated
               (presentation only); the backend re-decides on every call

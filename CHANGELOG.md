@@ -8,6 +8,305 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- feat(m25): provision agents from offering documents (#367, M25) — `POST
+  /api/agents/from-offering` creates an agent from a Record Store v0.2
+  offering (the document itself, or a reference to an approved repository at
+  a full commit), validates it against the deployment (enabled harness,
+  approved digest-pinned image, supported interface, policy baseline,
+  resolvable required bindings and task inputs with defaults applied),
+  records the release and the connection declarations on the agent, attaches
+  the offering's shared providers through the same #342 attach guard as the
+  shared-providers PUT, writes its allowed hosts under the admin ceiling
+  (a refused host is never granted) and starts the agent when no required
+  connection is missing. Requests are idempotent per owner and key: the
+  request hash excludes the key, a replay returns the recorded agent with
+  200, a different body under the same key is 409 `idempotency_conflict`,
+  and a crash after the ledger insert resumes on the same agent (re-applying
+  its hosts and starting it when its setup is complete); a concurrent
+  duplicate of the same key never creates a second agent or rolls back the
+  winner's — it returns the winner's agent or 409
+  `provisioning_in_progress`; a pending row carries a heartbeat and a retry
+  may take over a crashed winner once the lease (3x the poll window) expired,
+  with a per-step heartbeat during long binds and a `holder` fencing token so
+  a stalled attempt can never publish or delete over the takeover, while a
+  fresh pending stays in-progress and cross-key name reuse answers
+  `agent_name_taken`; a post-commit provider attach or runtime start failure
+  keeps the agent published with names-only `provider`/`binding` or `start`
+  setup entries and the same key resumes that step (including a `hosts`
+  entry for a failed host write; its resumed write starts the agent and keeps
+  the re-derived `network-opening` marker), every mutating step re-verifies
+  the attempt holder, a rollback is claimed by a holder CAS that keeps the
+  row/hash before any delete (a lost lease never removes a takeover's agent;
+  a different body on the same key still conflicts during cleanup), adoption
+  uses the row's recorded intended agent id rather than a name lookup, and a
+  running-cap or credential-auto-start failure keeps `created` with a `start`
+  setup entry; the winner publishes the agent id together with
+  `created` only after every durable step and the start attempt (a duplicate
+  never sees a half-provisioned agent, and a completed replay is a pure
+  read); the ledger's `pending|created|failed` state
+  makes a deleted agent's key answer `provisioning_agent_deleted` and lets
+  one retry take over a failed pre-create attempt. The auto-start runs the
+  start route's `checkRunningCap` (cap → that route's 409, agent created and
+  stopped) and records a runtime start failure as a `start` setup entry;
+  offering hosts the admin ceiling refused are recorded on the agent and
+  reported as `network-opening` setup entries — never composed, never
+  silently dropped. Migration
+  `027-provision-requests.sql` adds the ledger and the
+  `agents.offering_connections` column; `GET /api/agents/:id/setup` reports
+  the missing setup entries by id, name and binding ref only. Both routes
+  join the delegated-bearer allow-list; `agent.provision` is the new audit
+  event (names, ids and outcome only).
+
+- feat(offerings): resolve and validate offering documents (#365, M25) — the
+  console validates a Record Store v0.2 offering definition itself, whether
+  the caller supplies the document or a reference to one in an approved
+  repository at a full 40-character commit. The vendored schemas
+  (`agent`, `catalog` and the two provisioning schemas) are loaded and
+  compiled at boot and paired with the contract's cross-field rules, so a
+  branch or tag pin, an escaping path, an unknown `apiVersion`, an example
+  catalogue, duplicate ids, a broken task-input schema (including a `pattern`
+  outside a backtracking-free, alternation-free, choice-point-bounded subset,
+  refused before it is compiled or run; an unknown YAML tag is refused
+  silently, without its text reaching a log or a response; embedded schemas
+  compile on a per-document validator so the shared cache cannot grow),
+  a dropped organization `bindingRef` or a policy baseline outside the
+  contract is refused with named rules rather than trusted. A reference is
+  fetched only from the approved source list (`offerings.sources`), only over
+  HTTPS to a fixed raw host, with a size cap, an inactivity timeout and a
+  wall-clock deadline, no redirects, at most four concurrent fetches and a
+  repository+commit+path cache bounded by entries and total bytes; a private
+  source's token is read from a mounted-Secret PATH (0400) and scrubbed from
+  logs. Refusals carry the shared
+  offering error codes (`source_not_approved`, `offering_not_found`,
+  `offering_invalid`, `offering_unsupported`, `offering_source_unavailable`)
+  and never an upstream response body. The trusted discovery location is
+  platform configuration (`offerings.discovery`); M25 reads no catalogue and
+  adds no console egress restriction. No route yet: the module is the surface
+  #366/#367 call.
+
+- feat(offerings): record release provenance and pin the runtime (#366, M25) —
+  an agent created from an offering records that release on its row (migration
+  `025-agent-offering.sql`: identity, version, verified or unverified source,
+  the digest-pinned image, CPU/memory and volume size, the interface, the
+  declared policy baseline and the skill revisions) and every start and
+  recreate creates its sandbox with the RECORDED image and resources, so a
+  harness catalog row that later moved on never substitutes another release.
+  The offered image must stay a registry-qualified digest pin on
+  `offerings.approvedRegistries` (default the shipped registry), and the
+  offering's policy baseline is a checked declaration, never a replacement:
+  it must keep every mandatory grant of the platform composer, add no
+  read-write path, keep `landlock.compatibility: hard_requirement` and carry
+  no network policies, or the create is refused `offering_unsupported`. A
+  `web` offering's exposed service and port come from its recorded interface
+  (proxy and app link included). Agents created the old way carry seven NULLs
+  and compose byte-identically to before.
+
+- feat(auth): delegated bearer authentication (#364, M25) — a trusted
+  client (the realm's `record-store-artie` test client; #370's reference
+  client is the first real one) may call a fixed, reviewed route list
+  (`GET /api/agents`, `GET /api/agents/:id`, `POST /api/agents/:id/start`)
+  with a Keycloak access token on a signed-in user's behalf. The token must
+  verify against the realm JWKS with the configured issuer, carry EXACTLY
+  the `agents-jukebox-api` audience (the fallback login token's extra
+  `account` audience is refused), name an allowed `azp`, and be unexpired;
+  the subject is `sub` (a body naming an `owner`/`ownerSub` is refused 400
+  `owner_not_allowed`), the `users` row is upserted, every audit line
+  carries the calling client as `via`, and a delegated caller is never an
+  administrator even with the admin group. Off-list routes answer 403
+  `route_not_delegable`; cookie callers are unchanged and the bearer path
+  is off unless `AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` are
+  both set. The realm template and `install.sh realm` gain the two
+  delegated clients and the audience client scope (reconciled per resource
+  before the clients), with the chart values and docs updated.
+
+- docs(m25): ADR-017 and the M25 documentation (#417, M25) — the decision
+  record for provisioning from offerings and delegated identity
+  (`docs/architecture/adrs/ADR-017-offerings-and-delegated-identity.md`):
+  the bearer path and its reviewed route allow-list, why a bearer caller
+  is never an administrator, offering sources and console-side validation,
+  the release recorded on the agent, the strict policy-baseline rule, the
+  idempotency ledger and the binding mapping. ADR-010 gains the recorded
+  release amendment and ADR-011 the delegated bearer amendment, both
+  pointing at ADR-017; the API's delegated-route table, the AGENTS.md ADR
+  index and invariant 4 (the bearer credential) follow, and
+  `docs/development/m25-gate.md` is the M25 live-gate runbook (realm step,
+  egress preflight, the five rows and five negatives, cleanup).
+- feat(sessions): continue an agent's conversation after a stop (#376, M26) —
+  on a fresh session channel the console asks the session host to load the
+  agent's most recently active session with its stored harness session id
+  when the harness catalog declares `sessionResume`; the queued prompts wait
+  for the load. When the catalog declines it, the adapter cannot load, or the
+  harness no longer knows the session, the host starts a new harness session,
+  stores its id, and emits `lifecycle: started` with `continuesFrom`; the chat
+  renders that as a divider (“The agent was restarted here and may not
+  remember the conversation above”) with the earlier conversation still
+  displayed. A reconnect of a live host reloads nothing, and stored history is
+  never replayed as prompts.
+
+- docs(m26): the declarative lifecycle as shipped (#377, M26) — the
+  architecture overview now describes the desired-state reconciler and its
+  PostgreSQL lease, the upgrade seed, the supervised session host, the idle
+  sweep and its `actor: 'system'` audit line, and the connect-time session
+  resume with its restart marker; the API reference documents the durable
+  status projection, `errorCode`, the wake 202 and its cap 409, the
+  keep-running switch and the idle fields, and the `continuesFrom` resume
+  contract; the deployment guide gains the reconciler/lease derivation, the
+  idle periods, the hold and keep-running cap, the resume gate bound, and
+  the session-host → ocbox → catalog → console image chain the live gate
+  needs; `lessons.md` records the M26 code-verified facts and the live gate
+  still owed; `agent-profile.md` and `apps/backend/AGENTS.md` carry the new
+  module and hard triggers.
+
+### Changed
+
+- feat(lifecycle): declarative desired state and a PostgreSQL-leased
+  reconciler (#372, M26) — start/stop/recreate now write the agent's desired
+  state (`agents.desired_state`) and answer `200` with the durable projection
+  (`starting`/`stopping`/`error` from desired vs observed); one console loop
+  claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a time
+  lease derived at boot above the full supported step envelope — both delete
+  legs, the create chain with its bump-once retries, the chat-provider
+  rotation, the paginated profile read, the awaited ConfigMap read and the
+  database statement/query/pool deadlines — so a failed heartbeat cannot let
+  a second replica claim a step still inside its own deadlines (a heartbeat
+  extends the lease only for pathological scheduling), observes the sandbox
+  and runs one existing gateway step toward the intent, retrying with an
+  8-attempt bound (an exponential 2 s → 128 s across attempts 1–7, then
+  hourly) and a code-only `last_error`. The upgrade
+  seed sweeps the gateway on every tick until its durable completion marker
+  is set, inserting a runtime row for every legacy agent that still lacks
+  one — so an upgrade neither starts nor stops anything, even when the first
+  sweep fails. Delete stays synchronous and clears/restores the runtime row
+  inside its locked span; configuration writes keep the per-agent lock. The
+  gateway request-id recipes are unchanged (ADR-009), and the lifecycle
+  routes audit their one committed intent while the reconciler emits nothing
+  (ADR-018, ADR-015 amendment). The database statement/query timers are the
+  pool's EFFECTIVE deadlines (a URL's `statement_timeout`/`query_timeout`
+  parameters are dropped so pg cannot override them), the awaited ConfigMap
+  read is a wall-clock bound rather than socket inactivity, and the running
+  cap counts an observed `running`/`starting` sandbox even when the display
+  projects `error` (#373's `session_channel_unavailable`), so a display
+  error never releases a physical slot.
+- feat(lifecycle): supervised session-host start (#373, M26) — the session
+  host now starts from the reconciler instead of the create path: the
+  create/recreate step records the composition it actually composed in the
+  durable `agent_runtime.chat_composed` marker (true for a chat-composed
+  sandbox, false for a terminal-only or unknown one) beside the resettable
+  supervision phase, and supervision decides from that record, never from
+  the live catalog row — an admin enabling Chat later applies to the next
+  create/recreate, and a terminal-only sandbox is never executed even when
+  the catalog now says chat. A replacement is marked fail-closed before its
+  gateway create and records what it composed in the same statement as its
+  runtime status, so a record that did not commit can only under-claim chat.
+  Every absence on a chat-composed sandbox — a fresh create/recreate, a
+  lifecycle intent, a dropped channel — first spends one 20 s grace (the
+  host's own ≤15 s reconnect backoff), then gets one bounded 5 s
+  `has-session || new-session` exec, rechecked every 10 s. Lifecycle
+  intents reset the phase only, never the composition, so a Start on an
+  existing chat sandbox whose host is gone resumes supervision instead
+  of projecting `running` with no host. A connected channel is proof and
+  executes nothing: the pre-exec check is re-sampled after the lease
+  renewal, so a hello landing during that await skips the exec and its
+  attempt charge, a Start that commits during that renewal is requeued for
+  its fresh grace instead of exec'ing, and a healthy sandbox is never
+  touched. Ensures share the lifecycle 8-attempt budget: at the bound the
+  server-side `last_error = session_channel_unavailable` makes the agent
+  project `error` and surfaces as the `errorCode` on the agent read wire
+  (codes only), where the UI shows the "try Recreate" remedy, while
+  observation-only rechecks let a late-connecting host heal. A row without a
+  recorded chat composition (a restore, a refused create, or a seeded
+  legacy row whose catalog declaration is missing, disabled or
+  terminal-only) is never executed — fail-closed until the next accepted
+  create/recreate records one. The upgrade seed derives a legacy row's
+  composition once from its harness catalog declaration (the sandbox was
+  built under that row); a later catalog edit applies only to the next
+  create/recreate. A slow cold pull burns no attempt because
+  the loop's observation is the only readiness signal — the old 30 s poll
+  and its stranded host are gone.
+  Migration 028 adds the `chat_composed` marker and the per-row
+  `intent_version` counter, so a stale finish can no longer undo a
+  same-state Start's budget/phase/due reset.
+
+- feat(chat): wake a stopped agent from a message or by opening its chat
+  (#375, M26) — a message to an agent whose durable projection is `off`,
+  `error` or `stopping` is stored with its `prompt` outbox row, the running
+  intent is written through an idempotent wake (one intent per burst), and the
+  route answers `202 { sessionId, seq, agentStatus: 'starting',
+  wakeTimeoutMs }`; delivery rides the existing outbox flush when the channel
+  connects. The agent-owner running cap is checked first: over it the message
+  is kept and queued (undelivered), the answer is `409 running_limit_reached`,
+  and nothing is woken. Opening the Chat tab on a stopped agent calls the
+  existing start route once, without a new endpoint. The chat shows the waking
+  state until the first agent event, the projected error, or the deploy-time
+  wait (`SESSION_WAKE_TIMEOUT_S`, new chart key, default 300 s), with a Retry
+  that starts the agent rather than re-sending the queued message. Cancel
+  keeps `agent_not_running`; the message route no longer returns it, and no
+  `setup_incomplete` check ships in this milestone. Migration 030 adds the
+  per-session outbox acceptance sequence (`accept_seq`) the 202 ack's
+  delivery order rides.
+
+- feat(lifecycle): idle stop (#374, M26) — agents now sleep when idle and
+  wake on a message. Every 30 s the reconciler sweeps the running agents and
+  stops one whose class period elapsed with no evidence of work: chat agents
+  (chat-declared harness with the channel wired) after 30 minutes, terminal
+  agents after 120 minutes — both administrator settings in Quotas, on by
+  default after upgrade, `0` disables a class, and a per-agent offering
+  default can only shorten the period. Web-only agents never stop. The stop
+  is a guarded system intent (re-checked under the agents row lock against
+  the keep-running switch, a queued or just-delivered prompt, a pending
+  permission, the activity stamp and the terminal attachment registry),
+  writes exactly one `agent.stop` audit line with
+  `reason: 'idle'` and `actor: 'system'`, and leaves the agent volume and
+  session history untouched. A live turn (a `turn_started` with no
+  `turn_ended` in the current run) blocks regardless of age, so a long turn
+  is never stopped; turns end at the source — a recoverable prompt failure
+  or a harness exit emits `turn_ended`, and a host boot emits `turn_ended`
+  reason `host_restart` for every turn another incarnation left open. A
+  turn-ownership record survives the event ACK that trims a persisted
+  `turn_started`, so an ACKed turn cannot keep an agent awake; the end is
+  stamped with the starting incarnation's id, so a delayed boot replay can
+  never close a newer live turn, and the host defers live frames behind the
+  boot replay so the store's seq order is the host's emission order.
+  Only a bare `working`/`blocked` session word with no live marker ages,
+  past the two-sweep stale-word grace; an errored turn is idle from its
+  error stamp. The API projects `stopReason: 'idle'`,
+  `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a
+  message" and a "Sleeps at …" warning, and the owner can pause the stop with
+  a keep-running switch clamped to an administrator cap (`0` forbids it).
+  The ocbox image ships `aj-hold` (the agent-side hold file, 24 h cap; the
+  image pin and deploy ride #377). Migration 029 adds the nullable/durable
+  columns and the three admin defaults.
+
+### Fixed
+
+- fix(sessions): an accepted message is never lost to the old channel or to a
+  replay (#374, M26) — the accept's flush is the locked projection's
+  decision, the same one that chose the wake: only `running`/`starting`
+  deliver the committed prompt to the live channel, while an
+  `off`/`error`/`stopping` (claimed or dispatched stop) leaves it
+  undelivered for the wake's new host hello replay, so a prompt can no longer
+  be sent into a sandbox being torn down (whose ACK would have retired the
+  outbox row). The session host now journals each command as `started`
+  before it runs and `completed` after it returned and before its
+  `command_ack`: a host killed before execution has its replay executed
+  (at-least-once, in the console's `accept_seq` order), a completed command
+  whose ACK was lost is only re-acked, and an id already running in the
+  process is never started twice. A pre-fix journal record is read as
+  `started`, so an interrupted command is re-executed rather than presumed
+  run; the console's per-`seq` event dedupe is unchanged. Delivery no longer
+  depends on a future hello: a wake that supersedes a stop no reconciler ever
+  claimed keeps the running sandbox and its socket, so the accept asks the
+  live channel for the same ordered outbox drain a hello runs (idempotent,
+  never a closing socket, and replay-pending sockets keep the existing
+  nudge); a wake that finds a live reconciler lease on the row leaves the
+  prompt to the claim or the replacement. The reconciler re-reads the intent
+  before dispatching a stop and aborts it when a wake flipped the row back to
+  running, keeping the sandbox and draining the prompts the `stopping`
+  projection held back. The session-host image must be rebuilt for the live
+  gate (the host ships inside the ocbox image).
+
 ## [0.7.0] — 2026-12-06
 
 The Phase 5 session layer and chat interface: the in-sandbox session host
@@ -435,6 +734,59 @@ the screen (M24).
   shows a tool-free answer streaming in; no console, backend, shared or
   frontend change.
 
+- fix(shared-providers): a provider whose env var collides with an agent's
+  platform env is refused at attachment (#342, M30) — `PUT
+  /api/agents/:id/shared-providers` answers `400
+  shared_provider_env_var_conflict`, naming the provider, the variable and
+  the non-secret source (the agent harness's committed platform or
+  harness-consumed key or an extra key the live configured platform
+  provider instance injects, the session channel's reserved variable, an
+  existing relayed credential, or another candidate in the same set),
+  before the budget guard and the write, so nothing is stored. Each
+  candidate is judged on the union of its recorded `envVar` and every key
+  its live instance injects — its stored credential names
+  (`listProviders` projects the gateway's credential key names; values are
+  redacted by the gateway and never read) plus its current profile's
+  declared keys, name → type → profile — never a substitution, so a
+  drifted profile cannot drop the recorded key and a second live key
+  cannot slip past; an
+  unresolvable instance contributes the recorded key, an empty replace
+  performs no gateway read (pure detach, no 502 on an outage), and a
+  failed live read fails closed (`502
+  shared_provider_env_check_unavailable`). The registry records the
+  selected variable; a multi-credential profile is legal because both
+  guards read the stored names. The
+  validate→replace→audit→bump span now holds the per-agent lock (a lock
+  wait answers `409 agent_busy`), so two replace-sets cannot interleave
+  their DELETE-then-INSERT transactions and leave two colliding providers;
+  the credential create serializes against it too. Registration stays a
+  warning: the admin list, the registration response and the modal carry
+  `platformEnvConflicts`, the harnesses whose committed
+  `HARNESS_PLATFORM_ENV`/`HARNESS_CONSUMED_ENV` tables contain the
+  variable, and the modal shows it inline. The credential create guard
+  gains the attached shared providers as a live-aware source (registry
+  row key ∪ live instance keys, read in its second pass; a failed read
+  fails closed). A pre-existing
+  colliding attachment keeps the runtime's actionable `502
+  credential_env_var_conflict`; no schema, runtime-composition or chart
+  change.
+
+- fix(audit): credential create and delete emit their audit line before the
+  `config_version` bump (#443, M30) — both routes commit their row write and
+  then bump; the line now follows the commit and precedes the bump, so a
+  failed bump keeps today's 500 without losing the line for a committed
+  write (the #275 shape). Answers, event names/fields and the coverage
+  totals are unchanged.
+
+- fix(audit): the two committed-then-500 paths keep their audit line (#275,
+  M30) — the config PUT's applied re-read/stamp and its final response read
+  now emit the committed host count exactly once when either throws (the
+  pending `config_version` bump keeps its log-and-continue and cannot lose
+  the line), and the shared-providers PUT's line is written immediately
+  after the committed replace, before its bump. Both answers are unchanged
+  (the route error handler's 500), and the event vocabulary and coverage
+  totals do not move.
+
 - fix(ocbox): the harness asks for tool permission (#356, M23) — the derived
   `OPENCODE_CONFIG_CONTENT` now carries `permission: { edit: 'ask', bash:
   'ask' }`; without it OpenCode auto-approves every tool call, so no
@@ -514,6 +866,18 @@ the screen (M24).
   opaque `agent_runtime_failed`; the SPA's lifecycle and credential error
   maps show the backend copy and the credential form no longer suggests
   `ANTHROPIC_AUTH_TOKEN`. Shared providers are #342.
+- fix(credentials): refuse a relayed credential whose env var is already
+  taken on the agent (#343, M30). `POST /api/agents/:id/credentials` now
+  composes one set of taken env-var names — the harness's platform/consumed
+  variables, the session channel's reserved variable for a chat-declared
+  harness, and every relayed credential's variable — and answers the typed
+  `400 credential_env_var_conflict` for a second credential that reuses a
+  name, naming the variable and the existing credential (never a value),
+  before any row, secret registration or provider write. The #334
+  platform-provider check keeps its copy, fail-closed profile read and
+  empty-`LAUNCH_PROVIDER_<HARNESS>` skip; the set is live rows only, so
+  deleting the first credential frees the name. No new route, no schema or
+  frontend change.
 
 ## [0.6.0] — 2026-12-02
 

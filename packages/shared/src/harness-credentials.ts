@@ -7,7 +7,7 @@
 // `profiles-consistency.test.ts` pins the equality, so the table cannot
 // drift from the committed YAML. The credential create guard reads THIS
 // table (the authority), not a live provider instance.
-import type { Harness } from './index.js';
+import { HARNESS_NAMES, type Harness } from './index.js';
 
 export const HARNESS_PLATFORM_ENV: Record<Harness, readonly string[]> = {
   ccbox: ['ANTHROPIC_AUTH_TOKEN'],
@@ -36,3 +36,20 @@ export const HARNESS_CONSUMED_ENV: Record<Harness, readonly string[]> = {
   cxbox: [],
   ompbox: [],
 };
+
+/**
+ * #342 (M30 30.3) — the harnesses whose platform or harness-consumed env
+ * table contains `envVar`, in `HARNESS_NAMES` order. One pure derivation so
+ * the shared-provider registration warning (admin list, registration
+ * response) and the registration modal cannot disagree. Non-empty =
+ * an agent of that harness cannot attach a provider whose env var is
+ * `envVar`: its platform provider (or the harness itself) already supplies
+ * the name, and the gateway would refuse the sandbox create.
+ */
+export function platformEnvConflicts(envVar: string): Harness[] {
+  return HARNESS_NAMES.filter(
+    (harness) =>
+      HARNESS_PLATFORM_ENV[harness].includes(envVar) ||
+      HARNESS_CONSUMED_ENV[harness].includes(envVar),
+  );
+}

@@ -2,7 +2,10 @@
 // backend agent store/API and the frontend; dates are ISO-8601 strings.
 // The string lists mirror the CHECK constraints in
 // apps/backend/src/db/migrations/004-agents.sql — change both together.
+
+import { type HarnessCatalogEntry, isExposureDeclared } from './harness-catalog.js';
 import type { Harness } from './index.js';
+import type { AgentOfferingRelease } from './offerings.js';
 
 export const STORAGE_MODES = ['private', 'shared'] as const;
 export type StorageMode = (typeof STORAGE_MODES)[number];
@@ -67,8 +70,70 @@ export interface Agent {
   // The gateway sandbox name (#80, ADR-010 amendment), <= 19 chars — a
   // generated DB column (migration 005), never written by the app.
   sandboxName: string;
+  // #366 — the offering release this agent was created from, if any. Absent
+  // = an agent created the old way: its image/resources still come from the
+  // harness catalog. Present = the recorded image and resources are the
+  // runtime on every create/recreate; the catalog never substitutes.
+  offering?: AgentOfferingRelease;
+  // #367 (round 1) — the offering's allowed hosts the admin ceiling refused
+  // at provision time (recorded, never composed) and the last start failure
+  // code for an offering agent. Both are provisioning state, not policy:
+  // the composer still filters every host and the setup read names them.
+  offeringPendingOpenings?: string[];
+  offeringStartError?: string;
+  /** #367 r5 — a recorded provider-attach failure the next same-key request
+   *  resumes (names + typed code only). */
+  offeringAttachFailure?: { code: string; providers: string[] };
+  /** #367 r6 — the offering's allowed hosts and a host-write failure the
+   *  next same-key request resumes. */
+  offeringAllowedHosts?: string[];
+  offeringHostsError?: string;
   createdAt: string; // ISO
   updatedAt: string; // ISO
+}
+
+/** #366 — the service pair an agent publishes through the proxied-app
+ *  surface. A recorded offering's `web` interface wins; an offering that
+ *  declares no web interface is never exposed through the harness catalog's
+ *  pair (owner decision 2026-12-03). An agent created the old way keeps the
+ *  catalog row's declaration unchanged. */
+export interface AgentExposure {
+  serviceName: string;
+  targetPort: number;
+}
+
+export function agentExposure(
+  agent: Pick<Agent, 'offering'>,
+  catalogRow: Pick<HarnessCatalogEntry, 'exposedPort' | 'serviceName'> | undefined,
+): AgentExposure | undefined {
+  if (agent.offering !== undefined) {
+    // A corrupted stored release must degrade to "no exposure" on read paths,
+    // never throw: the recorded pair is used only when it is structurally
+    // sound (the composer answers the typed refusal on create/recreate). The
+    // optional chains and the `web !== null` guard cover a hand-edited row
+    // (`runtime`/`interface`/`web` may be JSON null).
+    const web = agent.offering.runtime?.interface?.web;
+    if (
+      web !== null &&
+      typeof web === 'object' &&
+      typeof web.serviceName === 'string' &&
+      typeof web.port === 'number'
+    ) {
+      return { serviceName: web.serviceName, targetPort: web.port };
+    }
+    return undefined;
+  }
+  if (
+    catalogRow === undefined ||
+    catalogRow.exposedPort === null ||
+    catalogRow.exposedPort === undefined ||
+    catalogRow.serviceName === null ||
+    catalogRow.serviceName === undefined ||
+    !isExposureDeclared(catalogRow)
+  ) {
+    return undefined;
+  }
+  return { serviceName: catalogRow.serviceName, targetPort: catalogRow.exposedPort };
 }
 
 // #80: `agent-` + the first 13 hex digits of the uuid (no hyphens) = 19
@@ -133,6 +198,20 @@ export const AGENTS_LIST_MAX = 500;
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
+  // #373 — the durable failure code behind the projected `error` (the
+  // `agent_runtime.last_error` word, e.g. `session_channel_unavailable`), so
+  // the UI can show the actionable remedy instead of a bare "Error". A fixed
+  // code ONLY — never gateway text, never a path or a secret. Absent = no
+  // recorded failure.
+  errorCode?: string | null;
+  // #374 — the idle-stop projection. All optional/additive so old fixtures
+  // and call sites compile: `stopReason` = `'idle'` after a platform idle
+  // stop (the UI word is "Sleeping"); `idleStopAt` = the warning deadline
+  // (only while the desired state is `running`); `keepRunningUntil` = the
+  // owner switch's expiry (absent = off).
+  stopReason?: 'idle' | null;
+  idleStopAt?: string | null;
+  keepRunningUntil?: string | null;
   // #111 — pending network requests badge count. Optional: absent = no
   // badge (the counts dep is not wired or the read failed).
   pendingNetworkRequests?: number;
@@ -150,6 +229,14 @@ export interface AgentSummary extends Agent {
   appPath?: string | null;
 }
 
+/** #373 — the only `last_error` shape that may ride the agent wire: one
+ *  lowercase code word. Anything else (a legacy text row, a gateway message
+ *  that escaped its map) is dropped to `null` by the read routes, so the
+ *  wire can never carry content even if the column is corrupted. */
+export function wireErrorCode(lastError: string | null | undefined): string | null {
+  return typeof lastError === 'string' && /^[a-z][a-z0-9_]*$/.test(lastError) ? lastError : null;
+}
+
 // #183 — the GET /api/agents envelope (decision 2026-11-12): `agents` is
 // the same per-item shape as before (AgentSummary[]); `total` is the
 // untruncated count of agents the caller may see (SELECT COUNT over the
@@ -162,6 +249,22 @@ export interface AgentListResponse {
 
 export interface AgentDetail extends AgentSummary {
   shares: AgentShare[];
+}
+
+// #374 — `PUT /api/agents/:id/keep-running` (owner/admin): `0` turns the
+// switch off; a positive value is clamped to `maxKeepRunningMinutes`.
+export interface KeepRunningRequest {
+  minutes: number;
+}
+
+export interface KeepRunningResponse {
+  keepRunningUntil: string | null; // ISO; null = off
+  maxKeepRunningMinutes: number; // 0 = forbidden (the write answers 403)
+}
+
+/** `PUT` — the owner keep-running switch. */
+export function agentKeepRunningPath(agentId: string): string {
+  return `/api/agents/${encodeURIComponent(agentId)}/keep-running`;
 }
 
 /** #143 — one PVC kept by `DELETE /api/agents/:id?deleteData=false`. No

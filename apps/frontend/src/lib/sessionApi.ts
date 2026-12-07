@@ -62,8 +62,9 @@ export function listEvents(
   return apiJson<SessionEventsResponse>(path);
 }
 
-// `POST /api/agents/:id/sessions/:sid/messages` — `202 { sessionId, seq }`.
-// The user event is stored and published before the 202 reaches us.
+// `POST /api/agents/:id/sessions/:sid/messages` — `202 { sessionId, seq,
+// agentStatus, wakeTimeoutMs? }`. The user event is stored and published
+// before the 202 reaches us.
 export function sendMessage(
   agentId: string,
   sessionId: string,
@@ -142,6 +143,12 @@ export const INVALID_DECISION_MESSAGE = 'That answer is not one this approval re
 export const PERMISSION_GONE_MESSAGE = 'This approval request no longer exists.';
 export const PERMISSION_DECIDED_MESSAGE = 'This approval request was already answered.';
 
+// #375 — the waking state's failure copy (fixed strings, no submitted value).
+export const WAKE_TIMEOUT_MESSAGE =
+  'The agent did not start in time. Your message is saved; retry to start the agent.';
+export const WAKE_FAILED_MESSAGE =
+  'The agent failed to start. Your message is saved; retry to start it.';
+
 // The session API's single error mapper (the `mapLifecycleError` pattern):
 // every documented session code gets fixed copy; a network failure keeps the
 // wrapper's own message; any other `ApiError` surfaces the backend's fixed
@@ -186,6 +193,10 @@ export function mapSessionError(err: unknown): string {
       return PERMISSION_GONE_MESSAGE;
     case 'permission_already_decided':
       return PERMISSION_DECIDED_MESSAGE;
+    // #94/#375 — the max-running cap: the backend's fixed copy names the
+    // limit and the remedy (stop an agent); never re-derive it client-side.
+    case 'running_limit_reached':
+      return err.message;
     default:
       return err.message;
   }

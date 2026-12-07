@@ -1,11 +1,13 @@
 /**
- * Start/Stop/Open actions (#80, #81) — Start/Stop are wired to the agent
- * runtime (8.4); Open navigates to the agent page, where the per-agent
- * terminal (8.5) lives (`AgentPage` passes `showOpen={false}` — the page
- * already IS the terminal). `isAriaDisabled`, not `isDisabled`: the button
- * stays focusable, so keyboard and hover users both get the tooltip (the
- * PF6 pattern for a disabled control with a tooltip). Exemplar:
- * sardeenz `ModelTable.tsx`.
+ * Start/Stop/Open actions (#80, #81) — Start/Stop write the desired state
+ * and answer with the projected status (#372: the response returns before
+ * the gateway converges, and the store's poll renders `starting`/
+ * `stopping` until it does); Open navigates to the agent page, where the
+ * per-agent terminal (8.5) lives (`AgentPage` passes `showOpen={false}` —
+ * the page already IS the terminal). `isAriaDisabled`, not `isDisabled`:
+ * the button stays focusable, so keyboard and hover users both get the
+ * tooltip (the PF6 pattern for a disabled control with a tooltip).
+ * Exemplar: sardeenz `ModelTable.tsx`.
  */
 import type { AgentStatus, AgentSummary } from '@agents-jukebox/shared';
 import { Button, Tooltip } from '@patternfly/react-core';

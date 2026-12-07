@@ -62,6 +62,11 @@ import type { NetworkPolicyRule } from '@agents-jukebox/shared';
 import type { BackendConfig } from '../config.js';
 import { readSecretFileAt } from '../db/connection.js';
 import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
+import {
+  PROFILE_LIST_MAX_PAGES,
+  SANDBOX_LIST_MAX_PAGES,
+  SERVICE_LIST_MAX_PAGES,
+} from './bounds.js';
 /**
  * Raw-path restart policy. The raw createSandbox request field is the numeric
  * proto enum (`gen/openshell_pb.d.ts:575`); it is set explicitly so the gateway
@@ -69,23 +74,6 @@ import { type AgentPolicy, composeAgentPolicy } from '../policy/filesystem.js';
  * Start/Stop are explicit, user-driven transitions (`agents/runtime.ts`).
  */
 export const AGENT_RESTART_POLICY: SandboxRestartPolicy = SandboxRestartPolicy.NEVER;
-
-// #118 (dev-install ops CLI) — raw-pagination defense-in-depth cap for
-// `listPlatformProfiles`'s loop: otherwise bounded only by the gateway's
-// `nextPageToken`, and a non-conformant gateway could loop forever. The
-// SDK's curated Pager guards the same class with a continuation-token
-// budget; 100 pages × the gateway-default page size (100) = 10 000
-// entries, far beyond any realistic profile set.
-const PROFILE_LIST_MAX_PAGES = 100;
-
-// #181 — defense-in-depth page cap for `listSandboxes`'s raw per-page loop
-// (the PROFILE_LIST_MAX_PAGES rationale, #118): otherwise bounded only by
-// the gateway's `nextPageToken`. 100 pages × the gateway-default page
-// size (100) = 10 000 sandboxes, far beyond any realistic workspace.
-const SANDBOX_LIST_MAX_PAGES = 100;
-
-// #113 — the same defense for `listServices`'s per-page loop.
-const SERVICE_LIST_MAX_PAGES = 100;
 
 /**
  * #113 — the numeric proto enum's STRIP value (`ServiceAuthorizationMode`
@@ -1082,11 +1070,15 @@ export interface GatewayClient {
   deleteProviderProfile(id: string): Promise<void>;
   /**
    * Workspace-scoped `listProviders` (#92 r2 — the /available instance
-   * list). Auto-paginates (the raw RPC does not — the
-   * `listPlatformProfiles` precedent) and projects METADATA ONLY
-   * (`metadata.name`, `type`): never the `credentials` map (invariant 3).
+   * list; #342 r4 — the collision guard's stored credential names).
+   * Auto-paginates (the raw RPC does not — the `listPlatformProfiles`
+   * precedent) and projects METADATA plus the credential KEY NAMES:
+   * `credentialKeys` = `Object.keys(provider.credentials)`, sorted. The
+   * gateway keeps the stored env-var names in that map and redacts every
+   * VALUE (OpenShell 0.1.11 `provider.rs`); the values are read by nobody
+   * here, never echoed and never leave the facade (invariant 3).
    */
-  listProviders(): Promise<Array<{ name: string; type: string }>>;
+  listProviders(): Promise<Array<{ name: string; type: string; credentialKeys: string[] }>>;
   // --- #86 (network allowlist) ---------------------------------------------
   /**
    * Live-applies the composed network policy to a running sandbox (S11 Q2:
@@ -1581,13 +1573,17 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
      * openshell_pb.d.ts:3375-3400; a named workspace selection — the same
      * scope `getProvider` uses). Auto-paginates with the same loop +
      * page/token-budget defenses as `listPlatformProfiles` (the raw RPC
-     * does not paginate itself). METADATA-ONLY projection: the response's
-     * `Provider` objects carry a `credentials` map that is read by nobody
-     * here and never leaves the facade (invariant 3).
+     * does not paginate itself). #342 r4 — metadata + the credential KEY
+     * NAMES: the response's `Provider.credentials` map is keyed by the
+     * stored env-var name with every value redacted by the gateway
+     * (OpenShell 0.1.11 `provider.rs` keeps key names, clears handles and
+     * redacts values). Only `Object.keys` is read; no value is read,
+     * echoed or returned (invariant 3). Sorted so the projection is
+     * deterministic.
      */
     async listProviders() {
       try {
-        const out: Array<{ name: string; type: string }> = [];
+        const out: Array<{ name: string; type: string; credentialKeys: string[] }> = [];
         const consumedTokens = new Set<string>();
         let pages = 0;
         let pageToken = '';
@@ -1611,7 +1607,13 @@ export async function createGatewayClient(config: BackendConfig): Promise<Gatewa
             { timeoutMs: rpcTimeoutMs },
           );
           for (const provider of resp.providers) {
-            out.push({ name: provider.metadata?.name ?? '', type: provider.type });
+            out.push({
+              name: provider.metadata?.name ?? '',
+              type: provider.type,
+              // #342 r4 — NAMES only: `Object.keys` never touches a value;
+              // the gateway redacts them (invariant 3).
+              credentialKeys: Object.keys(provider.credentials).sort(),
+            });
           }
           pageToken = resp.nextPageToken;
         } while (pageToken !== '');

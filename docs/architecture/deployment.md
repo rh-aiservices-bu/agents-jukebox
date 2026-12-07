@@ -106,16 +106,22 @@ consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
 plus a purge of expired rows on every mint bounds the table — single use
 holds across replicas and under concurrency, so ticket statelessness is no
 longer a reason for one replica. What remains per pod: (1) `#179`'s
-per-agent lifecycle/config locks (`agents/agent-lock.ts`) — no DB-level
-lock guard is built; (2) the live-revocation registry
+per-agent config/delete locks and the credential/approval locks
+(`agents/agent-lock.ts`) — no DB-level lock guard is built for those;
+during a rollout the reconciler's DB lease (#372, ADR-018) is cross-pod
+but the config writes are not, so two pods can still race a config PUT;
+(2) the live-revocation registry
 (`term/revocation.ts`) — a share replacement closes only the sockets
 registered on the pod that served it; (3) the per-agent/per-user socket
 caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
-the effective cap. The chart pins no pod update strategy, so
+the effective cap. Lifecycle is **no longer** a per-pod fact: start/stop/
+recreate write the desired state and a PostgreSQL-leased reconciler
+converges the sandbox, so #271 still holds for the other three facts, not
+for lifecycle. The chart pins no pod update strategy, so
 Kubernetes' default RollingUpdate briefly runs old and new pods side by
-side during a rollout — inside that window the locks, the registry and
-the caps are per pod. Scaling out (or a long-lived two-pod window) needs
-those three shared, not the ticket store.
+side during a rollout — inside that window the config locks, the
+registry and the caps are per pod. Scaling out (or a long-lived two-pod
+window) needs those three shared, not the ticket store.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -423,15 +429,20 @@ Requirements and consequences:
 
 ## Exposed app services (#113)
 
-A harness whose catalog row carries both `exposedPort` and `serviceName`
-gets that port exposed through the gateway (`ExposeService`, `STRIP`
-authorization) at create/recreate (inline `serviceExposures`, re-adopted on
-start) and served to the browser under the **console origin** at
+A harness whose catalog row carries both `exposedPort` and `serviceName` —
+or an offering agent whose recorded interface declares `web` (the recorded
+pair wins, #366) — gets that port exposed through the gateway
+(`ExposeService`, `STRIP` authorization) at create/recreate (inline
+`serviceExposures`, re-adopted on start) and served to the browser under the
+**console origin** at
 `/apps/<agentId>/` (HTTP and websocket) behind the Keycloak session, with the
 agent authorization matrix (owner / shared / admin; a stranger gets the
-indistinguishable 404). The admin sets the pair in the harness catalog; the
-backend rejects a pair that is only half set, and a `serviceName` must be an
-RFC 1123 label (it becomes part of the service hostname).
+indistinguishable 404). For an agent created the old way the admin sets the
+pair in the harness catalog; the backend rejects a pair that is only half set,
+and a `serviceName` must be an RFC 1123 label (it becomes part of the service
+hostname). An offering agent's recorded interface list is authoritative: one
+without `web` (chat/terminal only) declares NO exposure and never inherits the
+catalog row's pair.
 
 Gateway requirements and facts:
 
@@ -559,7 +570,7 @@ breach node etiquette (see S9 §1).
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
-| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed. A running or kept volume keeps the size it was created with. |
+| `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed — except that an agent created from an offering uses its recorded release's `volumeSize` first (#366), on both the create and the start-time re-provision. A running or kept volume keeps the size it was created with. |
 | `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
@@ -571,15 +582,15 @@ console's own ServiceAccount namespace — leave it unset.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both delete legs — the admission RPC and the `waitDeleted` poll — use this value, so the sandbox leg is up to `2 ×` it plus the volume step; the #236 credential teardown is budget-bounded rather than unbounded: the DELETE derives one budget of `lockWaitMs + 2 × deleteTimeoutMs + 10 s − 5 s` (`agents/delete-budget.ts`, 125 s at these defaults) and starts a credential row only while the remaining budget funds both of its gateway calls (`2 × agentGateway.rpcTimeoutMs`) plus the volume step's own 10 s reserve — 40 s at the defaults. A step the budget cannot fund answers the fixed `502 credential_teardown_failed` with the row, the volume and the credential rows kept, so a retry converges; at the pathological bound (every gateway delete hitting its 15 s deadline) a 20-credential agent can need ~7 converging attempts. Raising `agentGateway.rpcTimeoutMs` widens that per-credential worst case and shrinks how many rows fit per attempt. |
-| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179), a credential POST (#176), a credential DELETE (#235, the same per-agent lock) or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its three teardown RPCs — the provider detach from the agent's sandbox (#248), then the provider delete and the profile delete, each bounded by `GATEWAY_RPC_TIMEOUT_MS` — so its wait plus that span is at most `lockWaitMs + 3 × 15 s` = 30 s + 45 s = ≤ 75 s at the defaults, inside `route.timeoutSeconds` (130 s) (#235, #248). Raising `GATEWAY_RPC_TIMEOUT_MS` re-prices that worst case, so it must be re-checked against `route.timeoutSeconds`. Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default), while a contended recreate adds its create and two reads on top of the same delete legs (~180 s, NOT covered; raise `route.timeoutSeconds` on recreate-heavy installs) (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | The delete bound used by the synchronous `DELETE /api/agents/:id` (it waits for the gateway to confirm the sandbox is gone before clearing the row and the volume; a timeout answers `504 agent_runtime_timeout`) and by the reconciler's `recreate` step (`deleteAndWait` in `agents/runtime.ts`). Start/Stop/Recreate routes do not wait for the gateway: they write the desired state and answer `200` with the projected status, and the reconciler owns the gateway calls under its PostgreSQL lease (#372, ADR-018) — the lease TTL envelope covers both delete legs. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both DELETE legs — the admission RPC and the `waitDeleted` poll — use this value, so DELETE's sandbox leg is up to `2 ×` it plus the volume step; the #236 credential teardown is budget-bounded rather than unbounded: the DELETE derives one budget of `lockWaitMs + 2 × deleteTimeoutMs + 10 s − 5 s` (`agents/delete-budget.ts`, 125 s at these defaults) and starts a credential row only while the remaining budget funds both of its gateway calls (`2 × agentGateway.rpcTimeoutMs`) plus the volume step's own 10 s reserve — 40 s at the defaults. A step the budget cannot fund answers the fixed `502 credential_teardown_failed` with the row, the volume and the credential rows kept, so a retry converges; at the pathological bound (every gateway delete hitting its 15 s deadline) a 20-credential agent can need ~7 converging attempts. Raising `agentGateway.rpcTimeoutMs` widens that per-credential worst case and shrinks how many rows fit per attempt. |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long an operation that still takes the in-process per-agent lock — a configuration write (config PUT — #179 — or the credential POST/DELETE — #176/#235, the same lock), a synchronous `DELETE /api/agents/:id`, or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) — waits for it before answering `409 agent_busy`. Start/Stop/Recreate no longer take this lock: the routes write the desired state and answer `200` with the projected status, and the reconciler's PostgreSQL lease serializes the gateway steps across replicas (#372, ADR-018). The 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a config-write holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and an operation queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its three teardown RPCs — the provider detach from the agent's sandbox (#248), then the provider delete and the profile delete, each bounded by `GATEWAY_RPC_TIMEOUT_MS` — so its wait plus that span is at most `lockWaitMs + 3 × 15 s` = 30 s + 45 s = ≤ 75 s at the defaults, inside `route.timeoutSeconds` (130 s) (#235, #248). Raising `GATEWAY_RPC_TIMEOUT_MS` re-prices that worst case, so it must be re-checked against `route.timeoutSeconds`. Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a contended config write or DELETE adds its full wait in front of its own steps; a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default). Start/Stop/Recreate add nothing to `route.timeoutSeconds`: no gateway call runs inside the request — the reconciler's step runs under its lease after the route has answered (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
 
 ### `agentGateway.*` (#181)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). DELETE's sandbox-removal admission is NOT bounded here: it uses `agentRuntime.deleteTimeoutMs` (#236, so a slow controller admission is not misclassified), and a deadline abort on it scopes as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224). A deadline abort on the other mutating RPCs classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The credential teardown prices one credential row at `2 ×` this value and the DELETE's budget admits only rows it can fund (#236). The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
-| `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). |
+| `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). The reconciler's lease TTL is derived from this bound at boot (#372, ADR-018), so raising it also lengthens the crash-recovery window — the time a crashed worker's agent stays leased. |
 
 ### `agentLimits.*` (#139, #143)
 
@@ -620,7 +631,7 @@ out-of-range value at boot — the schema just fails the deploy earlier.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the presence collector stops, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
+| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the reconciler stops **first** (its timer is cleared: no new tick starts, though a tick already in flight can still claim one more batch before it observes the stop; its current step is not canceled and its lease heartbeat stops when the process does — a step cut at pool close leaves its lease to expire and the next pod/boot retries, idempotent by design, #372/ADR-018), then the presence collector, the permission and retention sweeps, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
 
 The chart's console container adds `lifecycle.preStop` (`sleep 5` — the
 OpenShift Route/Service stops sending new connections to the pod before
@@ -653,6 +664,12 @@ database rows.
 | --- | --- | --- | --- |
 | `sessions.permissionTimeoutSeconds` | `SESSION_PERMISSION_TIMEOUT_S` | `300` | How long a pending session permission request may stay unanswered before the console's sweeper expires it (`expired` event + `deny` command + one `session.permission` audit line). Positive integer; the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`), and `values.schema.json` rejects `< 1` before render. Nil-safe chart key: a release predating it renders nothing and the compiled-in default (300) applies. Two consumers from the one loaded value: the console's row `expires_at` + sweep cadence (`clamp(timeout/4, 1 s, 30 s)`), and the sandbox's `JUKEBOX_PERMISSION_TIMEOUT_S` (#354's runtime composition) for the host's own backstop at **setting + 30 s**. Both sides deny; whichever fires first wins and the other is a no-op. Deploy-time only — no per-agent, per-session or per-request override. |
 
+### `sessions.wakeTimeoutSeconds` (#375)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.wakeTimeoutSeconds` | `SESSION_WAKE_TIMEOUT_S` | `300` | How long the chat shows the waking state after a message to a stopped agent before reporting the failure (#375). Served to the client in the message 202 and in the cap refusal's 409 (so the retried start is bounded the same way); the stored message is never expired or dropped. Positive integer; the backend fails loud at boot on `0`/non-integers (`positiveIntEnv`) and `values.schema.json` rejects `< 1`. Nil-safe chart key: a release predating it renders nothing and the compiled default (300) applies. |
+
 ### `sessions.retentionDays` (#362)
 
 | Value | Env var | Default | Notes |
@@ -670,6 +687,189 @@ candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
 
+### Offerings (#365, M25)
+
+The console validates every Record Store offering definition itself, whether
+the caller supplies the document or a reference to an approved repository at
+a pinned commit. The approved repositories and the discovery location are
+platform configuration; **nothing in a request can add a repository, change
+the fetch host or name a credential**. The contract is v0.2
+(`record-store/v1alpha2`); the four schemas are vendored at commit
+`df1085a36595f14b98504a726b39d13dceebbc75` (see
+`apps/backend/src/offerings/schemas/README.md` for provenance and the
+rule-to-refusal checklist).
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `offerings.sources` | `OFFERING_SOURCES` | `[]` | Approved source repositories as JSON `[{"repository":"https://github.com/<owner>/<repo>","tokenPath":"/mounted/file"}]`; `tokenPath` is optional. Only `https://github.com/<owner>/<repo>` is accepted; the backend canonicalises it (lower-case host/path, no `.git`, slash, port, query, credentials) and refuses any other host at boot. An empty list means every reference answers `source_not_approved`; a directly supplied document still validates. |
+| `offerings.approvedRegistries` | `OFFERING_APPROVED_REGISTRIES` | `["quay.io/rh-aiservices-bu/agents-jukebox-images"]` | #366 — the registry/repository prefixes (`host[:port]` plus optional path segments) an offering's digest-pinned runtime image must extend (the image starts with `<prefix>/`). Entries are trimmed, lower-cased and must be a bare prefix (no tag); an invalid shape or a duplicate fails at boot. Three states: a list is the allow-list; omitting the key (or `null`) renders no env and the backend applies the compiled default, that same shipped registry; an explicit `[]` is a deliberate lockdown (every offering image refused `offering_unsupported`), never a fallback to the default. The digest pin is invariant 5's supply-chain guarantee; the list is the operator's registry choice (a mirror is legitimate). |
+| `offerings.discovery.repository` / `.path` | `OFFERING_DISCOVERY` | unset | The trusted discovery location (repository + repository-relative catalogue path), published as configuration. M25 reads no catalogue (owner decision 2026-12-03); both keys must be set for the env entry to render. |
+| `offerings.sourceToken.secretName` / `.secretKey` / `.mountPath` | `OFFERING_SOURCE_TOKEN_PATH` | unset | The optional private-source token. An existing Secret in the release namespace is mounted read-only at `mountPath`, and the backend env carries the **file PATH only** (the `console.auth.clientSecret` pattern; invariant 3). The token is read per fetch, registered with the credential log scrubber for the request's lifetime and never logged. A source entry's own `tokenPath` overrides the deployment-wide path. |
+| `offerings.fetchTimeoutMs` | `OFFERING_FETCH_TIMEOUT_MS` | `10000` | Wall-clock bound of one fetch; a timeout is `offering_source_unavailable` (retryable). Accepted 1000-120000; the backend fails loud outside it. |
+| `offerings.maxDocumentBytes` | `OFFERING_MAX_DOCUMENT_BYTES` | `262144` | Size cap applied before parsing a supplied document and to a fetched response (streamed and declared `content-length`). A larger document is `offering_invalid` with rule `document_too_large`. Accepted 1024-4194304 (the `kube/request.ts` 4 MiB ceiling); the backend fails loud outside it. |
+| `offerings.cacheEntries` | `OFFERING_CACHE_ENTRIES` | `64` | Bound of the in-memory cache keyed by repository, commit and path. A pinned commit is immutable, so entries never expire; the least recently used is evicted past the bound. Accepted 1-1024. |
+| `offerings.cacheMaxBytes` | `OFFERING_CACHE_MAX_BYTES` | `8388608` (8 MiB) | The total retained document bytes — the cache's real memory bound; the coldest entries are evicted when either this or `cacheEntries` is exceeded, and a single document larger than the budget is served but never retained. Accepted 65536-67108864; the backend fails loud outside it. |
+
+**Recorded release and pinned runtime (#366).** An agent created from an
+offering records that release on its row (`025-agent-offering.sql`): the
+offering id and version, the verified (`{repository, revision, path}`) or
+unverified (`{source: "unverified", sha256}`) source, the exact image pin,
+CPU/memory and the volume size, the interface declaration, the declared
+policy baseline and the skill revisions. Every start and recreate creates
+the sandbox with the recorded image and resources, so a catalog row that
+later moved on never substitutes another release; the recorded image must
+still be digest-pinned and on `offerings.approvedRegistries`, and the
+recorded baseline is re-checked against the platform composer — it may keep
+every mandatory grant, add no write path, keep
+`landlock.compatibility: hard_requirement` and carry no network policies,
+or the create is refused `offering_unsupported`. Upgrading an existing
+agent to a newer offering release is not supported in this surface (the
+contract forbids silently substituting a release). Migration `025` is
+additive: an agent created the old way carries seven NULLs and composes
+exactly as before.
+
+Fetch behaviour: one HTTPS GET to `raw.githubusercontent.com` (the fixed raw
+host mapped from an approved `github.com` repository — the caller never names
+a host), no redirects followed, a branch or tag is refused before any network
+call (`revision_pin`), a path with `..` or a leading slash is refused
+(`source_path`), and a 404 is `offering_not_found`. The configured timeout
+bounds both socket inactivity and the whole request (an `AbortController`
+deadline, so a slow-drip response cannot hold the socket), and at most four
+fetches run at once — a fifth is `offering_source_unavailable` (retryable).
+Upstream status text and response bodies never reach an error body or a log
+line. A task-input `pattern` inside a supplied document is run against its
+declared default, so the validator accepts only a backtracking-free subset
+(no alternation, lookarounds, backreferences, named/atomic groups, repeat
+bounds over 1000, or a quantified group that contains a quantifier), bounds
+the pattern's independent choice points at 16 (`?`/`*`/`+` count one,
+`{m,n}` counts n-m), caps a pattern-matched default at 256 characters (2048
+without a pattern), and caps the summed `2^choicePoints × length` matching
+work at 1,000,000 per document. Anything outside that is refused as
+`unsafe_pattern` / `input_schema_default` before compiling or matching — the
+contract examples' `^https://` passes.
+
+**Console egress (decision 2026-12-06).** M25 adds **no** console egress
+restriction and no NetworkPolicy: the console pod carries none on the dev
+cluster, and an offering fetch from an approved source works without one. An
+operator who restricts console egress must allow the approved source hosts —
+today, `raw.githubusercontent.com` — or every reference answers
+`offering_source_unavailable`.
+
+### Reconciler and lease (#372)
+
+The declarative lifecycle has **no chart value**: the loop's cadence and
+bounds are compiled constants (`reconciler/loop.ts`, `lease.ts`) with test
+seams, and the projection and lease live in `agent_runtime` (the intent is
+`agents.desired_state`; migration `026`, with `028`'s
+`chat_composed`/`intent_version`, `029`'s idle fields and `031`'s
+`running_since`). One loop runs per console replica,
+and every replica is safe on the lifecycle path: a due row is claimed with
+`FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
+holder-checked. Configuration writes, the revocation registry and the socket
+caps are still per pod, so `replicaCount: 1` stays for those.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| poll | `3 s` | cadence, not a latency bound: the next tick starts 3 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately |
+| re-observe | `5 s` / `2 s` | converged / transitional rows |
+| observation retry | `10 s` | a failed gateway read burns no attempt |
+| step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
+| lease TTL | derived | the next whole minute strictly above the full supported step envelope; 2 940 000 ms (49 min) at the shipped 45 s delete default, 3 000 000 ms (50 min) only at the compiled fallback bounds |
+
+The TTL is derived at boot from the deployment's own deadlines
+(`deriveReconcileLeaseTtlMs`): both delete legs
+(`agentRuntime.deleteTimeoutMs`, the `waitDeleted` leg ceiled to whole
+seconds), seven create-class calls (`agentGateway.rpcCreateTimeoutMs`), six
+read-class calls plus the paginated profile list
+(`agentGateway.rpcTimeoutMs`), the awaited shared-env ConfigMap GET (the
+Kubernetes client's 10 s wall-clock deadline), 19 database statements under
+both `DATABASE_STATEMENT_TIMEOUT_MS` and `DATABASE_QUERY_TIMEOUT_MS`, 16
+pool checkouts under `DATABASE_CONNECT_TIMEOUT_MS`, and one minute of slack.
+With the shipped defaults (45 s delete, 15 s read, 30 s create; 10 s
+statement, 30 s query, 10 s connect) the envelope is 2 880 000 ms and the
+TTL 2 940 000 ms (49 min); the 50 min figure belongs to the compiled
+fallback used only by a loop built without the deployment values (80 s
+delete maximum).
+No renewal is needed for a supported step; the heartbeat only covers a
+pathological process pause. **A configurable deadline added to a step must
+be added to `ReconcileStepBounds`**, or the lease no longer covers it.
+Raising any of those values lengthens the crash-recovery window: a crashed
+worker's row is claimable only after its lease expires.
+
+The upgrade seed is what makes an upgrade restart nothing: until
+`reconciler_state.seed_completed_at` is set, every tick reads one gateway
+status sweep and inserts a baseline row (`observed = desired = the current
+phase`, `applied_generation = generation`) for each agent that still lacks
+one; a failed sweep or failed catalog read retries the seed, and the marker
+is written only after both the sweep and the insert succeed. The loop starts
+and stops nothing for a seeded row — the next action is `converged` or
+`pending`. Shutdown stops the reconciler first (`shutdown.graceMs`); a step
+cut by pool close leaves its lease to expire and the next pod or boot retries
+it, idempotent by design.
+
+### Idle stop (#374)
+
+Idle stop is **DB-backed, not a chart value** (ADR-018 amendment
+2026-12-06): the periods and the keep-running cap live in the `quotas`
+singleton (migration `029`), editable in Administration → Quotas, so a
+deployment cannot pin them and an administrator changes them without a
+restart.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `idleStopMinutes` | `30` | idle stop for chat agents, minutes; `0` disables the class |
+| `idleStopTerminalMinutes` | `120` | idle stop for terminal-only agents, minutes; `0` disables the class |
+| `maxKeepRunningMinutes` | `480` | the most an owner can suspend the idle stop; `0` forbids the switch |
+
+**On by default after upgrade**: an agent idle longer than its class period
+stops on the first sweeps, and its volume and session history remain. The
+rule is the reconciler's third path (a 30 s compiled cadence, no cron, no
+second scheduler); web-only agents never stop, and a missing catalog row, an
+unknown interface list or a chat-declared row without the channel wire
+degrades to web. Only an administrator's `0` disables a class. A live turn —
+a `turn_started` with no `turn_ended` in the current run — blocks the stop
+regardless of age, so a long turn is never stopped; turns end at the source:
+a recoverable prompt failure emits `turn_ended`, and a booted host emits
+`turn_ended` reason `host_restart` for every turn its predecessor left in the
+journal. Only a bare `working`/`blocked` session word with no live marker
+ages, past the two-sweep stale-word grace. A chat agent that was never
+prompted still sleeps: with no live session word the clock runs from the
+later of `running_since` (the observed → `running` transition) and
+`last_activity_at`.
+
+The agent-side hold ships in the **ocbox** image: `aj-hold [<n><s|m|h|d>]`
+writes `$HOME/.jukebox/idle-hold` (one epoch-seconds expiry, capped at 24 h)
+and `aj-hold release` removes it; the console reads it with one fixed-literal,
+5 s-bounded exec only when the deadline is due, and a read failure defers the
+stop. **Image chain (deploy-only).** Two changes of this milestone ride the
+sandbox images: `aj-hold` is added under `images/ocbox/`, and #374's
+turn-ending fixes (a recoverable prompt failure, and the boot-time
+`turn_ended` reason `host_restart` for a turn a crashed incarnation left in
+the journal) are in `apps/session-host/src/host.ts`, which ocbox copies
+from `images/ocbox/session-host.pin`. A live gate therefore needs the full
+chain — session-host image build → `session-host.pin` → harness-images
+`ocbox` build → `DEFAULT_HARNESS_CATALOG.ocbox` in
+`apps/backend/src/config.ts` → console image — and the live `harnesses.ocbox`
+row must be saved with the new pin (the compiled catalog default is a
+seed/fallback, not an override — the boot seed is `ON CONFLICT (key) DO
+NOTHING`). The tree carries pins for the harness chain (session-host
+`0.1.0-12`, ocbox `1.19.3-19`); the console image
+`milestone-m26-declarative-lifecycle-c4e813d` was a historical deploy for
+the boot evidence, not a committed pin. Each was built from an earlier
+tree (session-host and ocbox from the `a75093181`/`2e0a1cee2` era, console
+from `c4e813db5`) and they therefore **predate** the boot-time
+`host_restart` fix (`79ff3c379`) and the later idle guards: they prove the
+chain and the deploy, not the final behaviour. A final live pass must
+rebuild session-host and ocbox from the final milestone tip, re-pin,
+rebuild the console and save the live `harnesses.ocbox` row; deploying and
+saving that row are the owner's gate step, and neither is a chart value.
+
+A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
+and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
+is in-process: the console runs one replica, so an attachment on another
+replica would be invisible (the DB guard is the only cross-replica safety) —
+a documented residual, ADR-018.
+
 ### Session channel bound (#353)
 
 `SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's
@@ -679,6 +879,9 @@ chart key in M23 — a deployment that needs another bound sets it on the
 console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
 at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
 the 20 s ping and the two-miss termination are protocol constants, not values.
+The #376 connect gate is one too: `RESUME_GATE_TIMEOUT_MS` = 30 s is the
+longest a hello holds the outbox drain for the synthesized
+`session_load`/`session_new` ack, after which it fails open to the drain.
 
 ### Session stream bounds (#355)
 
@@ -1038,8 +1241,9 @@ is a fixed dev-install constant, not a params/env knob.
 
 ### 4. Realm — `realm`
 
-`install.sh realm` reconciles the Keycloak realm, all three clients, their
-mappers, the two groups and the optional test user against
+`install.sh realm` reconciles the Keycloak realm, the client scopes, all
+five clients, their mappers, the two groups and the optional test user
+against
 `infra/dev-install/keycloak/realm-agents-jukebox.json`, per resource
 (GET → merge → PUT) through the Keycloak admin API — never
 `partialImport`, which regenerates client UUIDs and secrets on every
@@ -1311,7 +1515,7 @@ Values (all under `postgresql.*` unless noted; the last row is console keys):
 | `postgresql.caSecret.{name,key}` | Pre-created Secret NAME + key holding a private CA for an external PostgreSQL; mounted read-only at `/etc/agents-jukebox-postgresql-ca` and exported as `NODE_EXTRA_CA_CERTS` (process-global: it also anchors the console's Keycloak token/JWKS HTTPS — the gateway connection pins its own CA — and rotation needs a console rollout restart; quote both values in a values file, Helm's loader is YAML 1.1). Empty = off (#107; dev-install `POSTGRESQL_CA_SECRET` / `POSTGRESQL_CA_SECRET_KEY`) |
 | `postgresql.networkPolicy.enabled` | `true` = render the `agents-jukebox-postgresql` Ingress NetworkPolicy: 5432/TCP admitted only from this release's console pod (same namespace, `podSelector` on `app.kubernetes.io/component: console` + `name`/`instance`), no egress rule, PostgreSQL pods only (#100). `false` = no policy (an operator needs `psql`/jobs from another pod). Not the agent-egress ceiling — that is the top-level `networkPolicy.*`. Dev-install key `POSTGRESQL_NETWORK_POLICY_ENABLED`; set it in the params file, because `--reset-values` erases a manual `--set` |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
-| `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
+| `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). These are the pool's EFFECTIVE deadlines (#372): the backend drops a `statement_timeout`/`query_timeout` query parameter from the external `DATABASE_URL` before pg sees it, so a URL cannot override them (the reconciler lease is priced from these values). |
 
 External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
@@ -1325,6 +1529,11 @@ onto the TLS options and leaves `rejectUnauthorized` at its default
 deprecation warning — use `verify-full`). Do not use
 `sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
+The URL's `statement_timeout`/`query_timeout` query parameters are dropped
+by the backend (#372): the pool deadlines come from
+`console.database.statementTimeoutMs`/`queryTimeoutMs` and are authoritative
+(pg parses URI parameters over explicit options, and the reconciler lease is
+priced from the effective values).
 
 ### Private CA for an external PostgreSQL (#107)
 
@@ -1544,11 +1753,15 @@ committed table `HARNESS_PLATFORM_ENV`
 `infra/openshell/profiles/*.yaml` and pinned by
 `profiles-consistency.test.ts`; the live profile that matches the
 configured provider name (`LAUNCH_PROVIDER_<HARNESS>`) contributes its
-declared env vars additively. The create performs one paginated
-platform-profile list before the row insert; an unreadable list fails
-closed (`502 credential_env_check_unavailable`, retry, nothing written),
-and an empty `LAUNCH_PROVIDER_<HARNESS>` disables both the check and the
-read (no platform provider is attached).
+declared env vars additively. The create first refuses a variable already
+held by an existing relayed credential, naming that credential and
+without any gateway call; otherwise, when a platform provider is attached,
+it performs one paginated platform-profile list before the row insert and
+refuses a collision with the committed table or the matching live profile.
+An unreadable list fails closed (`502 credential_env_check_unavailable`,
+retry, nothing written), and an empty `LAUNCH_PROVIDER_<HARNESS>`
+disables both the platform check and the read (no platform provider is
+attached).
 
 Harness-consumed names (#394): the same guard has a second source that is
 harness behaviour, not a profile declaration — `HARNESS_CONSUMED_ENV` in
@@ -1556,31 +1769,76 @@ the same module. For ccbox it is `ANTHROPIC_API_KEY`, which Claude Code
 presents as `x-api-key` and which overrides the platform provider's bearer
 `ANTHROPIC_AUTH_TOKEN`; the create refuses it with the same `400
 credential_env_var_conflict` and a message naming the harness behaviour,
-under the same ordering (after the profile read, before any row, secret
-registration or provider write) and the same fail-closed read. It is
+inside the platform check (after the fail-closed live read, before any
+row, secret registration or provider write). It is
 deliberately not pinned to `infra/openshell/profiles/*.yaml`. A row created
 before this guard is not auto-detected at runtime: its turn fails with the
 model provider's `403 ... Credential is not authorized for this request
 endpoint`, and the remedy is delete + recreate with a name the harness does
-not consume — there is no typed runtime path for that row. Shared
-providers remain #342.
+not consume — there is no typed runtime path for that row.
 
-Residual: the console cannot read a live provider instance's credential
-env names (`getProvider` is metadata-only by ADR-012 invariant 3), so a
-platform provider created before a committed profile rename keeps
-injecting the old name (see
-`infra/dev-install/providers.md` § 4b). A collision that still reaches
+Shared providers (#342): an admin-registered shared provider also
+attaches its own env-var NAME at the sandbox create, so the same
+collision class exists outside the relay. The attachment is refused
+before anything is stored: `PUT /api/agents/:id/shared-providers`
+answers `400 shared_provider_env_var_conflict` when a candidate's
+`envVar` is already taken on the agent — the agent harness's committed
+platform/consumed keys, any extra key the live configured platform
+provider instance injects (read from its profile: `listProviders` +
+`listPlatformProfiles`, name → type → profile), the session channel's
+reserved variable, an existing relayed credential's variable, or another
+candidate in the same set — naming the provider, the variable and the
+non-secret source. The registry row records the SELECTED `envVar` and a
+multi-credential profile is legal; the attach judges the UNION of the
+recorded key and the live
+instance's keys — the instance's STORED credential names (the gateway
+keeps the key names and redacts the values; the console reads the names
+only, never a value) plus its current profile's declared keys — never a
+substitution, so a profile edited after
+registration cannot drop the recorded key even when the old instance
+keeps injecting it; an unresolved instance contributes the recorded key
+only. An EMPTY replace (pure detach) has no candidate to check and
+performs no gateway read, so it succeeds during a gateway outage. The
+live read fails closed: `502 shared_provider_env_check_unavailable`,
+retry, nothing
+written. The credential create's second pass reads the same live-aware
+shared-provider key sets (registry row key ∪ live instance keys; a failed
+read fails closed with `502 credential_env_check_unavailable`), so a
+credential can never take a variable the attached instance already
+injects. The whole validate→replace→audit→bump span holds the per-agent
+lock, so two replace-sets cannot interleave their DELETE-then-INSERT
+transactions and leave two colliding providers (the credential create
+joins the same lock); a lock wait past `AGENT_LOCK_WAIT_TIMEOUT_MS`
+answers `409 agent_busy` with nothing written.
+Registration is not refused: the admin list and the registration
+response carry a computed `platformEnvConflicts` (the harnesses whose
+committed tables contain the variable), and the registration modal shows
+the warning inline. A provider registered for, say, ccbox's
+`ANTHROPIC_AUTH_TOKEN` is therefore legal metadata — it simply cannot be
+attached to a ccbox agent. A pre-existing colliding attachment is not
+migrated: its next create/recreate answers the runtime's `502
+credential_env_var_conflict` with the delete-and-recreate remedy below.
+
+Residual: the standalone #334 credential guard is profile-based and does
+not read a live provider instance's stored credential names, so a platform
+provider created before a committed profile rename keeps injecting the old
+name (see `infra/dev-install/providers.md` § 4b). The #342 shared-provider
+guards do read them (`listProviders` returns the stored key names with the
+values redacted; the console never reads a value). A collision that still
+reaches
 the sandbox create — that residual, or a pre-existing row — answers
 `502 credential_env_var_conflict` on start/recreate with a fixed
 delete-and-recreate remedy, never the opaque `agent_runtime_failed`; the
 gateway's own text stays in the request log. Re-create the platform
 provider (§ 4b) when it lags a profile rename, then delete and re-create
 the relayed credential with a different env-var name. Shared providers
-are out of this guard's scope (#342).
+are covered by the attachment guard above (#342); a pre-existing
+colliding attachment reaches the same runtime 502.
 
 There is no equivalent step for agent sandboxes (#80, ADR-010
 amendment): an agent's create request is composed inline, from the
-harness catalog and the shared-env ConfigMap, at the moment the sandbox
+harness catalog — or, for an agent created from an offering, its recorded
+release (#366) — and the shared-env ConfigMap, at the moment the sandbox
 is created or recreated (`agents/runtime.ts`'s `createSandbox`) — never
 from a baked template. The catalog rows are seeded INSERT-ONLY at boot
 (never clobbering an admin edit), so a release that bumps
@@ -1590,7 +1848,9 @@ delete the row and restart to re-seed); the pod log warns once per
 divergent key at boot. A harness-catalog image pin bump therefore needs
 the admin PUT above (a rollout alone does not apply it — the insert-only
 seed never updates an existing row), and it only affects *new* or
-*recreated* sandboxes. A shared-env change (the optional MaaS inference
+*recreated* sandboxes of agents created the old way: an agent created from
+an offering composes its recorded release (#366), so a catalog pin bump
+never moves it. A shared-env change (the optional MaaS inference
 keys `JUKEBOX_LLM_BASE_URL`/`JUKEBOX_LLM_MODEL` — #70 — and
 `JUKEBOX_ANTHROPIC_BASE_URL` — #230; `overview.md` § Inference wiring;
 filled in by dev-install's `cluster.sh step_console` from
@@ -1655,6 +1915,8 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.sessionSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the HS256 session-signing secret (≥32 chars) |
 | `console.auth.clientSecret.{secretName,secretKey}` | Pre-created Secret NAME + key holding the IdP client secret — empty `secretName` = public client (PKCE, no secret) |
 | `console.auth.mountPath` | Where the console mounts the auth Secret(s), default `/etc/agents-jukebox-auth` |
+| `console.auth.delegatedAudience` | `AUTH_DELEGATED_AUDIENCE` (#364): the ONE audience a delegated bearer token must carry, e.g. `agents-jukebox-api`. Empty = the bearer path is off. Must be set together with `delegatedClients`: the chart fails the render on a lone key and the backend refuses to start |
+| `console.auth.delegatedClients` | `AUTH_DELEGATED_CLIENTS` (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf, e.g. `record-store-artie`. Empty = off; each approved client is a deliberate configuration change (`keycloak-configuration.md` § Delegated API clients) |
 | `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
 
 **Public vs confidential client.** Public is the default: no Secret,

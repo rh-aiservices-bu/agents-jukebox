@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { agentSandboxName } from '@agents-jukebox/shared';
+import { type AgentOfferingRelease, agentSandboxName } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -54,6 +54,43 @@ function newAgent(overrides: Partial<CreateAgentInput> = {}): CreateAgentInput {
     volumeName: `agent-${id}`,
     sharedVolumeName: null,
     ...overrides,
+  };
+}
+
+/** #366 — one recorded release in the unverified-source form (a supplied
+ *  document with its SHA-256), a web interface and one skill revision. */
+function newOffering(): AgentOfferingRelease {
+  return {
+    id: 'example-offering',
+    version: '1.0.0',
+    source: { source: 'unverified', sha256: 'a'.repeat(64) },
+    image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+    imageDigest: `sha256:${'b'.repeat(64)}`,
+    skillRevisions: [
+      {
+        id: 'example-skill',
+        version: '0.1.0',
+        repository: 'https://github.com/rh-aiservices-bu/record-store',
+        revision: 'c'.repeat(40),
+        directory: 'skills/example-skill',
+      },
+    ],
+    runtime: {
+      cpu: '1',
+      memory: '2Gi',
+      volumeSize: '5Gi',
+      interface: {
+        primary: 'web',
+        supported: ['web', 'terminal'],
+        web: { serviceName: 'app', port: 8080 },
+      },
+    },
+    policyBaseline: {
+      version: 1,
+      filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+      landlock: { compatibility: 'hard_requirement' },
+      networkPolicies: {},
+    },
   };
 }
 
@@ -146,9 +183,23 @@ describeWithDatabase('agent store (integration)', () => {
       expect(baseline.applied).not.toContain('015-full-path-groups.sql');
 
       await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
-      const agentA = await createAgent(pool, newAgent({ name: 'a', ownerSub: 'alice' }));
-      const agentB = await createAgent(pool, newAgent({ name: 'b', ownerSub: 'alice' }));
-      const agentC = await createAgent(pool, newAgent({ name: 'c', ownerSub: 'alice' }));
+      // The 001-014 baseline predates migration 025, so the CURRENT
+      // createAgent (it writes the seven offering columns) cannot run here:
+      // seed the rows with the pre-025 image's column list — the same
+      // old-shape INSERT as the 005 case above. `sandbox_name` is GENERATED
+      // (005) and backfills.
+      async function seedLegacyAgent(name: string): Promise<string> {
+        const id = randomUUID();
+        await pool.query(
+          `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name, shared_volume_name)
+           VALUES ($1, $2, '', 'alice', 'ccbox', 'private', $3, NULL)`,
+          [id, name, `agent-${id}`],
+        );
+        return id;
+      }
+      const agentA = await seedLegacyAgent('a');
+      const agentB = await seedLegacyAgent('b');
+      const agentC = await seedLegacyAgent('c');
       // Legacy rows inserted directly (the API rejects these shapes now):
       // A holds the PK collision 'devs' + '/devs', B a full path, C a bare
       // '/', and A's user row proves user principals are never rewritten.
@@ -159,7 +210,7 @@ describeWithDatabase('agent store (integration)', () => {
                 ($1, 'user', 'devs', 'alice'),
                 ($2, 'group', '/solo', 'alice'),
                 ($3, 'group', '/', 'alice')`,
-        [agentA.id, agentB.id, agentC.id],
+        [agentA, agentB, agentC],
       );
 
       const sql = readFileSync(join(MIGRATIONS_DIR, '015-full-path-groups.sql'), 'utf8');
@@ -173,9 +224,9 @@ describeWithDatabase('agent store (integration)', () => {
       // Sorted by principal in JS: the agent ids are random UUIDs, so a SQL
       // ORDER BY would depend on generated values.
       expect(rows.rows.sort((a, b) => (a.principal < b.principal ? -1 : 1))).toEqual([
-        { agent_id: agentA.id, principal_type: 'group', principal: '/devs' },
-        { agent_id: agentB.id, principal_type: 'group', principal: '/solo' },
-        { agent_id: agentA.id, principal_type: 'user', principal: 'devs' },
+        { agent_id: agentA, principal_type: 'group', principal: '/devs' },
+        { agent_id: agentB, principal_type: 'group', principal: '/solo' },
+        { agent_id: agentA, principal_type: 'user', principal: 'devs' },
       ]);
 
       // Re-running the text is a no-op (the runner may retry a deploy).
@@ -188,7 +239,7 @@ describeWithDatabase('agent store (integration)', () => {
         pool.query(
           `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
            VALUES ($1, 'group', 'devs', 'alice')`,
-          [agentA.id],
+          [agentA],
         ),
       ).rejects.toMatchObject({
         code: '23514',
@@ -198,7 +249,7 @@ describeWithDatabase('agent store (integration)', () => {
         pool.query(
           `UPDATE agent_shares SET principal = 'devs'
             WHERE agent_id = $1 AND principal_type = 'group'`,
-          [agentB.id],
+          [agentB],
         ),
       ).rejects.toMatchObject({
         code: '23514',
@@ -208,7 +259,7 @@ describeWithDatabase('agent store (integration)', () => {
         pool.query(
           `INSERT INTO agent_shares (agent_id, principal_type, principal, granted_by)
            VALUES ($1, 'user', 'carol', 'alice')`,
-          [agentB.id],
+          [agentB],
         ),
       ).resolves.toBeDefined();
 
@@ -329,6 +380,82 @@ describeWithDatabase('agent store (integration)', () => {
 
       const fetched = await getAgent(pool, created.id);
       expect(fetched).toEqual(created);
+    });
+  });
+
+  // #366 — the recorded offering release round-trips through every read path,
+  // an old-way agent carries no `offering` key, and migration 025's CHECK
+  // refuses a half-filled row.
+  describe('recorded offering release (#366, migration 025)', () => {
+    it('round-trips the seven recorded fields and leaves old-way agents unchanged', async () => {
+      await withAgentsDb(async (pool) => {
+        const offering = newOffering();
+        const created = await createAgent(pool, newAgent({ offering }));
+        expect(created.offering).toEqual(offering);
+        expect(created.offering?.imageDigest).toBe(offering.imageDigest);
+
+        const fetched = await getAgent(pool, created.id);
+        expect(fetched?.offering).toEqual(offering);
+        const withShares = await getAgentWithShares(pool, created.id);
+        expect(withShares?.agent.offering).toEqual(offering);
+
+        const oldWay = await createAgent(pool, newAgent({ name: 'old-way' }));
+        expect('offering' in oldWay).toBe(false);
+        expect((await getAgent(pool, oldWay.id))?.offering).toBeUndefined();
+      });
+    });
+
+    it('migration 025 re-runs cleanly and the CHECK refuses a half-filled row', async () => {
+      await withAgentsDb(async (pool) => {
+        const sql = readFileSync(join(MIGRATIONS_DIR, '025-agent-offering.sql'), 'utf8');
+        await expect(pool.query(sql)).resolves.toBeDefined();
+        await expect(pool.query(sql)).resolves.toBeDefined();
+
+        const id = randomUUID();
+        await expect(
+          pool.query(
+            `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name,
+                                 shared_volume_name, offering_id)
+             VALUES ($1, 'half-filled', '', 'alice', 'ccbox', 'private', $2, NULL, 'example-offering')`,
+            [id, `agent-${id}`],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+
+        // Round 5 — `jsonb 'null'` is not SQL NULL: the CHECK now also
+        // requires a JSON object (and an array for the skill revisions), so a
+        // hand-edited whole-column null/non-object is refused at the write.
+        const offeringAgent = await createAgent(
+          pool,
+          newAgent({ name: 'offering-row', offering: newOffering() }),
+        );
+        await expect(
+          pool.query(`UPDATE agents SET runtime_resources = 'null'::jsonb WHERE id = $1`, [
+            offeringAgent.id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+        await expect(
+          pool.query(`UPDATE agents SET offering_source = '[]'::jsonb WHERE id = $1`, [
+            offeringAgent.id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+        await expect(
+          pool.query(`UPDATE agents SET skill_revisions = '{}'::jsonb WHERE id = $1`, [
+            offeringAgent.id,
+          ]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'agents_offering_complete_ck',
+        });
+      });
     });
   });
 

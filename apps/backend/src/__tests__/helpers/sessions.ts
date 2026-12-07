@@ -9,8 +9,14 @@
 // Invariant 9 still applies to the tests: nothing here prints an event.
 import { randomUUID } from 'node:crypto';
 
-import type { SessionCommand, SessionEvent, SessionEventDraft } from '@agents-jukebox/shared';
+import type {
+  AgentStatus,
+  SessionCommand,
+  SessionEvent,
+  SessionEventDraft,
+} from '@agents-jukebox/shared';
 
+import { AgentNotFoundError } from '../../db/stores/agent-store.js';
 import {
   type AppendSessionEventResult,
   type AppendSessionOptions,
@@ -62,6 +68,8 @@ export interface MemorySessions {
   outbox: OutboxRow[];
   /** Flips `delivered_at` at most once; true only for the flipping call. */
   markDelivered(agentId: string, id: string): boolean;
+  /** The agent's pending commands, grouped by session (acceptance order is
+   *  per session; the SQL store's `ORDER BY accept_seq`, #375). */
   listUndelivered(agentId: string): OutboxRow[];
   /** The next `appendEvent` waits for this before it writes (race tests). */
   deferNextAppend(wait: Promise<void>): void;
@@ -78,8 +86,18 @@ export interface MemorySessions {
   listEventsStarted: Promise<void>;
 }
 
-export function createMemorySessions(opts?: { now?: () => number }): MemorySessions {
+export function createMemorySessions(opts?: {
+  now?: () => number;
+  /** #374 (fix r8) — the locked projection an `agentLock` append reports, the
+   *  way the SQL store reads it under the agents row lock. Defaults to
+   *  `running` (the common pre-#374 message fixture); a suite that exercises
+   *  the wake branch binds its runtime's `projectionOf`. `undefined` is the
+   *  vanished agent row: the double throws `AgentNotFoundError` before it
+   *  writes anything, as the SQL transaction rolls back. */
+  agentStatusOf?: (agentId: string) => AgentStatus | undefined | Promise<AgentStatus | undefined>;
+}): MemorySessions {
   const now = opts?.now ?? (() => Date.now());
+  const agentStatusOf = opts?.agentStatusOf ?? (() => 'running' as const);
   const rows = new Map<string, SessionRow>();
   const eventsBySession = new Map<string, SessionEvent[]>();
   const outbox: OutboxRow[] = [];
@@ -94,11 +112,26 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
   const outboxStarted = deferred<void>();
   let outboxStartedResolved = false;
 
-  function buildOutbox(input: EnqueueOutboxInput): OutboxRow {
+  // The SQL store bumps the session's acceptance counter at acceptance and
+  // numbers the row `GREATEST(counter + 1, <the event's seq>)`; the double
+  // mirrors that per session (#375).
+  const outboxSeqBySession = new Map<string, number>();
+
+  /** The double's acceptance write: assign the per-session number (the
+   *  accepting event's `seq` when the command rode one, else the counter's
+   *  next) and build the row. The command id is validated first so a
+   *  duplicate throws before any memory write. */
+  function newOutboxId(input: EnqueueOutboxInput): string {
     const id = input.id ?? randomUUID();
     if (outbox.some((row) => row.id === id)) {
       throw new Error(`duplicate outbox id: ${id}`);
     }
+    return id;
+  }
+
+  function buildOutbox(input: EnqueueOutboxInput, id: string, eventSeq: number): OutboxRow {
+    const acceptSeq = Math.max((outboxSeqBySession.get(input.sessionId) ?? 0) + 1, eventSeq);
+    outboxSeqBySession.set(input.sessionId, acceptSeq);
     return {
       id,
       agentId: input.agentId,
@@ -106,6 +139,7 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       kind: input.kind,
       payload: input.payload,
       createdBy: input.createdBy,
+      acceptSeq,
       createdAt: new Date(now()).toISOString(),
       deliveredAt: null,
     };
@@ -148,15 +182,29 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     if (row === undefined) {
       throw new Error('session not found');
     }
+    // #374 (fix r8) — the accept's locked projection, read before the append
+    // as the SQL transaction does. The double holds no row lock; the suite's
+    // hook is the single source, and a vanished agent row is the production
+    // rollback (nothing written).
+    let acceptedAgent: AppendSessionEventResult['acceptedAgent'];
+    if (options?.agentLock !== undefined) {
+      const status = await agentStatusOf(options.agentLock.agentId);
+      if (status === undefined) {
+        throw new AgentNotFoundError();
+      }
+      acceptedAgent = { status };
+    }
+    const withAgent = (result: AppendSessionEventResult): AppendSessionEventResult =>
+      acceptedAgent === undefined ? result : { ...result, acceptedAgent };
     const existing = (eventsBySession.get(draft.sessionId) ?? []).find(
       (event) => event.hostEventId === draft.hostEventId,
     );
     if (existing !== undefined) {
-      return { seq: existing.seq, duplicate: true };
+      return withAgent({ seq: existing.seq, duplicate: true });
     }
-    // Build the outbox row first: a duplicate id throws before any write,
-    // so the memory "transaction" leaves neither row behind.
-    const outboxRow = outboxInput === undefined ? undefined : buildOutbox(outboxInput);
+    // Validate the command id first: a duplicate throws before any write, so
+    // the memory "transaction" leaves neither row behind.
+    const outboxId = outboxInput === undefined ? undefined : newOutboxId(outboxInput);
     const gate = appendGate;
     appendGate = undefined;
     if (gate !== undefined) {
@@ -187,13 +235,15 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     current.nextSeq = seq + 1;
     current.lastSeq = seq;
     current.lastEventAt = new Date(now()).toISOString();
-    if (outboxRow !== undefined) outbox.push(outboxRow);
+    if (outboxInput !== undefined && outboxId !== undefined) {
+      outbox.push(buildOutbox(outboxInput, outboxId, seq));
+    }
     // #362 — the title rides the same atomic append; a session that already
     // has one is never overwritten (the SQL `WHERE title = ''`).
     if (effects?.sessionTitle !== undefined && current.title === '') {
       current.title = effects.sessionTitle;
     }
-    return { seq, duplicate: false };
+    return withAgent({ seq, duplicate: false });
   }
 
   async function listEvents(
@@ -335,6 +385,13 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       }
       return row;
     },
+    async replaceHarnessSession(sessionId, harnessSessionId) {
+      const row = rows.get(sessionId);
+      if (row !== undefined) {
+        row.harnessSessionId = harnessSessionId;
+      }
+      return row;
+    },
     async end(sessionId) {
       const row = rows.get(sessionId);
       if (row !== undefined) row.state = 'ended';
@@ -355,11 +412,32 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     },
   };
 
+  // The SQL read is `ORDER BY accept_seq` within a session, keyset-paged
+  // (#375). Tests may rewrite `createdAt` on a row to model a transaction
+  // that began early but accepted late; delivery order must follow the
+  // per-session `acceptSeq`.
+  const pendingFor = (agentId: string, sessionId: string, after?: number): OutboxRow[] =>
+    outbox
+      .filter(
+        (row) =>
+          row.agentId === agentId &&
+          row.sessionId === sessionId &&
+          row.deliveredAt === null &&
+          (after === undefined || row.acceptSeq > after),
+      )
+      .sort((a, b) => a.acceptSeq - b.acceptSeq);
+
   const outboxStore: SessionOutboxStore = {
-    async listUndelivered(agentId, limit) {
-      return outbox
-        .filter((row) => row.agentId === agentId && row.deliveredAt === null)
-        .slice(0, limit);
+    async listPendingSessions(agentId) {
+      const sessions = new Set(
+        outbox
+          .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+          .map((row) => row.sessionId),
+      );
+      return [...sessions].sort();
+    },
+    async listUndelivered(agentId, sessionId, limit, after) {
+      return pendingFor(agentId, sessionId, after).slice(0, limit);
     },
     async markDelivered(agentId, id) {
       return markDelivered(agentId, id);
@@ -368,9 +446,9 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
 
   const api: SessionApiStores = {
     async create(input, outboxInput) {
-      const outboxRow = buildOutbox(outboxInput);
+      const outboxId = newOutboxId(outboxInput);
       const row = insertRow(input);
-      outbox.push(outboxRow);
+      outbox.push(buildOutbox(outboxInput, outboxId, 0));
       return row;
     },
     async get(agentId, sessionId) {
@@ -409,7 +487,8 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
       if (row.state !== 'active' || row.contentDeletedAt !== null) {
         return { ok: false, reason: 'ended' as const };
       }
-      const outboxRow = buildOutbox(input);
+      const outboxId = newOutboxId(input);
+      const outboxRow = buildOutbox(input, outboxId, 0);
       outbox.push(outboxRow);
       return { ok: true as const, row: outboxRow };
     },
@@ -440,7 +519,15 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     outbox,
     markDelivered,
     listUndelivered(agentId) {
-      return outbox.filter((row) => row.agentId === agentId && row.deliveredAt === null);
+      return outbox
+        .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+        .sort((a, b) =>
+          a.sessionId === b.sessionId
+            ? a.acceptSeq - b.acceptSeq
+            : a.sessionId < b.sessionId
+              ? -1
+              : 1,
+        );
     },
     deferNextAppend(wait) {
       appendGate = wait;
@@ -484,6 +571,9 @@ export function channelStubs(): {
       async bindHarnessSession() {
         return undefined;
       },
+      async replaceHarnessSession() {
+        return undefined;
+      },
       async end() {
         return undefined;
       },
@@ -497,6 +587,9 @@ export function channelStubs(): {
       },
     },
     outboxStore: {
+      async listPendingSessions() {
+        return [];
+      },
       async listUndelivered() {
         return [];
       },

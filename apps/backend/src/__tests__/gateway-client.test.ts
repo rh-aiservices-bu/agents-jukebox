@@ -535,6 +535,41 @@ describe('#87 provider instances', () => {
     expect(body.requestId).toMatch(/^[0-9a-f-]{36}$/);
   });
 
+  // #342 r4 — ListProviders keeps the STORED credential KEY NAMES with the
+  // values redacted (OpenShell 0.1.11 provider.rs). The facade projects
+  // those names (sorted); the sentinel value must never reach the result.
+  it('listProviders projects the stored credential key names, never a value', async () => {
+    const SENTINEL = 'sk-provider-credential-sentinel-7a6b5c';
+    const listProviders = vi.fn().mockResolvedValue({
+      providers: [
+        {
+          metadata: { name: 'multi' },
+          type: 'multi-profile',
+          credentials: { Z_KEY: SENTINEL, A_KEY: SENTINEL },
+        },
+      ],
+      nextPageToken: '',
+    });
+    vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({
+      raw: { listProviders },
+    } as never);
+    const gateway = await createGatewayClient(configFixture());
+
+    const rows = await gateway.listProviders();
+    expect(rows).toEqual([
+      { name: 'multi', type: 'multi-profile', credentialKeys: ['A_KEY', 'Z_KEY'] },
+    ]);
+    // Metadata only: the redacted values never reach the facade's result.
+    expect(JSON.stringify(rows)).not.toContain(SENTINEL);
+    const request = listProviders.mock.calls[0]?.[0] as {
+      workspaceScope: { selection: { case: string; value: string } };
+      pageSize: number;
+    };
+    expect(request.workspaceScope).toEqual({
+      selection: { case: 'workspace', value: 'default' },
+    });
+  });
+
   it('deleteProvider sends allowMissing: true + the same named workspace scope', async () => {
     const deleteProvider = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(OpenShellClient, 'connect').mockResolvedValue({

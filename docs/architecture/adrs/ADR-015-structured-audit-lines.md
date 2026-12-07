@@ -38,8 +38,9 @@ is the event vocabulary and the actor, not a new store.
 
 - **One line per audited route, after its commit.** Every audited route
   writes its `audit` line after the commit, on its success path or on its
-  committed-then-502 path (Amendment below). A post-commit failure that
-  pre-empts the line is a bug (#275), not a sanctioned exception.
+  committed-then-error path (502 or 500; see the Amendments below). A
+  post-commit failure that pre-empts the line is a bug (#275), not a
+  sanctioned exception.
   `apps/backend/src/audit.ts`
   owns the vocabulary: `AUDIT_EVENTS` — 25 dotted event names, one per unsafe
   `/api` route minus the two exemptions. `auditWrite(req, event, fields)` emits
@@ -148,3 +149,90 @@ unchanged. The coverage contract widens from "unsafe `/api` routes" to
 (`__tests__/audit-coverage.test.ts`; the maas proxy is a separate Fastify
 instance and is not part of that table): 25 mapped + 2 route exemptions +
 4 transport rows = 31 unsafe routes.
+
+## Amendment (2026-12-06, #275 — committed-then-500 paths audit)
+
+The two remaining agent routes that could commit and then fail before their
+line now audit after the commit, whatever the answer:
+
+- `PUT /api/agents/:id/config`: the applied branch's re-read and stamp and
+  the final response read run inside one guard; a throw emits `agent.config`
+  with the committed host count and rethrows (today's 500). The pending
+  `config_version` bump keeps its log-and-continue and cannot lose the line.
+- `PUT /api/agents/:id/shared-providers`: the line is written immediately
+  after the committed replace, before the `config_version` bump, so a failed
+  bump still audits before the unchanged 500.
+
+The rule is therefore "one line after the commit, whatever the HTTP status".
+The two credential routes follow it the same way (#443): `POST
+/api/agents/:id/credentials` and `DELETE /api/agents/:id/credentials/:credId`
+emit `credential.create` / `credential.delete` after their committed row
+write and before the `config_version` bump, so a failed bump still audits
+before the unchanged 500.
+Names, ids, counts and outcomes only (invariant 3); the vocabulary and the
+coverage totals do not move.
+
+## Amendment (2026-12-06, #372 — lifecycle intents)
+
+The lifecycle routes audit the **committed intent**, once, after the intent
+write and before the answer:
+
+- `agent.start` / `agent.stop`: `{ agentId, status }` — the durable projected
+  status (`starting` / `stopping`, or the converged word).
+- `agent.recreate`: `{ agentId, generation, status }` — the bumped generation
+  the route committed atomically with `desired_state = 'running'`.
+
+The reconciler emits **no** audit lines: its retries and its observations are
+not commits, and a line per retry would turn the trail into an attempt log.
+The route writes nothing when the intent write finds no row (404) or when a
+cap/PVC refusal happens before the write.
+
+The `outcome: 'create-failed'` variant of `agent.recreate` (amendment
+2026-11-27) is **retired**: the create leg runs in the reconciler now, after
+the route has answered, so there is no committed-then-502 route path left to
+label — a failed step is visible as the projected `error` after the attempt
+bound, with its code in the server log (`last_error`), never in the body.
+
+The event vocabulary and the coverage bijection are unchanged (the same three
+events on the same three routes; a success line each). Names, ids, counts and
+outcomes only — never gateway text (invariant 3).
+
+## Amendment (2026-12-06, #375 — the message wake rides the message line)
+
+`POST /api/agents/:id/sessions/:sid/messages` can commit two facts in one
+request — the user event + queued prompt, and (for a wakeable agent under the
+running cap) the `desired_state = 'running'` intent — and it still writes
+**one** line: `session.message` `{ agentId, sessionId, textBytes }`, plus
+`woke: true` when this message committed the wake intent.
+
+- A message to a `running` or `starting` agent (no wake) has no `woke`.
+- A cap-refused message (the event + undelivered prompt commit, no wake) has
+  no `woke`.
+- A failed wake path — a failed PVC heal or a failed intent write (the
+  message is still durable and queued, `202 starting`) — has no `woke`: the
+  intent was never committed.
+
+There is deliberately **no** second `agent.start` line: that event stays the
+start route's alone, and its route↔event bijection is unchanged (the same
+events on the same routes). The actor is the sender, bound on the request by
+the auth gate; the wake's `LifecycleActor` names the same principal and the
+store persists nothing from it. Names, ids, counts, booleans and outcomes
+only — never the message text (invariant 3).
+
+## Amendment (2026-12-06, #374 — the system actor)
+
+A request-less, platform-initiated mutation writes one line shaped like every
+audit line, with the actor written explicitly: `auditSystem(log, event,
+fields)` emits `{ ...fields, actor: 'system', audit: true, event }`. `actor`
+is written last and is the only value; an event field named `actor` cannot
+shadow it. The actor literal is **`system`** (the #374 Spec's open question
+is closed here); the event's own fields carry the reason.
+
+The first and only emitter in this item is the idle stop's `agent.stop`
+`{ agentId, status, reason: 'idle' }`, written after the guarded intent
+commits, once per commit — the reconciler's observations, retries and failed
+guarded writes emit nothing (the #372 amendment stands for everything else).
+`agent.stop` therefore has the route's line and this documented non-route
+line, like `session.permission`; the route↔event coverage bijection is
+unchanged. Names, ids, codes and outcomes only (invariant 3); no conversation
+content (invariant 9).

@@ -1,4 +1,4 @@
-import type { Harness } from '@agents-jukebox/shared';
+import type { Agent, Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -17,6 +17,7 @@ import {
   registerQuotaRoutes,
   registerSharedRegistryRoutes,
 } from './admin/index.js';
+import type { AgentCaller } from './agents/access.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -28,7 +29,12 @@ import {
   type PendingNetworkRequestCounts,
   registerAgentRoutes,
   registerNetworkRequestRoutes,
+  registerProvisionRoutes,
 } from './agents/index.js';
+import { computeOfferingSetup } from './agents/offering-setup.js';
+import { healAgentPvc } from './agents/pvc-heal.js';
+import { checkRunningCap } from './agents/running-cap.js';
+import { AgentRuntimeError } from './agents/runtime.js';
 import type { AppExposure } from './apps/exposure.js';
 import { isAppRequest } from './apps/prefix.js';
 import { appProxyPlugin } from './apps/routes.js';
@@ -39,12 +45,15 @@ import {
   DEFAULT_PROVIDERS,
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
   SESSION_MAX_STREAMS_PER_USER_DEFAULT,
+  SESSION_WAKE_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
-import { deriveCredentialHosts } from './credentials/store.js';
+import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
 import { checkDbReady } from './db/index.js';
 import type { GatewayClient } from './gateway/client.js';
+import type { Offerings } from './offerings/index.js';
+import type { ProvisionRequestStore } from './offerings/provision.js';
 import {
   deriveSharedProviderHosts,
   type NetworkCeilingProvider,
@@ -66,12 +75,13 @@ import {
   type SessionStreams,
 } from './sessions/index.js';
 import { registerStatic } from './static.js';
+import { createTermAttachments, type TermAttachments } from './term/attachments.js';
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
 
 export interface CreateAppOptions {
-  term?: { gateway: GatewayClient; config: BackendConfig };
+  term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
   // #78/#79/#80/#139 — agent API; absent = no /api/agents routes. `limits`
   // and `runtime` are required (not optional within the block) so a
   // forgotten wiring is a compile error, not a silently uncapped/sandbox-
@@ -117,6 +127,20 @@ export interface CreateAppOptions {
     // #92 — the shared registries. Present = the registry lookup + the
     // three user routes + the composer sites; absent = pre-#92 behavior.
     sharedRegistry?: SharedRegistryStore;
+    // #367 — offering provisioning: present = `POST
+    // /api/agents/from-offering` and `GET /api/agents/:id/setup` register.
+    // Production wires both (index.ts); absent = the routes stay off for
+    // DB-free test apps.
+    provisioning?: {
+      offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
+      requests: ProvisionRequestStore;
+      /** #367 r1 — the bounded concurrent-winner wait (ms); absent = 7000. */
+      provisionPollMs?: number;
+      /** #367 r3 — the pending-claim lease (ms); absent = 3x the poll. */
+      provisionLeaseMs?: number;
+      /** #367 r4 — the heartbeat timer (ms); absent = 1000. */
+      provisionHeartbeatMs?: number;
+    };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
     // projection. OPTIONAL WITH A DIFFERENT CONTRACT than the rest of the
@@ -132,6 +156,7 @@ export interface CreateAppOptions {
         | 'detachSandboxProvider'
         | 'importPlatformProfiles'
         | 'listPlatformProfiles'
+        | 'listProviders'
         | 'createProvider'
         | 'deleteProvider'
         | 'deleteProviderProfile'
@@ -203,6 +228,13 @@ export interface CreateAppOptions {
     streamHeartbeatMs?: number;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
+    /** #376 — the harness catalog's `sessionResume` for the connect gate
+     *  (one read per hello). Required: production always wires it, and a
+     *  forgotten wiring must be a compile error, not a silent no-resume. */
+    sessionResumeSupported: (agent: Agent) => Promise<boolean>;
+    /** #375 — the deploy-time wake wait in seconds; absent = the compiled
+     *  300 (optional so the DB-free session blocks stay unchanged). */
+    wakeTimeoutS?: number;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -367,6 +399,47 @@ export async function createApp(options?: CreateAppOptions): Promise<FastifyInst
 }
 
 /**
+ * #342 r1/r3/r4 — the live env-var NAMES each named gateway provider
+ * INSTANCE injects: resolve the instance by name, its profile by the
+ * instance's `type`, and union the instance's STORED credential key names
+ * (`listProviders`'s `credentialKeys`; OpenShell 0.1.11 keeps the key
+ * names and redacts the values) with every credential env var the live
+ * profile declares (additive: the stored names stay authoritative against
+ * profile drift). A name the live state cannot resolve is omitted (callers
+ * fall back to their registry row's recorded `envVar`). Names only
+ * (invariant 3). One `listProviders` + `listPlatformProfiles` pair per
+ * call; callers gate it (no attached provider / empty candidate list = no
+ * read).
+ */
+async function readLiveProviderEnvVars(
+  gateway: Pick<GatewayClient, 'listProviders' | 'listPlatformProfiles'>,
+  providerNames: readonly string[],
+): Promise<Array<{ providerName: string; envVars: string[] }>> {
+  const [instances, profiles] = await Promise.all([
+    gateway.listProviders(),
+    gateway.listPlatformProfiles(),
+  ]);
+  const instanceByName = new Map(instances.map((instance) => [instance.name, instance]));
+  const profileByType = new Map(profiles.map((profile) => [profile.id, profile]));
+  return providerNames.flatMap((providerName) => {
+    const instance = instanceByName.get(providerName);
+    if (instance === undefined) {
+      return [];
+    }
+    const profile = profileByType.get(instance.type);
+    const envVars = [
+      ...new Set([
+        // #342 r4 — the stored key names are authoritative: a profile edit
+        // must not drop a key the instance still injects.
+        ...instance.credentialKeys,
+        ...(profile?.credentials ?? []).flatMap((credential) => [...credential.envVars]),
+      ]),
+    ];
+    return envVars.length === 0 ? [] : [{ providerName, envVars }];
+  });
+}
+
+/**
  * #105 — the module-registration tail of `createApp`, so production and the
  * auth-gate enumeration app share one function (the enumeration app calls
  * `createApp`). MUST be called AFTER `app.register(rateLimit, …)`: the
@@ -432,6 +505,10 @@ export async function registerRoutes(
     registerTermRoutes(app, {
       ...options.term,
       app,
+      // #374 — the one process-wide attachment registry: index.ts passes the
+      // instance it also gives the reconciler's idle sweep; a DB-free app
+      // gets its own (nothing else reads it).
+      attachments: options.term.attachments ?? createTermAttachments(),
       tickets: options.auth?.tickets,
       // The /term/:agentId upgrade needs a store lookup and a status
       // projection; absent when no agent API is wired. #198 — the bootstrap's
@@ -503,6 +580,28 @@ export async function registerRoutes(
       options.agents.credentials === undefined
         ? undefined
         : deriveCredentialHosts(options.agents.credentials.store);
+    // #342 — the credential env-var NAMES for the shared-provider attachment
+    // guard, through the ONE derivation (credentials/store.ts) so the guard
+    // reads the store the relay routes write.
+    const listCredentialEnvVars =
+      options.agents.credentials === undefined
+        ? undefined
+        : deriveCredentialEnvVars(options.agents.credentials.store);
+    // #342 r1 — the shared-provider attachment guard's LIVE env-var read:
+    // a provider INSTANCE injects every credential env var of the profile
+    // its `type` names (it was created from that profile), not just the one
+    // recorded in a registry row. Name→type→profile, like the registration
+    // route's projection; a name the live state cannot resolve is omitted,
+    // so the guard falls back to the registry row's `envVar` (candidates) or
+    // to the committed tables alone (the platform provider). Names only
+    // (invariant 3). One `listProviders` + one `listPlatformProfiles` per
+    // attach that needs them; a failure rejects and the route fails closed.
+    const credentialGateway = options.agents.credentials?.gateway;
+    const providerEnvVars =
+      credentialGateway === undefined
+        ? undefined
+        : (providerNames: readonly string[]) =>
+            readLiveProviderEnvVars(credentialGateway, providerNames);
     const pendingNetworkRequestCounts =
       options.agents.pendingNetworkRequestCounts ??
       (drafts ? createPendingNetworkRequestCounts({ drafts, log: app.log }) : undefined);
@@ -529,6 +628,14 @@ export async function registerRoutes(
       // #177 — the credential hosts' producer (the report's source
       // 'credential'); absent when the credential block is not wired.
       listCredentialHosts,
+      // #342 — the attachment guard's credential and platform sources
+      // (names only). `DEFAULT_PROVIDERS` is the stock config.providers
+      // default (#334's credential block uses the same fallback).
+      listCredentialEnvVars,
+      platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
+      // #342 r1 — the live per-instance env-var read (custom platform keys,
+      // multi-key instances); absent when the credential block is not wired.
+      providerEnvVars,
       // #224 — the delete sequence's provider-name load (#176 consumes it);
       // absent = no read (pre-#224 behavior).
       listCredentialProviderNames: options.agents.listCredentialProviderNames,
@@ -552,6 +659,47 @@ export async function registerRoutes(
       sessionChannel:
         options.auth === undefined ? undefined : { publicOrigin: options.auth.config.publicOrigin },
     });
+    // #367 — from-offering provisioning and the setup status. Registered
+    // beside the agent routes, sharing the one `loadAgentForUser`, ceiling,
+    // shared registry and credential seams above.
+    if (options.agents.provisioning !== undefined) {
+      registerProvisionRoutes(app, {
+        store,
+        volumes,
+        runtime,
+        limits,
+        quotas,
+        adminGroup,
+        loadAgentForUser,
+        networkGlobalAllow,
+        networkCeiling,
+        harnessStore,
+        sharedRegistry: options.agents.sharedRegistry,
+        credentials:
+          options.agents.credentials === undefined
+            ? undefined
+            : { store: options.agents.credentials.store },
+        listCredentialEnvVars,
+        platformProviders: options.agents.credentials?.platformProviders ?? DEFAULT_PROVIDERS,
+        providerEnvVars,
+        sessionChannel:
+          options.auth === undefined
+            ? undefined
+            : { publicOrigin: options.auth.config.publicOrigin },
+        offerings: options.agents.provisioning.offerings,
+        requests: options.agents.provisioning.requests,
+        ...(options.agents.provisioning.provisionPollMs !== undefined
+          ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
+          : {}),
+        ...(options.agents.provisioning.provisionLeaseMs !== undefined
+          ? { provisionLeaseMs: options.agents.provisioning.provisionLeaseMs }
+          : {}),
+        ...(options.agents.provisioning.provisionHeartbeatMs !== undefined
+          ? { provisionHeartbeatMs: options.agents.provisioning.provisionHeartbeatMs }
+          : {}),
+        lockWaitMs: options.agents.lockWaitMs,
+      });
+    }
     // #94 — the quotas routes ride the same store the caps read (one wiring
     // point: `options.agents.quotas`). `GET /api/quotas` needs the agent
     // store + runtime the block above already resolved.
@@ -602,7 +750,25 @@ export async function registerRoutes(
       registerSessionRoutes(app, {
         loadAgentForUser,
         adminGroup,
-        statusOf: (agent) => runtime.statusOf(agent),
+        projectionOf: (agentId) => runtime.projectionOf(agentId),
+        wakeAgent: (agent, actor) => runtime.requestWake(agent, actor),
+        // #375 (security review) — the start/recreate routes' #180 PVC heal,
+        // reused before the wake intent (same volumes + catalog reader).
+        healAgentPvc: (agent) =>
+          healAgentPvc(agent, {
+            volumes,
+            ...(harnessStore === undefined
+              ? {}
+              : { getHarness: (h) => harnessStore.getHarness(h) }),
+            log: app.log,
+          }),
+        ...(quotas === undefined
+          ? {}
+          : {
+              checkWakeCap: (agent, caller) =>
+                checkRunningCap({ agent, caller, quotas, store, runtime }),
+            }),
+        wakeTimeoutMs: (options.sessions.wakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT) * 1000,
         api: options.sessions.api,
         bus: sessionBus,
         channels: channelRegistry,
@@ -625,8 +791,102 @@ export async function registerRoutes(
     if (credentials === undefined) {
       return;
     }
+    // #342 r3 — the credential create's attached-shared-provider source is
+    // LIVE-AWARE: for each attached provider, the registry row's recorded
+    // `envVar` UNIONED with the keys its live instance injects (instance →
+    // type → profile, the same read as the attach guard's
+    // `providerEnvVars`), because an instance may hold keys the row does
+    // not name. The create calls it only in its second pass; no attached
+    // provider → no gateway read (the registry read still tells us), and an
+    // unresolved instance contributes the recorded key only. Names only
+    // (invariant 3).
+    const sharedRegistryStore = agents.sharedRegistry;
+    const credentialGateway = credentials.gateway;
+    const listSharedProviderEnvVars =
+      sharedRegistryStore === undefined
+        ? undefined
+        : async (agentId: string) => {
+            const rows = await sharedRegistryStore.listAttachedSharedProviders(agentId);
+            if (rows.length === 0) {
+              return [];
+            }
+            const live = await readLiveProviderEnvVars(
+              credentialGateway,
+              rows.map((row) => row.providerName),
+            );
+            const liveByName = new Map(live.map((entry) => [entry.providerName, entry.envVars]));
+            return rows.flatMap((row) =>
+              [...new Set([row.envVar, ...(liveByName.get(row.providerName) ?? [])])].map(
+                (envVar) => ({ providerName: row.providerName, envVar }),
+              ),
+            );
+          };
+    // #367 r2 — saving the last required credential completes an offering
+    // agent's setup: recheck it and start cap-aware (the spec's creation
+    // semantics). Runs after the credential lock; failures are logged and
+    // never change the credential POST's answer.
+    const afterCredentialCreated =
+      agents.store === undefined
+        ? undefined
+        : async (agentId: string, caller: AgentCaller) => {
+            const row = await agents.store.getAgentWithShares(agentId);
+            if (row?.agent.offering === undefined) {
+              return;
+            }
+            const setup = await computeOfferingSetup({
+              connections: row.agent.offering.connections ?? [],
+              resolveBinding: async (bindingRef) => {
+                if (sharedRegistryStore === undefined) {
+                  return undefined;
+                }
+                const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
+                return providers[0]?.providerName;
+              },
+              attachedProviderNames:
+                sharedRegistryStore === undefined
+                  ? []
+                  : (await sharedRegistryStore.listAttachedSharedProviders(agentId)).map(
+                      (provider) => provider.providerName,
+                    ),
+              credentialNames: (await credentials.store.list(agentId)).map((entry) => entry.name),
+            });
+            if (!setup.ready) {
+              return;
+            }
+            const status = await agents.runtime.statusOf(row.agent);
+            if (status === 'running' || status === 'starting' || status === 'stopping') {
+              return;
+            }
+            if (agents.quotas !== undefined) {
+              const refusal = await checkRunningCap({
+                agent: row.agent,
+                caller,
+                quotas: agents.quotas,
+                store: agents.store,
+                runtime: agents.runtime,
+              });
+              if (refusal !== undefined) {
+                await agents.store.setOfferingStartError(agentId, refusal.error.code);
+                return;
+              }
+            }
+            try {
+              // #372 — write the durable running intent; the reconciler owns
+              // the gateway start (a synchronous start would be undone by the
+              // next reconcile, whose desired state is `stopped`).
+              await agents.runtime.requestStart(row.agent, { type: 'user', sub: caller.sub });
+              await agents.store.setOfferingStartError(agentId, null);
+            } catch (err) {
+              // Persist the failure so `GET setup` (and a same-key replay)
+              // sees the `start` entry; the credential answer is unchanged.
+              const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
+              await agents.store.setOfferingStartError(agentId, code);
+            }
+          };
     registerCredentialRoutes(app, {
       store: credentials.store,
+      adminGroup,
+      ...(afterCredentialCreated !== undefined ? { afterCredentialCreated } : {}),
       gateway: credentials.gateway,
       // #176 — the create's in-lock liveness check (a store read, never an
       // auth re-run: ADR-011 order is unchanged) and the same lock bound the
@@ -650,6 +910,9 @@ export async function registerRoutes(
       // #302 — the relayed-credential endpoint path (ccbox `/maas/v1/**`
       // on a proxy-enabled deployment, `/v1/**` otherwise).
       endpointPathFor: credentials.endpointPathFor,
+      // #342 — the agent's attached shared providers (name + env-var NAME),
+      // the create guard's shared-provider source.
+      listSharedProviderEnvVars,
     });
   }
 

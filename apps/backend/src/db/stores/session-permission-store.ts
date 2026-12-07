@@ -151,7 +151,7 @@ export async function decidePermissionRequest(
         // would create a second command, so roll the whole transaction back.
         throw new Error('decidePermissionRequest: decided event already stored');
       }
-      await enqueueOutbox(client, input.outbox);
+      await enqueueOutbox(client, input.outbox, appended.seq);
       await client.query('COMMIT');
       return { outcome: 'decided', seq: appended.seq };
     } catch (err) {
@@ -222,14 +222,18 @@ export async function expireDuePermissionRequests(
           requestId: candidate.request_id,
           decision: 'deny',
         };
-        await enqueueOutbox(client, {
-          id: commandId,
-          agentId: candidate.agent_id,
-          sessionId: candidate.session_id,
-          kind: 'permission_decision',
-          payload,
-          createdBy: PERMISSION_SWEEPER_PRINCIPAL,
-        });
+        await enqueueOutbox(
+          client,
+          {
+            id: commandId,
+            agentId: candidate.agent_id,
+            sessionId: candidate.session_id,
+            kind: 'permission_decision',
+            payload,
+            createdBy: PERMISSION_SWEEPER_PRINCIPAL,
+          },
+          appended.seq,
+        );
         expired.push({
           agentId: candidate.agent_id,
           sessionId: candidate.session_id,
