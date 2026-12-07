@@ -4,12 +4,15 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-06 (**0.7.0 is released; M30 and M25 are merged**).
-`main` = `a17e7d129` with annotated tag **`v0.7.0`** (release console image
-`0.7.0@sha256:0f5cb6bf…`); `dev` = `35c4ccfc4` (M24, the release
-back-merge, M30 and M25). `aj-dev` runs the M25 milestone image
+Updated: 2026-12-06 (**M33 is complete on its milestone; 0.8.0 is being
+cut**). `main` = `a17e7d129` with annotated tag **`v0.7.0`** (release
+console image `0.7.0@sha256:0f5cb6bf…`); `dev` = `35c4ccfc4` (M24, the
+release back-merge, M30 and M25). `milestone/m33-offerings-on-sessions`
+carries M33 (#368–#371) on top of `dev` with session-host `0.1.0-15`
+pinned. `aj-dev` runs the M25 milestone image
 (`milestone-m25-offerings-c3ad64b@sha256:56099e3a…`, chart 0.7.0, helm
-rev 31) with delegated identity on; gateway **OpenShell 0.1.11**.
+rev 31) with delegated identity on; gateway **OpenShell 0.1.11**. Lane A
+(M26) runs independently on `milestone/m26-declarative-lifecycle`.
 
 ## Repository
 
@@ -20,12 +23,42 @@ rev 31) with delegated identity on; gateway **OpenShell 0.1.11**.
   PR #448; milestone #34 closed 4/4.
 - `milestone/m25-offerings` — #364, #365, #366, #367 and #417; merged by PR
   #459; milestone #29 closed 5/5.
+- `milestone/m33-offerings-on-sessions` — M33 (#368 skill delivery, #369
+  first task + setup page, #370 reference client + create-from-file + guide,
+  #371 the release); session-host `0.1.0-15` and ocbox pinned from the
+  milestone tip; the 0.8.0 release is cut from it.
 - `main` = `a17e7d129` — the 0.7.0 release merge (PR #447) with annotated
   tag `v0.7.0`; the tag built the release console image
   (`quay.io/rh-aiservices-bu/agents-jukebox:0.7.0@sha256:0f5cb6bf…`) and
   the release session host.
 - `milestone/m24-chat-interface` — #359–#363 + #438; merged by PR #441.
   Milestone #28: all issues closed.
+
+## M33 — Offerings on sessions (delivered on the milestone)
+
+M33 makes an offering agent's skills real and finishes the creation journey.
+The console fetches each offering skill once as a pinned
+`codeload.github.com/<repo>/tar.gz/<commit>` tarball (its own dependency-free
+ustar/PAX reader, caps enforced while scanning) and installs it over the
+agent's authenticated channel (`install_skills` → chunks → `skill_installed`
+ACKs, protocol v2): the console's registry is not executable until every
+skill confirms, so the first prompt queues in the outbox and flushes only
+then; the host anchors the store under the agent home and replaces only its
+own marked version leaves with an atomic link swap. A rejected fetch, an
+unsupported host or a refused archive is a typed `skill_install_failed` /
+`skill_install_unsupported`, never cleared except by confirmation. The
+provisioning `firstTask` is stored once (`first_tasks`, migrations 031/033),
+delivered exactly once from a live executable channel once the setup is
+ready (dispatched as `session_new` then `prompt`), and its text is scrubbed
+with the originating session's content. The setup page (`/agents/:id/setup`)
+lists every required connection by state, closes each gap through the
+existing credential route (the connection id fixed as the read-only name),
+and offers Start or Finish later; the agent page links to it while setup is
+incomplete. A console "Create from file" action and a reference client
+(`scripts/offering-client/`) provision from a YAML/JSON document with a
+client-generated idempotency key; the guide is
+`docs/architecture/provisioning-guide.md`. The live gate is
+`docs/development/m33-gate.md`; ADR-017 records the decisions (§6–§7).
 
 ## M25 — Offerings and delegated identity (delivered)
 
