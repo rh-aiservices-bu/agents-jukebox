@@ -14,12 +14,13 @@ import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 
 import { bindHarnessStore } from '../admin/store.js';
-import { AgentRuntimeError, projectAgentStatus } from '../agents/runtime.js';
+import { AgentRuntimeError, AgentStopError, projectAgentStatus } from '../agents/runtime.js';
 import { bindAgentStore } from '../agents/store.js';
 import { DEFAULT_HARNESS_CATALOG } from '../config.js';
 import {
   bindAgentRuntimeStore,
   createAgent,
+  enqueueOutbox,
   type LifecycleState,
   seedHarnessCatalog,
   upsertUser,
@@ -61,6 +62,8 @@ function makeFakeRuntime(
   phases: Map<string, AgentStatus> = new Map(),
   gate?: Promise<void>,
   failOp?: StepInterval['op'],
+  failObserve?: ReadonlySet<string>,
+  stopFailure?: 'pre' | 'post',
 ) {
   const intervals: StepInterval[] = [];
   const mutating: string[] = [];
@@ -76,9 +79,17 @@ function makeFakeRuntime(
     if (op === failOp) {
       throw new AgentRuntimeError('agent_runtime_failed');
     }
+    if (op === 'stop' && stopFailure !== undefined) {
+      throw new AgentStopError('agent_runtime_failed', stopFailure === 'post');
+    }
   };
   const runtime: ReconcileLoopDeps['runtime'] = {
-    observe: async (agent: Agent) => phases.get(agent.id) ?? 'off',
+    observe: async (agent: Agent) => {
+      if (failObserve?.has(agent.id) === true) {
+        throw new AgentRuntimeError('agent_runtime_failed');
+      }
+      return phases.get(agent.id) ?? 'off';
+    },
     statusMap: async () => new Map(),
     start: async (agent: Agent) => {
       await record(agent, 'start');
@@ -1453,6 +1464,349 @@ describeWithDatabase('reconciler (integration, #372)', () => {
       expect(after?.channel_state).toBeNull();
       expect(after?.attempts).toBe(0);
       expect(after?.last_error).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+});
+
+describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
+  const SYSTEM = { type: 'system', reason: 'idle' } as const;
+
+  /** Desired stopped over an observed-running sandbox, due for its stop. */
+  async function stoppedRunning(pool: Pool, agentId: string): Promise<void> {
+    const runtimeStore = bindAgentRuntimeStore(pool);
+    await runtimeStore.setDesiredState(agentId, 'stopped', SYSTEM);
+    await pool.query(
+      `UPDATE agent_runtime
+          SET observed_state = 'running', applied_generation = 1, attempts = 0,
+              next_attempt_at = now(), stop_intent = NULL
+        WHERE agent_id = $1`,
+      [agentId],
+    );
+  }
+
+  function channels(): {
+    slice: ReconcileLoopDeps['channels'];
+    drains: string[];
+  } {
+    const drains: string[] = [];
+    return {
+      drains,
+      slice: {
+        connectedSince: () => Date.now(),
+        requestDrain: (agentId) => {
+          drains.push(agentId);
+          return true;
+        },
+      },
+    };
+  }
+
+  it('a failed observation on a stop claim drains the queued wake prompt (#462 gap a)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const fake = makeFakeRuntime(new Map(), undefined, undefined, new Set([agentId]));
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // No stop dispatched (the observation failed); the live socket is the
+      // prompt's executor, so the loop runs the ordered drain instead of
+      // leaving the 202-accepted prompt for an unrelated hello.
+      expect(fake.intervals).toEqual([]);
+      expect(drain.drains).toEqual([agentId]);
+      expect(logs.some((line) => line.includes('observation failed'))).toBe(true);
+      expect((await row(pool, agentId))?.lease_holder).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a prompt that landed after the claim aborts the stop and drains (#462 gap b)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const sessionId = randomUUID();
+      await pool.query('INSERT INTO sessions (id, agent_id, created_by) VALUES ($1, $2, $3)', [
+        sessionId,
+        agentId,
+        'alice',
+      ]);
+      await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'raced into the dispatch' },
+        createdBy: 'alice',
+      });
+      const fake = makeFakeRuntime(new Map([[agentId, 'running']]));
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The prompt's outbox row proves it may already be in the socket: no
+      // stop runs, the prompt keeps its live execution path, and the row is
+      // backed off instead of re-entering every two seconds.
+      expect(fake.intervals).toEqual([]);
+      expect(drain.drains).toEqual([agentId]);
+      expect(
+        logs.some((line) => line.includes('stop aborted') && line.includes('prompt_pending')),
+      ).toBe(true);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.attempts).toBe(0);
+      expect(new Date(after?.next_attempt_at as string).getTime()).toBeGreaterThan(
+        Date.now() + 1_000,
+      );
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a quiet stop writes the token before the step and the finish clears it (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const gate = deferred();
+      const fake = makeFakeRuntime(new Map([[agentId, 'running']]), gate.promise);
+      const { loop } = makeLoop(pool, fake.runtime);
+      const tick = loop.tickOnce();
+      // The step is parked: the marker the accept's projection reads must be
+      // durable NOW, before `stopSandbox` runs.
+      await vi.waitFor(
+        async () => {
+          expect((await row(pool, agentId))?.stop_intent).not.toBeNull();
+        },
+        { timeout: 5_000 },
+      );
+      gate.resolve();
+      await tick;
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
+      expect(after?.lease_holder).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an observation failure keeps a stale stop token for the next resolve pass (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      const failObserve = new Set([agentId]);
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        failObserve,
+      );
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The claim could not observe the row: the token survives (the accept
+      // keeps queueing), and no drain runs into an unknown sandbox.
+      expect((await row(pool, agentId))?.stop_intent).toBe('stale');
+      expect(drain.drains).toEqual([]);
+
+      failObserve.clear();
+      await pool.query('UPDATE agent_runtime SET next_attempt_at = now() WHERE agent_id = $1', [
+        agentId,
+      ]);
+      await loop.tickOnce();
+      // The next claim inherits the hint and resolves it with a stop (the
+      // running observation is no proof); the finish clears the token.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
+      expect(drain.drains).toEqual([]);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an inherited token resolves before a start step could run (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'off',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      // Without the resolve step this row would `start`; a late stop from the
+      // inherited dispatch could cut the host it starts.
+      const fake = makeFakeRuntime(new Map([[agentId, 'off']]));
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a resolve whose own read fails keeps an inherited token and never drains (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        undefined,
+        'pre',
+      );
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The resolve attempt failed before ITS dispatch, but the inherited
+      // token still names an earlier unknown dispatch: the fence stays and no
+      // prompt is sent into the possibly-retiring host.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      expect(drain.drains).toEqual([]);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBe('stale');
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.attempts).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a stop that fails before dispatch finishes and drains the held prompt (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        undefined,
+        'pre',
+      );
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // Nothing reached the gateway: the old host is still the executor, so
+      // the claim finishes (clearing the token) and drains.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      expect(drain.drains).toEqual([agentId]);
+      expect(logs.some((line) => line.includes('step failed'))).toBe(true);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.lease_holder).toBeNull();
+      expect(after?.attempts).toBe(1);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an unknown stop dispatch leaves the lease and token for the next claim (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      await stoppedRunning(pool, agentId);
+      const fake = makeFakeRuntime(
+        new Map([[agentId, 'running']]),
+        undefined,
+        undefined,
+        undefined,
+        'post',
+      );
+      const drain = channels();
+      const { loop, logs } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The admission may have been accepted: keep the projection `stopping`
+      // (lease + token) until the lease expires; the next claim clears and
+      // decides from the observed state.
+      expect(drain.drains).toEqual([]);
+      expect(logs.some((line) => line.includes('stop outcome unknown'))).toBe(true);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).not.toBeNull();
+      expect(after?.lease_holder).not.toBeNull();
+      expect(after?.attempts).toBe(0);
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an inherited token over a running sandbox resolves with a stop, never a converge (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'running',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      const fake = makeFakeRuntime(new Map([[agentId, 'running']]));
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      // The observation cannot prove the old stop will not land: the loop
+      // re-runs the stop (phase-authoritative) instead of converging/draining.
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      expect(drain.drains).toEqual([]);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
     } finally {
       await s.drop();
     }

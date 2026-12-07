@@ -210,6 +210,14 @@ export interface SessionChannelDeps {
   /** #369 r2 — the full setup readiness (the `GET /setup` computation). The
    *  task is delivered only when it is true; absent = fail closed. */
   isSetupReady?: (agentId: string) => Promise<boolean>;
+  /** #462 — runs the ordered walk under the agents row `FOR NO KEY UPDATE`
+   *  lock and re-checks the stop token INSIDE it. The stop-intent write takes
+   *  `FOR UPDATE` on the same row, so a marker can never land between the
+   *  token read and a send: the walk either runs with no stop in flight, or
+   *  it does not run at all. `stopped` = a dispatch is in flight (the walk
+   *  did not run); `absent` = the agent row is gone. Required (compile-time
+   *  wiring); DB-free tests pass a stub that just runs the walk. */
+  drainGuard: (agentId: string, run: () => Promise<void>) => Promise<'ran' | 'stopped' | 'absent'>;
   /** The console-side fetcher; absent means every declared skill fails the
    *  start (`skill_install_failed`), never a prompt without its skills. */
   skills?: SkillDelivery;
@@ -503,30 +511,63 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       if (!registry.isCurrent(agentId, ws) || !registry.canExecute(agentId)) {
         return;
       }
+      // #462 — each page's SEND runs under the agents row lock with the
+      // durable stop token re-checked inside (`drainGuard`). A marker write
+      // waits for that lock, so it can never slip between the token read and
+      // a send; its own prompt guard then sees the delivered row and aborts.
+      // The callback does no database work (the page was read before the
+      // lock), so the guard itself is the only pool checkout while held. A
+      // socket whose send is refused stays replay-pending and the registry
+      // records `stopHeld`, so the claim's post-finish drain (or the
+      // replacement host's hello) starts the walk again.
       const sent = new Set<string>();
-      for (;;) {
-        for (const sessionId of await deps.outboxStore.listPendingSessions(agentId)) {
-          let after: number | undefined;
-          for (;;) {
-            const pending = await deps.outboxStore.listUndelivered(
-              agentId,
-              sessionId,
-              OUTBOX_FLUSH_LIMIT,
-              after,
-            );
-            for (const row of pending) {
-              if (sent.has(row.id)) {
-                continue;
+      const walk = async (): Promise<'ran' | 'stopped' | 'absent'> => {
+        for (;;) {
+          for (const sessionId of await deps.outboxStore.listPendingSessions(agentId)) {
+            let after: number | undefined;
+            for (;;) {
+              const pending = await deps.outboxStore.listUndelivered(
+                agentId,
+                sessionId,
+                OUTBOX_FLUSH_LIMIT,
+                after,
+              );
+              const rows = pending.filter((row) => !sent.has(row.id));
+              if (rows.length > 0) {
+                const outcome = await deps.drainGuard(agentId, async () => {
+                  for (const row of rows) {
+                    sent.add(row.id);
+                    send(ws, { type: 'command', id: row.id, command: row.payload });
+                    state.commands += 1;
+                  }
+                });
+                if (outcome !== 'ran') {
+                  return outcome;
+                }
               }
-              sent.add(row.id);
-              send(ws, { type: 'command', id: row.id, command: row.payload });
-              state.commands += 1;
+              if (pending.length < OUTBOX_FLUSH_LIMIT) {
+                break;
+              }
+              after = pending.at(-1)?.acceptSeq;
             }
-            if (pending.length < OUTBOX_FLUSH_LIMIT) {
-              break;
-            }
-            after = pending.at(-1)?.acceptSeq;
           }
+          if (!registry.takeQueued(agentId, ws)) {
+            break;
+          }
+        }
+        return 'ran';
+      };
+      for (;;) {
+        const outcome = await walk();
+        if (outcome !== 'ran') {
+          registry.markStopHeld(agentId, ws);
+          // A drain request can race the walk (the stop's finish clears the
+          // token, then asks for the walk): consume it and retry once the
+          // token is clear; otherwise the request itself starts it.
+          if (!registry.takeQueued(agentId, ws)) {
+            return;
+          }
+          continue;
         }
         if (!registry.takeQueued(agentId, ws)) {
           break;

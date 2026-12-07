@@ -59,6 +59,7 @@ import type { HarnessStore } from '../admin/store.js';
 import type { AgentRuntime } from '../agents/runtime.js';
 import {
   AgentRuntimeError,
+  AgentStopError,
   observedStateOf,
   RECONCILE_MAX_ATTEMPTS,
   SESSION_CHANNEL_UNAVAILABLE,
@@ -69,7 +70,7 @@ import type { AgentRuntimeStore, LifecycleDesiredState } from '../db/stores/agen
 import { AgentNotFoundError } from '../db/stores/agent-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import type { ChannelRegistry } from '../sessions/registry.js';
-import { type IdleStopSweeper, RECONCILE_IDLE_INTERVAL_MS } from './idle.js';
+import { IDLE_PROMPT_GRACE_MS, type IdleStopSweeper, RECONCILE_IDLE_INTERVAL_MS } from './idle.js';
 import {
   type ClaimedRuntime,
   type ClaimIntent,
@@ -128,7 +129,10 @@ export interface ReconcileLoopDeps {
   /** #373 — the upgrade seed's composition source: one catalog read per seed
    *  tick. Supervision itself never reads it (the create record is durable). */
   harnessStore: Pick<HarnessStore, 'listHarnesses'>;
-  runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'>;
+  runtimeStore: Pick<
+    AgentRuntimeStore,
+    'isSeeded' | 'seed' | 'markSeeded' | 'discard' | 'markStopIntent'
+  >;
   runtime: Pick<
     AgentRuntime,
     'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'ensureSessionHost'
@@ -365,15 +369,43 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: codeOf(err) ?? 'unexpected_error',
         channelState: row.channelState,
         nextAttemptAt: new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
+        // #462 — a claim that inherited a stop token could not resolve it
+        // (it never observed the sandbox): keep the hint for the next claim
+        // instead of dropping it at the lease end.
+        keepStopIntent: row.stopIntentPending,
       });
+      // #462 — the claimed intent was a stop: a wake committed during the
+      // failed observation left its 202-accepted prompt queued (the accept
+      // saw this claim's lease and deliberately did not flush). No stop
+      // dispatched and a connected socket proves the host is alive, so the
+      // prompt has a live executor now; without this drain it would wait for
+      // an unrelated hello. A channel that is absent is healed by the next
+      // host hello or the supervision pass.
+      if (
+        row.desiredState === 'stopped' &&
+        deps.channels.connectedSince(row.agentId) !== undefined
+      ) {
+        deps.channels.requestDrain(row.agentId);
+      }
       return;
     }
-    const action = selectAction({
-      desiredState: row.desiredState,
-      observedState: observed,
-      appliedGeneration: row.appliedGeneration,
-      generation: fresh.agent.generation,
-    });
+    // #462 — an inherited stop token is an UNRESOLVED stop dispatch: no
+    // observation can prove the stop will not land later, so NO other step
+    // may run while it is pending (a start/recreate of the same sandbox could
+    // be cut by the late stop). Resolve it first by running the stop step:
+    // the gateway's phase is then authoritative (stopping/off = the stop took;
+    // another failure keeps the token and the next claim retries). No live
+    // turn can be cut: the token has fenced every prompt since it was written.
+    const inheritedStop = row.stopIntentPending;
+    const resolveStop = inheritedStop;
+    const action = resolveStop
+      ? 'stop'
+      : selectAction({
+          desiredState: row.desiredState,
+          observedState: observed,
+          appliedGeneration: row.appliedGeneration,
+          generation: fresh.agent.generation,
+        });
     if (action === 'converged') {
       if (observed === 'running') {
         await superviseSessionHost(fresh.agent, row, intent);
@@ -413,24 +445,49 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       deps.log.warn(`reconciler: lease lost for ${row.agentId} before step; outcome discarded`);
       return;
     }
-    // #374 (fix r10) — the stop is the one lifecycle step that destroys the
-    // live session host with its sandbox. Re-read the intent right before
-    // the dispatch: a message wake that committed while this claim was
-    // observing flips `desired` back to `running`, and a stop dispatched
-    // then would retire a sandbox whose socket the accept deliberately kept
-    // (its prompt was left for the hello a stop delays by a whole restart).
-    // Abort instead, keep the socket and run the channel's ordered outbox
-    // walk: the prompts the `stopping` projection held back go out now.
-    // Nothing was attempted, so no attempt is charged; the finish's intent
-    // guard keeps the wake's own reset (phase, budget, due time).
-    if (action === 'stop') {
-      const current = await snapshot(deps.db, row.agentId, holder);
-      if (current === undefined) {
+    // #374 (fix r10) / #462 — the stop is the one lifecycle step that
+    // destroys the live session host with its sandbox. The pre-dispatch guard
+    // and the durable stop-intent token are ONE write, under the agents row
+    // lock the accept takes for its own projection read and commit:
+    //
+    // - a wake (or a same-state Start) that committed during this claim's
+    //   observation moved the intent: abort, keep the socket, and run the
+    //   channel's ordered outbox walk for the prompts the `stopping`
+    //   projection held back (r10);
+    // - a prompt committed since the idle sweep (undelivered or ACKed inside
+    //   the sweep's grace) may already be a live turn: abort and drain before
+    //   `stopSandbox` can cut it;
+    // - otherwise write the token. The accept's locked projection now reads
+    //   `stopping` even after a later wake flips `desired` back to running,
+    //   so a second prompt queues for the replacement host's hello instead of
+    //   flushing into the socket this stop is about to cut. The finish (or,
+    //   after a crash, the next claim) clears the token.
+    //
+    // Nothing was attempted on an abort, so no attempt is charged; the
+    // finish's intent guard keeps a moved intent's own reset.
+    if (action === 'stop' && resolveStop) {
+      deps.log.info(`reconciler: resolving an ambiguous stop for ${row.agentId}`);
+      // A SUCCESSFUL resolve is authoritative (the gateway phase says the
+      // sandbox is stopping/off); only a failure keeps the inherited token
+      // (see the failure branches below).
+    } else if (action === 'stop') {
+      const stopIntent = await deps.runtimeStore.markStopIntent(
+        row.agentId,
+        holder,
+        {
+          desiredState: intent.desiredState,
+          generation: intent.generation,
+          intentVersion: intent.intentVersion,
+        },
+        randomUUID(),
+        new Date(Date.now() - IDLE_PROMPT_GRACE_MS),
+      );
+      if (stopIntent.outcome === 'lost') {
         deps.log.warn(`reconciler: lease lost for ${row.agentId} before stop; outcome discarded`);
         return;
       }
-      if (current.desiredState !== intent.desiredState) {
-        deps.log.info(`reconciler: stop aborted for ${row.agentId} (intent_moved)`);
+      if (stopIntent.outcome !== 'marked') {
+        deps.log.info(`reconciler: stop aborted for ${row.agentId} (${stopIntent.outcome})`);
         await lease.finish(deps.db, row.agentId, holder, intent, {
           observedState: observed,
           // No applied-generation marker from an aborted step: the sandbox
@@ -441,11 +498,25 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
           // No stop ran, so the channel phase is untouched (the wake's
           // intent reset already wrote its own value).
           channelState: undefined,
-          // Ignored by the finish's intent guard (the intent moved); the
-          // reset's own due time drives the next claim.
-          nextAttemptAt: new Date(),
+          // #462 — an INHERITED token means an earlier dispatch's outcome is
+          // still unknown: aborting this attempt proves nothing about it, so
+          // keep the fence (and the next claim resolves it). Only a token this
+          // claim wrote can be released here.
+          keepStopIntent: inheritedStop,
+          // Ignored by the finish's intent guard (a moved intent); a moved
+          // intent's own reset drives the next claim. A prompt hold backs
+          // off one observe interval instead of re-entering every tick
+          // while the grace window lasts.
+          nextAttemptAt:
+            stopIntent.outcome === 'intent_moved' && !inheritedStop
+              ? new Date()
+              : new Date(Date.now() + RECONCILE_OBSERVE_RETRY_MS),
         });
-        deps.channels.requestDrain(row.agentId);
+        // An inherited ambiguity must not drain into the host a stop may still
+        // retire. A claim that wrote its own token has no dispatch behind it.
+        if (!inheritedStop) {
+          deps.channels.requestDrain(row.agentId);
+        }
         return;
       }
     }
@@ -482,6 +553,43 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       const attempts = row.attempts + 1;
       const exhausted = attempts >= RECONCILE_MAX_ATTEMPTS;
       deps.log.warn(`reconciler: step failed for ${row.agentId} (${code}), attempt ${attempts}`);
+      // #462 — a stop that failed BEFORE the gateway dispatch leaves the old
+      // session host as the only executor: the prompts this claim's guard/token
+      // held back can drain now. A stop whose dispatch outcome is unknown may
+      // have started the teardown: do NOT finish. Leaving the lease and the
+      // token alone keeps the accept's projection `stopping` until the lease
+      // expires, and the next claim clears them and decides from the observed
+      // state (a stopped/stopping sandbox routes the prompt to the replacement
+      // host's hello; a still-running one is drained by the supervision path).
+      if (action === 'stop' && settled.error instanceof AgentStopError) {
+        if (settled.error.dispatched) {
+          deps.log.warn(
+            `reconciler: stop outcome unknown for ${row.agentId} (${code}); lease left to expire`,
+          );
+          return;
+        }
+        await lease.finish(deps.db, row.agentId, holder, intent, {
+          observedState: observed,
+          attempts: 'increment',
+          lastError: code,
+          channelState: row.channelState,
+          // #462 — pre-dispatch only proves THIS attempt did not send. An
+          // inherited token names an earlier unknown dispatch that can still
+          // land, so keep the fence and leave the resolution to the next
+          // claim; only a token this claim wrote may be released and drained.
+          keepStopIntent: inheritedStop,
+          nextAttemptAt: new Date(
+            Date.now() +
+              (exhausted
+                ? RECONCILE_EXHAUSTED_RETRY_MS
+                : (RECONCILE_STEP_BACKOFF_MS[attempts - 1] ?? RECONCILE_EXHAUSTED_RETRY_MS)),
+          ),
+        });
+        if (!inheritedStop && deps.channels.connectedSince(row.agentId) !== undefined) {
+          deps.channels.requestDrain(row.agentId);
+        }
+        return;
+      }
       await lease.finish(deps.db, row.agentId, holder, intent, {
         observedState: observed,
         attempts: 'increment',
@@ -555,6 +663,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: null,
         channelState: 'none',
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -570,6 +679,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: row.lastError,
         channelState: 'connecting',
         nextAttemptAt: new Date(Date.now() + channelGraceMs),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -584,6 +694,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         // heal the projection without a lifecycle change, and no exec is
         // issued.
         nextAttemptAt: new Date(Date.now() + observeIntervalMs),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -662,6 +773,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         lastError: row.lastError,
         channelState: null,
         nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+        keepStopIntent: row.stopIntentPending,
       });
       return;
     }
@@ -681,6 +793,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       lastError: exhausted ? SESSION_CHANNEL_UNAVAILABLE : failedCode,
       channelState: exhausted ? 'unavailable' : 'disconnected',
       nextAttemptAt: new Date(Date.now() + (exhausted ? observeIntervalMs : channelRecheckMs)),
+      keepStopIntent: row.stopIntentPending,
     });
   }
 

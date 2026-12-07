@@ -8,6 +8,7 @@ import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { bindAgentRuntimeStore, createAgent, enqueueOutbox, upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
+import { claimDueAgents, finishClaim } from '../reconciler/lease.js';
 import {
   createTestSchema,
   describeWithDatabase,
@@ -754,6 +755,244 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       );
       const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
       expect(result?.committed).toBe(true);
+    } finally {
+      await s.drop();
+    }
+  });
+});
+
+describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => {
+  const SYSTEM = { type: 'system', reason: 'idle' } as const;
+  const HOLDER = 'reconciler-462';
+  const DAY = 24 * 60 * 60 * 1000;
+
+  /** A dispatched-stop candidate: desired stopped, observed running. */
+  async function stoppedRunning(pool: Pool, agentId: string): Promise<void> {
+    const store = bindAgentRuntimeStore(pool);
+    await store.setDesiredState(agentId, 'stopped', SYSTEM);
+    await pool.query(
+      `UPDATE agent_runtime
+          SET observed_state = 'running', applied_generation = 1, attempts = 0,
+              next_attempt_at = now(), stop_intent = NULL
+        WHERE agent_id = $1`,
+      [agentId],
+    );
+    await pool.query(
+      `UPDATE agent_runtime SET lease_holder = $2,
+              lease_expires_at = now() + interval '60 seconds'
+        WHERE agent_id = $1`,
+      [agentId, HOLDER],
+    );
+  }
+
+  async function expectation(
+    pool: Pool,
+    agentId: string,
+  ): Promise<{ desiredState: 'running' | 'stopped'; generation: number; intentVersion: number }> {
+    const result = await pool.query<{
+      desired_state: string;
+      generation: number;
+      intent_version: string;
+    }>(
+      `SELECT a.desired_state, a.generation, ar.intent_version
+         FROM agents a JOIN agent_runtime ar ON ar.agent_id = a.id
+        WHERE a.id = $1`,
+      [agentId],
+    );
+    const row = result.rows[0];
+    if (row === undefined) throw new Error('missing runtime row');
+    return {
+      desiredState: row.desired_state === 'running' ? 'running' : 'stopped',
+      generation: row.generation,
+      intentVersion: Number(row.intent_version),
+    };
+  }
+
+  async function sessionRow(pool: Pool, agentId: string): Promise<string> {
+    const sessionId = randomUUID();
+    await pool.query('INSERT INTO sessions (id, agent_id, created_by) VALUES ($1, $2, $3)', [
+      sessionId,
+      agentId,
+      'alice',
+    ]);
+    return sessionId;
+  }
+
+  it('writes the token under a live lease; the next claim keeps the hint until its finish clears it', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await stoppedRunning(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const expect1 = await expectation(pool, agentId);
+      await expect(
+        store.markStopIntent(agentId, HOLDER, expect1, 'tok-1', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'marked' });
+      expect((await runtimeRow(pool, agentId))?.stop_intent).toBe('tok-1');
+
+      // A crashed holder's expired lease: the next claim re-decides the row
+      // but KEEPS the token (the accept must stay `stopping` while it
+      // observes); its finish clears it.
+      await pool.query(
+        `UPDATE agent_runtime SET lease_expires_at = now() - interval '1 second'
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      const claimed = await claimDueAgents(pool, { holder: 'reconciler-next' });
+      expect(claimed).toHaveLength(1);
+      expect(claimed[0]?.stopIntentPending).toBe(true);
+      expect((await runtimeRow(pool, agentId))?.stop_intent).toBe('tok-1');
+      const claimedRow = claimed[0];
+      if (claimedRow === undefined) throw new Error('missing claim');
+      await finishClaim(
+        pool,
+        agentId,
+        'reconciler-next',
+        {
+          desiredState: claimedRow.desiredState,
+          generation: claimedRow.generation,
+          attempts: claimedRow.attempts,
+          intentVersion: claimedRow.intentVersion,
+        },
+        {
+          observedState: 'running',
+          attempts: 'keep',
+          lastError: null,
+          channelState: 'connected',
+          nextAttemptAt: new Date(Date.now() + 5_000),
+        },
+      );
+      expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('refuses a moved intent and a wrong holder without writing the token', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await stoppedRunning(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const expected = await expectation(pool, agentId);
+      await expect(
+        store.markStopIntent(agentId, 'other-holder', expected, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'lost' });
+      // A wake committed between the claim and the dispatch.
+      await bindAgentRuntimeStore(pool).ensureRunning(agentId, ACTOR, { attemptBound: 8 });
+      await expect(
+        store.markStopIntent(agentId, HOLDER, expected, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'intent_moved' });
+      expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('refuses an undelivered prompt and a prompt ACKed inside the grace; an old ack marks', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await stoppedRunning(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const expected = await expectation(pool, agentId);
+      const sessionId = await sessionRow(pool, agentId);
+      const outbox = await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'raced' },
+        createdBy: 'alice',
+      });
+      await expect(
+        store.markStopIntent(agentId, HOLDER, expected, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'prompt_pending', undelivered: true });
+
+      // ACKed a moment ago: the turn may be starting on the old host.
+      await pool.query('UPDATE session_outbox SET delivered_at = now() WHERE id = $1', [outbox.id]);
+      await expect(
+        store.markStopIntent(agentId, HOLDER, expected, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'prompt_pending', undelivered: false });
+
+      // ACKed long before the grace: the turn cannot still be starting.
+      await pool.query(
+        `UPDATE session_outbox SET delivered_at = now() - interval '2 days' WHERE id = $1`,
+        [outbox.id],
+      );
+      await expect(
+        store.markStopIntent(agentId, HOLDER, expected, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'marked' });
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('an explicit user Stop proceeds past a queued prompt; only an idle stop vetoes', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await stoppedRunning(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const sessionId = await sessionRow(pool, agentId);
+      await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'stuck prompt' },
+        createdBy: 'alice',
+      });
+      const idle = await expectation(pool, agentId);
+      // The idle sweep's system intent is vetoed by a prompt that cannot ACK.
+      await expect(
+        store.markStopIntent(agentId, HOLDER, idle, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'prompt_pending', undelivered: true });
+
+      // The user asks to stop: the intent is authoritative, the prompt stays
+      // queued for the next start, and the stop proceeds.
+      await store.setDesiredState(agentId, 'stopped', ACTOR);
+      const explicitStop = await expectation(pool, agentId);
+      await expect(
+        store.markStopIntent(agentId, HOLDER, explicitStop, 'tok', new Date(Date.now() - DAY)),
+      ).resolves.toEqual({ outcome: 'marked' });
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('finishClaim clears the token, and ensureRunning reports a stale marker as stopClaimed', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await stoppedRunning(pool, agentId);
+      const store = bindAgentRuntimeStore(pool);
+      const expected = await expectation(pool, agentId);
+      await store.markStopIntent(agentId, HOLDER, expected, 'tok', new Date(Date.now() - DAY));
+      // The stop step ran and its finish owns the row.
+      const finished = await finishClaim(
+        pool,
+        agentId,
+        HOLDER,
+        { ...expected, attempts: 0 },
+        {
+          observedState: 'stopping',
+          appliedGeneration: null,
+          attempts: 'reset',
+          lastError: null,
+          channelState: null,
+          nextAttemptAt: new Date(Date.now() + 1_000),
+        },
+      );
+      expect(finished).toBe(true);
+      expect((await runtimeRow(pool, agentId))?.stop_intent).toBeNull();
+
+      // A crashed holder's marker (lease gone) must still keep the accept
+      // from draining into the old socket until the next claim decides.
+      await pool.query(`UPDATE agents SET desired_state = 'running' WHERE id = $1`, [agentId]);
+      await pool.query(
+        `UPDATE agent_runtime
+            SET observed_state = 'running', attempts = 0, lease_holder = NULL,
+                lease_expires_at = NULL, stop_intent = 'stale'
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      const wake = await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
+      expect(wake?.wrote).toBe(false);
+      expect(wake?.stopClaimed).toBe(true);
     } finally {
       await s.drop();
     }
