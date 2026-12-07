@@ -227,7 +227,8 @@ export interface SessionChannelDeps {
    *  result frames are dispatched to it. */
   memory?: MemoryBroker;
   /** #381 — the remote row at hello, so a restarted host knows to push after
-   *  every commit (URL + credential NAME only). */
+   *  every commit (URL + credential NAME only). `undefined` = no remote
+   *  configured; the channel then sends no frame at all. */
   memoryRemoteConfig?: (
     agentId: string,
   ) => Promise<{ url: string; credentialName: string | null } | undefined>;
@@ -895,16 +896,26 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       deps.memory?.setSupported(agentId, frame.features?.includes('memory') === true);
       if (frame.features?.includes('memory') === true && deps.memoryRemoteConfig !== undefined) {
         // The host keeps no copy across restarts: hand it the current remote
-        // (or null) so the per-turn push works from the first commit.
+        // (URL + credential NAME only) so the per-turn push works from the
+        // first commit. Only a CONFIGURED remote is sent: a host built
+        // before this frame's validator (the 0.1.0-23 pin, from 512ba1929)
+        // closes the channel on any `memory_remote_set`, so an agent with no
+        // remote must get no frame at all. "Cleared" is the row's absence —
+        // migration 039 clears by DELETE and `url` is NOT NULL — so a cleared
+        // agent is the same no-row case: send nothing (a live host already got
+        // its null reset from the PUT route).
         void deps
           .memoryRemoteConfig(agentId)
-          .then((remote) =>
+          .then((remote) => {
+            if (remote === undefined || remote.url.length === 0) {
+              return;
+            }
             send(ws, {
               type: 'memory_remote_set',
-              url: remote?.url ?? null,
-              credentialName: remote?.credentialName ?? null,
-            }),
-          )
+              url: remote.url,
+              credentialName: remote.credentialName,
+            });
+          })
           .catch(() => undefined);
       }
       deps.log.info({ agentId }, 'session channel open');

@@ -128,6 +128,10 @@ async function createFixture(opts?: {
   setupReady?: boolean;
   /** #379 — the file broker the channel dispatches file frames to. */
   files?: FileTransfers;
+  /** #381 — the memory remote the hello resync hands the host (absent = no row). */
+  memoryRemoteConfig?: (
+    agentId: string,
+  ) => Promise<{ url: string; credentialName: string | null } | undefined>;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const offering =
@@ -388,6 +392,9 @@ async function createFixture(opts?: {
     upgradeRoutes: [] as UpgradeRoute[],
     log,
     ...(opts?.files === undefined ? {} : { files: opts.files }),
+    ...(opts?.memoryRemoteConfig === undefined
+      ? {}
+      : { memoryRemoteConfig: opts.memoryRemoteConfig }),
   };
 
   const app = Fastify();
@@ -2492,6 +2499,98 @@ describe('session channel — file frames (#379)', () => {
       expect(await closed).toBe(SESSION_CLOSE_RATE_LIMIT);
     } finally {
       unmatched.close();
+    }
+  });
+});
+
+// #381 (M27 acceptance) — the hello resync must stay silent when no remote is
+// configured: a host built before the frame's validator (the 0.1.0-23 pin,
+// from 512ba1929) closes the channel on any `memory_remote_set`, so a console
+// paired with such a carrier could otherwise never open a session.
+describe('session channel — memory remote resync (#381)', () => {
+  type Remote = { url: string; credentialName: string | null };
+
+  function collectFrames(socket: WebSocket): Array<Record<string, unknown>> {
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    return messages;
+  }
+
+  const helloWithMemory = (agentId: string): string =>
+    JSON.stringify({
+      type: 'hello',
+      protocol: SESSION_PROTOCOL_VERSION,
+      agentId,
+      features: ['memory'],
+    });
+
+  const remoteFrames = (messages: Array<Record<string, unknown>>) =>
+    messages.filter((message) => message.type === 'memory_remote_set');
+
+  /** Yields one macrotask turn: every microtask continuation of the resolved
+   *  `memoryRemoteConfig` promise has run by the time it settles. */
+  const nextTurn = async (): Promise<void> => {
+    const turn = deferred<void>();
+    setImmediate(() => turn.resolve());
+    await turn.promise;
+  };
+
+  const silentCases: Array<{ label: string; value: Remote | undefined }> = [
+    // No row — also the "cleared" case: migration 039 clears by DELETE.
+    { label: 'no remote row', value: undefined },
+    { label: 'an empty URL', value: { url: '', credentialName: null } },
+  ];
+  for (const { label, value } of silentCases) {
+    it(`${label} sends no memory_remote_set at hello`, async () => {
+      const remote = deferred<Remote | undefined>();
+      let requested = false;
+      fixture = await createFixture({
+        memoryRemoteConfig: () => {
+          requested = true;
+          return remote.promise;
+        },
+      });
+      const agentId = fixture.agentA.agent.id;
+      const socket = await open(fixture.url(agentId), { secret: SECRET });
+      const messages = collectFrames(socket);
+      try {
+        socket.send(helloWithMemory(agentId));
+        await vi.waitFor(() => expect(requested).toBe(true));
+        remote.resolve(value);
+        await nextTurn();
+        // The close flushes anything the channel wrote before it (TCP order),
+        // so a would-be frame can never arrive after this assertion.
+        const closed = nextClose(socket);
+        socket.close();
+        await closed;
+        expect(remoteFrames(messages)).toEqual([]);
+        // Nothing else is due either: no sessions and no skills to deliver.
+        expect(messages).toEqual([]);
+      } finally {
+        socket.close();
+      }
+    });
+  }
+
+  it('a configured remote is sent exactly once with its URL and credential name', async () => {
+    const remote: Remote = {
+      url: 'https://git.example.com/team/memory.git',
+      credentialName: 'memory-push-token',
+    };
+    fixture = await createFixture({ memoryRemoteConfig: async () => remote });
+    const agentId = fixture.agentA.agent.id;
+    const socket = await open(fixture.url(agentId), { secret: SECRET });
+    const messages = collectFrames(socket);
+    try {
+      socket.send(helloWithMemory(agentId));
+      await vi.waitFor(() => expect(remoteFrames(messages)).toHaveLength(1));
+      expect(remoteFrames(messages)[0]).toMatchObject({
+        type: 'memory_remote_set',
+        url: remote.url,
+        credentialName: remote.credentialName,
+      });
+    } finally {
+      socket.close();
     }
   });
 });
