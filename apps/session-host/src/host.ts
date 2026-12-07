@@ -308,7 +308,12 @@ export class SessionHost {
 
   private channelHandlers(): ChannelHandlers {
     return {
-      onReady: () => this.scheduleResend(),
+      onReady: () => {
+        // #381 — the console drops the agent's memory status when the socket
+        // closes; resend the last one so a reconnect never reports unknown.
+        this.memory?.resendStatus();
+        this.scheduleResend();
+      },
       onFrame: (frame) => this.onFrame(frame),
       onFatal: (code) => {
         this.stop();
@@ -362,6 +367,7 @@ export class SessionHost {
       case 'save_point_revert':
       case 'save_point_tag':
       case 'memory_push':
+      case 'memory_remote_set':
       case 'memory_credential_reply':
         this.memory?.handleFrame(frame);
         return;

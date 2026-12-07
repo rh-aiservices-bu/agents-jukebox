@@ -232,74 +232,105 @@ function header(entry: ArchiveEntry): Buffer {
   return block;
 }
 
-/** The tar stream: one buffer per header/padding piece and at most
- *  `chunkBytes` of a file's content per read. Every file is opened with
- *  O_NOFOLLOW and verified through its descriptor, so a path swapped to a
- *  symlink after the walk refuses the export instead of leaking the target. */
+/** The tar stream, re-chunked so every emitted piece is at most `chunkBytes`
+ *  (a header or a file's content is split across pieces instead of being
+ *  glued to the next one). Every file is opened NON-BLOCKING with `O_NOFOLLOW`
+ *  (a FIFO swapped in for a planned file must not stall the host) and verified
+ *  through its descriptor, so a path swapped to a symlink or a non-regular
+ *  file after the walk refuses the export instead of leaking the target. */
 export function* tarChunks(
   rootReal: string,
   entries: ArchiveEntry[],
   chunkBytes: number,
 ): Generator<Buffer> {
-  for (const entry of entries) {
-    yield header(entry);
-    if (entry.kind === 'dir') {
-      continue;
-    }
-    const absolute = join(rootReal, ...entry.relPath.split('/'));
-    let fd: number;
-    try {
-      fd = openSync(absolute, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-    } catch {
-      throw new ArchiveError('io');
-    }
-    try {
-      const opened = descriptorTarget(fd);
-      let size = -1;
-      if (opened !== undefined && isUnder(opened, rootReal)) {
-        try {
-          const stat = fstatSync(fd);
-          if (stat.isFile()) {
-            size = stat.size;
-          }
-        } catch {
-          size = -1;
-        }
+  if (!Number.isInteger(chunkBytes) || chunkBytes < 1) {
+    throw new ArchiveError('io');
+  }
+  const pieces = function* (): Generator<Buffer> {
+    for (const entry of entries) {
+      yield header(entry);
+      if (entry.kind === 'dir') {
+        continue;
       }
-      if (size !== entry.bytes) {
+      const absolute = join(rootReal, ...entry.relPath.split('/'));
+      let fd: number;
+      try {
+        fd = openSync(
+          absolute,
+          fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+        );
+      } catch {
         throw new ArchiveError('io');
       }
-      let remaining = entry.bytes;
-      let offset = 0;
-      while (remaining > 0) {
-        const want = Math.min(chunkBytes, remaining);
-        const buffer = Buffer.allocUnsafe(want);
-        let read = 0;
-        try {
-          read = readSync(fd, buffer, 0, want, offset);
-        } catch {
-          throw new ArchiveError('io');
-        }
-        if (read !== want) {
-          throw new ArchiveError('io');
-        }
-        yield buffer;
-        offset += read;
-        remaining -= read;
-      }
-    } finally {
       try {
-        closeSync(fd);
-      } catch {
-        // Already closed.
+        const opened = descriptorTarget(fd);
+        let size = -1;
+        if (opened !== undefined && isUnder(opened, rootReal)) {
+          try {
+            const stat = fstatSync(fd);
+            if (stat.isFile()) {
+              size = stat.size;
+            }
+          } catch {
+            size = -1;
+          }
+        }
+        if (size !== entry.bytes) {
+          throw new ArchiveError('io');
+        }
+        let remaining = entry.bytes;
+        let offset = 0;
+        while (remaining > 0) {
+          const want = Math.min(chunkBytes, remaining);
+          const buffer = Buffer.allocUnsafe(want);
+          let read = 0;
+          try {
+            read = readSync(fd, buffer, 0, want, offset);
+          } catch {
+            throw new ArchiveError('io');
+          }
+          if (read !== want) {
+            throw new ArchiveError('io');
+          }
+          yield buffer;
+          offset += read;
+          remaining -= read;
+        }
+      } finally {
+        try {
+          closeSync(fd);
+        } catch {
+          // Already closed.
+        }
+      }
+      const padding = ARCHIVE_BLOCK_BYTES - (entry.bytes % ARCHIVE_BLOCK_BYTES);
+      if (padding !== ARCHIVE_BLOCK_BYTES) {
+        yield Buffer.alloc(padding, 0);
       }
     }
-    const padding = ARCHIVE_BLOCK_BYTES - (entry.bytes % ARCHIVE_BLOCK_BYTES);
-    if (padding !== ARCHIVE_BLOCK_BYTES) {
-      yield Buffer.alloc(padding, 0);
+    yield Buffer.alloc(ARCHIVE_BLOCK_BYTES * 2, 0);
+  };
+
+  let chunk: Buffer | undefined;
+  let filled = 0;
+  for (const piece of pieces()) {
+    let offset = 0;
+    while (offset < piece.length) {
+      chunk ??= Buffer.allocUnsafe(chunkBytes);
+      const take = Math.min(chunkBytes - filled, piece.length - offset);
+      piece.copy(chunk, filled, offset, offset + take);
+      filled += take;
+      offset += take;
+      if (filled === chunkBytes) {
+        yield chunk;
+        chunk = undefined;
+        filled = 0;
+      }
     }
   }
-  yield Buffer.alloc(ARCHIVE_BLOCK_BYTES * 2, 0);
+  if (chunk !== undefined && filled > 0) {
+    yield chunk.subarray(0, filled);
+  }
 }
 
 // --- reading ----------------------------------------------------------------

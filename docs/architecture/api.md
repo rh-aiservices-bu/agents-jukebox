@@ -190,6 +190,18 @@ for the listed agents' owner subs (subs the caller already reads). It is
 absent when the owner has no `users` row (never signed in) or the names
 read failed, and the UI falls back to `ownerSub`. Never an email, and no
 name is resolved for a sub that is not in the response.
+
+Issue #380 adds three list-only fields the home view reads, all computed
+from the same row and never from the UI: `primaryInterface`
+(`chat|terminal|web`) is
+the agent's recorded offering primary interface, else the harness catalog
+declaration; absent when it cannot be computed (the SPA then falls back to
+the agent page). `appPath` is set only when the primary is `web` and the
+harness declares an exposure (the `/apps/<id>/` proxy path the card opens in
+a new tab); otherwise absent. The recorded offering labels ride the existing
+release object as `offering.name`/`offering.role` (migration `037`): absent
+for a pre-037 agent, with the SPA falling back to the harness key and the
+agent description — never an error and never a backfill.
 An admin sees every agent (`listAllAgents`), role `owner` on their own
 agents and `admin` on the rest; anyone else sees their own and
 shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
@@ -316,7 +328,8 @@ this repository is
 blueprint's alias, never both) maps the offering's input
 properties to values and is validated against the declared schema with
 defaults applied.
-`firstTask` is stored once in `first_tasks` (migration `031`) and delivered
+`firstTask` is stored once in `first_tasks` (migration `033-first-tasks.sql`,
+with `034`/`035` adding content deletion and the originating session) and delivered
 after the agent's skills are confirmed AND its full setup status reports no
 missing entry (#369 r2): one transaction creates the session (title = the
 agent name), appends the owner's user `message` event, enqueues the
@@ -395,8 +408,11 @@ from an approved registry with a digest pin, interface supported, the
 baseline checked against the platform policy, every required organization
 binding resolvable); create the agent row with the recorded release
 (identity, source — `{source: 'unverified', sha256}` for a supplied
-document — image pin, runtime, policy baseline, skill revisions and the
-connection declarations); provision its PVC; attach the offering's shared
+document — image pin, runtime, policy baseline, skill revisions, the
+connection declarations and the offering's display name/role —
+`offering_name`/`offering_role`, migration `037-agent-offering-labels.sql`,
+issue #380; a pre-037 row carries neither and is never backfilled); provision
+its PVC; attach the offering's shared
 providers through the #342 attachment guard (the same guard as the
 shared-providers PUT, inside the taken-env-vars check); write the
 offering's `allowedHosts` under the admin ceiling (a ceiling-refused host is
@@ -489,9 +505,11 @@ page. An unauthenticated visit goes through login and returns to the page.
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
 
 Success: 200 `AgentDetail`. The detail may also carry `presence`
-(M12 #201, the same three-state contract as the list above) and `errorCode`
+(M12 #201, the same three-state contract as the list above), `errorCode`
 (#373, the durable fixed code word behind a projected `error`, as on the
-list). The
+list) and `appPath` (#113/#380 — the `/apps/<id>/` proxy path when the
+agent's harness declares an exposure, `null` otherwise; the list sets it
+only for a `web` primary). The
 `shares` list is returned in full
 (every principal's `sub` or full group path and `grantedBy`) to every
 role that can read it, owner and admin and shared alike — a shared
@@ -1020,7 +1038,9 @@ unit-tested.
 
 ### Files API (#379)
 
-The Files surface for the chat: three routes under `/api/agents/:id/files`.
+The Files surface for the chat: three chat-transfer routes under
+`/api/agents/:id/files` (the archive export/import pair lives in
+[§ Save points, memory remote and archives](#save-points-memory-remote-and-archives-381)).
 Bulk content never rides an HTTP request body end to end — it travels over the
 agent's session channel (`sessions/files.ts`, S18's dial-out verdict), and the
 console only streams between `req.raw`/`reply.raw` and the channel. Uploads
@@ -1125,7 +1145,7 @@ work happens in the session host; the backend only carries frames
 | `PUT /api/agents/:id/memory-remote` | `{ url, credentialName? }` | owner only | `200 MemoryRemote`; `url: null` clears |
 | `POST /api/agents/:id/memory-remote/push` | — | owner only | `200 { pushed: true }` (a failure returns its mapped code and records `lastErrorCode`) |
 | `GET /api/agents/:id/files/export` | `dir=<home-relative>` | owner, shared | `200 application/x-tar` streamed with `Content-Length`, `no-store`, `nosniff` |
-| `POST /api/agents/:id/files/import` | `dir=<home-relative>`; raw `application/x-tar` body, `Content-Length` required | owner only | `201 { dir, bytes, entries, sha256 }` |
+| `POST /api/agents/:id/files/import` | `dir=<home-relative>`; raw tar body (`application/x-tar` recommended, any raw body is streamed), `Content-Length` required | owner only | `201 { dir, bytes, entries, sha256 }` |
 
 **Access.** `commit` must match `^[0-9a-f]{7,40}$` (`400 invalid_commit`
 before any frame) and a tag must match `SAVE_POINT_TAG_PATTERN` plus the
@@ -1170,7 +1190,7 @@ untouched and writes nothing outside it.
 (`agentId`, a 12-char commit, `outcome`), `save_point.tag` (`agentId`, commit,
 `tag`), `memory.remote.set` (`agentId`, `haveUrl`, `haveCredential`,
 `outcome`), `memory.remote.push` (`agentId`, booleans, `outcome`),
-`file.export` and `file.import` (`agentId`, `bytes`, `entries`). The remote
+`file.export` (`agentId`, `bytes`) and `file.import` (`agentId`, `bytes`, `entries`). The remote
 URL, a credential name+value pair and any file content never reach a line.
 
 ### `GET /api/agents/:id/approved-rules` (#193)
@@ -2160,7 +2180,11 @@ value is that harness's new-agent volume size, #94/#190),
 `enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113),
 `interfaces` (the declared interfaces: `terminal`, `chat`, `web`; default
 `['terminal']`), `sessionCommand` (the session host's argv; empty = the row
-declares no chat), `sessionResume` (the harness session can be resumed) and
+declares no chat), `sessionResume` (the harness session can be resumed),
+`memoryDir` (#381 — the home-relative directory that is the agent's
+git-backed memory repository, e.g. `.hermes`; `null` = the harness has none.
+It is catalog seed data from migration `038`, converged from the compiled
+default, and the admin write routes do not change it) and
 `createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
 `updatedBy` are NOT on this read (the create modal never needs them); the
 admin list below carries both.

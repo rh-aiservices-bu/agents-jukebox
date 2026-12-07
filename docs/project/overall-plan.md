@@ -73,8 +73,9 @@ User decisions that shape this phase (2026-10-21/22):
    intersected with the admin's global allowlist, plus an admin-only
    advanced raw-policy panel.
 6. Store: PostgreSQL.
-7. Images: built in this repository (`images/<key>`, #398) and published
-   as digest pins; ocbox still uses the owner's image until #357.
+7. Images: built in this repository (`images/<key>`, #398, #357, #378)
+   and published as digest pins; all six harnesses, ocbox and hmbox
+   included.
 8. UI: follow `rh-aiservices-bu/sardeenz` (PatternFly 6, masthead, left
    nav, dark/light, user menu, notifications); one image serving the
    SPA from the backend.
@@ -161,10 +162,10 @@ implemented, verified and accepted on
 2026-12-03 as **PR #395** (`dev` @ `414a62f8`, CI green). The M21 live gate filed two open
 bugs, #393 (API-proposal approvals merge an inert rule) and #394 (the
 documented `ANTHROPIC_API_KEY` alternative breaks ccbox turns); the
-ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274,
-and #271, #135 stay backlog.
+ompbox grammar pre-bake (#117) and the follow-ups #343, #323, #275, #274
+and #271 stay backlog; #135 was delivered in M27.
 
-## Phase 5 — Agent session platform (started 2026-12-03; M22–M24 delivered)
+## Phase 5 — Agent session platform (started 2026-12-03; M22–M26 released)
 
 Direction:
 [`../architecture/target-architecture.md`](../architecture/target-architecture.md)
@@ -194,9 +195,12 @@ Record Store and work with it in a chat.
 
 **Delivered so far:** M22 (session spikes, PR #420), M32 (harness images,
 PR #422), M23 (session layer, PR #435) and M24 (chat interface, PR #441,
-2026-12-06) are on `dev`; the 0.7.0 stable step closes M24. M30, M25 and
-M33 run as a parallel track (offerings and credential guards); M26
-(declarative lifecycle) follows M24.
+2026-12-06) are on `dev`; 0.7.0 closed M24. M30 (credential and audit
+guards), M25 (offerings and delegated identity) and M26 (declarative
+lifecycle) are merged into 0.8.0, and M33 is 0.8.1 (2026-12-07). M27
+(Everyone — #378, #379, #380, #381, #382, #135 and #383) is delivered on
+`milestone/m27-everyone`; its live gate rows and the 0.9.0 tag are owed by
+the deployment owner.
 
 ## Later (coarse, will change)
 

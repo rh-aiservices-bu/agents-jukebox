@@ -8,6 +8,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-07
+
+The M27 Everyone release. A person who is not a developer creates the
+data-analysis agent from its offering file, drops a file into its chat and
+gets a report with a chart back, never opening a terminal: the sixth harness
+(Hermes, `hmbox`), Files over the agent's authenticated session channel, the
+My agents home, git-backed save points with an archive and a plain git remote,
+exact-username sharing with display names, and the first non-coding offering.
+The M27 live gate rows remain owed by the deployment owner
+(`docs/development/m27-gate.md`); the 0.9.0 tag is cut after them.
+
 ### Added
 
 - feat(chat): redesign the chat surface — a fill-height two-pane layout,

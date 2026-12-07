@@ -226,6 +226,15 @@ export interface SessionChannelDeps {
   /** #381 — the save-point broker: the hello's `memory` feature and the
    *  result frames are dispatched to it. */
   memory?: MemoryBroker;
+  /** #381 — the remote row at hello, so a restarted host knows to push after
+   *  every commit (URL + credential NAME only). `undefined` = no remote
+   *  configured; the channel then sends no frame at all. */
+  memoryRemoteConfig?: (
+    agentId: string,
+  ) => Promise<{ url: string; credentialName: string | null } | undefined>;
+  /** #381 — the push-time credential lookup (the in-memory relay); the value
+   *  rides one reply frame and is never logged or stored. */
+  memoryCredential?: (agentId: string, credentialName: string) => string | undefined;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -885,6 +894,30 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       deps.files?.setSupported(agentId, frame.features?.includes('files') === true);
       deps.memory?.setSupported(agentId, frame.features?.includes('memory') === true);
+      if (frame.features?.includes('memory') === true && deps.memoryRemoteConfig !== undefined) {
+        // The host keeps no copy across restarts: hand it the current remote
+        // (URL + credential NAME only) so the per-turn push works from the
+        // first commit. Only a CONFIGURED remote is sent: a host built
+        // before this frame's validator (the 0.1.0-23 pin, from 512ba1929)
+        // closes the channel on any `memory_remote_set`, so an agent with no
+        // remote must get no frame at all. "Cleared" is the row's absence —
+        // migration 039 clears by DELETE and `url` is NOT NULL — so a cleared
+        // agent is the same no-row case: send nothing (a live host already got
+        // its null reset from the PUT route).
+        void deps
+          .memoryRemoteConfig(agentId)
+          .then((remote) => {
+            if (remote === undefined || remote.url.length === 0) {
+              return;
+            }
+            send(ws, {
+              type: 'memory_remote_set',
+              url: remote.url,
+              credentialName: remote.credentialName,
+            });
+          })
+          .catch(() => undefined);
+      }
       deps.log.info({ agentId }, 'session channel open');
       try {
         const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
@@ -1185,6 +1218,38 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             code === 'io'
               ? { code }
               : {}),
+          });
+          return;
+        }
+        case 'memory_credential_request': {
+          // #381 — the host asks for the relayed value at push time. The
+          // value rides only this reply frame; no log line carries it.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame) || frame.type !== 'memory_credential_request') {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          // #381 r3 — the reply is scoped to the agent's configured remote:
+          // only the exact credential NAME that remote row carries (and only
+          // while the row has a URL) may be answered. Any other name is
+          // refused with no value, and the relay is never consulted for it.
+          const remote = await deps
+            .memoryRemoteConfig?.(agentId)
+            .catch(() => undefined as { url: string; credentialName: string | null } | undefined);
+          const credential =
+            remote !== undefined &&
+            remote.url.length > 0 &&
+            remote.credentialName !== null &&
+            remote.credentialName === frame.credentialName
+              ? deps.memoryCredential?.(agentId, frame.credentialName)
+              : undefined;
+          send(ws, {
+            type: 'memory_credential_reply',
+            requestId: frame.requestId,
+            ...(typeof credential === 'string' && credential.length > 0 ? { credential } : {}),
           });
           return;
         }

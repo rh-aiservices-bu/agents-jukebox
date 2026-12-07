@@ -554,6 +554,22 @@ export async function registerRoutes(
           send: (agentId, frame) => channelRegistry.send(agentId, frame),
           log: (fields, message) => app.log.warn(fields, message),
         }));
+  // #381 — one binding of the remote row store and the push credential relay:
+  // the routes and the channel (hello config + push-time value) read the same
+  // instances, never a second copy.
+  const memoryRemoteStore =
+    options?.sessions?.memoryRemote ??
+    (options?.db === undefined
+      ? undefined
+      : {
+          get: (agentId: string) => getMemoryRemote(options.db as Pool, agentId),
+          set: (agentId: string, input: { url: string; credentialName: string | null }) =>
+            setMemoryRemote(options.db as Pool, agentId, input),
+          clear: (agentId: string) => clearMemoryRemote(options.db as Pool, agentId),
+          record: (agentId: string, outcome: { at: Date; errorCode: string | null }) =>
+            recordPushOutcome(options.db as Pool, agentId, outcome),
+        });
+  const credentialValue = options?.sessions?.credentialValue ?? getCredentialValue;
   const sessionStreams: SessionStreams | undefined =
     options?.agents !== undefined && sessionApi !== undefined && sessionBus !== undefined
       ? createSessionStreams({
@@ -665,6 +681,17 @@ export async function registerRoutes(
       registry: channelRegistry,
       ...(fileTransfers === undefined ? {} : { files: fileTransfers }),
       ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
+      ...(memoryRemoteStore === undefined
+        ? {}
+        : {
+            memoryRemoteConfig: async (agentId: string) => {
+              const row = await memoryRemoteStore.get(agentId);
+              return row === undefined || row.url === null
+                ? undefined
+                : { url: row.url, credentialName: row.credentialName };
+            },
+          }),
+      ...(credentialValue === undefined ? {} : { memoryCredential: credentialValue }),
       // #368 — skill delivery is part of provisioning; an app without it
       // keeps today's behavior (and fails closed only when an agent actually
       // declares skills).
@@ -931,23 +958,8 @@ export async function registerRoutes(
         permissions: options.sessions.permissions,
         files: fileTransfers,
         ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
-        ...(options.sessions.memoryRemote === undefined
-          ? options.db === undefined
-            ? {}
-            : {
-                memoryRemote: {
-                  get: (agentId: string) => getMemoryRemote(options.db as Pool, agentId),
-                  set: (agentId: string, input: { url: string; credentialName: string | null }) =>
-                    setMemoryRemote(options.db as Pool, agentId, input),
-                  clear: (agentId: string) => clearMemoryRemote(options.db as Pool, agentId),
-                  record: (agentId: string, outcome: { at: Date; errorCode: string | null }) =>
-                    recordPushOutcome(options.db as Pool, agentId, outcome),
-                },
-              }
-          : { memoryRemote: options.sessions.memoryRemote }),
-        ...((options.sessions.credentialValue ?? getCredentialValue) === undefined
-          ? {}
-          : { credentialValue: options.sessions.credentialValue ?? getCredentialValue }),
+        ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
+        ...(credentialValue === undefined ? {} : { credentialValue }),
         ...(options.sessions.firstTasks === undefined
           ? {}
           : { firstTasks: options.sessions.firstTasks }),

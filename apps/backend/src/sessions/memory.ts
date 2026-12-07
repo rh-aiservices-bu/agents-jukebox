@@ -35,6 +35,13 @@ export interface MemoryBroker {
   /** The socket closed: every pending promise fails `agent_not_running`. */
   abortAgent(agentId: string): void;
   handleFrame(agentId: string, frame: SessionFrame): boolean;
+  /** The last `memory_status` frame: `unknown` until the host sends one. */
+  status(agentId: string): { ready: boolean; lastErrorCode: string | null };
+  /** Tell a live host the remote row (URL + credential NAME only). */
+  setRemote(
+    agentId: string,
+    remote: { url: string; credentialName: string | null } | null,
+  ): boolean;
   list(agentId: string): Promise<MemoryResult<{ savePoints: SavePoint[] }>>;
   revert(
     agentId: string,
@@ -69,6 +76,9 @@ export function createMemoryBroker(deps: {
   const supported = new Set<string>();
   const busy = new Set<string>();
   const waiters = new Map<string, Waiter>();
+  /** Unknown until the host's first `memory_status` (invariant: the console
+   *  reports what the host said, never a hardcoded ready). */
+  const statuses = new Map<string, { ready: boolean; lastErrorCode: string | null }>();
 
   const key = (agentId: string, requestId: string): string => `${agentId}\u0000${requestId}`;
 
@@ -85,6 +95,7 @@ export function createMemoryBroker(deps: {
 
   function abortAgent(agentId: string): void {
     supported.delete(agentId);
+    statuses.delete(agentId);
     for (const [mapKey, waiter] of waiters) {
       if (!mapKey.startsWith(`${agentId}\u0000`)) {
         continue;
@@ -158,6 +169,17 @@ export function createMemoryBroker(deps: {
     },
     isSupported: (agentId) => supported.has(agentId),
     abortAgent,
+    status: (agentId) => statuses.get(agentId) ?? { ready: false, lastErrorCode: null },
+    setRemote: (agentId, remote) => {
+      if (!supported.has(agentId)) {
+        return false;
+      }
+      return deps.send(agentId, {
+        type: 'memory_remote_set',
+        url: remote?.url ?? null,
+        credentialName: remote?.credentialName ?? null,
+      });
+    },
     handleFrame(agentId, frame) {
       switch (frame.type) {
         case 'save_point_list_result':
@@ -166,6 +188,10 @@ export function createMemoryBroker(deps: {
           settle(agentId, frame.requestId, frame);
           return true;
         case 'memory_status':
+          statuses.set(agentId, {
+            ready: frame.state === 'ready',
+            lastErrorCode: frame.code ?? null,
+          });
           return true;
         default:
           return false;

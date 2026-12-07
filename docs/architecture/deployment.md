@@ -406,7 +406,7 @@ Requirements and consequences:
   or converged with
   `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
   providers `m8-ccbox-claude-maas` and `m8-cxbox-codex-maas`
-  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
+  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-six-inference-profiles))
   remain the operator-created routes; neither path is live-verified yet
   (#295).
 - Read the route host back with
@@ -707,7 +707,9 @@ The entry count (10,000) and archive directory depth (8) are code constants
 (`SESSION_ARCHIVE_MAX_ENTRIES`, `SESSION_ARCHIVE_DIR_MAX_DEPTH`) — no chart
 key. Save points require `git` in the image: the hmbox Containerfile installs
 it, and the memory directory is a plain directory on the existing agent
-volume (no new storage class or snapshot resource).
+volume (no new storage class or snapshot resource). The directory is the
+catalog row's `memoryDir` (`038-harness-memory-dir.sql`; `.hermes` on hmbox,
+`null` elsewhere), seeded from the compiled default.
 
 ### Offerings (#365, M25)
 
