@@ -310,8 +310,17 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
           ...(woke ? { woke: true } : {}),
         });
       if (!result.ok) {
-        // D4 — the cap refusal still committed the event + prompt.
-        if (result.committed !== undefined) auditMessage(result.committed.textBytes);
+        // D4 — the cap refusal still committed the event + prompt. #375 fix —
+        // the refusal also carries the deploy-time wake wait, so the client's
+        // Retry (a start) is bounded exactly like the 202's waking state even
+        // when the gateway never answers: the message stays queued, the UI
+        // still ends in the failure state with Retry.
+        if (result.committed !== undefined) {
+          auditMessage(result.committed.textBytes);
+          return reply
+            .code(result.status)
+            .send({ ...result.body, wakeTimeoutMs: deps.wakeTimeoutMs });
+        }
         return reply.code(result.status).send(result.body);
       }
       auditMessage(result.value.textBytes, result.value.woke === true);
