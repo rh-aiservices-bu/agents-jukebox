@@ -3,6 +3,10 @@ replicaCount: 1
 # Renamed from `backend:` in #72 (single image); a values overlay
 # still using `backend:` or `frontend:` fails the render.
 console:
+  # #334 — platform provider per harness (LAUNCH_PROVIDER_<HARNESS>); an
+  # empty string detaches it so an attached shared provider can own the
+  # harness's inference env var. Default: the compiled-in table.
+  launchProviders: {}
   image:
     # Built from the repo-root `Dockerfile` (build context = repo root; see
     # CONTRIBUTING § Versioning) — the one image serving API, websocket and
