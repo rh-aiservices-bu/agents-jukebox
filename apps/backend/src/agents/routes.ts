@@ -265,6 +265,8 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_env_invalid: AGENT_ENV_INVALID,
   credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
   credential_env_var_conflict: CREDENTIAL_ENV_VAR_CONFLICT,
+  skill_install_failed: AGENT_RUNTIME_FAILED,
+  skill_install_unsupported: AGENT_RUNTIME_FAILED,
 };
 
 // D10/blueprint §3 wiring: DELETE's 502/504 specifically say "… the agent

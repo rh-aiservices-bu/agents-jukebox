@@ -4,6 +4,7 @@
 // matching logic under test is the production one, not a reimplementation.
 import type {
   Agent,
+  AgentOfferingRelease,
   AgentShare,
   AgentStatus,
   KeptVolume,
@@ -1116,6 +1117,7 @@ export function createFakeAgentRuntime(opts?: {
 
 export async function seedAgentFixture(
   store: AgentStore,
+  offering?: AgentOfferingRelease,
 ): Promise<{ agentA: Agent; agentB: Agent }> {
   const agentA = await store.createAgent({
     id: 'a0000000-0000-4000-8000-000000000001',
@@ -1126,6 +1128,7 @@ export async function seedAgentFixture(
     storageMode: 'private',
     volumeName: 'agent-a0000000-0000-4000-8000-000000000001',
     sharedVolumeName: null,
+    ...(offering === undefined ? {} : { offering }),
   });
   await store.replaceShares(
     agentA.id,

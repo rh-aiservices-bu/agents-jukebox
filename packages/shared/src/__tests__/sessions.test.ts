@@ -208,7 +208,7 @@ describe('channel constants and the endpoint predicate (#351)', () => {
     expect(SESSION_EVENT_PAYLOAD_MAX_BYTES).toBe(245_760);
     expect(SESSION_FRAME_MAX_BYTES).toBe(262_144);
     expect(SESSION_MESSAGE_MAX_BYTES).toBe(32_768);
-    expect(SESSION_PROTOCOL_VERSION).toBe(1);
+    expect(SESSION_PROTOCOL_VERSION).toBe(2);
     expect(SESSION_HOST_PATH).toBe('/usr/local/bin/jukebox-session-host');
     expect(SESSION_CHANNEL_BINARIES).toEqual([SESSION_HOST_PATH]);
     expect(SESSION_ENV_NAMES).toEqual({

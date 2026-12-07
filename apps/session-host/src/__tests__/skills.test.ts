@@ -1,0 +1,251 @@
+// #368 (M33 25.5) — the session host's skill installer.
+//
+// Exercises the installer directly (no harness): atomic landing under the
+// adapter's skill directory, read-only modes, no-overwrite of an unmarked
+// directory, a repeated install as a no-op, and an entry that tries to escape
+// its skill directory refused.
+
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  SKILL_CEILING_LIMITS,
+  SKILL_DEFAULT_LIMITS,
+  SKILL_MARKER,
+  SkillInstaller,
+} from '../skills.js';
+
+const INSTALL = 'install-1';
+const SKILL = 'demo';
+const REVISION = 'b60085d2d3c5455499b1a3462e0bac480f6479b6';
+
+function command(
+  overrides: Partial<{
+    path: string;
+    data: string;
+    chunkIndex: number;
+    chunks: number;
+    done: boolean;
+    installId: string;
+    skillId: string;
+    revision: string;
+    limits: { maxBytes: number; maxFiles: number; maxDepth: number };
+  }> = {},
+) {
+  return {
+    kind: 'install_skills' as const,
+    installId: overrides.installId ?? INSTALL,
+    skillId: overrides.skillId ?? SKILL,
+    revision: overrides.revision ?? REVISION,
+    chunkIndex: overrides.chunkIndex ?? 0,
+    chunks: overrides.chunks ?? 1,
+    done: overrides.done ?? true,
+    ...(overrides.limits === undefined ? {} : { limits: overrides.limits }),
+    entry: {
+      path: overrides.path ?? 'SKILL.md',
+      mode: 0o644,
+      bytesBase64: Buffer.from(overrides.data ?? '---\nname: demo\n').toString('base64'),
+    },
+  };
+}
+
+const roots: string[] = [];
+function root(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'jukebox-skills-'));
+  roots.push(directory);
+  return directory;
+}
+
+function makeWritable(directory: string): void {
+  chmodSync(directory, 0o755);
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      makeWritable(join(directory, entry.name));
+    }
+  }
+}
+
+afterEach(() => {
+  for (const directory of roots.splice(0)) {
+    makeWritable(directory);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+describe('SkillInstaller (#368)', () => {
+  it('lands files under the skill directory, read-only, with a revision marker', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+
+    const result = await installer.handle(command());
+
+    expect(result).toEqual({ status: 'installed', ok: true });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+    const marker = JSON.parse(readFileSync(join(directory, SKILL, SKILL_MARKER), 'utf8')) as {
+      id: string;
+      revision: string;
+    };
+    expect(marker).toEqual({ id: SKILL, revision: REVISION });
+    expect(statSync(join(directory, SKILL, 'SKILL.md')).mode & 0o777).toBe(0o444);
+    expect(statSync(join(directory, SKILL)).mode & 0o777).toBe(0o555);
+  });
+
+  it('assembles a chunked file in order', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+
+    expect(
+      await installer.handle(command({ data: 'first', chunks: 2, chunkIndex: 0, done: false })),
+    ).toEqual({ status: 'pending' });
+    expect(
+      await installer.handle(command({ data: 'second', chunks: 2, chunkIndex: 1, done: true })),
+    ).toEqual({ status: 'installed', ok: true });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('firstsecond');
+  });
+
+  it('is a no-op for the same revision and never re-sends the body', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+    await installer.handle(command());
+
+    const repeated = await new SkillInstaller(directory).handle(
+      command({ installId: 'install-2', data: 'different' }),
+    );
+
+    expect(repeated).toEqual({ status: 'installed', ok: true });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+  });
+
+  it('refuses to overwrite a directory it did not install', async () => {
+    const directory = root();
+    mkdirSync(join(directory, SKILL), { recursive: true });
+    writeFileSync(join(directory, SKILL, 'SKILL.md'), 'agent-owned');
+    const installer = new SkillInstaller(directory);
+
+    const result = await installer.handle(command());
+
+    expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('agent-owned');
+  });
+
+  it('leaves nothing behind when an entry escapes the skill directory', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+    const result = await installer.handle(command({ path: '../escape.md' }));
+
+    expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('leaves nothing behind when a chunk is missing', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+    await installer.handle(command({ chunks: 3, chunkIndex: 0, done: false }));
+
+    const result = await installer.handle(command({ chunks: 3, chunkIndex: 2, done: true }));
+
+    expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('replaces a marked directory whose revision differs', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+    await installer.handle(command());
+
+    const nextRevision = 'c'.repeat(40);
+    const result = await installer.handle(
+      command({
+        installId: 'install-2',
+        revision: nextRevision,
+        data: '---\nname: demo\nversion: 2\n',
+      }),
+    );
+
+    expect(result).toEqual({ status: 'installed', ok: true });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe(
+      '---\nname: demo\nversion: 2\n',
+    );
+    const marker = JSON.parse(readFileSync(join(directory, SKILL, SKILL_MARKER), 'utf8')) as {
+      revision: string;
+    };
+    expect(marker.revision).toBe(nextRevision);
+    expect(readdirSync(directory).filter((name) => name.startsWith('.old-'))).toEqual([]);
+  });
+
+  it("enforces the console's sent limits and names the bound", async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+    const result = await installer.handle(
+      command({ data: '12345', limits: { ...SKILL_DEFAULT_LIMITS, maxBytes: 4 } }),
+    );
+
+    expect(result).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'limit_exceeded',
+      bound: 'bytes',
+    });
+
+    const files = await new SkillInstaller(root()).handle(
+      command({
+        data: 'x',
+        limits: { ...SKILL_DEFAULT_LIMITS, maxFiles: 0 },
+      }),
+    );
+    expect(files).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+  });
+
+  it('refuses a sent limit above the compiled ceiling, naming the bound', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory);
+    const result = await installer.handle(
+      command({
+        limits: { ...SKILL_DEFAULT_LIMITS, maxBytes: SKILL_CEILING_LIMITS.maxBytes + 1 },
+      }),
+    );
+
+    expect(result).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'limit_exceeded',
+      bound: 'bytes',
+    });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('refuses a skill id or revision that the catalog patterns do not allow', async () => {
+    for (const overrides of [{ skillId: '../escape' }, { skillId: 'Upper' }, { revision: 'abc' }]) {
+      const directory = root();
+      const installer = new SkillInstaller(directory);
+      expect(await installer.handle(command(overrides))).toEqual({
+        status: 'installed',
+        ok: false,
+        code: 'invalid_entry',
+      });
+    }
+  });
+
+  it('refuses an absolute path and a backslash path', async () => {
+    for (const path of ['/etc/passwd', 'a\\b.md', 'a/../../b.md']) {
+      const directory = root();
+      const installer = new SkillInstaller(directory);
+      expect(await installer.handle(command({ path }))).toEqual({
+        status: 'installed',
+        ok: false,
+        code: 'invalid_entry',
+      });
+    }
+  });
+});

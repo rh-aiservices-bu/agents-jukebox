@@ -14,12 +14,13 @@
 // the agent's other sessions (#362).
 // Frames above the protocol cap close 4411; the token bucket closes 4412.
 
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import {
   AGENT_ID_PATTERN,
   CONSOLE_CHANNEL_PATH_PREFIX,
   checkSessionEventDraft,
+  type OfferingSkillRevision,
   SESSION_CLOSE_FOREIGN,
   SESSION_CLOSE_FRAME_TOO_LARGE,
   SESSION_CLOSE_PROTOCOL,
@@ -30,10 +31,13 @@ import {
   type SessionEvent,
   type SessionEventDraft,
   type SessionFrame,
+  SKILL_INSTALL_CHUNK_BYTES,
 } from '@agents-jukebox/shared';
 import { type RawData, type WebSocket, WebSocketServer } from 'ws';
 
+import type { AgentRuntimeErrorCode } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
+import type { AgentWithShares } from '../db/stores/agent-store.js';
 import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
 import {
   type AppendSessionEventResult,
@@ -43,6 +47,7 @@ import {
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { InsertPermissionRequestInput } from '../db/stores/session-permission-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
+import type { PreparedSkill, SkillDelivery } from '../offerings/skills.js';
 import {
   awaitUpgradeLookup,
   rejectUpgrade,
@@ -61,6 +66,9 @@ const OUTBOX_FLUSH_LIMIT = 1000;
 const HELLO_TIMEOUT_MS = 5_000;
 /** S18 held a channel open 60 min with 20 s pings; two misses terminate. */
 const PING_INTERVAL_MS = 20_000;
+/** One skill's chunks must be confirmed within this window (#368); a host
+ *  without the command never answers, so this is also the unsupported path. */
+const SKILL_INSTALL_TIMEOUT_MS = 60_000;
 const PING_MISS_LIMIT = 2;
 
 /** The session stores the channel reads. The bound forms live in
@@ -94,6 +102,20 @@ export interface ChannelLog {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
+/** #368 — the skill-install confirmations (migration 030). */
+export interface SkillInstallStore {
+  listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  record(agentId: string, generation: number, skillId: string, revision: string): Promise<void>;
+}
+
+/** An install result the console waits for. `unsupported` (an adapter or host
+ *  without skill installation) is a named start error distinct from a failed
+ *  write or a timeout. */
+interface SkillInstallOutcome {
+  ok: boolean;
+  code?: 'unsupported' | 'invalid_entry' | 'limit_exceeded' | 'io' | 'timeout' | 'closed';
+}
+
 export interface SessionChannelDeps {
   store: Pick<AgentStore, 'getAgentWithShares'>;
   keyStore: ChannelKeyStore;
@@ -120,6 +142,15 @@ export interface SessionChannelDeps {
   helloTimeoutMs?: number;
   pingIntervalMs?: number;
   registry?: ChannelRegistry;
+  /** #368 — offering skills must be confirmed before any prompt is released. */
+  skillInstalls: SkillInstallStore;
+  /** The console-side fetcher; absent means every declared skill fails the
+   *  start (`skill_install_failed`), never a prompt without its skills. */
+  skills?: SkillDelivery;
+  /** One skill's chunks must all be confirmed within this window. */
+  skillInstallTimeoutMs?: number;
+  /** #368 — the recorded start failure #367's setup status surfaces. */
+  setOfferingStartError?: (agentId: string, error: string | null) => Promise<unknown>;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -200,6 +231,8 @@ function closeWith(socket: WebSocket, code: number, reason: string): void {
 interface ChannelLookup {
   agentId: string;
   key: ChannelKeyRow;
+  /** The row the upgrade's own lookup already read (#368 uses its offering). */
+  agent: AgentWithShares;
 }
 
 /**
@@ -211,6 +244,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
   const frameRate = deps.frameRate;
   const helloTimeoutMs = deps.helloTimeoutMs ?? HELLO_TIMEOUT_MS;
   const pingIntervalMs = deps.pingIntervalMs ?? PING_INTERVAL_MS;
+  const skillInstallTimeoutMs = deps.skillInstallTimeoutMs ?? SKILL_INSTALL_TIMEOUT_MS;
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 2 * SESSION_FRAME_MAX_BYTES,
@@ -242,7 +276,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       if (key === undefined) {
         return undefined;
       }
-      return { agentId: rawId, key };
+      return { agentId: rawId, key, agent };
     })();
     void (async () => {
       let outcome: UpgradeLookup<ChannelLookup>;
@@ -302,7 +336,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       return true;
     };
 
-    const flushResume = async (): Promise<void> => {
+    const flushAcks = async (): Promise<void> => {
       const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
       for (const session of sessions) {
         // The resume ack carries no host id; the host trims its journal from
@@ -314,6 +348,14 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           hostEventId: '',
         });
       }
+    };
+
+    const flushOutbox = async (): Promise<void> => {
+      // A replaced socket must never release prompts the successor will also
+      // replay; the successor's own gate re-reads the confirmations.
+      if (!registry.isCurrent(agentId, ws)) {
+        return;
+      }
       const pending = await deps.outboxStore.listUndelivered(agentId, OUTBOX_FLUSH_LIMIT);
       for (const row of pending) {
         send(ws, { type: 'command', id: row.id, command: row.payload });
@@ -321,12 +363,201 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
     };
 
+    // #368 — a skill install the console is waiting for, keyed by install id.
+    const pendingSkills = new Map<string, (outcome: SkillInstallOutcome) => void>();
+    const settleSkill = (installId: string, outcome: SkillInstallOutcome): boolean => {
+      const resolve = pendingSkills.get(installId);
+      if (resolve === undefined) {
+        return false;
+      }
+      pendingSkills.delete(installId);
+      resolve(outcome);
+      return true;
+    };
+    const settleAllSkills = (outcome: SkillInstallOutcome): void => {
+      for (const [installId, resolve] of [...pendingSkills]) {
+        pendingSkills.delete(installId);
+        resolve(outcome);
+      }
+    };
+
+    const failStart = async (code: AgentRuntimeErrorCode): Promise<void> => {
+      // IDs and the code only: never a skill path or content (invariant 9).
+      deps.log.warn({ agentId, code }, 'skill delivery failed; prompts held');
+      if (deps.setOfferingStartError === undefined) {
+        return;
+      }
+      try {
+        await deps.setOfferingStartError(agentId, code);
+      } catch (err) {
+        deps.log.warn(
+          { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'skill start error write failed',
+        );
+      }
+    };
+
+    /** Send one prepared skill as chunked `install_skills` commands and wait
+     *  for its `skill_installed` (or the unsupported/timeout mapping). */
+    const deliverSkill = async (
+      skill: PreparedSkill,
+    ): Promise<AgentRuntimeErrorCode | undefined> => {
+      const installId = randomUUID();
+      const outcome = new Promise<SkillInstallOutcome>((resolve) => {
+        pendingSkills.set(installId, resolve);
+      });
+      const timer = setTimeout(() => {
+        settleSkill(installId, { ok: false, code: 'timeout' });
+      }, skillInstallTimeoutMs);
+      try {
+        let sequence = 0;
+        for (const [fileIndex, file] of skill.files.entries()) {
+          const chunks = Math.max(1, Math.ceil(file.bytes.length / SKILL_INSTALL_CHUNK_BYTES));
+          for (let index = 0; index < chunks; index += 1) {
+            const slice = file.bytes.subarray(
+              index * SKILL_INSTALL_CHUNK_BYTES,
+              (index + 1) * SKILL_INSTALL_CHUNK_BYTES,
+            );
+            const done = fileIndex === skill.files.length - 1 && index === chunks - 1;
+            send(ws, {
+              type: 'command',
+              id: `${installId}:${sequence}`,
+              command: {
+                kind: 'install_skills',
+                installId,
+                skillId: skill.id,
+                revision: skill.revision,
+                chunkIndex: index,
+                chunks,
+                done,
+                // The console's effective bounds ride the first frame so the
+                // host enforces the operator's settings, not compiled ones.
+                ...(sequence === 0 && deps.skills !== undefined
+                  ? {
+                      limits: {
+                        maxBytes: deps.skills.bounds.maxBytesPerSkill,
+                        maxFiles: deps.skills.bounds.maxFilesPerSkill,
+                        maxDepth: deps.skills.bounds.maxDepthPerSkill,
+                      },
+                    }
+                  : {}),
+                entry: { path: file.path, mode: file.mode, bytesBase64: slice.toString('base64') },
+              },
+            });
+            sequence += 1;
+          }
+        }
+        const result = await outcome;
+        if (result.ok) {
+          return undefined;
+        }
+        return result.code === 'unsupported' ? 'skill_install_unsupported' : 'skill_install_failed';
+      } finally {
+        clearTimeout(timer);
+        pendingSkills.delete(installId);
+      }
+    };
+
+    /** Deliver every unconfirmed skill for the agent's current generation,
+     *  then release the queued prompts. Any failure holds them for good. */
+    const deliverSkillsThenFlush = async (): Promise<void> => {
+      const agent = lookup.agent.agent;
+      const revisions: readonly OfferingSkillRevision[] = agent.offering?.skillRevisions ?? [];
+      if (revisions.length > 0) {
+        const generation = agent.generation;
+        const confirmed = await deps.skillInstalls.listConfirmed(agentId, generation);
+        const unconfirmed = revisions.filter(
+          (revision) => confirmed.get(revision.id) !== revision.revision,
+        );
+        if (unconfirmed.length > 0) {
+          if (deps.skills === undefined) {
+            await failStart('skill_install_failed');
+            return;
+          }
+          let prepared: PreparedSkill[];
+          try {
+            prepared = await deps.skills.prepare(unconfirmed);
+          } catch {
+            // The typed OfferingError is the console's own words; the start
+            // fails with the named runtime code and the prompts stay held.
+            await failStart('skill_install_failed');
+            return;
+          }
+          for (const skill of prepared) {
+            const failure = await deliverSkill(skill);
+            if (failure !== undefined) {
+              await failStart(failure);
+              return;
+            }
+            await deps.skillInstalls
+              .record(agentId, generation, skill.id, skill.revision)
+              .catch((err: unknown) =>
+                deps.log.warn(
+                  { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                  'skill install confirmation write failed',
+                ),
+              );
+            if (!registry.isCurrent(agentId, ws)) {
+              return;
+            }
+          }
+        }
+        // A retry that delivered every skill clears the recorded start
+        // failure so #367's setup status stops reporting it.
+        if (
+          agent.offeringStartError === 'skill_install_failed' ||
+          agent.offeringStartError === 'skill_install_unsupported'
+        ) {
+          await deps
+            .setOfferingStartError?.(agentId, null)
+            .catch((err: unknown) =>
+              deps.log.warn(
+                { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+                'skill start error clear failed',
+              ),
+            );
+        }
+      }
+      await flushOutbox();
+    };
+
+    const startSkillDelivery = (): void => {
+      void deliverSkillsThenFlush().catch((err: unknown) => {
+        deps.log.error(
+          { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'skill delivery failed',
+        );
+        void failStart('skill_install_failed');
+      });
+    };
+
+    const flushResume = async (): Promise<void> => {
+      await flushAcks();
+      // Not awaited: `skill_installed` arrives on the frame queue that awaits
+      // this handler; blocking it here would deadlock the confirmation.
+      startSkillDelivery();
+    };
+
     const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
       if (state.hello) {
         close(SESSION_CLOSE_PROTOCOL, 'duplicate_hello');
         return;
       }
-      if (frame.protocol !== SESSION_PROTOCOL_VERSION) {
+      // #368 — protocol 2 is required for an agent that records offering
+      // skills. A version-1 host (the pre-#368 image) would close on the
+      // first `install_skills` frame as invalid; refusing it at hello names
+      // the real cause (`skill_install_unsupported`) before any prompt.
+      const agentHasSkills = (lookup.agent.agent.offering?.skillRevisions ?? []).length > 0;
+      // Version 1 stays acceptable for an agent with no skills; a version
+      // above this console's own cannot be answered at all.
+      if (frame.protocol > SESSION_PROTOCOL_VERSION) {
+        close(SESSION_CLOSE_PROTOCOL, 'protocol');
+        return;
+      }
+      if (frame.protocol < (agentHasSkills ? SESSION_PROTOCOL_VERSION : 1)) {
+        if (agentHasSkills) {
+          await failStart('skill_install_unsupported');
+        }
         close(SESSION_CLOSE_PROTOCOL, 'protocol');
         return;
       }
@@ -546,6 +777,27 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           await deps.outboxStore.markDelivered(agentId, frame.id);
           return;
         }
+        case 'skill_installed': {
+          if (
+            !state.hello ||
+            typeof frame.installId !== 'string' ||
+            typeof frame.ok !== 'boolean'
+          ) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_skill_installed');
+            return;
+          }
+          const code = frame.code;
+          settleSkill(frame.installId, {
+            ok: frame.ok,
+            ...(code === 'unsupported' ||
+            code === 'invalid_entry' ||
+            code === 'limit_exceeded' ||
+            code === 'io'
+              ? { code }
+              : {}),
+          });
+          return;
+        }
         default:
           close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
       }
@@ -588,6 +840,9 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     ws.on('close', (code) => {
       clearTimeout(helloTimer);
       clearInterval(pingTimer);
+      // A dropped socket cannot confirm anything; the start fails and the
+      // successor gate retries the unconfirmed skills.
+      settleAllSkills({ ok: false, code: 'closed' });
       // #361 — the session tier's lifetime is the connection. Only the socket
       // that was still the registered one may clear it: a replaced socket's
       // close must not clear its successor's tier. Chained onto the frame

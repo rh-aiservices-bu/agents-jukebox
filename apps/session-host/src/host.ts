@@ -34,6 +34,7 @@ import { OpenCodeAdapter } from './adapters/opencode.js';
 import { ChannelClient, type ChannelHandlers } from './channel/client.js';
 import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
 import { createLogger, type Logger } from './log.js';
+import { SkillInstaller, skillInstalledFrame } from './skills.js';
 
 export class AlreadyRunningError extends Error {
   constructor() {
@@ -95,6 +96,8 @@ export class SessionHost {
   private readonly journal: Journal;
   private readonly channel: ChannelClient;
   private readonly adapter: HarnessAdapter;
+  /** #368 — present only when the adapter names a skill directory. */
+  private readonly skillInstaller: SkillInstaller | undefined;
   private readonly backstopMs: number;
   private readonly sessions = new Map<string, SessionState>();
   private readonly consoleByHarness = new Map<string, string>();
@@ -130,6 +133,8 @@ export class SessionHost {
       now: this.now,
       emit: (events) => this.emitMany(events),
     });
+    const skillDir = this.adapter.skillDir(options.home);
+    this.skillInstaller = skillDir === undefined ? undefined : new SkillInstaller(skillDir);
     this.channel = new ChannelClient({
       url: options.channelUrl,
       agentId: options.agentId,
@@ -286,12 +291,15 @@ export class SessionHost {
     this.journal.appendCommand(frame.id);
     void this.runCommand(frame.command, frame.id)
       .catch((error: unknown) => {
+        const sessionId = 'sessionId' in frame.command ? frame.command.sessionId : undefined;
         this.log({
           level: 'error',
           code: 'command_failed',
-          sessionId: frame.command.sessionId,
+          ...(sessionId === undefined ? {} : { sessionId }),
         });
-        this.emitStatus(frame.command.sessionId, 'error', 'command_failed', frame.id);
+        if (sessionId !== undefined) {
+          this.emitStatus(sessionId, 'error', 'command_failed', frame.id);
+        }
         if (error instanceof Error && error.message === 'acp_not_running') {
           this.acp = undefined;
         }
@@ -321,6 +329,12 @@ export class SessionHost {
   }
 
   private async runCommand(command: SessionCommand, commandId: string): Promise<void> {
+    // #368 — skill installation is agent-scoped: it runs before any session
+    // exists, so it is answered here and never touches the session machinery.
+    if (command.kind === 'install_skills') {
+      await this.runInstallSkills(command);
+      return;
+    }
     if (this.droppedByRevoke(command.sessionId, commandId)) {
       // A command that was already in flight when the console revoked the
       // session: ack it (the caller's finally) and never execute it.
@@ -352,6 +366,46 @@ export class SessionHost {
         const unknown = command as unknown as { sessionId: string };
         this.emitStatus(unknown.sessionId, 'error', 'unknown_command', commandId);
       }
+    }
+  }
+
+  /** One chunk of one skill file; the last chunk answers `skill_installed`.
+   *  An unsupported adapter answers on the FIRST chunk so the console fails
+   *  the start at once instead of uploading a skill the host cannot store. */
+  private async runInstallSkills(
+    command: SessionCommand & { kind: 'install_skills' },
+  ): Promise<void> {
+    if (this.skillInstaller === undefined) {
+      if (command.chunkIndex === 0) {
+        this.channel.send(
+          skillInstalledFrame(
+            command.installId,
+            command.skillId,
+            command.revision,
+            false,
+            'unsupported',
+          ),
+        );
+      }
+      return;
+    }
+    let result: Awaited<ReturnType<SkillInstaller['handle']>>;
+    try {
+      result = await this.skillInstaller.handle(command);
+    } catch {
+      result = { status: 'installed', ok: false, code: 'io' } as const;
+    }
+    if (result.status === 'installed') {
+      this.channel.send(
+        skillInstalledFrame(
+          command.installId,
+          command.skillId,
+          command.revision,
+          result.ok,
+          result.ok ? undefined : result.code,
+          result.ok ? undefined : result.bound,
+        ),
+      );
     }
   }
 

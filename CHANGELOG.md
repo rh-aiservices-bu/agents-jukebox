@@ -10,6 +10,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(m33): deliver offering skills before the harness starts (#368, M33) —
+  an agent that records `skill_revisions` now has every pinned skill
+  directory installed before its first prompt is released. The console
+  fetches each directory at its 40-hex commit through `api.github.com` (one
+  Git-tree listing) and `raw.githubusercontent.com` (one GET per regular
+  file blob), checks every path again (no `..`, absolute path, backslash,
+  NUL, symlink or submodule; modes normalized to 0644; content never
+  logged), enforces the operator bounds per skill (5 MB / 200 files / depth
+  8) and per offering (20 skills / 25 MB) as typed errors, and caches by
+  repository, revision and directory. The session host assembles each
+  `install_skills` delivery atomically under the adapter's skill directory
+  (`$HOME/.config/opencode/skills/<id>/`), read-only and separate from
+  agent-written skills, and answers `skill_installed`; the console's
+  effective per-skill bounds ride the first frame and the host enforces them
+  under a compiled 64 MB / 1000 files / depth-32 ceiling, naming the bound it
+  refused. A different revision of an installer-marked directory is staged
+  and swapped in (the volume survives recreate, so a pin change converges);
+  the session channel protocol is version 2 for a skills agent, and a
+  version-1 host is refused at hello with `skill_install_unsupported`. A
+  confirmation is recorded per (agent, generation, skill) in
+  `030-agent-skill-installs.sql`, so a reconnect at the same generation does
+  not reinstall. The new
+  `install_skills` command and `skill_installed` result ride the existing
+  session channel in frames under the 256 KiB cap. Any fetch or install
+  failure — or an adapter/host without skill support — fails the start with
+  `skill_install_failed` / `skill_install_unsupported`, records it on the
+  setup status and releases no prompt, with no fallback to another revision.
+  New chart settings `offerings.skills.{maxBytesPerSkill,maxFilesPerSkill,
+  maxDepthPerSkill,maxSkills,maxBytesTotal}` render
+  `OFFERING_SKILL_{MAX_BYTES,MAX_FILES,MAX_DEPTH}` and
+  `OFFERING_SKILLS_{MAX,MAX_BYTES}`.
 - feat(m25): provision agents from offering documents (#367, M25) — `POST
   /api/agents/from-offering` creates an agent from a Record Store v0.2
   offering (the document itself, or a reference to an approved repository at

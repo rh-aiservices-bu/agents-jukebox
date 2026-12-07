@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-
+import type { AgentOfferingRelease, OfferingSkillRevision } from '@agents-jukebox/shared';
 import {
   SESSION_CLOSE_FRAME_TOO_LARGE,
   SESSION_CLOSE_PROTOCOL,
@@ -20,7 +20,6 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createApp } from '../app.js';
-
 import type { ChannelKeyRow } from '../db/stores/channel-key-store.js';
 import {
   SessionContentDeletedError,
@@ -28,6 +27,7 @@ import {
 } from '../db/stores/session-event-store.js';
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
+import type { PreparedSkill } from '../offerings/skills.js';
 import {
   type ChannelKeyStore,
   type ChannelLog,
@@ -93,9 +93,18 @@ async function createFixture(opts?: {
   /** #362 race: the row disappears between the check and the append (the
    *  owner-delete interleaving); the append then answers the absent row. */
   deleteOnAppend?: string;
+  /** #368 — offering skills the agent declares, and the delivery seams. */
+  skillRevisions?: OfferingSkillRevision[];
+  skillPrepare?: (revisions: readonly OfferingSkillRevision[]) => Promise<PreparedSkill[]>;
+  skillConfirms?: Map<string, string>;
+  startError?: (agentId: string, error: string | null) => Promise<unknown>;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
-  const { agentA: a, agentB: b } = await seedAgentFixture(store);
+  const offering =
+    opts?.skillRevisions === undefined
+      ? undefined
+      : ({ skillRevisions: opts.skillRevisions } as unknown as AgentOfferingRelease);
+  const { agentA: a, agentB: b } = await seedAgentFixture(store, offering);
   const agentA = (await store.getAgentWithShares(a.id)) as { agent: { id: string } };
   const agentB = (await store.getAgentWithShares(b.id)) as { agent: { id: string } };
   const sessions = new Map<string, SessionRow>();
@@ -203,6 +212,26 @@ async function createFixture(opts?: {
         return true;
       },
     },
+    skillInstalls: {
+      async listConfirmed() {
+        return new Map<string, string>(opts?.skillConfirms ?? []);
+      },
+      async record() {},
+    },
+    ...(opts?.skillPrepare === undefined
+      ? {}
+      : {
+          skills: {
+            bounds: {
+              maxBytesPerSkill: 5 * 1024 * 1024,
+              maxFilesPerSkill: 200,
+              maxDepthPerSkill: 8,
+            },
+            prepare: (revisions: readonly OfferingSkillRevision[]) =>
+              opts.skillPrepare?.(revisions) ?? Promise.resolve([]),
+          },
+        }),
+    ...(opts?.startError === undefined ? {} : { setOfferingStartError: opts.startError }),
     frameRate: opts?.frameRate ?? 1000,
     permissionTimeoutS: 300,
     publish: (event) => published.push(event),
@@ -707,6 +736,12 @@ describe('session channel endpoint', () => {
             return false;
           },
         },
+        skillInstalls: {
+          async listConfirmed() {
+            return new Map<string, string>();
+          },
+          async record() {},
+        },
         frameRate: 100,
         permissions: permissionsStub(),
         permissionTimeoutS: 300,
@@ -911,5 +946,247 @@ describe('session presence tier (#361, M24 24.3)', () => {
     expect(cleared).toEqual([]);
     second.close();
     await vi.waitFor(() => expect(cleared).toEqual([fixture?.agentA.agent.id]));
+  });
+});
+
+describe('offering skill delivery gate (#368)', () => {
+  const REVISION = 'b60085d2d3c5455499b1a3462e0bac480f6479b6';
+  const SKILL_ID = 'demo';
+  const revisions: OfferingSkillRevision[] = [
+    {
+      id: SKILL_ID,
+      version: '1.0.0',
+      repository: 'https://github.com/example-org/skills',
+      revision: REVISION,
+      directory: `skills/${SKILL_ID}`,
+    },
+  ];
+  const promptRow = (agentId: string, sessionId: string): OutboxRow => ({
+    id: 'c0000000-0000-4000-8000-000000000368',
+    agentId,
+    sessionId,
+    kind: 'prompt',
+    payload: { kind: 'prompt', sessionId, text: 'first task' },
+    createdBy: 'owner-sub',
+    createdAt: '2026-12-06T00:00:00.000Z',
+    deliveredAt: null,
+  });
+
+  function prepared(): PreparedSkill[] {
+    return [
+      {
+        id: SKILL_ID,
+        revision: REVISION,
+        files: [{ path: 'SKILL.md', mode: 0o644, bytes: Buffer.from('---\nname: demo\n') }],
+      },
+    ];
+  }
+
+  it('delivers the skill first and releases the queued prompt only after confirmation', async () => {
+    const session = sessionRow(
+      'a0000000-0000-4000-8000-000000000001',
+      's0000000-0000-4000-8000-000000000368',
+    );
+    const row = promptRow(session.agentId, session.id);
+    const prepare = vi.fn(async () => prepared());
+    fixture = await createFixture({
+      seededSession: session,
+      seededOutbox: row,
+      skillRevisions: revisions,
+      skillPrepare: prepare,
+    });
+    // The fixture's skillInstalls stub records nothing; spy the store lookup.
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() =>
+        expect(
+          messages.some(
+            (message) =>
+              message.type === 'command' &&
+              (message.command as { kind?: string } | undefined)?.kind === 'install_skills',
+          ),
+        ).toBe(true),
+      );
+      // No prompt before the confirmation.
+      expect(
+        messages.some(
+          (message) =>
+            message.type === 'command' && (message.command as { kind?: string }).kind === 'prompt',
+        ),
+      ).toBe(false);
+      const install = messages.find(
+        (message) => (message.command as { kind?: string } | undefined)?.kind === 'install_skills',
+      ) as {
+        id: string;
+        command: {
+          installId: string;
+          skillId: string;
+          revision: string;
+          limits?: { maxBytes: number; maxFiles: number; maxDepth: number };
+        };
+      };
+      expect(prepare).toHaveBeenCalledWith(revisions);
+      // The first frame carries the console's effective bounds (#368 r1).
+      expect(install.command.limits).toEqual({
+        maxBytes: 5 * 1024 * 1024,
+        maxFiles: 200,
+        maxDepth: 8,
+      });
+      socket.send(
+        JSON.stringify({
+          type: 'skill_installed',
+          installId: install.command.installId,
+          skillId: install.command.skillId,
+          revision: install.command.revision,
+          ok: true,
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(
+          messages.some(
+            (message) =>
+              message.type === 'command' &&
+              (message.command as { kind?: string } | undefined)?.kind === 'prompt',
+          ),
+        ).toBe(true),
+      );
+      expect(row.deliveredAt).toBeNull();
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('fails the start and releases no prompt when the host reports a failed install', async () => {
+    const session = sessionRow(
+      'a0000000-0000-4000-8000-000000000001',
+      's0000000-0000-4000-8000-000000000368',
+    );
+    const row = promptRow(session.agentId, session.id);
+    const errors: Array<string | null> = [];
+    fixture = await createFixture({
+      seededSession: session,
+      seededOutbox: row,
+      skillRevisions: revisions,
+      skillPrepare: async () => prepared(),
+      startError: async (_agentId, code) => {
+        errors.push(code);
+      },
+    });
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() =>
+        expect(
+          messages.some(
+            (message) =>
+              (message.command as { kind?: string } | undefined)?.kind === 'install_skills',
+          ),
+        ).toBe(true),
+      );
+      const install = messages.find(
+        (message) => (message.command as { kind?: string } | undefined)?.kind === 'install_skills',
+      ) as { command: { installId: string; skillId: string; revision: string } };
+      socket.send(
+        JSON.stringify({
+          type: 'skill_installed',
+          installId: install.command.installId,
+          skillId: install.command.skillId,
+          revision: install.command.revision,
+          ok: false,
+          code: 'io',
+        }),
+      );
+      await vi.waitFor(() => expect(errors).toEqual(['skill_install_failed']));
+      expect(
+        messages.some(
+          (message) => (message.command as { kind?: string } | undefined)?.kind === 'prompt',
+        ),
+      ).toBe(false);
+      expect(row.deliveredAt).toBeNull();
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('refuses an older protocol at hello for a skills agent with skill_install_unsupported', async () => {
+    const session = sessionRow(
+      'a0000000-0000-4000-8000-000000000001',
+      's0000000-0000-4000-8000-000000000368',
+    );
+    const row = promptRow(session.agentId, session.id);
+    const errors: Array<string | null> = [];
+    fixture = await createFixture({
+      seededSession: session,
+      seededOutbox: row,
+      skillRevisions: revisions,
+      skillPrepare: async () => prepared(),
+      startError: async (_agentId, code) => {
+        errors.push(code);
+      },
+    });
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(fixture.agentA.agent.id, 1));
+      await expect(nextClose(socket)).resolves.toBe(SESSION_CLOSE_PROTOCOL);
+      await vi.waitFor(() => expect(errors).toEqual(['skill_install_unsupported']));
+      expect(
+        messages.some(
+          (message) => (message.command as { kind?: string } | undefined)?.kind === 'prompt',
+        ),
+      ).toBe(false);
+      expect(row.deliveredAt).toBeNull();
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('still accepts a version-1 host for an agent with no recorded skills', async () => {
+    fixture = await createFixture();
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    try {
+      socket.send(hello(fixture.agentA.agent.id, 1));
+      await waitForOpen(fixture);
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('does not reinstall a confirmed skill on a reconnect at the same generation', async () => {
+    const session = sessionRow(
+      'a0000000-0000-4000-8000-000000000001',
+      's0000000-0000-4000-8000-000000000368',
+    );
+    const row = promptRow(session.agentId, session.id);
+    const prepare = vi.fn(async () => prepared());
+    fixture = await createFixture({
+      seededSession: session,
+      seededOutbox: row,
+      skillRevisions: revisions,
+      skillConfirms: new Map([[SKILL_ID, REVISION]]),
+      skillPrepare: prepare,
+    });
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() =>
+        expect(
+          messages.some(
+            (message) => (message.command as { kind?: string } | undefined)?.kind === 'prompt',
+          ),
+        ).toBe(true),
+      );
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      socket.close();
+    }
   });
 });

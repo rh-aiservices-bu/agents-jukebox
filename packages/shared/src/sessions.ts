@@ -27,14 +27,21 @@ export type SessionEventType = (typeof SESSION_EVENT_TYPES)[number];
 export const PERMISSION_OPTIONS = ['allow_once', 'allow_session', 'deny'] as const;
 export type PermissionOption = (typeof PERMISSION_OPTIONS)[number];
 
-/** `hello.protocol`; a host reporting another value is refused (#353). */
-export const SESSION_PROTOCOL_VERSION = 1;
+/** `hello.protocol`; a host reporting another value is refused (#353).
+ *  Version 2 (#368): `install_skills` is a shared command kind, so a console
+ *  that must deliver offering skills refuses a version-1 host at hello with
+ *  `skill_install_unsupported` (an old host would close the socket as an
+ *  invalid frame instead). An agent with no recorded skills still accepts 1. */
+export const SESSION_PROTOCOL_VERSION = 2;
 /** The owner's 256 KiB cap applies to one serialized FRAME (#353 rejects above it). */
 export const SESSION_FRAME_MAX_BYTES = 262_144;
 /** Agent text is split at this payload bound so the frame that carries it fits. */
 export const SESSION_EVENT_PAYLOAD_MAX_BYTES = 245_760;
 /** One user message's text (#355 validates it; the event payload bound is wider). */
 export const SESSION_MESSAGE_MAX_BYTES = 32_768;
+/** Raw bytes of one `install_skills` chunk (#368): base64 inflates by 4/3, so
+ *  a chunk is ~171 KiB of base64 and its frame stays well under the cap. */
+export const SKILL_INSTALL_CHUNK_BYTES = 131_072;
 
 /** App-defined upgrade close codes, distinct from the TERM_CLOSE_* set. */
 export const SESSION_CLOSE_PROTOCOL = 4410;
@@ -328,13 +335,39 @@ export interface SessionCommandAckFrame {
   id: string;
 }
 
+/** The console's effective per-skill bounds, carried on the first chunk of an
+ *  `install_skills` delivery so the host enforces the operator's settings. */
+export interface SkillInstallLimits {
+  maxBytes: number;
+  maxFiles: number;
+  maxDepth: number;
+}
+
+/** Host → console: the outcome of one `install_skills` delivery (#368). Not a
+ *  journaled session event: losing it means the console re-sends the install
+ *  after the next hello, which the host answers as a no-op. */
+export interface SkillInstalledFrame {
+  type: 'skill_installed';
+  installId: string;
+  skillId: string;
+  revision: string;
+  ok: boolean;
+  /** `unsupported`: the adapter has no skill directory; `invalid_entry`: a
+   *  frame failed the host's own path/shape checks; `limit_exceeded`: a SENT
+   *  bound (named in `bound`) was hit; `io`: the write failed. */
+  code?: 'unsupported' | 'invalid_entry' | 'limit_exceeded' | 'io';
+  /** `limit_exceeded`: which bound refused the skill. */
+  bound?: 'bytes' | 'files' | 'depth';
+}
+
 export type SessionFrame =
   | SessionHelloFrame
   | SessionEventFrame
   | SessionAckFrame
   | SessionRevokedFrame
   | SessionCommandFrame
-  | SessionCommandAckFrame;
+  | SessionCommandAckFrame
+  | SkillInstalledFrame;
 
 export type SessionCommand =
   | { kind: 'session_new'; sessionId: string }
@@ -346,6 +379,23 @@ export type SessionCommand =
       sessionId: string;
       requestId: string;
       decision: PermissionOption;
+    }
+  // #368 — one frame carries ONE chunk of ONE file; `chunks` is that file's
+  // chunk count, `chunkIndex` its 0-based position, and `done` marks the last
+  // chunk of the skill's last file. `entry.mode` is 0644 or 0755 (normalized
+  // to a non-executable 0644 by the host). The command is agent-scoped: it
+  // starts before any session, so it carries no `sessionId`.
+  | {
+      kind: 'install_skills';
+      installId: string;
+      skillId: string;
+      revision: string;
+      chunkIndex: number;
+      chunks: number;
+      done: boolean;
+      /** The console's effective per-skill bounds; first chunk only. */
+      limits?: SkillInstallLimits;
+      entry?: { path: string; mode: number; bytesBase64: string };
     };
 
 export type SessionCommandKind = SessionCommand['kind'];
@@ -356,6 +406,7 @@ export const SESSION_COMMAND_KINDS = [
   'prompt',
   'cancel',
   'permission_decision',
+  'install_skills',
 ] as const satisfies readonly SessionCommandKind[];
 
 export function isSessionFrame(value: unknown): value is SessionFrame {
@@ -388,6 +439,22 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       return isNonEmptyString(value.id) && isSessionCommand(value.command);
     case 'command_ack':
       return isNonEmptyString(value.id);
+    case 'skill_installed':
+      return (
+        isNonEmptyString(value.installId) &&
+        isNonEmptyString(value.skillId) &&
+        isNonEmptyString(value.revision) &&
+        typeof value.ok === 'boolean' &&
+        (value.code === undefined ||
+          value.code === 'unsupported' ||
+          value.code === 'invalid_entry' ||
+          value.code === 'limit_exceeded' ||
+          value.code === 'io') &&
+        (value.bound === undefined ||
+          value.bound === 'bytes' ||
+          value.bound === 'files' ||
+          value.bound === 'depth')
+      );
     default:
       return false;
   }
@@ -416,6 +483,31 @@ export function isSessionCommand(value: unknown): value is SessionCommand {
         isNonEmptyString(value.requestId) &&
         isPermissionOption(value.decision)
       );
+    case 'install_skills': {
+      const entry = value.entry;
+      const limits = value.limits;
+      return (
+        isNonEmptyString(value.installId) &&
+        SKILL_ID_PATTERN.test(value.skillId as string) &&
+        /^[0-9a-f]{40}$/.test(value.revision as string) &&
+        isSeqOrZero(value.chunkIndex) &&
+        isSeqOrZero(value.chunks) &&
+        value.chunks > 0 &&
+        value.chunkIndex < value.chunks &&
+        typeof value.done === 'boolean' &&
+        (limits === undefined ||
+          (isRecord(limits) &&
+            isPositiveInt(limits.maxBytes) &&
+            isPositiveInt(limits.maxFiles) &&
+            isPositiveInt(limits.maxDepth))) &&
+        (entry === undefined ||
+          (isRecord(entry) &&
+            isNonEmptyString(entry.path) &&
+            typeof entry.mode === 'number' &&
+            (entry.mode === 0o644 || entry.mode === 0o755) &&
+            typeof entry.bytesBase64 === 'string'))
+      );
+    }
     default:
       return false;
   }
@@ -573,6 +665,13 @@ export interface PermissionDecisionRequest {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The catalog's skill-id shape (agent schema): lower-case, hyphenated. */
+export const SKILL_ID_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
 }
 
 function isNonEmptyString(value: unknown): value is string {

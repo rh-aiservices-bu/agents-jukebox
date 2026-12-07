@@ -394,6 +394,18 @@ offerings:
   maxDocumentBytes: 262144
   cacheEntries: 64
   cacheMaxBytes: 8388608
+  # #368 — skill delivery bounds (owner decision 2026-12-03): per skill 5 MB,
+  # 200 files, path depth 8; per offering 20 skills, 25 MB in total. Each is a
+  # deploy setting the backend validates at boot; over a bound fails the start,
+  # never truncates. The console fetches each pinned directory from
+  # api.github.com (tree listing) and raw.githubusercontent.com (blobs); the
+  # sandbox makes no connection to a skill repository.
+  skills:
+    maxBytesPerSkill: 5242880
+    maxFilesPerSkill: 200
+    maxDepthPerSkill: 8
+    maxSkills: 20
+    maxBytesTotal: 26214400
 
 # Admin ceiling for agent egress (ADR-012 as amended; item 9.3). The
 # seed/fallback ceiling: the DB-backed global policy saved under

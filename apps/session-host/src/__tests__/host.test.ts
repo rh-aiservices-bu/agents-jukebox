@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionEventDraft } from '@agents-jukebox/shared';
@@ -82,6 +82,53 @@ async function prompt(
 }
 
 describe('session host (#352)', () => {
+  it('installs an offering skill under the adapter skill directory and answers skill_installed (#368)', async () => {
+    const harness = await startHost('simple');
+    const revision = 'b60085d2d3c5455499b1a3462e0bac480f6479b6';
+    try {
+      const skillFile = Buffer.from('---\nname: demo\n---\n');
+      harness.console.sendCommand(`${'install-a'}:0`, {
+        kind: 'install_skills',
+        installId: 'install-a',
+        skillId: 'demo',
+        revision,
+        chunkIndex: 0,
+        chunks: 1,
+        done: true,
+        entry: { path: 'SKILL.md', mode: 0o644, bytesBase64: skillFile.toString('base64') },
+      });
+      const frame = await harness.console.waitFor((f) => f.type === 'skill_installed');
+      expect(frame).toMatchObject({
+        type: 'skill_installed',
+        installId: 'install-a',
+        skillId: 'demo',
+        revision,
+        ok: true,
+      });
+      const target = join(harness.home, '.config', 'opencode', 'skills', 'demo', 'SKILL.md');
+      expect(readFileSync(target, 'utf8')).toBe(skillFile.toString('utf8'));
+      expect(statSync(target).mode & 0o777).toBe(0o444);
+
+      // A reconnect re-sends the same install with a new id: a no-op.
+      harness.console.sendCommand('install-b:0', {
+        kind: 'install_skills',
+        installId: 'install-b',
+        skillId: 'demo',
+        revision,
+        chunkIndex: 0,
+        chunks: 1,
+        done: true,
+        entry: { path: 'SKILL.md', mode: 0o644, bytesBase64: skillFile.toString('base64') },
+      });
+      const repeated = await harness.console.waitFor(
+        (f) => f.type === 'skill_installed' && f.installId === 'install-b',
+      );
+      expect(repeated).toMatchObject({ ok: true });
+    } finally {
+      await harness.stop();
+    }
+  });
+
   it('runs a full turn: message, tools, usage, idle, turn end, command acks', async () => {
     const harness = await startHost('full');
     try {

@@ -36,6 +36,7 @@ import type {
   SessionOutboxStore,
   SessionPermissionStore,
   SessionStore,
+  SkillInstallStore,
 } from '../../sessions/index.js';
 import { deferred } from './deferred.js';
 
@@ -55,6 +56,7 @@ export interface MemorySessions {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
+  skillInstalls: SkillInstallStore;
   api: SessionApiStores;
   permissions: MemoryPermissionStore;
   rows: Map<string, SessionRow>;
@@ -428,11 +430,19 @@ export function createMemorySessions(opts?: { now?: () => number }): MemorySessi
     },
   };
 
+  const skillInstalls = {
+    async listConfirmed() {
+      return new Map<string, string>();
+    },
+    async record() {},
+  };
+
   return {
     keyStore,
     sessionStore,
     eventStore,
     outboxStore,
+    skillInstalls,
     api,
     permissions,
     rows,
@@ -464,6 +474,7 @@ export function channelStubs(): {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
+  skillInstalls: SkillInstallStore;
 } {
   return {
     keyStore: {
@@ -503,6 +514,12 @@ export function channelStubs(): {
       async markDelivered() {
         return false;
       },
+    },
+    skillInstalls: {
+      async listConfirmed() {
+        return new Map<string, string>();
+      },
+      async record() {},
     },
   };
 }

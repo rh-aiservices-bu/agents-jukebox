@@ -769,7 +769,15 @@ amendment; realm setup in
   another agent) is never stored, acked or published: the console answers a
   per-session `revoked` frame and keeps the channel open, so a host replay
   after a reconnect is terminal for that session and the agent's other
-  sessions are unaffected (#362). Because
+  sessions are unaffected (#362). Before any queued prompt is released, a
+  fresh channel delivers the agent's recorded offering skills as chunked
+  `install_skills` commands and waits for one `skill_installed` per skill
+  (#368); the first frame carries the console's effective per-skill bounds
+  (the host enforces them under a compiled 64 MB / 1000 / 32 ceiling), and a
+  protocol-1 host is refused at hello for such an agent with
+  `skill_install_unsupported` before anything is sent. A failure fails the
+  start with `skill_install_failed` / `skill_install_unsupported`
+  (`agent_skill_installs`, migration `030`) and releases nothing. Because
   substitution is endpoint-scoped rather than binary-scoped (S18), the
   console host is a platform rule for the session-host binary only and every
   other rule source naming it is refused at write time

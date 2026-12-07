@@ -400,6 +400,12 @@ export const OFFERING_ERROR_CODES = [
   'offering_source_unavailable',
   'binding_unresolved',
   'idempotency_conflict',
+  // #368 — skill delivery bounds and safety. A bound is never a truncation.
+  'skill_too_large',
+  'skill_too_many_files',
+  'skill_path_too_deep',
+  'skill_path_invalid',
+  'skill_limit_exceeded',
 ] as const;
 export type OfferingErrorCode = (typeof OFFERING_ERROR_CODES)[number];
 

@@ -220,6 +220,11 @@ export {
   SharedRegistryConflictError,
 } from './shared-registry-store.js';
 export {
+  type AgentSkillInstallInput,
+  listAgentSkillInstalls,
+  recordAgentSkillInstall,
+} from './skill-install-store.js';
+export {
   consumeTermTicket,
   deleteExpiredTermTickets,
   insertTermTicket,

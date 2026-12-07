@@ -697,6 +697,44 @@ rule-to-refusal checklist).
 | `offerings.maxDocumentBytes` | `OFFERING_MAX_DOCUMENT_BYTES` | `262144` | Size cap applied before parsing a supplied document and to a fetched response (streamed and declared `content-length`). A larger document is `offering_invalid` with rule `document_too_large`. Accepted 1024-4194304 (the `kube/request.ts` 4 MiB ceiling); the backend fails loud outside it. |
 | `offerings.cacheEntries` | `OFFERING_CACHE_ENTRIES` | `64` | Bound of the in-memory cache keyed by repository, commit and path. A pinned commit is immutable, so entries never expire; the least recently used is evicted past the bound. Accepted 1-1024. |
 | `offerings.cacheMaxBytes` | `OFFERING_CACHE_MAX_BYTES` | `8388608` (8 MiB) | The total retained document bytes — the cache's real memory bound; the coldest entries are evicted when either this or `cacheEntries` is exceeded, and a single document larger than the budget is served but never retained. Accepted 65536-67108864; the backend fails loud outside it. |
+| `offerings.skills.maxBytesPerSkill` | `OFFERING_SKILL_MAX_BYTES` | `5242880` (5 MiB) | #368 — per-skill byte bound of a delivered skill directory. Over it is `skill_too_large`, never a truncation. Accepted 1024-67108864. |
+| `offerings.skills.maxFilesPerSkill` | `OFFERING_SKILL_MAX_FILES` | `200` | Per-skill file-count bound (`skill_too_many_files`). Accepted 1-1000. |
+| `offerings.skills.maxDepthPerSkill` | `OFFERING_SKILL_MAX_DEPTH` | `8` | Per-skill path-depth bound (`skill_path_too_deep`). Accepted 1-32. |
+| `offerings.skills.maxSkills` | `OFFERING_SKILLS_MAX` | `20` | Skills an offering may declare (`skill_limit_exceeded`). Accepted 1-200. |
+| `offerings.skills.maxBytesTotal` | `OFFERING_SKILLS_MAX_BYTES` | `26214400` (25 MiB) | Total bytes across one offering's skills (`skill_too_large`). Accepted 1024-268435456. |
+
+**Skill delivery (#368).** A start for an agent that records
+`skill_revisions` fetches every pinned skill directory in the console before
+any prompt is released. The transport is two fixed hosts derived from the
+approved `github.com` source — `api.github.com` (one Git-tree listing at the
+40-hex commit) and `raw.githubusercontent.com` (one GET per regular file
+blob); the tarball alternative would need a tar reader the lockfile does not
+carry. Every tree path is checked again (`..`, absolute, backslash, NUL,
+path depth, symlinks and submodules refused), only regular files are
+collected, modes are normalized to 0644 and content is never logged. The
+console then sends chunked `install_skills` commands over the session
+channel, carrying the console's effective per-skill bounds on the first frame
+of each skill; the session host enforces those values against a compiled
+ceiling (64 MB / 1000 files / depth 32 — the maxima this config accepts) and
+names the bound it refused. The session channel protocol is version 2 for an
+agent that records skills: a version-1 host is refused at hello with
+`skill_install_unsupported`, because it would close on the first
+`install_skills` frame. The host writes each skill atomically under the
+adapter's skill directory (`$HOME/.config/opencode/skills/<id>/`), read-only
+(0444 files, 0555 directories), never over a directory it did not mark, and
+swaps in a different revision of a marked directory so a pin change converges
+on the volume that survives recreate. A
+confirmation is recorded per (agent, generation, skill) in
+`030-agent-skill-installs.sql`, so a reconnect at the same generation does
+not reinstall. Any fetch or install failure fails the start with
+`skill_install_failed` (an adapter or host without skill support:
+`skill_install_unsupported`), recorded on the agent's setup status; no
+prompt is released and there is no fallback to another revision.
+
+The cache for skill directories is keyed by repository, revision and
+directory and bounded by the same `offerings.cacheEntries` /
+`offerings.cacheMaxBytes` settings. An operator who restricts console egress
+must allow **both** `api.github.com` and `raw.githubusercontent.com`.
 
 **Recorded release and pinned runtime (#366).** An agent created from an
 offering records that release on its row (`025-agent-offering.sql`): the
@@ -740,8 +778,9 @@ contract examples' `^https://` passes.
 restriction and no NetworkPolicy: the console pod carries none on the dev
 cluster, and an offering fetch from an approved source works without one. An
 operator who restricts console egress must allow the approved source hosts —
-today, `raw.githubusercontent.com` — or every reference answers
-`offering_source_unavailable`.
+today, `raw.githubusercontent.com` for documents and `api.github.com` plus
+`raw.githubusercontent.com` for skill directories (#368) — or every
+reference answers `offering_source_unavailable`.
 
 ### Session channel bound (#353)
 

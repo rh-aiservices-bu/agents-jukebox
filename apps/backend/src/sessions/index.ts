@@ -36,7 +36,16 @@ import {
   type SessionRow,
   tryAcquireSessionRetentionLock,
 } from '../db/stores/session-store.js';
-import type { SessionEventStore, SessionOutboxStore, SessionStore } from './channel.js';
+import {
+  listAgentSkillInstalls,
+  recordAgentSkillInstall,
+} from '../db/stores/skill-install-store.js';
+import type {
+  SessionEventStore,
+  SessionOutboxStore,
+  SessionStore,
+  SkillInstallStore,
+} from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
 import type { SessionPermissionStore } from './permissions.js';
 import type { RetentionLock, RetentionStores } from './retention.js';
@@ -47,6 +56,8 @@ export interface SessionStores {
   sessionStore: SessionStore;
   eventStore: SessionEventStore;
   outboxStore: SessionOutboxStore;
+  /** #368 — offering skill confirmations (migration 030). */
+  skillInstalls: SkillInstallStore;
 }
 
 export function bindSessionStores(db: TransactionalDb): SessionStores {
@@ -73,6 +84,11 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
     outboxStore: {
       listUndelivered: (agentId, limit) => listUndeliveredOutbox(db, agentId, limit),
       markDelivered: (agentId, id) => markOutboxDelivered(db, id, agentId),
+    },
+    skillInstalls: {
+      listConfirmed: (agentId, generation) => listAgentSkillInstalls(db, agentId, generation),
+      record: (agentId, generation, skillId, revision) =>
+        recordAgentSkillInstall(db, { agentId, generation, skillId, revision }),
     },
   };
 }
@@ -126,6 +142,7 @@ export {
   type SessionEventStore,
   type SessionOutboxStore,
   type SessionStore,
+  type SkillInstallStore,
 } from './channel.js';
 export {
   CHANNEL_PROVIDER_NAME_PATTERN,

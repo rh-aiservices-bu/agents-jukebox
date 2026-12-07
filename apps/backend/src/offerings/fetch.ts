@@ -87,16 +87,18 @@ function tooLarge(): OfferingError {
   return offeringInvalid(['document_too_large'], 'offering document exceeds the size limit');
 }
 
-function requestText(
+/** One bounded GET returning raw bytes (#368 skill blobs reuse the same
+ *  transport, timeout, redirect refusal and cap as the document fetch). */
+export function requestBytes(
   transport: OfferingTransport,
   url: string,
   token: string | undefined,
   timeoutMs: number,
   maxBytes: number,
-): Promise<string> {
+): Promise<Buffer> {
   // Executor form, not `Promise.withResolvers`: the project's ES2022 lib has
   // no es2024.promise typings (the documented `kube/request.ts` precedent).
-  return new Promise<string>((resolve, reject) => {
+  return new Promise<Buffer>((resolve, reject) => {
     let settled = false;
     const controller = new AbortController();
     let totalTimer: NodeJS.Timeout | undefined;
@@ -106,11 +108,11 @@ function requestText(
         totalTimer = undefined;
       }
     };
-    const succeed = (text: string): void => {
+    const succeed = (bytes: Buffer): void => {
       if (settled) return;
       settled = true;
       clearDeadline();
-      resolve(text);
+      resolve(bytes);
     };
     const fail = (error: OfferingError): void => {
       if (settled) return;
@@ -171,7 +173,7 @@ function requestText(
             chunks.push(chunk);
           });
           response.on('end', () => {
-            succeed(Buffer.concat(chunks, total).toString('utf8'));
+            succeed(Buffer.concat(chunks, total));
           });
           response.on('error', () => fail(unavailable()));
         },
@@ -271,13 +273,13 @@ export function createOfferingFetcher(
         const token = tokenPath === undefined ? undefined : readToken(tokenPath);
         const release = token === undefined ? undefined : registerSecret(token);
         try {
-          text = await requestText(
+          text = await requestBytes(
             transport,
             rawContentUrl(source, reference.revision, reference.path),
             token,
             config.fetchTimeoutMs,
             config.maxDocumentBytes,
-          );
+          ).then((bytes) => bytes.toString('utf8'));
         } finally {
           release?.();
         }

@@ -129,7 +129,7 @@ export interface CreateAppOptions {
     // Production wires both (index.ts); absent = the routes stay off for
     // DB-free test apps.
     provisioning?: {
-      offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
+      offerings: Pick<Offerings, 'config' | 'resolveOffering' | 'skills'>;
       requests: ProvisionRequestStore;
       /** #367 r1 — the bounded concurrent-winner wait (ms); absent = 7000. */
       provisionPollMs?: number;
@@ -516,12 +516,20 @@ export async function registerRoutes(
   // agent store. Registered after the term surface (order is irrelevant: the
   // dispatcher closes over the array and is installed once below).
   if (options?.sessions !== undefined && options.agents !== undefined) {
+    const agentStore = options.agents.store;
     registerSessionChannelRoutes({
       ...options.sessions,
-      store: options.agents.store,
+      store: agentStore,
       upgradeRoutes,
       log: app.log,
       registry: channelRegistry,
+      // #368 — skill delivery is part of provisioning; an app without it
+      // keeps today's behavior (and fails closed only when an agent actually
+      // declares skills).
+      ...(options.agents.provisioning === undefined
+        ? {}
+        : { skills: options.agents.provisioning.offerings.skills }),
+      setOfferingStartError: (agentId, error) => agentStore.setOfferingStartError(agentId, error),
       ...(sessionBus === undefined
         ? {}
         : { publish: (event) => sessionBus.publish(event.sessionId, event) }),

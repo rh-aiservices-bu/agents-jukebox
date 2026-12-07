@@ -133,6 +133,43 @@
           "maximum": 120000,
           "description": "OFFERING_FETCH_TIMEOUT_MS: the wall-clock bound of one source fetch (default 10000). The backend fails loud outside 1000-120000."
         },
+        "skills": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "description": "OFFERING_SKILL_*: the skill-delivery bounds (#368). Per skill 5 MB / 200 files / depth 8; per offering 20 skills / 25 MB. Over a bound fails the start, never truncates.",
+          "properties": {
+            "maxBytesPerSkill": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 67108864,
+              "description": "OFFERING_SKILL_MAX_BYTES: per-skill byte bound (default 5242880)."
+            },
+            "maxFilesPerSkill": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "OFFERING_SKILL_MAX_FILES: per-skill file-count bound (default 200)."
+            },
+            "maxDepthPerSkill": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32,
+              "description": "OFFERING_SKILL_MAX_DEPTH: per-skill path-depth bound (default 8)."
+            },
+            "maxSkills": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "description": "OFFERING_SKILLS_MAX: skills per offering (default 20)."
+            },
+            "maxBytesTotal": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 268435456,
+              "description": "OFFERING_SKILLS_MAX_BYTES: total bytes across an offering's skills (default 26214400)."
+            }
+          }
+        },
         "maxDocumentBytes": {
           "type": "integer",
           "minimum": 1024,
