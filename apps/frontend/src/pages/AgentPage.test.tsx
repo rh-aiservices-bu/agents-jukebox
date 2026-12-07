@@ -1244,6 +1244,34 @@ describe('AgentPage — idle stop (#374)', () => {
 // #380 — the card menu's Share/Configure deep links and the shared-caller
 // clamp.
 describe('AgentPage tab deep links (#380)', () => {
+  // #380 round-2 acceptance — a running agent whose list row records Chat as
+  // its primary interface, on a harness that declares both interfaces. The
+  // running status is what would mount the Terminal panel (and request a
+  // ticket) if the page selected it before the data settled.
+  function stubRunningChatPrimary(): void {
+    const running = { ...AGENT_OWNED, status: 'running' as const };
+    const summary = { ...toSummary(running), primaryInterface: 'chat' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [summary], total: 1, truncated: false },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: running },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: 'ompbox',
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+  }
+
   it('?tab=sharing opens the Sharing tab for an owner', async () => {
     stubApi(
       authenticatedApi(undefined, {
@@ -1446,6 +1474,102 @@ describe('AgentPage tab deep links (#380)', () => {
     await vi.waitFor(() =>
       expect(screen.getByTestId('location').textContent).toBe(`/agents/${AGENT_OWNED.id}`),
     );
+  });
+
+  // #380 round-2 acceptance — a running Chat-primary agent must never mount
+  // the Terminal panel (its ticket and second harness process) on the way to
+  // the Chat default.
+  it('a bare entry on a running Chat-primary agent never mounts Terminal (#380 r2)', async () => {
+    stubRunningChatPrimary();
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('tab', { name: 'Chat', selected: true })).toBeInTheDocument();
+    expect(terminalProps).toHaveLength(0);
+    expect(screen.queryByTestId('mock-terminal')).not.toBeInTheDocument();
+  });
+
+  // #380 round-2 acceptance — a search-only navigation on the mounted page
+  // (same id) must honour a new explicit tab; the seeding effect alone ran
+  // only on id/reload.
+  it('a same-route navigation to ?tab=terminal selects Terminal (#380 r2)', async () => {
+    stubRunningChatPrimary();
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate(`/agents/${AGENT_OWNED.id}?tab=terminal`)}>
+            go-terminal
+          </button>
+          <App />
+        </>
+      );
+    }
+    renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('tab', { name: 'Chat', selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'go-terminal' }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+    expect(await screen.findByTestId('mock-terminal')).toBeInTheDocument();
+  });
+
+  // #380 round-2 acceptance — a user click is respected for the same request,
+  // but a NEW explicit valid tab (a later navigation) wins and resets it.
+  it('a new explicit tab wins over a user click (#380 r2)', async () => {
+    stubRunningChatPrimary();
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate(`/agents/${AGENT_OWNED.id}?tab=sharing`)}>
+            go-sharing
+          </button>
+          <App />
+        </>
+      );
+    }
+    renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('tab', { name: 'Chat', selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Terminal' }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'go-sharing' }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Sharing' })).toHaveAttribute('aria-selected', 'true'),
+    );
+  });
+
+  // #380 round-2 acceptance — a new but invalid tab is ignored: the recorded
+  // primary (Chat here) stays selected.
+  it('an invalid tab on a same-route navigation is ignored (#380 r2)', async () => {
+    stubRunningChatPrimary();
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate(`/agents/${AGENT_OWNED.id}?tab=bogus`)}>
+            go-bogus
+          </button>
+          <App />
+        </>
+      );
+    }
+    renderWithProviders(<Harness />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('tab', { name: 'Chat', selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'go-bogus' }));
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(
+        `/agents/${AGENT_OWNED.id}?tab=bogus`,
+      ),
+    );
+    expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute('aria-selected', 'false');
   });
 });
 

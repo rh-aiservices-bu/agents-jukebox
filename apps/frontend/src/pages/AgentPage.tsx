@@ -201,18 +201,27 @@ export function AgentPage() {
   const requestedTab = parseAgentTab(searchParams.get(AGENT_TAB_QUERY_PARAM));
   const requestedTabRef = useRef(requestedTab);
   requestedTabRef.current = requestedTab;
-  const [activeTab, setActiveTab] = useState<AgentTab>('terminal');
+  // #380 acceptance — `null` = no tab chosen yet. Neither panel renders until
+  // the data that decides the choice has settled (derived at render below):
+  // PF 6 mounts the first active tab, so seeding Terminal for a render and
+  // flipping to Chat would request a terminal ticket and bootstrap a second
+  // harness process the user never asked for.
+  const [activeTab, setActiveTab] = useState<AgentTab | null>(null);
   // #361 — Chat tab visibility and default: only a positive catalog
   // declaration shows it (the spec: an agent without chat behaves exactly as
   // before; the enabled list omits disabled rows, and unknown is not a
-  // declaration). `tabTouched` stops the default from overriding a tab the
-  // user picked.
+  // declaration). `tabTouched` holds a tab the user picked against the
+  // default; an explicit `?tab=` still outranks it.
   const [chatKnown, setChatKnown] = useState(false);
   // The catalog answer gates the tab bar: rendering Terminal first and
   // flipping would let a chat-capable agent be attached before capability is
   // known (acceptance gate 1).
   const [chatResolved, setChatResolved] = useState(false);
   const [tabTouched, setTabTouched] = useState(false);
+  // #380 acceptance — the recorded primary arrives with the list; a hung list
+  // must not spinner-lock the tab area, so a bounded wait falls back to the
+  // catalog answer (same 4 s bound as the catalog fetch).
+  const [primaryWaitExpired, setPrimaryWaitExpired] = useState(false);
   const chatVisible = chatKnown;
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
@@ -239,6 +248,17 @@ export function AgentPage() {
   // row, the primary is unknown (a catalog-only Chat default must wait).
   const storePrimary = storeSummary?.primaryInterface;
   const storePrimaryKnown = storeSummary !== undefined || !storeLoading;
+  const primarySettled = storePrimaryKnown || primaryWaitExpired;
+  // #380 acceptance — a hung list falls back to the catalog answer after a
+  // bounded wait instead of holding the tab area on a spinner forever.
+  useEffect(() => {
+    if (storePrimaryKnown) {
+      setPrimaryWaitExpired(false);
+      return;
+    }
+    const timer = setTimeout(() => setPrimaryWaitExpired(true), 4_000);
+    return () => clearTimeout(timer);
+  }, [storePrimaryKnown]);
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
   const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
@@ -291,56 +311,35 @@ export function AgentPage() {
     };
   }, [harnessKey]);
 
-  // The default tab (#361, 24.3 / #380): the agent's primary interface — the
-  // list's server field when present, else the catalog declaration (Chat when
-  // declared, Terminal otherwise). Runs only until the user picked a tab (a
-  // valid `?tab=` deep link or a click), and steps off a Chat tab this
-  // harness does not offer (e.g. `?tab=chat` on a terminal-only agent).
-  useEffect(() => {
-    if (!chatResolved) {
-      return;
-    }
-    if (activeTab === 'chat' && !chatVisible) {
-      setActiveTab('terminal');
-      if (requestedTab === 'chat') {
-        const next = new URLSearchParams(searchParams);
-        next.delete(AGENT_TAB_QUERY_PARAM);
-        setSearchParams(next, { replace: true });
-      }
-      return;
-    }
-    if (tabTouched) {
-      return;
-    }
-    const wanted = defaultAgentTab(storePrimary, chatVisible, storePrimaryKnown);
-    if (activeTab !== wanted) {
-      setActiveTab(wanted);
-    }
-  }, [
-    chatResolved,
-    chatVisible,
-    storePrimary,
-    storePrimaryKnown,
-    tabTouched,
-    activeTab,
-    requestedTab,
-    searchParams,
-    setSearchParams,
-  ]);
-
-  // #380 — a hand-crafted `?tab=sharing` for a caller who cannot manage the
-  // agent falls back to Terminal (the tab does not exist for them).
+  // #380 acceptance — a `?tab=` naming a tab this agent does not offer is
+  // dropped once the fact that decides availability is known (a still-loading
+  // catalog must not drop `?tab=chat` before it answers). The derived
+  // selection below then falls through to the next source.
   const canManageNow =
     view.kind === 'ready' ? view.agent.role === 'owner' || view.agent.role === 'admin' : undefined;
   useEffect(() => {
-    if (canManageNow !== false || activeTab !== 'sharing') {
+    if (requestedTab === undefined) {
       return;
     }
-    setActiveTab('terminal');
+    const unavailable =
+      (requestedTab === 'chat' && chatResolved && !chatVisible) ||
+      (requestedTab === 'sharing' && canManageNow === false) ||
+      (requestedTab === 'policy' && !isAdmin);
+    if (!unavailable) {
+      return;
+    }
     const next = new URLSearchParams(searchParams);
     next.delete(AGENT_TAB_QUERY_PARAM);
     setSearchParams(next, { replace: true });
-  }, [canManageNow, activeTab, searchParams, setSearchParams]);
+  }, [
+    requestedTab,
+    chatResolved,
+    chatVisible,
+    canManageNow,
+    isAdmin,
+    searchParams,
+    setSearchParams,
+  ]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
@@ -351,8 +350,9 @@ export function AgentPage() {
     // left open for one agent cannot leak into the next (quality review
     // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
     // turns out to be `shared`, which has no Sharing tab. #380 — a `?tab=`
-    // deep link seeds the tab and counts as a deliberate choice.
-    setActiveTab(requestedTabRef.current ?? 'terminal');
+    // deep link seeds the tab and counts as a deliberate choice; without one
+    // the selection stays open (`null`) until the choosing data has settled.
+    setActiveTab(requestedTabRef.current ?? null);
     setTabTouched(requestedTabRef.current !== undefined);
     setIsEditOpen(false);
     setIsDeleteOpen(false);
@@ -525,6 +525,41 @@ export function AgentPage() {
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
+  // #380 acceptance — the one selection, derived here instead of applied by a
+  // later effect: PF 6 mounts and retains the first active tab, so any commit
+  // with Terminal selected before the choice settles would request a terminal
+  // ticket (and bootstrap a second harness process) for a Chat-primary agent.
+  // The choosing data must be in: the catalog declaration (`chatResolved`)
+  // and the list's recorded primary (`primarySettled`). Order: an explicit,
+  // available `?tab=` always wins (so a same-route navigation to a new value
+  // selects it even after a click); then a user click for the same request;
+  // then the recorded primary, catalog Chat, Terminal. `null` = keep the tab
+  // area on its spinner.
+  const tabAvailable = (tab: AgentTab): boolean => {
+    switch (tab) {
+      case 'chat':
+        return chatVisible;
+      case 'sharing':
+        return canManage;
+      case 'policy':
+        return isAdmin;
+      default:
+        return true;
+    }
+  };
+  const chooseTab = (): AgentTab | null => {
+    if (!primarySettled || !chatResolved) {
+      return null;
+    }
+    if (requestedTab !== undefined && tabAvailable(requestedTab)) {
+      return requestedTab;
+    }
+    if (tabTouched && activeTab !== null && tabAvailable(activeTab)) {
+      return activeTab;
+    }
+    return defaultAgentTab(storePrimary, chatVisible, primarySettled);
+  };
+  const displayTab = chooseTab();
   // #374 — the idle-stop projection follows the polled list when it carries
   // the fields (the detail is the fallback). An explicit null from the list
   // is authoritative: no stale "Sleeping" or warning from a lagging detail.
@@ -656,9 +691,13 @@ export function AgentPage() {
         )}
       </PageSection>
       <PageSection isFilled>
-        {chatResolved ? (
+        {displayTab === null ? (
+          <Bullseye>
+            <Spinner aria-label="Loading agent capabilities" />
+          </Bullseye>
+        ) : (
           <Tabs
-            activeKey={activeTab}
+            activeKey={displayTab}
             onSelect={(_e, k) => {
               const next = k as AgentTab;
               setTabTouched(true);
@@ -696,7 +735,7 @@ export function AgentPage() {
                   hidden Chat would hold a stream slot; unmounting closes
                   its EventSource. A metadata-only administrator never wakes.
                 */}
-                {activeTab === 'chat' && (
+                {displayTab === 'chat' && (
                   <Chat
                     agentId={agent.id}
                     agentStatus={status}
@@ -806,10 +845,6 @@ export function AgentPage() {
               </Tab>
             )}
           </Tabs>
-        ) : (
-          <Bullseye>
-            <Spinner aria-label="Loading agent capabilities" />
-          </Bullseye>
         )}
       </PageSection>
       {isEditOpen && (
