@@ -400,6 +400,7 @@ async function createFixture(opts?: {
     ...(opts?.memoryRemoteConfig === undefined
       ? {}
       : { memoryRemoteConfig: opts.memoryRemoteConfig }),
+    ...(opts?.memoryRemote === undefined ? {} : { memoryRemoteConfig: opts.memoryRemote }),
     ...(opts?.memoryCredential === undefined ? {} : { memoryCredential: opts.memoryCredential }),
   };
 
@@ -2673,7 +2674,15 @@ describe('#381 — the memory credential reply is scoped to the configured remot
         }),
       );
       // The hello's remote projection settles before the request is sent.
-      await frames.until((frame) => frame.type === 'memory_remote_set');
+      // #381 r3 — a channel with no configured (URL-bearing) remote sends no
+      // `memory_remote_set` frame at all, so only wait for it when the remote
+      // will produce one; otherwise let the hello settle on a tick.
+      const resolved = await remote();
+      if (resolved !== undefined && resolved.url.length > 0) {
+        await frames.until((frame) => frame.type === 'memory_remote_set');
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
       socket.send(
         JSON.stringify({
           type: 'memory_credential_request',
