@@ -35,6 +35,7 @@ import { ChannelClient, type ChannelHandlers } from './channel/client.js';
 import { FileService } from './files.js';
 import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
 import { createLogger, type Logger } from './log.js';
+import { MemoryRepo } from './memory.js';
 import { SkillInstaller, skillInstalledFrame } from './skills.js';
 
 export class AlreadyRunningError extends Error {
@@ -69,6 +70,9 @@ export interface SessionHostOptions {
    *  (OpenCode for every key but hmbox). The canResume=false fallback is
    *  unreachable with a real fake harness otherwise. */
   adapter?: HarnessAdapter;
+  /** #381 — the home-relative memory directory (SESSION_HOST_MEMORY_DIR).
+   *  Absent = the hmbox default `.hermes`; undefined for every other harness. */
+  memoryDir?: string;
 }
 
 interface SessionState {
@@ -118,6 +122,8 @@ export class SessionHost {
   private readonly skillInstaller: SkillInstaller | undefined;
   /** #379 — the sandbox-side end of the file transfer frames. */
   private readonly files: FileService;
+  /** #381 — the versioned memory repository (hmbox only, when configured). */
+  private readonly memory: MemoryRepo | undefined;
   private readonly backstopMs: number;
   private readonly resendDelayMs: number;
   private readonly sessions = new Map<string, SessionState>();
@@ -182,10 +188,25 @@ export class SessionHost {
         this.emit(this.event(sessionId, 'file', { path, change: 'uploaded', bytes })),
       log: this.log,
     });
+    const memoryDir =
+      options.memoryDir ??
+      (this.adapter.key === 'hmbox' ? join(options.home, '.hermes') : undefined);
+    this.memory =
+      memoryDir === undefined
+        ? undefined
+        : new MemoryRepo({
+            home: options.home,
+            memoryDir,
+            send: (frame) => this.channel.send(frame),
+            log: this.log,
+          });
     this.channel = new ChannelClient({
       url: options.channelUrl,
       agentId: options.agentId,
       log: this.log,
+      ...(this.memory === undefined
+        ? { features: ['files'] as const }
+        : { features: ['files', 'memory'] as const }),
       ...(options.channelToken === undefined ? {} : { token: options.channelToken }),
       handlers: this.channelHandlers(),
     });
@@ -200,6 +221,7 @@ export class SessionHost {
       this.acquireLock();
     }
     this.endAbandonedTurns();
+    void this.memory?.init();
     this.channel.start();
   }
 
@@ -261,6 +283,7 @@ export class SessionHost {
 
   stop(): void {
     this.files.close();
+    this.memory?.close();
     this.adapter.reset();
     this.channel.stop();
     if (this.resendTimer !== undefined) {
@@ -331,7 +354,16 @@ export class SessionHost {
       case 'file_get':
       case 'file_chunk_ack':
       case 'file_list':
+      case 'file_export':
+      case 'file_import_begin':
         this.files.handleFrame(frame);
+        return;
+      case 'save_point_list':
+      case 'save_point_revert':
+      case 'save_point_tag':
+      case 'memory_push':
+      case 'memory_credential_reply':
+        this.memory?.handleFrame(frame);
         return;
       default:
         // hello/event/command_ack and the host → console file frames; ignore
@@ -774,6 +806,8 @@ export class SessionHost {
       // final slice, before the error status; nothing stays buffered into the
       // next turn (#438).
       this.emitMany(this.adapter.endTurn(state.sessionId));
+      // #381 — a turn that wrote memory and then failed still gets its commit.
+      this.memory?.afterTurn(state.sessionId);
       this.emitStatus(state.sessionId, 'error', 'prompt_failed', commandId);
       // #374 fix r3 — a recoverable prompt failure ENDS the turn. Without the
       // terminal event the session's last lifecycle stays `turn_started`,
@@ -794,6 +828,9 @@ export class SessionHost {
         result: normalizePromptResult(result),
       }),
     );
+    // #381 — the commit is chained, never awaited: a slow git must not delay
+    // the prompt result, and the chain serialises turns.
+    this.memory?.afterTurn(state.sessionId);
   }
 
   private runCancel(sessionId: string, commandId: string): void {

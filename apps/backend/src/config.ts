@@ -199,6 +199,8 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
   interfaces: HarnessInterface[];
   sessionCommand: string[];
   sessionResume: boolean;
+  /** #381 — home-relative memory directory; null = no repository. */
+  memoryDir: string | null;
 }
 
 // D8 six-entry catalog (ratified Decision 2026-10-13, sixth key #378),
@@ -220,6 +222,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   ocbox: {
     image:
@@ -229,6 +232,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal', 'chat'],
     sessionCommand: ['opencode', 'acp'],
     sessionResume: true,
+    memoryDir: null,
   },
   qcbox: {
     image:
@@ -238,6 +242,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   cxbox: {
     image:
@@ -247,6 +252,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   ompbox: {
     image:
@@ -256,6 +262,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   hmbox: {
     // #378: the CI build of this branch (harness-images run 47823030671,
@@ -267,6 +274,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal', 'chat'],
     sessionCommand: ['/usr/local/bin/hmbox-session'],
     sessionResume: true,
+    memoryDir: '.hermes',
   },
 };
 

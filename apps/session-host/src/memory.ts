@@ -1,0 +1,689 @@
+// Sandbox-side memory repository (#381, M27 item 27.4). `$HERMES_HOME`
+// (`/sandbox/home/.hermes`) is one git repository; the console lists its
+// commits ("save points"), reverts to one without rewriting history, tags one
+// and optionally pushes it to a plain git remote.
+//
+// Rules implemented here:
+// - one promise chain serialises every git command (the FileService pattern);
+// - fixed committer identity via `-c user.name/-c user.email`, never `git
+//   config`; the message is `turn <sessionId> <n>` and NEVER carries content;
+// - managed offering skills live INSIDE `$HERMES_HOME/skills` (#368): a turn
+//   commit stages only real, marker-less directories there, so a pinned skill
+//   revision is not versioned with the agent's own memory; `skills/.jukebox/`
+//   is ignored by the image's .gitignore;
+// - a push credential is passed to the git child only through the per-child
+//   environment (`GIT_CONFIG_COUNT` / `http.extraHeader`); it is never in argv,
+//   never logged, never persisted (invariant 3);
+// - invariant 9: no file content, no stderr text (which can embed the URL) and
+//   no path beyond the fixed memory dir ever reaches a log line.
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+
+import {
+  type MemoryPushErrorCode,
+  parseSavePointSubject,
+  type SavePoint,
+  type SavePointErrorCode,
+  type SessionFrame,
+  savePointSubject,
+} from '@agents-jukebox/shared';
+
+import type { Logger } from './log.js';
+
+/** The console's metadata wait; a push gets its own, longer bound. */
+export const MEMORY_OP_TIMEOUT_MS = 15_000;
+export const MEMORY_PUSH_TIMEOUT_MS = 120_000;
+/** One git command's stdout/stderr bound; a git log of 500 commits is small. */
+const GIT_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
+
+export const MEMORY_GITIGNORE = [
+  'state.db*',
+  'logs/',
+  'cache/',
+  'sessions/',
+  'auth.lock',
+  '.update_check',
+  'context_length_cache.yaml',
+  '*.lock',
+  'pairing/',
+  'image_cache/',
+  'audio_cache/',
+  'hooks/',
+  'skills/.jukebox/',
+  '',
+].join('\n');
+
+const SKILL_MARKER = '.jukebox-skill.json';
+const COMMIT_NAME = 'Jukebox';
+const COMMIT_EMAIL = 'jukebox@localhost';
+
+export interface SpawnResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export type SpawnFn = (
+  command: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+) => Promise<SpawnResult>;
+
+function defaultSpawn(
+  command: string,
+  args: string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+): Promise<SpawnResult> {
+  return new Promise((resolvePromise) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const done = (result: SpawnResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      done({ code: null, stdout, stderr });
+    }, options.timeoutMs);
+    timer.unref?.();
+    child.stdout?.on('data', (data: Buffer) => {
+      if (stdout.length + data.length <= GIT_OUTPUT_MAX_BYTES) stdout += data.toString('utf8');
+    });
+    child.stderr?.on('data', (data: Buffer) => {
+      if (stderr.length + data.length <= GIT_OUTPUT_MAX_BYTES) stderr += data.toString('utf8');
+    });
+    child.on('error', () => done({ code: null, stdout, stderr }));
+    child.on('close', (code) => done({ code, stdout, stderr }));
+  });
+}
+
+function isUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(root + sep);
+}
+
+/** The git child's environment: no system config, no terminal prompt, no
+ *  askpass, C locale, and (push only) the credential as an extra header. */
+function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    HOME: process.env.HOME ?? '/tmp',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_ASKPASS: '/bin/false',
+    LC_ALL: 'C',
+    GIT_HTTP_LOW_SPEED_LIMIT: '1000',
+    GIT_HTTP_LOW_SPEED_TIME: '30',
+    ...extra,
+  };
+}
+
+export interface MemoryRepoOptions {
+  home: string;
+  /** Home-relative memory directory from the harness catalog (`.hermes`). */
+  memoryDir: string;
+  send: (frame: SessionFrame) => void;
+  log: Logger;
+  spawn?: SpawnFn;
+  now?: () => Date;
+  opTimeoutMs?: number;
+  pushTimeoutMs?: number;
+}
+
+interface Op {
+  kind: 'metadata' | 'push';
+  timer: NodeJS.Timeout;
+}
+
+export class MemoryRepo {
+  private readonly options: MemoryRepoOptions;
+  private readonly spawn: SpawnFn;
+  private readonly opTimeoutMs: number;
+  private readonly pushTimeoutMs: number;
+  private dir: string | undefined;
+  private chain: Promise<void> = Promise.resolve();
+  /** One metadata op plus one push may be in flight; a second of either is
+   *  refused with a fixed code (the console maps it to 409). */
+  private readonly busy = new Set<'metadata' | 'push'>();
+  private readonly pending = new Map<string, Op>();
+  private lastErrorCode: string | null = null;
+
+  constructor(options: MemoryRepoOptions) {
+    this.options = options;
+    this.spawn = options.spawn ?? defaultSpawn;
+    this.opTimeoutMs = options.opTimeoutMs ?? MEMORY_OP_TIMEOUT_MS;
+    this.pushTimeoutMs = options.pushTimeoutMs ?? MEMORY_PUSH_TIMEOUT_MS;
+  }
+
+  /** Resolve and validate the repository once; `git init` + the ignore file
+   *  are idempotent (the image does the same at first start). */
+  async init(): Promise<void> {
+    try {
+      const realHome = realpathSync(this.options.home);
+      const dir = resolve(this.options.home, this.options.memoryDir);
+      if (!isUnder(dir, realHome)) {
+        this.fail('io');
+        return;
+      }
+      mkdirSync(dir, { recursive: true, mode: 0o755 });
+      const realDir = realpathSync(dir);
+      if (!isUnder(realDir, realHome)) {
+        this.fail('io');
+        return;
+      }
+      this.dir = realDir;
+      if (!existsSync(join(realDir, '.gitignore'))) {
+        writeFileSync(join(realDir, '.gitignore'), MEMORY_GITIGNORE, { mode: 0o644 });
+      }
+      if (!existsSync(join(realDir, '.git'))) {
+        const init = await this.git(['init', '-q', '.'], this.opTimeoutMs);
+        if (init.code !== 0) {
+          this.fail('repo_unavailable');
+          return;
+        }
+      }
+      const status = await this.git(['status', '--porcelain'], this.opTimeoutMs);
+      if (status.code !== 0) {
+        this.fail('repo_unavailable');
+        return;
+      }
+      this.lastErrorCode = null;
+      this.options.send({ type: 'memory_status', state: 'ready' });
+    } catch {
+      this.fail('io');
+    }
+  }
+
+  /** Called by the host after a turn ended (prompt result or prompt failure).
+   *  Never awaited by the turn path: a slow git must not delay the console. */
+  afterTurn(sessionId: string): void {
+    if (this.dir === undefined) {
+      return;
+    }
+    this.chain = this.chain.then(() => this.commitTurn(sessionId)).catch(() => this.fail('io'));
+  }
+
+  /** Test seam and shutdown aid: resolves when every queued git operation
+   *  (including a turn commit) has settled. Never awaited by the turn path. */
+  drain(): Promise<void> {
+    return this.chain;
+  }
+
+  /** Route one console → host memory frame. Unknown types are ignored. */
+  handleFrame(frame: SessionFrame): void {
+    switch (frame.type) {
+      case 'save_point_list':
+        this.metadata(frame.requestId, () => this.list(frame.requestId));
+        return;
+      case 'save_point_revert':
+        this.metadata(frame.requestId, () => this.revert(frame.requestId, frame.commit));
+        return;
+      case 'save_point_tag':
+        this.metadata(frame.requestId, () => this.tag(frame.requestId, frame.commit, frame.name));
+        return;
+      case 'memory_push':
+        this.push(frame.requestId, frame.url, frame.credential);
+        return;
+      default:
+        return;
+    }
+  }
+
+  close(): void {
+    for (const op of this.pending.values()) {
+      clearTimeout(op.timer);
+    }
+    this.pending.clear();
+  }
+
+  private metadata(requestId: string, run: () => Promise<void>): void {
+    if (this.dir === undefined) {
+      this.options.send({
+        type: 'save_point_op_result',
+        requestId,
+        ok: false,
+        code: 'repo_unavailable',
+      });
+      return;
+    }
+    if (this.busy.has('metadata')) {
+      this.options.send({ type: 'save_point_op_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    this.busy.add('metadata');
+    const timer = setTimeout(() => {
+      this.pending.delete(requestId);
+      this.busy.delete('metadata');
+    }, this.opTimeoutMs);
+    timer.unref?.();
+    this.pending.set(requestId, { kind: 'metadata', timer });
+    this.chain = this.chain
+      .then(run)
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        this.busy.delete('metadata');
+      });
+  }
+
+  private push(requestId: string, url: string, credential: string | undefined): void {
+    if (this.dir === undefined) {
+      this.options.send({ type: 'memory_push_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    if (this.busy.has('push')) {
+      this.options.send({ type: 'memory_push_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    this.busy.add('push');
+    const timer = setTimeout(() => {
+      this.pending.delete(requestId);
+      this.busy.delete('push');
+    }, this.pushTimeoutMs);
+    timer.unref?.();
+    this.pending.set(requestId, { kind: 'push', timer });
+    this.chain = this.chain
+      .then(() => this.runPush(requestId, url, credential))
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(timer);
+        this.pending.delete(requestId);
+        this.busy.delete('push');
+      });
+  }
+
+  private async commitTurn(sessionId: string): Promise<void> {
+    if (this.dir === undefined) {
+      return;
+    }
+    const status = await this.git(['status', '--porcelain'], this.opTimeoutMs);
+    if (status.code !== 0) {
+      this.fail('io');
+      return;
+    }
+    if (status.stdout.trim() === '') {
+      return;
+    }
+    const paths = this.stageablePaths();
+    if (paths.length > 0) {
+      const add = await this.git(['add', '-A', '--', ...paths], this.opTimeoutMs);
+      if (add.code !== 0) {
+        this.fail('io');
+        return;
+      }
+    }
+    const staged = await this.git(['diff', '--cached', '--quiet'], this.opTimeoutMs);
+    // exit 0 = no staged difference; exit 1 = staged changes; anything else is
+    // a git failure.
+    if (staged.code === 0) {
+      return;
+    }
+    if (staged.code !== 1) {
+      this.fail('io');
+      return;
+    }
+    const count = await this.git(['rev-list', '--count', 'HEAD'], this.opTimeoutMs);
+    const turn = count.code === 0 ? Number(count.stdout.trim()) + 1 : 1;
+    const commit = await this.git(
+      [
+        '-c',
+        `user.name=${COMMIT_NAME}`,
+        '-c',
+        `user.email=${COMMIT_EMAIL}`,
+        'commit',
+        '-q',
+        '-m',
+        savePointSubject(sessionId, Number.isFinite(turn) ? turn : 1),
+      ],
+      this.opTimeoutMs,
+    );
+    if (commit.code !== 0) {
+      this.fail('io');
+      return;
+    }
+    this.lastErrorCode = null;
+  }
+
+  /** The only paths a turn stages: memories, SOUL.md, and real marker-less
+   *  skill directories. A symlink or a `.jukebox-skill.json` directory is a
+   *  managed offering skill and is never versioned. */
+  private stageablePaths(): string[] {
+    const dir = this.dir as string;
+    const paths: string[] = [];
+    for (const name of ['memories', 'SOUL.md']) {
+      if (existsSync(join(dir, name))) {
+        paths.push(name);
+      }
+    }
+    const skills = join(dir, 'skills');
+    try {
+      for (const entry of readdirSync(skills)) {
+        if (entry.startsWith('.')) {
+          continue;
+        }
+        const path = join(skills, entry);
+        try {
+          const stat = lstatSync(path);
+          if (!stat.isDirectory() || stat.isSymbolicLink()) {
+            continue;
+          }
+          if (existsSync(join(path, SKILL_MARKER))) {
+            continue;
+          }
+          paths.push(`skills/${entry}`);
+        } catch {
+          // Vanished between readdir and lstat: nothing to stage.
+        }
+      }
+    } catch {
+      // No skills directory.
+    }
+    return paths;
+  }
+
+  private async list(requestId: string): Promise<void> {
+    const log = await this.git(
+      ['log', '--max-count=500', '--format=%H%x09%ct%x09%s', '--name-only', 'HEAD'],
+      this.opTimeoutMs,
+    );
+    if (log.code !== 0) {
+      this.options.send({
+        type: 'save_point_list_result',
+        requestId,
+        ok: false,
+        code: 'repo_unavailable',
+      });
+      return;
+    }
+    const tags = await this.tagsByCommit();
+    const savePoints: SavePoint[] = [];
+    for (const line of log.stdout.split('\n')) {
+      const header = /^([0-9a-f]{40})\t(\d+)\t(.*)$/.exec(line);
+      if (header !== null) {
+        const id = header[1] as string;
+        const time = new Date(Number(header[2]) * 1000).toISOString();
+        const parsed = parseSavePointSubject(header[3] as string);
+        savePoints.push({
+          id,
+          time,
+          ...parsed,
+          filesChanged: 0,
+          tags: tags.get(id) ?? [],
+        });
+        continue;
+      }
+      const last = savePoints.at(-1);
+      if (last !== undefined && line.trim() !== '') {
+        last.filesChanged += 1;
+      }
+    }
+    this.options.send({
+      type: 'save_point_list_result',
+      requestId,
+      ok: true,
+      savePoints,
+      memory: { ready: this.lastErrorCode === null, lastErrorCode: this.lastErrorCode },
+    });
+  }
+
+  private async tagsByCommit(): Promise<Map<string, string[]>> {
+    const map = new Map<string, string[]>();
+    const refs = await this.git(
+      ['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/tags'],
+      this.opTimeoutMs,
+    );
+    if (refs.code !== 0) {
+      return map;
+    }
+    for (const line of refs.stdout.split('\n')) {
+      const match = /^([0-9a-f]{40}) (\S{1,64})$/.exec(line);
+      if (match === null) continue;
+      const list = map.get(match[1] as string) ?? [];
+      list.push(match[2] as string);
+      map.set(match[1] as string, list);
+    }
+    return map;
+  }
+
+  private async revert(requestId: string, commit: string): Promise<void> {
+    const sha = await this.verifyCommit(commit);
+    if (sha === undefined) {
+      this.options.send({
+        type: 'save_point_op_result',
+        requestId,
+        ok: false,
+        code: 'unknown_commit',
+      });
+      return;
+    }
+    const ancestor = await this.git(['merge-base', '--is-ancestor', sha, 'HEAD'], this.opTimeoutMs);
+    if (ancestor.code !== 0) {
+      this.options.send({
+        type: 'save_point_op_result',
+        requestId,
+        ok: false,
+        code: 'unknown_commit',
+      });
+      return;
+    }
+    const restore = await this.git(
+      ['restore', `--source=${sha}`, '--staged', '--worktree', '--', '.'],
+      this.opTimeoutMs,
+    );
+    if (restore.code !== 0) {
+      this.options.send({ type: 'save_point_op_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    const staged = await this.git(['diff', '--cached', '--quiet'], this.opTimeoutMs);
+    if (staged.code === 0) {
+      // The tree already matched: history is unchanged and the current HEAD is
+      // the answer (no empty commit, never a rewrite).
+      const head = await this.git(['rev-parse', 'HEAD'], this.opTimeoutMs);
+      this.options.send({
+        type: 'save_point_op_result',
+        requestId,
+        ok: true,
+        commit: head.code === 0 ? head.stdout.trim() : sha,
+      });
+      return;
+    }
+    if (staged.code !== 1) {
+      this.options.send({ type: 'save_point_op_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    const short = sha.slice(0, 12);
+    const made = await this.git(
+      [
+        '-c',
+        `user.name=${COMMIT_NAME}`,
+        '-c',
+        `user.email=${COMMIT_EMAIL}`,
+        'commit',
+        '-q',
+        '-m',
+        `revert to ${short}`,
+      ],
+      this.opTimeoutMs,
+    );
+    if (made.code !== 0) {
+      this.options.send({ type: 'save_point_op_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    const head = await this.git(['rev-parse', 'HEAD'], this.opTimeoutMs);
+    const newSha = head.code === 0 ? head.stdout.trim() : short;
+    const savePoint = await this.savePointFor(newSha);
+    this.options.send({
+      type: 'save_point_op_result',
+      requestId,
+      ok: true,
+      commit: newSha,
+      ...(savePoint === undefined ? {} : { savePoint }),
+    });
+  }
+
+  private async tag(requestId: string, commit: string, name: string): Promise<void> {
+    const sha = await this.verifyCommit(commit);
+    if (sha === undefined) {
+      this.options.send({
+        type: 'save_point_op_result',
+        requestId,
+        ok: false,
+        code: 'unknown_commit',
+      });
+      return;
+    }
+    const format = await this.git(['check-ref-format', `refs/tags/${name}`], this.opTimeoutMs);
+    if (format.code !== 0) {
+      this.options.send({
+        type: 'save_point_op_result',
+        requestId,
+        ok: false,
+        code: 'invalid_tag',
+      });
+      return;
+    }
+    const exists = await this.git(['rev-parse', '--verify', `refs/tags/${name}`], this.opTimeoutMs);
+    if (exists.code === 0) {
+      this.options.send({ type: 'save_point_op_result', requestId, ok: false, code: 'tag_exists' });
+      return;
+    }
+    const made = await this.git(['tag', name, sha], this.opTimeoutMs);
+    if (made.code !== 0) {
+      this.options.send({ type: 'save_point_op_result', requestId, ok: false, code: 'io' });
+      return;
+    }
+    this.options.send({
+      type: 'save_point_op_result',
+      requestId,
+      ok: true,
+      commit: sha,
+      tag: name,
+    });
+  }
+
+  private async savePointFor(sha: string): Promise<SavePoint | undefined> {
+    const log = await this.git(['log', '-1', '--format=%H%x09%ct%x09%s', sha], this.opTimeoutMs);
+    const match = log.code === 0 ? /^([0-9a-f]{40})\t(\d+)\t(.*)$/.exec(log.stdout.trim()) : null;
+    if (match === null) {
+      return undefined;
+    }
+    const tags = await this.tagsByCommit();
+    const id = match[1] as string;
+    return {
+      id,
+      time: new Date(Number(match[2]) * 1000).toISOString(),
+      ...parseSavePointSubject(match[3] as string),
+      filesChanged: 0,
+      tags: tags.get(id) ?? [],
+    };
+  }
+
+  private async verifyCommit(commit: string): Promise<string | undefined> {
+    const result = await this.git(
+      ['rev-parse', '--verify', `${commit}^{commit}`],
+      this.opTimeoutMs,
+    );
+    if (result.code !== 0) {
+      return undefined;
+    }
+    const sha = result.stdout.trim();
+    return /^[0-9a-f]{40}$/.test(sha) ? sha : undefined;
+  }
+
+  private async runPush(
+    requestId: string,
+    url: string,
+    credential: string | undefined,
+  ): Promise<void> {
+    if (credential !== undefined && !/^https?:\/\//i.test(url)) {
+      // No header semantics for ssh/scp: a credential is not usable there.
+      this.options.send({
+        type: 'memory_push_result',
+        requestId,
+        ok: false,
+        code: 'credential_unavailable',
+      });
+      return;
+    }
+    const extra: Record<string, string> =
+      credential === undefined
+        ? {}
+        : {
+            GIT_CONFIG_COUNT: '1',
+            GIT_CONFIG_KEY_0: 'http.extraHeader',
+            GIT_CONFIG_VALUE_0: `Authorization: Bearer ${credential}`,
+          };
+    const result = await this.spawnGit(
+      ['push', '--porcelain', url, 'HEAD'],
+      this.pushTimeoutMs,
+      gitEnv(extra),
+    );
+    if (result.code === 0) {
+      this.lastErrorCode = null;
+      this.options.send({ type: 'memory_push_result', requestId, ok: true });
+      return;
+    }
+    const code = classifyPushFailure(result.stderr);
+    this.lastErrorCode = code;
+    // Never log stderr: it can embed the URL with a username and server text.
+    this.options.log({ level: 'warn', code });
+    this.options.send({ type: 'memory_push_result', requestId, ok: false, code });
+  }
+
+  private fail(code: string): void {
+    this.lastErrorCode = code;
+    this.options.log({ level: 'warn', code });
+    this.options.send({ type: 'memory_status', state: 'save_point_failed', code });
+  }
+
+  private git(args: string[], timeoutMs: number): Promise<SpawnResult> {
+    return this.spawnGit(args, timeoutMs, gitEnv());
+  }
+
+  private spawnGit(
+    args: string[],
+    timeoutMs: number,
+    env: NodeJS.ProcessEnv,
+  ): Promise<SpawnResult> {
+    const dir = this.dir;
+    if (dir === undefined) {
+      return Promise.resolve({ code: null, stdout: '', stderr: '' });
+    }
+    return this.spawn('git', ['-C', dir, ...args], { cwd: dir, env, timeoutMs });
+  }
+}
+
+function classifyPushFailure(stderr: string): MemoryPushErrorCode {
+  const text = stderr.toLowerCase();
+  if (
+    /authentication failed|permission denied|401|403|invalid username|invalid credentials/.test(
+      text,
+    )
+  ) {
+    return 'auth';
+  }
+  if (
+    /could not resolve|connection|timed out|network|unable to access|temporary failure/.test(text)
+  ) {
+    return 'network';
+  }
+  if (/rejected|non-fast-forward|fetch first|protected branch/.test(text)) {
+    return 'rejected';
+  }
+  return 'io';
+}
+
+/** The host emits this code into the log only; never content. */
+export type MemoryFailureCode = SavePointErrorCode | MemoryPushErrorCode;

@@ -15,6 +15,21 @@
 // type-only import below is erased and mirrors `term.ts`'s type imports.
 
 import type { AgentStatus } from './agents.js';
+// #381 — values from the memory contract. `memory.ts` imports only a type
+// from the barrel (erased), so this is a one-way runtime edge, no cycle.
+import {
+  MEMORY_PUSH_ERROR_CODES,
+  type MemoryPushErrorCode,
+  parseArchiveDir,
+  parseMemoryRemoteUrl,
+  parseSavePointCommit,
+  parseSavePointTag,
+  SAVE_POINT_ERROR_CODES,
+  SAVE_POINT_LIST_MAX,
+  type SavePoint,
+  type SavePointErrorCode,
+  type SavePointMemoryStatus,
+} from './memory.js';
 
 export const SESSION_EVENT_TYPES = [
   'message',
@@ -66,8 +81,9 @@ export const SESSION_FILE_UPLOADS_DIR = 'uploads';
 export const SESSION_FILE_OUTPUTS_DIR = 'outputs';
 export const SESSION_FILE_DIRS = [SESSION_FILE_UPLOADS_DIR, SESSION_FILE_OUTPUTS_DIR] as const;
 export type SessionFileDir = (typeof SESSION_FILE_DIRS)[number];
-/** #379 — hello capability: the host can carry the file frames below. */
-export const SESSION_HOST_FEATURES = ['files'] as const;
+/** #379 — hello capability: the host can carry the file frames below.
+ *  #381 — `memory` when a memory repository is configured. */
+export const SESSION_HOST_FEATURES = ['files', 'memory'] as const;
 export type SessionHostFeature = (typeof SESSION_HOST_FEATURES)[number];
 
 const UTF8 = new TextEncoder();
@@ -559,6 +575,128 @@ export interface FileListResultFrame {
   code?: FileTransferCode;
 }
 
+// --- #381 — archive export/import over the file channel ---------------------
+// One directory under the home travels as a tar stream. `file_export` opens
+// an outbound archive (`file_export_begin` announces size/entries, then the
+// existing `file_chunk`/`file_chunk_ack`/`file_end` flow carries it);
+// `file_import_begin` opens an inbound one (the existing `file_result` acks
+// the begin, `file_chunk`s carry the body, `file_put_end` finalises it and
+// `file_import_result` reports the committed archive). Every entry is a
+// regular file or a directory; links are refused, so an archive can never
+// place content outside the named directory.
+
+/** Console → host: export the directory `dir` as a tar stream. */
+export interface FileExportFrame {
+  type: 'file_export';
+  transferId: string;
+  dir: string;
+  limits: { maxBytes: number };
+}
+/** Host → console: the export's size and the accepted start. */
+export interface FileExportBeginFrame {
+  type: 'file_export_begin';
+  transferId: string;
+  ok: boolean;
+  bytes?: number;
+  entries?: number;
+  code?: FileTransferCode;
+}
+/** Console → host: import a tar body of `bytes` into `dir`. */
+export interface FileImportBeginFrame {
+  type: 'file_import_begin';
+  transferId: string;
+  dir: string;
+  bytes: number;
+  limits: { maxBytes: number };
+}
+/** Host → console: the import committed (`bytes`/`entries` verified) or the
+ *  terminal failure. Nothing was written on a failure. */
+export interface FileImportResultFrame {
+  type: 'file_import_result';
+  transferId: string;
+  ok: boolean;
+  bytes?: number;
+  entries?: number;
+  code?: FileTransferCode;
+}
+
+// --- #381 — save points and the memory remote -------------------------------
+// The console asks the host; every request carries a UUID `requestId`. None
+// of these frames ever carries file content; the only secret is a push
+// credential, which rides `memory_push`/`memory_credential_reply` and is
+// never logged (invariant 3).
+
+/** A save point as the host reports it (newest first, bounded). */
+export interface SessionSavePointListRequestFrame {
+  type: 'save_point_list';
+  requestId: string;
+}
+export interface SavePointListResultFrame {
+  type: 'save_point_list_result';
+  requestId: string;
+  ok: boolean;
+  savePoints?: SavePoint[];
+  memory?: SavePointMemoryStatus;
+  code?: SavePointErrorCode;
+}
+export interface SessionSavePointRevertFrame {
+  type: 'save_point_revert';
+  requestId: string;
+  commit: string;
+}
+export interface SessionSavePointTagFrame {
+  type: 'save_point_tag';
+  requestId: string;
+  commit: string;
+  name: string;
+}
+/** Revert and tag share one answer; `commit` is the new revert commit or the
+ *  tagged commit. */
+export interface SavePointOpResultFrame {
+  type: 'save_point_op_result';
+  requestId: string;
+  ok: boolean;
+  commit?: string;
+  savePoint?: SavePoint;
+  tag?: string;
+  code?: SavePointErrorCode;
+}
+/** Console → host: push HEAD to `url`. `credential` (when present) is the
+ *  single-use value the console relayed; the host puts it in the child's env
+ *  only. `credentialName` is metadata for the host's log code, never a value. */
+export interface MemoryPushFrame {
+  type: 'memory_push';
+  requestId: string;
+  url: string;
+  credentialName?: string;
+  credential?: string;
+}
+export interface MemoryPushResultFrame {
+  type: 'memory_push_result';
+  requestId: string;
+  ok: boolean;
+  code?: MemoryPushErrorCode;
+}
+/** Unsolicited setup state (never content): `ready` after the first
+ *  successful `git status`, `save_point_failed` with a fixed code. */
+export interface MemoryStatusFrame {
+  type: 'memory_status';
+  state: 'ready' | 'save_point_failed';
+  code?: string;
+}
+/** Host → console: the console resumes a push that found no in-memory value
+ *  by requesting the named credential over the authenticated channel. */
+export interface MemoryCredentialRequestFrame {
+  type: 'memory_credential_request';
+  requestId: string;
+  credentialName: string;
+}
+export interface MemoryCredentialReplyFrame {
+  type: 'memory_credential_reply';
+  requestId: string;
+  credential?: string;
+}
+
 export type SessionFrame =
   | SessionHelloFrame
   | SessionEventFrame
@@ -576,7 +714,21 @@ export type SessionFrame =
   | FileResultFrame
   | FileEndFrame
   | FileListRequestFrame
-  | FileListResultFrame;
+  | FileListResultFrame
+  | FileExportFrame
+  | FileExportBeginFrame
+  | FileImportBeginFrame
+  | FileImportResultFrame
+  | SessionSavePointListRequestFrame
+  | SavePointListResultFrame
+  | SessionSavePointRevertFrame
+  | SessionSavePointTagFrame
+  | SavePointOpResultFrame
+  | MemoryPushFrame
+  | MemoryPushResultFrame
+  | MemoryStatusFrame
+  | MemoryCredentialRequestFrame
+  | MemoryCredentialReplyFrame;
 
 export type SessionCommand =
   | {
@@ -674,6 +826,58 @@ function isFileListEntry(value: unknown): value is FileListEntry {
 
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+// --- #381 — save-point frame validators -------------------------------------
+
+const REQUEST_ID_PATTERN = /^[0-9a-fA-F-]{8,128}$/;
+const CREDENTIAL_MAX_CHARS = 65_536;
+
+function isRequestId(value: unknown): value is string {
+  return typeof value === 'string' && REQUEST_ID_PATTERN.test(value);
+}
+
+function isOptionalCredential(value: unknown): value is string | undefined {
+  return (
+    value === undefined ||
+    (typeof value === 'string' && value.length > 0 && value.length <= CREDENTIAL_MAX_CHARS)
+  );
+}
+
+function isSavePoint(value: unknown): value is SavePoint {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    /^[0-9a-f]{7,40}$/.test(value.id) &&
+    typeof value.time === 'string' &&
+    value.time.length > 0 &&
+    value.time.length <= 40 &&
+    (value.sessionId === null || isNonEmptyString(value.sessionId)) &&
+    (value.turn === null || isPositiveInt(value.turn)) &&
+    isNonNegativeInt(value.filesChanged) &&
+    Array.isArray(value.tags) &&
+    value.tags.length <= 64 &&
+    value.tags.every((tag) => typeof tag === 'string' && tag.length <= 64)
+  );
+}
+
+function isSavePointMemoryStatus(value: unknown): value is SavePointMemoryStatus {
+  return (
+    isRecord(value) &&
+    typeof value.ready === 'boolean' &&
+    (value.lastErrorCode === null ||
+      (typeof value.lastErrorCode === 'string' && value.lastErrorCode.length <= 64))
+  );
+}
+
+function isSavePointErrorCode(value: unknown): value is SavePointErrorCode {
+  return typeof value === 'string' && (SAVE_POINT_ERROR_CODES as readonly string[]).includes(value);
+}
+
+function isMemoryPushErrorCode(value: unknown): value is MemoryPushErrorCode {
+  return (
+    typeof value === 'string' && (MEMORY_PUSH_ERROR_CODES as readonly string[]).includes(value)
+  );
 }
 
 export function isSessionFrame(value: unknown): value is SessionFrame {
@@ -790,6 +994,89 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
         (value.truncated === undefined || typeof value.truncated === 'boolean') &&
         (value.code === undefined || isFileTransferCode(value.code))
       );
+    case 'file_export':
+      return (
+        isTransferId(value.transferId) &&
+        parseArchiveDir(value.dir) !== undefined &&
+        isFileLimits(value.limits)
+      );
+    case 'file_import_begin':
+      return (
+        isTransferId(value.transferId) &&
+        parseArchiveDir(value.dir) !== undefined &&
+        isNonNegativeInt(value.bytes) &&
+        isFileLimits(value.limits) &&
+        value.bytes <= value.limits.maxBytes
+      );
+    case 'file_export_begin':
+    case 'file_import_result':
+      return (
+        isTransferId(value.transferId) &&
+        typeof value.ok === 'boolean' &&
+        (value.bytes === undefined || isNonNegativeInt(value.bytes)) &&
+        (value.entries === undefined || isNonNegativeInt(value.entries)) &&
+        (value.code === undefined || isFileTransferCode(value.code))
+      );
+    case 'save_point_list':
+      return isRequestId(value.requestId);
+    case 'save_point_revert':
+      return isRequestId(value.requestId) && parseSavePointCommit(value.commit) !== undefined;
+    case 'save_point_tag':
+      return (
+        isRequestId(value.requestId) &&
+        parseSavePointCommit(value.commit) !== undefined &&
+        parseSavePointTag(value.name) !== undefined
+      );
+    case 'save_point_list_result':
+      return (
+        isRequestId(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.savePoints === undefined ||
+          (Array.isArray(value.savePoints) &&
+            value.savePoints.length <= SAVE_POINT_LIST_MAX &&
+            value.savePoints.every(isSavePoint))) &&
+        (value.memory === undefined || isSavePointMemoryStatus(value.memory)) &&
+        (value.code === undefined || isSavePointErrorCode(value.code))
+      );
+    case 'save_point_op_result':
+      return (
+        isRequestId(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.commit === undefined ||
+          (typeof value.commit === 'string' && /^[0-9a-f]{7,40}$/.test(value.commit))) &&
+        (value.savePoint === undefined || isSavePoint(value.savePoint)) &&
+        (value.tag === undefined ||
+          (typeof value.tag === 'string' && value.tag.length > 0 && value.tag.length <= 64)) &&
+        (value.code === undefined || isSavePointErrorCode(value.code))
+      );
+    case 'memory_push':
+      return (
+        isRequestId(value.requestId) &&
+        parseMemoryRemoteUrl(value.url) !== undefined &&
+        (value.credentialName === undefined ||
+          (isNonEmptyString(value.credentialName) && value.credentialName.length <= 128)) &&
+        isOptionalCredential(value.credential)
+      );
+    case 'memory_push_result':
+      return (
+        isRequestId(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.code === undefined || isMemoryPushErrorCode(value.code))
+      );
+    case 'memory_status':
+      return (
+        (value.state === 'ready' || value.state === 'save_point_failed') &&
+        (value.code === undefined ||
+          (typeof value.code === 'string' && value.code.length > 0 && value.code.length <= 64))
+      );
+    case 'memory_credential_request':
+      return (
+        isRequestId(value.requestId) &&
+        isNonEmptyString(value.credentialName) &&
+        value.credentialName.length <= 128
+      );
+    case 'memory_credential_reply':
+      return isRequestId(value.requestId) && isOptionalCredential(value.credential);
     default:
       return false;
   }

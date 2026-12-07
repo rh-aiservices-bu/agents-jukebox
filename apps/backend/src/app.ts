@@ -1,4 +1,4 @@
-import type { Agent, AgentSetupResponse, Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentSetupResponse, Harness, MemoryRemote } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -51,7 +51,14 @@ import {
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
+import { getCredentialValue } from './credentials/value-relay.js';
 import { checkDbReady, type UserDirectory } from './db/index.js';
+import {
+  clearMemoryRemote,
+  getMemoryRemote,
+  recordPushOutcome,
+  setMemoryRemote,
+} from './db/stores/memory-remote-store.js';
 import type { GatewayClient } from './gateway/client.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
@@ -65,11 +72,13 @@ import {
   type ChannelRegistry,
   createChannelRegistry,
   createFileTransfers,
+  createMemoryBroker,
   createSessionBus,
   createSessionStreams,
   FILE_LIMITS_DEFAULT,
   type FileLimits,
   type FileTransfers,
+  type MemoryBroker,
   registerSessionChannelRoutes,
   registerSessionRoutes,
   type SessionApiStores,
@@ -261,6 +270,22 @@ export interface CreateAppOptions {
     /** #379 — test seam: a pre-bound broker (the `registry` precedent). A
      *  DB-free app builds its own; production passes neither. */
     files?: FileTransfers;
+    /** #381 — test seam: a pre-bound save-point broker (the `files`
+     *  precedent). Absent = app.ts builds one from the registry. */
+    memory?: MemoryBroker;
+    /** #381 — test seam: the memory remote row store; absent = the DB-backed
+     *  store when a pool exists, otherwise the routes refuse (`no_remote`). */
+    memoryRemote?: {
+      get(agentId: string): Promise<MemoryRemote | undefined>;
+      set(
+        agentId: string,
+        input: { url: string; credentialName: string | null },
+      ): Promise<MemoryRemote>;
+      clear(agentId: string): Promise<void>;
+      record(agentId: string, outcome: { at: Date; errorCode: string | null }): Promise<void>;
+    };
+    /** #381 — test seam: the credential-value relay lookup. */
+    credentialValue?: (agentId: string, name: string) => string | undefined;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -519,6 +544,16 @@ export async function registerRoutes(
           send: (agentId, frame) => channelRegistry.sendAsync(agentId, frame),
           limits: sessionsOptions?.fileLimits ?? FILE_LIMITS_DEFAULT,
         }));
+  // #381 — the save-point broker: routes ask the agent's host over the same
+  // channel; result frames are routed back here by the channel handler below.
+  const memoryBroker: MemoryBroker | undefined =
+    channelRegistry === undefined
+      ? undefined
+      : (sessionsOptions?.memory ??
+        createMemoryBroker({
+          send: (agentId, frame) => channelRegistry.send(agentId, frame),
+          log: (fields, message) => app.log.warn(fields, message),
+        }));
   const sessionStreams: SessionStreams | undefined =
     options?.agents !== undefined && sessionApi !== undefined && sessionBus !== undefined
       ? createSessionStreams({
@@ -629,6 +664,7 @@ export async function registerRoutes(
       log: app.log,
       registry: channelRegistry,
       ...(fileTransfers === undefined ? {} : { files: fileTransfers }),
+      ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
       // #368 — skill delivery is part of provisioning; an app without it
       // keeps today's behavior (and fails closed only when an agent actually
       // declares skills).
@@ -894,6 +930,24 @@ export async function registerRoutes(
         streams: sessionStreams,
         permissions: options.sessions.permissions,
         files: fileTransfers,
+        ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
+        ...(options.sessions.memoryRemote === undefined
+          ? options.db === undefined
+            ? {}
+            : {
+                memoryRemote: {
+                  get: (agentId: string) => getMemoryRemote(options.db as Pool, agentId),
+                  set: (agentId: string, input: { url: string; credentialName: string | null }) =>
+                    setMemoryRemote(options.db as Pool, agentId, input),
+                  clear: (agentId: string) => clearMemoryRemote(options.db as Pool, agentId),
+                  record: (agentId: string, outcome: { at: Date; errorCode: string | null }) =>
+                    recordPushOutcome(options.db as Pool, agentId, outcome),
+                },
+              }
+          : { memoryRemote: options.sessions.memoryRemote }),
+        ...((options.sessions.credentialValue ?? getCredentialValue) === undefined
+          ? {}
+          : { credentialValue: options.sessions.credentialValue ?? getCredentialValue }),
         ...(options.sessions.firstTasks === undefined
           ? {}
           : { firstTasks: options.sessions.firstTasks }),

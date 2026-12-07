@@ -700,6 +700,15 @@ the channel, holds no console memory for the body, and the per-transfer
 window is the flow control), and the panel reads the effective limits back
 from `GET /files/list` rather than hardcoding them.
 
+The archive export/import routes (#381) reuse the same `sessions.filesMaxBytes`
+cap in both directions (the `Content-Length` of an import is checked before
+the body is read; an export above the cap is refused before the first chunk).
+The entry count (10,000) and archive directory depth (8) are code constants
+(`SESSION_ARCHIVE_MAX_ENTRIES`, `SESSION_ARCHIVE_DIR_MAX_DEPTH`) — no chart
+key. Save points require `git` in the image: the hmbox Containerfile installs
+it, and the memory directory is a plain directory on the existing agent
+volume (no new storage class or snapshot resource).
+
 ### Offerings (#365, M25)
 
 The console validates every Record Store offering definition itself, whether

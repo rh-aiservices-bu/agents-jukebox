@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(m27): add save points, the memory remote and memory archives
+  (`#381`, M27) — hmbox's `$HERMES_HOME` is one git repository that the
+  session host commits after each changing turn; the console lists, reverts
+  (history kept), tags and pushes it to a plain git remote, and exports or
+  imports the directory as a validated tar (regular files/directories only,
+  size cap both ways). Six owner-only/read-matrix routes, the
+  `agent_memory_remote` row and four audit events; a push credential is
+  relayed once and never stored.
 - feat(m27): share an agent by exact Keycloak username and show names
   for owners and share principals (`#135`, M27) — an owner/admin
   `GET /api/agents/:id/user-lookup?username=` (exact, case-sensitive,

@@ -1104,6 +1104,73 @@ the console origin (ADR-012's accepted limitation is not widened).
 the digest or the content (invariant 9). No audit line on any refusal and none
 on the two GETs.
 
+### Save points, memory remote and archives (#381)
+
+The hmbox agent's memory directory (`$HERMES_HOME`, `/sandbox/home/.hermes`)
+is one git repository inside the agent volume. The console lists its commits
+("save points"), reverts to one without rewriting history, tags one, exports
+or imports it as a tar and optionally pushes it to a plain git remote. All
+work happens in the session host; the backend only carries frames
+(`sessions/memory.ts`) and one row of remote metadata. No storage snapshot,
+`VolumeSnapshotClass` or ReadWriteMany volume is involved.
+
+| Method and path | Query / body | Access | Success |
+|---|---|---|---|
+| `GET /api/agents/:id/save-points` | — | owner, shared, admin (metadata) | `200 { savePoints: [{ id, time, sessionId, turn, filesChanged, tags }], memory: { ready, lastErrorCode } }` |
+| `POST /api/agents/:id/save-points/:commit/revert` | — | owner only | `200 { commit, savePoint? }` (the new revert commit) |
+| `POST /api/agents/:id/save-points/:commit/tag` | `{ name }` | owner only | `200 { commit, tag }` |
+| `GET /api/agents/:id/memory-remote` | — | owner, shared | `200 MemoryRemote` |
+| `PUT /api/agents/:id/memory-remote` | `{ url, credentialName? }` | owner only | `200 MemoryRemote`; `url: null` clears |
+| `POST /api/agents/:id/memory-remote/push` | — | owner only | `200 { pushed: true }` (a failure returns its mapped code and records `lastErrorCode`) |
+| `GET /api/agents/:id/files/export` | `dir=<home-relative>` | owner, shared | `200 application/x-tar` streamed with `Content-Length`, `no-store`, `nosniff` |
+| `POST /api/agents/:id/files/import` | `dir=<home-relative>`; raw `application/x-tar` body, `Content-Length` required | owner only | `201 { dir, bytes, entries, sha256 }` |
+
+**Access.** `commit` must match `^[0-9a-f]{7,40}$` (`400 invalid_commit`
+before any frame) and a tag must match `SAVE_POINT_TAG_PATTERN` plus the
+host's `git check-ref-format` (`400 invalid_tag`). A non-owner administrator
+may read the save-point list only (it is metadata) and answers `403
+admin_metadata_only` on every write, the remote and archives; a shared
+principal may list and export and answers `403 agent_owner_required` on a
+write. A stranger gets the agent gate's `404 agent_not_found`; an
+unauthenticated call is `401`. `dir` is a safe home-relative directory
+(≤ 8 segments, no `.`/`..`/absolute, no `.jukebox*`, no harness-internal
+names) → `400 invalid_dir`. With no live channel → `409 agent_not_running`;
+a host that did not advertise `memory`/`files` → `409 memory_unsupported` /
+`files_unsupported`. Remote failures map to `409` (`no_remote`,
+`credential_unavailable`, `busy`), `400`/`404` for the save-point codes, and
+`502` for an `io` failure.
+
+**Behaviour.** The host commits after a turn only when `git status` is
+non-empty: the subject is `turn <sessionId> <n>` and it never carries content.
+It stages `memories/`, `SOUL.md` and only real marker-less directories under
+`skills/` (a managed offering skill carries `.jukebox-skill.json` and is not
+versioned). Revert is `git restore` plus one new commit — history is never
+rewritten and an identical tree is a no-op. A push passes the named
+credential only to the git child (`GIT_CONFIG_COUNT` / `http.extraHeader`);
+the value is relayed from the credential-create handler's in-memory relay,
+never stored, logged or audited, and a push after a backend restart answers
+`credential_unavailable` until the owner saves it again (`https`/`http` URLs
+only — an ssh URL with a credential is refused the same way).
+
+**Archives.** One directory under the home travels as a ustar stream over
+the #379 file channel (`file_export` → `file_export_begin` → chunks →
+`file_end`; import mirrors it with `file_import_begin` and
+`file_import_result`). The reader accepts regular files and directories only:
+a symlink, hardlink, device, FIFO, GNU longname or PAX header is `400
+invalid_file_path`; an absolute or `..` name is refused the same way. The total
+tar bytes are capped by `sessions.filesMaxBytes` in both directions and the
+entry count/depth by code constants (10,000 / 8). Import parses into a fresh
+temp directory inside the target, re-walks it for link entries and merges it
+through the verified target descriptor; a refused entry leaves the target
+untouched and writes nothing outside it.
+
+**Audit.** Exactly one line per accepted write: `save_point.revert`
+(`agentId`, a 12-char commit, `outcome`), `save_point.tag` (`agentId`, commit,
+`tag`), `memory.remote.set` (`agentId`, `haveUrl`, `haveCredential`,
+`outcome`), `memory.remote.push` (`agentId`, booleans, `outcome`),
+`file.export` and `file.import` (`agentId`, `bytes`, `entries`). The remote
+URL, a credential name+value pair and any file content never reach a line.
+
 ### `GET /api/agents/:id/approved-rules` (#193)
 
 Who: owner, admin or shared (`loadAgentForUser(req, id, { requireOwner:

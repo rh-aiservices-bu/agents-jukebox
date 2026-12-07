@@ -203,6 +203,12 @@ export {
   uploadedFileNote,
 } from './files.js';
 export {
+  createMemoryBroker,
+  type MemoryBroker,
+  type MemoryBrokerCode,
+  type MemoryResult,
+} from './memory.js';
+export {
   createPermissionDecision,
   createPermissionSweeper,
   INVALID_DECISION,

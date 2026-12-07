@@ -18,11 +18,18 @@ import {
   adminQuotasPath,
   agentApprovedRuleRevokePath,
   agentApprovedRulesPath,
+  agentFilesExportPath,
+  agentFilesImportPath,
   agentKeepRunningPath,
+  agentMemoryRemotePath,
+  agentMemoryRemotePushPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentPolicyOverridePath,
   agentPolicyPath,
+  agentSavePointRevertPath,
+  agentSavePointsPath,
+  agentSavePointTagPath,
   agentSharedProvidersPath,
   agentTermTicketPath,
   agentUserLookupPath,
@@ -35,6 +42,8 @@ import {
   type KeptVolumeListResponse,
   keptVolumePath,
   keptVolumesPath,
+  type MemoryRemote,
+  type MemoryRemoteInput,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
   type ProvisionAgentResponse,
@@ -46,6 +55,8 @@ import {
   type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
   type RevokeApprovedRuleResponse,
+  type SavePoint,
+  type SavePointList,
   SESSION_CHANNEL_UNAVAILABLE_CODE,
   type SharedVolumeSummary,
   type ShareGrantRequest,
@@ -634,4 +645,66 @@ export function putAgentSharedProviders(
     agentSharedProvidersPath(id),
     jsonRequest('PUT', req),
   );
+}
+
+// #381 — save points, the memory remote and archive transfer. The list is
+// readable by the owner and every principal the agent is shared with; every
+// write is owner-only server-side (the UI only hides the control).
+export interface SavePointOperationReply {
+  commit: string;
+  savePoint?: SavePoint;
+}
+
+export function listSavePoints(id: string): Promise<SavePointList> {
+  return apiJson<SavePointList>(agentSavePointsPath(id));
+}
+
+export function revertSavePoint(id: string, commit: string): Promise<SavePointOperationReply> {
+  return apiJson<SavePointOperationReply>(
+    agentSavePointRevertPath(id, commit),
+    jsonRequest('POST', {}),
+  );
+}
+
+export function tagSavePoint(
+  id: string,
+  commit: string,
+  name: string,
+): Promise<SavePointOperationReply & { tag?: string }> {
+  return apiJson<SavePointOperationReply & { tag?: string }>(
+    agentSavePointTagPath(id, commit),
+    jsonRequest('POST', { name }),
+  );
+}
+
+export function getMemoryRemote(id: string): Promise<MemoryRemote> {
+  return apiJson<MemoryRemote>(agentMemoryRemotePath(id));
+}
+
+export function putMemoryRemote(id: string, input: MemoryRemoteInput): Promise<MemoryRemote> {
+  return apiJson<MemoryRemote>(agentMemoryRemotePath(id), jsonRequest('PUT', input));
+}
+
+export function pushMemoryRemote(id: string): Promise<{ pushed: true }> {
+  return apiJson<{ pushed: true }>(agentMemoryRemotePushPath(id), jsonRequest('POST', {}));
+}
+
+export interface ArchiveImportReply {
+  dir: string;
+  bytes: number;
+  entries: number;
+  sha256: string;
+}
+
+export async function downloadArchive(id: string, dir: string): Promise<Blob> {
+  const response = await apiFetch(agentFilesExportPath(id, dir));
+  return response.blob();
+}
+
+export function uploadArchive(id: string, dir: string, body: Blob): Promise<ArchiveImportReply> {
+  return apiJson<ArchiveImportReply>(agentFilesImportPath(id, dir), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
+  });
 }

@@ -136,6 +136,12 @@ export {
   recordKeptVolume,
 } from './kept-volume-store.js';
 export {
+  clearMemoryRemote,
+  getMemoryRemote,
+  recordPushOutcome,
+  setMemoryRemote,
+} from './memory-remote-store.js';
+export {
   consumeOAuthState,
   deleteExpiredOAuthStates,
   saveOAuthState,

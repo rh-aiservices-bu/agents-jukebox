@@ -2408,6 +2408,8 @@ describe('session channel — file frames (#379)', () => {
       },
       startUpload: async () => ({ ok: false, code: 'unavailable' }),
       startDownload: async () => ({ ok: false, code: 'unavailable' }),
+      startExport: async () => ({ ok: false, code: 'unavailable' }),
+      startImport: async () => ({ ok: false, code: 'unavailable' }),
       list: async () => ({ ok: true, value: { entries: [], truncated: false } }),
       handleFrame: () => {
         calls.handled += 1;

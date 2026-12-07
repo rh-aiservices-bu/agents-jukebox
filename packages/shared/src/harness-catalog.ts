@@ -59,6 +59,11 @@ export interface HarnessCatalogEntry {
   sessionCommand: string[];
   // #354 — the host may resume a harness session (`session/load`, S19).
   sessionResume: boolean;
+  // #381 — the memory directory (home-relative), one per harness. `null` = no
+  // versioned memory repository. Only hmbox ships one today (`.hermes`).
+  // Optional in the type so a pre-#381 fixture/consumer that never sets it
+  // keeps compiling; `toHarnessCatalogEntry` always emits it.
+  memoryDir?: string | null;
   // Admin-only provenance (#194): like `profileTemplate`, the admin list
   // carries it and the any-session read omits it; null = never edited in
   // the console (a boot-seeded row, or one re-created by the seed).
@@ -280,6 +285,8 @@ export interface CreateHarnessRequest {
   interfaces?: HarnessInterface[];
   sessionCommand?: string[];
   sessionResume?: boolean;
+  // #381 — home-relative; `null` = no repository.
+  memoryDir?: string | null;
 }
 
 /** Every editable field optional (`key` is immutable and lives in the path);
@@ -300,6 +307,7 @@ export interface UpdateHarnessRequest {
   interfaces?: HarnessInterface[];
   sessionCommand?: string[];
   sessionResume?: boolean;
+  memoryDir?: string | null;
 }
 
 export type ProfileTemplateParseResult =

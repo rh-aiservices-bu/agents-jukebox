@@ -54,7 +54,9 @@ export const FILE_LIMITS_DEFAULT: FileLimits = {
 };
 
 export type FileFailureCode = FileTransferCode | 'unavailable' | 'timeout';
-export type FileHostResult = { ok: true; bytes: number } | { ok: false; code: FileFailureCode };
+export type FileHostResult =
+  | { ok: true; bytes: number; entries?: number }
+  | { ok: false; code: FileFailureCode };
 
 export interface UploadHandle {
   /** One <= `SESSION_FILE_CHUNK_BYTES` slice; awaits the socket flush. */
@@ -85,6 +87,16 @@ export interface FileTransfers {
     input: { path: string; bytes: number; sessionId: string },
   ): Promise<StartResult<UploadHandle>>;
   startDownload(agentId: string, path: string): Promise<StartResult<DownloadHandle>>;
+  /** #381 — export one directory under the home as a tar stream. */
+  startExport(agentId: string, dir: string): Promise<StartResult<DownloadHandle>>;
+  /** #381 — import a tar body into one directory under the home. The chunks
+   *  are written exactly like an upload; `finish` carries the SHA-256 and the
+   *  host reports the committed entry count on success. */
+  startImport(
+    agentId: string,
+    dir: string,
+    input: { bytes: number },
+  ): Promise<StartResult<UploadHandle>>;
   list(agentId: string, dir: SessionFileDir): Promise<StartResult<FileListPage>>;
   /** Channel dispatch: true when the frame belonged to an active transfer. */
   handleFrame(agentId: string, frame: SessionFrame): boolean;
@@ -100,14 +112,14 @@ type PendingStep = {
 };
 
 interface UploadTransfer {
-  kind: 'upload';
+  kind: 'upload' | 'import';
   transferId: string;
   chunkIndex: number;
   pending: PendingStep | undefined;
 }
 
 interface DownloadTransfer {
-  kind: 'download';
+  kind: 'download' | 'export';
   transferId: string;
   bytes: number;
   nextIndex: number;
@@ -327,6 +339,61 @@ export function createFileTransfers(deps: {
     };
   }
 
+  async function startOutbound(
+    agentId: string,
+    spec: {
+      kind: 'download' | 'export';
+      frame: (transferId: string) => SessionFrame;
+    },
+  ): Promise<StartResult<DownloadHandle>> {
+    if (!supported.has(agentId)) {
+      return { ok: false, code: 'unavailable' };
+    }
+    if (transfers.has(agentId)) {
+      return { ok: false, code: 'busy' };
+    }
+    const transfer: DownloadTransfer = {
+      kind: spec.kind,
+      transferId: randomUUID(),
+      bytes: 0,
+      nextIndex: 0,
+      acked: 0,
+      queue: [],
+      wake: [],
+      ended: false,
+      failure: undefined,
+      pending: undefined,
+      timer: undefined,
+    };
+    transfers.set(agentId, transfer);
+    const sent = await deps.send(agentId, spec.frame(transfer.transferId));
+    if (!sent) {
+      transfers.delete(agentId);
+      return { ok: false, code: 'io' };
+    }
+    const result = await waitStep(agentId, transfer);
+    if (!result.ok) {
+      if (transfers.get(agentId) === transfer) {
+        transfers.delete(agentId);
+      }
+      return { ok: false, code: result.code };
+    }
+    transfer.bytes = result.bytes;
+    touchDownload(agentId, transfer);
+    return {
+      ok: true,
+      value: {
+        bytes: transfer.bytes,
+        chunks: {
+          [Symbol.asyncIterator]: () => ({
+            next: () => take(agentId, transfer),
+          }),
+        },
+        close: () => closeDownload(agentId, transfer),
+      },
+    };
+  }
+
   return {
     limits: deps.limits,
     supports(agentId) {
@@ -375,30 +442,46 @@ export function createFileTransfers(deps: {
       return { ok: true, value: uploadHandle(agentId, transfer) };
     },
     async startDownload(agentId, path) {
+      return startOutbound(agentId, {
+        kind: 'download',
+        frame: (transferId) => ({
+          type: 'file_get',
+          transferId,
+          path,
+          limits: { maxBytes: deps.limits.maxBytes },
+        }),
+      });
+    },
+    async startExport(agentId, dir) {
+      return startOutbound(agentId, {
+        kind: 'export',
+        frame: (transferId) => ({
+          type: 'file_export',
+          transferId,
+          dir,
+          limits: { maxBytes: deps.limits.maxBytes },
+        }),
+      });
+    },
+    async startImport(agentId, dir, input) {
       if (!supported.has(agentId)) {
         return { ok: false, code: 'unavailable' };
       }
       if (transfers.has(agentId)) {
         return { ok: false, code: 'busy' };
       }
-      const transfer: DownloadTransfer = {
-        kind: 'download',
+      const transfer: UploadTransfer = {
+        kind: 'import',
         transferId: randomUUID(),
-        bytes: 0,
-        nextIndex: 0,
-        acked: 0,
-        queue: [],
-        wake: [],
-        ended: false,
-        failure: undefined,
+        chunkIndex: 0,
         pending: undefined,
-        timer: undefined,
       };
       transfers.set(agentId, transfer);
       const sent = await deps.send(agentId, {
-        type: 'file_get',
+        type: 'file_import_begin',
         transferId: transfer.transferId,
-        path,
+        dir,
+        bytes: input.bytes,
         limits: { maxBytes: deps.limits.maxBytes },
       });
       if (!sent) {
@@ -412,20 +495,7 @@ export function createFileTransfers(deps: {
         }
         return { ok: false, code: result.code };
       }
-      transfer.bytes = result.bytes;
-      touchDownload(agentId, transfer);
-      return {
-        ok: true,
-        value: {
-          bytes: transfer.bytes,
-          chunks: {
-            [Symbol.asyncIterator]: () => ({
-              next: () => take(agentId, transfer),
-            }),
-          },
-          close: () => closeDownload(agentId, transfer),
-        },
-      };
+      return { ok: true, value: uploadHandle(agentId, transfer) };
     },
     async list(agentId, dir) {
       if (!supported.has(agentId)) {
@@ -477,15 +547,40 @@ export function createFileTransfers(deps: {
       if (transfer === undefined) {
         return false;
       }
-      if (frame.type === 'file_result') {
+      if (
+        frame.type === 'file_result' ||
+        frame.type === 'file_export_begin' ||
+        frame.type === 'file_import_result'
+      ) {
         if (frame.transferId !== transfer.transferId) {
           return true;
         }
+        const matchesKind =
+          (frame.type === 'file_result' &&
+            (transfer.kind === 'download' ||
+              transfer.kind === 'upload' ||
+              transfer.kind === 'import')) ||
+          (frame.type === 'file_export_begin' && transfer.kind === 'export') ||
+          (frame.type === 'file_import_result' && transfer.kind === 'import');
+        if (!matchesKind) {
+          return true;
+        }
         if (transfer.pending === undefined) {
+          // A failure after the begin (e.g. archive parsing mid-stream) is
+          // terminal; an unsolicited ok is ignored.
+          if (!frame.ok) {
+            failTransfer(agentId, transfer, frame.code ?? 'io');
+          }
           return true;
         }
         if (frame.ok) {
-          settleStep(transfer, { ok: true, bytes: frame.bytes ?? 0 });
+          settleStep(transfer, {
+            ok: true,
+            bytes: frame.bytes ?? 0,
+            ...(frame.type === 'file_import_result' && frame.entries !== undefined
+              ? { entries: frame.entries }
+              : {}),
+          });
         } else {
           settleStep(transfer, { ok: false, code: frame.code ?? 'io' });
         }
@@ -496,7 +591,10 @@ export function createFileTransfers(deps: {
         // console→host frame echoed back): consume, never act.
         return true;
       }
-      if (transfer.kind !== 'download' || frame.transferId !== transfer.transferId) {
+      if (
+        (transfer.kind !== 'download' && transfer.kind !== 'export') ||
+        frame.transferId !== transfer.transferId
+      ) {
         return true;
       }
       if (frame.type === 'file_chunk') {

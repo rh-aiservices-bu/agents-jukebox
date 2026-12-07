@@ -73,6 +73,15 @@ export const AUDIT_EVENTS = {
   // #379 — one line per committed upload: agentId, sessionId, bytes and the
   // declared count only (never the path, the name or the digest).
   fileUpload: 'file.upload',
+  // #381 — archive export/import: sizes and counts only, never a path.
+  fileExport: 'file.export',
+  fileImport: 'file.import',
+  // #381 — save points and the optional memory remote. Ids, a short commit,
+  // a tag name and booleans only; never the URL or a credential value.
+  savePointRevert: 'save_point.revert',
+  savePointTag: 'save_point.tag',
+  memoryRemoteSet: 'memory.remote.set',
+  memoryRemotePush: 'memory.remote.push',
 } as const;
 
 export type AuditEvent = (typeof AUDIT_EVENTS)[keyof typeof AUDIT_EVENTS];

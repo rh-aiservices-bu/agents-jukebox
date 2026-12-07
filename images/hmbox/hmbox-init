@@ -16,6 +16,31 @@ set -euo pipefail
 : "${HOME:?HOME is required}"
 HERMES_HOME="$HOME/.hermes"
 export HERMES_HOME
+# #381 — the memory directory is one git repository. Create it idempotently:
+# the ignore file is written only when absent (an owner edit survives), and
+# `git init` runs only when there is no repository yet. The identity is passed
+# per commit by the session host, never written to git config.
+mkdir -p "$HERMES_HOME/memories"
+if [ ! -f "$HERMES_HOME/.gitignore" ]; then
+  cat >"$HERMES_HOME/.gitignore" <<'IGNORE'
+state.db*
+logs/
+cache/
+sessions/
+auth.lock
+.update_check
+context_length_cache.yaml
+*.lock
+pairing/
+image_cache/
+audio_cache/
+hooks/
+skills/.jukebox/
+IGNORE
+fi
+if [ ! -d "$HERMES_HOME/.git" ]; then
+  git init -q "$HERMES_HOME"
+fi
 if [ ! -f "$HERMES_HOME/config.yaml" ] &&
   [ -n "${OPENAI_BASE_URL:-}" ] &&
   [ -n "${OPENAI_MODEL:-}" ] &&

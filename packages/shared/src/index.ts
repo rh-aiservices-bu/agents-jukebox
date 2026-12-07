@@ -77,6 +77,10 @@ export * from './harness-catalog.js';
 // (#334, #394, M21). See harness-credentials.ts for the committed-profile
 // provenance and the consistency guard.
 export * from './harness-credentials.js';
+// Save points and the memory remote (#381, M27): the tag/commit patterns, the
+// URL and directory validators, the wire types and the API path builders.
+// See memory.ts for the no-secret-in-the-URL rule.
+export * from './memory.js';
 export * from './network-baselines.js';
 // Composed network-policy shapes (#86, 9.3): the console-side semantic
 // rule/host/policy types the composer and the effective-policy route emit.

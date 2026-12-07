@@ -53,6 +53,7 @@ import {
 } from './taken-env-vars.js';
 import { type TeardownStep, teardownCredentialProvider } from './teardown.js';
 import { parseCreateCredentialBody } from './validation.js';
+import { forgetCredentialValue, rememberCredentialValue } from './value-relay.js';
 
 export interface CredentialGateway {
   importPlatformProfiles: GatewayClient['importPlatformProfiles'];
@@ -456,6 +457,8 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
           // braces — the value is registered for the whole handler and
           // unregistered in `finally` whatever the outcome.
           const release = registerSecret(fields.value);
+          // #381 — a push can relay this value for its TTL; in memory only.
+          rememberCredentialValue(req.params.id, fields.name, fields.value);
           try {
             let row: AgentCredential;
             try {
@@ -634,6 +637,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
             return reply.code(502).send(CREDENTIAL_DELETE_FAILED);
           }
           const deleted = await store.delete(req.params.id, existing.id);
+          forgetCredentialValue(req.params.id, existing.name);
           if (!deleted) {
             // Vanished after this handler's read (a concurrent DELETE in the
             // cross-pod rollout window, #179): the gateway state is gone

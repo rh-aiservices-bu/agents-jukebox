@@ -11,6 +11,7 @@ import {
   SESSION_PROTOCOL_VERSION,
   type SessionFrame,
   type SessionHelloFrame,
+  type SessionHostFeature,
 } from '@agents-jukebox/shared';
 import WebSocket from 'ws';
 
@@ -31,6 +32,8 @@ export interface ChannelOptions {
   token?: string;
   log: Logger;
   handlers: ChannelHandlers;
+  /** #381 — advertised capabilities; default is the full compile-time set. */
+  features?: readonly SessionHostFeature[];
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   backoffBaseMs?: number;
@@ -127,7 +130,7 @@ export class ChannelClient {
         type: 'hello',
         protocol: SESSION_PROTOCOL_VERSION,
         agentId: this.options.agentId,
-        features: [...SESSION_HOST_FEATURES],
+        features: [...(this.options.features ?? SESSION_HOST_FEATURES)],
       };
       socket.send(JSON.stringify(hello));
       this.startHeartbeat(socket);

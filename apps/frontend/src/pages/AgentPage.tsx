@@ -55,6 +55,7 @@ import { AgentKeepRunningSection } from '../components/AgentKeepRunningSection';
 import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
 import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
+import { AgentSavePointsSection } from '../components/AgentSavePointsSection';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel, SLEEPING_COPY } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
@@ -828,6 +829,9 @@ export function AgentPage() {
                     setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
                   }
                 />
+                {(agent.role === 'owner' || agent.role === 'shared') && (
+                  <AgentSavePointsSection agentId={agent.id} role={agent.role} />
+                )}
                 <AgentConfigTab
                   agent={agent}
                   status={status}

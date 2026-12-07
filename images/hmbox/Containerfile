@@ -76,8 +76,10 @@ RUN set -e; \
 # Session host (contract entry 15; ocbox and hmbox are the carriers). Same
 # digest-pinned #352 OCI image and checksum as ocbox; libatomic is required
 # by the Node SEA and absent from the Stream 10 base.
-RUN dnf -y --setopt=install_weak_deps=False install libatomic \
+# #381 — `git` backs the memory repository (turn commits, revert, tag, push).
+RUN dnf -y --setopt=install_weak_deps=False install libatomic git \
     && dnf clean all && rm -rf /var/cache/dnf
+RUN git --version >/dev/null
 COPY --from=session-host /jukebox-session-host /usr/local/bin/jukebox-session-host
 COPY --from=session-host /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
 RUN set -e; \

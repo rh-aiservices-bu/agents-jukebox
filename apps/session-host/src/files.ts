@@ -33,6 +33,8 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmSync,
+  type Stats,
   statSync,
   unlinkSync,
   writeSync,
@@ -43,6 +45,8 @@ import {
   type FileListEntry,
   type FileTransferCode,
   normalizeAgentRelativePath,
+  parseArchiveDir,
+  SESSION_ARCHIVE_MAX_ENTRIES,
   SESSION_FILE_CHUNK_BYTES,
   SESSION_FILE_CHUNK_WINDOW,
   SESSION_FILE_DIRS,
@@ -52,6 +56,14 @@ import {
   type SessionFrame,
 } from '@agents-jukebox/shared';
 
+import {
+  ArchiveError,
+  type ArchiveErrorCode,
+  type ArchivePlan,
+  planArchive,
+  readTar,
+  tarChunks,
+} from './archive.js';
 import type { Logger } from './log.js';
 
 /** A transfer with no accepted frame for this long is aborted (the console
@@ -92,6 +104,31 @@ interface PutState {
   timer: NodeJS.Timeout | undefined;
 }
 
+interface ExportState {
+  kind: 'export';
+  transferId: string;
+  bytes: number;
+  entries: number;
+  chunkCount: number;
+  sent: number;
+  acked: number;
+  iterator: Iterator<Buffer>;
+  timer: NodeJS.Timeout | undefined;
+}
+
+interface ImportState {
+  kind: 'import';
+  transferId: string;
+  dir: string;
+  expected: number;
+  received: number;
+  chunkIndex: number;
+  chunks: Buffer[];
+  hash: Hash;
+  limits: number;
+  timer: NodeJS.Timeout | undefined;
+}
+
 interface GetState {
   kind: 'get';
   transferId: string;
@@ -104,7 +141,7 @@ interface GetState {
   timer: NodeJS.Timeout | undefined;
 }
 
-type TransferState = PutState | GetState;
+type TransferState = PutState | GetState | ExportState | ImportState;
 
 function isUnder(path: string, root: string): boolean {
   return path === root || path.startsWith(root + sep);
@@ -232,10 +269,18 @@ export class FileService {
         this.beginPut(frame);
         return;
       case 'file_chunk':
-        await this.chunk(frame);
+        if (this.active?.kind === 'import') {
+          this.chunkImport(frame);
+        } else {
+          await this.chunk(frame);
+        }
         return;
       case 'file_put_end':
-        this.endPut(frame);
+        if (this.active?.kind === 'import') {
+          this.endImport(frame);
+        } else {
+          this.endPut(frame);
+        }
         return;
       case 'file_abort':
         if (this.active?.transferId === frame.transferId) {
@@ -246,7 +291,17 @@ export class FileService {
         await this.beginGet(frame);
         return;
       case 'file_chunk_ack':
-        await this.ack(frame);
+        if (this.active?.kind === 'export') {
+          await this.ackExport(frame);
+        } else {
+          await this.ack(frame);
+        }
+        return;
+      case 'file_export':
+        await this.beginExport(frame);
+        return;
+      case 'file_import_begin':
+        this.beginImport(frame);
         return;
       case 'file_list':
         this.list(frame);
@@ -817,6 +872,428 @@ export class FileService {
     }
   }
 
+  // --- archive export -------------------------------------------------------
+
+  private async beginExport(frame: Extract<SessionFrame, { type: 'file_export' }>): Promise<void> {
+    if (this.active !== undefined) {
+      this.replyExportBegin(frame.transferId, false, undefined, undefined, 'busy');
+      this.reject('download');
+      return;
+    }
+    const relative = parseArchiveDir(frame.dir);
+    if (
+      !isSafeTransferId(frame.transferId) ||
+      relative === undefined ||
+      !isValidLimits(frame.limits?.maxBytes)
+    ) {
+      this.replyExportBegin(frame.transferId, false, undefined, undefined, 'invalid_path');
+      this.reject('download');
+      return;
+    }
+    let realDir: string;
+    try {
+      const realHome = realpathSync(this.options.home);
+      const resolved = realpathSync(join(realHome, ...relative.split('/')));
+      if (!isUnder(resolved, realHome) || !lstatSync(resolved).isDirectory()) {
+        this.replyExportBegin(frame.transferId, false, undefined, undefined, 'not_found');
+        this.reject('download');
+        return;
+      }
+      realDir = resolved;
+    } catch {
+      this.replyExportBegin(frame.transferId, false, undefined, undefined, 'not_found');
+      this.reject('download');
+      return;
+    }
+    let plan: ArchivePlan;
+    try {
+      plan = planArchive(realDir, { maxBytes: frame.limits.maxBytes });
+    } catch (err) {
+      this.replyExportBegin(
+        frame.transferId,
+        false,
+        undefined,
+        undefined,
+        archiveTransferCode(err),
+      );
+      this.reject('download');
+      return;
+    }
+    const state: ExportState = {
+      kind: 'export',
+      transferId: frame.transferId,
+      bytes: plan.bytes,
+      entries: plan.entries.length,
+      chunkCount: Math.ceil(plan.bytes / SESSION_FILE_CHUNK_BYTES),
+      sent: 0,
+      acked: 0,
+      iterator: tarChunks(realDir, plan.entries, SESSION_FILE_CHUNK_BYTES),
+      timer: undefined,
+    };
+    this.active = state;
+    this.touch(state);
+    this.replyExportBegin(frame.transferId, true, plan.bytes, plan.entries.length);
+    if (state.chunkCount === 0) {
+      this.finishExport(state);
+      return;
+    }
+    await this.pumpExport(state);
+  }
+
+  private async pumpExport(state: ExportState): Promise<void> {
+    while (
+      this.active === state &&
+      state.sent - state.acked < SESSION_FILE_CHUNK_WINDOW &&
+      state.sent < state.chunkCount
+    ) {
+      const wanted = Math.min(
+        SESSION_FILE_CHUNK_BYTES,
+        state.bytes - state.sent * SESSION_FILE_CHUNK_BYTES,
+      );
+      const pieces: Buffer[] = [];
+      let length = 0;
+      while (length < wanted) {
+        let next: IteratorResult<Buffer>;
+        try {
+          next = state.iterator.next();
+        } catch {
+          this.failExport(state, 'io');
+          return;
+        }
+        if (next.done === true) {
+          break;
+        }
+        pieces.push(next.value);
+        length += next.value.length;
+      }
+      if (length === 0 || length > SESSION_FILE_CHUNK_BYTES) {
+        this.failExport(state, 'io');
+        return;
+      }
+      const data = pieces.length === 1 ? (pieces[0] as Buffer) : Buffer.concat(pieces, length);
+      const sent = await this.options.send({
+        type: 'file_chunk',
+        transferId: state.transferId,
+        chunkIndex: state.sent,
+        data: data.toString('base64'),
+      });
+      if (!sent || this.active !== state) {
+        if (this.active === state) {
+          this.failExport(state, 'io');
+        }
+        return;
+      }
+      state.sent += 1;
+      this.touch(state);
+    }
+  }
+
+  private async ackExport(frame: Extract<SessionFrame, { type: 'file_chunk_ack' }>): Promise<void> {
+    const state = this.active;
+    if (
+      state?.kind !== 'export' ||
+      state.transferId !== frame.transferId ||
+      frame.chunkIndex !== state.acked
+    ) {
+      this.reject('download');
+      return;
+    }
+    state.acked += 1;
+    this.touch(state);
+    if (state.acked === state.chunkCount) {
+      this.finishExport(state);
+      return;
+    }
+    await this.pumpExport(state);
+  }
+
+  private finishExport(state: ExportState): void {
+    this.clearIdle(state);
+    state.iterator.return?.(undefined);
+    this.active = undefined;
+    void this.options.send({ type: 'file_end', transferId: state.transferId });
+  }
+
+  private failExport(state: ExportState, code: FileTransferCode): void {
+    this.clearIdle(state);
+    state.iterator.return?.(undefined);
+    this.active = undefined;
+    this.replyExportBegin(state.transferId, false, state.bytes, state.entries, code);
+    this.reject('download');
+  }
+
+  // --- archive import -------------------------------------------------------
+
+  private beginImport(frame: Extract<SessionFrame, { type: 'file_import_begin' }>): void {
+    if (this.active !== undefined) {
+      this.replyResult(frame.transferId, false, 'busy');
+      this.reject('upload');
+      return;
+    }
+    const relative = parseArchiveDir(frame.dir);
+    if (
+      !isSafeTransferId(frame.transferId) ||
+      relative === undefined ||
+      !Number.isInteger(frame.bytes) ||
+      frame.bytes < 0 ||
+      !isValidLimits(frame.limits?.maxBytes)
+    ) {
+      this.replyResult(frame.transferId, false, 'invalid_path');
+      this.reject('upload', frame.bytes);
+      return;
+    }
+    if (frame.bytes > frame.limits.maxBytes) {
+      this.replyResult(frame.transferId, false, 'too_large');
+      this.reject('upload', frame.bytes);
+      return;
+    }
+    const state: ImportState = {
+      kind: 'import',
+      transferId: frame.transferId,
+      dir: relative,
+      expected: frame.bytes,
+      received: 0,
+      chunkIndex: 0,
+      chunks: [],
+      hash: createHash('sha256'),
+      limits: frame.limits.maxBytes,
+      timer: undefined,
+    };
+    this.active = state;
+    this.touch(state);
+    this.replyResult(frame.transferId, true);
+  }
+
+  private chunkImport(frame: Extract<SessionFrame, { type: 'file_chunk' }>): void {
+    const state = this.active;
+    if (
+      state?.kind !== 'import' ||
+      state.transferId !== frame.transferId ||
+      frame.chunkIndex !== state.chunkIndex
+    ) {
+      this.reject('upload');
+      return;
+    }
+    const bytes = Buffer.from(frame.data, 'base64');
+    if (bytes.length > SESSION_FILE_CHUNK_BYTES || state.received + bytes.length > state.expected) {
+      this.failImport(state, 'too_large');
+      return;
+    }
+    state.chunks.push(bytes);
+    state.hash.update(bytes);
+    state.received += bytes.length;
+    state.chunkIndex += 1;
+    this.touch(state);
+  }
+
+  private endImport(frame: Extract<SessionFrame, { type: 'file_put_end' }>): void {
+    const state = this.active;
+    if (state?.kind !== 'import' || state.transferId !== frame.transferId) {
+      this.reject('upload');
+      return;
+    }
+    if (state.received !== state.expected) {
+      this.failImport(state, 'invalid_transfer');
+      return;
+    }
+    if (state.hash.digest('hex') !== frame.sha256) {
+      this.failImport(state, 'digest_mismatch');
+      return;
+    }
+    const body = Buffer.concat(state.chunks, state.received);
+    state.chunks = [];
+    try {
+      const result = this.extractArchiveBody(state.dir, body, state.limits, state.transferId);
+      this.clearIdle(state);
+      this.active = undefined;
+      void this.options.send({
+        type: 'file_import_result',
+        transferId: state.transferId,
+        ok: true,
+        bytes: result.bytes,
+        entries: result.entries,
+      });
+    } catch (err) {
+      this.failImport(state, archiveTransferCode(err));
+    }
+  }
+
+  private failImport(state: ImportState, code: FileTransferCode): void {
+    this.clearIdle(state);
+    state.chunks = [];
+    this.active = undefined;
+    void this.options.send({
+      type: 'file_import_result',
+      transferId: state.transferId,
+      ok: false,
+      code,
+    });
+    this.reject('upload', state.received);
+  }
+
+  /** Parse, extract into a fresh temp directory, re-walk it and merge it into
+   *  the target through the verified target descriptor. A failure leaves the
+   *  target exactly as it was; nothing is ever written outside it. */
+  private extractArchiveBody(
+    dir: string,
+    body: Buffer,
+    maxBytes: number,
+    transferId: string,
+  ): { bytes: number; entries: number } {
+    const realHome = realpathSync(this.options.home);
+    let current = realHome;
+    for (const segment of dir.split('/')) {
+      const next = managedDir(join(current, segment), realHome);
+      if (next === undefined) {
+        throw new ArchiveError('invalid_entry');
+      }
+      current = next;
+    }
+    const targetFd = openDirContained(current, realHome);
+    if (targetFd === undefined) {
+      throw new ArchiveError('io');
+    }
+    const tempName = `${FILE_TEMP_PREFIX}import-${transferId}`;
+    const root = (rel: string): string =>
+      atDirectory(targetFd, rel === '' ? tempName : `${tempName}/${rel}`);
+    try {
+      const entries = readTar(body, {
+        maxBytes,
+        maxEntries: SESSION_ARCHIVE_MAX_ENTRIES,
+      });
+      mkdirSync(root(''), { mode: 0o700 });
+      const ensureDir = (relDir: string): void => {
+        if (relDir === '') {
+          return;
+        }
+        let partial = '';
+        for (const segment of relDir.split('/')) {
+          partial = partial === '' ? segment : `${partial}/${segment}`;
+          const path = root(partial);
+          try {
+            const stat = lstatSync(path);
+            if (stat.isSymbolicLink() || !stat.isDirectory()) {
+              throw new ArchiveError('invalid_entry');
+            }
+          } catch (err) {
+            if (err instanceof ArchiveError) {
+              throw err;
+            }
+            mkdirSync(path, { mode: 0o700 });
+          }
+        }
+      };
+      for (const entry of entries) {
+        if (entry.kind !== 'dir') {
+          continue;
+        }
+        ensureDir(entry.relPath);
+        try {
+          const stat = lstatSync(root(entry.relPath));
+          if (stat.isSymbolicLink() || !stat.isDirectory()) {
+            throw new ArchiveError('invalid_entry');
+          }
+        } catch (err) {
+          if (err instanceof ArchiveError) {
+            throw err;
+          }
+          mkdirSync(root(entry.relPath), { mode: 0o700 });
+        }
+      }
+      let bytes = 0;
+      for (const entry of entries) {
+        if (entry.kind !== 'file') {
+          continue;
+        }
+        const slash = entry.relPath.lastIndexOf('/');
+        ensureDir(slash === -1 ? '' : entry.relPath.slice(0, slash));
+        const data = entry.data ?? Buffer.alloc(0);
+        let fd: number;
+        try {
+          fd = openSync(root(entry.relPath), 'wx', 0o600);
+        } catch {
+          throw new ArchiveError('io');
+        }
+        try {
+          let offset = 0;
+          while (offset < data.length) {
+            const written = writeSync(fd, data, offset, data.length - offset);
+            if (!Number.isInteger(written) || written <= 0) {
+              throw new ArchiveError('io');
+            }
+            offset += written;
+          }
+          fsyncSync(fd);
+        } catch (err) {
+          throw err instanceof ArchiveError ? err : new ArchiveError('io');
+        } finally {
+          try {
+            closeSync(fd);
+          } catch {
+            // Already closed.
+          }
+        }
+        bytes += data.length;
+      }
+      const verify = (relDir: string): void => {
+        for (const name of readdirSync(root(relDir))) {
+          const rel = relDir === '' ? name : `${relDir}/${name}`;
+          const stat = lstatSync(root(rel));
+          if (stat.isSymbolicLink()) {
+            throw new ArchiveError('invalid_entry');
+          }
+          if (stat.isDirectory()) {
+            verify(rel);
+          } else if (!stat.isFile()) {
+            throw new ArchiveError('invalid_entry');
+          }
+        }
+      };
+      verify('');
+      const merge = (srcRel: string, dstRel: string): void => {
+        for (const name of readdirSync(root(srcRel))) {
+          const src = srcRel === '' ? name : `${srcRel}/${name}`;
+          const dst = dstRel === '' ? name : `${dstRel}/${name}`;
+          const srcStat = lstatSync(root(src));
+          let dstStat: Stats | undefined;
+          try {
+            dstStat = lstatSync(atDirectory(targetFd, dst));
+          } catch {
+            dstStat = undefined;
+          }
+          if (dstStat !== undefined) {
+            const sameKind = srcStat.isDirectory() === dstStat.isDirectory();
+            if (
+              dstStat.isSymbolicLink() ||
+              !sameKind ||
+              !(srcStat.isDirectory() || dstStat.isFile())
+            ) {
+              throw new ArchiveError('invalid_entry');
+            }
+            if (srcStat.isDirectory()) {
+              merge(src, dst);
+              continue;
+            }
+          }
+          renameSync(root(src), atDirectory(targetFd, dst));
+        }
+      };
+      merge('', '');
+      return { bytes, entries: entries.length };
+    } finally {
+      try {
+        rmSync(atDirectory(targetFd, tempName), { recursive: true, force: true });
+      } catch {
+        // Absent or already removed.
+      }
+      try {
+        closeSync(targetFd);
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+
   // --- shared ---------------------------------------------------------------
 
   private replyResult(
@@ -831,6 +1308,23 @@ export class FileService {
       ok,
       ...(code === undefined ? {} : { code }),
       ...(bytes === undefined ? {} : { bytes }),
+    });
+  }
+
+  private replyExportBegin(
+    transferId: string,
+    ok: boolean,
+    bytes?: number,
+    entries?: number,
+    code?: FileTransferCode,
+  ): void {
+    void this.options.send({
+      type: 'file_export_begin',
+      transferId,
+      ok,
+      ...(code === undefined ? {} : { code }),
+      ...(bytes === undefined ? {} : { bytes }),
+      ...(entries === undefined ? {} : { entries }),
     });
   }
 
@@ -873,6 +1367,10 @@ export class FileService {
     this.clearIdle(state);
     if (state.kind === 'put') {
       this.cleanupPut(state);
+    } else if (state.kind === 'export') {
+      state.iterator.return?.(undefined);
+    } else if (state.kind === 'import') {
+      state.chunks = [];
     } else if (!state.closed) {
       try {
         closeSync(state.fd);
@@ -882,13 +1380,45 @@ export class FileService {
       state.closed = true;
     }
     if (notify) {
-      this.replyResult(
-        state.transferId,
-        false,
-        code,
-        state.kind === 'put' ? state.received : state.size,
-      );
+      if (state.kind === 'export') {
+        this.replyExportBegin(state.transferId, false, undefined, undefined, code);
+      } else if (state.kind === 'import') {
+        void this.options.send({
+          type: 'file_import_result',
+          transferId: state.transferId,
+          ok: false,
+          code,
+        });
+      } else {
+        this.replyResult(
+          state.transferId,
+          false,
+          code,
+          state.kind === 'put' ? state.received : state.size,
+        );
+      }
     }
-    this.reject(state.kind === 'put' ? 'upload' : 'download');
+    this.reject(state.kind === 'put' || state.kind === 'import' ? 'upload' : 'download');
+  }
+}
+
+/** One archive failure → the file-transfer vocabulary the console maps to an
+ *  HTTP status (`invalid_entry`/`too_many_entries` → 400, `too_large` → 413). */
+export function archiveTransferCode(err: unknown): FileTransferCode {
+  if (err instanceof ArchiveError) {
+    return archiveCodeToTransfer(err.code);
+  }
+  return 'io';
+}
+
+function archiveCodeToTransfer(code: ArchiveErrorCode): FileTransferCode {
+  switch (code) {
+    case 'too_large':
+      return 'too_large';
+    case 'invalid_entry':
+    case 'too_many_entries':
+      return 'invalid_path';
+    default:
+      return 'io';
   }
 }

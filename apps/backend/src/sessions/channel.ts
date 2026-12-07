@@ -68,6 +68,7 @@ import {
 import type { ChannelKeyStore } from './channel-credential.js';
 import type { FileTransfers } from './files.js';
 import { deliverGatedFirstTask } from './first-task.js';
+import type { MemoryBroker } from './memory.js';
 import { permissionRequestInput } from './permissions.js';
 import { type ChannelRegistry, createChannelRegistry } from './registry.js';
 
@@ -222,6 +223,9 @@ export interface SessionChannelDeps {
   /** #379 — the file transfer broker: the hello's `features` marks the agent
    *  file-capable and inbound file frames are dispatched to it. */
   files?: FileTransfers;
+  /** #381 — the save-point broker: the hello's `memory` feature and the
+   *  result frames are dispatched to it. */
+  memory?: MemoryBroker;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -876,9 +880,11 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         // #379 — a replaced channel's transfers cannot be answered; fail them
         // before the successor's capability is recorded.
         deps.files?.abortAgent(agentId);
+        deps.memory?.abortAgent(agentId);
         closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
       }
       deps.files?.setSupported(agentId, frame.features?.includes('files') === true);
+      deps.memory?.setSupported(agentId, frame.features?.includes('memory') === true);
       deps.log.info({ agentId }, 'session channel open');
       try {
         const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
@@ -1182,10 +1188,31 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           });
           return;
         }
+        case 'save_point_list_result':
+        case 'save_point_op_result':
+        case 'memory_push_result':
+        case 'memory_status': {
+          // #381 — host → console results answer an active request; a host
+          // never sends them unsolicited.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame)) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.memory?.handleFrame(agentId, frame) !== true) {
+            close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+          }
+          return;
+        }
         case 'file_result':
         case 'file_chunk':
         case 'file_end':
-        case 'file_list_result': {
+        case 'file_list_result':
+        case 'file_export_begin':
+        case 'file_import_result': {
           // #379 — host → console file frames answer an active transfer; a
           // host never sends them unsolicited.
           if (!state.hello) {
@@ -1255,6 +1282,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       if (registry.remove(agentId, ws)) {
         // #379 — the channel is gone: fail its transfer and clear support.
         deps.files?.abortAgent(agentId);
+        deps.memory?.abortAgent(agentId);
         void enqueuePresence(agentId, async () => {
           // A successor may have registered before this clear's turn: its
           // tier is live, so the predecessor must not clear it.

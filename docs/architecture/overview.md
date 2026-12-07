@@ -647,6 +647,30 @@ lock (the shared-providers PUT's discipline), saving the last required
 credential restarts a ready stopped offering agent (cap-aware), and an
 unresolved required binding answers the spec's `binding_unresolved` code.
 
+## Save points and the memory remote (#381)
+
+The hmbox image runs the Hermes agent with `$HERMES_HOME=/sandbox/home/.hermes`
+on the agent volume; `hmbox-init` makes that directory one git repository
+(idempotently: `git init`, the fixed `.gitignore`, `memories/`). The session
+host (`apps/session-host/src/memory.ts`) commits after each turn that changed
+the tree — subject `turn <sessionId> <n>`, fixed committer identity, no
+content — and stages only `memories/`, `SOUL.md` and real marker-less
+directories under `skills/`; the managed offering-skill store lives inside
+that tree (#368) and is never versioned. `list`, `revert` and `tag` run as
+serialised git commands in the host; `revert` restores the tree and adds one
+commit (history kept, nothing rewritten). The backend broker
+(`sessions/memory.ts`) carries the frames; `agent_memory_remote` (migration
+039) stores only `{url, credential_name, last_push_at, last_error_code}` —
+never a credential value (invariant 3). A push hands the relayed value to the
+git child through its environment only.
+
+`apps/session-host/src/archive.ts` is the tar codec behind the archive
+routes: a hand-rolled ustar writer/reader with no new dependency, regular
+files and directories only (links, devices and PAX/GNU extension headers are
+refused), a size cap in both directions and a temp-directory + rename import
+through the verified target descriptor. There are no storage snapshots, no
+`VolumeSnapshotClass` and no ReadWriteMany volume in this path.
+
 ## Audit logging
 
 Every audited route writes exactly one structured `audit` line after its
@@ -715,6 +739,12 @@ cannot lose the line; and the shared-providers PUT writes
 | `session.delete` | `DELETE /api/agents/:id/sessions/:sid` | `agentId`, `sessionId` |
 | `session.permission` | `POST /api/agents/:id/sessions/:sid/permissions/:requestId` | `agentId`, `sessionId`, `requestId`, `option` (the decision, or `expired` for the timeout sweep) |
 | `file.upload` | `POST /api/agents/:id/files` | `agentId`, `sessionId`, `bytes`, `count` (never the path, the file name, the digest or the content) |
+| `file.export` | `GET /api/agents/:id/files/export` | `agentId`, `bytes` (a read, emitted once the stream completed; never a path) |
+| `file.import` | `POST /api/agents/:id/files/import` | `agentId`, `bytes`, `entries` (never a path or content) |
+| `save_point.revert` | `POST /api/agents/:id/save-points/:commit/revert` | `agentId`, `commit` (12-char), `outcome` |
+| `save_point.tag` | `POST /api/agents/:id/save-points/:commit/tag` | `agentId`, `commit` (12-char), `tag`, `outcome` |
+| `memory.remote.set` | `PUT /api/agents/:id/memory-remote` | `agentId`, `haveUrl`, `haveCredential`, `outcome` (never the URL) |
+| `memory.remote.push` | `POST /api/agents/:id/memory-remote/push` | `agentId`, `haveUrl`, `haveCredential`, `outcome` |
 
 Six unsafe routes are deliberately **not** audited (two route exemptions
 plus the four-row transport class of #113):
