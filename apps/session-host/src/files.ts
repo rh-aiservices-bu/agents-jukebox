@@ -4,13 +4,17 @@
 //
 // Rules this module implements:
 // - containment is checked on REAL paths: the agent home is resolved once,
-//   every managed directory must be a real directory (never a symlink) whose
-//   real path stays under the home, and a download resolves the requested path
-//   and refuses anything outside the home (symlinks are followed and then
-//   checked);
+//   every managed directory is created or validated component-by-component
+//   through its parent DESCRIPTOR (never through a pathname a swap could
+//   redirect) and must be a real directory (never a symlink) whose
+//   kernel-resolved path stays under the home; a download resolves the
+//   requested path, opens it NON-BLOCKING (a FIFO without a writer must not
+//   hang the host) and refuses anything outside the home or not a regular file
+//   (symlinks are followed and then checked);
 // - an upload stages into `.jukebox-upload-<id>.part` in the target directory,
-//   verifies the console-declared SHA-256, then renames over the target (same
-//   directory, atomic, never follows a link);
+//   verifies the console-declared SHA-256, verifies that the staging NAME still
+//   denotes the inode the descriptor wrote (dev/ino/size), then renames over
+//   the target (same directory, atomic, never follows a link);
 // - one transfer at a time: a second begin/get answers `busy`;
 // - memory is bounded: one 128 KiB chunk is decoded at a time, a download
 //   keeps at most `SESSION_FILE_CHUNK_WINDOW` unacked chunks in flight;
@@ -33,7 +37,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { join, sep } from 'node:path';
 
 import {
   type FileListEntry,
@@ -106,31 +110,6 @@ function isUnder(path: string, root: string): boolean {
   return path === root || path.startsWith(root + sep);
 }
 
-/**
- * Create or validate ONE managed directory. Its parent must resolve under the
- * home, and the path itself must be a real directory — never a symlink.
- */
-function managedDir(path: string, realHome: string): string | undefined {
-  try {
-    const parentReal = realpathSync(dirname(path));
-    if (!isUnder(parentReal, realHome)) {
-      return undefined;
-    }
-    try {
-      const stat = lstatSync(path);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        return undefined;
-      }
-    } catch {
-      mkdirSync(path, { mode: 0o755 });
-    }
-    const real = realpathSync(path);
-    return isUnder(real, realHome) ? real : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function isSafeTransferId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 }
@@ -148,11 +127,12 @@ export function descriptorTarget(fd: number): string | undefined {
 
 /** Open a directory and anchor every later operation to its DESCRIPTOR: the
  *  opened inode must be a real directory under `realHome`, not the pathname
- *  that was checked a moment earlier. */
+ *  that was checked a moment earlier. `O_NOFOLLOW` makes a final component
+ *  that is a symlink fail the open instead of being followed. */
 export function openDirContained(path: string, realHome: string): number | undefined {
   let fd: number;
   try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
   } catch {
     return undefined;
   }
@@ -180,6 +160,30 @@ export function openDirContained(path: string, realHome: string): number | undef
  *  the name in that inode, never through a pathname the harness could swap. */
 export function atDirectory(fd: number, name: string): string {
   return `/proc/self/fd/${fd}/${name}`;
+}
+
+/**
+ * Create or validate ONE managed directory component anchored to a verified
+ * parent descriptor. The entry is created (or adopted) through
+ * `/proc/self/fd/<parentFd>/<name>`, so a parent pathname swapped for a
+ * symlink after the parent was checked cannot redirect the mkdir outside the
+ * home. The result must be a real directory (never a symlink, `O_NOFOLLOW`)
+ * whose kernel-resolved path stays under `realHome`.
+ */
+export function ensureDirectoryAt(
+  parentFd: number,
+  name: string,
+  realHome: string,
+): number | undefined {
+  try {
+    mkdirSync(atDirectory(parentFd, name), { mode: 0o755 });
+  } catch (err) {
+    // Existing entry: refused below unless it is a real directory in-home.
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+      return undefined;
+    }
+  }
+  return openDirContained(atDirectory(parentFd, name), realHome);
 }
 
 function isValidLimits(value: unknown): value is number {
@@ -285,33 +289,32 @@ export class FileService {
     }
     try {
       const realHome = realpathSync(this.options.home);
-      // Home/uploads and every intermediate directory: absent → created, a
-      // symlink or a non-directory → refused.
-      let parentReal = managedDir(join(realHome, 'uploads'), realHome);
-      if (parentReal === undefined) {
-        this.replyResult(frame.transferId, false, 'invalid_path');
-        this.reject('upload', frame.bytes);
-        return;
-      }
-      for (let index = 1; index < segments.length - 1; index += 1) {
-        parentReal = managedDir(join(parentReal, segments[index] as string), realHome);
-        if (parentReal === undefined) {
-          this.replyResult(frame.transferId, false, 'invalid_path');
-          this.reject('upload', frame.bytes);
-          return;
-        }
-      }
-      const targetName = segments.at(-1) as string;
-      const tempName = `${FILE_TEMP_PREFIX}${frame.transferId}.part`;
-      // Anchor to the verified parent DESCRIPTOR: every name below resolves in
-      // this inode, so the harness swapping the directory pathname after the
-      // checks cannot redirect the temp create, the rename or the cleanup.
-      const dirFd = openDirContained(parentReal, realHome);
+      // Anchor the chain at the verified home DESCRIPTOR: `uploads` and every
+      // intermediate directory are created or validated through their parent
+      // descriptor, so a pathname swapped between two components cannot
+      // redirect a mkdir outside the home.
+      let dirFd = openDirContained(realHome, realHome);
       if (dirFd === undefined) {
         this.replyResult(frame.transferId, false, 'invalid_path');
         this.reject('upload', frame.bytes);
         return;
       }
+      for (let index = 0; index < segments.length - 1; index += 1) {
+        const next = ensureDirectoryAt(dirFd, segments[index] as string, realHome);
+        if (next === undefined) {
+          closeSync(dirFd);
+          this.replyResult(frame.transferId, false, 'invalid_path');
+          this.reject('upload', frame.bytes);
+          return;
+        }
+        closeSync(dirFd);
+        dirFd = next;
+      }
+      const targetName = segments.at(-1) as string;
+      const tempName = `${FILE_TEMP_PREFIX}${frame.transferId}.part`;
+      // Every name below resolves in the verified parent inode, so the
+      // harness swapping the directory pathname after the checks cannot
+      // redirect the temp create, the rename or the cleanup.
       let fd: number | undefined;
       const refuse = (code: FileTransferCode): void => {
         if (fd !== undefined) {
@@ -439,6 +442,27 @@ export class FileService {
       return;
     }
     try {
+      // Bind publication to the inode that was actually written. Node exposes
+      // no renameat2/linkat, so immediately before the rename the staging NAME
+      // must still denote the very inode `state.fd` holds (dev/ino/size, and a
+      // regular file, not a symlink): a staging entry swapped mid-transfer
+      // fails the transfer instead of being published under a successful
+      // digest. This compare-then-rename is the strongest primitive the
+      // runtime offers — the remaining race is narrowed to the syscall gap
+      // between the check and the rename, not eliminated.
+      const opened = fstatSync(state.fd);
+      const staged = lstatSync(atDirectory(state.dirFd, state.tempName));
+      if (
+        !opened.isFile() ||
+        !staged.isFile() ||
+        staged.isSymbolicLink() ||
+        staged.dev !== opened.dev ||
+        staged.ino !== opened.ino ||
+        staged.size !== opened.size
+      ) {
+        this.failPut(state, 'io');
+        return;
+      }
       fsyncSync(state.fd);
       closeSync(state.fd);
       state.closed = true;
@@ -526,7 +550,11 @@ export class FileService {
         return;
       }
       try {
-        fd = openSync(real, 'r');
+        // O_NONBLOCK: a FIFO without a writer would otherwise block this
+        // synchronous open forever, hanging the whole session host. For a
+        // regular file the flag is a no-op; the fd check below rejects every
+        // non-regular type (FIFO, socket, device).
+        fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
       } catch {
         this.replyResult(frame.transferId, false, 'io');
         this.reject('download');

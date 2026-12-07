@@ -2,6 +2,8 @@
 // system end of the transfer: containment (real paths, symlinks refused),
 // digest + temp/rename staging, the one-transfer slot, the download window and
 // the content-free log contract (invariant 9).
+
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -13,6 +15,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -34,6 +37,7 @@ import { describe, expect, it } from 'vitest';
 import {
   atDirectory,
   descriptorTarget,
+  ensureDirectoryAt,
   FILE_TEMP_PREFIX,
   FileService,
   openDirContained,
@@ -351,6 +355,32 @@ describe('FileService — upload', () => {
     }
   });
 
+  it('a staging name swapped mid-transfer fails the commit: no file, no success frame, no event', async () => {
+    const fixture = createFixture();
+    try {
+      const body = Buffer.from('genuine body');
+      putBegin(fixture, 'uploads/x.txt', body.length);
+      await until(() => results(fixture.frames).length === 1);
+      putChunk(fixture, body.subarray(0, 4));
+      // The harness replaces the staging NAME after the first chunk: the
+      // descriptor still holds the genuine (now unlinked) inode, while the
+      // published name denotes a different entry.
+      const staging = join(fixture.home, 'uploads', `${FILE_TEMP_PREFIX}t1.part`);
+      unlinkSync(staging);
+      writeFileSync(staging, 'impostor');
+      putChunk(fixture, body.subarray(4), { index: 1 });
+      putEnd(fixture, sha256(body));
+      await until(() => results(fixture.frames).length === 2);
+
+      expect(results(fixture.frames)[1]).toMatchObject({ ok: false, code: 'io' });
+      expect(fixture.emitted).toHaveLength(0);
+      expect(existsSync(join(fixture.home, 'uploads', 'x.txt'))).toBe(false);
+      expect(existsSync(staging)).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
   it('one transfer at a time: a second put or get answers busy', async () => {
     const fixture = createFixture();
     try {
@@ -451,6 +481,26 @@ describe('FileService — download', () => {
     }
   });
 
+  it('get refuses an in-home FIFO without a writer promptly instead of blocking the open', async () => {
+    const fixture = createFixture();
+    try {
+      const fifo = join(fixture.home, 'pipe.fifo');
+      execFileSync('mkfifo', [fifo]);
+      const started = Date.now();
+      fixture.service.handleFrame({
+        type: 'file_get',
+        transferId: 'g1',
+        path: 'pipe.fifo',
+        limits: { maxBytes: 1024 },
+      });
+      await until(() => results(fixture.frames).length === 1, 1_000);
+      expect(results(fixture.frames)[0]).toMatchObject({ ok: false, code: 'not_regular' });
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
   it('get above the carried limit answers too_large', async () => {
     const fixture = createFixture();
     try {
@@ -492,6 +542,47 @@ describe('FileService — descriptor anchoring (TOCTOU)', () => {
       expect(existsSync(join(outside, 'x.txt'))).toBe(false);
       // The swapped pathname itself is refused by the descriptor check.
       expect(openDirContained(join(realHome, 'uploads', 'sub'), realHome)).toBeUndefined();
+    } finally {
+      fixture.cleanup();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a directory chain is created through the verified parent descriptor: a swapped parent cannot create outside the home', () => {
+    const fixture = createFixture();
+    const outside = mkdtempSync(join(tmpdir(), 'jukebox-files-outside-'));
+    try {
+      mkdirSync(join(fixture.home, 'uploads'));
+      const realHome = realpathSync(fixture.home);
+      const uploadsFd = openDirContained(join(realHome, 'uploads'), realHome);
+      expect(uploadsFd).toBeDefined();
+      if (uploadsFd === undefined) return;
+      // The harness swaps the checked parent pathname for an outside symlink
+      // after the parent was verified: creation must stay on the verified
+      // inode, never on the pathname that changed underneath.
+      renameSync(join(realHome, 'uploads'), join(realHome, 'moved'));
+      symlinkSync(outside, join(realHome, 'uploads'));
+
+      const createdFd = ensureDirectoryAt(uploadsFd, 'notes', realHome);
+      expect(createdFd).toBeDefined();
+      if (createdFd !== undefined) closeSync(createdFd);
+      closeSync(uploadsFd);
+
+      expect(statSync(join(realHome, 'moved', 'notes')).isDirectory()).toBe(true);
+      expect(existsSync(join(outside, 'notes'))).toBe(false);
+      // The swapped pathname is refused by the descriptor check, so a later
+      // pathname walk cannot descend into it either.
+      expect(openDirContained(join(realHome, 'uploads'), realHome)).toBeUndefined();
+
+      // A component that is itself a symlink — even to an in-home directory —
+      // is refused: managed directories are real directories only.
+      const movedFd = openDirContained(join(realHome, 'moved'), realHome);
+      expect(movedFd).toBeDefined();
+      if (movedFd === undefined) return;
+      symlinkSync(join(realHome, 'moved', 'notes'), join(realHome, 'moved', 'alias'));
+      expect(ensureDirectoryAt(movedFd, 'alias', realHome)).toBeUndefined();
+      closeSync(movedFd);
+      expect(existsSync(join(outside, 'alias'))).toBe(false);
     } finally {
       fixture.cleanup();
       rmSync(outside, { recursive: true, force: true });
