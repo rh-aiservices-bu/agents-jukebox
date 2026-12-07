@@ -316,6 +316,12 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     const state: ChannelState = { hello: false, closeReason: 'peer', events: 0, commands: 0 };
     let tokens = frameRate * 2;
     let lastRefill = Date.now();
+    // #368 r7 — install chunk ACKs are admitted against their OWN budget: the
+    // number of chunk frames this channel actually sent. Each admitted ACK is
+    // refunded to the general bucket, so a 300-file skill cannot trip 4412,
+    // while every non-ACK frame still spends a token normally.
+    let installFramesSent = 0;
+    let installAcksReceived = 0;
     let missedPings = 0;
     let helloTimer: NodeJS.Timeout | undefined;
     let pingTimer: NodeJS.Timeout | undefined;
@@ -453,6 +459,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
               },
             });
             sequence += 1;
+            installFramesSent += 1;
           }
         }
         const result = await outcome;
@@ -748,6 +755,18 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         return;
       }
       const frame = parsed as Record<string, unknown>;
+      if (
+        frame.type === 'command_ack' &&
+        typeof frame.id === 'string' &&
+        INSTALL_COMMAND_ID.test(frame.id) &&
+        installAcksReceived < installFramesSent
+      ) {
+        installAcksReceived += 1;
+        // Refund the token this ACK consumed: install bookkeeping has its own
+        // bound (chunks actually sent) and never borrows from the general
+        // limiter the prompts/events depend on.
+        tokens = Math.min(frameRate * 2, tokens + 1);
+      }
       switch (frame.type) {
         case 'hello': {
           if (

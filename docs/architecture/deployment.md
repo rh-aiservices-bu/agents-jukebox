@@ -805,8 +805,13 @@ per-agent token bucket: `frameRate` inbound frames/s with a 2× burst, and a
 burst over it closes the channel with 4412. It is an environment value, not a
 chart key in M23 — a deployment that needs another bound sets it on the
 console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
-at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
-the 20 s ping and the two-miss termination are protocol constants, not values.
+at boot on `0` or a non-integer (`positiveIntEnv`). Install chunk ACKs have
+their own bounded budget (#368 r7): an ACK naming a chunk this channel sent
+is refunded to the bucket, up to the number of chunks sent, so a 300-file
+skill at the configured file bound cannot close 4412 with zero confirmations;
+every other frame — and any ACK beyond the sent count — spends a token
+normally. The hello deadline (5 s), the 20 s ping and the two-miss
+termination are protocol constants, not values.
 
 ### Session stream bounds (#355)
 

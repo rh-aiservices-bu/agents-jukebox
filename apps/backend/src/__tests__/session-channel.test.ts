@@ -1198,6 +1198,76 @@ describe('offering skill delivery gate (#368)', () => {
     }
   });
 
+  it("admits a 300-file install's ACK burst at the production rate (100/s)", async () => {
+    const session = sessionRow(
+      'a0000000-0000-4000-8000-000000000001',
+      's0000000-0000-4000-8000-000000000368',
+    );
+    const row = promptRow(session.agentId, session.id);
+    const files = [
+      { path: 'SKILL.md', mode: 0o644, bytes: Buffer.from('---\nname: demo\n') },
+      ...Array.from({ length: 299 }, (_, index) => ({
+        path: `partials/file-${String(index).padStart(3, '0')}.md`,
+        mode: 0o644,
+        bytes: Buffer.from(`partial ${index}`),
+      })),
+    ];
+    fixture = await createFixture({
+      frameRate: 100,
+      seededSession: session,
+      seededOutbox: row,
+      skillRevisions: revisions,
+      skillPrepare: async () => [{ id: SKILL_ID, revision: REVISION, files }],
+    });
+    const current = fixture;
+    const socket = await open(current.url(current.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    let closeCode: number | undefined;
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    socket.on('close', (code) => {
+      closeCode = code;
+    });
+    const installFrames = (): Array<{
+      id: string;
+      command: { installId: string; skillId: string; revision: string };
+    }> =>
+      messages.filter(
+        (message) => (message.command as { kind?: string } | undefined)?.kind === 'install_skills',
+      ) as Array<{ id: string; command: { installId: string; skillId: string; revision: string } }>;
+    try {
+      socket.send(hello(current.agentA.agent.id));
+      await vi.waitFor(() => expect(installFrames()).toHaveLength(300), { timeout: 15_000 });
+      // The host ACKs every chunk; at 100/s this burst used to close 4412.
+      for (const frame of installFrames()) {
+        socket.send(JSON.stringify({ type: 'command_ack', id: frame.id }));
+      }
+      const first = installFrames()[0];
+      expect(first).toBeDefined();
+      if (first === undefined) return;
+      socket.send(
+        JSON.stringify({
+          type: 'skill_installed',
+          installId: first.command.installId,
+          skillId: first.command.skillId,
+          revision: first.command.revision,
+          ok: true,
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(
+          messages.some(
+            (message) => (message.command as { kind?: string } | undefined)?.kind === 'prompt',
+          ),
+        ).toBe(true),
+      );
+      expect(closeCode).toBeUndefined();
+      expect(current.markedDelivered.filter((id) => id.includes(':'))).toEqual([]);
+      expect(current.registry.canExecute(current.agentA.agent.id)).toBe(true);
+    } finally {
+      socket.close();
+    }
+  });
+
   it('fails the start with skill_install_failed when the skill FETCH is rejected', async () => {
     const session = sessionRow(
       'a0000000-0000-4000-8000-000000000001',
