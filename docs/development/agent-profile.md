@@ -52,6 +52,13 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   if the lineup cannot keep the tiers above apart. Use the `slow` role
   for hard-trigger judgment and Full blueprints that cross auth,
   credentials, raw sockets, or `term/`.
+- **Orchestra seats (29.6, #404):** the pilot and `worker/strong` run the
+  standard launch profile; `worker/omp-1…3` run the free one. The loop
+  starts each session with `--config <seat overlay>` and the profiles stay
+  outside this repository (the rule above). An implementer that meets a
+  model error stops and reports; it never widens its own configuration,
+  and the provider configuration's read-only status is recorded in
+  [`coding-orchestra.md`](coding-orchestra.md) § Model profiles and cost.
 - **Role agents** (`.omp/agents/`, spawned via the task item's `agent`):
 
   | Role | Agent definition | Frontmatter model | Effort |
