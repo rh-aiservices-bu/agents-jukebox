@@ -646,7 +646,7 @@ export function registerSessionRoutes(
       }
       return reply.code(200).send({
         savePoints: result.value.savePoints,
-        memory: { ready: true, lastErrorCode: null },
+        memory: memory.status(agentId),
       });
     },
   );
@@ -797,6 +797,7 @@ export function registerSessionRoutes(
       }
       if (url === null) {
         await store.clear(agentId);
+        deps.memory?.setRemote(agentId, null);
         auditWrite(req, AUDIT_EVENTS.memoryRemoteSet, {
           agentId,
           haveUrl: false,
@@ -808,6 +809,9 @@ export function registerSessionRoutes(
           .send({ url: null, credentialName: null, lastPushAt: null, lastErrorCode: null });
       }
       const saved = await store.set(agentId, { url, credentialName });
+      // A live host pushes after every commit; it holds only the URL and the
+      // credential NAME (the value is requested frame-by-frame at push time).
+      deps.memory?.setRemote(agentId, { url, credentialName });
       auditWrite(req, AUDIT_EVENTS.memoryRemoteSet, {
         agentId,
         haveUrl: true,
@@ -842,6 +846,7 @@ export function registerSessionRoutes(
       if (!deps.channels.has(agentId)) {
         return reply.code(409).send(AGENT_NOT_RUNNING);
       }
+      memory.setRemote(agentId, { url: row.url, credentialName: row.credentialName });
       let credential: string | undefined;
       if (row.credentialName !== null) {
         credential = deps.credentialValue?.(agentId, row.credentialName);

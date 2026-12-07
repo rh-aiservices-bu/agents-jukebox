@@ -362,6 +362,7 @@ export class SessionHost {
       case 'save_point_revert':
       case 'save_point_tag':
       case 'memory_push':
+      case 'memory_remote_set':
       case 'memory_credential_reply':
         this.memory?.handleFrame(frame);
         return;

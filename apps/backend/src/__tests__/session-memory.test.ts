@@ -52,7 +52,11 @@ interface Fixture {
   live: Set<string>;
 }
 
-async function createFixture(opts?: { live?: boolean; supported?: boolean }): Promise<Fixture> {
+async function createFixture(opts?: {
+  live?: boolean;
+  supported?: boolean;
+  bootStatus?: boolean;
+}): Promise<Fixture> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
   const memory = createMemorySessions({ agentStatusOf: () => 'running' });
@@ -183,6 +187,10 @@ async function createFixture(opts?: { live?: boolean; supported?: boolean }): Pr
   });
   if (opts?.supported !== false) {
     memoryBroker.setSupported(agentA.id, true);
+  }
+  if (opts?.bootStatus !== false) {
+    // The host's boot status frame (`memory_status ready` after `git status`).
+    memoryBroker.handleFrame(agentA.id, { type: 'memory_status', state: 'ready' });
   }
 
   const registry: ChannelRegistry = {
@@ -336,6 +344,30 @@ describe('#381 save-point authorization matrix', () => {
         savePoints: [{ id: COMMIT, turn: 1, filesChanged: 2, tags: ['baseline'] }],
         memory: { ready: true, lastErrorCode: null },
       });
+    } finally {
+      await fixture.app.close();
+    }
+  });
+
+  it('reports the host memory status: unknown by default, healthy after ready, failed with its code', async () => {
+    const fixture = await createFixture({ bootStatus: false });
+    try {
+      const list = async () =>
+        (await as(fixture, OWNER)({ method: 'GET', url: savePointsUrl(fixture.agentId) })).json()
+          .memory;
+      // Unknown until the host says otherwise: never a hardcoded ready.
+      expect(await list()).toEqual({ ready: false, lastErrorCode: null });
+      fixture.memoryBroker.handleFrame(fixture.agentId, {
+        type: 'memory_status',
+        state: 'ready',
+      });
+      expect(await list()).toEqual({ ready: true, lastErrorCode: null });
+      fixture.memoryBroker.handleFrame(fixture.agentId, {
+        type: 'memory_status',
+        state: 'push_failed',
+        code: 'auth',
+      });
+      expect(await list()).toEqual({ ready: false, lastErrorCode: 'auth' });
     } finally {
       await fixture.app.close();
     }

@@ -206,7 +206,18 @@ export const MEMORY_ARCHIVE_RESERVED_NAMES = [
 ] as const;
 
 export function isReservedArchivePath(relativePath: string): boolean {
-  const first = relativePath.split('/')[0] ?? '';
+  const segments = relativePath.split('/');
+  const first = segments[0] ?? '';
+  // The git metadir, a git ignore file and the managed-skill marker store are
+  // never imported into (or exported from) a live home: an archive must not
+  // write `.git/config`, replace `.gitignore` or forge `.jukebox-skill.json`.
+  if (
+    segments.some(
+      (segment) => segment === '.git' || segment === '.gitignore' || segment.startsWith('.jukebox'),
+    )
+  ) {
+    return true;
+  }
   if ((MEMORY_ARCHIVE_RESERVED_PREFIXES as readonly string[]).some((p) => first.startsWith(p))) {
     return true;
   }

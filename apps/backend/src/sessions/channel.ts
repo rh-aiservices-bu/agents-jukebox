@@ -226,6 +226,14 @@ export interface SessionChannelDeps {
   /** #381 — the save-point broker: the hello's `memory` feature and the
    *  result frames are dispatched to it. */
   memory?: MemoryBroker;
+  /** #381 — the remote row at hello, so a restarted host knows to push after
+   *  every commit (URL + credential NAME only). */
+  memoryRemoteConfig?: (
+    agentId: string,
+  ) => Promise<{ url: string; credentialName: string | null } | undefined>;
+  /** #381 — the push-time credential lookup (the in-memory relay); the value
+   *  rides one reply frame and is never logged or stored. */
+  memoryCredential?: (agentId: string, credentialName: string) => string | undefined;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -885,6 +893,20 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       deps.files?.setSupported(agentId, frame.features?.includes('files') === true);
       deps.memory?.setSupported(agentId, frame.features?.includes('memory') === true);
+      if (frame.features?.includes('memory') === true && deps.memoryRemoteConfig !== undefined) {
+        // The host keeps no copy across restarts: hand it the current remote
+        // (or null) so the per-turn push works from the first commit.
+        void deps
+          .memoryRemoteConfig(agentId)
+          .then((remote) =>
+            send(ws, {
+              type: 'memory_remote_set',
+              url: remote?.url ?? null,
+              credentialName: remote?.credentialName ?? null,
+            }),
+          )
+          .catch(() => undefined);
+      }
       deps.log.info({ agentId }, 'session channel open');
       try {
         const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
@@ -1185,6 +1207,25 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             code === 'io'
               ? { code }
               : {}),
+          });
+          return;
+        }
+        case 'memory_credential_request': {
+          // #381 — the host asks for the relayed value at push time. The
+          // value rides only this reply frame; no log line carries it.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame) || frame.type !== 'memory_credential_request') {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          const credential = deps.memoryCredential?.(agentId, frame.credentialName);
+          send(ws, {
+            type: 'memory_credential_reply',
+            requestId: frame.requestId,
+            ...(typeof credential === 'string' && credential.length > 0 ? { credential } : {}),
           });
           return;
         }

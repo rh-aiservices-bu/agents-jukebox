@@ -1308,7 +1308,12 @@ export class FileService {
         }
       };
       verify('');
-      const merge = (srcRel: string, dstRel: string): void => {
+      // Plan the whole merge BEFORE touching the target: every collision, type
+      // mismatch and symlink is refused while the target is still byte-for-byte
+      // what it was. A late collision therefore never leaves a half-merged
+      // directory behind.
+      const renames: Array<{ src: string; dst: string }> = [];
+      const plan = (srcRel: string, dstRel: string): void => {
         for (const name of readdirSync(root(srcRel))) {
           const src = srcRel === '' ? name : `${srcRel}/${name}`;
           const dst = dstRel === '' ? name : `${dstRel}/${name}`;
@@ -1329,14 +1334,17 @@ export class FileService {
               throw new ArchiveError('invalid_entry');
             }
             if (srcStat.isDirectory()) {
-              merge(src, dst);
+              plan(src, dst);
               continue;
             }
           }
-          renameSync(root(src), atDirectory(targetFd, dst));
+          renames.push({ src: root(src), dst: atDirectory(targetFd, dst) });
         }
       };
-      merge('', '');
+      plan('', '');
+      for (const rename of renames) {
+        renameSync(rename.src, rename.dst);
+      }
       return { bytes, entries: entries.length };
     } finally {
       try {

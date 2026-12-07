@@ -324,6 +324,55 @@ describe('FileService archives', () => {
     }
   });
 
+  it('refuses .git, .gitignore and the managed-skill marker tree, writing nothing', async () => {
+    const fixture = importFixture();
+    try {
+      for (const name of ['.git/config', '.gitignore', 'skills/.jukebox/x']) {
+        const result = await runImport(fixture, 'restore', tarWith([{ name, data: 'x' }]));
+        expect(result, name).toMatchObject({ ok: false, code: 'invalid_path' });
+        expect(existsSync(join(fixture.home, 'restore', ...name.split('/'))), name).toBe(false);
+      }
+      const targetEntries = execFileSync('ls', ['-A', join(fixture.home, 'restore')], {
+        encoding: 'utf8',
+      }).trim();
+      expect(targetEntries).toBe('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('refuses a late collision before renaming anything and leaves the target byte-identical', async () => {
+    const fixture = importFixture();
+    try {
+      mkdirSync(join(fixture.home, 'restore', 'zzz'), { recursive: true });
+      writeFileSync(join(fixture.home, 'restore', 'zzz', 'keep.txt'), 'keep');
+      writeFileSync(join(fixture.home, 'restore', 'aaa.txt'), 'original');
+      const result = await runImport(
+        fixture,
+        'restore',
+        tarWith([
+          // The valid entry plans first; the type collision comes last.
+          { name: 'bbb.txt', data: 'new' },
+          { name: 'aaa.txt', data: 'replacement' },
+          { name: 'zzz', data: 'file-over-directory' },
+        ]),
+      );
+      expect(result).toMatchObject({ ok: false, code: 'invalid_path' });
+      // Nothing from the archive was applied: the target is byte-identical.
+      expect(readFileSync(join(fixture.home, 'restore', 'aaa.txt'), 'utf8')).toBe('original');
+      expect(existsSync(join(fixture.home, 'restore', 'bbb.txt'))).toBe(false);
+      expect(readFileSync(join(fixture.home, 'restore', 'zzz', 'keep.txt'), 'utf8')).toBe('keep');
+      const leftovers = execFileSync(
+        'find',
+        [join(fixture.home, 'restore'), '-name', '.jukebox-upload-*'],
+        { encoding: 'utf8' },
+      ).trim();
+      expect(leftovers).toBe('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
   it('refuses an archive above the carried byte cap before reading a chunk', async () => {
     const fixture = importFixture();
     try {

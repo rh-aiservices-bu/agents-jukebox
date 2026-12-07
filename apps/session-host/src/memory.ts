@@ -17,6 +17,7 @@
 // - invariant 9: no file content, no stderr text (which can embed the URL) and
 //   no path beyond the fixed memory dir ever reaches a log line.
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -158,6 +159,15 @@ export class MemoryRepo {
   private readonly busy = new Set<'metadata' | 'push'>();
   private readonly pending = new Map<string, Op>();
   private lastErrorCode: string | null = null;
+  /** The backend owns the row; the host holds only the last copy it sent
+   *  (hello or a PUT), so a per-turn push never needs the console first. */
+  private remote: { url: string; credentialName: string | null } | null = null;
+  /** One push-time credential request per auto-push; the value is only ever
+   *  handed to the git child's environment. */
+  private readonly credentialWaiters = new Map<
+    string,
+    { timer: NodeJS.Timeout; resolve: (value: string | undefined) => void }
+  >();
 
   constructor(options: MemoryRepoOptions) {
     this.options = options;
@@ -206,12 +216,20 @@ export class MemoryRepo {
   }
 
   /** Called by the host after a turn ended (prompt result or prompt failure).
-   *  Never awaited by the turn path: a slow git must not delay the console. */
+   *  Never awaited by the turn path: a slow git must not delay the console.
+   *  A commit is followed by the per-turn push when a remote is configured;
+   *  a failed push is a setup problem and never fails the turn. */
   afterTurn(sessionId: string): void {
     if (this.dir === undefined) {
       return;
     }
-    this.chain = this.chain.then(() => this.commitTurn(sessionId)).catch(() => this.fail('io'));
+    this.chain = this.chain
+      .then(async () => {
+        if (await this.commitTurn(sessionId)) {
+          await this.autoPush();
+        }
+      })
+      .catch(() => this.fail('io'));
   }
 
   /** Test seam and shutdown aid: resolves when every queued git operation
@@ -235,6 +253,19 @@ export class MemoryRepo {
       case 'memory_push':
         this.push(frame.requestId, frame.url, frame.credential);
         return;
+      case 'memory_remote_set':
+        this.remote =
+          frame.url === null ? null : { url: frame.url, credentialName: frame.credentialName };
+        return;
+      case 'memory_credential_reply': {
+        const waiter = this.credentialWaiters.get(frame.requestId);
+        if (waiter !== undefined) {
+          this.credentialWaiters.delete(frame.requestId);
+          clearTimeout(waiter.timer);
+          waiter.resolve(frame.credential);
+        }
+        return;
+      }
       default:
         return;
     }
@@ -245,6 +276,11 @@ export class MemoryRepo {
       clearTimeout(op.timer);
     }
     this.pending.clear();
+    for (const waiter of this.credentialWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(undefined);
+    }
+    this.credentialWaiters.clear();
   }
 
   private metadata(requestId: string, run: () => Promise<void>): void {
@@ -304,35 +340,36 @@ export class MemoryRepo {
       });
   }
 
-  private async commitTurn(sessionId: string): Promise<void> {
+  /** Returns true only when a commit was created (the caller then pushes). */
+  private async commitTurn(sessionId: string): Promise<boolean> {
     if (this.dir === undefined) {
-      return;
+      return false;
     }
     const status = await this.git(['status', '--porcelain'], this.opTimeoutMs);
     if (status.code !== 0) {
       this.fail('io');
-      return;
+      return false;
     }
     if (status.stdout.trim() === '') {
-      return;
+      return false;
     }
-    const paths = this.stageablePaths();
+    const paths = await this.stageablePaths();
     if (paths.length > 0) {
       const add = await this.git(['add', '-A', '--', ...paths], this.opTimeoutMs);
       if (add.code !== 0) {
         this.fail('io');
-        return;
+        return false;
       }
     }
     const staged = await this.git(['diff', '--cached', '--quiet'], this.opTimeoutMs);
     // exit 0 = no staged difference; exit 1 = staged changes; anything else is
     // a git failure.
     if (staged.code === 0) {
-      return;
+      return false;
     }
     if (staged.code !== 1) {
       this.fail('io');
-      return;
+      return false;
     }
     const count = await this.git(['rev-list', '--count', 'HEAD'], this.opTimeoutMs);
     const turn = count.code === 0 ? Number(count.stdout.trim()) + 1 : 1;
@@ -351,15 +388,19 @@ export class MemoryRepo {
     );
     if (commit.code !== 0) {
       this.fail('io');
-      return;
+      return false;
     }
     this.lastErrorCode = null;
+    this.options.send({ type: 'memory_status', state: 'ready' });
+    return true;
   }
 
   /** The only paths a turn stages: memories, SOUL.md, and real marker-less
    *  skill directories. A symlink or a `.jukebox-skill.json` directory is a
-   *  managed offering skill and is never versioned. */
-  private stageablePaths(): string[] {
+   *  managed offering skill and is never versioned. Tracked paths that
+   *  vanished are included too, so `git add -A` records the deletion (a
+   *  removed skill directory or SOUL.md is a change like any other). */
+  private async stageablePaths(): Promise<string[]> {
     const dir = this.dir as string;
     const paths: string[] = [];
     for (const name of ['memories', 'SOUL.md']) {
@@ -384,11 +425,50 @@ export class MemoryRepo {
           }
           paths.push(`skills/${entry}`);
         } catch {
-          // Vanished between readdir and lstat: nothing to stage.
+          // Vanished between readdir and lstat: it is tracked-or-gone, and the
+          // tracked set below stages the deletion.
         }
       }
     } catch {
       // No skills directory.
+    }
+    // Deletions: a pathspec only matches a vanished path when git tracks it.
+    const tracked = await this.git(
+      ['ls-files', '--', 'memories', 'SOUL.md', 'skills'],
+      this.opTimeoutMs,
+    );
+    if (tracked.code !== 0) {
+      return paths;
+    }
+    const roots = new Set<string>();
+    for (const line of tracked.stdout.split('\n')) {
+      const path = line.trim();
+      if (path === 'SOUL.md') {
+        roots.add('SOUL.md');
+      } else if (path.startsWith('memories/')) {
+        roots.add('memories');
+      } else if (path.startsWith('skills/')) {
+        const top = path.split('/')[1];
+        if (top !== undefined && top !== '') {
+          roots.add(`skills/${top}`);
+        }
+      }
+    }
+    for (const root of roots) {
+      if (paths.includes(root)) {
+        continue;
+      }
+      if (root.startsWith('skills/')) {
+        // A directory that now carries the marker became managed and is not
+        // versioned any more; everything else (including a vanished one) is
+        // staged so its deletion is recorded.
+        if (existsSync(join(dir, root, SKILL_MARKER))) {
+          continue;
+        }
+        paths.push(root);
+      } else if (!existsSync(join(dir, root))) {
+        paths.push(root);
+      }
     }
     return paths;
   }
@@ -524,6 +604,9 @@ export class MemoryRepo {
     const head = await this.git(['rev-parse', 'HEAD'], this.opTimeoutMs);
     const newSha = head.code === 0 ? head.stdout.trim() : short;
     const savePoint = await this.savePointFor(newSha);
+    // The revert created a commit: the configured remote gets it too, after
+    // the answer (the push never delays or fails the metadata operation).
+    this.enqueueAutoPush();
     this.options.send({
       type: 'save_point_op_result',
       requestId,
@@ -607,15 +690,24 @@ export class MemoryRepo {
     url: string,
     credential: string | undefined,
   ): Promise<void> {
+    const code = await this.pushToRemote(url, credential);
+    if (code === null) {
+      this.lastErrorCode = null;
+      this.options.send({ type: 'memory_push_result', requestId, ok: true });
+      return;
+    }
+    this.markPushFailure(code);
+    this.options.send({ type: 'memory_push_result', requestId, ok: false, code });
+  }
+
+  /** The one git push command: `null` on success, the mapped code otherwise. */
+  private async pushToRemote(
+    url: string,
+    credential: string | undefined,
+  ): Promise<MemoryPushErrorCode | null> {
     if (credential !== undefined && !/^https?:\/\//i.test(url)) {
       // No header semantics for ssh/scp: a credential is not usable there.
-      this.options.send({
-        type: 'memory_push_result',
-        requestId,
-        ok: false,
-        code: 'credential_unavailable',
-      });
-      return;
+      return 'credential_unavailable';
     }
     const extra: Record<string, string> =
       credential === undefined
@@ -630,16 +722,66 @@ export class MemoryRepo {
       this.pushTimeoutMs,
       gitEnv(extra),
     );
-    if (result.code === 0) {
-      this.lastErrorCode = null;
-      this.options.send({ type: 'memory_push_result', requestId, ok: true });
+    return result.code === 0 ? null : classifyPushFailure(result.stderr);
+  }
+
+  /** Per-turn push: only with a remote; the credential value is requested
+   *  from the console at push time and never kept here. Never throws. */
+  private async autoPush(): Promise<void> {
+    const remote = this.remote;
+    if (remote === null || this.dir === undefined) {
       return;
     }
-    const code = classifyPushFailure(result.stderr);
+    let credential: string | undefined;
+    if (remote.credentialName !== null) {
+      credential = await this.requestCredential(remote.credentialName);
+      if (credential === undefined) {
+        this.markPushFailure('credential_unavailable');
+        return;
+      }
+    }
+    const code = await this.pushToRemote(remote.url, credential);
+    if (code === null) {
+      this.lastErrorCode = null;
+      this.options.send({ type: 'memory_status', state: 'ready' });
+      return;
+    }
+    this.markPushFailure(code);
+  }
+
+  /** Queue a push behind the serialised git chain without delaying the
+   *  caller's answer. */
+  private enqueueAutoPush(): void {
+    if (this.remote === null || this.dir === undefined) {
+      return;
+    }
+    this.chain = this.chain.then(() => this.autoPush()).catch(() => undefined);
+  }
+
+  private requestCredential(name: string): Promise<string | undefined> {
+    const { promise, resolve } = Promise.withResolvers<string | undefined>();
+    const requestId = randomUUID();
+    const timer = setTimeout(() => {
+      this.credentialWaiters.delete(requestId);
+      resolve(undefined);
+    }, this.opTimeoutMs);
+    timer.unref?.();
+    this.credentialWaiters.set(requestId, {
+      timer,
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+    });
+    this.options.send({ type: 'memory_credential_request', requestId, credentialName: name });
+    return promise;
+  }
+
+  private markPushFailure(code: string): void {
     this.lastErrorCode = code;
     // Never log stderr: it can embed the URL with a username and server text.
     this.options.log({ level: 'warn', code });
-    this.options.send({ type: 'memory_push_result', requestId, ok: false, code });
+    this.options.send({ type: 'memory_status', state: 'push_failed', code });
   }
 
   private fail(code: string): void {

@@ -677,12 +677,22 @@ export interface MemoryPushResultFrame {
   ok: boolean;
   code?: MemoryPushErrorCode;
 }
-/** Unsolicited setup state (never content): `ready` after the first
- *  successful `git status`, `save_point_failed` with a fixed code. */
+/** Unsolicited setup state (never content): `ready` after a successful
+ *  `git status` or commit, `save_point_failed` with a fixed code after a
+ *  failed commit, `push_failed` with a push code after a failed per-turn
+ *  push (a setup problem, never a turn failure). */
 export interface MemoryStatusFrame {
   type: 'memory_status';
-  state: 'ready' | 'save_point_failed';
+  state: 'ready' | 'save_point_failed' | 'push_failed';
   code?: string;
+}
+/** Console → host: the per-agent remote the backend owns (`url: null`
+ *  clears it). The host keeps only this in memory; it is resent at hello and
+ *  after every PUT. A credential NAME rides it, never a value. */
+export interface MemoryRemoteSetFrame {
+  type: 'memory_remote_set';
+  url: string | null;
+  credentialName: string | null;
 }
 /** Host → console: the console resumes a push that found no in-memory value
  *  by requesting the named credential over the authenticated channel. */
@@ -727,6 +737,7 @@ export type SessionFrame =
   | MemoryPushFrame
   | MemoryPushResultFrame
   | MemoryStatusFrame
+  | MemoryRemoteSetFrame
   | MemoryCredentialRequestFrame
   | MemoryCredentialReplyFrame;
 
@@ -1065,9 +1076,17 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       );
     case 'memory_status':
       return (
-        (value.state === 'ready' || value.state === 'save_point_failed') &&
+        (value.state === 'ready' ||
+          value.state === 'save_point_failed' ||
+          value.state === 'push_failed') &&
         (value.code === undefined ||
           (typeof value.code === 'string' && value.code.length > 0 && value.code.length <= 64))
+      );
+    case 'memory_remote_set':
+      return (
+        (value.url === null || parseMemoryRemoteUrl(value.url) !== undefined) &&
+        (value.credentialName === null ||
+          (isNonEmptyString(value.credentialName) && value.credentialName.length <= 128))
       );
     case 'memory_credential_request':
       return (
