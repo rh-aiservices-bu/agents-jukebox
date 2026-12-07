@@ -401,13 +401,16 @@ load_params() {
   # quota; see params.env.example for the sizing formula.
   : "${AGENT_MAX_PER_USER:=5}"
   : "${AGENT_MAX_KEPT_VOLUMES_PER_USER:=5}"
-  # #401 — agent volumes. The class is the legacy shared STORAGE_CLASS_RWX
-  # when a params file still sets it, else the cluster's default class. The
-  # access mode follows that legacy pair (RWX) only when the effective class
-  # IS the STORAGE_CLASS_RWX value, so every pre-#401 params file keeps
-  # today's behaviour while a params file naming its own single-attach class
-  # gets ReadWriteOnce. An explicit AGENT_VOLUME_ACCESS_MODE always wins.
-  : "${AGENT_VOLUME_STORAGE_CLASS:=${STORAGE_CLASS_RWX:-}}"
+  # #401 — agent volumes. An OMITTED class inherits the legacy shared
+  # STORAGE_CLASS_RWX (the pre-#401 pair); an EXPLICIT EMPTY class means the
+  # cluster's default class and must not fall back to it. The access mode
+  # follows the legacy pair (RWX) only when the effective class IS the
+  # STORAGE_CLASS_RWX value, so every pre-#401 params file keeps today's
+  # behaviour while a params file naming its own single-attach class gets
+  # ReadWriteOnce. An explicit AGENT_VOLUME_ACCESS_MODE always wins.
+  if [ -z "${AGENT_VOLUME_STORAGE_CLASS+x}" ]; then
+    AGENT_VOLUME_STORAGE_CLASS="${STORAGE_CLASS_RWX:-}"
+  fi
   if [ -z "${AGENT_VOLUME_ACCESS_MODE:-}" ]; then
     if [ -n "${STORAGE_CLASS_RWX:-}" ] && [ "$AGENT_VOLUME_STORAGE_CLASS" = "$STORAGE_CLASS_RWX" ]; then
       AGENT_VOLUME_ACCESS_MODE=ReadWriteMany
