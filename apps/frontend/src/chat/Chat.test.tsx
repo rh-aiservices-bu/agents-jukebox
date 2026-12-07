@@ -1,4 +1,4 @@
-import type { NetworkRequestsResponse, SessionSummary } from '@agents-jukebox/shared';
+import type { NetworkRequestsResponse, SessionEvent, SessionSummary } from '@agents-jukebox/shared';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { type ReactElement, StrictMode } from 'react';
 import { MemoryRouter, useLocation } from 'react-router';
@@ -643,6 +643,185 @@ describe('Chat', () => {
     expect(screen.getByText(limitCopy)).toBeInTheDocument();
     // The agent's own first event means the queued message was answered.
     act(() => streams.current()?.emit(statusEvent({ seq: 3, state: 'working' })));
+    await waitFor(() => expect(screen.queryByText(limitCopy)).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('a pending wake survives a conversation switch and ignores the other session’s events', async () => {
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        // A stored answer far above the wake's baseline: unrelated history.
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: {
+            events: [messageEvent({ seq: 8, role: 'agent', text: 'Older answer', final: true })],
+            nextSeq: 8,
+          },
+        },
+        [`POST ${SESSIONS_PATH}/s2/messages`]: {
+          status: 202,
+          body: { sessionId: 's2', seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText('Waking the agent…')).toBeInTheDocument();
+
+    // The other conversation's stored answer and live event are not answers
+    // to the message queued in s2: the wake stays.
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream?after=8`));
+    act(() => streams.current()?.open());
+    expect(await screen.findByText('Older answer')).toBeInTheDocument();
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+    act(() => streams.current()?.emit(statusEvent({ seq: 9, state: 'working' })));
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    // Back in the target conversation the pending notice is intact and that
+    // conversation's own first agent event ends it.
+    fireEvent.click(screen.getAllByRole('button', { name: /Newest topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    act(() => streams.current()?.open());
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+    act(() => streams.current()?.emit(statusEvent({ seq: 3, state: 'working' })));
+    await waitFor(() => expect(screen.queryByText('Waking the agent…')).toBeNull());
+  });
+
+  it('a cap refusal keeps its Retry across a conversation switch and clears on the target’s answer', async () => {
+    const limitCopy = 'The maximum number of running agents has been reached (1).';
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: {
+            events: [messageEvent({ seq: 8, role: 'agent', text: 'Older answer', final: true })],
+            nextSeq: 8,
+          },
+        },
+        [`POST ${SESSIONS_PATH}/s2/messages`]: {
+          status: 409,
+          body: {
+            error: { code: 'running_limit_reached', message: limitCopy },
+            wakeTimeoutMs: 60_000,
+          },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Capped message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText(limitCopy)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+    // The failure is about the message queued in s2: switching conversations
+    // must not resolve it with an unrelated answer.
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream?after=8`));
+    act(() => streams.current()?.open());
+    expect(await screen.findByText('Older answer')).toBeInTheDocument();
+    expect(screen.getByText(limitCopy)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+    // Back in s2 the pending failure and its Retry are intact; the answer to
+    // the queued message clears both.
+    fireEvent.click(screen.getAllByRole('button', { name: /Newest topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    act(() => streams.current()?.open());
+    expect(screen.getByText(limitCopy)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    act(() => streams.current()?.emit(statusEvent({ seq: 3, state: 'working' })));
+    await waitFor(() => expect(screen.queryByText(limitCopy)).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('an answer recorded while another conversation is open clears the wake on return', async () => {
+    const limitCopy = 'The maximum number of running agents has been reached (1).';
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    // The stored s2 conversation gains the agent's answer while s1 is open:
+    // returning to s2 reloads the backlog, and the pending failure must end
+    // exactly as it would have with s2 on screen the whole time.
+    const s2Backlog: { events: SessionEvent[]; nextSeq: number } = { events: [], nextSeq: 0 };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: { status: 200, body: s2Backlog },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`POST ${SESSIONS_PATH}/s2/messages`]: {
+          status: 409,
+          body: {
+            error: { code: 'running_limit_reached', message: limitCopy },
+            wakeTimeoutMs: 60_000,
+          },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Capped message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(await screen.findByText(limitCopy)).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
+    act(() => streams.current()?.open());
+    // The agent answered the queued message while s1 was on screen.
+    s2Backlog.events = [messageEvent({ seq: 3, role: 'agent', text: 'The answer', final: true })];
+    s2Backlog.nextSeq = 3;
+    fireEvent.click(screen.getAllByRole('button', { name: /Newest topic/ })[0] as HTMLElement);
+    await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream?after=3`));
+    expect(await screen.findByText('The answer')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByText(limitCopy)).toBeNull());
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
