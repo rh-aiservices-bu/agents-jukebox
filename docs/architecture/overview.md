@@ -63,9 +63,10 @@ approved, and the admin global ceiling (ADR-012 as amended; #91 moved
 it into DB-backed administration: the saved policy, else the deployment
 default),
 the merged environment — admin shared env → agent env (wins key-for-key
-except #85's reserved names) → derived inference env → `HOME` forced last
-(ADR-012) — and the agent's state and recreated (generation bump) when a
-startup-only setting changes. Host policy changes (the allowed websites, approved pending
+except #85's reserved names) → derived inference env → `HOME` forced last,
+then `HERMES_HOME` forced for hmbox and dropped for every harness when a
+caller set it (ADR-012; #378) — and the agent's state and recreated
+(generation bump) when a startup-only setting changes. Host policy changes (the allowed websites, approved pending
 rules) apply live — the supervisor settings poll reloads them, no
 restart needed (S11 Q2, 2026-11-02); an `env` change marks the agent
 restart required, cleared by a restart/recreate plus
@@ -262,8 +263,10 @@ different name:
   the sandbox environment at load. `OPENAI_BASE_URL`/`OPENAI_MODEL` env
   alone is not enough, and `config.yaml` is written once, idempotently, by
   the image's `hmbox-init` wrapper; `OPENAI_API_KEY` rides the credential
-  profile. `HERMES_HOME=/sandbox/home/.hermes` is inside the agent volume,
-  so config, skills and state survive a recreate.
+  profile. `HERMES_HOME=/sandbox/home/.hermes` is platform-set —
+  `HERMES_HOME` is reserved, `composeAgentEnvironment` forces it for hmbox
+  and the Terminal shim forces it per invocation — and it is inside the
+  agent volume, so config, skills and state survive a recreate.
 
 Neither key set is the "inference wiring off" state (today's behaviour,
 unchanged); setting exactly one, or a value that fails validation, or a
@@ -333,9 +336,10 @@ compile-time-literal shell function of the CLI's own name
 time and falls back to the bare CLI when it is unset; the bootstrap also
 sets it as the tmux server's `default-command`, so a later window or pane
 opened without a command of its own gets it too (#154) — never a config
-coupling in `term.ts`. hmbox needs no CLI flag shim: its shim only runs
-`hmbox-init` (the template writer) and then the bare `hermes`, which reads
-`$HERMES_HOME/config.yaml`.
+coupling in `term.ts`. hmbox needs no CLI flag shim: its shim runs
+`hmbox-init` (the template writer) and then `hermes` with
+`HERMES_HOME="$HOME/.hermes"` forced, so the CLI reads the same
+agent-volume `config.yaml` as the ACP session.
 
 ccbox is wired (derived env, profile credential, binary) and its prompt
 works, but no turn completes: Claude Code 2.1.303 sends

@@ -46,6 +46,11 @@ export const AGENT_ENV_RESERVED_NAMES: readonly string[] = [
   'HOME',
   'PATH',
   'USER',
+  // #378 — Hermes's state directory is platform-set on the agent volume: the
+  // hmbox image wrappers derive it from `$HOME`, and `composeAgentEnvironment`
+  // forces it for hmbox (the term shim does too), so neither an agent env nor
+  // a shared-env value may move Hermes state off the persisted volume.
+  'HERMES_HOME',
   // the harness-agnostic union of the derived inference keys
   // (apps/backend/src/launch/inference-env.ts derivedEnvFor/derivedKeysFor):
   'JUKEBOX_LLM_BASE_URL',

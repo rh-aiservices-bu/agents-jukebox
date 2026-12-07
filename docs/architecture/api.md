@@ -1198,8 +1198,8 @@ merges at the gateway, S11 Q4; a revoke recomposes and applies, #193),
 while an `env` change is create-time only and credential changes are NOT
 live (#87 still bumps via `bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
-(`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
-keys), and values must be strings of at most 4096 characters without
+(`HOME`/`PATH`/`USER`/`HERMES_HOME`, `TMUX*`, `JUKEBOX_*`, the derived
+inference keys), and values must be strings of at most 4096 characters without
 control characters and must not start with `openshell:`; a schema-level
 guard rejects credential-shaped names and values. A `*.domain` host is
 rejected (`400 invalid_host` — wildcard hosts are not supported; list

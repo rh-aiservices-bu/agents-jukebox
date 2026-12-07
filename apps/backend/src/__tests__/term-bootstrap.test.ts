@@ -55,7 +55,8 @@ const SHIM_TABLE: Record<string, string> = {
     'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
   hermes:
-    'hermes() { hmbox-init >/dev/null 2>&1 || :; command hermes "$@"; }; ' + 'export -f hermes; ',
+    'hermes() { hmbox-init >/dev/null 2>&1 || :; ' +
+    'env HERMES_HOME="$HOME/.hermes" hermes "$@"; }; export -f hermes; ',
 };
 
 // #201 — the tap path the wrapper installs, mirrored from
@@ -446,6 +447,7 @@ describe('harnessNewWindowCommand', () => {
     const command = harnessNewWindowCommand('hermes');
     expect(command).not.toBe('');
     expect(command).toContain('hmbox-init');
+    expect(command).toContain('HERMES_HOME="$HOME/.hermes"');
     expect(command).toContain('export -f hermes;');
   });
 
@@ -609,6 +611,21 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     const result = runShim(bin, 'hermes', 'a', {});
     expect(result.status).toBe(0);
     expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a']);
+  });
+
+  it('hermes: the CLI runs with HERMES_HOME forced to $HOME/.hermes, overriding an inherited value (#378)', async () => {
+    const bin = await makeStubBin();
+    // This stub reports the state dir its environment names, then argv.
+    await writeFile(
+      join(bin, 'hermes'),
+      '#!/bin/sh\nprintf "HERMES_HOME=%s\\n" "$HERMES_HOME"\nfor a in "$@"; do printf "%s\\n" "$a"; done\n',
+    );
+    await chmod(join(bin, 'hermes'), 0o755);
+    const result = runShim(bin, 'hermes', 'a "b c"', { HERMES_HOME: '/tmp/off-volume' });
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n').filter(Boolean);
+    expect(lines[0]).toBe(`HERMES_HOME=${bin}/.hermes`);
+    expect(lines.slice(1)).toEqual(['a', 'b c']);
   });
 
   it('export -f survives exec bash -c, so a re-run after exec still sees the function', async () => {

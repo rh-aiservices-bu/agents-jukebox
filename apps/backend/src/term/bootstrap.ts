@@ -172,9 +172,16 @@ const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
   // three OPENAI_* names are non-empty and never overwrites an existing
   // config. Its failure is ignored so the terminal still opens on an empty
   // volume or before credentials are attached; without credentials Hermes
-  // keeps its own first-run/setup path. Fixed literal, no interpolation.
+  // keeps its own first-run/setup path. The CLI runs with `HERMES_HOME`
+  // forced to `$HOME/.hermes` — the same agent-volume path `hmbox-session`
+  // exports and `composeAgentEnvironment` composes — so a user-set sandbox
+  // value can never move Terminal's state off the volume, where it would
+  // diverge from the ACP session and not survive a recreate. `env` resolves
+  // the external binary from PATH (never the exported shell function).
+  // Fixed literal, no interpolation.
   hermes:
-    'hermes() { hmbox-init >/dev/null 2>&1 || :; command hermes "$@"; }; ' + 'export -f hermes; ',
+    'hermes() { hmbox-init >/dev/null 2>&1 || :; ' +
+    'env HERMES_HOME="$HOME/.hermes" hermes "$@"; }; export -f hermes; ',
 };
 
 /** `''` for a CLI word with no shim (defined, not thrown). Own-property

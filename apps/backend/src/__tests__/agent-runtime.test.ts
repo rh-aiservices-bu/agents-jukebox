@@ -17,6 +17,7 @@ import {
   agentSandboxName,
   HARNESS_BINARIES,
   HARNESS_NAMES,
+  HARNESS_STATE_DIRS,
   parseImagePin,
   SESSION_ENV_NAMES,
 } from '@agents-jukebox/shared';
@@ -395,18 +396,53 @@ describe('composeAgentEnvironment', () => {
     const env = composeAgentEnvironment(
       'ccbox',
       {},
-      { HOME: 'x', PATH: 'y', TMUX_X: 'z', JUKEBOX_LLM_MODEL: 'm', ANTHROPIC_MODEL: 'a' },
+      {
+        HOME: 'x',
+        PATH: 'y',
+        TMUX_X: 'z',
+        JUKEBOX_LLM_MODEL: 'm',
+        ANTHROPIC_MODEL: 'a',
+        HERMES_HOME: '/tmp/evil',
+      },
       (key) => warned.push(key),
     );
     // HOME is forced last (AGENT_HOME_MOUNT_PATH) — the agent value 'x'
-    // is dropped and the mount path wins; the other four keys are absent.
+    // is dropped and the mount path wins; the other five keys are absent.
     expect(env.HOME).toBe('/sandbox/home');
-    for (const key of ['PATH', 'TMUX_X', 'JUKEBOX_LLM_MODEL', 'ANTHROPIC_MODEL']) {
+    for (const key of ['PATH', 'TMUX_X', 'JUKEBOX_LLM_MODEL', 'ANTHROPIC_MODEL', 'HERMES_HOME']) {
       expect(Object.hasOwn(env, key)).toBe(false);
     }
     expect([...warned].sort()).toEqual(
-      ['ANTHROPIC_MODEL', 'HOME', 'JUKEBOX_LLM_MODEL', 'PATH', 'TMUX_X'].sort(),
+      ['ANTHROPIC_MODEL', 'HOME', 'HERMES_HOME', 'JUKEBOX_LLM_MODEL', 'PATH', 'TMUX_X'].sort(),
     );
+  });
+
+  // #378 — Hermes state must stay on the agent volume, the same directory the
+  // hmbox image wrappers (`hmbox-init`/`hmbox-session`) and the Terminal shim
+  // force and `HARNESS_STATE_DIRS.hmbox` records. The console composes it for
+  // hmbox and never accepts a caller value; non-Hermes harnesses get no key,
+  // so their env stays byte-identical.
+  it('hmbox: HERMES_HOME is forced onto the agent volume and a shared value is dropped', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('hmbox', { HERMES_HOME: '/tmp/evil' }, {}, (key) =>
+      warned.push(key),
+    );
+    expect(env.HERMES_HOME).toBe('/sandbox/home/.hermes');
+    expect(env.HERMES_HOME).toBe(HARNESS_STATE_DIRS.hmbox[0]);
+    expect(warned).toEqual(['HERMES_HOME']);
+  });
+
+  it('hmbox: HERMES_HOME is composed even without shared or agent env', () => {
+    expect(composeAgentEnvironment('hmbox', {}).HERMES_HOME).toBe('/sandbox/home/.hermes');
+  });
+
+  it('non-Hermes harnesses drop a shared-env HERMES_HOME instead of retaining it', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('ccbox', { HERMES_HOME: '/tmp/evil' }, {}, (key) =>
+      warned.push(key),
+    );
+    expect(Object.hasOwn(env, 'HERMES_HOME')).toBe(false);
+    expect(warned).toEqual(['HERMES_HOME']);
   });
 
   it('a shared-env HOME is still dropped and the value still forced with an agent env present', () => {
@@ -448,7 +484,14 @@ describe('composeAgentEnvironment', () => {
   it.each(HARNESS_NAMES)('off: %s adds no JUKEBOX_* key without a session input', (harness) => {
     const env = composeAgentEnvironment(harness, { FOO: 'bar' }, { EXTRA: 'e' });
     expect(Object.keys(env).filter((key) => key.startsWith('JUKEBOX_'))).toEqual([]);
-    expect(env).toEqual({ FOO: 'bar', EXTRA: 'e', HOME: '/sandbox/home' });
+    expect(env).toEqual({
+      FOO: 'bar',
+      EXTRA: 'e',
+      HOME: '/sandbox/home',
+      // #378 — the one harness-specific platform key: Hermes state stays on
+      // the agent volume. Every other harness is byte-identical to before.
+      ...(harness === 'hmbox' ? { HERMES_HOME: '/sandbox/home/.hermes' } : {}),
+    });
   });
 
   // #354/#378 — on: exactly the five non-secret session keys (the harness
