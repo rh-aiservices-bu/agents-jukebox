@@ -13,8 +13,12 @@
 //   (symlinks are followed and then checked);
 // - an upload stages into `.jukebox-upload-<id>.part` in the target directory,
 //   verifies the console-declared SHA-256, verifies that the staging NAME still
-//   denotes the inode the descriptor wrote (dev/ino/size), then renames over
-//   the target (same directory, atomic, never follows a link);
+//   denotes the inode the descriptor wrote (dev/ino/size), re-checks at publish
+//   that the requested parent pathname still resolves to the verified parent
+//   inode and the target name is not a different entry (a directory renamed
+//   mid-transfer fails instead of reporting a path that no longer denotes the
+//   written entry), then renames over the target (same directory, atomic,
+//   never follows a link);
 // - one transfer at a time: a second begin/get answers `busy`;
 // - memory is bounded: one 128 KiB chunk is decoded at a time, a download
 //   keeps at most `SESSION_FILE_CHUNK_WINDOW` unacked chunks in flight;
@@ -93,8 +97,16 @@ interface PutState {
   /** The verified parent directory: the temp and the rename are named through
    *  this descriptor, so a swapped parent pathname cannot redirect the write. */
   dirFd: number;
+  /** The requested parent pathname, resolved against the real home at begin.
+   *  Publish re-checks it against `dirFd`'s inode: a parent renamed during the
+   *  transfer would receive the bytes while the console reported a path that
+   *  no longer denotes them. */
+  parentPath: string;
   tempName: string;
   targetName: string;
+  /** The entry the target name held at begin (dev/ino), when it existed. A
+   *  different entry at publish time fails the transfer. */
+  targetEntry: { dev: number; ino: number } | undefined;
   fd: number;
   closed: boolean;
   expected: number;
@@ -366,6 +378,7 @@ export class FileService {
         dirFd = next;
       }
       const targetName = segments.at(-1) as string;
+      const parentPath = join(realHome, ...segments.slice(0, -1));
       const tempName = `${FILE_TEMP_PREFIX}${frame.transferId}.part`;
       // Every name below resolves in the verified parent inode, so the
       // harness swapping the directory pathname after the checks cannot
@@ -393,12 +406,14 @@ export class FileService {
         this.replyResult(frame.transferId, false, code);
         this.reject('upload', frame.bytes);
       };
+      let targetEntry: { dev: number; ino: number } | undefined;
       try {
         const existing = lstatSync(atDirectory(dirFd, targetName));
         if (existing.isSymbolicLink() || !existing.isFile()) {
           refuse('invalid_path');
           return;
         }
+        targetEntry = { dev: existing.dev, ino: existing.ino };
       } catch {
         // Absent: a new file. `wx` below never follows a link either.
       }
@@ -427,8 +442,10 @@ export class FileService {
         sessionId: frame.sessionId,
         relativePath: relative,
         dirFd,
+        parentPath,
         tempName,
         targetName,
+        targetEntry,
         fd,
         closed: false,
         expected: frame.bytes,
@@ -497,6 +514,43 @@ export class FileService {
       return;
     }
     try {
+      // The success frame reports the path the console asked for, so publish
+      // must still be able to name the written entry by that path. Require the
+      // requested parent PATHNAME to resolve to the verified parent inode (a
+      // directory renamed during the transfer would receive the bytes while
+      // the console reported a path that no longer denotes them) and the
+      // target name not to have become a different entry than begin saw.
+      const parent = fstatSync(state.dirFd);
+      let parentNow: Stats;
+      try {
+        parentNow = lstatSync(state.parentPath);
+      } catch {
+        this.failPut(state, 'invalid_path');
+        return;
+      }
+      let targetNow: Stats | undefined;
+      try {
+        targetNow = lstatSync(atDirectory(state.dirFd, state.targetName));
+      } catch {
+        targetNow = undefined;
+      }
+      const targetChanged =
+        targetNow !== undefined &&
+        (targetNow.isSymbolicLink() ||
+          !targetNow.isFile() ||
+          state.targetEntry === undefined ||
+          targetNow.dev !== state.targetEntry.dev ||
+          targetNow.ino !== state.targetEntry.ino);
+      if (
+        parentNow.isSymbolicLink() ||
+        !parentNow.isDirectory() ||
+        parentNow.dev !== parent.dev ||
+        parentNow.ino !== parent.ino ||
+        targetChanged
+      ) {
+        this.failPut(state, 'invalid_path');
+        return;
+      }
       // Bind publication to the inode that was actually written. Node exposes
       // no renameat2/linkat, so immediately before the rename the staging NAME
       // must still denote the very inode `state.fd` holds (dev/ino/size, and a
