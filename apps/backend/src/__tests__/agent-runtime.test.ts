@@ -2689,7 +2689,7 @@ describe('#401 — single-attach volume lifecycle', () => {
     expect(volumes.awaitBound).toHaveBeenCalledWith(makeAgent().volumeName);
   });
 
-  it('a claim that never binds -> named volume_provision_failed, the sandbox left for the Stop', async () => {
+  it('a claim that never binds -> named volume_provision_failed, the sandbox left for a Recreate', async () => {
     let created = false;
     const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
@@ -2715,8 +2715,9 @@ describe('#401 — single-attach volume lifecycle', () => {
     });
     // Non-destructive recovery (owner decision 2026-12-07): the gateway's
     // delete admits by name, so no automatic rollback deletes a possible
-    // replacement; the row records the named error and the Stop path removes
-    // the sandbox.
+    // replacement; the row records the named error. A Recreate replaces the
+    // sandbox (preserving the home); the agent Delete discards it; Stop only
+    // halts the workload and Start reuses the sandbox.
     expect(gateway.deleteAndWait).not.toHaveBeenCalled();
   });
 
