@@ -575,4 +575,56 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
       await s.drop();
     }
   });
+
+  it('an explicit Start with a tokenless live lease does not suppress the accept drain (#462)', async () => {
+    const { s, pool, agent, sessionId } = await setup();
+    try {
+      const runtime = bindAgentRuntimeStore(pool);
+      await runtime.setDesiredState(agent.id, 'stopped', SYSTEM);
+      await pool.query(
+        `UPDATE agent_runtime SET observed_state = 'running', applied_generation = 1,
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = 'reconciler-test',
+                lease_expires_at = now() + interval '5 minutes'
+          WHERE agent_id = $1`,
+        [agent.id],
+      );
+      const channels = recordingChannels();
+      // The accept commits under the idle-stopped projection, then an
+      // EXPLICIT Start (not a message wake) flips the intent before the
+      // accept's own wake runs. Start has no drain callback.
+      const service = createSessionService({
+        stores: bindSessionApiStores(pool),
+        bus: createSessionBus(),
+        channels,
+        projectionOf: async (id) => {
+          const state = await runtime.get(id);
+          return state === undefined ? undefined : projectAgentStatus(state);
+        },
+        wakeAgent: async (target, actor) => {
+          await runtime.setDesiredState(target.id, 'running', ACTOR);
+          const intent = await runtime.ensureRunning(target.id, actor, {
+            attemptBound: RECONCILE_MAX_ATTEMPTS,
+          });
+          return intent === undefined
+            ? undefined
+            : {
+                status: projectAgentStatus(intent.state),
+                wrote: intent.wrote,
+                stopClaimed: intent.stopClaimed,
+              };
+        },
+        wakeTimeoutMs: WAKE_TIMEOUT_MS,
+        log: { warn() {} },
+      });
+      const result = await send(service, agent, sessionId, 'hello after start');
+      expect(result.ok).toBe(true);
+      // The stop was never claimed (no token), so the live host keeps its
+      // socket and the accept must drain the prompt it queued.
+      expect(channels.drained).toEqual([agent.id]);
+      expect(await desiredState(pool, agent.id)).toBe('running');
+    } finally {
+      await s.drop();
+    }
+  });
 });

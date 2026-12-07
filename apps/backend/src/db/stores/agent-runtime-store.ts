@@ -125,14 +125,16 @@ export interface WakeIntentState {
   /** #374 (fix r10) — a live reconciler lease owned the runtime row when the
    *  wake wrote (or found) the `running` intent. On the wakeable path the
    *  pre-wake intent was `stopped`, so that claim is processing a stopped
-   *  intent: a stop may already be dispatching and the old session host may
-   *  be retiring. The accept then leaves the committed prompt to the claim's
-   *  own aborted-stop drain or the replacement's hello; without a lease the
-   *  stop was never claimed, the wake supersedes it, and the live channel
-   *  drains now. On the burst path (an earlier wake already flipped the
-   *  intent) a lease belongs to a claim that saw `running`, so skipping is
-   *  conservative: that earlier wake's drain already covered every prompt the
-   *  wakeable projection could have committed. */
+   *  token is set or the sandbox is OBSERVED stopping: a stop may already be
+   *  dispatching and the old session host may be retiring. The accept then
+   *  leaves the committed prompt to the claim's own aborted-stop drain or the
+   *  replacement's hello; without a token the stop was never claimed, the
+   *  wake supersedes it, and the live channel drains now. A live lease alone
+   *  is NOT this signal: the token is written under the same agents-row lock
+   *  the wake's read takes, so a dispatching stop is always visible as the
+   *  token; a tokenless lease is an observation/start/converge claim. (An
+   *  earlier wake's lease used to justify skipping, but an explicit Start —
+   *  no drain of its own — disproved that assumption: its prompt stranded.) */
   stopClaimed: boolean;
 }
 
@@ -688,12 +690,10 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             channel_state: string | null;
             stop_reason: string | null;
             idle_stop_at: Date | null;
-            leased: boolean;
             stop_intent: string | null;
           }>(
             `SELECT observed_state, applied_generation, attempts, last_error,
                     chat_composed, channel_state, stop_reason, idle_stop_at,
-                    (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased,
                     stop_intent
                FROM agent_runtime
               WHERE agent_id = $1`,
@@ -727,19 +727,19 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             current.attempts < opts.attemptBound
           ) {
             await client.query('ROLLBACK');
-            // #374 (fix r10) — a live lease here belongs to a claim whose
-            // intent was already `running` (any earlier wake committed the
-            // flip before this read), so the sandbox is not being retired.
-            // `leased` is still reported: the accept's drain is then the
-            // earlier wake's job, and skipping here can never strand a row
-            // (that wake's projection was the same wakeable one).
+            // #462 — a live lease alone is NOT a stop claim: the stop's
+            // dispatch writes the durable token under the same agents row
+            // lock this read takes, so a dispatching stop is visible as the
+            // token (the lock wait orders the reads). A lease without a
+            // token is an observation/start/converge claim; reporting it as
+            // a stop would suppress the accept's own drain and strand the
+            // prompt whenever an explicit Start (not a message wake) set the
+            // running intent.
             return {
               state: toLifecycleState(current),
               wrote: false,
               stopClaimed:
-                runtimeRow.leased ||
-                runtimeRow.stop_intent !== null ||
-                runtimeRow.observed_state === 'stopping',
+                runtimeRow.stop_intent !== null || runtimeRow.observed_state === 'stopping',
             };
           }
           // The same upsert/update as setDesiredState, under the already-held
@@ -753,7 +753,6 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
             last_error: string | null;
             chat_composed: boolean;
             channel_state: string | null;
-            leased: boolean;
             stop_intent: string | null;
           }>(
             `${INTENT_UPSERT_HEAD}
@@ -767,9 +766,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                    stop_reason = NULL, idle_stop_at = NULL,
                    updated_at = now()
              RETURNING observed_state, applied_generation, attempts, last_error,
-                       chat_composed, channel_state,
-                       (lease_holder IS NOT NULL AND lease_expires_at > now()) AS leased,
-                       stop_intent`,
+                       chat_composed, channel_state, stop_intent`,
             [agentId, current.generation],
           );
           await client.query("UPDATE agents SET desired_state = 'running' WHERE id = $1", [
@@ -800,16 +797,12 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                   : current.keep_running_until.toISOString(),
             },
             wrote: true,
-            // #374 (fix r10) / #462 — a live lease here names a claim that may
-            // already be dispatching its stop; a non-NULL marker means that
-            // stop is (or was, before its holder crashed) in flight; an
-            // OBSERVED stopping sandbox is the post-finish window where the
-            // token is gone but the old socket may still be open. All three
-            // keep the committed prompt out of that socket.
-            stopClaimed:
-              runtime.leased ||
-              runtime.stop_intent !== null ||
-              runtime.observed_state === 'stopping',
+            // #462 — a non-NULL marker means a stop is (or was, before its
+            // holder crashed) dispatching; an OBSERVED stopping sandbox is
+            // the post-finish window where the token is gone but the old
+            // socket may still be open. A live lease alone is not a stop (see
+            // the burst path above).
+            stopClaimed: runtime.stop_intent !== null || runtime.observed_state === 'stopping',
           };
         } catch (err) {
           try {

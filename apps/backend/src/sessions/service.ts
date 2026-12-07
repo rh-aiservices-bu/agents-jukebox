@@ -565,10 +565,12 @@ export function createSessionService(deps: {
           // burst guard's no-op wrote nothing, so it carries no marker.
           woke = intent.wrote;
           wakeStatus = intent.status;
-          // #374 (fix r10) — a live lease means a claimed stop may already be
-          // dispatching: the old host is retiring and the prompt must wait
-          // for the replacement's hello (or the claim's own aborted-stop
-          // drain). Without one the stop was never claimed.
+          // #374 (fix r10) / #462 — a stop TOKEN (or an observed stopping
+          // phase) means a claimed stop may already be dispatching: the old
+          // host is retiring and the prompt must wait for the replacement's
+          // hello (or the claim's own aborted-stop drain). A tokenless lease
+          // is any other claim; draining is this accept's job (an explicit
+          // Start has no drain of its own).
           stopClaimed = intent.stopClaimed;
         } catch (err) {
           // D5: the message is durable and queued; the UI's wait surfaces a
