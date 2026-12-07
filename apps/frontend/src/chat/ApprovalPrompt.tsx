@@ -120,6 +120,7 @@ function PermissionPrompt({
     const decider = deciderName(item);
     return (
       <Flex
+        className="aj-chat-approval-outcome"
         spaceItems={{ default: 'spaceItemsSm' }}
         alignItems={{ default: 'alignItemsCenter' }}
         aria-label="Approval outcome"
@@ -167,7 +168,12 @@ function PermissionPrompt({
 
   return (
     <>
-      <Alert variant="warning" isInline title="The agent is waiting for approval">
+      <Alert
+        className="aj-chat-approval"
+        variant="warning"
+        isInline
+        title="The agent is waiting for approval"
+      >
         {item.description !== undefined ? (
           <Content component={ContentVariants.p}>{item.description}</Content>
         ) : null}
@@ -207,6 +213,7 @@ function NetworkPrompt({
 }: Omit<NetworkPromptProps, 'kind'>): ReactElement {
   return (
     <Alert
+      className="aj-chat-approval"
       variant="warning"
       isInline
       title={`Network access request: ${endpointText(request)}`}

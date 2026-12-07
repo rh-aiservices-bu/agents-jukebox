@@ -127,15 +127,16 @@ describe('SessionList', () => {
     expect(screen.queryByText('No sessions yet')).not.toBeInTheDocument();
   });
 
-  it('renders no Delete action without canDelete (shared users and non-owner admins) (#362)', () => {
+  it('renders no session actions without canDelete (shared users and non-owner admins) (#362)', () => {
     renderList({ sessions: [summary({})], canDelete: false });
-    expect(screen.queryByRole('button', { name: 'Delete session First session' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Session actions for First session' })).toBeNull();
   });
 
   it('Delete opens a confirmation naming the session; Cancel closes with no callback', () => {
     const onDelete = vi.fn();
     renderList({ sessions: [summary({})], onDelete });
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session First session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for First session' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     expect(screen.getByText('Delete session?')).toBeInTheDocument();
     expect(screen.getByText(/First session and its conversation history/)).toBeInTheDocument();
 
@@ -147,7 +148,8 @@ describe('SessionList', () => {
 
   it('the delete confirmation falls back to Untitled session', () => {
     renderList({ sessions: [summary({ title: '' })] });
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Untitled session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for Untitled session' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     expect(screen.getByText(/Untitled session and its conversation history/)).toBeInTheDocument();
   });
 
@@ -155,7 +157,8 @@ describe('SessionList', () => {
     const onDelete = vi.fn();
     const props = quiet({ sessions: [summary({})], onDelete });
     const { rerender } = render(<SessionList {...props} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session First session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for First session' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
 
     // An in-flight DELETE disables both the row action and the confirm.
     rerender(<SessionList {...props} deletingId="s1" />);
@@ -163,7 +166,7 @@ describe('SessionList', () => {
       within(screen.getByRole('dialog')).getByRole('button', { name: /Delete/ }),
     ).toBeDisabled();
     expect(
-      screen.getByRole('button', { name: 'Delete session First session', hidden: true }),
+      screen.getByRole('button', { name: 'Session actions for First session', hidden: true }),
     ).toBeDisabled();
 
     rerender(<SessionList {...props} deletingId={undefined} />);

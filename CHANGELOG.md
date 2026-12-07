@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(chat): redesign the chat surface — a fill-height two-pane layout,
+  a compact session rail (a drawer below 60rem) with a per-row kebab and
+  confirmation, role-aware message rows (agent full-width, user right bubble),
+  a capped transcript measure and a pinned composer, inline tool rows, and a
+  Files drawer; the transcript also folds harness reasoning (`kind:
+  'thinking'`) into the same compact, collapsed row shape. The session host
+  maps ACP `agent_thought_chunk` to an additive `kind: 'thinking'` message;
+  older consoles render it as ordinary agent text. The chat now fills the
+  remaining viewport instead of a fixed `70vh` pane.
 - feat(m27): publish the first non-coding example offering, a data-analysis
   assistant on Hermes (`#382`, M27) — `examples/offerings/data-analysis/`
   (chat-only, no network opening, one organization model binding

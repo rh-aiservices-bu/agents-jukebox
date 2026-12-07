@@ -83,33 +83,27 @@ function selectFiles(files: File[]): void {
   fireEvent.change(input);
 }
 
-async function expand(): Promise<void> {
-  fireEvent.click(screen.getByRole('button', { name: 'Show files' }));
-}
-
 afterEach(() => {
   vi.unstubAllGlobals();
   FakeXhr.all = [];
 });
 
 describe('FilesPanel', () => {
-  it('is collapsed by default and issues no request until expanded', () => {
+  it('a closed drawer issues no request and mounts no file input', () => {
     const fetchMock = stubApi(listHandler());
-    render(<FilesPanel agentId="a" sessionId="s" />);
-    expect(screen.getByRole('button', { name: 'Show files' })).toBeDefined();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded={false} />);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(document.querySelector('input[type="file"]')).toBeNull();
   });
 
-  it('expanding lists uploads and outputs and renders sizes and download links', async () => {
+  it('lists uploads and outputs with sizes and download links', async () => {
     stubApi(
       listHandler({
         uploads: [{ name: 'notes.txt', bytes: 2048, modifiedAt: '2026-12-07T00:00:00.000Z' }],
         outputs: [{ name: 'report.csv', bytes: 3, modifiedAt: '2026-12-07T00:00:00.000Z' }],
       }),
     );
-    render(<FilesPanel agentId="a" sessionId="s" />);
-    await expand();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded />);
     const uploadLink = await screen.findByRole('link', { name: 'notes.txt' });
     expect(uploadLink.getAttribute('href')).toBe('/api/agents/a/files?path=uploads%2Fnotes.txt');
     expect(uploadLink.getAttribute('download')).toBe('notes.txt');
@@ -123,8 +117,7 @@ describe('FilesPanel', () => {
   it('a drop of three files uploads them sequentially with path=name, count=3 and reports progress', async () => {
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
     stubApi(listHandler());
-    render(<FilesPanel agentId="a" sessionId="s" />);
-    await expand();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded />);
     await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
 
     const files = [
@@ -172,8 +165,7 @@ describe('FilesPanel', () => {
       },
       'GET /api/agents/a/files/list?dir=outputs': { status: 200, body: filesResponse('outputs') },
     });
-    render(<FilesPanel agentId="a" sessionId="s" />);
-    await expand();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded />);
     await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
     await act(async () => {
       selectFiles([new File(['a'], 'a.txt'), new File(['b'], 'b.txt'), new File(['c'], 'c.txt')]);
@@ -184,8 +176,7 @@ describe('FilesPanel', () => {
   it('an upload failure shows the fixed copy and stops the queue', async () => {
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
     stubApi(listHandler());
-    render(<FilesPanel agentId="a" sessionId="s" />);
-    await expand();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded />);
     await waitFor(() => expect(document.querySelector('input[type="file"]')).not.toBeNull());
     await act(async () => {
       selectFiles([new File(['one'], 'one.txt'), new File(['two'], 'two.txt')]);
@@ -217,8 +208,7 @@ describe('FilesPanel', () => {
       },
       'GET /api/agents/a/files/list?dir=outputs': { status: 200, body: filesResponse('outputs') },
     });
-    render(<FilesPanel agentId="a" sessionId="s" />);
-    await expand();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded />);
     expect(
       await screen.findByText(
         /Showing the first 1 file in uploads\/; the rest do not fit one listing/,
@@ -228,8 +218,7 @@ describe('FilesPanel', () => {
 
   it('a new refreshKey refetches the list and renders an agent-produced output', async () => {
     const fetchMock = stubApi(listHandler());
-    const { rerender } = render(<FilesPanel agentId="a" sessionId="s" refreshKey={0} />);
-    await expand();
+    const { rerender } = render(<FilesPanel agentId="a" sessionId="s" isExpanded refreshKey={0} />);
     await screen.findByText(/No files in outputs\//);
     const before = fetchMock.mock.calls.length;
     fetchMock.mockClear();
@@ -238,7 +227,7 @@ describe('FilesPanel', () => {
         outputs: [{ name: 'result.csv', bytes: 4, modifiedAt: '2026-12-07T00:00:00.000Z' }],
       }),
     );
-    rerender(<FilesPanel agentId="a" sessionId="s" refreshKey={1} />);
+    rerender(<FilesPanel agentId="a" sessionId="s" isExpanded refreshKey={1} />);
     const link = await screen.findByRole('link', { name: 'result.csv' });
     expect(link.getAttribute('href')).toBe('/api/agents/a/files?path=outputs%2Fresult.csv');
     expect(before).toBeGreaterThan(0);
@@ -250,8 +239,7 @@ describe('FilesPanel', () => {
         outputs: [{ name: 'kept.txt', bytes: 1, modifiedAt: '2026-12-07T00:00:00.000Z' }],
       }),
     );
-    render(<FilesPanel agentId="a" sessionId="s" disabled />);
-    await expand();
+    render(<FilesPanel agentId="a" sessionId="s" isExpanded disabled />);
     expect(await screen.findByText('Start the agent to upload or download files.')).toBeDefined();
     expect(screen.getByRole('link', { name: 'kept.txt' })).toBeDefined();
     expect(document.querySelector('input[type="file"]')).toBeNull();
