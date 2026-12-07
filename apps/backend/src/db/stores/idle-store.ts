@@ -11,7 +11,7 @@
 // - `running_since` (migration 031): the last observed -> running transition,
 //   the chat class's baseline before any session activity exists;
 // - `hasActiveTurn`: any session of the agent whose last lifecycle event is
-//   `turn_started` IN THIS RUN AND still fresh. The single
+//   `turn_started` IN THIS RUN. The single
 //   `agent_status.session_state` is overwritten by whichever session reported
 //   last, so a turn running in another session would otherwise look idle. The
 //   `running_since` scope ignores a `turn_started` left by a previous run
@@ -20,13 +20,13 @@
 // - `provisionedInterfaces`: the offering's persisted interface declaration,
 //   so a web-only provisioning on a terminal-capable harness is exempt.
 //
-// #374 fix r3 — freshness is a second clock on the turn evidence: a
-// `turn_started` older than the caller's grace cutoff is a failed/abandoned
-// turn (the host now emits `turn_ended` on a recoverable prompt failure, but
-// a host that died before it, or an event persisted by an older host, has no
-// terminal event). Without the cutoff that turn pins the agent running
-// forever. The guard duplicates the same cut under its row lock; keep the
-// two predicates in step.
+// #374 fix r4 — the turn marker never ages: a `turn_started` as the last
+// lifecycle event in the current run (no `turn_ended`) blocks the stop
+// however old it is — a long turn must never be stopped. The host emits
+// `turn_ended` on a recoverable prompt failure, so the failed-turn case is
+// closed at the source; a host that died mid-turn is #373 supervision's
+// case, not an evidence-ageing case. The guard duplicates the same predicate
+// under its row lock; keep the two in step.
 import type { AgentStatus, Harness } from '@agents-jukebox/shared';
 
 import type { Queryable } from '../connection.js';
@@ -45,7 +45,8 @@ export interface IdleCandidate {
   lastActivityAt: Date | null;
   /** #374 fix r2 — the observed -> running transition (migration 031). */
   runningSince: Date | null;
-  /** #374 fix r2 — any session's in-progress turn in the current run. */
+  /** #374 fix r2/r4 — any session's live turn in the current run: the last
+   *  lifecycle event is `turn_started` (never aged). */
   hasActiveTurn: boolean;
   /** #374 fix r2 — the offering's persisted `runtime.interface.supported`;
    *  null = no offering (fall back to the catalog class). */
@@ -56,9 +57,9 @@ export interface IdleCandidate {
 
 export interface IdleStore {
   /** Running, current-generation, not-errored rows plus their idle evidence.
-   *  `turnGraceSince` is the turn-freshness cutoff (fix r3): a
-   *  `turn_started` older than it is stale and does not count as active. */
-  listIdleCandidates(attemptBound: number, turnGraceSince: Date): Promise<IdleCandidate[]>;
+   *  A live turn marker (`turn_started` as the last lifecycle event in this
+   *  run) blocks regardless of age (fix r4): there is no cutoff argument. */
+  listIdleCandidates(attemptBound: number): Promise<IdleCandidate[]>;
   /** The warning write: idempotent (`IS DISTINCT FROM`), never churns. */
   setDeadline(agentId: string, at: Date | null): Promise<void>;
 }
@@ -101,7 +102,7 @@ export function bindIdleStore(db: Queryable): IdleStore {
     // errored/attempt-bound row is excluded — the idle rule is not error
     // cleanup. The `has_active_turn` lateral is the same predicate the guard
     // re-runs under the lock (keep the two in step).
-    async listIdleCandidates(attemptBound, turnGraceSince) {
+    async listIdleCandidates(attemptBound) {
       const result = await db.query<IdleCandidateRow>(
         `SELECT a.id AS agent_id, a.harness, a.keep_running_until,
                 a.offering_idle_stop_minutes,
@@ -127,7 +128,6 @@ export function bindIdleStore(db: Queryable): IdleStore {
                   WHERE se.agent_id = a.id
                     AND last_turn.state = 'turn_started'
                     AND (ar.running_since IS NULL OR last_turn.created_at >= ar.running_since)
-                    AND last_turn.created_at >= $2::timestamptz
                 ) AS has_active_turn
            FROM agents a
            JOIN agent_runtime ar ON ar.agent_id = a.id
@@ -137,7 +137,7 @@ export function bindIdleStore(db: Queryable): IdleStore {
             AND ar.attempts < $1
             AND (ar.applied_generation IS NULL OR ar.applied_generation >= a.generation)
           ORDER BY a.id`,
-        [attemptBound, turnGraceSince],
+        [attemptBound],
       );
       return result.rows.map((row) => ({
         agentId: row.agent_id,

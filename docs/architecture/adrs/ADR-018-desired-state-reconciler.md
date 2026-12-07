@@ -364,3 +364,20 @@ the agent never slept. Both ends are defended:
   `images/ocbox/session-host.pin`, so the live gate needs the session-host
   build → pin → harness-images ocbox build → catalog pin → console image
   chain, not just a console rebuild.
+
+**Amendment 2026-12-06, fix r4 (#374 acceptance — a live turn never ages
+out).** Fix r3's turn-freshness cut is removed from both SQL sites (the
+candidate read's `hasActiveTurn` and the guarded stop's duplicate): a
+`turn_started` that is the last lifecycle event in the current run blocks
+the idle stop **regardless of age**. A long ACP turn whose host channel
+reconnected (the replay ACK marks its prompt delivered, so no queued prompt
+remains) must never be stopped under a shorter policy — acceptance's
+five-minute turn under a two-minute policy is the regression. The r3
+"stuck forever" case is closed at the source instead: a recoverable prompt
+failure emits `turn_ended` (`reason: 'prompt_failed'`), and a host killed
+mid-turn is #373 session-host supervision's case, not an evidence-ageing
+case. The candidate read's second argument is removed with the cutoff; keep
+the sweep and the guarded stop's predicates in step, as before. Fix r3's
+session-word half stays: `error` is terminal evidence and a `working` /
+`blocked` word with **no live turn marker** still ages past the two-sweep
+grace (`IDLE_STALE_WORD_GRACE_MS`), which now applies to status words only.

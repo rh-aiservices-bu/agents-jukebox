@@ -156,13 +156,14 @@ a recorded chat composition never execs) and never starts or stops a
 sandbox for it. Its third path is the idle stop (#374): every 30 s it sweeps
 running agents and writes the stopped intent as a system actor once the
 class period has elapsed with no in-progress turn in any session (a
-`turn_started` counts only while it is fresh — past the turn grace it is a
-failed or abandoned turn; a recoverable prompt failure ends the turn on the
+`turn_started` with no `turn_ended` in this run blocks regardless of age — a
+long turn is never stopped; a recoverable prompt failure ends the turn on the
 host), no terminal socket (re-checked under the row lock), pending
 permission, queued or freshly delivered prompt, keep-running switch or
 `aj-hold` hold. The chat clock is the session tier's idle word or terminal
-error stamp (a failed turn is idle from the failure; a fresh working/blocked
-word still blocks), or — before any session activity — the observed →
+error stamp (a failed turn is idle from the failure; a recent working/blocked
+word still blocks, and a word with no live turn marker ages past the
+two-sweep stale-word grace), or — before any session activity — the observed →
 running transition, so a never-prompted agent still sleeps; an offering's
 provisioned interfaces refine the catalog class (a web-only provisioning on a
 terminal-capable harness is exempt). The visible `idle_stop_at` warning is

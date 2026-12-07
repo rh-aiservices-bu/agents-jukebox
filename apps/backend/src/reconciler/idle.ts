@@ -44,16 +44,19 @@ export const IDLE_PROMPT_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
  *  one full poll of the UI before the stop commits. */
 export const IDLE_WARNING_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
-/** #374 fix r3 — the turn-freshness grace: a `turn_started` (or the session
- *  tier's `working`/`blocked` word) counts as a turn in progress only while
- *  it is this fresh. The host now emits `turn_ended` on a recoverable prompt
- *  failure, but a host that died mid-turn — or one predating that event —
- *  must not pin the agent running forever: past the grace the turn is stale
- *  and the normal idle clock applies. A genuinely working turn is still
- *  protected by the idle period itself, measured from its last state word.
+/** #374 fix r4 — the stale status-word grace: a session-tier `working` /
+ *  `blocked` word with NO live turn marker counts as a turn in progress only
+ *  while it is this fresh. A live turn is lifecycle evidence (`turn_started`
+ *  as the last lifecycle event in this run, no `turn_ended`), which NEVER
+ *  ages: a long turn must never be stopped regardless of its prompt-delivery
+ *  ACKs (acceptance: a five-minute turn under a two-minute policy). The host
+ *  emits `turn_ended` on a recoverable prompt failure, so the failed-turn
+ *  case is closed at the source; a host that died mid-turn is #373
+ *  supervision's case, not an evidence-ageing case. Past the grace a status
+ *  word left with no marker is stale and the idle clock starts at its stamp.
  *  Two sweeps keep the window at least one full cadence wide, like the
  *  prompt and warning graces. */
-export const IDLE_TURN_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
+export const IDLE_STALE_WORD_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
 export interface IdleEvidence {
   sessionState: string | null;
@@ -63,7 +66,8 @@ export interface IdleEvidence {
   /** #374 fix r2 — the last observed -> running transition; the chat
    *  baseline when the session tier is empty/cleared. */
   runningSince: Date | null;
-  /** #374 fix r2 — any session of the agent has an in-progress turn. */
+  /** #374 fix r2/r4 — any session of the agent has a live turn: the last
+   *  lifecycle event in this run is `turn_started`. Never aged. */
   hasActiveTurn: boolean;
   terminalAttached: boolean;
   pendingPermission: boolean;
@@ -116,12 +120,15 @@ export function refinedIdleClass(
  *    idle from the run's start — a fresh agent must warn and sleep without
  *    an explicit `idle` word.
  *
- *  #374 fix r3: the session tier's `error` word is terminal evidence (a
+ *  #374 fix r3/r4: the session tier's `error` word is terminal evidence (a
  *  failed turn) — the clock starts at the error stamp and the period still
- *  has to elapse; `working`/`blocked` block only while the last state word
- *  is fresh, past `IDLE_TURN_GRACE_MS` they are stale and the clock starts
- *  at their stamp. The M12 screen tiers keep their r2 contract (no aging):
- *  they are inferred presence, not the host's turn lifecycle. */
+ *  has to elapse; `working`/`blocked` with NO live turn marker
+ *  (`hasActiveTurn` false, so the early return above did not fire) block
+ *  only while the word is fresh, past `IDLE_STALE_WORD_GRACE_MS` they are
+ *  stale and the clock starts at their stamp. `hasActiveTurn` itself never
+ *  ages — a long live turn is never stopped (fix r4). The M12 screen tiers
+ *  keep their r2 contract (no aging): they are inferred presence, not the
+ *  host's turn lifecycle. */
 export function idleSinceOf(
   className: AgentIdleClass,
   evidence: IdleEvidence,
@@ -155,8 +162,9 @@ export function idleSinceOf(
     // this run; the start is the latest lower bound.
     return latest(evidence.lastActivityAt, evidence.runningSince) ?? undefined;
   };
-  // #374 fix r3 — the session tier: `error` is a failed (terminal) turn;
-  // `working`/`blocked` are in progress only while the word is fresh.
+  // #374 fix r3/r4 — the session tier: `error` is a failed (terminal) turn;
+  // `working`/`blocked` with no live turn marker are in progress only while
+  // the word is fresh (a live marker already returned above, unaged).
   const sessionStampFor = (state: string): Date | undefined => {
     if (evidence.lastActivityAt === null) {
       return undefined;
@@ -165,7 +173,7 @@ export function idleSinceOf(
     if (stamp === undefined || state === 'idle' || state === 'error') {
       return stamp;
     }
-    return now.getTime() - stamp.getTime() >= IDLE_TURN_GRACE_MS ? stamp : undefined;
+    return now.getTime() - stamp.getTime() >= IDLE_STALE_WORD_GRACE_MS ? stamp : undefined;
   };
   if (className === 'chat') {
     if (evidence.sessionState !== null) {
@@ -278,13 +286,11 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       // loop logs it and the next tick retries (D14). These are not
       // per-candidate failures.
       const quotas = await deps.quotas.getQuotas();
-      // One instant for the whole sweep: the candidate read's turn-freshness
-      // cutoff and every per-candidate decision share it.
+      // One instant for the whole sweep: every per-candidate decision shares
+      // it. The candidate read has no ageing cutoff — a live turn marker
+      // never ages (fix r4).
       const now = deps.now?.() ?? new Date();
-      const candidates = await deps.store.listIdleCandidates(
-        deps.attemptBound,
-        new Date(now.getTime() - IDLE_TURN_GRACE_MS),
-      );
+      const candidates = await deps.store.listIdleCandidates(deps.attemptBound);
       result.candidates = candidates.length;
       const classByHarness = new Map<string, AgentIdleClass>();
       const classOf = async (harness: Harness): Promise<AgentIdleClass> => {
@@ -454,13 +460,10 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       // hold exec. The store re-checks both under the agents row lock;
       // either one aborts the write and the next sweep re-decides.
       promptGraceSince: new Date(now.getTime() - IDLE_PROMPT_GRACE_MS),
-      // #374 fix r3 — the turn-freshness cutoff the store re-runs under the
-      // lock: a `turn_started` older than it is a stale/abandoned turn, the
-      // same predicate the sweep's candidate read used.
-      turnGraceSince: new Date(now.getTime() - IDLE_TURN_GRACE_MS),
       // #374 fix r2 — the warning the stop acts on, and (in the store) the
       // per-session active turn / running_since evidence re-checked under
-      // the same lock.
+      // the same lock. A live turn marker never ages (fix r4), so no turn
+      // cutoff is passed.
       warnUntil: published,
       attached: () => deps.attachments.count(candidate.agentId) > 0,
     });

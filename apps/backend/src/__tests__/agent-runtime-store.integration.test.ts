@@ -198,13 +198,12 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
   // #374 fix r2 — the published, arrived warning deadline the sweep acts on.
   const WARN_UNTIL = new Date(Date.now() - 30_000);
   const SYSTEM = { type: 'system', reason: 'idle' } as const;
-  // The grace thresholds are an hour back: no prompt ack or turn start can
-  // sit inside them in the ordinary cases; a case that wants a grace arranges
-  // its own timestamps.
+  // The prompt grace is an hour back: no prompt ack can sit inside it in the
+  // ordinary cases; a case that wants a grace arranges its own timestamps.
+  // A live turn marker never ages (fix r4), so the guard has no turn cutoff.
   const GUARD = {
     idleSince: IDLE_SINCE,
     promptGraceSince: new Date(Date.now() - 3_600_000),
-    turnGraceSince: new Date(Date.now() - 3_600_000),
     warnUntil: WARN_UNTIL,
     attached: () => false,
   };
@@ -386,27 +385,61 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
     }
   });
 
-  it('a stale turn_started that never ended still stops (fix r3)', async () => {
+  it('a live turn_started blocks regardless of age and a replay ACK (fix r4)', async () => {
     const { s, pool, agentId } = await setup();
     try {
       await runningQuiet(pool, agentId);
       const sessionId = await sessionRow(pool, agentId);
-      // A recoverable prompt failure (before the host emitted its terminal
-      // event) or a host that died mid-turn leaves the last lifecycle event
-      // as turn_started. Past the turn grace it is stale, not work in
-      // progress, so the stop must commit instead of aborting forever.
+      // A channel reconnect replay-ACKs the prompt (the outbox looks
+      // delivered, long outside the prompt grace) while the ACP turn is still
+      // running: the turn marker is the only live evidence. It must never age
+      // out — a long turn is never stopped. The failed-turn case is closed at
+      // the source: host.ts emits `turn_ended` on a recoverable prompt
+      // failure (fix r3).
+      const promptId = await enqueueOutbox(pool, {
+        agentId,
+        sessionId,
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: 'replayed' },
+        createdBy: 'alice',
+      });
+      await pool.query(
+        "UPDATE session_outbox SET delivered_at = now() - interval '2 hours' WHERE id = $1",
+        [promptId],
+      );
       await pool.query(
         `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
-         VALUES ($1, 1, 'turn-stale', 'lifecycle', '{"state":"turn_started"}'::jsonb,
+         VALUES ($1, 1, 'turn-live', 'lifecycle', '{"state":"turn_started"}'::jsonb,
                  now() - interval '2 hours')`,
         [sessionId],
       );
       await pool.query('UPDATE sessions SET next_seq = 2 WHERE id = $1', [sessionId]);
       const store = bindAgentRuntimeStore(pool);
-      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, {
-        ...GUARD,
-        turnGraceSince: new Date(Date.now() - 60_000),
-      });
+      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
+      expect(result?.committed).toBe(false);
+      expect(await desiredState(pool, agentId)).toBe('running');
+      expect((await runtimeRow(pool, agentId))?.stop_reason).toBeNull();
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('a failed turn (turn_ended) stops (fix r3/r4)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      const sessionId = await sessionRow(pool, agentId);
+      await pool.query(
+        `INSERT INTO session_events (session_id, seq, host_event_id, type, payload, created_at)
+         VALUES ($1, 1, 'turn-failed-start', 'lifecycle', '{"state":"turn_started"}'::jsonb,
+                 now() - interval '10 minutes'),
+                ($1, 2, 'turn-failed-end', 'lifecycle', '{"state":"turn_ended"}'::jsonb,
+                 now() - interval '9 minutes')`,
+        [sessionId],
+      );
+      await pool.query('UPDATE sessions SET next_seq = 3 WHERE id = $1', [sessionId]);
+      const store = bindAgentRuntimeStore(pool);
+      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, GUARD);
       expect(result?.committed).toBe(true);
       expect(result?.stopReason).toBe('idle');
       expect(await desiredState(pool, agentId)).toBe('stopped');

@@ -17,7 +17,7 @@ import {
   decideIdleStop,
   effectiveIdleMinutes,
   IDLE_PROMPT_GRACE_MS,
-  IDLE_TURN_GRACE_MS,
+  IDLE_STALE_WORD_GRACE_MS,
   IDLE_WARNING_GRACE_MS,
   type IdleEvidence,
   type IdleStopSweeper,
@@ -102,13 +102,13 @@ describe('idleSinceOf (D4 evidence)', () => {
     }
   });
 
-  it('fix r3: a stale non-terminal word is idle evidence past the turn grace', () => {
-    // Inside the grace the turn still counts as in progress.
+  it('fix r4: a working/blocked word with no live turn marker ages past the stale-word grace', () => {
+    // Inside the grace the word still counts as in progress.
     expect(
       idleAt(
         'chat',
         evidence({ sessionState: 'working', lastActivityAt: T }),
-        new Date(T.getTime() + IDLE_TURN_GRACE_MS - 1),
+        new Date(T.getTime() + IDLE_STALE_WORD_GRACE_MS - 1),
       ),
     ).toBeUndefined();
     // At the grace (two sweeps) it is stale: the clock starts at the word.
@@ -116,19 +116,39 @@ describe('idleSinceOf (D4 evidence)', () => {
       idleAt(
         'chat',
         evidence({ sessionState: 'working', lastActivityAt: T }),
-        new Date(T.getTime() + IDLE_TURN_GRACE_MS),
+        new Date(T.getTime() + IDLE_STALE_WORD_GRACE_MS),
       ),
     ).toEqual(T);
     expect(
       idleAt(
         'terminal',
         evidence({ sessionState: 'blocked', lastActivityAt: T }),
-        new Date(T.getTime() + IDLE_TURN_GRACE_MS),
+        new Date(T.getTime() + IDLE_STALE_WORD_GRACE_MS),
       ),
     ).toEqual(T);
     // The grace is never narrower than one sweep interval (a status write in
     // flight always gets at least one full cadence).
-    expect(IDLE_TURN_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
+    expect(IDLE_STALE_WORD_GRACE_MS).toBeGreaterThanOrEqual(RECONCILE_IDLE_INTERVAL_MS);
+  });
+
+  it('fix r4: a live turn marker never ages, so a long turn is never stopped', () => {
+    // Five minutes under a two-minute policy: the marker (turn_started with
+    // no turn_ended in this run) outranks every ACK and every period. A
+    // status word this old with no marker would already be idle evidence.
+    expect(
+      idleAt(
+        'chat',
+        evidence({ hasActiveTurn: true, sessionState: 'working', lastActivityAt: at(-5) }),
+        at(30),
+      ),
+    ).toBeUndefined();
+    expect(
+      idleAt(
+        'terminal',
+        evidence({ hasActiveTurn: true, sessionState: 'blocked', lastActivityAt: at(-5) }),
+        at(120),
+      ),
+    ).toBeUndefined();
   });
 
   it('chat fix r2: a cleared tier is idle from the run start (never-used agent)', () => {
@@ -461,9 +481,8 @@ describe('the sweep shell', () => {
         idleSince: T,
         // #374 fix r1 — two sweeps of delivered-prompt grace.
         promptGraceSince: new Date(at(31).getTime() - IDLE_PROMPT_GRACE_MS),
-        // #374 fix r3 — two sweeps of turn freshness (stale turn_started).
-        turnGraceSince: new Date(at(31).getTime() - IDLE_TURN_GRACE_MS),
-        // #374 fix r2 — the warning the sweep acted on.
+        // #374 fix r2 — the warning the sweep acted on (fix r4: the guard
+        // takes no turn cutoff — a live turn marker never ages).
         warnUntil: at(30),
         attached: expect.any(Function),
       },
@@ -477,7 +496,7 @@ describe('the sweep shell', () => {
     expect(s.audit).toHaveBeenCalledWith({ agentId: AGENT_A, status: 'stopping' });
   });
 
-  it('fix r3: a failed turn older than the period stops; a recent or stuck working word ages', async () => {
+  it('fix r4: a failed turn older than the period stops; a marker-less working word ages', async () => {
     // A recoverably failed turn is terminal evidence: the clock runs from
     // the error stamp, so a failure older than the period may stop (the
     // warning deadline was published by an earlier sweep and has arrived).
@@ -492,19 +511,51 @@ describe('the sweep shell', () => {
     expect(stopped).toMatchObject({ candidates: 1, stopped: 1 });
     expect(failed.intent).toHaveBeenCalledTimes(1);
 
-    // A recent working word is a turn in progress and blocks.
+    // A recent working word with no turn marker is a turn in progress and
+    // blocks.
     const working = setup([candidate({ sessionState: 'working', lastActivityAt: at(30) })], {
       now: at(30.5),
     });
     expect(await working.sweep()).toMatchObject({ candidates: 1, stopped: 0, cleared: 1 });
     expect(working.intent).not.toHaveBeenCalled();
 
-    // A genuinely stuck `working` with no event past the turn grace is
-    // treated as idle and warns at the period from its last word.
+    // A genuinely stuck `working` with no marker past the stale-word grace
+    // is treated as idle and warns at the period from its last word.
     const stuck = setup([candidate({ sessionState: 'working', lastActivityAt: at(30) })]);
     expect(await stuck.sweep()).toMatchObject({ candidates: 1, stopped: 0, waiting: 1 });
     expect(stuck.lastDeadline(AGENT_A)).toEqual(at(60));
     expect(stuck.intent).not.toHaveBeenCalled();
+  });
+
+  it('fix r4: a five-minute live turn under a two-minute policy is never stopped', async () => {
+    // A channel reconnect replay-ACKs the prompt (the outbox looks delivered,
+    // so no prompt is pending) while the ACP turn is still running. The only
+    // turn evidence is the lifecycle marker: the working word is five
+    // minutes old under a two-minute chat policy, and the stop must never
+    // fire — a long turn is never stopped.
+    const s = setup(
+      [
+        candidate({
+          sessionState: 'working',
+          lastActivityAt: at(5),
+          hasActiveTurn: true,
+          idleStopAt: at(7),
+          hasUndeliveredPrompt: false,
+        }),
+      ],
+      {
+        quotas: { idleStopMinutes: 2, idleStopTerminalMinutes: 120 },
+        now: at(10),
+      },
+    );
+    for (const now of [at(10), at(20), at(120)]) {
+      s.setNow(now);
+      const result = await s.sweep();
+      expect(result).toMatchObject({ candidates: 1, stopped: 0 });
+      expect(s.intent).not.toHaveBeenCalled();
+      expect(s.readHold).not.toHaveBeenCalled();
+      expect(s.lastDeadline(AGENT_A)).toBeNull();
+    }
   });
 
   it('an attach during the hold exec aborts at the guarded write (fix r1)', async () => {
