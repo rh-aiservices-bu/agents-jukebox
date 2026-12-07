@@ -190,7 +190,13 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   so the console can configure and monitor refresh without the CLI. The CLI
   itself has no non-interactive login for an OIDC gateway (`gateway login`
   opens a browser; no token env), so configuring it live needs the owner.
-  Unverified live: whether a process started before a renewal keeps working.
+  Live on `aj-dev` 2026-12-07: the console's service credential (mTLS +
+  `agents-jukebox-gateway` client credentials) listed nine providers through
+  the SDK (five MaaS, `github`, three `aj-channel-*`) and
+  `getProviderRefreshStatus` answered "no refresh metadata" for every
+  credential — every provider is static, the read-side form of
+  `watched_count=0`. The configure write is unverified; whether a process
+  started before a renewal keeps working is also unverified.
 - **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
   0.1.5): its certgen hook
   creates `openshell-server-tls`/`openshell-client-tls` in the release

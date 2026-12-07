@@ -14,7 +14,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   the CLI lists `github-app-installation` refresh and `provider update`, and
   the pinned SDK exposes `configureProviderRefresh`/`getProviderRefreshStatus`
   (enum value 7), so the console can configure and monitor refresh without a
-  CLI step; the live renewal rows are owner-gated on the gateway's OIDC login.
+  CLI step; a live read-only probe with the console's service credential
+  listed nine static providers and no refresh metadata, and the renewal rows
+  are owner-gated on a throwaway GitHub App key.
 
 ## [0.8.1] — 2026-12-07
 

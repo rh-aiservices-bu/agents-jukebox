@@ -2,12 +2,13 @@
 
 Status: partial (2026-12-07) — the 0.1.11 surface is established from the
 verified CLI binary and the pinned SDK: the gateway refresh strategy
-`github-app-installation` exists and the **console can configure it through
-the SDK** (the desk research's "CLI only" worry is wrong). The live rows that
-need an authenticated gateway session — configure a refresh, watch a sandbox
-across renewals — are blocked on an interactive OIDC login that only the owner
-can complete, and the last confirmation needs a GitHub App private key. No
-sandbox or provider was created.
+`github-app-installation` exists and the **console can configure and monitor
+it through the SDK** (the desk research's "CLI only" worry is wrong). The
+read-only rows are live on `aj-dev`: the console's service credential
+authenticates and every provider reports no refresh metadata (all static). The
+write rows — configure a refresh, watch a sandbox across renewals — need a
+throwaway GitHub App key and a provider write, which the owner has not
+authorised; no sandbox or provider was created.
 
 ## Question
 
@@ -122,34 +123,50 @@ console can configure and monitor refresh without the CLI, and invariant 3 is
 respected (the private key is relayed once into the gateway's material or a
 workspace secret; it is never returned).
 
-### 3. The live rows are blocked on authentication (verified)
+### 3. The read-only rows, live on `aj-dev` (verified 2026-12-07)
 
-The CLI has no non-interactive authentication path for this gateway:
-`openshell gateway login` "opens a browser for the edge proxy's login flow", and
-the binary defines no bearer-token environment (the only auth-related names are
-`OPENSHELL_OIDC_CLIENT_SECRET` and the callback port/bind settings;
-`--from-oidc-token` consumes a token the login already obtained). `aj-dev` was
-installed with OIDC enabled (`infra/dev-install/README.md` step 3), so an AFK
-run cannot mint a session. Nothing was configured and no sandbox was created.
+The console's own service credential works non-interactively from outside
+the pod: mTLS from the `openshell-client-tls` Secret plus the
+`agents-jukebox-gateway` client's client-credentials token from the
+`agents-jukebox-oidc` Secret (`OIDC_CLIENT_SECRET_PATH`, trimmed like the
+backend). Against a port-forward of `svc/openshell`:
 
-The read-only row that would answer "does the worker watch something" is
-`getProviderRefreshStatus` (or `provider refresh status`) after that login;
-`docs/project/lessons.md:176` still records the install's
-`watched_count=0` (static providers only).
+- `listProviders` returned nine providers: the five MaaS profile instances,
+  `github` (`github-https`), and three `aj-channel-*` per-agent channel
+  providers. Credential keys only were read; no value was printed or logged.
+- `getProviderRefreshStatus` on every provider/credential answered
+  **"no refresh metadata"** — every provider is static, which is the
+  read-side form of the install's `watched_count=0` line
+  (`docs/project/lessons.md`). No credential is watched or refreshed today.
+
+So the console can read refresh state with the credential it already holds;
+the browser-level `openshell gateway login` is **not** required for the SDK
+path. The `configureProviderRefresh` write is the same client and is
+**unverified** (a read-only probe was authorised, not a provider write), and
+no GitHub App key exists to configure `github-app-installation` with.
+
+The CLI remains the simplest owner-run check (`provider refresh configure`,
+`status`, `rotate`, `delete`, `inline-secrets` are all present on 0.1.11),
+but it needs a device-code login and a throwaway App to do more than the
+read rows above.
 
 ## Cleanup
 
-No cluster resource was created. The CLI tarball and binary live only under
-`/tmp` in the session container (not durable, not in the repository).
+No cluster resource was created. The protocol-forward was stopped, the
+temporary Secret copies under `/tmp` were deleted, and the probe script was
+removed from the worktree. The CLI tarball and binary live only under `/tmp`
+in the session container (not durable, not in the repository).
 
 ## Verdict
 
-**Partial — the surface exists; the live proof is owner-gated.** On 0.1.11 the
-gateway offers `github-app-installation` refresh (CLI-confirmed) and the
-console's pinned SDK can configure and monitor it (typing-confirmed), which is
-the cheapest answer if the live rows confirm it. There is no verified evidence
-yet that a running sandbox keeps working across a renewal, that `provider
-update` reaches a process started earlier, or that `git`/`gh` both work through
-the placeholder; those need an authenticated gateway session and a GitHub App
-key. If the live rows fail, the owner's recorded fallback is temporary narrow
-tokens rather than extending the spike.
+**Partial — the surface and the read path are proven; the write rows need a
+GitHub App key.** On 0.1.11 the gateway offers `github-app-installation`
+refresh (CLI-confirmed), the SDK exposes the configure/status RPCs, and the
+console's own credential reads refresh status live (nine providers, all
+static, no watched credential). Not verified: that `configureProviderRefresh`
+accepts the strategy and the App material on this install, that a running
+sandbox keeps working across a renewal, that `provider update` reaches a
+process started earlier, and that `git`/`gh` both work through the placeholder.
+Those need one throwaway GitHub App and a provider write; if they fail, the
+owner's recorded fallback is temporary narrow tokens rather than extending
+the spike.
