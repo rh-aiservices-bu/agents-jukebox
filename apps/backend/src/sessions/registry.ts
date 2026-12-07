@@ -13,14 +13,25 @@
 // command frame and records the nudge (`takeQueued`), so the channel's drain
 // runs one more ordered pass. Non-command frames (a `revoked`) carry no
 // backlog order and are delivered immediately.
+//
+// #374 (fix r10) — the hello replay is not the only way a queued command
+// becomes deliverable. A message accepted while the intent looked stopped
+// leaves its prompt in the outbox, and the wake can restore `running`
+// WITHOUT restarting the host (or the reconciler aborts the claimed stop), so
+// no hello follows to replay it. `requestDrain` runs the same ordered walk on
+// the current channel: a replay-pending socket records the nudge the running
+// drain re-reads, a ready socket runs another pass, and a closing/absent
+// socket is never woken.
 
 import type { SessionFrame } from '@agents-jukebox/shared';
 import type { WebSocket } from 'ws';
 
 export interface ChannelRegistry {
   /** Returns the connection this one replaced, if any. The registered socket
-   *  starts replay-pending: `send` refuses commands until `markReady`. */
-  register(agentId: string, socket: WebSocket): WebSocket | undefined;
+   *  starts replay-pending: `send` refuses commands until `markReady`.
+   *  `onDrainRequest` is the channel's own ordered outbox walk (#374 fix
+   *  r10); `requestDrain` invokes it once the socket is ready. */
+  register(agentId: string, socket: WebSocket, onDrainRequest?: () => void): WebSocket | undefined;
   /** True only when `socket` is still the registered connection. */
   remove(agentId: string, socket: WebSocket): boolean;
   /** True when `socket` is the connection the registry currently owns. */
@@ -43,6 +54,12 @@ export interface ChannelRegistry {
    *  nudge. Identity-checked: a replaced socket cannot consume its
    *  successor's flag. */
   takeQueued(agentId: string, socket: WebSocket): boolean;
+  /** #374 (fix r10) — run the channel's ordered outbox walk once more (the
+   *  same walk the hello/gate-arming path runs), for a command committed
+   *  after the replay finished. A replay-pending socket records the nudge
+   *  the running drain re-reads instead. False when no OPEN channel is
+   *  registered — a closing socket is never woken. */
+  requestDrain(agentId: string): boolean;
 }
 
 interface ChannelEntry {
@@ -52,6 +69,8 @@ interface ChannelEntry {
   ready: boolean;
   /** #375 — a command frame was refused during replay; drain again. */
   queued: boolean;
+  /** #374 (fix r10) — the channel's ordered outbox walk. */
+  onDrainRequest: (() => void) | undefined;
 }
 
 const isOpen = (entry: ChannelEntry | undefined): entry is ChannelEntry =>
@@ -60,9 +79,15 @@ const isOpen = (entry: ChannelEntry | undefined): entry is ChannelEntry =>
 export function createChannelRegistry(): ChannelRegistry {
   const channels = new Map<string, ChannelEntry>();
   return {
-    register(agentId, socket) {
+    register(agentId, socket, onDrainRequest) {
       const previous = channels.get(agentId);
-      channels.set(agentId, { socket, since: Date.now(), ready: false, queued: false });
+      channels.set(agentId, {
+        socket,
+        since: Date.now(),
+        ready: false,
+        queued: false,
+        onDrainRequest,
+      });
       return previous?.socket === socket ? undefined : previous?.socket;
     },
     remove(agentId, socket) {
@@ -112,6 +137,28 @@ export function createChannelRegistry(): ChannelRegistry {
       const queued = entry.queued;
       entry.queued = false;
       return queued;
+    },
+    requestDrain(agentId) {
+      const entry = channels.get(agentId);
+      if (!isOpen(entry)) {
+        // A closing socket is never woken: the row stays undelivered for the
+        // replacement host's hello (the #375 replay), which is exactly the
+        // "stop was claimed and the old host is retiring" path.
+        return false;
+      }
+      if (!entry.ready) {
+        // The hello replay (or the resume gate holding it) is in flight: the
+        // drain re-reads this nudge at its last turn, so nothing can be
+        // overtaken by a second pass.
+        entry.queued = true;
+        return true;
+      }
+      const onDrainRequest = entry.onDrainRequest;
+      if (onDrainRequest === undefined) {
+        return false;
+      }
+      onDrainRequest();
+      return true;
     },
   };
 }

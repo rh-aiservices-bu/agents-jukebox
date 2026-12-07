@@ -96,6 +96,9 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
       takeQueued() {
         return false;
       },
+      requestDrain() {
+        return false;
+      },
     },
   };
 }

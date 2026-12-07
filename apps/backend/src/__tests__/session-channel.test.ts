@@ -1046,7 +1046,7 @@ describe('session channel — replay/live ordering (#375)', () => {
       bus: createSessionBus(),
       channels: registry,
       projectionOf: async () => projection,
-      wakeAgent: async () => ({ status: 'starting', wrote: true }),
+      wakeAgent: async () => ({ status: 'starting', wrote: true, stopClaimed: false }),
       wakeTimeoutMs: 60_000,
       log: { warn() {} },
     });

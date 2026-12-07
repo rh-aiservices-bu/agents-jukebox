@@ -116,6 +116,47 @@ describe('channel registry (#373)', () => {
     expect(socket.sent).toEqual([JSON.stringify(revoked)]);
   });
 
+  it('requestDrain: no channel, a closing socket and replay-pending are never walked early', () => {
+    const registry = createChannelRegistry();
+    const walked: string[] = [];
+    expect(registry.requestDrain('agent-a')).toBe(false);
+
+    const socket = fakeSocket();
+    registry.register('agent-a', asSocket(socket), () => walked.push('walk'));
+    // Replay-pending: the running drain re-reads the nudge; no second walk.
+    expect(registry.requestDrain('agent-a')).toBe(true);
+    expect(walked).toEqual([]);
+    expect(registry.takeQueued('agent-a', asSocket(socket))).toBe(true);
+
+    // Ready: the request runs the channel's ordered walk.
+    expect(registry.markReady('agent-a', asSocket(socket))).toBe(true);
+    expect(registry.requestDrain('agent-a')).toBe(true);
+    expect(walked).toEqual(['walk']);
+
+    // A closing socket is never woken (the row waits for the new hello).
+    socket.readyState = 3;
+    expect(registry.requestDrain('agent-a')).toBe(false);
+    expect(walked).toEqual(['walk']);
+  });
+
+  it('a replacement swaps the drain callback with the socket', () => {
+    const registry = createChannelRegistry();
+    const first = fakeSocket();
+    const walks: string[] = [];
+    registry.register('agent-a', asSocket(first), () => walks.push('first'));
+    registry.markReady('agent-a', asSocket(first));
+    const second = fakeSocket();
+    registry.register('agent-a', asSocket(second), () => walks.push('second'));
+    // The successor starts replay-pending: a request nudges it, never the
+    // predecessor's callback.
+    expect(registry.requestDrain('agent-a')).toBe(true);
+    expect(walks).toEqual([]);
+    registry.markReady('agent-a', asSocket(second));
+    expect(registry.takeQueued('agent-a', asSocket(second))).toBe(true);
+    expect(registry.requestDrain('agent-a')).toBe(true);
+    expect(walks).toEqual(['second']);
+  });
+
   it('markReady and takeQueued are identity-checked across a replacement', () => {
     const registry = createChannelRegistry();
     const first = fakeSocket();

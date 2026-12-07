@@ -517,3 +517,35 @@ the fix has two halves:
   upgrade re-executes an interrupted command rather than presuming it ran,
   and the ACK is sent only after the completion record is durable on disk.
   The console's per-`seq` event dedupe is unchanged.
+
+**Amendment 2026-12-06, fix r10 (#374 acceptance — the accepted prompt must
+not depend on a future hello).** r9 leaves a wake-branch prompt undelivered
+for "the wake's new host hello", but a wake that supersedes an UNCLAIMED stop
+does not restart the host: `ensureRunning` writes `desired = running` with
+`observed = running` and the socket stays, the next claim converges and
+supervision keeps the live channel, and the only pending-outbox walker is the
+hello drain. The prompt then waits for an unrelated reconnect. Two additions
+close the loop:
+
+- **The accept drains after the wake.** `ensureRunning` reports
+  `stopClaimed`: a live reconciler lease owned the runtime row it took over.
+  Without one the wakeable intent was a stop no claim ever picked, so the
+  still-running sandbox keeps its socket; the accept answers the 202 and asks
+  the registry for the SAME ordered outbox drain the hello/gate-arming path
+  runs (`requestDrain`). The walk is idempotent — un-ACKed rows are re-offered
+  in `accept_seq` order and the host deduplicates by command id — and a
+  replay-pending socket records the existing nudge instead of starting a
+  second walk. With a lease (`stopClaimed`) the prompt stays queued: the
+  claimed stop may already be dispatching, so the old host can be retiring,
+  and a closing/absent channel is never woken. The healthy `running` flush
+  and the hello path are unchanged.
+- **The reconciler aborts a stale stop.** A claim captured `desired =
+  stopped`; a wake can commit `desired = running` while the claim observes.
+  Before dispatching the stop (the one step that destroys the session host
+  with its sandbox) the loop re-reads the intent (`readPreExecState`, the
+  supervision path's pre-exec check) and, when it moved to `running`, aborts:
+  no step runs, no attempt is charged, the finish's intent guard keeps the
+  wake's reset (phase, budget, due time), the running sandbox and its socket
+  stay, and the loop asks the channel for the ordered drain because the
+  prompts the `stopping` projection held back now have a live executor. A
+  stop whose intent did not move dispatches exactly as before.

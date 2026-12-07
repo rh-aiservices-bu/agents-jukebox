@@ -977,7 +977,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         current.attempts < opts2.attemptBound
       ) {
         wakes.push({ agentId, wrote: false });
-        return { state: current, wrote: false };
+        return { state: current, wrote: false, stopClaimed: false };
       }
       wakes.push({ agentId, wrote: true });
       const prior = current ?? baseline(agentId);
@@ -989,7 +989,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
         channelState: prior.chatComposed ? null : 'none',
       };
       states.set(agentId, next);
-      return { state: next, wrote: true };
+      return { state: next, wrote: true, stopClaimed: false };
     },
     async requestRecreate(agentId, actor) {
       writes.push({ agentId, desired: 'running', actor });

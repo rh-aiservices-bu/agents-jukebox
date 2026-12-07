@@ -295,9 +295,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   whose ACK was lost is only re-acked, and an id already running in the
   process is never started twice. A pre-fix journal record is read as
   `started`, so an interrupted command is re-executed rather than presumed
-  run; the console's per-`seq` event dedupe is unchanged. The session-host
-  image must be rebuilt for the live gate (the host ships inside the ocbox
-  image).
+  run; the console's per-`seq` event dedupe is unchanged. Delivery no longer
+  depends on a future hello: a wake that supersedes a stop no reconciler ever
+  claimed keeps the running sandbox and its socket, so the accept asks the
+  live channel for the same ordered outbox drain a hello runs (idempotent,
+  never a closing socket, and replay-pending sockets keep the existing
+  nudge); a wake that finds a live reconciler lease on the row leaves the
+  prompt to the claim or the replacement. The reconciler re-reads the intent
+  before dispatching a stop and aborts it when a wake flipped the row back to
+  running, keeping the sandbox and draining the prompts the `stopping`
+  projection held back. The session-host image must be rebuilt for the live
+  gate (the host ships inside the ocbox image).
 
 ## [0.7.0] — 2026-12-06
 

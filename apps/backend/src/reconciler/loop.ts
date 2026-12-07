@@ -133,8 +133,10 @@ export interface ReconcileLoopDeps {
     AgentRuntime,
     'observe' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'ensureSessionHost'
   >;
-  /** #373 — the live-channel read; index.ts passes the one registry instance. */
-  channels: Pick<ChannelRegistry, 'connectedSince'>;
+  /** #373 — the live-channel read; index.ts passes the one registry instance.
+   *  #374 (fix r10) — `requestDrain` delivers the prompts an aborted stop
+   *  left queued on the socket it kept alive. */
+  channels: Pick<ChannelRegistry, 'connectedSince' | 'requestDrain'>;
   /** #374 — the idle rule; the loop gates its cadence and calls it after
    *  the seed, before the claim (a committed stop intent is claimed in the
    *  same tick). */
@@ -410,6 +412,42 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
     if (!(await lease.renew(deps.db, row.agentId, holder, leaseTtlMs))) {
       deps.log.warn(`reconciler: lease lost for ${row.agentId} before step; outcome discarded`);
       return;
+    }
+    // #374 (fix r10) — the stop is the one lifecycle step that destroys the
+    // live session host with its sandbox. Re-read the intent right before
+    // the dispatch: a message wake that committed while this claim was
+    // observing flips `desired` back to `running`, and a stop dispatched
+    // then would retire a sandbox whose socket the accept deliberately kept
+    // (its prompt was left for the hello a stop delays by a whole restart).
+    // Abort instead, keep the socket and run the channel's ordered outbox
+    // walk: the prompts the `stopping` projection held back go out now.
+    // Nothing was attempted, so no attempt is charged; the finish's intent
+    // guard keeps the wake's own reset (phase, budget, due time).
+    if (action === 'stop') {
+      const current = await snapshot(deps.db, row.agentId, holder);
+      if (current === undefined) {
+        deps.log.warn(`reconciler: lease lost for ${row.agentId} before stop; outcome discarded`);
+        return;
+      }
+      if (current.desiredState !== intent.desiredState) {
+        deps.log.info(`reconciler: stop aborted for ${row.agentId} (intent_moved)`);
+        await lease.finish(deps.db, row.agentId, holder, intent, {
+          observedState: observed,
+          // No applied-generation marker from an aborted step: the sandbox
+          // this observation saw is still the one running.
+          appliedGeneration: null,
+          attempts: 'keep',
+          lastError: row.lastError,
+          // No stop ran, so the channel phase is untouched (the wake's
+          // intent reset already wrote its own value).
+          channelState: undefined,
+          // Ignored by the finish's intent guard (the intent moved); the
+          // reset's own due time drives the next claim.
+          nextAttemptAt: new Date(),
+        });
+        deps.channels.requestDrain(row.agentId);
+        return;
+      }
     }
     const heartbeat = startLeaseHeartbeat({
       db: deps.db,

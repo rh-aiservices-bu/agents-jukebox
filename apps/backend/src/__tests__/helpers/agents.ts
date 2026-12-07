@@ -1117,6 +1117,8 @@ export function createFakeAgentRuntime(opts?: {
   /** #375 — the store's write outcome: false models the burst guard's no-op
    *  (the intent was already current), so the route must not mark `woke`. */
   wakeWrote?: boolean;
+  /** #374 (fix r10) — a live reconciler lease on the row (the claimed stop). */
+  wakeStopClaimed?: boolean;
   wakeThrows?: AgentRuntimeErrorCode;
   // #372 — the fake's `observe` answer (the reconciler's read).
   observeStatus?: AgentStatus;
@@ -1298,7 +1300,11 @@ export function createFakeAgentRuntime(opts?: {
       if (opts?.requestWakeUndefined) {
         return undefined;
       }
-      return { status: opts?.wakeStatus ?? 'starting', wrote: opts?.wakeWrote ?? true };
+      return {
+        status: opts?.wakeStatus ?? 'starting',
+        wrote: opts?.wakeWrote ?? true,
+        stopClaimed: opts?.wakeStopClaimed ?? false,
+      };
     },
     async requestStop(agent) {
       calls.push({ op: 'requestStop', agentId: agent.id });

@@ -481,6 +481,44 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
     };
 
+    // #374 (fix r10) — delivery without a later hello. A message accepted
+    // while the intent looked stopped leaves its prompt in the outbox, and
+    // the wake can restore `running` on the SAME sandbox (or the reconciler
+    // aborts the stop it claimed), so no hello follows to replay it. The
+    // accept, and the reconciler's aborted stop, ask this channel for the
+    // same ordered walk again. One walk at a time: a request inside a walk
+    // sets the flag the walk re-reads. The walk is idempotent — only
+    // un-ACKed rows are re-offered, in `accept_seq` order, and the host
+    // de-duplicates by command id.
+    let drainRequested = false;
+    let drainRunning = false;
+    const requestDrain = (): void => {
+      if (!registry.isCurrent(agentId, ws)) {
+        return;
+      }
+      drainRequested = true;
+      if (drainRunning) {
+        return;
+      }
+      drainRunning = true;
+      void (async () => {
+        try {
+          while (drainRequested) {
+            drainRequested = false;
+            await drainOutbox();
+          }
+        } catch (err) {
+          deps.log.error(
+            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session channel: outbox drain failed',
+          );
+          close(1011, 'resume_failed');
+        } finally {
+          drainRunning = false;
+        }
+      })();
+    };
+
     /** #376 — the connect gate. No eligible session: drain now. Otherwise
      *  send ONE synthesized command (the catalog's `sessionResume` picks
      *  `session_load` vs `session_new` + `continuesFrom`) and hold the drain
@@ -544,7 +582,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         clearTimeout(helloTimer);
         helloTimer = undefined;
       }
-      const previous = registry.register(agentId, ws);
+      const previous = registry.register(agentId, ws, requestDrain);
       if (previous !== undefined) {
         closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
       }
