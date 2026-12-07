@@ -61,6 +61,21 @@ function activityText(agent: AgentSummary): string | null {
   return age === 'just now' ? 'Updated just now' : `Updated ${age} ago`;
 }
 
+/** #380 acceptance — the agent page URL that opens the recorded primary
+ *  surface. Chat/Terminal name their tab explicitly (AgentPage validates the
+ *  literal); web stays the external app link the `Open` button renders
+ *  separately, and an absent primary falls back to the bare page. */
+function primaryTabPath(agent: AgentSummary): string {
+  const base = `/agents/${agent.id}`;
+  if (agent.primaryInterface === 'terminal') {
+    return `${base}?tab=terminal`;
+  }
+  if (agent.primaryInterface === 'chat') {
+    return `${base}?tab=chat`;
+  }
+  return base;
+}
+
 function pendingBadge(agent: AgentSummary) {
   if (agent.pendingNetworkRequests === undefined || agent.pendingNetworkRequests <= 0) {
     return null;
@@ -152,12 +167,12 @@ function HomeCard({ agent, currentSub, onDelete }: Omit<AgentCardProps, 'variant
           ) : (
             <Button
               component="a"
-              href={`/agents/${agent.id}`}
+              href={primaryTabPath(agent)}
               onClick={(event) => {
                 // A real anchor (middle-click/new tab work) with SPA
                 // navigation on a plain click.
                 event.preventDefault();
-                navigate(`/agents/${agent.id}`);
+                navigate(primaryTabPath(agent));
               }}
               variant="primary"
               size="sm"

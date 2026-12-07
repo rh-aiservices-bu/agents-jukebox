@@ -13,6 +13,7 @@ import {
   AGENT_ID_PATTERN,
   type AgentDetail,
   type AgentPresence,
+  type AgentPrimaryInterface,
   type AgentStatus,
   isChatDeclared,
 } from '@agents-jukebox/shared';
@@ -102,6 +103,27 @@ const TERMINAL_EMPTY_STATE: Record<
     body: 'Stop and start it again; the terminal opens when it is running.',
   },
 };
+
+/** #361/#380 — the tab an agent opens on when the URL names none: the
+ *  recorded primary from the list's server projection when there is one
+ *  (Terminal, Chat, or a web app with no tab of its own), else the catalog
+ *  declaration (Chat when declared, Terminal otherwise). The catalog-only
+ *  Chat default is withheld until the list has settled (`primaryKnown`):
+ *  mounting Chat wakes a stopped agent, so a recorded Terminal primary must
+ *  arrive before Chat can be selected. */
+function defaultAgentTab(
+  primary: AgentPrimaryInterface | undefined,
+  chatDeclared: boolean,
+  primaryKnown: boolean,
+): AgentTab {
+  if (primary === 'chat') {
+    return chatDeclared ? 'chat' : 'terminal';
+  }
+  if (primary === 'terminal' || primary === 'web') {
+    return 'terminal';
+  }
+  return chatDeclared && primaryKnown ? 'chat' : 'terminal';
+}
 
 // #205 — upper bound for the pane title kept in state/DOM (see
 // `sanitizePaneTitle`); comfortably above any real harness title (a
@@ -212,6 +234,11 @@ export function AgentPage() {
   // supersedes the "no new per-agent fetch" half of that 2026-11-12
   // decision.
   const storeSummary = agents.find((a) => a.id === id);
+  // #380 — the list's server projection of the recorded primary; the detail
+  // route does not carry it. While the list is still loading without this
+  // row, the primary is unknown (a catalog-only Chat default must wait).
+  const storePrimary = storeSummary?.primaryInterface;
+  const storePrimaryKnown = storeSummary !== undefined || !storeLoading;
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
   const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
@@ -240,12 +267,9 @@ export function AgentPage() {
       }
       settled = true;
       clearTimeout(fallback);
-      // Same batch as the tab bar's first paint: a chat-capable agent opens
-      // on Chat, never on Terminal-then-flip — unless the URL asked for a
-      // specific tab (#380's `?tab=` deep link wins).
-      if (declared && requestedTabRef.current === undefined) {
-        setActiveTab('chat');
-      }
+      // Only the capability answer lands here; the default tab is chosen by
+      // the effect below from the recorded primary (server field, catalog
+      // fallback) unless the URL asked for a specific tab (#380's `?tab=`).
       setChatKnown(declared);
       setChatResolved(true);
     };
@@ -267,20 +291,42 @@ export function AgentPage() {
     };
   }, [harnessKey]);
 
-  // The default tab (#361, 24.3): Chat once the catalog positively declares
-  // it, Terminal otherwise. Runs only until the user has picked a tab, and
-  // steps off a Chat tab that the next harness no longer offers.
+  // The default tab (#361, 24.3 / #380): the agent's primary interface — the
+  // list's server field when present, else the catalog declaration (Chat when
+  // declared, Terminal otherwise). Runs only until the user picked a tab (a
+  // valid `?tab=` deep link or a click), and steps off a Chat tab this
+  // harness does not offer (e.g. `?tab=chat` on a terminal-only agent).
   useEffect(() => {
+    if (!chatResolved) {
+      return;
+    }
+    if (activeTab === 'chat' && !chatVisible) {
+      setActiveTab('terminal');
+      if (requestedTab === 'chat') {
+        const next = new URLSearchParams(searchParams);
+        next.delete(AGENT_TAB_QUERY_PARAM);
+        setSearchParams(next, { replace: true });
+      }
+      return;
+    }
     if (tabTouched) {
       return;
     }
-    if (chatKnown === true && activeTab === 'terminal') {
-      setActiveTab('chat');
+    const wanted = defaultAgentTab(storePrimary, chatVisible, storePrimaryKnown);
+    if (activeTab !== wanted) {
+      setActiveTab(wanted);
     }
-    if (chatKnown === false && activeTab === 'chat') {
-      setActiveTab('terminal');
-    }
-  }, [chatKnown, tabTouched, activeTab]);
+  }, [
+    chatResolved,
+    chatVisible,
+    storePrimary,
+    storePrimaryKnown,
+    tabTouched,
+    activeTab,
+    requestedTab,
+    searchParams,
+    setSearchParams,
+  ]);
 
   // #380 — a hand-crafted `?tab=sharing` for a caller who cannot manage the
   // agent falls back to Terminal (the tab does not exist for them).

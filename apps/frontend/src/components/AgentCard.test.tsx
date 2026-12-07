@@ -100,13 +100,18 @@ describe('AgentCard home (#380)', () => {
     expect(screen.getByText('Updated 4m ago')).toBeInTheDocument();
   });
 
-  it('Open navigates to the agent page for chat, terminal and unknown interfaces', () => {
-    for (const primaryInterface of ['chat', 'terminal', undefined] as const) {
+  it('Open leads to the recorded primary: Chat and Terminal name their tab, unknown stays bare', () => {
+    const cases = [
+      ['chat', '?tab=chat'],
+      ['terminal', '?tab=terminal'],
+      [undefined, ''],
+    ] as const;
+    for (const [primaryInterface, suffix] of cases) {
       const agent = toSummary(makeAgent({ name: `go-${primaryInterface}`, primaryInterface }));
       const { unmount } = renderCard(agent);
       expect(screen.getByRole('link', { name: `Open go-${primaryInterface}` })).toHaveAttribute(
         'href',
-        `/agents/${agent.id}`,
+        `/agents/${agent.id}${suffix}`,
       );
       unmount();
     }

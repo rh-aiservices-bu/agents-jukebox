@@ -1329,4 +1329,122 @@ describe('AgentPage tab deep links (#380)', () => {
       expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_SHARED.id}`),
     );
   });
+
+  // #380 acceptance — Open leads to the recorded primary, not to whatever the
+  // catalog happens to declare.
+  it('a recorded Terminal primary is the default on a chat-capable harness, and Chat never mounts', async () => {
+    const summary = { ...toSummary(AGENT_OWNED), primaryInterface: 'terminal' as const };
+    const mock = stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [summary], total: 1, truncated: false },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: 'ompbox',
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('tab', { name: 'Chat' })).toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+    expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'false');
+    // Chat is mounted only while selected: a stopped agent must not be woken
+    // by the catalog-only default.
+    expect(
+      mock.mock.calls.filter(([input]) => String(input) === `/api/agents/${AGENT_OWNED.id}/start`),
+    ).toHaveLength(0);
+  });
+
+  it('?tab=terminal wins over the catalog Chat default', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: 'ompbox',
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=terminal`,
+    });
+    expect(await screen.findByRole('tab', { name: 'Chat' })).toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+  });
+
+  it('an unknown ?tab= is ignored and the recorded primary applies', async () => {
+    const summary = { ...toSummary(AGENT_OWNED), primaryInterface: 'terminal' as const };
+    stubApi(
+      authenticatedApi(undefined, {
+        'GET /api/agents': {
+          status: 200,
+          body: { agents: [summary], total: 1, truncated: false },
+        },
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        'GET /api/harnesses': {
+          status: 200,
+          body: [
+            makeHarnessEntry({
+              key: 'ompbox',
+              interfaces: ['terminal', 'chat'],
+              sessionCommand: ['opencode', 'acp'],
+            }),
+          ],
+        },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=bogus`,
+    });
+    expect(await screen.findByRole('tab', { name: 'Chat' })).toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(screen.getByRole('tab', { name: 'Terminal' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+  });
+
+  it('?tab=chat on a harness without Chat falls back to Terminal and drops the param', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+      }),
+    );
+    renderWithProviders(<App />, {
+      route: `/agents/${AGENT_OWNED.id}?tab=chat`,
+    });
+    expect(
+      await screen.findByRole('tab', { name: 'Terminal', selected: true }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Chat' })).not.toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toBe(`/agents/${AGENT_OWNED.id}`),
+    );
+  });
 });
