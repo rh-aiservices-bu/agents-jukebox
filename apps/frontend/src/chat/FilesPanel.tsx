@@ -74,17 +74,27 @@ function FileSection({
   title,
   dir,
   entries,
+  truncated,
 }: {
   agentId: string;
   title: string;
   dir: SessionFileDir;
   entries: FileListEntry[];
+  truncated?: boolean;
 }): React.ReactElement {
   return (
     <section aria-label={title}>
       <Title headingLevel="h4" size="md">
         {title}
       </Title>
+      {truncated === true ? (
+        <Alert
+          variant="info"
+          isInline
+          title={`Showing the first ${entries.length} file${entries.length === 1 ? '' : 's'} in ${dir}/; the rest do not fit one listing.`}
+          className="pf-v6-u-mb-sm"
+        />
+      ) : null}
       {entries.length === 0 ? (
         <EmptyState headingLevel="h5" titleText={`No files in ${dir}/ yet`}>
           <EmptyStateBody>Files appear here when they arrive.</EmptyStateBody>
@@ -309,6 +319,7 @@ export function FilesPanel({
                     title="Uploads"
                     dir="uploads"
                     entries={uploads.entries}
+                    truncated={uploads.truncated}
                   />
                 </FlexItem>
               ) : null}
@@ -319,6 +330,7 @@ export function FilesPanel({
                     title="Outputs"
                     dir="outputs"
                     entries={outputs.entries}
+                    truncated={outputs.truncated}
                   />
                 </FlexItem>
               ) : null}

@@ -985,7 +985,7 @@ land in the agent home's `uploads/`; the agent's products are read from
 
 | Method and path | Query | Body | Success |
 |---|---|---|---|
-| `GET /api/agents/:id/files/list` | `dir=uploads\|outputs` | — | `200 { dir, entries: [{ name, bytes, modifiedAt }], limits: { maxFileBytes, maxPerRequest } }` |
+| `GET /api/agents/:id/files/list` | `dir=uploads\|outputs` | — | `200 { dir, entries: [{ name, bytes, modifiedAt }], truncated, limits: { maxFileBytes, maxPerRequest } }` |
 | `GET /api/agents/:id/files` | `path=<home-relative>` | — | `200` octet-stream with `Content-Disposition: attachment` and `Content-Length` |
 | `POST /api/agents/:id/files` | `path=<uploads-relative>`, `sessionId`, `count` | raw `application/octet-stream`, `Content-Length` required | `201 { path, bytes, sha256, notified }` |
 
@@ -1015,13 +1015,22 @@ rate_limited`; the download is an unlimited GET like every other read. The
 deployment's effective values are read back from `GET /files/list`, so the
 panel never hardcodes them.
 
+**Listing bounds.** One `file_list_result` frame must fit under the channel's
+256 KiB frame cap (the console closes a channel that exceeds it, taking the
+chat with it), so the host cuts the name-sorted listing by a serialized-byte
+budget (`SESSION_FILE_LIST_MAX_BYTES`, 128 KiB) before `SESSION_FILE_LIST_MAX_ENTRIES`
+(1000). A cut listing answers `truncated: true`; the route preserves the flag
+and the panel says how many files it is showing. The cut is deterministic: the
+same directory yields the same sorted prefix.
+
 **Transfer protocol.** An upload sends `file_put_begin { transferId, sessionId,
 path, bytes, limits: { maxBytes } }`, then sequential `file_chunk` frames
 (each at most 128 KiB of raw bytes, base64), then `file_put_end { sha256 }`.
 The session host stages into `.jukebox-upload-<id>.part` in the target
 directory, verifies the SHA-256 the console computed over the streamed bytes,
 `fsync`s, and renames over the target (atomic, same directory, never follows a
-link). A digest mismatch or an aborted/interrupted transfer discards the
+link). A short write is retried until every byte landed, never counted as
+success. A digest mismatch or an aborted/interrupted transfer discards the
 temporary file; no partial file ever becomes visible. A download is the mirror
 image: `file_get` → `file_result` (size) → `file_chunk` frames → `file_end`;
 the console acks each dequeued chunk so the host keeps at most four unacked
@@ -1033,13 +1042,19 @@ file_transfer_busy`. The panel uploads its selection sequentially.
 resolves the agent home once, requires every managed directory to be a real
 directory (never a symlink) whose real path stays under the home, follows a
 download path's symlinks and refuses anything resolving outside the home, and
-refuses a symlinked upload target. The console applies the same normaliser
+refuses a symlinked upload target. Containment is anchored to DESCRIPTORS, not
+pathname snapshots: the harness can swap a path between the check and the use,
+so the opened descriptor's target (`/proc/self/fd/<fd>`) must be inside the
+home, and an upload's temp, rename and cleanup resolve through the verified
+parent directory descriptor. The console applies the same normaliser
 before sending. Uploaded content is untrusted: the console never parses,
 executes, previews or logs it, and never injects it into the conversation —
 the agent receives a fixed notification message naming the path. Every
 download is `Content-Type: application/octet-stream` with `Content-Disposition:
-attachment` (an ASCII fallback plus RFC 5987 `filename*`) and
-`Cache-Control: no-store`, so an agent-authored HTML file is never rendered on
+attachment` (an ASCII fallback plus RFC 5987 `filename*`),
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff` (the raw
+hijacked reply never passes through the global `onSend` headers), so an
+agent-authored HTML file is never rendered on
 the console origin (ADR-012's accepted limitation is not widened).
 
 **Audit.** Exactly one `file.upload` line per committed upload: `agentId`,

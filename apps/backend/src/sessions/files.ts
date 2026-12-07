@@ -69,6 +69,13 @@ export interface DownloadHandle {
 }
 export type StartResult<T> = { ok: true; value: T } | { ok: false; code: FileFailureCode };
 
+/** One `file_list` answer. `truncated` means the host's frame budget cut the
+ *  sorted listing (the console surfaces it; the channel survives). */
+export interface FileListPage {
+  entries: FileListEntry[];
+  truncated: boolean;
+}
+
 export interface FileTransfers {
   readonly limits: FileLimits;
   supports(agentId: string): boolean;
@@ -78,7 +85,7 @@ export interface FileTransfers {
     input: { path: string; bytes: number; sessionId: string },
   ): Promise<StartResult<UploadHandle>>;
   startDownload(agentId: string, path: string): Promise<StartResult<DownloadHandle>>;
-  list(agentId: string, dir: SessionFileDir): Promise<StartResult<FileListEntry[]>>;
+  list(agentId: string, dir: SessionFileDir): Promise<StartResult<FileListPage>>;
   /** Channel dispatch: true when the frame belonged to an active transfer. */
   handleFrame(agentId: string, frame: SessionFrame): boolean;
   /** Token-bucket refund predicate for inbound file frames (A12). */
@@ -118,7 +125,7 @@ type Transfer = UploadTransfer | DownloadTransfer;
 
 interface ListWait {
   agentId: string;
-  settle: (result: StartResult<FileListEntry[]>) => void;
+  settle: (result: StartResult<FileListPage>) => void;
   timer: NodeJS.Timeout;
 }
 
@@ -426,7 +433,7 @@ export function createFileTransfers(deps: {
       }
       const requestId = randomUUID();
       // Executor form (backend ES2022 lib; the `agent-lock.ts` precedent).
-      return await new Promise<StartResult<FileListEntry[]>>((resolve) => {
+      return await new Promise<StartResult<FileListPage>>((resolve) => {
         const timer = setTimeout(() => {
           lists.delete(requestId);
           resolve({ ok: false, code: 'timeout' });
@@ -457,7 +464,10 @@ export function createFileTransfers(deps: {
         }
         lists.delete(frame.requestId);
         if (frame.ok) {
-          wait.settle({ ok: true, value: frame.entries ?? [] });
+          wait.settle({
+            ok: true,
+            value: { entries: frame.entries ?? [], truncated: frame.truncated === true },
+          });
         } else {
           wait.settle({ ok: false, code: frame.code ?? 'io' });
         }

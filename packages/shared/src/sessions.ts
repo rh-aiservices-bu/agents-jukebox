@@ -58,6 +58,10 @@ export const SESSION_FILE_PATH_MAX_BYTES = 1024;
 export const SESSION_FILE_COMPONENT_MAX_BYTES = 255;
 export const SESSION_FILE_PATH_MAX_DEPTH = 16;
 export const SESSION_FILE_LIST_MAX_ENTRIES = 1000;
+/** #379 — serialized-byte budget for one `file_list_result` frame. The frame
+ *  cap is 256 KiB and the envelope rides in the same frame; a listing is
+ *  truncated (never allowed to close the channel) before this budget. */
+export const SESSION_FILE_LIST_MAX_BYTES = 131_072;
 export const SESSION_FILE_UPLOADS_DIR = 'uploads';
 export const SESSION_FILE_OUTPUTS_DIR = 'outputs';
 export const SESSION_FILE_DIRS = [SESSION_FILE_UPLOADS_DIR, SESSION_FILE_OUTPUTS_DIR] as const;
@@ -549,6 +553,9 @@ export interface FileListResultFrame {
   requestId: string;
   ok: boolean;
   entries?: FileListEntry[];
+  /** The directory held more files than fit the frame budget: the list is
+   *  the sorted prefix, and the console tells the user it was cut. */
+  truncated?: boolean;
   code?: FileTransferCode;
 }
 
@@ -780,6 +787,7 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
           (Array.isArray(value.entries) &&
             value.entries.length <= SESSION_FILE_LIST_MAX_ENTRIES &&
             value.entries.every(isFileListEntry))) &&
+        (value.truncated === undefined || typeof value.truncated === 'boolean') &&
         (value.code === undefined || isFileTransferCode(value.code))
       );
     default:
@@ -994,6 +1002,8 @@ export interface FileLimitsInfo {
 export interface FileListResponse {
   dir: SessionFileDir;
   entries: FileListEntry[];
+  /** The host's frame budget cut the listing: `entries` is the sorted prefix. */
+  truncated: boolean;
   limits: FileLimitsInfo;
 }
 export interface FileUploadResponse {

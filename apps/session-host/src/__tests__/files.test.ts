@@ -4,25 +4,40 @@
 // the content-free log contract (invariant 9).
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  isSessionFrame,
   SESSION_FILE_CHUNK_BYTES,
   SESSION_FILE_CHUNK_WINDOW,
+  SESSION_FILE_LIST_MAX_BYTES,
+  SESSION_FRAME_MAX_BYTES,
   type SessionFrame,
 } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
-import { FILE_TEMP_PREFIX, FileService } from '../files.js';
+import {
+  atDirectory,
+  descriptorTarget,
+  FILE_TEMP_PREFIX,
+  FileService,
+  openDirContained,
+} from '../files.js';
 import { type CapturedLogs, captureLogs, delay } from './helpers.js';
 
 const SESSION = 'console-session-files';
@@ -37,7 +52,10 @@ interface Fixture {
   cleanup(): void;
 }
 
-function createFixture(idleMs?: number): Fixture {
+function createFixture(
+  idleMs?: number,
+  writeChunk?: (fd: number, buffer: Buffer, offset: number) => number,
+): Fixture {
   const home = mkdtempSync(join(tmpdir(), 'jukebox-files-'));
   const frames: SessionFrame[] = [];
   const emitted: Array<{ sessionId: string; path: string; bytes: number }> = [];
@@ -51,6 +69,7 @@ function createFixture(idleMs?: number): Fixture {
     emitFile: (sessionId, path, bytes) => emitted.push({ sessionId, path, bytes }),
     log: logs.log,
     ...(idleMs === undefined ? {} : { idleMs }),
+    ...(writeChunk === undefined ? {} : { writeChunk }),
   });
   return {
     home,
@@ -86,6 +105,15 @@ function results(frames: SessionFrame[]): Array<Extract<SessionFrame, { type: 'f
 function chunks(frames: SessionFrame[]): Array<Extract<SessionFrame, { type: 'file_chunk' }>> {
   return frames.filter(
     (frame): frame is Extract<SessionFrame, { type: 'file_chunk' }> => frame.type === 'file_chunk',
+  );
+}
+
+function listResults(
+  frames: SessionFrame[],
+): Array<Extract<SessionFrame, { type: 'file_list_result' }>> {
+  return frames.filter(
+    (frame): frame is Extract<SessionFrame, { type: 'file_list_result' }> =>
+      frame.type === 'file_list_result',
   );
 }
 
@@ -257,6 +285,72 @@ describe('FileService — upload', () => {
     }
   });
 
+  it('a short write is looped until every byte lands: the commit verifies the full body', async () => {
+    const lengths: number[] = [];
+    const fixture = createFixture(undefined, (fd, buffer, offset) => {
+      const length = Math.min(3, buffer.length - offset);
+      writeSync(fd, buffer, offset, length);
+      lengths.push(length);
+      return length;
+    });
+    try {
+      const body = Buffer.from('0123456789');
+      putBegin(fixture, 'uploads/short.bin', body.length);
+      await until(() => results(fixture.frames).length === 1);
+      putChunk(fixture, body.subarray(0, 4));
+      putChunk(fixture, body.subarray(4), { index: 1 });
+      putEnd(fixture, sha256(body));
+      await until(() => fixture.emitted.length === 1);
+
+      expect(readFileSync(join(fixture.home, 'uploads', 'short.bin'))).toEqual(body);
+      expect(results(fixture.frames).at(-1)).toMatchObject({ ok: true, bytes: body.length });
+      // 4 bytes at <=3 per call + 6 bytes at <=3 per call.
+      expect(lengths).toEqual([3, 1, 3, 3]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('a write that makes no progress is an io failure, never a verified upload', async () => {
+    const fixture = createFixture(undefined, () => 0);
+    try {
+      putBegin(fixture, 'uploads/stalled.bin', 5);
+      await until(() => results(fixture.frames).length === 1);
+      putChunk(fixture, Buffer.from('hello'));
+      await until(() => results(fixture.frames).length === 2);
+      expect(results(fixture.frames)[1]).toMatchObject({ ok: false, code: 'io' });
+      expect(fixture.emitted).toHaveLength(0);
+      expect(existsSync(join(fixture.home, 'uploads', 'stalled.bin'))).toBe(false);
+      expect(existsSync(join(fixture.home, 'uploads', `${FILE_TEMP_PREFIX}t1.part`))).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('a parent swapped mid-upload commits through the verified descriptor, not the new symlink', async () => {
+    const fixture = createFixture();
+    const outside = mkdtempSync(join(tmpdir(), 'jukebox-files-outside-'));
+    try {
+      mkdirSync(join(fixture.home, 'uploads', 'sub'), { recursive: true });
+      const body = Buffer.from('anchored commit');
+      putBegin(fixture, 'uploads/sub/x.txt', body.length);
+      await until(() => results(fixture.frames).length === 1);
+      // The harness replaces the checked parent after begin: the old pathname
+      // now resolves outside the home.
+      renameSync(join(fixture.home, 'uploads', 'sub'), join(fixture.home, 'uploads', 'moved'));
+      symlinkSync(outside, join(fixture.home, 'uploads', 'sub'));
+      putChunk(fixture, body);
+      putEnd(fixture, sha256(body));
+      await until(() => fixture.emitted.length === 1);
+
+      expect(readFileSync(join(fixture.home, 'uploads', 'moved', 'x.txt'))).toEqual(body);
+      expect(existsSync(join(outside, 'x.txt'))).toBe(false);
+    } finally {
+      fixture.cleanup();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it('one transfer at a time: a second put or get answers busy', async () => {
     const fixture = createFixture();
     try {
@@ -375,6 +469,64 @@ describe('FileService — download', () => {
   });
 });
 
+describe('FileService — descriptor anchoring (TOCTOU)', () => {
+  it('a directory pathname swapped after the check cannot redirect a name opened through the anchor', () => {
+    const fixture = createFixture();
+    const outside = mkdtempSync(join(tmpdir(), 'jukebox-files-outside-'));
+    try {
+      mkdirSync(join(fixture.home, 'uploads', 'sub'), { recursive: true });
+      const realHome = realpathSync(fixture.home);
+      const dirFd = openDirContained(join(realHome, 'uploads', 'sub'), realHome);
+      expect(dirFd).toBeDefined();
+      if (dirFd === undefined) return;
+
+      // The harness swaps the checked pathname after the containment check.
+      renameSync(join(fixture.home, 'uploads', 'sub'), join(fixture.home, 'uploads', 'moved'));
+      symlinkSync(outside, join(fixture.home, 'uploads', 'sub'));
+      writeFileSync(atDirectory(dirFd, 'x.txt'), 'anchored');
+      closeSync(dirFd);
+
+      expect(readFileSync(join(fixture.home, 'uploads', 'moved', 'x.txt'), 'utf8')).toBe(
+        'anchored',
+      );
+      expect(existsSync(join(outside, 'x.txt'))).toBe(false);
+      // The swapped pathname itself is refused by the descriptor check.
+      expect(openDirContained(join(realHome, 'uploads', 'sub'), realHome)).toBeUndefined();
+    } finally {
+      fixture.cleanup();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a download name swapped for an outside symlink after realpath is caught by the descriptor target', () => {
+    const fixture = createFixture();
+    const outside = mkdtempSync(join(tmpdir(), 'jukebox-files-outside-'));
+    try {
+      writeFileSync(join(outside, 'secret.txt'), 'outside');
+      writeFileSync(join(fixture.home, 'out.txt'), 'inside');
+      const realHome = realpathSync(fixture.home);
+      // The pathname check passes ...
+      const checked = realpathSync(join(realHome, 'out.txt'));
+      expect(checked.startsWith(`${realHome}/`)).toBe(true);
+      // ... the harness swaps the name for an outside link, then the open
+      // lands on the outside inode.
+      unlinkSync(checked);
+      symlinkSync(join(outside, 'secret.txt'), checked);
+      const fd = openSync(checked, 'r');
+      try {
+        // The descriptor target, not the checked pathname, is what the
+        // service verifies: it is outside the home, so the transfer is refused.
+        expect(descriptorTarget(fd)).toBe(realpathSync(join(outside, 'secret.txt')));
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      fixture.cleanup();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('FileService — timeouts, listing and logs', () => {
   it('the idle timeout aborts the transfer and unlinks the temp', async () => {
     const fixture = createFixture(40);
@@ -439,7 +591,50 @@ describe('FileService — timeouts, listing and logs', () => {
       );
       expect(listed[0]?.requestId).toBe('l1');
       expect(listed[0]?.entries?.map((entry) => entry.name)).toEqual(['a.txt', 'b.txt']);
-      expect(listed[1]).toMatchObject({ requestId: 'l2', ok: true, entries: [] });
+      expect(listed[0]?.truncated).toBe(false);
+      expect(listed[1]).toMatchObject({ requestId: 'l2', ok: true, entries: [], truncated: false });
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('a listing of maximum-length names fits the frame cap, cuts deterministically and says so', async () => {
+    const fixture = createFixture();
+    try {
+      mkdirSync(join(fixture.home, 'uploads'), { recursive: true });
+      const total = 600;
+      const names: string[] = [];
+      for (let index = 0; index < total; index += 1) {
+        // 246-byte names: 600 of them blow both the old entry cap's frame
+        // and the serialized-byte budget.
+        const name = `f${String(index).padStart(4, '0')}-${'x'.repeat(240)}`;
+        names.push(name);
+        writeFileSync(join(fixture.home, 'uploads', name), '');
+      }
+      fixture.service.handleFrame({ type: 'file_list', requestId: 'cap-1', dir: 'uploads' });
+      await until(() => listResults(fixture.frames).length === 1);
+      const first = listResults(fixture.frames)[0];
+      expect(first).toBeDefined();
+      if (first === undefined) return;
+
+      const serialized = Buffer.byteLength(JSON.stringify(first));
+      expect(serialized).toBeLessThanOrEqual(SESSION_FRAME_MAX_BYTES);
+      expect(serialized).toBeLessThanOrEqual(SESSION_FILE_LIST_MAX_BYTES);
+      // What the host emits is a frame the console's validator accepts.
+      expect(isSessionFrame(first)).toBe(true);
+      expect(first.truncated).toBe(true);
+      const kept = first.entries ?? [];
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.length).toBeLessThan(total);
+      const sorted = [...names].sort();
+      expect(kept.map((entry) => entry.name)).toEqual(sorted.slice(0, kept.length));
+
+      // Same directory and budget: the same prefix, never a different cut.
+      fixture.service.handleFrame({ type: 'file_list', requestId: 'cap-2', dir: 'uploads' });
+      await until(() => listResults(fixture.frames).length === 2);
+      const second = listResults(fixture.frames)[1];
+      expect(second?.truncated).toBe(true);
+      expect(second?.entries?.map((entry) => entry.name)).toEqual(kept.map((entry) => entry.name));
     } finally {
       fixture.cleanup();
     }

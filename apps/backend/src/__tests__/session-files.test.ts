@@ -53,8 +53,11 @@ interface Fixture {
   logs: { text(): string; lines(): Array<Record<string, unknown>> };
   /** Replaces the scripted host's answers for one frame type. */
   setScript(script: (frame: SessionFrame) => SessionFrame[]): void;
-  /** The agent home's directory listing answer (default: empty). */
-  setListEntries(entries: Array<{ name: string; bytes: number; modifiedAt: string }>): void;
+  /** The agent home's directory listing answer (default: empty, not cut). */
+  setListEntries(
+    entries: Array<{ name: string; bytes: number; modifiedAt: string }>,
+    truncated?: boolean,
+  ): void;
 }
 
 const DEFAULT_ENTRIES: Array<{ name: string; bytes: number; modifiedAt: string }> = [];
@@ -87,6 +90,7 @@ async function createFixture(opts?: {
   const live = new Set<string>(opts?.live === false ? [] : [agentA.id]);
   const received = new Map<string, number>();
   let listEntries = DEFAULT_ENTRIES;
+  let listTruncated = false;
   let script: (frame: SessionFrame) => SessionFrame[] = (frame) => {
     switch (frame.type) {
       case 'file_put_begin':
@@ -113,7 +117,13 @@ async function createFixture(opts?: {
         ];
       case 'file_list':
         return [
-          { type: 'file_list_result', requestId: frame.requestId, ok: true, entries: listEntries },
+          {
+            type: 'file_list_result',
+            requestId: frame.requestId,
+            ok: true,
+            entries: listEntries,
+            truncated: listTruncated,
+          },
         ];
       default:
         return [];
@@ -213,8 +223,9 @@ async function createFixture(opts?: {
     setScript: (next) => {
       script = next;
     },
-    setListEntries: (entries) => {
+    setListEntries: (entries, truncated) => {
       listEntries = entries;
+      listTruncated = truncated === true;
     },
   };
 }
@@ -645,6 +656,9 @@ describe('#379 Files transfer', () => {
       expect(response.headers['content-disposition']).toContain('filename*=UTF-8');
       expect(response.headers['content-length']).toBe(String(DOWNLOAD.length));
       expect(response.headers['cache-control']).toBe('no-store');
+      // The hijacked reply never runs the global onSend headers: nosniff is
+      // sent by the raw success path itself.
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
       expect(Buffer.from(response.rawPayload)).toEqual(DOWNLOAD);
       // Every dequeued chunk was acked.
       expect(
@@ -728,11 +742,22 @@ describe('#379 Files transfer', () => {
       expect(listed.json()).toEqual({
         dir: 'uploads',
         entries: [{ name: 'a.txt', bytes: 3, modifiedAt: '2026-12-07T00:00:00.000Z' }],
+        truncated: false,
         limits: {
           maxFileBytes: fixture.limits.maxBytes,
           maxPerRequest: fixture.limits.maxPerRequest,
         },
       });
+
+      // A host that cut the listing by its frame budget says so, and the
+      // route preserves the flag for the panel.
+      fixture.setListEntries(
+        [{ name: 'a.txt', bytes: 3, modifiedAt: '2026-12-07T00:00:00.000Z' }],
+        true,
+      );
+      const cut = await as(fixture, OWNER)({ method: 'GET', url: listUrl(fixture.agentId) });
+      expect(cut.statusCode).toBe(200);
+      expect(cut.json()).toMatchObject({ dir: 'uploads', truncated: true });
 
       const invalid = await as(
         fixture,

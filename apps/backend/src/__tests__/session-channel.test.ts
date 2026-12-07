@@ -2408,7 +2408,7 @@ describe('session channel — file frames (#379)', () => {
       },
       startUpload: async () => ({ ok: false, code: 'unavailable' }),
       startDownload: async () => ({ ok: false, code: 'unavailable' }),
-      list: async () => ({ ok: true, value: [] }),
+      list: async () => ({ ok: true, value: { entries: [], truncated: false } }),
       handleFrame: () => {
         calls.handled += 1;
         return true;

@@ -19,6 +19,8 @@
 import { createHash, type Hash } from 'node:crypto';
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -40,6 +42,7 @@ import {
   SESSION_FILE_CHUNK_BYTES,
   SESSION_FILE_CHUNK_WINDOW,
   SESSION_FILE_DIRS,
+  SESSION_FILE_LIST_MAX_BYTES,
   SESSION_FILE_LIST_MAX_ENTRIES,
   SESSION_FILE_MAX_BYTES_CEILING,
   type SessionFrame,
@@ -62,6 +65,8 @@ export interface FileServiceOptions {
   log: Logger;
   /** Test seam. */
   idleMs?: number;
+  /** Test seam: the chunk write syscall; must return the bytes written. */
+  writeChunk?: (fd: number, buffer: Buffer, offset: number) => number;
 }
 
 interface PutState {
@@ -69,8 +74,11 @@ interface PutState {
   transferId: string;
   sessionId: string;
   relativePath: string;
-  target: string;
-  temp: string;
+  /** The verified parent directory: the temp and the rename are named through
+   *  this descriptor, so a swapped parent pathname cannot redirect the write. */
+  dirFd: number;
+  tempName: string;
+  targetName: string;
   fd: number;
   closed: boolean;
   expected: number;
@@ -127,6 +135,53 @@ function isSafeTransferId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value);
 }
 
+/** The inode an open descriptor actually holds. `/proc/self/fd/<fd>` is
+ *  resolved by the kernel, so a pathname swapped between the containment
+ *  check and the open cannot hide what was opened (the sandbox is Linux). */
+export function descriptorTarget(fd: number): string | undefined {
+  try {
+    return realpathSync(`/proc/self/fd/${fd}`);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Open a directory and anchor every later operation to its DESCRIPTOR: the
+ *  opened inode must be a real directory under `realHome`, not the pathname
+ *  that was checked a moment earlier. */
+export function openDirContained(path: string, realHome: string): number | undefined {
+  let fd: number;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  } catch {
+    return undefined;
+  }
+  const target = descriptorTarget(fd);
+  let ok = target !== undefined && isUnder(target, realHome);
+  if (ok) {
+    try {
+      ok = fstatSync(fd).isDirectory();
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    try {
+      closeSync(fd);
+    } catch {
+      // Nothing to close.
+    }
+    return undefined;
+  }
+  return fd;
+}
+
+/** Name one entry through a verified directory descriptor: the kernel resolves
+ *  the name in that inode, never through a pathname the harness could swap. */
+export function atDirectory(fd: number, name: string): string {
+  return `/proc/self/fd/${fd}/${name}`;
+}
+
 function isValidLimits(value: unknown): value is number {
   return (
     typeof value === 'number' &&
@@ -139,6 +194,7 @@ function isValidLimits(value: unknown): value is number {
 export class FileService {
   private readonly options: FileServiceOptions;
   private readonly idleMs: number;
+  private readonly writeChunk: (fd: number, buffer: Buffer, offset: number) => number;
   private active: TransferState | undefined;
   /** Frames are handled in arrival order, one at a time (the pump awaits the
    *  socket flush, and an ack must never be observed before its chunk). */
@@ -147,6 +203,7 @@ export class FileService {
   constructor(options: FileServiceOptions) {
     this.options = options;
     this.idleMs = options.idleMs ?? FILE_TRANSFER_IDLE_MS;
+    this.writeChunk = options.writeChunk ?? ((fd, buffer, offset) => writeSync(fd, buffer, offset));
   }
 
   /** Inbound frames from the console; serialises internally (one chain). */
@@ -244,24 +301,66 @@ export class FileService {
           return;
         }
       }
-      const target = join(parentReal, segments.at(-1) as string);
+      const targetName = segments.at(-1) as string;
+      const tempName = `${FILE_TEMP_PREFIX}${frame.transferId}.part`;
+      // Anchor to the verified parent DESCRIPTOR: every name below resolves in
+      // this inode, so the harness swapping the directory pathname after the
+      // checks cannot redirect the temp create, the rename or the cleanup.
+      const dirFd = openDirContained(parentReal, realHome);
+      if (dirFd === undefined) {
+        this.replyResult(frame.transferId, false, 'invalid_path');
+        this.reject('upload', frame.bytes);
+        return;
+      }
+      let fd: number | undefined;
+      const refuse = (code: FileTransferCode): void => {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Already closed.
+          }
+          fd = undefined;
+        }
+        try {
+          unlinkSync(atDirectory(dirFd, tempName));
+        } catch {
+          // Absent: never created.
+        }
+        try {
+          closeSync(dirFd);
+        } catch {
+          // Already closed.
+        }
+        this.replyResult(frame.transferId, false, code);
+        this.reject('upload', frame.bytes);
+      };
       try {
-        const existing = lstatSync(target);
+        const existing = lstatSync(atDirectory(dirFd, targetName));
         if (existing.isSymbolicLink() || !existing.isFile()) {
-          this.replyResult(frame.transferId, false, 'invalid_path');
-          this.reject('upload', frame.bytes);
+          refuse('invalid_path');
           return;
         }
       } catch {
-        // Absent: a new file.
+        // Absent: a new file. `wx` below never follows a link either.
       }
-      const temp = join(parentReal, `${FILE_TEMP_PREFIX}${frame.transferId}.part`);
-      let fd: number;
       try {
-        fd = openSync(temp, 'wx', 0o600);
+        fd = openSync(atDirectory(dirFd, tempName), 'wx', 0o600);
       } catch {
-        this.replyResult(frame.transferId, false, 'io');
-        this.reject('upload', frame.bytes);
+        refuse('io');
+        return;
+      }
+      const opened = descriptorTarget(fd);
+      let regular = false;
+      if (opened !== undefined && isUnder(opened, realHome)) {
+        try {
+          regular = fstatSync(fd).isFile();
+        } catch {
+          regular = false;
+        }
+      }
+      if (!regular) {
+        refuse('invalid_path');
         return;
       }
       const state: PutState = {
@@ -269,8 +368,9 @@ export class FileService {
         transferId: frame.transferId,
         sessionId: frame.sessionId,
         relativePath: relative,
-        target,
-        temp,
+        dirFd,
+        tempName,
+        targetName,
         fd,
         closed: false,
         expected: frame.bytes,
@@ -303,13 +403,22 @@ export class FileService {
       this.failPut(state, 'too_large');
       return;
     }
+    // A short write (storage pressure, a signal) is not success: loop until
+    // every byte landed and hash only what actually reached the file.
+    let offset = 0;
     try {
-      writeSync(state.fd, bytes);
+      while (offset < bytes.length) {
+        const written = this.writeChunk(state.fd, bytes, offset);
+        if (!Number.isInteger(written) || written <= 0 || written > bytes.length - offset) {
+          throw new Error('short write');
+        }
+        state.hash.update(bytes.subarray(offset, offset + written));
+        offset += written;
+      }
     } catch {
       this.failPut(state, 'io');
       return;
     }
-    state.hash.update(bytes);
     state.received += bytes.length;
     state.chunkIndex += 1;
     this.touch(state);
@@ -333,13 +442,25 @@ export class FileService {
       fsyncSync(state.fd);
       closeSync(state.fd);
       state.closed = true;
-      renameSync(state.temp, state.target);
+      // Rename through the verified descriptor: the target name resolves in
+      // the same inode the temp was created in, so a swapped parent pathname
+      // cannot redirect the commit.
+      renameSync(
+        atDirectory(state.dirFd, state.tempName),
+        atDirectory(state.dirFd, state.targetName),
+      );
     } catch {
       this.cleanupPut(state);
       this.active = undefined;
       this.replyResult(state.transferId, false, 'io');
       this.reject('upload', state.received);
       return;
+    }
+    try {
+      closeSync(state.dirFd);
+    } catch {
+      // The file is committed; a leaked directory descriptor must not turn
+      // the upload into a reported failure.
     }
     this.clearIdle(state);
     this.active = undefined;
@@ -365,9 +486,14 @@ export class FileService {
       state.closed = true;
     }
     try {
-      unlinkSync(state.temp);
+      unlinkSync(atDirectory(state.dirFd, state.tempName));
     } catch {
-      // Already gone.
+      // Already gone (or renamed over the target).
+    }
+    try {
+      closeSync(state.dirFd);
+    } catch {
+      // Already closed.
     }
   }
 
@@ -389,38 +515,65 @@ export class FileService {
       this.reject('download');
       return;
     }
-    let real: string;
+    let fd: number;
     let size: number;
     try {
       const realHome = realpathSync(this.options.home);
-      real = realpathSync(join(realHome, ...relative.split('/')));
+      const real = realpathSync(join(realHome, ...relative.split('/')));
       if (!isUnder(real, realHome)) {
         this.replyResult(frame.transferId, false, 'not_found');
         this.reject('download');
         return;
       }
-      const stat = statSync(real);
-      if (!stat.isFile()) {
-        this.replyResult(frame.transferId, false, 'not_regular');
+      try {
+        fd = openSync(real, 'r');
+      } catch {
+        this.replyResult(frame.transferId, false, 'io');
         this.reject('download');
         return;
       }
-      size = stat.size;
+      // Verify the DESCRIPTOR, never the pathname: the harness may replace
+      // `real` between the check above and the open. The size announced to the
+      // console is the one this descriptor serves, so a later swap cannot make
+      // the byte count lie either.
+      try {
+        const opened = descriptorTarget(fd);
+        if (opened === undefined || !isUnder(opened, realHome)) {
+          closeSync(fd);
+          this.replyResult(frame.transferId, false, 'not_found');
+          this.reject('download');
+          return;
+        }
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) {
+          closeSync(fd);
+          this.replyResult(frame.transferId, false, 'not_regular');
+          this.reject('download');
+          return;
+        }
+        size = stat.size;
+      } catch {
+        try {
+          closeSync(fd);
+        } catch {
+          // Already closed.
+        }
+        this.replyResult(frame.transferId, false, 'io');
+        this.reject('download');
+        return;
+      }
     } catch {
       this.replyResult(frame.transferId, false, 'not_found');
       this.reject('download');
       return;
     }
     if (size > frame.limits.maxBytes) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Already closed.
+      }
       this.replyResult(frame.transferId, false, 'too_large');
-      this.reject('download', size);
-      return;
-    }
-    let fd: number;
-    try {
-      fd = openSync(real, 'r');
-    } catch {
-      this.replyResult(frame.transferId, false, 'io');
       this.reject('download', size);
       return;
     }
@@ -559,6 +712,7 @@ export class FileService {
             requestId: frame.requestId,
             ok: true,
             entries: [],
+            truncated: false,
           });
           return;
         }
@@ -573,24 +727,57 @@ export class FileService {
         });
         return;
       }
-      const entries: FileListEntry[] = [];
+      const candidates: FileListEntry[] = [];
       for (const entry of readdirSync(realDir, { withFileTypes: true })) {
         if (!entry.isFile() || entry.name.startsWith('.')) {
           continue;
         }
         const stat = statSync(join(realDir, entry.name));
-        entries.push({
+        candidates.push({
           name: entry.name,
           bytes: stat.size,
           modifiedAt: stat.mtime.toISOString(),
         });
       }
-      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      candidates.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      // A listing must fit ONE channel frame (the console closes the channel
+      // on a larger frame, taking the chat with it): the sorted prefix is cut
+      // by the serialized-byte budget, exactly, and the cut is reported.
+      // `[]` is two bytes of the envelope; each further entry adds its JSON
+      // plus one comma.
+      const envelope =
+        Buffer.byteLength(
+          JSON.stringify({
+            type: 'file_list_result',
+            requestId: frame.requestId,
+            ok: true,
+            entries: [],
+            truncated: true,
+          }),
+        ) - 2;
+      const entries: FileListEntry[] = [];
+      let used = 0;
+      let truncated = false;
+      for (const candidate of candidates) {
+        if (entries.length >= SESSION_FILE_LIST_MAX_ENTRIES) {
+          truncated = true;
+          break;
+        }
+        const size = Buffer.byteLength(JSON.stringify(candidate));
+        const next = used === 0 ? size : used + 1 + size;
+        if (envelope + next > SESSION_FILE_LIST_MAX_BYTES) {
+          truncated = true;
+          break;
+        }
+        used = next;
+        entries.push(candidate);
+      }
       void this.options.send({
         type: 'file_list_result',
         requestId: frame.requestId,
         ok: true,
-        entries: entries.slice(0, SESSION_FILE_LIST_MAX_ENTRIES),
+        entries,
+        truncated,
       });
     } catch {
       void this.options.send({

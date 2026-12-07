@@ -49,8 +49,9 @@ const LIMITS = { maxFileBytes: 1024, maxPerRequest: 20 };
 function filesResponse(
   dir: 'uploads' | 'outputs',
   entries: Array<{ name: string; bytes: number; modifiedAt: string }> = [],
+  truncated = false,
 ): unknown {
-  return { dir, entries, limits: LIMITS };
+  return { dir, entries, truncated, limits: LIMITS };
 }
 
 function listHandler(
@@ -202,6 +203,27 @@ describe('FilesPanel', () => {
       (await screen.findAllByText('The file transfer failed. Try again.')).length,
     ).toBeGreaterThan(0);
     expect(FakeXhr.all).toHaveLength(1);
+  });
+
+  it('a truncated listing says how many files are shown', async () => {
+    stubApi({
+      'GET /api/agents/a/files/list?dir=uploads': {
+        status: 200,
+        body: filesResponse(
+          'uploads',
+          [{ name: 'only.txt', bytes: 1, modifiedAt: '2026-12-07T00:00:00.000Z' }],
+          true,
+        ),
+      },
+      'GET /api/agents/a/files/list?dir=outputs': { status: 200, body: filesResponse('outputs') },
+    });
+    render(<FilesPanel agentId="a" sessionId="s" />);
+    await expand();
+    expect(
+      await screen.findByText(
+        /Showing the first 1 file in uploads\/; the rest do not fit one listing/,
+      ),
+    ).toBeDefined();
   });
 
   it('a new refreshKey refetches the list and renders an agent-produced output', async () => {

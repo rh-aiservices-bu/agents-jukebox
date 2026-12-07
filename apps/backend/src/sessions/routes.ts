@@ -599,7 +599,8 @@ export function registerSessionRoutes(
       }
       return reply.code(200).send({
         dir,
-        entries: result.value,
+        entries: result.value.entries,
+        truncated: result.value.truncated,
         limits: {
           maxFileBytes: deps.files.limits.maxBytes,
           maxPerRequest: deps.files.limits.maxPerRequest,
@@ -641,6 +642,8 @@ export function registerSessionRoutes(
           'content-disposition': contentDisposition(path.split('/').at(-1) ?? ''),
           'content-length': String(download.bytes),
           'cache-control': 'no-store',
+          // The global onSend headers never run for a hijacked reply.
+          'x-content-type-options': 'nosniff',
         });
         reply.raw.flushHeaders();
         for await (const chunk of download.chunks) {
