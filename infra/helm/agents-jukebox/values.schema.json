@@ -3,6 +3,35 @@
   "type": "object",
   "additionalProperties": true,
   "properties": {
+    "agentVolumes": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "storageClass": {
+          "type": "string",
+          "description": "AGENT_VOLUME_STORAGE_CLASS: the class for per-agent claims; \"\" = omit storageClassName (the cluster's own default class). Its volumeBindingMode must match agentVolumes.bindingMode."
+        },
+        "accessMode": {
+          "type": "string",
+          "enum": ["ReadWriteOnce", "ReadWriteMany"],
+          "description": "AGENT_VOLUME_ACCESS_MODE (#401): the claim's access mode. ReadWriteOnce (the default) is ordinary single-attach storage — one pod mounts an agent's home; ReadWriteMany only on a shared class. The backend loader rejects any other value at boot."
+        },
+        "bindingMode": {
+          "type": "string",
+          "enum": ["Immediate", "WaitForFirstConsumer"],
+          "description": "AGENT_VOLUME_BINDING_MODE (#401): the configured class's volumeBindingMode (the console's Role cannot read StorageClass). Immediate keeps the create-time Bound wait; WaitForFirstConsumer moves it to the first start, after the sandbox exists. The backend loader rejects any other value at boot."
+        },
+        "size": {
+          "type": "string",
+          "description": "AGENT_VOLUME_SIZE: fallback size of an agent volume (the per-harness catalog row's volume_size overrides it). The backend loader rejects a malformed quantity at boot."
+        },
+        "bindTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "AGENT_VOLUME_BIND_TIMEOUT_MS: how long the bind wait runs (the create for an Immediate class; the first start for WaitForFirstConsumer). The backend fails the render when route.timeoutSeconds does not outlast it."
+        }
+      }
+    },
     "agentLimits": {
       "type": ["object", "null"],
       "additionalProperties": true,

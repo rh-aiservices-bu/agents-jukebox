@@ -885,6 +885,9 @@ export function createFakeAgentVolumes(opts?: {
   // — what keeps every pre-#180 start/recreate case green (no stray
   // provision call).
   missingAgentPvc?: boolean;
+  // #401 — makes the start/create steps' Bound wait fail (the named
+  // `volume_provision_failed` step path; the routes themselves never wait).
+  failAwaitBound?: boolean;
 }): AgentVolumes & {
   calls: Array<{ op: 'provision' | 'remove' | 'orphan'; volumeName: string; agentId?: string }>;
   // #180 — additive provision record beside `calls` (extending `calls`
@@ -963,6 +966,11 @@ export function createFakeAgentVolumes(opts?: {
           'fake provision failure',
           opts.failProvisionStatus,
         );
+      }
+    },
+    async awaitBound(_volumeName) {
+      if (opts?.failAwaitBound) {
+        throw new AgentVolumeError('bind_timeout', 'fake bind failure');
       }
     },
     async remove(volumeName) {

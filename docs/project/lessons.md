@@ -423,6 +423,42 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   has to live in whatever writes the values file or in a validator that
   sees the raw scalar.
 
+### Storage classes and volume binding (#401, 2026-12-07, aj-dev)
+
+Read from the live dev cluster (`oc get sc`), the classes an installation
+can choose:
+
+| Class | Default | `volumeBindingMode` | Shape |
+|---|---|---|---|
+| `ocs-external-storagecluster-ceph-rbd` | **yes** | `WaitForFirstConsumer` | RBD, single-attach (RWO) |
+| `ocs-external-storagecluster-ceph-rbd-immediate` | no | `Immediate` | RBD, single-attach |
+| `ocs-external-storagecluster-cephfs` | no | `Immediate` | CephFS, shared (RWX) |
+
+- **The cluster-default class is single-attach and `WaitForFirstConsumer`.**
+  A PVC that omits `storageClassName` stays `Pending` until a Pod schedules
+  — it never binds on its own. The console's namespaced Role cannot read
+  the cluster-scoped `StorageClass`, so `agentVolumes.bindingMode` is a
+  setting: `Immediate` keeps the create-time `Bound` wait,
+  `WaitForFirstConsumer` moves it to the first start after the sandbox
+  exists (#401). Pairing a `WaitForFirstConsumer` class with the `Immediate`
+  setting makes every create burn the bind timeout and answer 502.
+- **The development instance's explicit CephFS class is Immediate/RWX**
+  (`agentVolumes.storageClass: ocs-external-storagecluster-cephfs`,
+  `accessMode: ReadWriteMany`, `bindingMode: Immediate`); it is a deliberate
+  opt-in, not the platform default. An RWO request on a class whose PVs
+  advertise only RWX does not bind.
+- **`deleteAndWait` proves the Sandbox name is gone, not the workload Pod.**
+  On single-attach storage the old Pod can hold the claim after `deleteAndWait`
+  returns; the gateway's sandbox-create then refuses with "workload Pod …
+  is not controlled by the created Sandbox UID". That refusal is the
+  precise pod-reap signal (the console cannot read Pods, #224): retry the
+  create with a fresh requestId inside `agentRuntime.deleteTimeoutMs`, then
+  report the existing 409 `agent_busy` (#401).
+- A claim whose Pod cannot schedule for a volume reason stays `Pending`;
+  the console reports it as the named `volume_provision_failed` on the row
+  (the wire `errorCode`) once the bind wait times out — never an indefinite
+  silent `starting`.
+
 ## ccbox images
 
 - `/home/coder` ships `0700 coder:1000`; OpenShell execs as an arbitrary

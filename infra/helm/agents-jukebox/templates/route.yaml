@@ -3,11 +3,16 @@
        create + Bound wait + one in-flight GET + rollback. A bind-timeout
        raise that makes that impossible fails the render here instead of
        shipping a Route that 504s a create the backend completes; the
-       create/GET/rollback margin stays manual in the values.yaml formula. */}}
+       create/GET/rollback margin stays manual in the values.yaml formula.
+       #401 — only an Immediate binding waits for the claim inside the
+       create request; with WaitForFirstConsumer the create answers with the
+       claim Pending and the first start (not the Route) waits for Bound, so
+       the guard does not apply. */}}
 {{- $routeTimeoutSeconds := .Values.route.timeoutSeconds | default 130 | int }}
 {{- $bindTimeoutMs := .Values.agentVolumes.bindTimeoutMs | default 60000 | int }}
-{{- if lt (mul $routeTimeoutSeconds 1000) $bindTimeoutMs }}
-{{- fail (printf "route.timeoutSeconds (%ds) must be >= agentVolumes.bindTimeoutMs (%dms): the Route's server timeout must outlast POST /api/agents' create + Bound wait + one in-flight GET + rollback (formula in values.yaml route.timeoutSeconds)" $routeTimeoutSeconds $bindTimeoutMs) }}
+{{- $bindingMode := .Values.agentVolumes.bindingMode | default "Immediate" }}
+{{- if and (eq $bindingMode "Immediate") (lt (mul $routeTimeoutSeconds 1000) $bindTimeoutMs) }}
+{{- fail (printf "route.timeoutSeconds (%ds) must be >= agentVolumes.bindTimeoutMs (%dms): with an Immediate volume binding the Route's server timeout must outlast POST /api/agents' create + Bound wait + one in-flight GET + rollback (formula in values.yaml route.timeoutSeconds)" $routeTimeoutSeconds $bindTimeoutMs) }}
 {{- end }}
 apiVersion: route.openshift.io/v1
 kind: Route

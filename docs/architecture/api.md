@@ -264,9 +264,15 @@ already owns `max_agents_per_user` agents — #94: the DB `quotas` singleton,
 seeded from the deploy-time `AGENT_MAX_PER_USER`, which stays the
 seed/fallback; `0 = no cap`; admins are exempt); 409 `agent_name_taken`; 401
 `unauthenticated` ("session user is unknown; sign in again" — a stale
-session after a DB rebuild); 502 `volume_provision_failed` (the agent
-volume could not be created or did not reach `Bound`; the agent row is
-rolled back — #79); 507 `storage_quota_exceeded` (the namespace
+session after a DB rebuild); 502 `volume_provision_failed` (an
+Immediate-binding class: the agent volume could not be created or did not
+reach `Bound` before the create answered; the agent row is rolled back
+(`#79`). With `WaitForFirstConsumer` the claim is created unbound, the
+create answers, and the first start waits for `Bound`, failing the step
+with the same code on the row and leaving the sandbox for a Recreate
+(the pinned gateway deletes by name only; non-destructive recovery,
+`#401`); 507
+`storage_quota_exceeded` (the namespace
 storage `ResourceQuota` is full; the agent row is rolled back — #139);
 500.
 
@@ -1353,6 +1359,14 @@ write signals the loop and the SPA's 500 ms poll renders the transition.
 The Chat tab also uses this route to wake a stopped agent when it is
 opened (#375, the 2026-12-03 Decided bullet): one call per open, the same
 cap and audit; creating a session or loading the list does not wake.
+
+With `agentVolumes.bindingMode: WaitForFirstConsumer` the reconciler's
+create step waits for the claim to bind once the sandbox exists (ADR-010
+amendment, #401); a timeout records `last_error = volume_provision_failed`
+(the wire `errorCode`) and leaves the sandbox for a Recreate (the
+pinned gateway deletes by name only; non-destructive recovery), and the
+projection reaches `error` at the attempt bound — never an indefinite
+`starting`.
 
 Request body: none (empty JSON object).
 

@@ -149,15 +149,21 @@ write_postgresql_ca_values() {
 # documents them in.
 PARAM_KEYS=(
   NS APPS_DOMAIN KEYCLOAK_URL KEYCLOAK_NAMESPACE REALM PUBLIC_URL
-  STORAGE_CLASS_RWX STORAGE_CLASS_RWO CONSOLE_TAG CONSOLE_DIGEST
+  STORAGE_CLASS_RWX STORAGE_CLASS_RWO
+  AGENT_VOLUME_STORAGE_CLASS AGENT_VOLUME_ACCESS_MODE AGENT_VOLUME_BINDING_MODE
+  CONSOLE_TAG CONSOLE_DIGEST
   POSTGRESQL_CA_SECRET POSTGRESQL_CA_SECRET_KEY POSTGRESQL_NETWORK_POLICY_ENABLED
   CONSOLE_CLIENT_CONFIDENTIAL CLIENT_ID_SUFFIX
   MAAS_HOST MAAS_MODEL MAAS_PROXY_ENABLED MAAS_PROXY_HOST TEST_USER TEST_USERS_NONADMIN
   AGENT_MAX_PER_USER AGENT_MAX_KEPT_VOLUMES_PER_USER
   STORAGE_QUOTA_ENABLED STORAGE_QUOTA_PVCS STORAGE_QUOTA_STORAGE
 )
+# #401 — STORAGE_CLASS_RWX is optional: agent volumes run on ordinary
+# single-attach storage, and a params file that points them at an RWO class
+# (AGENT_VOLUME_STORAGE_CLASS) needs no shared class at all. RWO stays
+# required — it backs PostgreSQL.
 PARAM_REQUIRED=(
-  NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWX STORAGE_CLASS_RWO
+  NS KEYCLOAK_URL KEYCLOAK_NAMESPACE STORAGE_CLASS_RWO
   CONSOLE_TAG MAAS_HOST
 )
 
@@ -192,6 +198,20 @@ _param_validate() {
     STORAGE_CLASS_RWX | STORAGE_CLASS_RWO)
       [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
         die "invalid $key (expected a Kubernetes storage class name): $value"
+      ;;
+    # #401 — the agent-volume class (empty = the cluster's default class)
+    # and the two settings the console cannot read from the class itself.
+    AGENT_VOLUME_STORAGE_CLASS)
+      [ -z "$value" ] || [[ "$value" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] ||
+        die "invalid AGENT_VOLUME_STORAGE_CLASS (expected a Kubernetes storage class name or empty): $value"
+      ;;
+    AGENT_VOLUME_ACCESS_MODE)
+      [ -z "$value" ] || [[ "$value" =~ ^(ReadWriteOnce|ReadWriteMany)$ ]] ||
+        die "invalid AGENT_VOLUME_ACCESS_MODE (expected ReadWriteOnce or ReadWriteMany): $value"
+      ;;
+    AGENT_VOLUME_BINDING_MODE)
+      [ -z "$value" ] || [[ "$value" =~ ^(Immediate|WaitForFirstConsumer)$ ]] ||
+        die "invalid AGENT_VOLUME_BINDING_MODE (expected Immediate or WaitForFirstConsumer): $value"
       ;;
     CONSOLE_TAG)
       [[ "$value" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || die "invalid CONSOLE_TAG: $value"
@@ -381,6 +401,24 @@ load_params() {
   # quota; see params.env.example for the sizing formula.
   : "${AGENT_MAX_PER_USER:=5}"
   : "${AGENT_MAX_KEPT_VOLUMES_PER_USER:=5}"
+  # #401 — agent volumes. An OMITTED class inherits the legacy shared
+  # STORAGE_CLASS_RWX (the pre-#401 pair); an EXPLICIT EMPTY class means the
+  # cluster's default class and must not fall back to it. The access mode
+  # follows the legacy pair (RWX) only when the effective class IS the
+  # STORAGE_CLASS_RWX value, so every pre-#401 params file keeps today's
+  # behaviour while a params file naming its own single-attach class gets
+  # ReadWriteOnce. An explicit AGENT_VOLUME_ACCESS_MODE always wins.
+  if [ -z "${AGENT_VOLUME_STORAGE_CLASS+x}" ]; then
+    AGENT_VOLUME_STORAGE_CLASS="${STORAGE_CLASS_RWX:-}"
+  fi
+  if [ -z "${AGENT_VOLUME_ACCESS_MODE:-}" ]; then
+    if [ -n "${STORAGE_CLASS_RWX:-}" ] && [ "$AGENT_VOLUME_STORAGE_CLASS" = "$STORAGE_CLASS_RWX" ]; then
+      AGENT_VOLUME_ACCESS_MODE=ReadWriteMany
+    else
+      AGENT_VOLUME_ACCESS_MODE=ReadWriteOnce
+    fi
+  fi
+  : "${AGENT_VOLUME_BINDING_MODE:=Immediate}"
   : "${STORAGE_QUOTA_ENABLED:=true}"
   : "${STORAGE_QUOTA_PVCS:=30}"
   : "${STORAGE_QUOTA_STORAGE:=300Gi}"

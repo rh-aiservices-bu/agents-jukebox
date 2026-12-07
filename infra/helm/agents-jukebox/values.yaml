@@ -199,14 +199,24 @@ maasProxy:
   requestTimeoutMs: 120000
   maxInflight: 32
   resources: {}
-# Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
-# per agent, created by the backend. The class must bind Immediately —
-# the backend waits for Bound before answering POST /api/agents, and a
-# WaitForFirstConsumer class never binds without a pod.
-# `route.timeoutSeconds` must outlast this: the chart fails the render
-# when it does not (#140).
+# Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
+# per agent, created by the backend. `accessMode` is the claim's access
+# mode — ReadWriteOnce, the single-attach default, because an agent's home
+# is only ever mounted by its own pod; ReadWriteMany only on a shared class.
+# `bindingMode` names the configured class's `volumeBindingMode`: Immediate
+# keeps the create-time Bound wait, WaitForFirstConsumer moves it to the
+# first start, after the sandbox exists. The console's namespaced Role
+# cannot read the cluster-scoped StorageClass, so both are settings.
+# `route.timeoutSeconds` must outlast the Immediate create's bind wait: the
+# chart fails the render when it does not (#140). The shipped `storageClass`
+# is the dev cluster's shared (CephFS) class and `bindingMode` its Immediate
+# mode — an example for that cluster, not a recommendation: the pair MUST
+# match the chosen class, and infra/dev-install always writes all three from
+# the params file (the stable example is RWO + WaitForFirstConsumer).
 agentVolumes:
   storageClass: ocs-external-storagecluster-cephfs
+  accessMode: ReadWriteOnce
+  bindingMode: Immediate
   size: 10Gi
   bindTimeoutMs: 60000
 

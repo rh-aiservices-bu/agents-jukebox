@@ -1117,9 +1117,17 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   the default-on `agents-jukebox-postgresql` Ingress NetworkPolicy
   admitting 5432/TCP from the console pod only (#100).
 - Per-agent PVCs created by the console with the admission labels
-  (`openshell.ai/sandbox-attachable=true` + workspace label), CephFS RWX,
-  must bind Immediately (the backend waits for Bound before answering
-  `POST /api/agents`). Deleting an agent with `deleteData=false` labels
+  (`openshell.ai/sandbox-attachable=true` + workspace label), on the
+  configured class and access mode (`agentVolumes.storageClass`,
+  `agentVolumes.accessMode` — `ReadWriteOnce` by default; the development
+  instance keeps its CephFS `ReadWriteMany` + `Immediate` pairing
+  explicitly). An Immediate class is waited for `Bound` in the create step
+  before `POST /api/agents` answers; a `WaitForFirstConsumer` claim stays
+  `Pending` until the first start's sandbox exists, and that step waits for
+  `Bound`; a timeout fails with `volume_provision_failed` and leaves the
+  sandbox for a Recreate (the pinned gateway deletes by name only;
+  non-destructive recovery, ADR-010 amendment, #401). Deleting an agent with
+  `deleteData=false` labels
   its PVC `agents-jukebox.io/orphaned=true`, strips the attachable label
   and records it in the `agent_kept_volumes` ledger instead of deleting
   it (#143): the owner lists and purges their own kept volumes on the
