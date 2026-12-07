@@ -39,9 +39,10 @@ The agent never modifies the upload. Derived files, including
   `0.19.0-<run>` and its `sha256` digest. The digest is the reproducibility
   pin.
 - `contents.skills`: two skills at the full 40-character commit
-  `69fb41e5fe899ca7780dd290e9f30c80d704349d` (commit A, the commit that first
-  contains `skills/`). A merge commit keeps that commit reachable; never
-  squash this change.
+  `9105fd927e0ef868981cb0b444a13555c9461c31` — the milestone commit that
+  introduced `skills/` and is reachable on the integration branch (and stays
+  reachable through the milestone merge). Repin both revisions together if the
+  skills change.
 - `images/hmbox/software.lock.yaml`: the software inventory (Python 3.12,
   Hermes Agent 0.19.0, the session host, pandas 3.1.2, NumPy 2.5.5,
   Matplotlib 3.11.2, openpyxl 3.1.5). Its versions must match the

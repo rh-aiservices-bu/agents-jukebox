@@ -66,13 +66,13 @@ contents:
       source:
         repository: https://github.com/rh-aiservices-bu/agents-jukebox
         # Commit A: the commit that first contains the skill directories.
-        revision: 69fb41e5fe899ca7780dd290e9f30c80d704349d
+        revision: 9105fd927e0ef868981cb0b444a13555c9461c31
         directory: examples/offerings/data-analysis/skills/tabular-analysis
     - id: analysis-report
       version: 1.0.0
       source:
         repository: https://github.com/rh-aiservices-bu/agents-jukebox
-        revision: 69fb41e5fe899ca7780dd290e9f30c80d704349d
+        revision: 9105fd927e0ef868981cb0b444a13555c9461c31
         directory: examples/offerings/data-analysis/skills/analysis-report
 configuration:
   inputSchema:
