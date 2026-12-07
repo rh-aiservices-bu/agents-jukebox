@@ -297,8 +297,10 @@ missing entry (#369 r2): one transaction creates the session (title = the
 agent name), appends the owner's user `message` event, enqueues the
 `session_new` and `prompt` commands and sets the delivered marker, so a
 reconnect never delivers it twice. The attempt runs at the channel
-confirmation, a successful manual start and the credential-save auto-start;
-a not-ready status leaves the task undelivered for the next attempt. The
+confirmation, a successful manual start, and the credential-save auto-start
+ONLY after its cap-aware start succeeded (a cap refusal or a start failure
+leaves the task undelivered and surfaces as a `start` entry); a not-ready
+status leaves the task undelivered for the next attempt. The
 text is conversation content — never in the agents row, a log or an audit
 line (invariant 9). The session content retention (#362) also clears the
 archived text in the same transaction: the `first_tasks` row and its
@@ -1494,7 +1496,12 @@ Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
 — authorization precedes validation.
 
 Request JSON: `{ name, envVar, hosts[], value }`
-(`CreateCredentialRequest`). `envVar` must match
+(`CreateCredentialRequest`). `name` follows
+`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` — except #369 r4: a name equal to one of
+the agent offering's DECLARED connection ids follows the schema's id pattern
+(`^[a-z][a-z0-9-]{0,62}$`, which may end in `-`), so the setup page's
+fixed-name form can save it; an undeclared connection-shaped name keeps the
+regular rules. `envVar` must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars) and must not be reserved: exact
 `HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, and every derived inference
 key (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, …) are rejected. The five

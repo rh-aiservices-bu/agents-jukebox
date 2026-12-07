@@ -31,6 +31,7 @@ import {
 } from '../lib/agentApi';
 import {
   validateConfigHost,
+  validateConnectionCredentialName,
   validateCredentialEnvVar,
   validateCredentialHosts,
   validateCredentialName,
@@ -104,7 +105,13 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
 
   const submit = async (): Promise<void> => {
     const next: CredentialErrors = {
-      name: validateCredentialName(name),
+      // #369 r4 — a fixed (setup-page) name is a declared connection id and
+      // follows the offering schema's id pattern; user-chosen names keep the
+      // regular rules.
+      name:
+        fixedName !== undefined
+          ? validateConnectionCredentialName(name)
+          : validateCredentialName(name),
       envVar: validateCredentialEnvVar(envVar),
       hosts: validateCredentialHosts(hosts),
       value: validateCredentialValue(value),

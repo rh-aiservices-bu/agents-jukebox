@@ -5,12 +5,13 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
-import type { Offering } from '@agents-jukebox/shared';
+import { agentSandboxName, type Offering } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentVolumeError } from '../agents/volumes.js';
 import { createApp } from '../app.js';
+import type { SandboxSummary } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import { createOfferings, type Offerings } from '../offerings/index.js';
 import {
@@ -20,6 +21,7 @@ import {
   TaskInputError,
 } from '../offerings/provision.js';
 import { DEFAULT_OFFERINGS_CONFIG } from '../offerings/types.js';
+import { createChannelRegistry, createSessionBus } from '../sessions/index.js';
 import {
   agentStatusMap,
   createFakeAgentRuntime,
@@ -37,6 +39,7 @@ import { createFakeCredentialGateway, createMemoryCredentialStore } from './help
 import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore } from './helpers/quotas.js';
+import { createMemorySessions } from './helpers/sessions.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const DOCUMENT = readFileSync(
@@ -2166,6 +2169,181 @@ describe('#367 provisioning and setup', () => {
         ready: false,
         missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('accepts a credential named after a declared connection id that ends in "-"', async () => {
+    const document = OFFERING_DOCKUMENT.replace('    - id: github', '    - id: gitlab-');
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: createMemoryCredentialStore(), gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    try {
+      const declared = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'gitlab-',
+          envVar: 'GITLAB_TOKEN',
+          hosts: ['gitlab.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(declared.statusCode).toBe(201);
+      // A name that is not a declared connection id keeps the regular rules:
+      // the trailing punctuation is refused.
+      const undeclared = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'other-',
+          envVar: 'OTHER_TOKEN',
+          hosts: ['example.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(undeclared.statusCode).toBe(400);
+      expect((undeclared.json() as { error: { code: string } }).error.code).toBe(
+        'invalid_credential_name',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a cap-refused credential auto-start leaves the first task undelivered', async () => {
+    // Stopped, skill-free offering with one missing required tool credential;
+    // another owned agent fills the single running slot.
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const other = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'other-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const runtime = createFakeAgentRuntime({ statusOf: 'off', startStatus: 'running' });
+    const otherSandbox = agentSandboxName(other.id);
+    runtime.setStatusMap(
+      new Map<string, SandboxSummary>([
+        [
+          otherSandbox,
+          {
+            id: 'sbx-other',
+            name: otherSandbox,
+            workspace: 'default',
+            phase: 'ready',
+            labels: { 'agents-jukebox.io/agent': other.id },
+            resourceVersion: '1',
+            serviceUrls: {},
+            restartCount: 0,
+          },
+        ],
+      ]),
+    );
+    const memory = createMemorySessions();
+    await memory.firstTasks.record(agent.id, 'Do the thing', OWNER.sub);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas,
+        sharedRegistry: ctx.registry,
+        harnessStore: createMemoryHarnessStore(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        provisioning: { offerings: provisioningOfferings(), requests: memoryRequests() },
+      },
+      sessions: {
+        ...memory,
+        frameRate: 100,
+        permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
+        permissions: memory.permissions,
+        bus: createSessionBus(),
+        registry: createChannelRegistry(),
+        streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      },
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      // The cap refused the start: no session, no command, no delivery.
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(0);
+      expect(memory.rows.size).toBe(0);
+      expect(memory.outbox).toHaveLength(0);
+      // The refusal is surfaced on the setup status.
+      const setup = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setup.json()).toMatchObject({ ready: false });
+      expect((setup.json() as { missing: unknown[] }).missing).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: 'start', code: 'running_limit_reached' }),
+        ]),
+      );
     } finally {
       await app.close();
     }

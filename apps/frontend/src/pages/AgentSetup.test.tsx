@@ -8,7 +8,7 @@ import { App } from '../App';
 import { stubApi } from '../test/api';
 import { anonymousApi, authenticatedApi, ME_USER, makeAgent } from '../test/fixtures';
 import { renderWithProviders } from '../test/renderWithProviders';
-import { SETUP_PENDING_POLL_MS } from './AgentSetup';
+import { SETUP_PENDING_MAX_POLLS, SETUP_PENDING_POLL_MS } from './AgentSetup';
 
 const AGENT_ID = '22222222-2222-4222-8222-222222222222';
 const SENTINEL = 'sentinel-credential-value';
@@ -229,6 +229,45 @@ describe('AgentSetup', () => {
       });
       expect(screen.getByText('The agent is ready to start.')).toBeInTheDocument();
       expect(screen.getByTestId('setup-start')).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops polling after the bound while the skills stay pending', async () => {
+    vi.useFakeTimers();
+    try {
+      const mock = stubApi(
+        setupHandlers({
+          setup: {
+            ready: false,
+            missing: [{ kind: 'start', name: 'skills', code: 'skill_install_pending' }],
+          },
+        }),
+      );
+      renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const setupCalls = () =>
+        mock.mock.calls.filter(([input]) => String(input).endsWith(`/agents/${AGENT_ID}/setup`))
+          .length;
+      // One initial fetch; the page stays pending for every poll.
+      expect(setupCalls()).toBe(1);
+      for (let tick = 0; tick < SETUP_PENDING_MAX_POLLS + 5; tick += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SETUP_PENDING_POLL_MS);
+        });
+      }
+      // The initial fetch plus the bounded 40 polls, then nothing more.
+      expect(setupCalls()).toBe(1 + SETUP_PENDING_MAX_POLLS);
+      for (let tick = 0; tick < 5; tick += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SETUP_PENDING_POLL_MS);
+        });
+      }
+      expect(setupCalls()).toBe(1 + SETUP_PENDING_MAX_POLLS);
     } finally {
       vi.useRealTimers();
     }

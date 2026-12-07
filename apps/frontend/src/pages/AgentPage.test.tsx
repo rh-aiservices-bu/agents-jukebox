@@ -111,6 +111,40 @@ describe('AgentPage', () => {
     await vi.waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/agents$/));
   });
 
+  it('shows Complete setup when the setup status reports missing entries (#369 r4)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        [`GET /api/agents/${AGENT_OWNED.id}/setup`]: {
+          status: 200,
+          body: { ready: false, missing: [{ kind: 'connection', name: 'gitlab' }] },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    fireEvent.click(await screen.findByRole('button', { name: 'Complete setup' }));
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_OWNED.id}/setup`),
+    );
+  });
+
+  it('hides Complete setup when the setup status is ready (#369 r4)', async () => {
+    stubApi(
+      authenticatedApi(undefined, {
+        [`GET /api/agents/${AGENT_OWNED.id}`]: { status: 200, body: AGENT_OWNED },
+        [`GET /api/agents/${AGENT_OWNED.id}/setup`]: {
+          status: 200,
+          body: { ready: true, missing: [] },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_OWNED.id}` });
+    expect(await screen.findByRole('heading', { name: 'demo', level: 2 })).toBeInTheDocument();
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Complete setup' })).not.toBeInTheDocument(),
+    );
+  });
+
   it('the Chat tab is hidden when the harness row does not declare chat (#361)', async () => {
     stubApi(
       authenticatedApi(undefined, {

@@ -919,14 +919,21 @@ export async function registerRoutes(
             if (!setup.ready) {
               return;
             }
-            // #369 r2 — saving the last required credential is one of the
-            // first-task delivery attempts; it re-checks the FULL readiness
-            // itself and never changes the credential answer.
-            await sessionService?.deliverFirstTask({ agent: row.agent });
+            // #369 r4 — the first task is delivered only once the sandbox is
+            // actually up. Saving the last credential may start it, but a
+            // delivery before a successful start (or after a cap refusal)
+            // would write a user message no agent ever runs.
             const status = await agents.runtime.statusOf(row.agent);
-            if (status === 'running' || status === 'starting' || status === 'stopping') {
+            if (status === 'running' || status === 'starting') {
+              // Already up (a channel may still be pending its confirmation):
+              // the service re-checks the full readiness itself.
+              await sessionService?.deliverFirstTask({ agent: row.agent });
               return;
             }
+            if (status === 'stopping') {
+              return;
+            }
+            // The same cap-aware start the manual route runs.
             if (agents.quotas !== undefined) {
               const refusal = await checkRunningCap({
                 agent: row.agent,
@@ -936,6 +943,8 @@ export async function registerRoutes(
                 runtime: agents.runtime,
               });
               if (refusal !== undefined) {
+                // Surface the refusal on the setup status; the task stays
+                // undelivered.
                 await agents.store.setOfferingStartError(agentId, refusal.error.code);
                 return;
               }
@@ -945,9 +954,12 @@ export async function registerRoutes(
               // #368 r3 — one conditional UPDATE: a typed skill failure is
               // cleared by the channel's confirmation only, never by a start.
               await agents.store.clearOfferingStartError(agentId);
+              // #369 r4 — delivered only AFTER the start succeeded.
+              await sessionService?.deliverFirstTask({ agent: row.agent });
             } catch (err) {
               // Persist the failure so `GET setup` (and a same-key replay)
               // sees the `start` entry; the credential answer is unchanged.
+              // No delivery: the task waits for a real start.
               const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
               await agents.store.setOfferingStartError(agentId, code);
             }

@@ -99,6 +99,14 @@ export function AgentSetup() {
   const [starting, setStarting] = useState(false);
   const pendingPolls = useRef(0);
 
+  // #369 r4 — the poll count is per mount (not per pending stretch): a page
+  // that keeps reporting pending stops after the cap instead of restarting
+  // the count on every refresh. The ready state survives a refresh, so the
+  // page never blanks and the count never resets through `loading`.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id is a deliberate reset trigger, not read in the body.
+  useEffect(() => {
+    pendingPolls.current = 0;
+  }, [id]);
   // #369 r2 — poll a bounded number of times while the skill confirmation is
   // pending; stop on unmount, on readiness, or at the cap.
   const pendingSkills =
@@ -106,7 +114,6 @@ export function AgentSetup() {
     view.setup.missing.some((entry) => entry.code === 'skill_install_pending');
   useEffect(() => {
     if (!pendingSkills) {
-      pendingPolls.current = 0;
       return;
     }
     const timer = setInterval(() => {
@@ -122,7 +129,11 @@ export function AgentSetup() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
   useEffect(() => {
     let cancelled = false;
-    setView({ kind: 'loading' });
+    // #369 r4 — `loading` only for the first fetch (or another agent); a
+    // refresh keeps the ready view so the page does not blank between polls.
+    setView((current) =>
+      current.kind === 'ready' && current.agent.id === id ? current : { kind: 'loading' },
+    );
     if (!AGENT_ID_PATTERN.test(id)) {
       setView({ kind: 'not-found' });
       return;
