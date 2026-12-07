@@ -535,9 +535,6 @@ packages:
   '@fastify/deepmerge@3.2.2':
     resolution: {integrity: sha512-155eqA/WMQdN6gUD4RrhS2K0Pcz2Ou9pQ86L0sipOpP9ONbTA6oYw/hW4VdBjR4egcDHqmWUK9x80oUX7S1mDQ==}
 
-  '@fastify/error@4.2.1':
-    resolution: {integrity: sha512-MYBumuIwP+5MIpXSyKm6/o1Eigcoij186lWUssX3LH5U8KWqU0ktZhzC4CErIX9EJeQeRGI+zJZQWakBlFbUcg==}
-
   '@fastify/error@4.3.0':
     resolution: {integrity: sha512-mtIdc4R7HnUMOuUDQgnJkEF+Omr2p3JrSSJ44+RME/eAQ5TqdDy5MvXAjze/RyVHhJckuJKkXnMhKfPmFMKqyA==}
 
@@ -2384,8 +2381,6 @@ snapshots:
 
   '@fastify/deepmerge@3.2.2': {}
 
-  '@fastify/error@4.2.1': {}
-
   '@fastify/error@4.3.0': {}
 
   '@fastify/fast-json-stringify-compiler@5.1.1':
@@ -2396,7 +2391,7 @@ snapshots:
 
   '@fastify/jwt@10.2.2':
     dependencies:
-      '@fastify/error': 4.2.1
+      '@fastify/error': 4.3.0
       '@lukeed/ms': 2.0.2
       fast-jwt: 6.3.5
       fastify-plugin: 6.0.1
@@ -2815,7 +2810,7 @@ snapshots:
 
   avvio@9.3.1:
     dependencies:
-      '@fastify/error': 4.2.1
+      '@fastify/error': 4.3.0
       fastq: 1.20.3
 
   bail@2.0.2: {}
@@ -3011,7 +3006,7 @@ snapshots:
   fastify@5.12.5:
     dependencies:
       '@fastify/ajv-compiler': 4.0.7
-      '@fastify/error': 4.2.1
+      '@fastify/error': 4.3.0
       '@fastify/fast-json-stringify-compiler': 5.1.1
       '@fastify/proxy-addr': 5.1.2
       abstract-logging: 2.0.1
