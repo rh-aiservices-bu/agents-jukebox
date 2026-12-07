@@ -1366,10 +1366,17 @@ export class FileService {
     }
     const targetFd = dirFd;
     const tempName = `${FILE_TEMP_PREFIX}import-${transferId}`;
+    // Replaced entries wait here until the import commits (or a rollback
+    // proves each one restored). Anchored directly under the target, next to
+    // the staging tree, so a failed rollback can preserve it while the
+    // staging tree is still removed.
+    const backupName = `${FILE_TEMP_PREFIX}backup-${transferId}`;
     const root = (rel: string): string =>
       atDirectory(targetFd, rel === '' ? tempName : `${tempName}/${rel}`);
     let stagingFd: number | undefined;
     let backupFd: number | undefined;
+    let backupCreated = false;
+    let rollbackIncomplete = false;
     try {
       mkdirSync(root(''), { mode: 0o700 });
       stagingFd = openDirContained(root(''), realHome);
@@ -1515,25 +1522,47 @@ export class FileService {
       // Apply through per-level verified descriptors: no slash-bearing target
       // pathname, so an intermediate directory swapped after the plan is
       // refused by the next open instead of being followed. A replaced file is
-      // first moved into the temp tree so a later failure restores it.
-      mkdirSync(root('.backup'), { mode: 0o700 });
-      backupFd = openDirContained(root('.backup'), realHome);
+      // first moved into a backup directory anchored by its own verified
+      // descriptor; every operation records the inode identity it must see
+      // again at rollback time (its parent directory and the backup entry), so
+      // a directory renamed or swapped before the rollback can never redirect
+      // a restore or make an unverified backup eligible for deletion.
+      try {
+        mkdirSync(atDirectory(targetFd, backupName), { mode: 0o700 });
+      } catch {
+        // A leftover from an earlier incomplete rollback is never adopted or
+        // overwritten: it is the operator's evidence.
+        throw new ArchiveError('io');
+      }
+      backupCreated = true;
+      backupFd = openDirContained(atDirectory(targetFd, backupName), realHome);
       if (backupFd === undefined) {
         throw new ArchiveError('io');
       }
       const backupDir = backupFd;
+      const backupDirStat = fstatSync(backupDir);
+      const backupDirDev = backupDirStat.dev;
+      const backupDirIno = backupDirStat.ino;
       const stagingDir = stagingFd;
+      type BackupRef = { entry: string; dev: number; ino: number };
       type Applied =
-        | { kind: 'mkdir'; rel: string; created: boolean }
+        | { kind: 'mkdir'; rel: string; created: boolean; parentDev: number; parentIno: number }
         | {
             kind: 'file';
             parentSegs: string[];
+            parentDev: number;
+            parentIno: number;
             name: string;
-            backup: string | undefined;
+            backup: BackupRef | undefined;
             renamed: boolean;
           };
       const applied: Applied[] = [];
-      const rollback = (): void => {
+      let backupSeq = 0;
+      /** Reverse-order undo. Returns false when a replaced entry could not be
+       *  restored and verified: its backup is left in the backup directory
+       *  (never deleted), the remaining operations still roll back. */
+      const rollback = (): boolean => {
+        let complete = true;
         for (let index = applied.length - 1; index >= 0; index -= 1) {
           const op = applied[index] as Applied;
           try {
@@ -1547,6 +1576,12 @@ export class FileService {
                 continue;
               }
               try {
+                const stat = fstatSync(parent.fd);
+                if (stat.dev !== op.parentDev || stat.ino !== op.parentIno) {
+                  continue;
+                }
+                // Only an empty directory is removed: one that took restored
+                // content back stays.
                 rmdirSync(atDirectory(parent.fd, name));
               } finally {
                 if (parent.owned) {
@@ -1557,18 +1592,76 @@ export class FileService {
             }
             const parent = openDirChain(targetFd, op.parentSegs, realHome);
             if (parent === undefined) {
+              if (op.backup !== undefined || op.renamed) {
+                complete = false;
+              }
               continue;
             }
             try {
-              if (op.renamed) {
-                try {
-                  unlinkSync(atDirectory(parent.fd, op.name));
-                } catch {
-                  // Already gone.
+              const stat = fstatSync(parent.fd);
+              if (stat.dev !== op.parentDev || stat.ino !== op.parentIno) {
+                if (op.backup !== undefined || op.renamed) {
+                  complete = false;
                 }
+                continue;
               }
-              if (op.backup !== undefined) {
-                renameSync(atDirectory(backupDir, op.backup), atDirectory(parent.fd, op.name));
+              if (op.backup === undefined) {
+                if (op.renamed) {
+                  try {
+                    unlinkSync(atDirectory(parent.fd, op.name));
+                  } catch (err) {
+                    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+                      complete = false;
+                    }
+                  }
+                }
+                continue;
+              }
+              // The backup directory and the backup entry must still be the
+              // exact inodes recorded at apply time: an unverified backup is
+              // never consumed by the restore.
+              const dirStat = fstatSync(backupDir);
+              if (dirStat.dev !== backupDirDev || dirStat.ino !== backupDirIno) {
+                complete = false;
+                continue;
+              }
+              let backupEntry: Stats;
+              try {
+                backupEntry = lstatSync(atDirectory(backupDir, op.backup.entry));
+              } catch {
+                complete = false;
+                continue;
+              }
+              if (
+                !backupEntry.isFile() ||
+                backupEntry.dev !== op.backup.dev ||
+                backupEntry.ino !== op.backup.ino
+              ) {
+                complete = false;
+                continue;
+              }
+              // One anchored rename puts the original back over the applied
+              // file (atomically replacing it) and consumes the backup name.
+              renameSync(atDirectory(backupDir, op.backup.entry), atDirectory(parent.fd, op.name));
+              // Prove the restored name is the backup's inode through the
+              // SAME anchored parent (fstat of the opened entry vs the lstat
+              // identity recorded at apply) before the cleanup may remove the
+              // backup directory.
+              const restored = openSync(
+                atDirectory(parent.fd, op.name),
+                O_PATH | fsConstants.O_NOFOLLOW,
+              );
+              try {
+                const restoredStat = fstatSync(restored);
+                if (
+                  !restoredStat.isFile() ||
+                  restoredStat.dev !== op.backup.dev ||
+                  restoredStat.ino !== op.backup.ino
+                ) {
+                  complete = false;
+                }
+              } finally {
+                closeSync(restored);
               }
             } finally {
               if (parent.owned) {
@@ -1576,9 +1669,12 @@ export class FileService {
               }
             }
           } catch {
-            // Best effort; the original failure code is the answer.
+            if (op.kind === 'file' && (op.backup !== undefined || op.renamed)) {
+              complete = false;
+            }
           }
         }
+        return complete;
       };
       try {
         for (const rel of mkdirs) {
@@ -1588,6 +1684,7 @@ export class FileService {
             throw new ArchiveError('invalid_entry');
           }
           try {
+            const parentStat = fstatSync(parent.fd);
             let created = true;
             try {
               mkdirSync(atDirectory(parent.fd, name), { mode: 0o700 });
@@ -1606,7 +1703,13 @@ export class FileService {
               }
               closeSync(existing);
             }
-            applied.push({ kind: 'mkdir', rel, created });
+            applied.push({
+              kind: 'mkdir',
+              rel,
+              created,
+              parentDev: parentStat.dev,
+              parentIno: parentStat.ino,
+            });
           } finally {
             if (parent.owned) {
               closeSync(parent.fd);
@@ -1625,18 +1728,33 @@ export class FileService {
             if (dstParent === undefined) {
               throw new ArchiveError('invalid_entry');
             }
+            const parentStat = fstatSync(dstParent.fd);
             const op = {
               kind: 'file' as const,
               parentSegs: dst.parentSegs,
+              parentDev: parentStat.dev,
+              parentIno: parentStat.ino,
               name: dst.name,
-              backup: undefined as string | undefined,
+              backup: undefined as BackupRef | undefined,
               renamed: false,
             };
-            if (file.replace) {
-              op.backup = `b${applied.length}`;
-              renameSync(atDirectory(dstParent.fd, dst.name), atDirectory(backupDir, op.backup));
-            }
+            // Record the operation BEFORE its first mutation: the backup move
+            // is the point of no return, and a failure there must still be
+            // seen by the rollback.
             applied.push(op);
+            if (file.replace) {
+              // Recheck the entry the plan called a regular file immediately
+              // before moving it; its inode identity is what the rollback must
+              // see restored.
+              const original = lstatSync(atDirectory(dstParent.fd, dst.name));
+              if (original.isSymbolicLink() || !original.isFile()) {
+                throw new ArchiveError('invalid_entry');
+              }
+              const entry = `b${backupSeq}`;
+              backupSeq += 1;
+              renameSync(atDirectory(dstParent.fd, dst.name), atDirectory(backupDir, entry));
+              op.backup = { entry, dev: original.dev, ino: original.ino };
+            }
             this.rename(atDirectory(srcParent.fd, src.name), atDirectory(dstParent.fd, dst.name));
             op.renamed = true;
           } catch (err) {
@@ -1651,11 +1769,25 @@ export class FileService {
           }
         }
       } catch (err) {
-        rollback();
+        const rolledBack = rollback();
+        if (!rolledBack) {
+          // A replaced entry could not be restored and verified: its backup
+          // stays in the backup directory for inspection, and the distinct
+          // code tells the console the target is not guaranteed to be intact.
+          rollbackIncomplete = true;
+          throw new ArchiveError('rollback_incomplete');
+        }
         throw err instanceof ArchiveError ? err : new ArchiveError('io');
       }
       return { bytes, entries: entries.length };
     } finally {
+      if (backupCreated && !rollbackIncomplete) {
+        try {
+          rmSync(atDirectory(targetFd, backupName), { recursive: true, force: true });
+        } catch {
+          // Absent or already removed.
+        }
+      }
       try {
         rmSync(atDirectory(targetFd, tempName), { recursive: true, force: true });
       } catch {
@@ -1803,6 +1935,8 @@ function archiveCodeToTransfer(code: ArchiveErrorCode): FileTransferCode {
     case 'invalid_entry':
     case 'too_many_entries':
       return 'invalid_path';
+    case 'rollback_incomplete':
+      return 'rollback_incomplete';
     default:
       return 'io';
   }

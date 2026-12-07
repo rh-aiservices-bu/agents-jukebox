@@ -9,6 +9,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -544,6 +545,70 @@ describe('FileService archives', () => {
         { encoding: 'utf8' },
       ).trim();
       expect(leftovers).toBe('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('keeps a backup when its parent vanishes before the rollback and reports rollback_incomplete', async () => {
+    let fixture: ImportFixture | undefined;
+    let renames = 0;
+    fixture = importFixture({
+      rename: (oldPath, newPath) => {
+        renames += 1;
+        if (renames === 3) {
+          throw new Error('injected rename failure');
+        }
+        renameSync(oldPath, newPath);
+        if (renames === 1 && fixture !== undefined) {
+          // The first replaced entry's parent disappears after its write and
+          // before the rollback: reopening that name must not find a stand-in
+          // directory, and the backup must survive the cleanup.
+          renameSync(join(fixture.home, 'restore', 'aa'), join(fixture.home, 'restore', 'aa-gone'));
+        }
+      },
+    });
+    try {
+      mkdirSync(join(fixture.home, 'restore', 'aa'), { recursive: true });
+      mkdirSync(join(fixture.home, 'restore', 'zz'));
+      writeFileSync(join(fixture.home, 'restore', 'aa', 'other.txt'), 'other-original');
+      writeFileSync(join(fixture.home, 'restore', 'zz', 'keep.txt'), 'original');
+      const result = await runImport(
+        fixture,
+        'restore',
+        tarWith([
+          { name: 'aa/other.txt', data: 'other-replacement' },
+          { name: 'zz/keep.txt', data: 'replacement' },
+          { name: 'zz/new.txt', data: 'new' },
+        ]),
+      );
+      expect(result).toMatchObject({ ok: false, code: 'rollback_incomplete' });
+      // The second replacement was still rolled back: one unreachable parent
+      // does not abandon the remaining undo work.
+      expect(readFileSync(join(fixture.home, 'restore', 'zz', 'keep.txt'), 'utf8')).toBe(
+        'original',
+      );
+      expect(existsSync(join(fixture.home, 'restore', 'zz', 'new.txt'))).toBe(false);
+      // The first entry's backup was left in place with its original content:
+      // never deleted, because it could not be restored or verified.
+      const backups = readdirSync(join(fixture.home, 'restore')).filter((name) =>
+        name.startsWith('.jukebox-upload-backup-'),
+      );
+      expect(backups).toHaveLength(1);
+      const backupEntries = readdirSync(join(fixture.home, 'restore', backups[0] as string));
+      expect(backupEntries).toHaveLength(1);
+      expect(
+        readFileSync(
+          join(fixture.home, 'restore', backups[0] as string, backupEntries[0] as string),
+          'utf8',
+        ),
+      ).toBe('other-original');
+      // The staging tree is still removed; only the anchored backup remains.
+      expect(
+        readdirSync(join(fixture.home, 'restore')).filter((name) =>
+          name.startsWith('.jukebox-upload-import-'),
+        ),
+      ).toEqual([]);
     } finally {
       fixture.cleanup();
     }

@@ -42,7 +42,12 @@ import { descriptorTarget } from './files.js';
 
 export const ARCHIVE_BLOCK_BYTES = 512;
 
-export type ArchiveErrorCode = 'invalid_entry' | 'too_large' | 'too_many_entries' | 'io';
+export type ArchiveErrorCode =
+  | 'invalid_entry'
+  | 'too_large'
+  | 'too_many_entries'
+  | 'io'
+  | 'rollback_incomplete';
 
 export class ArchiveError extends Error {
   readonly code: ArchiveErrorCode;

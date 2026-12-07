@@ -486,7 +486,11 @@ export type FileTransferCode =
   | 'not_found'
   | 'not_regular'
   | 'io'
-  | 'aborted';
+  | 'aborted'
+  /** The import failed after replacing entries and at least one original
+   *  could not be restored and verified: its backup was left in place for
+   *  inspection. The target is not guaranteed to be what it was. */
+  | 'rollback_incomplete';
 
 const FILE_TRANSFER_CODES: readonly FileTransferCode[] = [
   'busy',
@@ -498,6 +502,7 @@ const FILE_TRANSFER_CODES: readonly FileTransferCode[] = [
   'not_regular',
   'io',
   'aborted',
+  'rollback_incomplete',
 ];
 
 /** Console → host. The path is home-relative and its first segment is
