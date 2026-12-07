@@ -584,12 +584,7 @@ are recorded on #371. Any row not run is `DEFERRED (M33 gate)`, never
   agent with no offering is byte-identical to today; the #197 digest-pin
   rule is unchanged.
 
-## Future amendment
-
-Skill delivery through the session channel and first-task semantics are
-M33 additions (25.8, #371), named in § 6 and not decided in this record.
-
-## Residual risks (M33)
+## Residual risks (M33 additions)
 
 - **The tar reader is our own code.** A dependency-free ustar/PAX parser is
   a small attack surface on hostile input; it is fuzzed by the validation
@@ -611,7 +606,7 @@ M33 additions (25.8, #371), named in § 6 and not decided in this record.
   parser, owner decision 2026-12-06); the server's validation is the
   authoritative check either way.
 
-## Amendment notes applied (M33)
+## Amendment notes for ADR-016 and ADR-015 (M33)
 
 - **ADR-016 (session layer)** — an amendment section: the channel
   command set is fixed to `prompt`/`session_new` for console-originated
