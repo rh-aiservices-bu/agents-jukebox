@@ -891,7 +891,7 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
 
       // ACKed long before the grace: the turn cannot still be starting.
       await pool.query(
-        `UPDATE session_outbox SET delivered_at = now() - interval '1 hour' WHERE id = $1`,
+        `UPDATE session_outbox SET delivered_at = now() - interval '2 days' WHERE id = $1`,
         [outbox.id],
       );
       await expect(
