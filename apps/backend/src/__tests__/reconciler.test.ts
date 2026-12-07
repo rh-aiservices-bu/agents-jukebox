@@ -1500,16 +1500,19 @@ describe('reconciler loop (unit)', () => {
         podReapRetryCreateRpcCalls(80_000) * 30_000 +
         60_000 +
         1_000 +
+        // #401 — the bind-timeout rollback's deleteAndWait.
+        80_000 +
+        80_000 +
         10_000 +
         RECONCILE_STEP_SHARED_ENV_READ_MS +
         RECONCILE_STEP_DB_STATEMENTS * (10_000 + 30_000) +
         RECONCILE_STEP_DB_CHECKOUTS * 10_000 +
         RECONCILE_STEP_SLACK_MS,
     );
-    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(3_561_000);
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(3_721_000);
     // The next whole minute strictly above it: a supported step cannot
     // outlive this lease without any renewal, and the crash window is it.
-    expect(RECONCILE_LEASE_TTL_MS).toBe(3_600_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBe(3_780_000);
     expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_ENVELOPE_MS);
     // The derivation scales with the deployment's configured create bound —
     // both the fixed create chain and the #401 pod-reap retries use it.
@@ -1517,7 +1520,7 @@ describe('reconciler loop (unit)', () => {
       ...RECONCILE_STEP_BOUNDS_FALLBACK,
       rpcCreateTimeoutMs: 240_000,
     });
-    expect(raisedCreate).toBe(8_820_000); // 7 + 18 create RPCs at 240 000
+    expect(raisedCreate).toBe(9_000_000); // 7 + 18 create RPCs at 240 000, + the rollback wait
     expect(raisedCreate).toBeGreaterThan(RECONCILE_LEASE_TTL_MS);
   });
 
@@ -1648,18 +1651,23 @@ describe('reconciler loop (unit)', () => {
       base +
         (80_000 + 80_000) -
         (45_000 + 45_000) +
-        (podReapRetryCreateRpcCalls(80_000) - podReapRetryCreateRpcCalls(45_000)) * 30_000,
+        (podReapRetryCreateRpcCalls(80_000) - podReapRetryCreateRpcCalls(45_000)) * 30_000 +
+        // the rollback deleteAndWait prices the same delete pair again
+        (80_000 + 80_000) -
+        (45_000 + 45_000),
     );
     expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 45_500 })).toBe(
       base +
         (45_500 + 46_000) -
         (45_000 + 45_000) +
-        (podReapRetryCreateRpcCalls(45_500) - podReapRetryCreateRpcCalls(45_000)) * 30_000,
+        (podReapRetryCreateRpcCalls(45_500) - podReapRetryCreateRpcCalls(45_000)) * 30_000 +
+        (45_500 + 46_000) -
+        (45_000 + 45_000),
     );
     // The acceptance counterexample: 4 980 000 ms envelope → 5 040 000 ms,
     // far above the superseded three-minute window.
     const counterexample = rows[2]?.bounds as ReconcileStepBounds;
-    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_980_000);
+    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_982_000);
     expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(5_040_000);
   });
 

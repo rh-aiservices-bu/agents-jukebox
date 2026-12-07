@@ -2725,15 +2725,21 @@ describe('#401 — single-attach volume lifecycle', () => {
           'workload Pod openshell--agent--svc is not controlled by the created Sandbox UID',
         );
       let attempt = 0;
+      let accepted = false;
       const createAgentSandbox = vi.fn(async (_req: AgentCreateRequest) => {
         attempt += 1;
         order.push(`create:${attempt}`);
         if (attempt === 1) throw mismatch();
+        accepted = true;
         return { sandboxId: 'sbx-2' };
       });
       const { runtime } = makeRuntimeDeps({
         gateway: {
-          getSandbox: vi.fn(async () => sandbox({ id: 'sbx-1', phase: 'ready' })),
+          // After the accepted create the live sandbox IS the one this step
+          // created (the id-mismatch fail-closed branch has its own tests).
+          getSandbox: vi.fn(async () =>
+            sandbox({ id: accepted ? 'sbx-2' : 'sbx-1', phase: 'ready' }),
+          ),
           deleteAndWait: vi.fn(async () => {
             order.push('delete');
           }),

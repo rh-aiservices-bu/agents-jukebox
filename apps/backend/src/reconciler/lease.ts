@@ -38,6 +38,9 @@
 //                                 holds the volume, bounded by the delete
 //                                 deadline; each call is priced with the
 //                                 facade's bump-once retry (2 create RPCs);
+//   rollback deleteAndWait        one delete admission + the whole-second
+//   (#401)                        wait leg, when the bind wait times out and
+//                                 the step deletes the sandbox it accepted;
 //   shared-env read               `KUBERNETES_TIMEOUT_MS` for the ConfigMap
 //                                 GET `createSandbox` awaits (a wall-clock
 //                                 deadline over the whole call);
@@ -218,6 +221,10 @@ export function reconcileStepEnvelopeMs(bounds: ReconcileStepBounds): number {
     podReapRetryCreateRpcCalls(bounds.deleteTimeoutMs) * bounds.rpcCreateTimeoutMs +
     bounds.bindTimeoutMs +
     BIND_POLL_MS +
+    // #401 — a bind-timeout rollback deletes the sandbox the step accepted:
+    // one more deleteAndWait (admission + whole-second wait leg).
+    bounds.deleteTimeoutMs +
+    deleteWaitMs +
     KUBERNETES_TIMEOUT_MS +
     RECONCILE_STEP_SHARED_ENV_READ_MS +
     RECONCILE_STEP_DB_STATEMENTS * (bounds.dbStatementTimeoutMs + bounds.dbQueryTimeoutMs) +
