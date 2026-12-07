@@ -72,8 +72,14 @@ spec:
             - name: SHARED_ENV_CONFIGMAP
               value: {{ .Values.sharedEnv.configMapName | quote }}
             {{- if .Values.sharedEnv.namespace }}
-            - name: SHARED_ENV_NAMESPACE
-              value: {{ .Values.sharedEnv.namespace | quote }}
+            {{- end }}
+            # #334 — per-harness platform-provider override
+            # (LAUNCH_PROVIDER_<HARNESS>). An empty value detaches the
+            # platform provider, letting a shared provider own its env var
+            # (the data-analysis offering's organization model binding).
+            {{- range $harness, $providerName := (.Values.console.launchProviders | default dict) }}
+            - name: LAUNCH_PROVIDER_{{ $harness | upper }}
+              value: {{ $providerName | quote }}
             {{- end }}
             - name: AGENT_VOLUME_STORAGE_CLASS
               value: {{ .Values.agentVolumes.storageClass | quote }}
