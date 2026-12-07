@@ -191,7 +191,10 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   `src/gateway/` (the only SDK runtime connection; `SdkError` may be
   imported where a facade error is classified), `src/db/` (pool + numbered SQL
   migrations), `src/auth/` (Keycloak code flow, session JWT, tickets),
-  `src/agents/` (entity, lifecycle, authorization helper), `src/policy/`,
+  `src/agents/` (entity, lifecycle intents, authorization helper),
+  `src/reconciler/` (the desired-state loop: PostgreSQL lease/claim, the
+  pure desired-vs-observed action table, session-host supervision and the
+  idle sweep — ADR-018), `src/policy/`,
   `src/credentials/` (relay, never at rest), `src/term/`, `src/sessions/`
   (channel endpoint + per-agent credential, routes/service/bus, SSE stream,
   permissions), `src/admin/`,
@@ -215,9 +218,10 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
 - **Where things live:** UI in `apps/frontend/`, backend in
   `apps/backend/`, shared package `packages/shared` (agent/harness/config
   types shared by both apps), shared tsconfig in `packages/tsconfig`, Helm
-  chart in `infra/helm/agents-jukebox`, docs in `docs/` (plan, lessons,
-  ADRs, spikes), agent config in `.omp/`, e2e scenarios in
-  `dev-tools/e2e-scenarios/`.
+  chart in `infra/helm/agents-jukebox`, harness images in `images/<box>/`
+  (ocbox carries the session-host pin and the `aj-hold` command), docs in
+  `docs/` (plan, lessons, ADRs, spikes), agent config in `.omp/`, e2e
+  scenarios in `dev-tools/e2e-scenarios/`.
 
 ## Verification
 
@@ -243,14 +247,24 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
 - **Infra completeness (Helm changes):** `helm lint infra/helm/agents-jukebox --set console.image.tag=test`,
   `helm template` renders, values documented in `docs/architecture/`.
 - **Session host:** `pnpm -C apps/session-host test` (fake ACP agent: a full
-  turn, permission round trip, cancel, reconnect/resume, journal cap, and the
-  no-content-in-logs test); `node --build-sea` runs on Node 26 in CI
+  turn, permission round trip, cancel, reconnect/resume, the failed-turn
+  `turn_ended`, the resume fallback that emits `continuesFrom`, journal cap,
+  and the no-content-in-logs test); `node --build-sea` runs on Node 26 in CI
   (`session-host.yml`), never in-container.
 - **Session API matrix:** every route in
   `apps/backend/src/sessions/routes.ts` carries owner / shared user / shared
   group / admin (metadata-only `403 admin_metadata_only`) / stranger (`404`)
   / unauthenticated tests, plus the stream caps, revocation and
   `session_not_found` cases.
+- **Lifecycle and reconciler:** `pnpm -C apps/backend test` covers the pure
+  action table (`reconciler/steps.ts`), the lease claim/renew/finish and the
+  idle rule (`reconciler/lease.ts`, `idle.ts`); the store cases need
+  `TEST_DATABASE_URL` and are CI-only in this container. A lifecycle change
+  also runs the agent route matrix and `audit-coverage.test.ts`; a change to
+  the composed create/recreate step re-runs the credential and gateway
+  suites. Sandbox behaviour is verified against the real gateway, never a
+  mock only: the M26 gate rows are deploy-only and quoted in the milestone
+  notes.
 - **Completeness layers:** for a docs/config change — every referencing file
   updated (grep the changed symbol), no stale links. For code — shared
   types, DB migration + store, backend route + authorization, frontend,
@@ -350,10 +364,11 @@ Map to the generic list in `implement-milestone`:
 | Generic trigger | In this repo |
 |---|---|
 | Schema or migrations | anything under `apps/backend/src/db/` (numbered SQL migrations, advisory-locked runner) |
+| Lifecycle / desired state | `apps/backend/src/reconciler/**` (the lease, the action table, session-host supervision, the idle sweep), the intent writers in `agents/runtime.ts` and `db/stores/agent-runtime-store.ts` (start/stop/recreate, the message wake), `agents.desired_state`/`agent_runtime` and migrations `026`/`028`/`029`/`031`, `db/stores/idle-store.ts`, and `images/ocbox/aj-hold` — ADR-018; a change spans the projection, the routes, the audit trail and the image chain |
 | Shared packages | `packages/shared` (agent/harness/config types consumed by both apps) |
 | Auth/session/scoping | `apps/backend/src/auth/` (Keycloak code flow, session JWT, websocket tickets), `apps/backend/src/sessions/` (the channel bearer and its per-agent authorization, the raw `/agent-channel/` upgrade, the SSE/authorization matrix), the agent authorization helper in `src/agents/`, admin group resolution — invariants 4/8, ADR-011 |
 | Secrets, credentials, env | `apps/backend/src/credentials/` relay, provider attachment, env composition, log scrubbing — invariants 3/6, ADR-012 |
-| Infrastructure and CI | `infra/helm/**`, GitHub workflow files, Dockerfile (single image), the session-host SEA workflow |
+| Infrastructure and CI | `infra/helm/**`, `images/**` (harness images, the ocbox `aj-hold` and `session-host.pin`), GitHub workflow files, Dockerfile (single image), the session-host SEA workflow |
 | Security label | issue carries `security` |
 | External input parsing | inline create-spec composition (S6), filesystem/network policy inputs (S2, S11), agent env and allowlist forms, the catalog `sessionCommand` argv |
 | Cross-service | console ↔ gateway contract (`@ai-openshell/sdk` usage), console ↔ Kubernetes API (agent PVCs), console ↔ Keycloak, console ↔ sandbox session channel (endpoint exclusivity, ACP ownership in `apps/session-host/`) |

@@ -714,7 +714,8 @@ extra keys are accepted; a non-object body, a non-string title or a
 201-character title is `400 invalid_body`. The session row and its
 `session_new` command commit in one transaction; a stopped agent queues
 the command and #353's reconnect flush delivers it after the next start
-(no status check on create). An untitled session (`title: ''`) gets its
+(no status check on create), behind the fresh channel's #376 resume gate
+when there is one. An untitled session (`title: ''`) gets its
 title, in the same transaction as the first accepted user message, from
 that message's whitespace-collapsed first 200 code points (never split
 surrogate pairs); a title supplied
@@ -833,6 +834,31 @@ overlapping request can neither hide a just-created row, reorder two creates,
 nor resurrect a deleted one. The stream resume itself is
 `useSessionStream`'s stored-backlog + `Last-Event-ID` path, not a URL
 guarantee about a turn already running elsewhere.
+
+**Session resume on connect (#376).** After the hello's resume acks, the
+console continues the conversation before it drains the outbox. It picks
+the most recently active session — `state: 'active'`, a stored
+`harness_session_id`, content not deleted; recency is
+`lastEventAt ?? createdAt`, with `lastSeq` then `id` breaking ties — and
+sends ONE synthesized command whose ack releases the held drain. The
+harness catalog's `sessionResume` decides the kind: `session_load` with the
+stored harness id when true, else `session_new` carrying `continuesFrom`
+(that id). The drain is held at most `RESUME_GATE_TIMEOUT_MS` (30 s, a code
+constant, not a chart value) and then fails open — the queued prompts carry
+their own harness-id hint and are still delivered. The host ignores either
+command while it still holds the session (a reconnect is not a restart). A
+`session_load` the adapter cannot do (`canResume` false) or the harness
+refuses falls back to a new harness session; the `started` event then
+carries `continuesFrom`. Only that event replaces the stored
+`harness_session_id` (`replaceHarnessSession`); the ordinary
+`started`/`resumed` binding stays first-wins, so a replayed event cannot
+clobber a newer binding. The shared `lifecycle` event payload gains the
+optional `continuesFrom` string (an opaque harness id, never content); the
+chat folds it into a fixed restart divider at that `seq` — "The agent was
+restarted here and may not remember the conversation above." — and every
+stored event above it stays displayed. Stored history is never replayed as
+prompts, and the session-create route's `session_new` carries no
+`continuesFrom`.
 
 Permission decision (`POST …/permissions/:requestId`): the body
 `{ decision }` is required and is one of `allow_once`, `allow_session` or

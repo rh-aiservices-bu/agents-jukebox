@@ -145,6 +145,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   displayed. A reconnect of a live host reloads nothing, and stored history is
   never replayed as prompts.
 
+- docs(m26): the declarative lifecycle as shipped (#377, M26) — the
+  architecture overview now describes the desired-state reconciler and its
+  PostgreSQL lease, the upgrade seed, the supervised session host, the idle
+  sweep and its `actor: 'system'` audit line, and the connect-time session
+  resume with its restart marker; the API reference documents the durable
+  status projection, `errorCode`, the wake 202 and its cap 409, the
+  keep-running switch and the idle fields, and the `continuesFrom` resume
+  contract; the deployment guide gains the reconciler/lease derivation, the
+  idle periods, the hold and keep-running cap, the resume gate bound, and
+  the session-host → ocbox → catalog → console image chain the live gate
+  needs; `lessons.md` records the M26 code-verified facts and the live gate
+  still owed; `agent-profile.md` and `apps/backend/AGENTS.md` carry the new
+  module and hard triggers.
+
 ### Changed
 
 - feat(lifecycle): declarative desired state and a PostgreSQL-leased
