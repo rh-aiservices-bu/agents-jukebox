@@ -1,4 +1,5 @@
 import {
+  checkSessionEventDraft,
   SESSION_EVENT_PAYLOAD_MAX_BYTES,
   SESSION_FRAME_MAX_BYTES,
   type SessionEventDraft,
@@ -84,6 +85,26 @@ function chunk(
     sessionId,
     update: {
       sessionUpdate: 'agent_message_chunk',
+      messageId,
+      content: { type: 'text', text },
+    },
+  };
+}
+
+function thoughtChunk(
+  text: string,
+  messageId = 'm1',
+  sessionId = SESSION,
+): {
+  type: 'session_update';
+  sessionId: string;
+  update: Record<string, unknown>;
+} {
+  return {
+    type: 'session_update',
+    sessionId,
+    update: {
+      sessionUpdate: 'agent_thought_chunk',
       messageId,
       content: { type: 'text', text },
     },
@@ -323,6 +344,36 @@ describe('OpenCode adapter (#352, S19 mapping)', () => {
       final: true,
       messageId: 'm2',
     });
+  });
+
+  it('maps ACP thought chunks to a thinking message kind, separate from text', () => {
+    const { adapter, emitted } = makeAdapter();
+    // The thought is held in its own buffer.
+    expect(take(adapter, emitted, thoughtChunk('weigh'))).toHaveLength(0);
+
+    // Switching to ordinary agent text finalizes the thought first.
+    const switched = take(adapter, emitted, chunk('answer'));
+    expect(switched.map((event) => event.type)).toEqual(['message']);
+    expect(switched[0]?.payload).toEqual({
+      role: 'agent',
+      text: 'weigh',
+      final: true,
+      kind: 'thinking',
+      messageId: 'm1',
+    });
+
+    take(adapter, emitted, promptResult());
+    const messages = emitted.filter((event) => event.type === 'message');
+    expect(messages).toHaveLength(2);
+    expect(messages[1]?.payload).toEqual({
+      role: 'agent',
+      text: 'answer',
+      final: true,
+      messageId: 'm1',
+    });
+    for (const message of messages) {
+      expect(checkSessionEventDraft(message).ok).toBe(true);
+    }
   });
 
   it('keeps per-session buffers and timers separate', () => {

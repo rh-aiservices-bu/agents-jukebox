@@ -14,9 +14,8 @@ import type { FileListEntry, FileListResponse, SessionFileDir } from '@agents-ju
 import {
   Alert,
   Button,
-  Card,
-  CardBody,
-  CardTitle,
+  Content,
+  ContentVariants,
   EmptyState,
   EmptyStateBody,
   Flex,
@@ -43,6 +42,8 @@ import {
 export interface FilesPanelProps {
   agentId: string;
   sessionId: string;
+  /** The Files drawer is open; closed means no file request. */
+  isExpanded: boolean;
   /** Session ended / stream not live / agent not running. */
   disabled?: boolean;
   /** The conversation's stored `file` event count; a change refetches. */
@@ -124,10 +125,10 @@ function FileSection({
 export function FilesPanel({
   agentId,
   sessionId,
+  isExpanded,
   disabled,
   refreshKey,
-}: FilesPanelProps): React.ReactElement {
-  const [expanded, setExpanded] = useState(false);
+}: FilesPanelProps): React.ReactElement | null {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [uploads, setUploads] = useState<FileListResponse | null>(null);
   const [outputs, setOutputs] = useState<FileListResponse | null>(null);
@@ -136,10 +137,10 @@ export function FilesPanel({
   const [panelError, setPanelError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
 
-  // Collapsed = no request; expand, Refresh and a new `file` event refetch.
+  // Closed = no request; open, Refresh and a new `file` event refetch.
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey and refreshNonce are deliberate refetch triggers — the body never reads them.
   useEffect(() => {
-    if (!expanded) {
+    if (!isExpanded) {
       return;
     }
     let cancelled = false;
@@ -164,7 +165,7 @@ export function FilesPanel({
     return () => {
       cancelled = true;
     };
-  }, [expanded, refreshKey, refreshNonce, agentId]);
+  }, [isExpanded, refreshKey, refreshNonce, agentId]);
 
   const startUploads = useCallback(
     async (files: File[]): Promise<void> => {
@@ -225,119 +226,110 @@ export function FilesPanel({
     [agentId, sessionId, uploads],
   );
 
+  if (!isExpanded) {
+    return null;
+  }
+
   return (
-    <Card className="pf-v6-u-mt-md">
-      <CardTitle>
-        <Flex alignItems={{ default: 'alignItemsCenter' }} spaceItems={{ default: 'spaceItemsSm' }}>
-          <FlexItem>
-            <Title headingLevel="h3" size="md">
-              Files
-            </Title>
-          </FlexItem>
-          <FlexItem>
-            <Button
-              variant="link"
-              isInline
-              aria-expanded={expanded}
-              onClick={() => setExpanded((value) => !value)}
+    <div className="aj-chat-files">
+      <Flex
+        className="aj-chat-files-toolbar"
+        justifyContent={{ default: 'justifyContentSpaceBetween' }}
+        alignItems={{ default: 'alignItemsCenter' }}
+        spaceItems={{ default: 'spaceItemsSm' }}
+      >
+        <FlexItem>
+          <Content component={ContentVariants.small}>
+            Upload files or download the agent&apos;s outputs.
+          </Content>
+        </FlexItem>
+        <FlexItem>
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label="Refresh files"
+            isDisabled={uploading}
+            onClick={() => setRefreshNonce((nonce) => nonce + 1)}
+          >
+            Refresh
+          </Button>
+        </FlexItem>
+      </Flex>
+      {disabled === true ? (
+        <Alert variant="info" isInline title={DISABLED_MESSAGE} className="pf-v6-u-mb-md" />
+      ) : (
+        <MultipleFileUpload
+          dropzoneProps={{
+            multiple: true,
+            maxFiles: uploads?.limits.maxPerRequest,
+            maxSize: uploads?.limits.maxFileBytes,
+          }}
+          onFileDrop={(_event, files) => void startUploads(files)}
+        >
+          <MultipleFileUploadMain titleText="Drag and drop files here" infoText="or browse" />
+          {items.length > 0 ? (
+            <MultipleFileUploadStatus
+              statusToggleText={`Updates for ${items.length} file${items.length === 1 ? '' : 's'}`}
             >
-              {expanded ? 'Hide files' : 'Show files'}
-            </Button>
-          </FlexItem>
-          {expanded ? (
+              {items.map((item) => (
+                <MultipleFileUploadStatusItem
+                  key={item.id}
+                  file={item.file}
+                  fileName={item.file.name}
+                  fileSize={item.file.size}
+                  customFileHandler={() => undefined}
+                  progressValue={item.progress}
+                  progressAriaLabel={`Upload progress for ${item.file.name}`}
+                  progressVariant={
+                    item.error !== undefined
+                      ? 'danger'
+                      : item.progress === 100
+                        ? 'success'
+                        : undefined
+                  }
+                  progressHelperText={item.error}
+                />
+              ))}
+            </MultipleFileUploadStatus>
+          ) : null}
+        </MultipleFileUpload>
+      )}
+      {panelError !== null ? (
+        <Alert variant="danger" isInline title={panelError} className="pf-v6-u-mt-md" />
+      ) : null}
+      {listError !== null ? (
+        <Alert variant="warning" isInline title={listError} className="pf-v6-u-mt-md" />
+      ) : null}
+      {uploads === null && outputs === null && listError === null ? (
+        <div role="status" aria-label="Loading files">
+          <Spinner size="md" /> Loading files…
+        </div>
+      ) : (
+        <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
+          {uploads !== null ? (
             <FlexItem>
-              <Button
-                variant="secondary"
-                size="sm"
-                aria-label="Refresh files"
-                isDisabled={uploading}
-                onClick={() => setRefreshNonce((nonce) => nonce + 1)}
-              >
-                Refresh
-              </Button>
+              <FileSection
+                agentId={agentId}
+                title="Uploads"
+                dir="uploads"
+                entries={uploads.entries}
+                truncated={uploads.truncated}
+              />
+            </FlexItem>
+          ) : null}
+          {outputs !== null ? (
+            <FlexItem>
+              <FileSection
+                agentId={agentId}
+                title="Outputs"
+                dir="outputs"
+                entries={outputs.entries}
+                truncated={outputs.truncated}
+              />
             </FlexItem>
           ) : null}
         </Flex>
-      </CardTitle>
-      {expanded ? (
-        <CardBody>
-          {disabled === true ? (
-            <Alert variant="info" isInline title={DISABLED_MESSAGE} className="pf-v6-u-mb-md" />
-          ) : (
-            <MultipleFileUpload
-              dropzoneProps={{
-                multiple: true,
-                maxFiles: uploads?.limits.maxPerRequest,
-                maxSize: uploads?.limits.maxFileBytes,
-              }}
-              onFileDrop={(_event, files) => void startUploads(files)}
-            >
-              <MultipleFileUploadMain titleText="Drag and drop files here" infoText="or browse" />
-              {items.length > 0 ? (
-                <MultipleFileUploadStatus
-                  statusToggleText={`Updates for ${items.length} file${items.length === 1 ? '' : 's'}`}
-                >
-                  {items.map((item) => (
-                    <MultipleFileUploadStatusItem
-                      key={item.id}
-                      file={item.file}
-                      fileName={item.file.name}
-                      fileSize={item.file.size}
-                      customFileHandler={() => undefined}
-                      progressValue={item.progress}
-                      progressAriaLabel={`Upload progress for ${item.file.name}`}
-                      progressVariant={
-                        item.error !== undefined
-                          ? 'danger'
-                          : item.progress === 100
-                            ? 'success'
-                            : undefined
-                      }
-                      progressHelperText={item.error}
-                    />
-                  ))}
-                </MultipleFileUploadStatus>
-              ) : null}
-            </MultipleFileUpload>
-          )}
-          {panelError !== null ? (
-            <Alert variant="danger" isInline title={panelError} className="pf-v6-u-mt-md" />
-          ) : null}
-          {listError !== null ? (
-            <Alert variant="warning" isInline title={listError} className="pf-v6-u-mt-md" />
-          ) : null}
-          {uploads === null && outputs === null && listError === null ? (
-            <div role="status" aria-label="Loading files">
-              <Spinner size="md" /> Loading files…
-            </div>
-          ) : (
-            <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
-              {uploads !== null ? (
-                <FlexItem>
-                  <FileSection
-                    agentId={agentId}
-                    title="Uploads"
-                    dir="uploads"
-                    entries={uploads.entries}
-                    truncated={uploads.truncated}
-                  />
-                </FlexItem>
-              ) : null}
-              {outputs !== null ? (
-                <FlexItem>
-                  <FileSection
-                    agentId={agentId}
-                    title="Outputs"
-                    dir="outputs"
-                    entries={outputs.entries}
-                    truncated={outputs.truncated}
-                  />
-                </FlexItem>
-              ) : null}
-            </Flex>
-          )}
-        </CardBody>
-      ) : null}
-    </Card>
+      )}
+    </div>
   );
 }

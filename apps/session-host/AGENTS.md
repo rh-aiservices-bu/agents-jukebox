@@ -51,6 +51,11 @@
   re-executed.
 - `session/load` replay is suppressed: exactly one `lifecycle resumed`, no
   replayed message/tool events.
+- ACP `agent_thought_chunk` is a `message` event with the additive
+  `kind: 'thinking'` payload field; it has its own buffer key (so a thought
+  and the following answer never merge) and the same 250 ms/payload-bound
+  pipeline. Keep the field additive: a console that predates it still
+  validates the event as ordinary agent text.
 
 ## Build and test
 

@@ -581,7 +581,7 @@ export function AgentPage() {
 
   return (
     <>
-      <PageSection>
+      <PageSection className="aj-agent-header">
         <Breadcrumb>
           <BreadcrumbItem
             render={({ className, ariaCurrent }) => (
@@ -595,10 +595,19 @@ export function AgentPage() {
         <Flex
           justifyContent={{ default: 'justifyContentSpaceBetween' }}
           alignItems={{ default: 'alignItemsCenter' }}
+          flexWrap={{ default: 'wrap' }}
+          gap={{ default: 'gapMd' }}
         >
-          <div>
-            <Title headingLevel="h2">{agent.name}</Title>
-            <Flex gap={{ default: 'gapSm' }}>
+          <div className="aj-agent-heading">
+            <Flex
+              gap={{ default: 'gapSm' }}
+              alignItems={{ default: 'alignItemsCenter' }}
+              flexWrap={{ default: 'wrap' }}
+              className="aj-agent-identity"
+            >
+              <Title headingLevel="h2" size="lg" className="aj-agent-title">
+                {agent.name}
+              </Title>
               <AgentStatusLabel status={status} errorCode={errorCode} stopReason={stopReason} />
               {/* #361 — the page's agent-level presence, outside the selected
                   conversation: a chat-declared agent's header follows the
@@ -612,14 +621,12 @@ export function AgentPage() {
               <Label variant="outline">{agent.harness}</Label>
               {agent.role === 'shared' && <Label color="blue">Shared with you</Label>}
             </Flex>
-            {agent.description !== '' && (
-              <Content component={ContentVariants.p}>{agent.description}</Content>
-            )}
-            <Content component={ContentVariants.small}>
+            <Content component={ContentVariants.small} className="aj-agent-meta">
+              {agent.description !== '' ? `${agent.description} · ` : ''}
               Owner: {agent.ownerSub === user?.sub ? 'you' : (agent.ownerName ?? agent.ownerSub)}
             </Content>
           </div>
-          <Flex gap={{ default: 'gapSm' }}>
+          <Flex gap={{ default: 'gapSm' }} flexWrap={{ default: 'wrap' }}>
             {canManage && setupMissing && (
               <Button
                 variant="secondary"
@@ -691,7 +698,7 @@ export function AgentPage() {
           />
         )}
       </PageSection>
-      <PageSection isFilled>
+      <PageSection isFilled className="aj-agent-tabs-section">
         {displayTab === null ? (
           <Bullseye>
             <Spinner aria-label="Loading agent capabilities" />
@@ -719,15 +726,6 @@ export function AgentPage() {
           >
             {chatVisible && (
               <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
-                {/* #361 (24.3) — the decided note at the switch: chat and
-                  terminal are separate harness processes; they share files
-                  and settings, not the conversation in progress. */}
-                <Alert
-                  variant="info"
-                  isInline
-                  isPlain
-                  title="Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress."
-                />
                 {/*
                   #375 — the Chat tab opens for every status: a stopped
                   agent's chat is woken by opening it (one start intent) and

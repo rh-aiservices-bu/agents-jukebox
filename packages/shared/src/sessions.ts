@@ -161,6 +161,12 @@ export interface SessionMessageEvent extends SessionEventBase {
     final: boolean;
     messageId?: string;
     author?: { sub: string; name: string };
+    /** Optional subclass for reasoning streams: `thinking` carries the
+     *  harness's reasoning text for a collapsible row, while an absent value
+     *  (or `text`) is ordinary conversation text. The field is additive so a
+     *  console that predates it still validates the event as normal agent
+     *  text. */
+    kind?: 'text' | 'thinking';
   };
 }
 
@@ -337,6 +343,7 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
         (payload.role === 'user' || payload.role === 'agent') &&
         typeof payload.text === 'string' &&
         typeof payload.final === 'boolean' &&
+        (payload.kind === undefined || payload.kind === 'text' || payload.kind === 'thinking') &&
         isOptionalString(payload.messageId) &&
         (payload.author === undefined ||
           (isRecord(payload.author) &&

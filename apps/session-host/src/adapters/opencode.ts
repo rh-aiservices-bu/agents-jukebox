@@ -39,8 +39,9 @@ export interface OpenCodeAdapterOptions {
 }
 
 interface MessageBuffer {
-  key: string; // `${role}:${messageId}`
+  key: string; // `${role}:${kind}:${messageId}`
   role: 'user' | 'agent';
+  kind: 'text' | 'thinking';
   messageId: string;
   /** Unemitted text; non-empty by construction. */
   text: string;
@@ -220,9 +221,14 @@ export class OpenCodeAdapter implements HarnessAdapter {
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : undefined;
     switch (kind) {
       case 'user_message_chunk':
-        return this.messageChunk(sessionId, 'user', update, kind);
+        return this.messageChunk(sessionId, 'user', 'text', update);
       case 'agent_message_chunk':
-        return this.messageChunk(sessionId, 'agent', update, kind);
+        return this.messageChunk(sessionId, 'agent', 'text', update);
+      // ACP reasoning stream. It is a message event with `kind: 'thinking'`
+      // so the console can fold it into a collapsible row; an older console
+      // that ignores the additive field renders it as ordinary agent text.
+      case 'agent_thought_chunk':
+        return this.messageChunk(sessionId, 'agent', 'thinking', update);
       case 'tool_call':
       case 'tool_call_update': {
         const events = this.flushFinal(sessionId);
@@ -239,11 +245,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
   private messageChunk(
     sessionId: string,
     role: 'user' | 'agent',
+    kind: 'text' | 'thinking',
     update: Record<string, unknown>,
-    _kind: string,
   ): SessionEventDraft[] {
     const messageId = typeof update.messageId === 'string' ? update.messageId : '';
-    const key = `${role}:${messageId}`;
+    const key = `${role}:${kind}:${messageId}`;
     const text = extractText(update.content);
     if (text.length === 0) {
       return [];
@@ -259,12 +265,12 @@ export class OpenCodeAdapter implements HarnessAdapter {
       events.push(...this.flushFinal(sessionId));
     }
     const chunkBytes = escapedTextBytes(text);
-    const budget = messageTextBudget(role, messageId);
+    const budget = messageTextBudget(role, kind, messageId);
     if (state.buffer !== null && state.buffer.bytes + chunkBytes > budget) {
       events.push(...this.flushStreaming(sessionId));
     }
     if (state.buffer === null) {
-      state.buffer = { key, role, messageId, text: '', bytes: 0 };
+      state.buffer = { key, role, kind, messageId, text: '', bytes: 0 };
     }
     const buffer = state.buffer;
     buffer.text += text;
@@ -431,14 +437,15 @@ function splitMessage(
   finalLast: boolean,
   make: (type: 'message', payload: Record<string, unknown>) => SessionEventDraft,
 ): SessionEventDraft[] {
-  const { role, messageId } = buffer;
+  const { role, kind, messageId } = buffer;
   const payloadFor = (part: string, final: boolean) => ({
     role,
     text: part,
     final,
+    ...(kind === 'thinking' ? { kind: 'thinking' as const } : {}),
     ...(messageId.length > 0 ? { messageId } : {}),
   });
-  const budget = messageTextBudget(role, messageId);
+  const budget = messageTextBudget(role, kind, messageId);
   const parts: string[] = [];
   let current = '';
   let used = 0;
@@ -458,7 +465,11 @@ function splitMessage(
   );
 }
 
-function messageTextBudget(role: 'user' | 'agent', messageId: string): number {
+function messageTextBudget(
+  role: 'user' | 'agent',
+  kind: 'text' | 'thinking',
+  messageId: string,
+): number {
   const base = {
     sessionId: 'measure',
     hostEventId: 'measure',
@@ -468,6 +479,7 @@ function messageTextBudget(role: 'user' | 'agent', messageId: string): number {
       role,
       text: '',
       final: false,
+      ...(kind === 'thinking' ? { kind: 'thinking' as const } : {}),
       ...(messageId.length > 0 ? { messageId } : {}),
     },
   };

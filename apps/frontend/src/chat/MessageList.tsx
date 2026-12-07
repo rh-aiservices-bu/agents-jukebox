@@ -1,12 +1,16 @@
 /**
- * The conversation pane (#359, M24): an ordered list of message, tool and
- * permission items with a single polite live region for new agent messages
- * and a pinned autoscroll (scrolling up unpins; returning to the bottom
- * pins again). Decided and expired approvals stay in the history at their
- * position; a still-pending permission request and every pending network rule
- * render as interactive `ApprovalPrompt`s at the end of the list (#360) — the
- * network prompts come from the same polled review API as the Configuration
- * tab. The working indicator lives here because it closes the list.
+ * The conversation pane (#359, M24; redesigned): an ordered list of message,
+ * thinking, tool and permission items with a single polite live region for new
+ * agent messages and a pinned autoscroll (scrolling up unpins; returning to
+ * the bottom pins again). Decided and expired approvals stay in the history at
+ * their position; a still-pending permission request and every pending network
+ * rule render as interactive `ApprovalPrompt`s at the end of the list (#360) —
+ * the network prompts come from the same polled review API as the
+ * Configuration tab. The working indicator lives here because it closes the
+ * list.
+ *
+ * The scroll container is full width so the scrollbar stays at the pane edge;
+ * the transcript inside is capped at a readable measure.
  */
 import {
   Content,
@@ -21,6 +25,7 @@ import { type ReactElement, useContext, useEffect, useRef, useState } from 'reac
 import { AuthContext } from '../contexts/AuthContext';
 import { ApprovalPrompt, NetworkApprovals } from './ApprovalPrompt';
 import { Message } from './Message';
+import { Thinking } from './Thinking';
 import { ToolActivity } from './ToolActivity';
 import type { ChatItem, ChatPermissionItem } from './viewModel';
 
@@ -42,6 +47,9 @@ function ChatItemView({
 }): ReactElement {
   switch (item.kind) {
     case 'message':
+      if (item.variant === 'thinking') {
+        return <Thinking text={item.text} final={item.final} />;
+      }
       // The viewer's own message reads "You" (Message's fallback); another
       // user's keeps the recorded name.
       return (
@@ -53,6 +61,7 @@ function ChatItemView({
               : item.authorName
           }
           text={item.text}
+          at={item.at}
         />
       );
     case 'tool':
@@ -121,11 +130,17 @@ export function MessageList({
   // live region only announces a text change, so a new final reply that
   // repeats the previous reply's text would otherwise be silent; the ordinal
   // makes every final agent message change the region (visible UI unchanged).
+  // Thinking is not a reply: it never enters the live region.
   let liveText = '';
   let liveOrdinal = 0;
   let liveAuthor: string | undefined;
   for (const item of items) {
-    if (item.kind === 'message' && item.role === 'agent' && item.final) {
+    if (
+      item.kind === 'message' &&
+      item.role === 'agent' &&
+      item.variant !== 'thinking' &&
+      item.final
+    ) {
       liveOrdinal += 1;
       liveText = item.text;
       liveAuthor = item.authorName;
@@ -160,55 +175,57 @@ export function MessageList({
       // biome-ignore lint/a11y/noNoninteractiveTabindex: an overflow pane needs programmatic focus so a keyboard user can scroll through history (WCAG 2.1.1); page-level scrolling cannot move an inner scroller.
       tabIndex={0}
     >
-      <div
-        role="status"
-        aria-live="polite"
-        aria-label="Agent messages"
-        className="pf-v6-u-screen-reader"
-      >
-        {announcement}
-      </div>
-      {historyItems.length === 0 && pendingPermissions.length === 0 && !networkContent ? (
-        <EmptyState titleText="No messages yet" headingLevel="h3">
-          <EmptyStateBody>Type a message to start the conversation.</EmptyStateBody>
-        </EmptyState>
-      ) : (
-        <ul aria-label="Conversation" className="aj-chat-list">
-          {historyItems.map((item) => (
-            <li key={item.key} className="pf-v6-u-mb-md">
-              <ChatItemView
-                item={item}
-                agentId={agentId}
-                sessionId={sessionId}
-                viewerSub={viewerSub}
-              />
-            </li>
+      <div className="aj-chat-transcript">
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label="Agent messages"
+          className="pf-v6-u-screen-reader"
+        >
+          {announcement}
+        </div>
+        {historyItems.length === 0 && pendingPermissions.length === 0 && !networkContent ? (
+          <EmptyState titleText="No messages yet" headingLevel="h3">
+            <EmptyStateBody>Type a message to start the conversation.</EmptyStateBody>
+          </EmptyState>
+        ) : (
+          <ul aria-label="Conversation" className="aj-chat-list">
+            {historyItems.map((item) => (
+              <li key={item.key} className="aj-chat-item">
+                <ChatItemView
+                  item={item}
+                  agentId={agentId}
+                  sessionId={sessionId}
+                  viewerSub={viewerSub}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+        <Flex
+          direction={{ default: 'column' }}
+          spaceItems={{ default: 'spaceItemsMd' }}
+          className="aj-chat-approvals"
+        >
+          {pendingPermissions.map((item) => (
+            <ApprovalPrompt
+              key={item.key}
+              kind="permission"
+              item={item}
+              agentId={agentId}
+              sessionId={sessionId}
+              onPermissionConflict={onPermissionConflict}
+            />
           ))}
-        </ul>
-      )}
-      <Flex
-        direction={{ default: 'column' }}
-        spaceItems={{ default: 'spaceItemsMd' }}
-        className="pf-v6-u-mt-md"
-      >
-        {pendingPermissions.map((item) => (
-          <ApprovalPrompt
-            key={item.key}
-            kind="permission"
-            item={item}
-            agentId={agentId}
-            sessionId={sessionId}
-            onPermissionConflict={onPermissionConflict}
-          />
-        ))}
-        <NetworkApprovals agentId={agentId} onContentChange={setNetworkContent} />
-      </Flex>
-      {turnRunning ? (
-        <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
-          <Spinner size="sm" aria-label="The agent is working" />
-          <Content component={ContentVariants.small}>The agent is working…</Content>
+          <NetworkApprovals agentId={agentId} onContentChange={setNetworkContent} />
         </Flex>
-      ) : null}
+        {turnRunning ? (
+          <div className="aj-chat-working" role="status" aria-label="The agent is working">
+            <Spinner size="sm" aria-hidden="true" />
+            <Content component={ContentVariants.small}>The agent is working…</Content>
+          </div>
+        ) : null}
+      </div>
     </section>
   );
 }
