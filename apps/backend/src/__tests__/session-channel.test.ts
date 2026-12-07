@@ -35,6 +35,7 @@ import {
   type ChannelKeyStore,
   type ChannelLog,
   type DeliveredFirstTask,
+  type FileTransfers,
   type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
@@ -89,6 +90,7 @@ interface ChannelFixture {
   logs: string[];
   frameRate: number;
   registry: ReturnType<typeof createChannelRegistry>;
+  files: FileTransfers | undefined;
   markedDelivered: string[];
   /** #369 r2 — flip the setup readiness between hello attempts. */
   setSetupReady: (ready: boolean) => void;
@@ -124,6 +126,17 @@ async function createFixture(opts?: {
   firstTask?: { text: string; createdBy: string };
   /** #369 r2 — the setup readiness the delivery re-checks; default ready. */
   setupReady?: boolean;
+  /** #379 — the file broker the channel dispatches file frames to. */
+  files?: FileTransfers;
+  /** #381 — the memory remote the hello resync hands the host (absent = no row). */
+  memoryRemoteConfig?: (
+    agentId: string,
+  ) => Promise<{ url: string; credentialName: string | null } | undefined>;
+  /** #381 r3 — the configured memory remote the credential reply is scoped
+   *  to (the channel renders it at hello and authorizes requests with it). */
+  memoryRemote?: () => Promise<{ url: string; credentialName: string | null } | undefined>;
+  /** #381 r3 — the push-time credential relay. */
+  memoryCredential?: (agentId: string, credentialName: string) => string | undefined;
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const offering =
@@ -387,6 +400,12 @@ async function createFixture(opts?: {
     clearSession: opts?.clearSession ?? (async () => undefined),
     upgradeRoutes: [] as UpgradeRoute[],
     log,
+    ...(opts?.files === undefined ? {} : { files: opts.files }),
+    ...(opts?.memoryRemoteConfig === undefined
+      ? {}
+      : { memoryRemoteConfig: opts.memoryRemoteConfig }),
+    ...(opts?.memoryRemote === undefined ? {} : { memoryRemoteConfig: opts.memoryRemote }),
+    ...(opts?.memoryCredential === undefined ? {} : { memoryCredential: opts.memoryCredential }),
   };
 
   const app = Fastify();
@@ -406,6 +425,7 @@ async function createFixture(opts?: {
     logs,
     frameRate: deps.frameRate,
     registry,
+    files: opts?.files,
     markedDelivered,
     setSetupReady(ready: boolean) {
       setupReady = ready;
@@ -444,6 +464,48 @@ function rejection(url: string, secret?: string): Promise<number> {
     });
     socket.once('close', () => reject(new Error('closed without a response')));
   });
+}
+
+/** Buffer every frame from the moment the socket opens, and resolve on the
+ *  first (already seen or future) frame matching a predicate. */
+function collectFrames(socket: WebSocket): {
+  frames: Array<Record<string, unknown>>;
+  until(predicate: (frame: Record<string, unknown>) => boolean): Promise<Record<string, unknown>>;
+} {
+  const frames: Array<Record<string, unknown>> = [];
+  const waiters: Array<{
+    predicate: (frame: Record<string, unknown>) => boolean;
+    resolve: (frame: Record<string, unknown>) => void;
+  }> = [];
+  socket.on('message', (data) => {
+    const frame = JSON.parse(data.toString()) as Record<string, unknown>;
+    frames.push(frame);
+    for (const waiter of [...waiters]) {
+      if (waiter.predicate(frame)) {
+        waiters.splice(waiters.indexOf(waiter), 1);
+        waiter.resolve(frame);
+      }
+    }
+  });
+  return {
+    frames,
+    until(predicate) {
+      const found = frames.find(predicate);
+      if (found !== undefined) {
+        return Promise.resolve(found);
+      }
+      return new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('frame timeout')), 2000);
+        waiters.push({
+          predicate,
+          resolve: (frame) => {
+            clearTimeout(timer);
+            resolve(frame);
+          },
+        });
+      });
+    },
+  };
 }
 
 function nextMessage(socket: WebSocket): Promise<Record<string, unknown>> {
@@ -2423,5 +2485,319 @@ describe('session channel — resume gate (#376)', () => {
     } finally {
       socket.close();
     }
+  });
+});
+
+describe('session channel — file frames (#379)', () => {
+  function fileBroker(): {
+    calls: {
+      supported: Array<[string, boolean]>;
+      aborted: string[];
+      owns: boolean;
+      handled: number;
+    };
+    files: FileTransfers;
+  } {
+    const calls = {
+      supported: [] as Array<[string, boolean]>,
+      aborted: [] as string[],
+      owns: true,
+      handled: 0,
+    };
+    const files: FileTransfers = {
+      limits: { maxBytes: 1024, maxPerRequest: 20, ratePerMinute: 60 },
+      supports: () => true,
+      setSupported(agentId, supported) {
+        calls.supported.push([agentId, supported]);
+      },
+      startUpload: async () => ({ ok: false, code: 'unavailable' }),
+      startDownload: async () => ({ ok: false, code: 'unavailable' }),
+      startExport: async () => ({ ok: false, code: 'unavailable' }),
+      startImport: async () => ({ ok: false, code: 'unavailable' }),
+      list: async () => ({ ok: true, value: { entries: [], truncated: false } }),
+      handleFrame: () => {
+        calls.handled += 1;
+        return true;
+      },
+      ownsTransfer: () => calls.owns,
+      abortAgent(agentId) {
+        calls.aborted.push(agentId);
+      },
+    };
+    return { calls, files };
+  }
+
+  const helloWithFeatures = (agentId: string): string =>
+    JSON.stringify({
+      type: 'hello',
+      protocol: SESSION_PROTOCOL_VERSION,
+      agentId,
+      features: ['files'],
+    });
+
+  it('a hello carrying features marks the agent file-capable and a replacement aborts its transfer', async () => {
+    const broker = fileBroker();
+    fixture = await createFixture({ files: broker.files });
+    const agentId = fixture.agentA.agent.id;
+    const first = await open(fixture.url(agentId), { secret: SECRET });
+    try {
+      first.send(helloWithFeatures(agentId));
+      await vi.waitFor(() => expect(broker.calls.supported).toEqual([[agentId, true]]));
+      const second = await open(fixture.url(agentId), { secret: SECRET });
+      try {
+        // The successor carries no features: the replacement aborts the old
+        // transfer and clears support.
+        second.send(hello(agentId));
+        await vi.waitFor(() => expect(broker.calls.aborted).toEqual([agentId]));
+        await vi.waitFor(() => expect(broker.calls.supported.at(-1)).toEqual([agentId, false]));
+      } finally {
+        second.close();
+      }
+    } finally {
+      first.close();
+    }
+  });
+
+  it('file_chunk frames are refunded only while a matching download is active', async () => {
+    const broker = fileBroker();
+    fixture = await createFixture({ frameRate: 1, files: broker.files });
+    const agentId = fixture.agentA.agent.id;
+    const chunk = JSON.stringify({
+      type: 'file_chunk',
+      transferId: 'file-1',
+      chunkIndex: 0,
+      data: 'aGk=',
+    });
+
+    // A matching transfer: eight chunks (four times the 2-frame burst) are
+    // all refunded, so the channel survives to answer the next frame with
+    // the PROTOCOL close (4410), never the rate-limit one (4412).
+    const matched = await open(fixture.url(agentId), { secret: SECRET });
+    try {
+      matched.send(helloWithFeatures(agentId));
+      for (let index = 0; index < 8; index += 1) {
+        matched.send(chunk);
+      }
+      matched.send(JSON.stringify({ type: 'not_a_frame' }));
+      expect(await nextClose(matched)).toBe(SESSION_CLOSE_PROTOCOL);
+      expect(broker.calls.handled).toBeGreaterThanOrEqual(8);
+    } finally {
+      matched.close();
+    }
+
+    // No matching transfer: the same burst trips 4412.
+    broker.calls.owns = false;
+    const unmatched = await open(fixture.url(agentId), { secret: SECRET });
+    try {
+      unmatched.send(hello(agentId));
+      const closed = nextClose(unmatched);
+      unmatched.send(chunk);
+      unmatched.send(chunk);
+      expect(await closed).toBe(SESSION_CLOSE_RATE_LIMIT);
+    } finally {
+      unmatched.close();
+    }
+  });
+});
+
+// #381 (M27 acceptance) — the hello resync must stay silent when no remote is
+// configured: a host built before the frame's validator (the 0.1.0-23 pin,
+// from 512ba1929) closes the channel on any `memory_remote_set`, so a console
+// paired with such a carrier could otherwise never open a session.
+describe('session channel — memory remote resync (#381)', () => {
+  type Remote = { url: string; credentialName: string | null };
+
+  function collectFrames(socket: WebSocket): Array<Record<string, unknown>> {
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    return messages;
+  }
+
+  const helloWithMemory = (agentId: string): string =>
+    JSON.stringify({
+      type: 'hello',
+      protocol: SESSION_PROTOCOL_VERSION,
+      agentId,
+      features: ['memory'],
+    });
+
+  const remoteFrames = (messages: Array<Record<string, unknown>>) =>
+    messages.filter((message) => message.type === 'memory_remote_set');
+
+  /** Yields one macrotask turn: every microtask continuation of the resolved
+   *  `memoryRemoteConfig` promise has run by the time it settles. */
+  const nextTurn = async (): Promise<void> => {
+    const turn = deferred<void>();
+    setImmediate(() => turn.resolve());
+    await turn.promise;
+  };
+
+  const silentCases: Array<{ label: string; value: Remote | undefined }> = [
+    // No row — also the "cleared" case: migration 039 clears by DELETE.
+    { label: 'no remote row', value: undefined },
+    { label: 'an empty URL', value: { url: '', credentialName: null } },
+  ];
+  for (const { label, value } of silentCases) {
+    it(`${label} sends no memory_remote_set at hello`, async () => {
+      const remote = deferred<Remote | undefined>();
+      let requested = false;
+      fixture = await createFixture({
+        memoryRemoteConfig: () => {
+          requested = true;
+          return remote.promise;
+        },
+      });
+      const agentId = fixture.agentA.agent.id;
+      const socket = await open(fixture.url(agentId), { secret: SECRET });
+      const messages = collectFrames(socket);
+      try {
+        socket.send(helloWithMemory(agentId));
+        await vi.waitFor(() => expect(requested).toBe(true));
+        remote.resolve(value);
+        await nextTurn();
+        // The close flushes anything the channel wrote before it (TCP order),
+        // so a would-be frame can never arrive after this assertion.
+        const closed = nextClose(socket);
+        socket.close();
+        await closed;
+        expect(remoteFrames(messages)).toEqual([]);
+        // Nothing else is due either: no sessions and no skills to deliver.
+        expect(messages).toEqual([]);
+      } finally {
+        socket.close();
+      }
+    });
+  }
+
+  it('a configured remote is sent exactly once with its URL and credential name', async () => {
+    const remote: Remote = {
+      url: 'https://git.example.com/team/memory.git',
+      credentialName: 'memory-push-token',
+    };
+    fixture = await createFixture({ memoryRemoteConfig: async () => remote });
+    const agentId = fixture.agentA.agent.id;
+    const socket = await open(fixture.url(agentId), { secret: SECRET });
+    const messages = collectFrames(socket);
+    try {
+      socket.send(helloWithMemory(agentId));
+      await vi.waitFor(() => expect(remoteFrames(messages)).toHaveLength(1));
+      expect(remoteFrames(messages)[0]).toMatchObject({
+        type: 'memory_remote_set',
+        url: remote.url,
+        credentialName: remote.credentialName,
+      });
+    } finally {
+      socket.close();
+    }
+  });
+});
+
+describe('#381 — the memory credential reply is scoped to the configured remote', () => {
+  type Remote = { url: string; credentialName: string | null } | undefined;
+  const CONFIGURED_URL = 'https://git.example.test/memory.git';
+  async function ask(
+    remote: () => Promise<Remote>,
+    credentialName: string,
+    url = CONFIGURED_URL,
+  ): Promise<{
+    reply: Record<string, unknown>;
+    calls: Array<{ agentId: string; name: string }>;
+  }> {
+    const calls: Array<{ agentId: string; name: string }> = [];
+    fixture = await createFixture({
+      memoryRemote: remote,
+      memoryCredential: (agentId, name) => {
+        calls.push({ agentId, name });
+        return 'relayed-secret';
+      },
+    });
+    const agentId = fixture.agentA.agent.id;
+    const socket = await open(fixture.url(agentId), { secret: SECRET });
+    const frames = collectFrames(socket);
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'hello',
+          protocol: SESSION_PROTOCOL_VERSION,
+          agentId,
+          features: ['memory'],
+        }),
+      );
+      // The hello's remote projection settles before the request is sent.
+      // #381 r3 — a channel with no configured (URL-bearing) remote sends no
+      // `memory_remote_set` frame at all, so only wait for it when the remote
+      // will produce one; otherwise let the hello settle on a tick.
+      const resolved = await remote();
+      if (resolved !== undefined && resolved.url.length > 0) {
+        await frames.until((frame) => frame.type === 'memory_remote_set');
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      socket.send(
+        JSON.stringify({
+          type: 'memory_credential_request',
+          requestId: randomUUID(),
+          credentialName,
+          url,
+        }),
+      );
+      const reply = await frames.until((frame) => frame.type === 'memory_credential_reply');
+      return { reply, calls };
+    } finally {
+      socket.close();
+    }
+  }
+
+  it('answers the configured credential name with the relayed value', async () => {
+    const { reply, calls } = await ask(
+      async () => ({ url: CONFIGURED_URL, credentialName: 'memory-token' }),
+      'memory-token',
+    );
+    expect(reply).toMatchObject({ type: 'memory_credential_reply', credential: 'relayed-secret' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.name).toBe('memory-token');
+  });
+
+  it.each([
+    [
+      'another name',
+      async () => ({ url: CONFIGURED_URL, credentialName: 'memory-token' }),
+      'other-token',
+    ],
+    [
+      'the same name in another case',
+      async () => ({ url: CONFIGURED_URL, credentialName: 'Memory-Token' }),
+      'memory-token',
+    ],
+    ['no configured remote', async () => undefined, 'memory-token'],
+    [
+      'a remote with an empty URL',
+      async () => ({ url: '', credentialName: 'memory-token' }),
+      'memory-token',
+    ],
+    [
+      'a remote with no credential name',
+      async () => ({ url: CONFIGURED_URL, credentialName: null }),
+      'memory-token',
+    ],
+  ])('refuses %s without reading the relay', async (_label, remote, name) => {
+    const { reply, calls } = await ask(remote, name);
+    expect(reply.type).toBe('memory_credential_reply');
+    expect('credential' in reply).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['a different URL', 'https://git.example.test/other.git'],
+    ['a URL that only differs by a trailing slash', `${CONFIGURED_URL}/`],
+  ])('refuses the same name for %s without reading the relay', async (_label, url) => {
+    const { reply, calls } = await ask(
+      async () => ({ url: CONFIGURED_URL, credentialName: 'memory-token' }),
+      'memory-token',
+      url,
+    );
+    expect(reply.type).toBe('memory_credential_reply');
+    expect('credential' in reply).toBe(false);
+    expect(calls).toHaveLength(0);
   });
 });

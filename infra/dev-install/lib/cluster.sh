@@ -592,7 +592,7 @@ step_verify() {
   log "note: skipping /api/info check — apps/backend has no such route (only the unauthenticated /api/auth/info)"
 
   if ! ops_status; then
-    failures+=("ops status: not 6/6 profiles in sync")
+    failures+=("ops status: not 7/7 profiles in sync")
   fi
 
   # #255/#285/#300 — the confidential console mode is only assertable with

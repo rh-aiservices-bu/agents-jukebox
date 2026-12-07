@@ -28,10 +28,12 @@ export function run(options: RunOptions = {}): void {
   const exit = options.exit ?? ((code: number) => process.exit(code));
   const config = loadConfig(log, options.env ?? process.env, exit);
   try {
+    const memoryDir = (options.env ?? process.env).SESSION_HOST_MEMORY_DIR;
     const host = new SessionHost({
       ...config,
       log,
       onFatal: () => exit(1),
+      ...(memoryDir === undefined || memoryDir === '' ? {} : { memoryDir }),
     });
     host.start();
     const shutdown = (): void => {

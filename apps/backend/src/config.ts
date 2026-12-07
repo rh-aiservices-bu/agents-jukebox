@@ -9,8 +9,8 @@ import {
   isOfferingSourcePath,
   normalizeAgentHost,
   normalizeOfferingRepository,
+  SESSION_FILE_MAX_BYTES_CEILING,
 } from '@agents-jukebox/shared';
-
 import {
   DEFAULT_APPROVED_OFFERING_REGISTRIES,
   DEFAULT_OFFERING_CACHE_ENTRIES,
@@ -27,6 +27,11 @@ import {
   type OfferingSourceConfig,
   type OfferingsConfig,
 } from './offerings/types.js';
+import {
+  SESSION_FILES_MAX_BYTES_DEFAULT,
+  SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+} from './sessions/files-limits.js';
 
 /** #366 — an approved registry is a registry/repository prefix: `host[:port]`
  *  plus optional path segments (the shipped default names the console's own
@@ -76,6 +81,13 @@ export interface BackendConfig {
   // (the `sessionPermissionTimeoutS` precedent), so literal test configs
   // stay unchanged.
   sessionWakeTimeoutS?: number; // SESSION_WAKE_TIMEOUT_S, default 300
+  // #379 — file transfer limits (SESSION_FILES_*): per file, per upload
+  // request and per user per minute. Optional with the compiled defaults so
+  // the literal test configs stay unchanged; a bound violation fails loud at
+  // load (never clamped).
+  sessionFilesMaxBytes?: number; // SESSION_FILES_MAX_BYTES, default 104857600
+  sessionFilesMaxPerRequest?: number; // SESSION_FILES_MAX_PER_REQUEST, default 20
+  sessionFilesRatePerMinute?: number; // SESSION_FILES_RATE_PER_MINUTE, default 60
   // #355 — open SSE stream bounds per agent and per non-admin user
   // (`SESSION_MAX_STREAMS_PER_AGENT` / `SESSION_MAX_STREAMS_PER_USER`).
   // Optional with the compiled defaults so literal test configs stay
@@ -187,18 +199,20 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
   interfaces: HarnessInterface[];
   sessionCommand: string[];
   sessionResume: boolean;
+  /** #381 — home-relative memory directory; null = no repository. */
+  memoryDir: string | null;
 }
 
-// D8 five-entry catalog (ratified Decision 2026-10-13), pins updated for
-// #68 (invariant 5: `tag@sha256` digest, not a bare tag). The five harness
-// images are built in this repository (#398, #357); ocbox also carries the
-// session host.
+// D8 six-entry catalog (ratified Decision 2026-10-13, sixth key #378),
+// pins updated for #68 (invariant 5: `tag@sha256` digest, not a bare tag).
+// The six harness images are built in this repository (#398, #357, #378);
+// ocbox and hmbox also carry the session host.
 //
 // #354 — the chat declaration: `interfaces` names how the harness can be
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Only ocbox declares chat; the other four rows are terminal-only.
+// Only ocbox and hmbox declare chat; the other four rows are terminal-only.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
     image:
@@ -208,15 +222,17 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   ocbox: {
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-21@sha256:31af1e6a14606c5dffffaa8f7c574815f0c7a9d23ddb97a4b2eb34d6cfca565c',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ocbox:1.19.3-33@sha256:bd952cb630f7c52a3df3e71e45d1929666c7e140eb5902e52847f36ad5f3716e',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],
     sessionCommand: ['opencode', 'acp'],
     sessionResume: true,
+    memoryDir: null,
   },
   qcbox: {
     image:
@@ -226,6 +242,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   cxbox: {
     image:
@@ -235,6 +252,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
   },
   ompbox: {
     image:
@@ -244,6 +262,19 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     interfaces: ['terminal'],
     sessionCommand: [],
     sessionResume: false,
+    memoryDir: null,
+  },
+  hmbox: {
+    // #378: the CI build of this branch (harness-images run 47823030671,
+    // Pinned ref). A catalog image change is audited (#194).
+    image:
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-34@sha256:e531cad6b9cbd67cb121e99aa6a9679f69a3ab8daf354c37863c8d8364f8b4c2',
+    cpu: '2',
+    memory: '4Gi',
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/hmbox-session'],
+    sessionResume: true,
+    memoryDir: '.hermes',
   },
 };
 
@@ -256,6 +287,7 @@ export const DEFAULT_PROVIDERS: Record<Harness, string> = {
   qcbox: 'm8-qcbox-qwen-maas',
   cxbox: 'm8-cxbox-codex-maas',
   ompbox: 'm8-ompbox-omp-maas',
+  hmbox: 'm8-hmbox-hermes-maas',
 };
 
 /** The built SPA, resolved relative to this module: apps/backend/{src,dist}/config.* → apps/frontend/dist
@@ -729,6 +761,35 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     'SESSION_WAKE_TIMEOUT_S',
     SESSION_WAKE_TIMEOUT_S_DEFAULT,
   );
+  // #379 — the file transfer limits: per file (bounded by the shared ceiling
+  // the host enforces), the declared count of one upload request, and the
+  // per-user POST rate. Fail loud, never clamp (the OFFERING_SKILL_* rule).
+  const sessionFilesMaxBytes = positiveIntEnv(
+    env,
+    'SESSION_FILES_MAX_BYTES',
+    SESSION_FILES_MAX_BYTES_DEFAULT,
+  );
+  if (sessionFilesMaxBytes > SESSION_FILE_MAX_BYTES_CEILING) {
+    throw new Error(
+      `SESSION_FILES_MAX_BYTES value must be at most ${SESSION_FILE_MAX_BYTES_CEILING}`,
+    );
+  }
+  const sessionFilesMaxPerRequest = positiveIntEnv(
+    env,
+    'SESSION_FILES_MAX_PER_REQUEST',
+    SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  );
+  if (sessionFilesMaxPerRequest > 100) {
+    throw new Error('SESSION_FILES_MAX_PER_REQUEST value must be within 1-100');
+  }
+  const sessionFilesRatePerMinute = positiveIntEnv(
+    env,
+    'SESSION_FILES_RATE_PER_MINUTE',
+    SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+  );
+  if (sessionFilesRatePerMinute > 600) {
+    throw new Error('SESSION_FILES_RATE_PER_MINUTE value must be within 1-600');
+  }
   // #355 — the SSE stream caps: positive ints (positiveIntEnv rejects 0).
   const sessionMaxStreamsPerAgent = positiveIntEnv(
     env,
@@ -897,6 +958,9 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     sessionChannelFrameRate,
     sessionPermissionTimeoutS,
     sessionWakeTimeoutS,
+    sessionFilesMaxBytes,
+    sessionFilesMaxPerRequest,
+    sessionFilesRatePerMinute,
     sessionMaxStreamsPerAgent,
     sessionMaxStreamsPerUser,
     sessionRetentionDays,

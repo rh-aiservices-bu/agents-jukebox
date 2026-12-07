@@ -42,6 +42,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     async (): Promise<AuthInfoResponse> => ({
       mode: 'oauth',
       oauthLoginUrl: '/api/auth/login',
+      // #380 — public, non-secret chart config; absent (no key) = off, so a
+      // release that predates the setting behaves exactly as before.
+      ...(config.recordStoreUrl !== undefined ? { recordStoreUrl: config.recordStoreUrl } : {}),
     }),
   );
 

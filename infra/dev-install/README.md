@@ -1,7 +1,7 @@
 # infra/dev-install — reproducible dev-environment install recipe
 
 Brings up one namespace holding a Keycloak realm, an OpenShell gateway
-release, the agents-jukebox console release and six platform provider
+release, the agents-jukebox console release and seven platform provider
 profiles — the full stack behind
 `docs/architecture/overview.md`, reproducibly, on a fresh OpenShift
 cluster or a fresh namespace on an existing one.
@@ -216,7 +216,7 @@ This script never creates, reads or relays a provider credential.
 `verify` checks pods are Ready, the console Route is Admitted, the
 gateway log shows OIDC enabled, `/api/health` is 200, `/api/auth/me` is
 401 unauthenticated, `/api/auth/login` redirects to Keycloak, and
-`profiles` are reported 6/6 in sync (via the console's own ops CLI —
+`profiles` are reported 7/7 in sync (via the console's own ops CLI —
 `./install.sh` never talks to the gateway's SDK directly). With
 `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free, that
 `agents-jukebox-console-web` is confidential (`publicClient=false`),

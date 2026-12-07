@@ -4,7 +4,15 @@
  * No `uuid` dependency: ids come from a module counter (`crypto.randomUUID`
  * is unavailable on plain-http dev origins).
  */
-import { createContext, type ReactNode, useCallback, useContext, useRef, useState } from 'react';
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 
 export type NotificationVariant = 'success' | 'danger' | 'warning' | 'info' | 'custom';
 
@@ -65,6 +73,7 @@ export function useNotifications(): NotificationContextValue {
 export function NotificationProvider({ children }: { children: ReactNode }) {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [toastNotifications, setToastNotifications] = useState<ToastNotification[]>([]);
+  const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastRef = useRef<{ title: string; description?: string; timestamp: number }>({
     title: '',
     description: undefined,
@@ -101,11 +110,26 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     ]);
 
     if (notification.variant === 'success') {
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        timersRef.current.delete(timer);
         setNotifications((prev) => prev.filter((n) => n.id !== id));
       }, SUCCESS_AUTO_REMOVE_MS);
+      timersRef.current.add(timer);
     }
   }, []);
+
+  // Cancel outstanding auto-remove timers on unmount: a timer that fires
+  // after the provider is gone calls setState on a dead tree (and, in tests,
+  // after the DOM has been torn down — `window is not defined`).
+  useEffect(
+    () => () => {
+      for (const timer of timersRef.current) {
+        clearTimeout(timer);
+      }
+      timersRef.current.clear();
+    },
+    [],
+  );
 
   const markAsRead = useCallback((id: string) => {
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));

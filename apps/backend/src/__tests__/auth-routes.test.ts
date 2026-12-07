@@ -56,6 +56,21 @@ describe('GET /api/auth/info', () => {
     expect(await res.json()).toEqual({ mode: 'oauth', oauthLoginUrl: '/api/auth/login' });
     await app.close();
   });
+
+  // #380 — the address is served only when configured; absent = no key.
+  it('includes the configured recordStoreUrl', async () => {
+    const app = await createApp({
+      auth: await testAuthDeps({ config: { recordStoreUrl: 'https://record-store.example.com' } }),
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/auth/info' });
+    expect(res.statusCode).toBe(200);
+    expect(await res.json()).toEqual({
+      mode: 'oauth',
+      oauthLoginUrl: '/api/auth/login',
+      recordStoreUrl: 'https://record-store.example.com',
+    });
+    await app.close();
+  });
 });
 
 describe('GET /api/auth/login', () => {

@@ -2,9 +2,9 @@
 
 OpenShift-native console where users log in with Keycloak, create and share
 AI agents, and work with them in the browser. Each agent is an NVIDIA
-OpenShell sandbox running a Jukebox harness image (built in this
-repository; OpenCode still from the ccbox family until #357), with its own
-persistent volume, a governed network policy and credentials substituted
+OpenShell sandbox running a Jukebox harness image built in this repository —
+Claude Code, OpenCode, Qwen Code, Codex CLI, Oh My Pi and Hermes — with its
+own persistent volume, a governed network policy and credentials substituted
 outside the agent's reach. One console image serves the API, the `/term`
 websocket and the SPA.
 
@@ -85,5 +85,8 @@ provider profiles — is
 
 ## Status
 
-`0.5.0` is the released version; [`docs/project/status.md`](docs/project/status.md)
+`0.8.1` is the released version and `0.9.0` is the stable step for M27
+(Everyone — the Hermes harness, Files, the My agents home, save points and the
+data-analysis offering); its live gate rows and tag are owed by the deployment
+owner. [`docs/project/status.md`](docs/project/status.md)
 records what is merged, deployed and pending.

@@ -14,6 +14,11 @@ export interface ChatMessageItem {
   kind: 'message';
   key: string;
   role: 'user' | 'agent';
+  /** `thinking` is the harness reasoning stream, rendered as a collapsed row;
+   *  absent means ordinary conversation text. */
+  variant?: 'text' | 'thinking';
+  /** The event time of the run's first chunk. */
+  at?: string;
   authorSub?: string;
   authorName?: string;
   text: string;
@@ -91,11 +96,13 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
     switch (event.type) {
       case 'message': {
         const payload = event.payload;
+        const variant = payload.kind === 'thinking' ? 'thinking' : 'text';
         const authorSub = payload.author?.sub;
         const previous = items[items.length - 1];
         const sameMessage =
           previous?.kind === 'message' &&
           previous.role === payload.role &&
+          (previous.variant === undefined ? 'text' : previous.variant) === variant &&
           previous.authorSub === authorSub &&
           !previous.final &&
           (tailMessageId === undefined ||
@@ -119,6 +126,8 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
             // collide two React keys.
             key: `message:${event.seq}`,
             role: payload.role,
+            variant,
+            at: event.at,
             text: payload.text,
             final: payload.final,
           };
@@ -130,7 +139,7 @@ export function foldSessionEvents(events: readonly SessionEvent[]): ChatView {
           }
           items.push(item);
         }
-        if (payload.role === 'user' && payload.final) {
+        if (variant === 'text' && payload.role === 'user' && payload.final) {
           turnRunning = true;
         }
         break;

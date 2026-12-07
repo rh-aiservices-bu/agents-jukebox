@@ -29,6 +29,47 @@ describe('foldSessionEvents', () => {
     expect(item.final).toBe(true);
   });
 
+  it('folds thinking chunks into their own item and never into agent text', () => {
+    const view = foldSessionEvents([
+      messageEvent({
+        seq: 1,
+        role: 'agent',
+        text: 'weighing ',
+        final: false,
+        kind: 'thinking',
+        messageId: 'm1',
+      }),
+      messageEvent({
+        seq: 2,
+        role: 'agent',
+        text: 'options',
+        final: true,
+        kind: 'thinking',
+        messageId: 'm1',
+      }),
+      messageEvent({
+        seq: 3,
+        role: 'agent',
+        text: 'Answer',
+        final: true,
+        messageId: 'm1',
+      }),
+    ]);
+    expect(view.items).toHaveLength(2);
+    expect(view.items[0]).toMatchObject({
+      kind: 'message',
+      variant: 'thinking',
+      text: 'weighing options',
+      final: true,
+      at: '2026-12-05T00:00:00.000Z',
+    });
+    expect(view.items[1]).toMatchObject({
+      kind: 'message',
+      variant: 'text',
+      text: 'Answer',
+    });
+  });
+
   it('a tool event between chunks splits the agent text around the tool item', () => {
     const view = foldSessionEvents([
       messageEvent({ seq: 1, role: 'agent', text: 'Before', final: false }),

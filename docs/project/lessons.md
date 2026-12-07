@@ -469,13 +469,14 @@ can choose:
   `~/.local/bin/claude` symlink) and omp natives extract to
   `/usr/local/lib/omp/natives` (`PI_NATIVES_DIR`), both readable by any
   uid. The ccbox images were the recipe until #398; the four coding
-  harnesses are now built in this repository and ocbox still comes from
-  the owner's image until #357.
+  harnesses and ocbox are now built in this repository (#357), and Hermes
+  followed as the sixth (#378).
 - Per-harness firewall allowlists exist in ccbox
   (`firewall-domains-<harness>.txt`); they are the natural egress
   baseline per harness.
-- All five harnesses read a repo-root `AGENTS.md` natively (Claude Code
-  since v2.1.277, Qwen, OpenCode, Codex, omp).
+- All five coding harnesses read a repo-root `AGENTS.md` natively (Claude
+  Code since v2.1.277, Qwen, OpenCode, Codex, omp); Hermes (hmbox, #378)
+  was not probed for it, so do not claim it either way.
 - Each image now ships `/etc/codebox/sandbox-state-dirs`, a manifest of
   its exact per-harness state paths under `/sandbox`, pre-created at
   0777 and matching `HARNESS_STATE_DIRS` exactly (#68) — see the S2
@@ -700,6 +701,45 @@ can choose:
   Its pin is
   `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
   (`DEFAULT_HARNESS_CATALOG.ompbox`).
+
+### hmbox — Hermes Agent (0.19.0, #378, 2026-12-07)
+
+- `hermes-agent[acp]==0.19.0` installs wheel-only in a Python 3.12
+  `--copies` venv at `/usr/local/lib/hermes`; `hermes --version` contains
+  `0.19.0` and `hermes acp --check` is an **import check only**, not a
+  wiring gate — the live row must exercise `session/new` + `session/prompt`.
+- `HERMES_HOME=/sandbox/home/.hermes` (inside the agent volume);
+  `$HERMES_HOME/config.yaml` is authoritative on the ACP path (spike S24):
+  `OPENAI_BASE_URL` env alone is ignored and `OPENAI_MODEL` is never read.
+  The image's `hmbox-init` writes a references-only template
+  (`${OPENAI_BASE_URL}`, `${OPENAI_MODEL}`, `${OPENAI_API_KEY}`)
+  idempotently, so no credential value is ever on disk.
+- The ACP entry point starts no messaging gateway and no cron scheduler
+  (`acp_adapter/entry.py` imports only the ACP adapter; S24's process
+  probe saw no listener and no long-lived child).
+- Approval options are mapped by **id**, not kind: Hermes's
+  `allow_session` carries kind `allow_always`, and its `allow_always` is a
+  permanent grant the console never offers or selects.
+- `session/load` returns `{}` for an unknown id instead of an error; the
+  host's `isLoadResultValid` hook turns that into a fresh session with
+  `continuesFrom`, never a false `resumed`.
+- The image digest is the harness-images run's `Pinned ref`, pinned in
+  `DEFAULT_HARNESS_CATALOG.hmbox.image`; the session host is the shared
+  `images/ocbox/session-host.pin` rebuilt from the branch that adds the
+  Hermes adapter.
+- Pinned in the M27 tree (2026-12-07, verified in `config.ts`,
+  `software.lock.yaml` and the pin): hmbox
+  `0.19.0-32@sha256:301dfb77f5b615d51b1a440712bd841187ecb2d05b734e40e3de7b945ecfb55a`
+  (harness-images run 47862366111) on base
+  `base:stream10-32@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832`;
+  the shared session host
+  `session-host:0.1.0-26@sha256:e39e1f6f0677bb74330e157c05bcbc9c1407f4adce048c59dae81c2fbbcb09a5`
+  and ocbox rebuilt from it
+  `1.19.3-31@sha256:1161b54811c0c89befbb5d1174a5787c68e9b13f9b3f96b8a156f4bf88d6628d`.
+  The example offering pins the same hmbox digest and both skills to commit
+  `9105fd927e0ef868981cb0b444a13555c9461c31` (the commit that introduced
+  `examples/offerings/data-analysis/skills/`, reachable on the integration
+  branch).
 
 ### cxbox and the MaaS proxy profile (#398, 2026-12-04)
 

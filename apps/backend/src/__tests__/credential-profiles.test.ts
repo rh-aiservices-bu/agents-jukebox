@@ -22,7 +22,7 @@ import {
   ProviderProfileCategory,
 } from '../gateway/client.js';
 
-const HARNESS_NAMES: readonly Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'];
+const HARNESS_NAMES: readonly Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox', 'hmbox'];
 
 function input(overrides: Partial<CredentialProfileInput> = {}): CredentialProfileInput {
   return {

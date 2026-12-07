@@ -44,6 +44,7 @@ import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore, type MemoryQuotasStore } from './helpers/quotas.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 import { createFailingTicketStore } from './helpers/ticket-store.js';
+import { createFakeUserDirectory, type FakeUserDirectory } from './helpers/users.js';
 
 const ADMIN: SessionClaims = TEST_ADMIN;
 
@@ -113,7 +114,16 @@ async function setup(opts?: { logStream?: Writable }): Promise<Ctx> {
   const harnessStore = createMemoryHarnessStore();
   const app = await createApp({
     auth: await testAuthDeps(),
-    agents: { store, volumes, limits: NO_AGENT_LIMIT, runtime, harnessStore },
+    agents: {
+      store,
+      volumes,
+      limits: NO_AGENT_LIMIT,
+      runtime,
+      harnessStore,
+      // #135 — wired with an empty seed: every existing fixture's owner has
+      // no users row, so no name field appears and the wire stays identical.
+      users: createFakeUserDirectory(),
+    },
     logger: opts?.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
   });
   return { store, app, harnessStore, agentA, agentB, volumes, runtime };
@@ -10229,14 +10239,14 @@ describe('#113 appPath is server-owned', () => {
     expect(res.json().appPath).toBe(`/apps/${ctx.agentA.id}/`);
   });
 
-  it('the list route leaves appPath absent (deliberate: detail only)', async () => {
+  it('the list route carries appPath only for a web-primary agent (#380)', async () => {
     await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
     const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
     expect(res.statusCode).toBe(200);
     const body = res.json() as { agents: Array<Record<string, unknown>> };
     const agent = body.agents.find((entry) => entry.id === ctx.agentA.id);
     expect(agent).toBeDefined();
-    expect(agent).not.toHaveProperty('appPath');
+    expect(agent).toMatchObject({ primaryInterface: 'web', appPath: `/apps/${ctx.agentA.id}/` });
   });
 
   it.each([
@@ -10260,6 +10270,130 @@ describe('#113 appPath is server-owned', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).not.toHaveProperty('appPath');
+  });
+});
+
+// #380 — the Agents home card's `Open` target, computed by the list route
+// from the recorded offering primary or the harness catalog declaration; an
+// unknown/read failure omits the field and keeps the 200.
+describe('#380 list primaryInterface', () => {
+  async function listAgents(): Promise<Array<Record<string, unknown>>> {
+    const res = await withSession(ctx.app, OWNER)({ method: 'GET', url: '/api/agents' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { agents: Array<Record<string, unknown>> };
+    return body.agents;
+  }
+
+  async function createOfferingAgent(primary: 'chat' | 'terminal' | 'web', webValid = true) {
+    const offering: AgentOfferingRelease = {
+      id: 'example-offering',
+      version: '1.0.0',
+      source: { source: 'unverified', sha256: 'a'.repeat(64) },
+      image: `quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:1.0.0-9@sha256:${'b'.repeat(64)}`,
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      skillRevisions: [],
+      runtime: {
+        cpu: '1',
+        memory: '2Gi',
+        volumeSize: '5Gi',
+        interface: {
+          primary,
+          supported: [primary],
+          ...(primary === 'web' && webValid
+            ? { web: { serviceName: 'app', port: 8080 } as const }
+            : {}),
+        },
+      },
+      policyBaseline: {
+        version: 1,
+        filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+        landlock: { compatibility: 'hard_requirement' },
+        networkPolicies: {},
+      },
+    };
+    return ctx.store.createAgent({
+      id: randomUUID(),
+      name: `offering-${randomUUID()}`,
+      description: 'recorded role',
+      ownerSub: OWNER.sub,
+      harness: 'ccbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering,
+    });
+  }
+
+  it('a chat-declared harness row yields primaryInterface chat', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['chat', 'terminal'],
+      sessionCommand: ['omp'],
+    });
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
+      primaryInterface: 'chat',
+    });
+  });
+
+  it('a web-declared harness row yields web and the proxy path', async () => {
+    await ctx.harnessStore.updateHarness('ccbox', { exposedPort: 3000, serviceName: 'web' });
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
+      primaryInterface: 'web',
+      appPath: `/apps/${ctx.agentA.id}/`,
+    });
+  });
+
+  it('a manual agent with no declaration yields terminal', async () => {
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === ctx.agentA.id)).toMatchObject({
+      primaryInterface: 'terminal',
+    });
+    expect(rows.find((row) => row.id === ctx.agentA.id)).not.toHaveProperty('appPath');
+  });
+
+  it("an offering agent's recorded primary is projected when the harness row agrees", async () => {
+    await ctx.harnessStore.updateHarness('ccbox', {
+      interfaces: ['chat', 'terminal'],
+      sessionCommand: ['omp'],
+    });
+    const chatAgent = await createOfferingAgent('chat');
+    const terminalAgent = await createOfferingAgent('terminal');
+    const webAgent = await createOfferingAgent('web');
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === chatAgent.id)).toMatchObject({ primaryInterface: 'chat' });
+    expect(rows.find((row) => row.id === terminalAgent.id)).toMatchObject({
+      primaryInterface: 'terminal',
+    });
+    expect(rows.find((row) => row.id === webAgent.id)).toMatchObject({
+      primaryInterface: 'web',
+      appPath: `/apps/${webAgent.id}/`,
+    });
+  });
+
+  it('a recorded chat primary whose harness row does not declare chat degrades to terminal', async () => {
+    const chatAgent = await createOfferingAgent('chat');
+    const rows = await listAgents();
+    expect(rows.find((row) => row.id === chatAgent.id)).toMatchObject({
+      primaryInterface: 'terminal',
+    });
+  });
+
+  it('a recorded web primary whose pair does not validate degrades to terminal and omits appPath', async () => {
+    const webAgent = await createOfferingAgent('web', false);
+    const rows = await listAgents();
+    const listed = rows.find((row) => row.id === webAgent.id);
+    expect(listed).toMatchObject({ primaryInterface: 'terminal' });
+    expect(listed).not.toHaveProperty('appPath');
+  });
+
+  it('a failed harness read omits primaryInterface/appPath and keeps the 200', async () => {
+    vi.spyOn(ctx.harnessStore, 'getHarness').mockRejectedValueOnce(new Error('db down'));
+    const rows = await listAgents();
+    const listed = rows.find((row) => row.id === ctx.agentA.id);
+    expect(listed).toBeDefined();
+    expect(listed).not.toHaveProperty('primaryInterface');
+    expect(listed).not.toHaveProperty('appPath');
   });
 });
 
@@ -10820,5 +10954,466 @@ describe('manual start setup gate (#369)', () => {
     expect(res.statusCode).toBe(404);
     expectErrorBody(res.json(), 'agent_not_found');
     await app.close();
+  });
+});
+
+// #135 — the owner/admin exact username lookup (never a directory) and the
+// display-name decoration of principals the caller can already read.
+describe('username lookup + display names (#135)', () => {
+  const ALICE = { sub: 'alice-sub', username: 'alice' };
+  const BOB = { sub: 'bob-sub', username: 'bob' };
+
+  interface LookupCtx {
+    app: FastifyInstance;
+    store: MemoryAgentStore;
+    users: FakeUserDirectory;
+    agentA: Agent;
+    agentB: Agent;
+  }
+
+  async function setupLookup(
+    opts: {
+      seed?: readonly { sub: string; username: string }[];
+      withUsers?: boolean;
+      logStream?: Writable;
+    } = {},
+  ): Promise<LookupCtx> {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const users = createFakeUserDirectory(opts.seed);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime: createFakeAgentRuntime(),
+        ...(opts.withUsers === false ? {} : { users }),
+      },
+      logger: opts.logStream ? buildLoggerOptions('info', opts.logStream) : undefined,
+    });
+    return { app, store, users, agentA, agentB };
+  }
+
+  function lookupUrl(id: string, username?: string): string {
+    return username === undefined
+      ? `/api/agents/${id}/user-lookup`
+      : `/api/agents/${id}/user-lookup?username=${encodeURIComponent(username)}`;
+  }
+
+  function captureLog(): { records: Record<string, unknown>[]; stream: Writable } {
+    const records: Record<string, unknown>[] = [];
+    let partial = '';
+    const stream = new Writable({
+      write(chunk, _enc, cb) {
+        const lines = `${partial}${chunk.toString('utf8')}`.split('\n');
+        partial = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim().length > 0) records.push(JSON.parse(line) as Record<string, unknown>);
+        }
+        cb();
+      },
+    });
+    return { records, stream };
+  }
+
+  it('R1 owner exact match: 200 {sub, username}, no-store, the trimmed value is the query', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ sub: ALICE.sub, username: 'alice' });
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(c.users.byUsernameCalls).toEqual(['alice']);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R2 the query value is trimmed before the exact match', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${c.agentA.id}/user-lookup?username=%20alice%20`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(c.users.byUsernameCalls).toEqual(['alice']);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R3 prefix, wildcard and empty are non-matches: literal 404, no wrapping', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      for (const value of ['al', '%', 'alice*']) {
+        const res = await withSession(
+          c.app,
+          OWNER,
+        )({ method: 'GET', url: lookupUrl(c.agentA.id, value) });
+        expect(res.statusCode).toBe(404);
+        expectErrorBody(res.json(), 'user_not_found');
+      }
+      // The fake received each literal value: no wildcard/prefix rewriting.
+      expect(c.users.byUsernameCalls).toEqual(['al', '%', 'alice*']);
+      const empty = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, '') });
+      expect(empty.statusCode).toBe(404);
+      expectErrorBody(empty.json(), 'user_not_found');
+      expect(c.users.byUsernameCalls).toEqual(['al', '%', 'alice*']);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R4 zero and two matches answer a byte-identical 404', async () => {
+    const c = await setupLookup({
+      seed: [ALICE, { sub: 'alice-sub-2', username: 'alice' }],
+    });
+    try {
+      const none = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'nobody') });
+      const ambiguous = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(none.statusCode).toBe(404);
+      expect(ambiguous.statusCode).toBe(404);
+      expect(ambiguous.body).toBe(none.body);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R5 matrix: owner/admin 200, shared 403, stranger 404, anonymous 401', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      for (const principal of [OWNER, ADMIN]) {
+        const res = await withSession(
+          c.app,
+          principal,
+        )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+        expect(res.statusCode).toBe(200);
+      }
+      for (const principal of [SHARED_USER, GROUP_MEMBER]) {
+        const res = await withSession(
+          c.app,
+          principal,
+        )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+        expect(res.statusCode).toBe(403);
+        expectErrorBody(res.json(), 'agent_owner_required');
+      }
+      const stranger = await withSession(
+        c.app,
+        STRANGER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(stranger.statusCode).toBe(404);
+      expectErrorBody(stranger.json(), 'agent_not_found');
+      const anon = await c.app.inject({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(anon.statusCode).toBe(401);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R6 a stranger sees one identical 404 for existing, missing and malformed targets', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      const existing = await withSession(
+        c.app,
+        STRANGER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      const missing = await withSession(
+        c.app,
+        STRANGER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'nobody') });
+      const missingAgent = await withSession(
+        c.app,
+        STRANGER,
+      )({
+        method: 'GET',
+        url: lookupUrl('00000000-0000-4000-8000-000000000000', 'alice'),
+      });
+      expect(existing.statusCode).toBe(404);
+      expect(missing.statusCode).toBe(404);
+      expect(missingAgent.statusCode).toBe(404);
+      expect(missing.body).toBe(existing.body);
+      expect(missingAgent.body).toBe(existing.body);
+      expect(c.users.byUsernameCalls).toEqual([]);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R7 no users directory wired answers 503, never a misleading 404', async () => {
+    const c = await setupLookup({ withUsers: false });
+    try {
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(res.statusCode).toBe(503);
+      expectErrorBody(res.json(), 'user_lookup_unavailable');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R8 the 11th lookup in the window answers 429 rate_limited', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      for (let i = 0; i < 10; i++) {
+        const res = await withSession(
+          c.app,
+          OWNER,
+        )({ method: 'GET', url: lookupUrl(c.agentA.id, 'nobody') });
+        expect(res.statusCode).toBe(404);
+      }
+      const over = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(over.statusCode).toBe(429);
+      expectErrorBody(over.json(), 'rate_limited');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R9 malformed queries are 400 for an owner, but auth answers first for a stranger', async () => {
+    const c = await setupLookup({ seed: [ALICE] });
+    try {
+      const missing = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id) });
+      expect(missing.statusCode).toBe(400);
+      expectErrorBody(missing.json(), 'invalid_username');
+      const repeated = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: `${lookupUrl(c.agentA.id)}?username=a&username=b` });
+      expect(repeated.statusCode).toBe(400);
+      expectErrorBody(repeated.json(), 'invalid_username');
+      const tooLong = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'a'.repeat(256)) });
+      expect(tooLong.statusCode).toBe(400);
+      expectErrorBody(tooLong.json(), 'invalid_username');
+      const control = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: `${lookupUrl(c.agentA.id)}?username=a%01b` });
+      expect(control.statusCode).toBe(400);
+      expectErrorBody(control.json(), 'invalid_username');
+      expect(c.users.byUsernameCalls).toEqual([]);
+
+      const strangerMalformed = await withSession(
+        c.app,
+        STRANGER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id) });
+      expect(strangerMalformed.statusCode).toBe(404);
+      expectErrorBody(strangerMalformed.json(), 'agent_not_found');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('R10 the lookup writes no audit line', async () => {
+    const { records, stream } = captureLog();
+    const c = await setupLookup({ seed: [ALICE], logStream: stream });
+    try {
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: lookupUrl(c.agentA.id, 'alice') });
+      expect(res.statusCode).toBe(200);
+      expect(records.filter((r) => r.audit === true)).toEqual([]);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N1 the list resolves every owner sub in ONE batch and names known owners', async () => {
+    const c = await setupLookup({
+      seed: [
+        { sub: OWNER.sub, username: 'owner' },
+        { sub: STRANGER.sub, username: 'stranger' },
+      ],
+    });
+    try {
+      const res = await withSession(c.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      expect(c.users.namesCalls).toHaveLength(1);
+      expect(c.users.namesCalls[0]).toEqual([OWNER.sub, STRANGER.sub]);
+      const body = res.json().agents;
+      const a = body.find((x: { id: string }) => x.id === c.agentA.id);
+      const b = body.find((x: { id: string }) => x.id === c.agentB.id);
+      expect(a.ownerName).toBe('owner');
+      expect(b.ownerName).toBe('stranger');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N1b an owner with no users row carries no ownerName (the UI falls back to the sub)', async () => {
+    const c = await setupLookup({ seed: [{ sub: OWNER.sub, username: 'owner' }] });
+    try {
+      const res = await withSession(c.app, OWNER)({ method: 'GET', url: '/api/agents' });
+      const a = res.json().agents.find((x: { id: string }) => x.id === c.agentA.id);
+      expect(a.ownerName).toBe('owner');
+      // agentB belongs to STRANGER (no row) and is invisible to OWNER; the
+      // admin view is the one that would carry it.
+      const admin = await withSession(c.app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      const b = admin.json().agents.find((x: { id: string }) => x.id === c.agentB.id);
+      expect(b).not.toHaveProperty('ownerName');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N2 a failed names read degrades to name-less projections and keeps the 200', async () => {
+    const { records, stream } = captureLog();
+    const c = await setupLookup({
+      seed: [{ sub: OWNER.sub, username: 'owner' }],
+      logStream: stream,
+    });
+    c.users.failNames.value = true;
+    try {
+      const res = await withSession(c.app, OWNER)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      for (const a of res.json().agents) {
+        expect(a).not.toHaveProperty('ownerName');
+      }
+      expect(
+        records.filter((r) => r.msg === 'display names: users read failed; omitting names'),
+      ).toHaveLength(1);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N3 the detail names the owner and user shares only: one batch, no group, no grantedBy', async () => {
+    const c = await setupLookup({
+      seed: [
+        { sub: OWNER.sub, username: 'owner' },
+        { sub: SHARED_USER.sub, username: 'shared' },
+      ],
+    });
+    try {
+      await c.store.replaceShares(
+        c.agentA.id,
+        [
+          { principalType: 'user', principal: SHARED_USER.sub },
+          { principalType: 'user', principal: 'no-row-sub' },
+          { principalType: 'group', principal: '/team-a' },
+        ],
+        OWNER.sub,
+        OWNER.sub,
+      );
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({ method: 'GET', url: `/api/agents/${c.agentA.id}` });
+      expect(res.statusCode).toBe(200);
+      // The store's own ordering is irrelevant: the set must be exactly the
+      // owner plus the user principals (no group, no grantedBy).
+      expect([...(c.users.namesCalls[0] ?? [])].sort()).toEqual(
+        [OWNER.sub, SHARED_USER.sub, 'no-row-sub'].sort(),
+      );
+      const body = res.json();
+      expect(body.ownerName).toBe('owner');
+      const named = body.shares.find((s: { principal: string }) => s.principal === SHARED_USER.sub);
+      const noRow = body.shares.find((s: { principal: string }) => s.principal === 'no-row-sub');
+      const group = body.shares.find((s: { principal: string }) => s.principal === '/team-a');
+      expect(named.principalName).toBe('shared');
+      expect(noRow).not.toHaveProperty('principalName');
+      expect(group).not.toHaveProperty('principalName');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N4 a stranger never reaches the name read', async () => {
+    const c = await setupLookup({ seed: [{ sub: OWNER.sub, username: 'owner' }] });
+    try {
+      const res = await withSession(
+        c.app,
+        STRANGER,
+      )({ method: 'GET', url: `/api/agents/${c.agentA.id}` });
+      expect(res.statusCode).toBe(404);
+      expectErrorBody(res.json(), 'agent_not_found');
+      expect(c.users.namesCalls).toEqual([]);
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N5 the shares PUT decorates user principals and never a group', async () => {
+    const c = await setupLookup({ seed: [BOB] });
+    try {
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: `/api/agents/${c.agentA.id}/shares`,
+        payload: {
+          shares: [
+            { principalType: 'user', principal: BOB.sub },
+            { principalType: 'group', principal: '/team-b' },
+          ],
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      const shares = res.json().shares;
+      expect(shares.find((s: { principal: string }) => s.principal === BOB.sub).principalName).toBe(
+        'bob',
+      );
+      expect(
+        shares.find((s: { principal: string }) => s.principal === '/team-b'),
+      ).not.toHaveProperty('principalName');
+    } finally {
+      await c.app.close();
+    }
+  });
+
+  it('N6 the PATCH answer carries the same decoration as the detail', async () => {
+    const c = await setupLookup({
+      seed: [
+        { sub: OWNER.sub, username: 'owner' },
+        { sub: SHARED_USER.sub, username: 'shared' },
+      ],
+    });
+    try {
+      const res = await withSession(
+        c.app,
+        OWNER,
+      )({
+        method: 'PATCH',
+        url: `/api/agents/${c.agentA.id}`,
+        payload: { name: 'agent-a2' },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().ownerName).toBe('owner');
+      expect(
+        res.json().shares.find((s: { principal: string }) => s.principal === SHARED_USER.sub)
+          .principalName,
+      ).toBe('shared');
+    } finally {
+      await c.app.close();
+    }
   });
 });

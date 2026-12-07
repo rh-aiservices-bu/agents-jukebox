@@ -32,12 +32,12 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
-Harness images: the five catalog rows start from `DEFAULT_HARNESS_CATALOG`
-(`apps/backend/src/config.ts`). All five harnesses are built and
+Harness images: the six catalog rows start from `DEFAULT_HARNESS_CATALOG`
+(`apps/backend/src/config.ts`). All six harnesses are built and
 published by `.github/workflows/harness-images.yml` from `images/<key>/`
 to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
-contract check passes; ocbox additionally carries the session host from #352's
-digest-pinned image. The console consumes them through the full
+contract check passes; ocbox and hmbox additionally carry the session host
+from #352's digest-pinned image. The console consumes them through the full
 `tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
 seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
 through `PUT /api/admin/harnesses/:key`. See
@@ -406,7 +406,7 @@ Requirements and consequences:
   or converged with
   `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
   providers `m8-ccbox-claude-maas` and `m8-cxbox-codex-maas`
-  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
+  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-six-inference-profiles))
   remain the operator-created routes; neither path is live-verified yet
   (#295).
 - Read the route host back with
@@ -707,6 +707,30 @@ cutoff is re-checked inside that transaction (a message accepted after the
 candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
+
+### `sessions.filesMaxBytes`, `sessions.filesMaxPerRequest`, `sessions.filesRatePerMinute` (#379)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.filesMaxBytes` | `SESSION_FILES_MAX_BYTES` | `104857600` | Per-file upload/download cap (100 MiB). An upload whose declared `Content-Length` exceeds it answers `413 file_too_large` before the body is read, and a stream crossing it is aborted the same way; a download above it answers `413`. Integer `1..536870912` (the shared `SESSION_FILE_MAX_BYTES_CEILING` the host refuses above — never clamped); the backend fails loud at boot (`positiveIntEnv` + the ceiling) and `values.schema.json` rejects the range before render. Nil-safe: a release predating the key renders nothing and the compiled default applies. |
+| `sessions.filesMaxPerRequest` | `SESSION_FILES_MAX_PER_REQUEST` | `20` | The declared `count` cap of one upload request (`413 too_many_files`); the panel refuses a larger selection before sending. Integer `1..100`; the backend loader fails loud outside it and the schema rejects it. Nil-safe like every session key. |
+| `sessions.filesRatePerMinute` | `SESSION_FILES_RATE_PER_MINUTE` | `60` | Per-user `POST /api/agents/:id/files` rate in a 60 s bucket (`429 rate_limited`); the per-request `count` cap plus this rate bound the cross-request volume of the one-file-per-request raw-body form. Integer `1..600`; the backend loader fails loud outside it and the schema rejects it. Nil-safe. |
+
+The download route is an unlimited GET like every other read (it streams from
+the channel, holds no console memory for the body, and the per-transfer
+window is the flow control), and the panel reads the effective limits back
+from `GET /files/list` rather than hardcoding them.
+
+The archive export/import routes (#381) reuse the same `sessions.filesMaxBytes`
+cap in both directions (the `Content-Length` of an import is checked before
+the body is read; an export above the cap is refused before the first chunk).
+The entry count (10,000) and archive directory depth (8) are code constants
+(`SESSION_ARCHIVE_MAX_ENTRIES`, `SESSION_ARCHIVE_DIR_MAX_DEPTH`) — no chart
+key. Save points require `git` in the image: the hmbox Containerfile installs
+it, and the memory directory is a plain directory on the existing agent
+volume (no new storage class or snapshot resource). The directory is the
+catalog row's `memoryDir` (`038-harness-memory-dir.sql`; `.hermes` on hmbox,
+`null` elsewhere), seeded from the compiled default.
 
 ### Offerings (#365, M25)
 
@@ -1544,7 +1568,7 @@ end, as a reminder.
 
 ### 11. Provider profiles — `profiles`
 
-Converges the six platform provider profiles
+Converges the seven platform provider profiles
 (`infra/openshell/profiles/*.yaml`, MaaS host substituted from
 `MAAS_HOST`) against the gateway, through the console pod's own ops CLI
 — the recipe never talks to the gateway's SDK directly, since only the
@@ -1833,7 +1857,7 @@ that enforces the OpenShell sandbox policies.
 
 ## Re-seeding profiles after an image bump
 
-The six platform provider profiles are baked at install time and do not
+The seven platform provider profiles are baked at install time and do not
 pick up a later profile YAML edit on their own. Re-converge an
 already-deployed console to the repo's current desired state with the
 backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
@@ -2080,6 +2104,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.delegatedAudience` | `AUTH_DELEGATED_AUDIENCE` (#364): the ONE audience a delegated bearer token must carry, e.g. `agents-jukebox-api`. Empty = the bearer path is off. Must be set together with `delegatedClients`: the chart fails the render on a lone key and the backend refuses to start |
 | `console.auth.delegatedClients` | `AUTH_DELEGATED_CLIENTS` (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf, e.g. `record-store-artie`. Empty = off; each approved client is a deliberate configuration change (`keycloak-configuration.md` § Delegated API clients) |
 | `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
+| `console.recordStoreUrl` | `RECORD_STORE_URL` (#380): the public Record Store address the Agents page links `New agent` to. Empty = off (manual creation only). Absolute `https` (`http` only on loopback), no credentials/query/fragment; the backend validates it and refuses to start on an invalid value (`values.schema.json` still accepts the string — the backend is the validator). Served publicly by `GET /api/auth/info`; never a secret |
 
 **Public vs confidential client.** Public is the default: no Secret,
 Keycloak *Client authentication* off, the backend sends `client_id` in
@@ -2330,7 +2355,7 @@ its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
 `/api/auth/login` 302 to the realm, profiles
-6/6). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
+7/7). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
 that `agents-jukebox-console-web` is confidential (`publicClient=false`),
 that Secret `agents-jukebox-console-client` has its `client-secret` key and
 holds the web client's **current** Keycloak secret — compared byte-for-byte

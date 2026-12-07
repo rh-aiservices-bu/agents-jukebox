@@ -1,0 +1,10 @@
+# config.template.yaml — Hermes expands ${VAR} from the sandbox environment
+# at load time. This file contains references only; no credential value is
+# ever written here by the image, the wrapper or the console (invariant 3).
+# config.yaml is authoritative on the ACP path (spike S24): OPENAI_BASE_URL
+# alone is ignored and OPENAI_MODEL is never read without this file.
+model:
+  provider: custom
+  base_url: ${OPENAI_BASE_URL}
+  default: ${OPENAI_MODEL}
+  api_key: ${OPENAI_API_KEY}

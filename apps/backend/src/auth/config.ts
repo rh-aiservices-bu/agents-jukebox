@@ -16,6 +16,9 @@ export interface AuthConfig {
   // lone setting is a startup error. Set together = the bearer path is on.
   delegatedAudience?: string; // AUTH_DELEGATED_AUDIENCE — the ONE token audience
   delegatedClients?: readonly string[]; // AUTH_DELEGATED_CLIENTS — azp allow-list
+  // #380 — the public Record Store address the SPA links "New agent" to.
+  // Non-secret operator configuration; absent = no link.
+  recordStoreUrl?: string;
 }
 
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
@@ -74,6 +77,33 @@ function parsePublicUrl(raw: string): {
     publicOrigin: url.origin,
     secureCookies: url.protocol === 'https:',
   };
+}
+
+/** #380 — the Record Store address is a public navigation target, never a
+ *  secret (invariant 3). Absolute https (http only on loopback), no
+ *  credentials, query or fragment; a subpath is allowed. Errors name only
+ *  the variable and the rule — never the value. */
+function parseRecordStoreUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('RECORD_STORE_URL is not a valid URL');
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error('RECORD_STORE_URL must not carry credentials');
+  }
+  if (url.search !== '' || url.hash !== '') {
+    throw new Error('RECORD_STORE_URL must not carry a query or fragment');
+  }
+  if (url.protocol === 'https:') {
+    // ok
+  } else if (url.protocol === 'http:' && LOOPBACK_HOSTNAMES.has(url.hostname)) {
+    // ok — local dev / tests only
+  } else {
+    throw new Error('RECORD_STORE_URL must use https:, or http: on a loopback host');
+  }
+  return url.toString().replace(/\/+$/, '');
 }
 
 /** #364 — the delegated bearer pair. Both set (the bearer path is on) or
@@ -136,6 +166,7 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
     requiredEnv(env, 'AUTH_PUBLIC_URL'),
   );
   const delegated = parseDelegatedConfig(env);
+  const recordStoreRaw = (env.RECORD_STORE_URL ?? '').trim();
 
   const config: AuthConfig = {
     issuer,
@@ -153,6 +184,9 @@ export function loadAuthConfig(env: Record<string, string | undefined>): AuthCon
   if (delegated !== undefined) {
     config.delegatedAudience = delegated.audience;
     config.delegatedClients = delegated.clients;
+  }
+  if (recordStoreRaw.length > 0) {
+    config.recordStoreUrl = parseRecordStoreUrl(recordStoreRaw);
   }
   return config;
 }

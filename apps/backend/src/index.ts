@@ -46,6 +46,7 @@ import { deriveCredentialHosts } from './credentials/store.js';
 import {
   bindAgentRuntimeStore,
   bindIdleStore,
+  bindUserDirectory,
   clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
@@ -100,6 +101,9 @@ import {
   createPermissionSweeper,
   createRetentionSweeper,
   createSessionBus,
+  SESSION_FILES_MAX_BYTES_DEFAULT,
+  SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
 } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
@@ -155,7 +159,7 @@ async function run(): Promise<void> {
   // legitimately exceed the workload knob. The workload pool below keeps
   // the 10 s bound for runtime queries.
   await runMigrations(createMigrationPool(dbConfig));
-  // #90 — the harness catalog's boot seed: the five rows from the compiled
+  // #90 — the harness catalog's boot seed: the six rows from the compiled
   // defaults, ON CONFLICT DO NOTHING (never clobbers an admin edit, safe
   // under concurrent replicas). The rows exist before the API serves.
   await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {
@@ -170,6 +174,8 @@ async function run(): Promise<void> {
   });
   const gateway = await createGatewayClient(config);
   const agentStore = bindAgentStore(db);
+  // #135 — the users table: exact username lookup + batched display names.
+  const userDirectory = bindUserDirectory(db);
   // #90 — bound once, shared by the admin routes, the create-path guard and
   // the runtime's harness read (the #87 credentialStore pattern).
   const harnessStore = bindHarnessStore(db);
@@ -387,6 +393,8 @@ async function run(): Promise<void> {
       // #90 — the create-path enabled guard and the credential relay's
       // profile-template read.
       harnessStore,
+      // #135 — the exact username lookup and the batched display names.
+      users: userDirectory,
       // #94 — the DB quotas: the create cap, the running cap and the quota
       // routes (app.ts registers them from this same field).
       quotas: quotasStore,
@@ -545,6 +553,14 @@ async function run(): Promise<void> {
       // #375 — the deploy-time wake wait projected into the message 202
       // (the client's waking-state bound). Not enforced server-side.
       wakeTimeoutS: config.sessionWakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT,
+      // #379 — the deployed file-transfer limits (per file, per request, per
+      // user per minute). The panel reads the effective values back from
+      // `GET /files/list`.
+      fileLimits: {
+        maxBytes: config.sessionFilesMaxBytes ?? SESSION_FILES_MAX_BYTES_DEFAULT,
+        maxPerRequest: config.sessionFilesMaxPerRequest ?? SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+        ratePerMinute: config.sessionFilesRatePerMinute ?? SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+      },
       frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
       streamLimits: {
         maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,

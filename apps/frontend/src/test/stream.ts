@@ -100,6 +100,7 @@ export interface MessageEventOptions {
   final: boolean;
   author?: SessionMessageEvent['payload']['author'];
   messageId?: string;
+  kind?: SessionMessageEvent['payload']['kind'];
 }
 
 export function messageEvent(options: MessageEventOptions): SessionMessageEvent {
@@ -112,6 +113,7 @@ export function messageEvent(options: MessageEventOptions): SessionMessageEvent 
       final: options.final,
       author: options.author,
       messageId: options.messageId,
+      kind: options.kind,
     },
   };
 }

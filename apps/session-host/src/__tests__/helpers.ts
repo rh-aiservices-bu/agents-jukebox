@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  Harness,
   SessionCommand,
   SessionCommandFrame,
   SessionEventDraft,
@@ -159,6 +160,8 @@ export interface TestHarness {
 }
 
 export interface StartHostOptions {
+  /** #378 — the harness key the composed env would carry. */
+  harness?: Harness;
   permissionTimeoutS?: number;
   permissionBackstopMs?: number;
   journalMaxBytes?: number;
@@ -166,6 +169,9 @@ export interface StartHostOptions {
   /** #376 — production builds the catalog adapter; tests inject one to reach
    *  the canResume=false fallback. */
   adapter?: HarnessAdapter;
+  /** #381 r3 — the home-relative memory directory (defaults to `.hermes` for
+   *  an hmbox host); tests pass it explicitly for an adapter-neutral host. */
+  memoryDir?: string;
 }
 
 export async function startHost(

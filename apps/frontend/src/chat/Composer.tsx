@@ -1,12 +1,13 @@
 /**
- * The chat composer (#359, M24): a multi-line textarea, Enter sends,
- * Shift+Enter inserts a newline, an IME-composing Enter never sends. Send is
- * disabled while the stream is not live, while a send is in flight, or when
- * the trimmed draft is empty; Cancel appears only while a turn runs. The
- * parent owns the draft and clears it only after a 202. Focus returns to the
- * textarea after every send attempt, success or failure.
+ * The chat composer (#359, M24; redesigned). A rounded surface panel with a
+ * textarea that grows from one to six rows, a hint line and the primary Send
+ * action. Enter sends, Shift+Enter inserts a newline, an IME-composing Enter
+ * never sends. Send is disabled while the stream is not live, while a send is
+ * in flight, or when the trimmed draft is empty; Cancel appears only while a
+ * turn runs. The parent owns the draft and clears it only after a 202. Focus
+ * returns to the textarea after every send attempt, success or failure.
  */
-import { Button, Flex, FlexItem, TextArea } from '@patternfly/react-core';
+import { Button, Flex, TextArea } from '@patternfly/react-core';
 import { type KeyboardEvent, type ReactElement, useEffect, useRef } from 'react';
 
 export interface ComposerProps {
@@ -20,6 +21,8 @@ export interface ComposerProps {
   turnRunning: boolean;
   cancelling: boolean;
 }
+
+const HINT_ID = 'aj-chat-composer-hint';
 
 export function Composer(props: ComposerProps): ReactElement {
   const { value, onChange, onSend, onCancel, disabled, sending, turnRunning, cancelling } = props;
@@ -55,43 +58,49 @@ export function Composer(props: ComposerProps): ReactElement {
   };
 
   return (
-    <Flex spaceItems={{ default: 'spaceItemsMd' }} alignItems={{ default: 'alignItemsFlexEnd' }}>
-      <FlexItem grow={{ default: 'grow' }}>
-        <TextArea
-          ref={textareaRef}
-          aria-label="Message the agent"
-          rows={3}
-          value={value}
-          onChange={(_event, next) => onChange(next)}
-          onKeyDown={handleKeyDown}
-          isDisabled={disabled || sending}
-        />
-      </FlexItem>
-      <FlexItem>
-        <Flex spaceItems={{ default: 'spaceItemsSm' }}>
-          <FlexItem>
-            <Button
-              variant="primary"
-              isDisabled={disabled || sending || value.trim() === ''}
-              onClick={submit}
-            >
-              Send
-            </Button>
-          </FlexItem>
+    <div className="aj-chat-composer">
+      <TextArea
+        ref={textareaRef}
+        aria-label="Message the agent"
+        aria-describedby={HINT_ID}
+        className="aj-chat-composer-input"
+        placeholder="Message the agent…"
+        rows={1}
+        autoResize
+        resizeOrientation="none"
+        value={value}
+        onChange={(_event, next) => onChange(next)}
+        onKeyDown={handleKeyDown}
+        isDisabled={disabled || sending}
+      />
+      <div className="aj-chat-composer-footer">
+        <span id={HINT_ID} className="aj-chat-composer-hint">
+          Enter to send · Shift+Enter for a new line
+        </span>
+        <Flex
+          className="aj-chat-composer-actions"
+          spaceItems={{ default: 'spaceItemsSm' }}
+          alignItems={{ default: 'alignItemsCenter' }}
+        >
+          <Button
+            variant="primary"
+            isDisabled={disabled || sending || value.trim() === ''}
+            onClick={submit}
+          >
+            Send
+          </Button>
           {turnRunning ? (
-            <FlexItem>
-              <Button
-                variant="secondary"
-                aria-label="Cancel the running turn"
-                isDisabled={cancelling}
-                onClick={onCancel}
-              >
-                Cancel
-              </Button>
-            </FlexItem>
+            <Button
+              variant="secondary"
+              aria-label="Cancel the running turn"
+              isDisabled={cancelling}
+              onClick={onCancel}
+            >
+              Cancel
+            </Button>
           ) : null}
         </Flex>
-      </FlexItem>
-    </Flex>
+      </div>
+    </div>
   );
 }

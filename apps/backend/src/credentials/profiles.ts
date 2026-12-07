@@ -15,7 +15,7 @@
 // `discovery.credentials: ['api_key']`.
 //
 // The `auth_style`/`header_name` per harness come from the same committed
-// profile files (all five currently `bearer` + `authorization`). The table
+// profile files (all harness profiles are currently `bearer` + `authorization`). The table
 // exists so a future harness that sends `x-api-key` is a one-line change,
 // and so a divergence from the YAML is a test failure
 // (`profiles-consistency.test.ts`).
@@ -61,6 +61,7 @@ export const AUTH_STYLE_BY_HARNESS: Record<Harness, { authStyle: string; headerN
   qcbox: { authStyle: 'bearer', headerName: 'authorization' },
   cxbox: { authStyle: 'bearer', headerName: 'authorization' },
   ompbox: { authStyle: 'bearer', headerName: 'authorization' },
+  hmbox: { authStyle: 'bearer', headerName: 'authorization' },
 };
 
 /** #176 — the ONE relay provider-name pattern: `credentialProviderName` is its

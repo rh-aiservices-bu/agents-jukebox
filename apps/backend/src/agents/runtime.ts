@@ -278,15 +278,25 @@ export interface AgentSessionComposition extends AgentSessionEnvironment {
   providerName: string;
 }
 
+/** #378 — Hermes's state directory, on the agent volume. The same path
+ *  `HARNESS_STATE_DIRS.hmbox` records (packages/shared/src/index.ts) and the
+ *  `$HOME/.hermes` the hmbox image wrappers (`hmbox-init`, `hmbox-session`)
+ *  derive; `composeAgentEnvironment` forces it for hmbox and the term shim
+ *  (`term/bootstrap.ts`) forces it per Terminal invocation. */
+const HERMES_HOME_PATH = `${AGENT_HOME_MOUNT_PATH}/.hermes`;
+
 /** Composed sandbox env, merged in a FIXED order (ADR-012 § Decision):
  *  admin shared env → agent env (wins key-for-key except reserved names)
  *  → derived inference env (wins over both; a collision still throws,
- *  inference-env.ts:149-155) → #354 session values (when given; the four
- *  non-secret keys only) → `HOME` forced last. `log` receives each
- *  dropped reserved key and the forced `HOME` — key names only, never
- *  values (invariant 3). The compose-time drop is defence in depth for
- *  agent_config rows that predate #85's PUT rejection; the API-level
- *  rejection (400 `reserved_env_name`) stays #85's (validation.ts:272). */
+ *  inference-env.ts:149-155) → #354/#378 session values (when given; the
+ *  five non-secret keys only, the harness key from the `harness` argument)
+ *  → `HOME` forced last → `HERMES_HOME` (#378: forced to the agent volume
+ *  for hmbox, dropped for every harness when a caller set it). `log`
+ *  receives each dropped reserved key and the forced/dropped home keys —
+ *  key names only, never values (invariant 3). The compose-time drop is
+ *  defence in depth for agent_config rows that predate #85's PUT rejection;
+ *  the API-level rejection (400 `reserved_env_name`) stays #85's
+ *  (validation.ts:272). */
 export function composeAgentEnvironment(
   harness: Harness,
   sharedEnv: Record<string, string>,
@@ -303,20 +313,36 @@ export function composeAgentEnvironment(
     filteredAgentEnv[key] = value;
   }
   const merged = harnessEnvironment(harness, { ...sharedEnv, ...filteredAgentEnv });
-  // #354 — exactly four non-secret keys, no derived keys, no
+  // #354 — the non-secret session values, no derived keys, no
   // `JUKEBOX_SESSION_HOST`, no `JUKEBOX_CHANNEL_TOKEN` (the provider's env
   // var). The session command rides as a JSON argv array, never a shell
   // string. With `session` absent nothing is added or overwritten.
+  // #378 — `JUKEBOX_HARNESS` comes from the composer's `harness` argument
+  // (not a caller field) so one session host binary can select its adapter;
+  // a pre-#378 console never sets it and the host stays on ocbox.
   if (session !== undefined) {
     merged[SESSION_ENV_NAMES.channelUrl] = session.channelUrl;
     merged[SESSION_ENV_NAMES.agentId] = session.agentId;
     merged[SESSION_ENV_NAMES.sessionCommand] = JSON.stringify(session.sessionCommand);
     merged[SESSION_ENV_NAMES.permissionTimeout] = String(session.permissionTimeoutS);
+    merged[SESSION_ENV_NAMES.harnessKey] = harness;
   }
   if (Object.hasOwn(merged, 'HOME')) {
     log?.('HOME');
   }
   merged.HOME = AGENT_HOME_MOUNT_PATH;
+  // #378 — the Hermes state dir is platform-set, never caller-set: a shared
+  // env (or pre-#85 agent config) value is dropped and, for hmbox, replaced
+  // with the canonical agent-volume path. Non-Hermes harnesses get no key, so
+  // their env stays byte-identical. The term shim forces the same value per
+  // Terminal invocation.
+  if (Object.hasOwn(merged, 'HERMES_HOME')) {
+    log?.('HERMES_HOME');
+    delete merged.HERMES_HOME;
+  }
+  if (harness === 'hmbox') {
+    merged.HERMES_HOME = HERMES_HOME_PATH;
+  }
   return merged;
 }
 

@@ -85,6 +85,37 @@ describe('loadConfig (providers + shared env keys)', () => {
     expect(config.sessionMaxStreamsPerAgent).toBe(2);
   });
 
+  it('defaults the file transfer limits to 100 MiB / 20 / 60 (#379)', async () => {
+    const config = await loadWith({});
+    expect(config.sessionFilesMaxBytes).toBe(104_857_600);
+    expect(config.sessionFilesMaxPerRequest).toBe(20);
+    expect(config.sessionFilesRatePerMinute).toBe(60);
+  });
+
+  it('SESSION_FILES_* parse and reject 0, above the ceiling and out of range (#379)', async () => {
+    const config = await loadWith({
+      SESSION_FILES_MAX_BYTES: '2048',
+      SESSION_FILES_MAX_PER_REQUEST: '5',
+      SESSION_FILES_RATE_PER_MINUTE: '10',
+    });
+    expect(config.sessionFilesMaxBytes).toBe(2048);
+    expect(config.sessionFilesMaxPerRequest).toBe(5);
+    expect(config.sessionFilesRatePerMinute).toBe(10);
+
+    await expect(loadWith({ SESSION_FILES_MAX_BYTES: '0' })).rejects.toThrow(
+      'not a valid positive integer',
+    );
+    await expect(loadWith({ SESSION_FILES_MAX_BYTES: '536870913' })).rejects.toThrow(
+      'must be at most 536870912',
+    );
+    await expect(loadWith({ SESSION_FILES_MAX_PER_REQUEST: '101' })).rejects.toThrow(
+      'must be within 1-100',
+    );
+    await expect(loadWith({ SESSION_FILES_RATE_PER_MINUTE: '601' })).rejects.toThrow(
+      'must be within 1-600',
+    );
+  });
+
   it('READY_DB_TIMEOUT_MS at or above the 5000 probe-timeout ceiling fails loud (#182, r1)', async () => {
     await expect(loadWith({ READY_DB_TIMEOUT_MS: '5000' })).rejects.toThrow('must stay below 5000');
     await expect(loadWith({ READY_DB_TIMEOUT_MS: '6000' })).rejects.toThrow(
@@ -131,13 +162,14 @@ describe('loadConfig (providers + shared env keys)', () => {
     ).toBe(0);
   });
 
-  it('defaults providers to the five ratified D6 ids', async () => {
+  it('defaults providers to the six ratified D6 ids', async () => {
     const config = await loadWith({});
     expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');
     expect(config.providers.ocbox).toBe('m8-ocbox-opencode-maas');
     expect(config.providers.qcbox).toBe('m8-qcbox-qwen-maas');
     expect(config.providers.cxbox).toBe('m8-cxbox-codex-maas');
     expect(config.providers.ompbox).toBe('m8-ompbox-omp-maas');
+    expect(config.providers.hmbox).toBe('m8-hmbox-hermes-maas');
     expect(config.sharedEnvConfigMap).toBe('agents-jukebox-shared-env');
     expect(config.sharedEnvNamespace).toBeUndefined();
   });

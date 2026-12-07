@@ -1,0 +1,10 @@
+/* The routed page content is a fill column: the agent page's Chat tab needs
+ * the remaining viewport height (a flex chain from the Page main through the
+ * notification Drawer), while ordinary pages keep their natural content
+ * height because their sections are not `isFilled`. No colors. */
+.aj-app-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}

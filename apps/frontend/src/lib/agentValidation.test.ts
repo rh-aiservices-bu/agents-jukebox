@@ -129,6 +129,7 @@ describe('#89 config and credential validators', () => {
     expect(validateEnvName('foo', rows, 0)).toBe(ENV_NAME_INVALID);
     expect(validateEnvName('FOO', rows, 1)).toBe(ENV_NAME_DUPLICATE);
     expect(validateEnvName('HOME', rows, 0)).toBe(ENV_NAME_RESERVED('HOME'));
+    expect(validateEnvName('HERMES_HOME', rows, 0)).toBe(ENV_NAME_RESERVED('HERMES_HOME'));
     expect(validateEnvName('TMUX_PANE', rows, 0)).toBe(ENV_NAME_RESERVED('TMUX_PANE'));
     expect(validateEnvName('SAFE_NAME', rows, 0)).toBeUndefined();
   });

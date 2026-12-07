@@ -110,6 +110,11 @@ function createFakeRegistry(): {
         sent.push({ agentId, frame });
         return true;
       },
+      sendAsync(agentId, frame) {
+        if (!live.has(agentId) || blocked.has(agentId)) return Promise.resolve(false);
+        sent.push({ agentId, frame });
+        return Promise.resolve(true);
+      },
       markReady() {
         return false;
       },

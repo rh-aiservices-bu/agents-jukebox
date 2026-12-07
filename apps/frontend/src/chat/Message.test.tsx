@@ -1,6 +1,6 @@
 // biome-ignore-all lint/a11y/useValidAriaRole: `Message`'s `role` prop names the message author, not an ARIA role.
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import { Message } from './Message';
 
 describe('Message', () => {
@@ -18,6 +18,20 @@ describe('Message', () => {
     const table = screen.getByRole('table');
     expect(within(table).getByRole('columnheader', { name: 'a' })).toBeInTheDocument();
     expect(within(table).getByRole('cell', { name: '1' })).toBeInTheDocument();
+  });
+
+  it('offers a copy action for a fenced code block', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    render(<Message role="agent" text={'```js\nconst x = 1;\n```'} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy code' }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('const x = 1;')),
+    );
+    expect(await screen.findByRole('button', { name: 'Code copied' })).toBeInTheDocument();
   });
 
   it('never renders raw HTML from an agent message', () => {

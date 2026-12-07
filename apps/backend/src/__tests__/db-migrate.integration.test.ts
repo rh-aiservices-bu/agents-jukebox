@@ -120,10 +120,23 @@ describeWithDatabase('runMigrations (integration)', () => {
       expect(versions.rows.map((r: { version: number }) => r.version)).toEqual([1, 2]);
 
       const lockPool = s.createPool();
-      const tryLock = await lockPool.query('SELECT pg_try_advisory_lock($1) AS ok', [
-        MIGRATION_LOCK_KEY,
-      ]);
-      expect(tryLock.rows[0].ok).toBe(true);
+      // Another test file may be running a migration against the same database
+      // right now (vitest workers share it, and the advisory lock is per
+      // database). Retry for a bounded window: the assertion is that the FAILED
+      // migration left the lock free, not that no other migration ever runs.
+      let acquired = false;
+      for (let attempt = 0; attempt < 40 && !acquired; attempt += 1) {
+        const tryLock = await lockPool.query('SELECT pg_try_advisory_lock($1) AS ok', [
+          MIGRATION_LOCK_KEY,
+        ]);
+        acquired = tryLock.rows[0].ok === true;
+        if (!acquired) {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 250);
+          });
+        }
+      }
+      expect(acquired).toBe(true);
       await lockPool.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
     } finally {
       await s.drop();
@@ -161,7 +174,9 @@ describeWithDatabase('runMigrations (integration)', () => {
       // The ledger table/index are IF NOT EXISTS no-ops on the re-run.
       await expect(pool.query(sql)).resolves.toBeDefined();
       const tables = await pool.query<{ n: number }>(
-        "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name = 'agent_kept_volumes'",
+        // current_schema(): the same-named table other integration files create in
+        // their own schemas must not be counted (parallel vitest workers share the DB).
+        "SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name = 'agent_kept_volumes' AND table_schema = current_schema()",
       );
       expect(tables.rows[0]?.n).toBe(1);
     } finally {
@@ -220,7 +235,8 @@ describeWithDatabase('runMigrations (integration)', () => {
       expect(row.rows[0]?.updated_by).toBeNull();
       const columns = await pool.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM information_schema.columns
-         WHERE table_name = 'harnesses' AND column_name = 'updated_by'`,
+         WHERE table_name = 'harnesses' AND column_name = 'updated_by'
+           AND table_schema = current_schema()`,
       );
       expect(columns.rows[0]?.n).toBe(1);
     } finally {

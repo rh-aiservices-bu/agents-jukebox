@@ -1,78 +1,625 @@
-/* #359 — chat geometry. PF height utilities carry no paired min-height and
- * no scroll-pane composite, so the conversation pane needs its own class
- * (the AgentPage.css .aj-agent-terminal-pane precedent). No colors, no
- * tokens. */
-/* #362 — the session sidebar beside the conversation. The row wraps on a
- * narrow pane (no drawer; the spec does not require one). */
+/* Chat geometry and the redesigned chat surface. PatternFly tokens only:
+ * no hardcoded colors, and no component CSS imported here. Sizes are the
+ * parts PF offers no utility for (a two-pane fill layout, a readable
+ * transcript measure, the message/composer surfaces). */
 .aj-chat-layout {
   display: flex;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
   gap: var(--pf-t--global--spacer--md);
+  height: auto;
+  min-height: 0;
 }
+
+.aj-chat-layout-narrow {
+  flex-direction: column;
+}
+
 .aj-chat-main {
-  flex: 1 1 24rem;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
   min-width: 0;
 }
+
+/* Sessions rail ------------------------------------------------------- */
 .aj-session-nav {
-  flex: 0 1 16rem;
-  min-width: 12rem;
-}
-.aj-session-nav .pf-v6-c-button {
-  width: 100%;
-  text-align: start;
-}
-.aj-session-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
   display: flex;
+  flex: 0 0 16rem;
   flex-direction: column;
-  gap: var(--pf-t--global--spacer--xs);
+  gap: var(--pf-t--global--spacer--sm);
+  min-height: 0;
+  padding-inline-end: var(--pf-t--global--spacer--md);
+  border-inline-end: 1px solid var(--pf-t--global--border--color--default);
 }
-/* #362 — each row is the title button plus a Delete action. The nav's
- * full-width button rule applies to the title; the Delete keeps its own
- * intrinsic width. */
+
+.aj-session-nav-drawer {
+  flex: 1 1 auto;
+  width: 100%;
+  padding: 0;
+  border: 0;
+}
+
+.aj-session-head {
+  flex: 0 0 auto;
+  padding-block-end: var(--pf-t--global--spacer--xs);
+}
+
+.aj-session-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
 .aj-session-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--pf-t--global--spacer--xs);
-}
-.aj-session-row .aj-session-link {
-  flex: 1 1 auto;
   min-width: 0;
+  border-radius: var(--pf-t--global--border--radius--medium);
 }
-.aj-session-row .aj-session-delete {
-  flex: 0 0 auto;
-  width: auto;
-  white-space: nowrap;
+
+.aj-session-row-selected {
+  background: var(--pf-t--global--background--color--secondary--default);
+  box-shadow: inset 3px 0 0 var(--pf-t--global--color--brand--default);
 }
+
+.aj-session-link {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm);
+  text-align: start;
+}
+
 .aj-session-title {
   display: block;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--pf-t--global--text--color--regular);
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aj-session-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs);
+  min-width: 0;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.6875rem;
+  line-height: 1.2;
+}
+
+.aj-session-activity {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.aj-session-activity {
-  display: block;
-  font-size: smaller;
-}
+
+/* Conversation -------------------------------------------------------- */
 .aj-chat {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  height: 70vh;
-  min-height: 24rem;
+  gap: var(--pf-t--global--spacer--sm);
+  height: 100%;
+  min-height: 0;
 }
+
+.aj-chat-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm);
+  padding-block: var(--pf-t--global--spacer--xs) 0;
+}
+
+.aj-chat-header-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.aj-chat-session-title {
+  max-width: 40rem;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aj-chat-hint {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  gap: var(--pf-t--global--spacer--xs);
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.aj-chat-hint svg {
+  flex: 0 0 auto;
+  width: 0.9rem;
+  height: 0.9rem;
+  margin-block-start: 0.1rem;
+}
+
+.aj-chat-files-drawer,
+.aj-session-drawer {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
+.aj-chat-body,
+.aj-session-drawer-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.aj-chat-body {
+  padding: 0;
+}
+
 .aj-chat-messages {
   flex: 1 1 auto;
   min-height: 0;
+  padding: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm) 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
+
+.aj-chat-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pf-t--global--spacer--md);
+  width: 100%;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding-block-end: var(--pf-t--global--spacer--sm);
+}
+
 .aj-chat-list {
-  list-style: none;
-  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--pf-t--global--spacer--md);
   margin: 0;
+  padding: 0;
+  list-style: none;
 }
+
+.aj-chat-item {
+  min-width: 0;
+}
+
+.aj-chat-approvals {
+  margin-block-start: var(--pf-t--global--spacer--sm);
+}
+
+.aj-chat-working {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--sm);
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+/* Message rows -------------------------------------------------------- */
+.aj-chat-message {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--pf-t--global--spacer--sm);
+  min-width: 0;
+}
+
+.aj-chat-message-user {
+  flex-direction: row-reverse;
+}
+
+.aj-chat-avatar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  margin-block-start: 0.1rem;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 50%;
+  background: var(--pf-t--global--background--color--secondary--default);
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.65rem;
+  font-weight: 600;
+}
+
+.aj-chat-message-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.aj-chat-message-user .aj-chat-message-body {
+  flex: 0 1 auto;
+  align-items: flex-end;
+  max-width: 75%;
+}
+
+.aj-chat-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs);
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.6875rem;
+  line-height: 1.2;
+}
+
+.aj-chat-author {
+  color: var(--pf-t--global--text--color--regular);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.aj-chat-bubble {
+  max-width: 100%;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.9rem;
+  background: var(--pf-t--global--background--color--secondary--default);
+  color: var(--pf-t--global--text--color--regular);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
 .aj-chat-user-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* Agent Markdown, sized for a transcript rather than a document. */
+.aj-chat-markdown {
+  color: var(--pf-t--global--text--color--regular);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.aj-chat-markdown h1,
+.aj-chat-markdown h2,
+.aj-chat-markdown h3,
+.aj-chat-markdown h4,
+.aj-chat-markdown h5,
+.aj-chat-markdown h6 {
+  margin-block: 0.6rem 0.25rem;
+  line-height: 1.3;
+}
+
+.aj-chat-markdown h1 {
+  font-size: 1.25rem;
+}
+.aj-chat-markdown h2 {
+  font-size: 1.125rem;
+}
+.aj-chat-markdown h3 {
+  font-size: 1rem;
+}
+.aj-chat-markdown h4,
+.aj-chat-markdown h5,
+.aj-chat-markdown h6 {
+  font-size: 0.9375rem;
+}
+
+.aj-chat-markdown p {
+  margin-block: 0.35rem;
+}
+
+.aj-chat-markdown p:first-child,
+.aj-chat-markdown ul:first-child,
+.aj-chat-markdown ol:first-child,
+.aj-chat-markdown pre:first-child {
+  margin-block-start: 0;
+}
+
+.aj-chat-markdown p:last-child,
+.aj-chat-markdown ul:last-child,
+.aj-chat-markdown ol:last-child,
+.aj-chat-markdown pre:last-child {
+  margin-block-end: 0;
+}
+
+.aj-chat-markdown ul,
+.aj-chat-markdown ol {
+  margin-block: 0.35rem;
+  padding-inline-start: 1.25rem;
+}
+
+.aj-chat-markdown a {
+  color: var(--pf-t--global--color--brand--default);
+}
+
+.aj-chat-markdown code {
+  padding: 0.1rem 0.25rem;
+  border-radius: 0.25rem;
+  background: var(--pf-t--global--background--color--secondary--default);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8125rem;
+}
+
+.aj-chat-markdown pre {
+  padding: 0.6rem 0.75rem;
+  overflow-x: auto;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.5rem;
+  background: var(--pf-t--global--background--color--secondary--default);
+}
+
+.aj-chat-code {
+  margin-block: 0.35rem;
+  overflow: hidden;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.5rem;
+}
+
+.aj-chat-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm);
+  padding: 0.1rem 0.25rem 0.1rem 0.6rem;
+  border-block-end: 1px solid var(--pf-t--global--border--color--default);
+  color: var(--pf-t--global--text--color--subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.6875rem;
+}
+
+.aj-chat-markdown .aj-chat-code pre {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.aj-chat-markdown pre code {
+  padding: 0;
+  background: transparent;
+  font-size: 0.8125rem;
+}
+
+.aj-chat-markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.aj-chat-markdown th,
+.aj-chat-markdown td {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  text-align: start;
+}
+
+.aj-chat-markdown blockquote {
+  margin-block: 0.35rem;
+  padding-inline-start: 0.6rem;
+  border-inline-start: 3px solid var(--pf-t--global--border--color--default);
+  color: var(--pf-t--global--text--color--subtle);
+}
+
+/* Thinking and tool rows --------------------------------------------- */
+.aj-chat-thinking,
+.aj-chat-tool {
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.6rem;
+}
+
+.aj-chat-thinking > .pf-v6-c-expandable-section__toggle,
+.aj-chat-tool > .pf-v6-c-expandable-section__toggle {
+  display: block;
+}
+
+.aj-chat-thinking .pf-v6-c-button,
+.aj-chat-tool .pf-v6-c-button {
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  justify-content: flex-start;
+  text-align: start;
+}
+
+.aj-chat-thinking-toggle,
+.aj-chat-tool-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--pf-t--global--spacer--xs);
+  width: 100%;
+  min-width: 0;
+}
+
+.aj-chat-thinking-icon {
+  flex: 0 0 auto;
+  width: 0.9rem;
+  height: 0.9rem;
+  color: var(--pf-t--global--color--brand--default);
+}
+
+.aj-chat-thinking-title,
+.aj-chat-tool-name {
+  flex: 0 0 auto;
+  color: var(--pf-t--global--text--color--regular);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.aj-chat-thinking-preview,
+.aj-chat-tool-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aj-chat-thinking-text {
+  max-height: 16rem;
+  padding: 0.25rem 0.5rem 0.5rem;
+  overflow-y: auto;
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.aj-chat-tool-icon {
+  flex: 0 0 auto;
+  color: var(--pf-t--global--color--brand--default);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.7rem;
+}
+
+.aj-chat-tool-body {
+  padding: 0.25rem 0.5rem 0.5rem;
+}
+
+.aj-chat-tool-output {
+  max-height: 16rem;
+  margin: 0;
+  overflow: auto;
+  color: var(--pf-t--global--text--color--subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.aj-chat-tool-empty {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.75rem;
+}
+
+/* The decision history row and pending cards keep the PF Alert colors; only
+ * the shape is softened to match the transcript. */
+.aj-chat-approval {
+  border-radius: 0.6rem;
+}
+
+.aj-chat-approval-outcome {
+  width: fit-content;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.5rem;
+}
+
+.aj-chat-boundary {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.75rem;
+}
+
+/* Empty, connecting and error states -------------------------------- */
+.aj-chat-state {
+  padding: var(--pf-t--global--spacer--md);
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.6rem;
+}
+
+.aj-chat-empty {
+  padding: var(--pf-t--global--spacer--sm);
+}
+
+.aj-chat-empty > .pf-v6-c-empty-state {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+/* Composer ------------------------------------------------------------ */
+.aj-chat-composer-wrap {
+  flex: 0 0 auto;
+  gap: var(--pf-t--global--spacer--sm);
+  padding: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm)
+    var(--pf-t--global--spacer--sm);
+}
+
+.aj-chat-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  width: 100%;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 0.5rem 0.5rem 0.35rem;
+  border: 1px solid var(--pf-t--global--border--color--default);
+  border-radius: 0.9rem;
+  background: var(--pf-t--global--background--color--secondary--default);
+}
+
+.aj-chat-composer:focus-within {
+  border-color: var(--pf-t--global--color--brand--default);
+}
+
+.aj-chat-composer .aj-chat-composer-input {
+  max-height: 12rem;
+  padding: 0.25rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  resize: none;
+}
+
+/* PF draws the form-control chrome on ::before/::after; the composer panel
+ * is the only visible surface. */
+.aj-chat-composer .aj-chat-composer-input::before,
+.aj-chat-composer .aj-chat-composer-input::after {
+  border: 0;
+}
+
+.aj-chat-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pf-t--global--spacer--sm);
+}
+
+/* DOM order is Send then Cancel (the primary action leads the tab order);
+ * row-reverse puts Cancel on the left and Send on the right visually. */
+.aj-chat-composer-actions {
+  flex-direction: row-reverse;
+}
+
+.aj-chat-composer-hint {
+  color: var(--pf-t--global--text--color--subtle);
+  font-size: 0.6875rem;
+}
+
+/* Files drawer content ----------------------------------------------- */
+.aj-chat-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pf-t--global--spacer--sm);
+}
+
+.aj-chat-files-toolbar {
+  flex: 0 0 auto;
 }
