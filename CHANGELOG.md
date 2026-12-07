@@ -8,6 +8,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-07
+
+The M25 offerings and M26 declarative-lifecycle releases. A portal user can
+provision an agent from an offering document with delegated identity, and an
+agent is now a declarative object: intent-only creates, desired state
+reconciled by a leased leader, a self-idle stop with keep-running and the
+agent hold, wake on message, and a session that resumes after a stop. The
+M26 live gate rows remain owed by the deployment owner; #462 lists the last
+two narrow stop/wake interleavings.
+
 ### Added
 
 - feat(m25): provision agents from offering documents (#367, M25) — `POST
