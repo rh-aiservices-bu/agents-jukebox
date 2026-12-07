@@ -2388,17 +2388,18 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   network row starts with `deployment.md` § Sandbox egress. Record the
   probes and quoted values in the milestone notes; this section is not a
   pass.
-- **The gate needs the rebuilt session host and ocbox.** #374's failed-turn
-  fix is in `apps/session-host/src/host.ts`; the host is copied into the
-  ocbox image from `images/ocbox/session-host.pin`, and `aj-hold` ships from
-  `images/ocbox/`. The tree now pins the M26 chain (session-host `0.1.0-12`,
-  ocbox `1.19.3-19`), so a console rebuilt from it carries those defaults;
-  the live `harnesses.ocbox` row still needs saving with the new pin,
-  because the boot seed is `ON CONFLICT (key) DO NOTHING` and a committed
-  default is not proof the existing row changed. The chain remains
-  session-host image → `session-host.pin` → harness-images `ocbox` →
+- **The gate needs the rebuilt session host and ocbox.** #374's turn-ending
+  and `host_restart` fixes are in `apps/session-host/src/host.ts`; the host
+  is copied into the ocbox image from `images/ocbox/session-host.pin`, and
+  `aj-hold` ships from `images/ocbox/`. The committed pins (session-host
+  `0.1.0-12`, ocbox `1.19.3-19`) were built from an earlier tree and
+  **predate** the `host_restart` fix, so they are deploy/boot evidence only:
+  a live gate must rebuild the whole chain from the final tip — session-host
+  image → `session-host.pin` → harness-images `ocbox` →
   `DEFAULT_HARNESS_CATALOG.ocbox` (`apps/backend/src/config.ts`) → console
-  image.
+  image — then save the live `harnesses.ocbox` row with the new pin, because
+  the boot seed is `ON CONFLICT (key) DO NOTHING` and a committed default is
+  not proof the existing row changed.
 - **The reconciler lease is derived, not configured.** The TTL prices the
   deployment's loaded deadlines (`index.ts`): the shipped 45 s delete
   default gives a 2 880 000 ms envelope and a 2 940 000 ms (49 min) lease.
