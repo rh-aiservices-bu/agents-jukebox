@@ -118,6 +118,13 @@ export interface SessionLifecycleEvent extends SessionEventBase {
     state: 'started' | 'resumed' | 'ended' | 'turn_started' | 'turn_ended';
     harnessSessionId?: string;
     reason?: string;
+    /** #376 — present only on a `started` event that replaced a harness
+     *  session: the id the host was asked to load and could not (adapter
+     *  `canResume` false, `session/load` failed) or was not asked to load
+     *  (`sessionResume: false`). It marks the restart boundary the chat
+     *  renders; the conversation above it may be outside the agent's
+     *  memory. Never carries content (an opaque harness id). */
+    continuesFrom?: string;
   };
 }
 
@@ -284,7 +291,8 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
           payload.state === 'turn_started' ||
           payload.state === 'turn_ended') &&
         isOptionalString(payload.harnessSessionId) &&
-        isOptionalString(payload.reason)
+        isOptionalString(payload.reason) &&
+        isOptionalString(payload.continuesFrom)
       );
   }
 }
@@ -340,7 +348,15 @@ export type SessionFrame =
   | SessionCommandAckFrame;
 
 export type SessionCommand =
-  | { kind: 'session_new'; sessionId: string }
+  | {
+      kind: 'session_new';
+      sessionId: string;
+      /** #376 — the harness session this start replaces (the connect gate's
+       *  catalog-declined path). The host echoes it on the `started` event
+       *  only when it actually created a session; a host that still holds the
+       *  console session ignores it. Omitted by the session-create route. */
+      continuesFrom?: string;
+    }
   | { kind: 'session_load'; sessionId: string; harnessSessionId: string }
   | { kind: 'prompt'; sessionId: string; harnessSessionId?: string; text: string }
   | { kind: 'cancel'; sessionId: string }
@@ -402,7 +418,7 @@ export function isSessionCommand(value: unknown): value is SessionCommand {
   }
   switch (value.kind) {
     case 'session_new':
-      return isNonEmptyString(value.sessionId);
+      return isNonEmptyString(value.sessionId) && isOptionalString(value.continuesFrom);
     case 'session_load':
       return isNonEmptyString(value.sessionId) && isNonEmptyString(value.harnessSessionId);
     case 'prompt':

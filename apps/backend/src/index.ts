@@ -519,6 +519,11 @@ async function run(): Promise<void> {
       // runtime composes the same value into the sandbox as
       // JUKEBOX_PERMISSION_TIMEOUT_S for the host backstop (setting + 30 s).
       permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+      // #376 — the connect gate's catalog read: the effective (DB) harness
+      // row, boot-seeded from DEFAULT_HARNESS_CATALOG. A missing row fails
+      // closed to "no resume" (new session + divider), never to a load.
+      sessionResumeSupported: async (agent) =>
+        (await harnessStore.getHarness(agent.harness))?.sessionResume ?? false,
       // #375 — the deploy-time wake wait projected into the message 202
       // (the client's waking-state bound). Not enforced server-side.
       wakeTimeoutS: config.sessionWakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT,

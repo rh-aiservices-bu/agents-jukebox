@@ -159,6 +159,7 @@ async function createStreamFixture(opts?: {
       api: memory.api,
       permissions: permissionsStub(),
       permissionTimeoutS: 300,
+      sessionResumeSupported: async () => false,
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       frameRate: 100,

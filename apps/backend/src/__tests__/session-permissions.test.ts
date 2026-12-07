@@ -162,6 +162,7 @@ async function createPermissionFixture(opts?: {
       ...memory,
       frameRate: 100,
       permissionTimeoutS: timeoutS,
+      sessionResumeSupported: async () => false,
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       bus,

@@ -5,7 +5,7 @@ import { ADVISOR_APPROVED_NOTE } from '../components/networkRequestView';
 import { AuthContext } from '../contexts/AuthContext';
 import { stubApi } from '../test/api';
 import { ME_USER, makeAuthValue, makeNetworkRequest } from '../test/fixtures';
-import { MessageList } from './MessageList';
+import { MessageList, RESTART_NOTICE } from './MessageList';
 import type { ChatItem } from './viewModel';
 
 const AGENT_ID = '11111111-1111-4111-8111-111111111111';
@@ -465,5 +465,29 @@ describe('MessageList', () => {
     await waitFor(() =>
       expect(screen.queryByText('Network access request: github.com:443')).not.toBeInTheDocument(),
     );
+  });
+
+  it('renders the restart boundary between messages and keeps the whole history (#376)', () => {
+    const items: ChatItem[] = [
+      USER_MESSAGE,
+      { kind: 'boundary', key: 'boundary:2' },
+      AGENT_MESSAGE,
+    ];
+    renderList(items);
+    expect(screen.getByText(RESTART_NOTICE)).toBeInTheDocument();
+    // The conversation above the boundary is still displayed, in order.
+    const list = screen.getByRole('list', { name: 'Conversation' });
+    const rows = within(list).getAllByRole('listitem');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent('Hello');
+    expect(rows[1]).toHaveTextContent(RESTART_NOTICE);
+    expect(rows[2]).toHaveTextContent('First answer');
+  });
+
+  it('a boundary-only history is content, not the empty state (#376)', () => {
+    renderList([{ kind: 'boundary', key: 'boundary:1' }]);
+    const note = screen.getByRole('note');
+    expect(note).toHaveTextContent(RESTART_NOTICE);
+    expect(screen.queryByText('No messages yet')).not.toBeInTheDocument();
   });
 });
