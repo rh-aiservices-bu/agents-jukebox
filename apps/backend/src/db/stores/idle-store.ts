@@ -11,14 +11,22 @@
 // - `running_since` (migration 031): the last observed -> running transition,
 //   the chat class's baseline before any session activity exists;
 // - `hasActiveTurn`: any session of the agent whose last lifecycle event is
-//   `turn_started` IN THIS RUN. The single `agent_status.session_state` is
-//   overwritten by whichever session reported last, so a turn running in
-//   another session would otherwise look idle. The `running_since` scope
-//   ignores a `turn_started` left by a previous run whose host died mid-turn
-//   (session events persist across stops; the next run would otherwise never
-//   sleep);
+//   `turn_started` IN THIS RUN AND still fresh. The single
+//   `agent_status.session_state` is overwritten by whichever session reported
+//   last, so a turn running in another session would otherwise look idle. The
+//   `running_since` scope ignores a `turn_started` left by a previous run
+//   whose host died mid-turn (session events persist across stops; the next
+//   run would otherwise never sleep);
 // - `provisionedInterfaces`: the offering's persisted interface declaration,
 //   so a web-only provisioning on a terminal-capable harness is exempt.
+//
+// #374 fix r3 — freshness is a second clock on the turn evidence: a
+// `turn_started` older than the caller's grace cutoff is a failed/abandoned
+// turn (the host now emits `turn_ended` on a recoverable prompt failure, but
+// a host that died before it, or an event persisted by an older host, has no
+// terminal event). Without the cutoff that turn pins the agent running
+// forever. The guard duplicates the same cut under its row lock; keep the
+// two predicates in step.
 import type { AgentStatus, Harness } from '@agents-jukebox/shared';
 
 import type { Queryable } from '../connection.js';
@@ -47,8 +55,10 @@ export interface IdleCandidate {
 }
 
 export interface IdleStore {
-  /** Running, current-generation, not-errored rows plus their idle evidence. */
-  listIdleCandidates(attemptBound: number): Promise<IdleCandidate[]>;
+  /** Running, current-generation, not-errored rows plus their idle evidence.
+   *  `turnGraceSince` is the turn-freshness cutoff (fix r3): a
+   *  `turn_started` older than it is stale and does not count as active. */
+  listIdleCandidates(attemptBound: number, turnGraceSince: Date): Promise<IdleCandidate[]>;
   /** The warning write: idempotent (`IS DISTINCT FROM`), never churns. */
   setDeadline(agentId: string, at: Date | null): Promise<void>;
 }
@@ -91,7 +101,7 @@ export function bindIdleStore(db: Queryable): IdleStore {
     // errored/attempt-bound row is excluded — the idle rule is not error
     // cleanup. The `has_active_turn` lateral is the same predicate the guard
     // re-runs under the lock (keep the two in step).
-    async listIdleCandidates(attemptBound) {
+    async listIdleCandidates(attemptBound, turnGraceSince) {
       const result = await db.query<IdleCandidateRow>(
         `SELECT a.id AS agent_id, a.harness, a.keep_running_until,
                 a.offering_idle_stop_minutes,
@@ -117,6 +127,7 @@ export function bindIdleStore(db: Queryable): IdleStore {
                   WHERE se.agent_id = a.id
                     AND last_turn.state = 'turn_started'
                     AND (ar.running_since IS NULL OR last_turn.created_at >= ar.running_since)
+                    AND last_turn.created_at >= $2::timestamptz
                 ) AS has_active_turn
            FROM agents a
            JOIN agent_runtime ar ON ar.agent_id = a.id
@@ -126,7 +137,7 @@ export function bindIdleStore(db: Queryable): IdleStore {
             AND ar.attempts < $1
             AND (ar.applied_generation IS NULL OR ar.applied_generation >= a.generation)
           ORDER BY a.id`,
-        [attemptBound],
+        [attemptBound, turnGraceSince],
       );
       return result.rows.map((row) => ({
         agentId: row.agent_id,

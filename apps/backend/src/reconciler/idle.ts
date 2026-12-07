@@ -44,6 +44,17 @@ export const IDLE_PROMPT_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
  *  one full poll of the UI before the stop commits. */
 export const IDLE_WARNING_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
 
+/** #374 fix r3 — the turn-freshness grace: a `turn_started` (or the session
+ *  tier's `working`/`blocked` word) counts as a turn in progress only while
+ *  it is this fresh. The host now emits `turn_ended` on a recoverable prompt
+ *  failure, but a host that died mid-turn — or one predating that event —
+ *  must not pin the agent running forever: past the grace the turn is stale
+ *  and the normal idle clock applies. A genuinely working turn is still
+ *  protected by the idle period itself, measured from its last state word.
+ *  Two sweeps keep the window at least one full cadence wide, like the
+ *  prompt and warning graces. */
+export const IDLE_TURN_GRACE_MS = 2 * RECONCILE_IDLE_INTERVAL_MS;
+
 export interface IdleEvidence {
   sessionState: string | null;
   reportedState: string | null;
@@ -103,8 +114,19 @@ export function refinedIdleClass(
  *    transition (a wake/restart never inherits a stale idle age);
  *  - chat with a cleared session tier (channel down, or never prompted) is
  *    idle from the run's start — a fresh agent must warn and sleep without
- *    an explicit `idle` word. */
-export function idleSinceOf(className: AgentIdleClass, evidence: IdleEvidence): Date | undefined {
+ *    an explicit `idle` word.
+ *
+ *  #374 fix r3: the session tier's `error` word is terminal evidence (a
+ *  failed turn) — the clock starts at the error stamp and the period still
+ *  has to elapse; `working`/`blocked` block only while the last state word
+ *  is fresh, past `IDLE_TURN_GRACE_MS` they are stale and the clock starts
+ *  at their stamp. The M12 screen tiers keep their r2 contract (no aging):
+ *  they are inferred presence, not the host's turn lifecycle. */
+export function idleSinceOf(
+  className: AgentIdleClass,
+  evidence: IdleEvidence,
+  now: Date,
+): Date | undefined {
   if (className === 'web') {
     return undefined;
   }
@@ -133,21 +155,33 @@ export function idleSinceOf(className: AgentIdleClass, evidence: IdleEvidence): 
     // this run; the start is the latest lower bound.
     return latest(evidence.lastActivityAt, evidence.runningSince) ?? undefined;
   };
+  // #374 fix r3 — the session tier: `error` is a failed (terminal) turn;
+  // `working`/`blocked` are in progress only while the word is fresh.
+  const sessionStampFor = (state: string): Date | undefined => {
+    if (evidence.lastActivityAt === null) {
+      return undefined;
+    }
+    const stamp = latest(evidence.lastActivityAt, evidence.runningSince) ?? undefined;
+    if (stamp === undefined || state === 'idle' || state === 'error') {
+      return stamp;
+    }
+    return now.getTime() - stamp.getTime() >= IDLE_TURN_GRACE_MS ? stamp : undefined;
+  };
   if (className === 'chat') {
     if (evidence.sessionState !== null) {
-      return stampFor(evidence.sessionState);
+      return sessionStampFor(evidence.sessionState);
     }
     // No live session tier: idle from the run's start (never-used agent) or
     // from the last activity stamp, whichever is later.
     return latest(evidence.runningSince, evidence.lastActivityAt) ?? undefined;
   }
   // Terminal: a non-null session tier still wins (a stray host's live tier
-  // must block); otherwise the M12 tiers with the resolver's precedence
-  // (`reported` first, then `manifest`), without aging: a stale
+  // must block) and is aged r3; otherwise the M12 tiers with the resolver's
+  // precedence (`reported` first, then `manifest`), without aging: a stale
   // working/blocked blocks, a stale idle counts, a null/absent row is not
   // evidence.
   if (evidence.sessionState !== null) {
-    return stampFor(evidence.sessionState);
+    return sessionStampFor(evidence.sessionState);
   }
   if (evidence.reportedState !== null) {
     return stampFor(evidence.reportedState);
@@ -244,7 +278,13 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       // loop logs it and the next tick retries (D14). These are not
       // per-candidate failures.
       const quotas = await deps.quotas.getQuotas();
-      const candidates = await deps.store.listIdleCandidates(deps.attemptBound);
+      // One instant for the whole sweep: the candidate read's turn-freshness
+      // cutoff and every per-candidate decision share it.
+      const now = deps.now?.() ?? new Date();
+      const candidates = await deps.store.listIdleCandidates(
+        deps.attemptBound,
+        new Date(now.getTime() - IDLE_TURN_GRACE_MS),
+      );
       result.candidates = candidates.length;
       const classByHarness = new Map<string, AgentIdleClass>();
       const classOf = async (harness: Harness): Promise<AgentIdleClass> => {
@@ -261,6 +301,7 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
         try {
           const outcome = await evaluate(
             candidate,
+            now,
             classOf,
             quotas.idleStopMinutes,
             quotas.idleStopTerminalMinutes,
@@ -293,11 +334,11 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
    *  write's benign `committed: false` (evidence moved; no line, no count). */
   async function evaluate(
     candidate: IdleCandidate,
+    now: Date,
     classOf: (harness: Harness) => Promise<AgentIdleClass>,
     chatMinutes: number,
     terminalMinutes: number,
   ): Promise<keyof IdleSweepResult | undefined> {
-    const now = deps.now?.() ?? new Date();
     // The catalog read is cached per harness; the agent's provisioned
     // declaration (fix r2) refines it per candidate without another read.
     const className = refinedIdleClass(
@@ -310,17 +351,21 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
     );
     const attached = deps.attachments.count(candidate.agentId) > 0;
     const lastDetach = deps.attachments.lastDetachedAt(candidate.agentId);
-    let since: Date | undefined = idleSinceOf(className, {
-      sessionState: candidate.sessionState,
-      reportedState: candidate.reportedState,
-      manifestState: candidate.manifestState,
-      lastActivityAt: candidate.lastActivityAt,
-      runningSince: candidate.runningSince,
-      hasActiveTurn: candidate.hasActiveTurn,
-      terminalAttached: attached,
-      pendingPermission: candidate.hasPendingPermission,
-      undeliveredPrompt: candidate.hasUndeliveredPrompt,
-    });
+    let since: Date | undefined = idleSinceOf(
+      className,
+      {
+        sessionState: candidate.sessionState,
+        reportedState: candidate.reportedState,
+        manifestState: candidate.manifestState,
+        lastActivityAt: candidate.lastActivityAt,
+        runningSince: candidate.runningSince,
+        hasActiveTurn: candidate.hasActiveTurn,
+        terminalAttached: attached,
+        pendingPermission: candidate.hasPendingPermission,
+        undeliveredPrompt: candidate.hasUndeliveredPrompt,
+      },
+      now,
+    );
     if (since !== undefined && lastDetach !== undefined && lastDetach.getTime() > since.getTime()) {
       since = lastDetach;
     }
@@ -409,6 +454,10 @@ export function createIdleStopSweeper(deps: IdleSweepDeps): IdleStopSweeper {
       // hold exec. The store re-checks both under the agents row lock;
       // either one aborts the write and the next sweep re-decides.
       promptGraceSince: new Date(now.getTime() - IDLE_PROMPT_GRACE_MS),
+      // #374 fix r3 — the turn-freshness cutoff the store re-runs under the
+      // lock: a `turn_started` older than it is a stale/abandoned turn, the
+      // same predicate the sweep's candidate read used.
+      turnGraceSince: new Date(now.getTime() - IDLE_TURN_GRACE_MS),
       // #374 fix r2 — the warning the stop acts on, and (in the store) the
       // per-session active turn / running_since evidence re-checked under
       // the same lock.

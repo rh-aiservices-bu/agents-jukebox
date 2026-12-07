@@ -2581,7 +2581,8 @@ settings; `0` disables a class). Web-only agents never stop.
 |---|---|---|
 | class | one catalog read: chat when the row passes `isChatCatalogDeclared` and the channel is wired; terminal when it declares `terminal` and is not chat; else web | web = never |
 | period | `quotas.idleStopMinutes` (chat) / `idleStopTerminalMinutes` (terminal), shortened only by `agents.offering_idle_stop_minutes` | `min(admin, offering)`; an offering can never disable, extend or outlive policy |
-| idle evidence | chat: `agent_status.session_state = 'idle'`; terminal: the session tier first, else the reported tier, else the manifest tier — `idle` counts, `working`/`blocked` blocks, no aging; a null tier is not evidence | no evidence = no stop |
+| idle evidence | chat: the session tier — `idle` and `error` count (a failed turn is idle from its error stamp), a fresh `working`/`blocked` blocks, past the two-sweep turn grace it is stale and counts from its stamp; terminal: the session tier (same aging), else the reported tier, else the manifest tier — `idle` counts, `working`/`blocked` blocks, no aging; a null tier is not evidence | no evidence = no stop |
+| turn evidence | any session's latest lifecycle event is `turn_started` in this run and newer than the two-sweep turn grace | any fresh turn = no stop; a stale turn (a host that died mid-turn, or a pre-r3 failed turn with no `turn_ended`) is not evidence |
 | idle-since | `agent_status.last_activity_at`, max'd with the last terminal detach | a lower bound on the true idle age (late, never early) |
 | terminal attached | the in-process attachment registry (one console replica) | any socket = no stop |
 | pending permission | `session_permission_requests.state = 'requested'` | any = no stop |
@@ -2593,9 +2594,10 @@ settings; `0` disables a class). Web-only agents never stop.
 The stop is the guarded system form of `setDesiredState`: under the `agents`
 row lock it re-checks the intent, the keep-running expiry, the queued
 prompt, a prompt the host acked inside the delivered-prompt grace, the
-requested permission and the activity stamp, and re-reads the in-process
-terminal attachment registry immediately before the write (a socket attached
-during the sweep's hold exec aborts the stop); it then writes
+requested permission, a fresh `turn_started` in any session (the same
+two-sweep cut as the sweep) and the activity stamp, and re-reads the
+in-process terminal attachment registry immediately before the write (a
+socket attached during the sweep's hold exec aborts the stop); it then writes
 `desired_state = 'stopped'`, `stop_reason = 'idle'`, clears `idle_stop_at`
 and zeroes the failure budget. Exactly one audit line follows a commit:
 `agent.stop` `{ agentId, status, reason: 'idle' }` with `actor: 'system'`

@@ -92,6 +92,12 @@ export interface IdleStopGuard {
    *  status event, so without the grace the guard sees no queued prompt and
    *  a quiet stamp and stops a just-delivered turn. */
   promptGraceSince: Date;
+  /** #374 fix r3 — the turn-freshness cutoff: a `turn_started` older than
+   *  this is a failed/abandoned turn and no longer blocks (a host that died
+   *  before its terminal event, or events persisted by a host predating the
+   *  `turn_ended`-on-prompt-failure fix). Mirrors the sweep's
+   *  `hasActiveTurn` predicate. */
+  turnGraceSince: Date;
   /** #374 fix r2 — the warning deadline the sweep acted on. A concurrent
    *  intent (wake/start/stop) clears `idle_stop_at`, so a changed value
    *  means the visible warning is gone: write nothing. */
@@ -367,6 +373,12 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       -- running_since scope ignores a turn_started left by a
                       -- previous run whose host died mid-turn (session events
                       -- persist across stops).
+                      -- fix r3: only a FRESH turn_started blocks. A failed
+                      -- prompt the host ended before this fix, or a host that
+                      -- died mid-turn, leaves turn_started as the last
+                      -- lifecycle event; past the turn grace it is stale and
+                      -- must not pin the agent running forever (same cut as
+                      -- the sweep's candidate read).
                       EXISTS (
                         SELECT 1 FROM sessions se
                         JOIN LATERAL (
@@ -379,12 +391,19 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                         WHERE se.agent_id = a.id
                           AND last_turn.state = 'turn_started'
                           AND (ar.running_since IS NULL OR last_turn.created_at >= ar.running_since)
+                          AND last_turn.created_at >= $5::timestamptz
                       ) AS has_active_turn
                  FROM agents a
                  LEFT JOIN agent_runtime ar ON ar.agent_id = a.id
                 WHERE a.id = $1
                   FOR UPDATE OF a`,
-              [agentId, guard.idleSince, guard.promptGraceSince, guard.warnUntil],
+              [
+                agentId,
+                guard.idleSince,
+                guard.promptGraceSince,
+                guard.warnUntil,
+                guard.turnGraceSince,
+              ],
             );
             const row = checked.rows[0];
             if (row === undefined) {

@@ -489,6 +489,16 @@ export class SessionHost {
       // next turn (#438).
       this.emitMany(this.adapter.endTurn(state.sessionId));
       this.emitStatus(state.sessionId, 'error', 'prompt_failed', commandId);
+      // #374 fix r3 — a recoverable prompt failure ENDS the turn. Without the
+      // terminal event the session's last lifecycle stays `turn_started`,
+      // which the console's idle evidence reads as a turn in progress and the
+      // agent never sleeps. Fixed code only (invariant 3).
+      this.emit(
+        this.event(state.sessionId, 'lifecycle', {
+          state: 'turn_ended',
+          reason: 'prompt_failed',
+        }),
+      );
       return;
     }
     this.emitMany(
