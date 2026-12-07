@@ -234,8 +234,8 @@
   bare `working`/`blocked` status word ages, past the two-sweep stale-word
   grace; a live `turn_started` never ages, and turns end at the source —
   `turn_ended` on a recoverable prompt failure or, at host boot, reason
-  `host_restart`), and the guarded system form of
-  `setDesiredState` (the `agents` row lock
+  `host_restart` for the open turns in the unacknowledged journal), and the
+  guarded system form of `setDesiredState` (the `agents` row lock
   re-checks the volatile conditions). A committed stop writes exactly one
   `agent.stop` line with `reason: 'idle'` via `auditSystem`; observations,
   retries and failed guarded writes emit nothing.

@@ -264,10 +264,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   is never stopped; turns end at the source — a recoverable prompt failure
   emits `turn_ended`, and a host boot emits `turn_ended` reason
   `host_restart` for every turn its predecessor left in the journal, so a
-  failed prompt or a dead host cannot keep an agent awake. Only a bare
-  `working`/`blocked` session word with no live marker ages, past the
-  two-sweep stale-word grace; an errored turn is idle from its error stamp.
-  The API projects `stopReason: 'idle'`,
+  failed prompt cannot keep an agent awake; a turn the console acked before
+  the crash leaves no boot record (the journal is the only inherited state).
+  Only a bare `working`/`blocked` session word with no live marker ages,
+  past the two-sweep stale-word grace; an errored turn is idle from its
+  error stamp. The API projects `stopReason: 'idle'`,
   `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a
   message" and a "Sleeps at …" warning, and the owner can pause the stop with
   a keep-running switch clamped to an administrator cap (`0` forbids it).

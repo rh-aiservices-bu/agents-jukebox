@@ -2428,8 +2428,10 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   stamp. Turns end at the source: the host emits `turn_ended` on a
   recoverable prompt failure, and at boot it appends `turn_ended` reason
   `host_restart` for every turn the previous incarnation left in its journal
-  (idempotent on a second boot), so neither a failed prompt nor a killed
-  host pins an agent running forever.
+  (idempotent on a second boot), so a failed prompt cannot pin an agent
+  running forever. The boot rule's evidence basis is the unacknowledged
+  journal — the state a replacement process actually inherits — so a turn
+  the console acked before the crash leaves no boot record (ADR-018 r5).
 - **A refused wake keeps the message.** A cap-refused message commits its
   user event and prompt row with `delivered_at IS NULL`; that row is the
   durable undelivered mark, and the client's retry is a start, not a
