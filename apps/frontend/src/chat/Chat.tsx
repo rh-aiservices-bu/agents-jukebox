@@ -671,21 +671,35 @@ export function Chat({
     }
   };
 
+  // #375 — whether the attempt's target is the conversation the page is
+  // reading right now. The projected status describes the agent as a whole,
+  // not a promise made in a conversation nobody is watching: while its target
+  // is offscreen, a projected `error` (or an expired deadline) may not fail
+  // the attempt — only the target's own evidence decides on return, its
+  // backlog clearing a stored answer first. An attempt with no target yet (a
+  // mount wake made before any conversation opened) is judged by the
+  // projection.
+  const wakeTargetObserved =
+    wake?.sessionId === undefined ||
+    (wake.sessionId === activeSessionId && observedSession === activeSessionId);
+
   // #375 — the projected agent error ends the wake as a retryable failure,
   // unless the status was already `error` when the attempt started (a wake
   // from an errored row keeps that word until the reconcile step lands; the
-  // timeout covers a wake that never leaves it). The functional update keeps
-  // `baselineSeq`/`timeoutMs`, so Retry re-arms the same attempt instead of
-  // falling back to the newest seq.
+  // timeout covers a wake that never leaves it) or its target is unobserved
+  // (the projection cannot speak for a wake whose conversation is offscreen).
+  // The functional update keeps `baselineSeq`/`timeoutMs`, so Retry re-arms
+  // the same attempt instead of falling back to the newest seq.
   useEffect(() => {
     if (wake?.phase !== 'waking' || agentStatus !== 'error') return;
     if (wake.preStatus === 'error') return;
+    if (!wakeTargetObserved) return;
     setWake((current) =>
       current?.phase === 'waking'
         ? { ...current, phase: 'error', error: WAKE_FAILED_MESSAGE }
         : current,
     );
-  }, [agentStatus, wake?.phase, wake?.preStatus]);
+  }, [agentStatus, wake?.phase, wake?.preStatus, wakeTargetObserved]);
 
   // #375 — the deploy-time bound; keyed to the attempt, cleared on change.
   // While the attempt's conversation is not the observed one, nobody reads its
@@ -694,9 +708,6 @@ export function Chat({
   // it, the backlog's agent events clear the attempt first, and only a target
   // observed with no answer fails — a return after the deadline included.
   // The absolute deadline is never reset by the pause.
-  const wakeTargetObserved =
-    wake?.sessionId === undefined ||
-    (wake.sessionId === activeSessionId && observedSession === activeSessionId);
   useEffect(() => {
     if (wake?.phase !== 'waking' || wake.deadline === undefined) return;
     if (!wakeTargetObserved) return;
@@ -1010,8 +1021,10 @@ export function Chat({
           // The URL id is not one of this agent's sessions (deleted
           // elsewhere, another agent's link, or gone with expired content):
           // fall back to the newest of the live list, as a load without an id
-          // does.
+          // does. A wake attempt on that id has no conversation left to
+          // observe, so it goes with it.
           restoredRef.current = undefined;
+          setWake((current) => (current?.sessionId === restored.sessionId ? null : current));
           const replacement = sessionsRef.current[0];
           chosenRef.current = replacement !== undefined;
           autoSelectedRef.current = true;
@@ -1141,6 +1154,11 @@ export function Chat({
     }
     if (gone) {
       deletedIdsRef.current.add(id);
+      // #375 — a pending wake belongs to its conversation: the row is gone,
+      // so no view can ever observe its answer and the deadline would defer
+      // forever. Drop the attempt with the session (no notice, no ghost
+      // Retry) wherever it was shown.
+      setWake((current) => (current?.sessionId === id ? null : current));
       const remaining = sessionsRef.current.filter((session) => session.id !== id);
       sessionsRef.current = remaining;
       setSessions(remaining);
