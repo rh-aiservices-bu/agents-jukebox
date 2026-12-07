@@ -260,7 +260,26 @@ export class SkillInstaller {
     if (settled !== undefined) {
       return settled;
     }
-    const existing = installedRevision(this.root, command.skillId);
+    // REAL-root validation runs BEFORE the same-revision no-op: a root that
+    // now resolves outside the home must be refused even when a marker from
+    // an earlier install still says the revision is present.
+    let realHome: string;
+    let realRoot: string;
+    try {
+      realHome = realpathSync(this.home);
+      const resolved = ensureRealRoot(this.root, realHome);
+      if (resolved === undefined) {
+        const result: SkillInstallResult = { status: 'installed', ok: false, code: 'unsupported' };
+        this.settled.set(command.installId, result);
+        return result;
+      }
+      realRoot = resolved;
+    } catch {
+      const result: SkillInstallResult = { status: 'installed', ok: false, code: 'unsupported' };
+      this.settled.set(command.installId, result);
+      return result;
+    }
+    const existing = installedRevision(realRoot, command.skillId);
     if (existing === command.revision) {
       const result: SkillInstallResult = { status: 'installed', ok: true };
       this.settled.set(command.installId, result);
@@ -352,7 +371,7 @@ export class SkillInstaller {
         return this.finish(command.installId, invalid());
       }
     }
-    return this.finish(command.installId, await this.write(install));
+    return this.finish(command.installId, await this.write(install, realRoot, realHome));
   }
 
   private finish(installId: string, result: SkillInstallResult): SkillInstallResult {
@@ -369,12 +388,11 @@ export class SkillInstaller {
     return result;
   }
 
-  private async write(install: PendingInstall): Promise<SkillInstallResult> {
-    const realHome = realpathSync(this.home);
-    const realRoot = ensureRealRoot(this.root, realHome);
-    if (realRoot === undefined) {
-      return { status: 'installed', ok: false, code: 'unsupported' };
-    }
+  private async write(
+    install: PendingInstall,
+    realRoot: string,
+    realHome: string,
+  ): Promise<SkillInstallResult> {
     let temp: string | undefined;
     let stagedVersion: string | undefined;
     let stagedLink: string | undefined;
@@ -449,15 +467,28 @@ export class SkillInstaller {
         return { status: 'installed', ok: false, code: 'invalid_entry' };
       }
       const version = join(versions, install.revision);
+      // A version leaf is ours only when it is a real directory carrying OUR
+      // marker for this skill and this revision. Anything else at that path
+      // (an ordinary file, an unmarked directory, a link, a foreign marker)
+      // is refused and left untouched — never deleted before publishing.
+      let leafExists = false;
       try {
-        if (lstatSync(version).isSymbolicLink()) {
+        const leaf = lstatSync(version);
+        leafExists = true;
+        if (leaf.isSymbolicLink() || !leaf.isDirectory()) {
+          removeManaged(temp, realHome);
+          return { status: 'installed', ok: false, code: 'invalid_entry' };
+        }
+        if (readMarker(version, install.skillId) !== install.revision) {
           removeManaged(temp, realHome);
           return { status: 'installed', ok: false, code: 'invalid_entry' };
         }
       } catch {
         // Absent: fine.
       }
-      removeManaged(version, realHome);
+      if (leafExists) {
+        removeManaged(version, realHome);
+      }
       renameSync(temp, version);
       temp = undefined;
       stagedVersion = version;

@@ -733,7 +733,10 @@ volume that survives recreate, and only a 40-hex revision in a parseable
 marker is trusted. Every managed path is `lstat`ed before a mkdir/rm/rename/
 chmod: a foreign symlink at the skill root, at `skillDir/<id>` or at
 `.jukebox/<id>` is refused, and nothing is ever chmod'd or written through a
-link. A
+link. A version leaf is replaced only when it is a real directory carrying
+the installer's own marker for that skill and revision: an ordinary file, an
+unmarked directory or a foreign link at that path is refused untouched, and
+the real-root check runs before a same-revision no-op. A
 confirmation is recorded per (agent, generation, skill) in
 `030-agent-skill-installs.sql`, so a reconnect at the same generation does
 not reinstall. Any fetch or install failure fails the start with

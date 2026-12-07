@@ -238,6 +238,68 @@ describe('SkillInstaller (#368)', () => {
     expect(lstatSync(join(skillRoot, '.jukebox', SKILL)).isSymbolicLink()).toBe(true);
   });
 
+  it('refuses an ordinary file at a version leaf and leaves it untouched', async () => {
+    const home = root();
+    const skillRoot = join(home, 'skills');
+    mkdirSync(join(skillRoot, '.jukebox', SKILL), { recursive: true });
+    const leaf = join(skillRoot, '.jukebox', SKILL, REVISION);
+    writeFileSync(leaf, 'not ours');
+    const installer = new SkillInstaller(skillRoot, { home });
+
+    expect(await installer.handle(command())).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'invalid_entry',
+    });
+    expect(readFileSync(leaf, 'utf8')).toBe('not ours');
+  });
+
+  it('refuses an unmarked directory at a version leaf and leaves it untouched', async () => {
+    const home = root();
+    const skillRoot = join(home, 'skills');
+    mkdirSync(join(skillRoot, '.jukebox', SKILL, REVISION), { recursive: true });
+    const leaf = join(skillRoot, '.jukebox', SKILL, REVISION);
+    writeFileSync(join(leaf, 'keep.txt'), 'keep');
+    const installer = new SkillInstaller(skillRoot, { home });
+
+    expect(await installer.handle(command())).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'invalid_entry',
+    });
+    expect(readFileSync(join(leaf, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('no-ops the same revision through a root link inside the home', async () => {
+    const home = root();
+    const real = join(home, 'real-skills');
+    mkdirSync(real);
+    symlinkSync(real, join(home, 'skills'));
+    const rootPath = join(home, 'skills');
+    await new SkillInstaller(rootPath, { home }).handle(command());
+
+    const repeated = await new SkillInstaller(rootPath, { home }).handle(
+      command({ installId: 'install-link-2' }),
+    );
+
+    expect(repeated).toEqual({ status: 'installed', ok: true });
+  });
+
+  it('refuses the same-revision no-op when the root link now escapes the home', async () => {
+    const installedHome = root();
+    const real = join(installedHome, 'real-skills');
+    mkdirSync(real);
+    await new SkillInstaller(real, { home: installedHome }).handle(command());
+
+    const agentHome = root();
+    symlinkSync(real, join(agentHome, 'skills'));
+    const escaped = await new SkillInstaller(join(agentHome, 'skills'), {
+      home: agentHome,
+    }).handle(command({ installId: 'install-escaped' }));
+
+    expect(escaped).toEqual({ status: 'installed', ok: false, code: 'unsupported' });
+  });
+
   it('refuses a skill root that is a link outside the agent home', async () => {
     const home = root();
     const outside = root();

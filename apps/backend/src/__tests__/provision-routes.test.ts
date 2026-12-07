@@ -1355,6 +1355,17 @@ describe('#367 provisioning and setup', () => {
         name: 'start',
         code: 'skill_install_failed',
       });
+      // #368 r5 — exactly one failure entry and one distinct pending entry.
+      expect(
+        retrySetup.missing.filter(
+          (entry) => (entry as { code?: string }).code === 'skill_install_failed',
+        ),
+      ).toHaveLength(1);
+      expect(
+        retrySetup.missing.filter(
+          (entry) => (entry as { code?: string }).code === 'skill_install_pending',
+        ),
+      ).toHaveLength(1);
       expect((await ctx.store.getAgentWithShares(payload.agent.id))?.agent.offeringStartError).toBe(
         'skill_install_failed',
       );
@@ -1369,6 +1380,63 @@ describe('#367 provisioning and setup', () => {
         headers: sessionHeaders(app, OWNER),
       });
       expect(setupRead.json()).toMatchObject({ ready: true, missing: [] });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a failed same-key retry keeps exactly one start failure entry', async () => {
+    const failing = () =>
+      createFakeAgentRuntime({
+        startStatus: 'running',
+        statusOf: 'off',
+        failStart: 'agent_runtime_failed',
+      });
+    const requests = memoryRequests();
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: failing(),
+      registry: ctx.registry,
+      requests,
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0021'),
+      });
+      expect(first.statusCode).toBe(201);
+      expect(
+        (first.json() as { setup: { missing: Array<{ code?: string }> } }).setup.missing.filter(
+          (entry) => entry.code === 'agent_runtime_failed',
+        ),
+      ).toHaveLength(1);
+
+      const retryApp = await buildApp({
+        store: ctx.store,
+        volumes: ctx.volumes,
+        runtime: failing(),
+        registry: ctx.registry,
+        requests,
+        lines: [],
+      });
+      try {
+        const retry = await retryApp.inject({
+          method: 'POST',
+          url: '/api/agents/from-offering',
+          headers: sessionHeaders(retryApp, OWNER),
+          payload: body('paul-agent', 'idem-key-0021'),
+        });
+        expect(retry.statusCode).toBe(200);
+        const missing = (retry.json() as { setup: { missing: Array<{ code?: string }> } }).setup
+          .missing;
+        expect(missing.filter((entry) => entry.code === 'agent_runtime_failed')).toHaveLength(1);
+      } finally {
+        await retryApp.close();
+      }
     } finally {
       await app.close();
     }

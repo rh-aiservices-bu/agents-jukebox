@@ -35,14 +35,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   present at every instant; staging is checked on real paths, the skill
   directory must resolve inside the agent home, every managed path is
   `lstat`ed (a foreign symlink is refused, nothing is chmod'd through a
-  link), and only a parseable 40-hex marker revision is trusted. The session
+  link), a version leaf is replaced only when it carries the installer's own
+  marker (an ordinary file or unmarked directory is refused untouched), the
+  real-root check precedes a same-revision no-op, and only a parseable 40-hex
+  marker revision is trusted. The session
   channel protocol is version 2 for a skills agent, and a version-1 host is
   refused at hello with `skill_install_unsupported`. A start reports
   `starting`, never `running`, until the `agent_skill_installs` row for the
   current generation exists; its clear is a conditional UPDATE that can never
   remove a typed skill failure (only the channel's confirmation does), the
   same-key provision retry reports the pending skills in the setup instead of
-  ready, and the frame guards require string ids/revisions. A
+  ready (each distinct setup entry appears once), and the frame guards
+  require string ids/revisions. A
   confirmation is recorded per (agent, generation, skill) in
   `030-agent-skill-installs.sql`, so a reconnect at the same generation does
   not reinstall. The new

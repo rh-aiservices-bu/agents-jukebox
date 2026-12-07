@@ -493,13 +493,33 @@ async function pendingSkillCount(deps: ProvisionDeps, agent: Agent): Promise<num
   return revisions.filter((revision) => confirmed.get(revision.id) !== revision.revision).length;
 }
 
+/** Append one missing entry unless the same kind+name+code is already there
+ *  (#368 r5): a failed same-key retry keeps exactly one `start` failure and
+ *  exactly one distinct `skill_install_pending` entry. */
+function appendMissing(
+  setup: AgentSetupResponse,
+  entry: AgentSetupResponse['missing'][number],
+): AgentSetupResponse {
+  const duplicate = setup.missing.some(
+    (existing) =>
+      existing.kind === entry.kind &&
+      existing.name === entry.name &&
+      (existing.code ?? '') === (entry.code ?? ''),
+  );
+  if (duplicate) {
+    return setup;
+  }
+  return { ready: false, missing: [...setup.missing, entry] };
+}
+
 /** The skill-install state is part of readiness (#368 r4): a skills agent
  *  without its confirmation rows never reports `ready`. */
 function withSkillPending(setup: AgentSetupResponse): AgentSetupResponse {
-  return {
-    ready: false,
-    missing: [...setup.missing, { kind: 'start', name: 'skills', code: 'skill_install_pending' }],
-  };
+  return appendMissing(setup, {
+    kind: 'start',
+    name: 'skills',
+    code: 'skill_install_pending',
+  });
 }
 
 async function setupForAgent(
@@ -628,10 +648,7 @@ function withStartError(setup: AgentSetupResponse, code: string | undefined): Ag
   if (code === undefined) {
     return setup;
   }
-  return {
-    ready: false,
-    missing: [...setup.missing, { kind: 'start', name: 'start', code }],
-  };
+  return appendMissing(setup, { kind: 'start', name: 'start', code });
 }
 
 /** The remaining steps after the row exists: providers, hosts, setup. A
