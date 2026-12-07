@@ -210,7 +210,8 @@ describeWithDatabase('harness catalog store (integration)', () => {
         cpu: '1',
         profileTemplate: { displayName: 'Qwen profile' },
       });
-      expect(await listEnabledHarnesses(pool)).toHaveLength(4);
+      // Six shipped defaults; the admin-disabled qcbox stays off through the re-seed.
+      expect(await listEnabledHarnesses(pool)).toHaveLength(5);
     });
   });
 
