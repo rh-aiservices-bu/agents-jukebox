@@ -949,11 +949,18 @@ export function createAgentRuntime(deps: {
           throw err;
         }
         attempt += 1;
+        const wait = Math.min(POD_REAP_RETRY_MS, Math.max(0, deadline - Date.now()));
         warn(
           `agent create: ${sandboxName}: a workload Pod from an earlier sandbox still holds the volume; ` +
-            `waiting ${POD_REAP_RETRY_MS}ms for it to be reaped (retry ${attempt})`,
+            `waiting ${wait}ms for it to be reaped (retry ${attempt})`,
         );
-        await new Promise((resolve) => setTimeout(resolve, POD_REAP_RETRY_MS));
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        // The deadline bounds the RETRIES, not the create RPC: never issue a
+        // fresh create after the delete window has closed (a short configured
+        // delete timeout must not be stretched to one full retry interval).
+        if (Date.now() >= deadline) {
+          throw err;
+        }
         req = { ...req, requestId: randomUUID() };
       }
     }
@@ -1479,13 +1486,36 @@ export function createAgentRuntime(deps: {
       await volumes.awaitBound(agent.volumeName);
     } catch (err) {
       if (acceptedSandboxId !== null) {
+        // #401 — the delete admission is by NAME (the gateway's
+        // DeleteSandbox has no id precondition; the accepted id only guards
+        // the post-admission wait). The bind wait can be long, so re-read
+        // the sandbox right before deleting: if the name now belongs to a
+        // different sandbox (an out-of-band replacement), leave it alone.
+        // A residual check-then-delete window remains (the gateway API's
+        // limit); this narrows it to the interval after the last read.
+        let live: { id: string } | undefined;
         try {
-          await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, acceptedSandboxId);
-        } catch (rollbackErr) {
+          live = await gateway.getSandbox(agent.sandboxName);
+        } catch (readErr) {
           warn(
-            `agent create: ${agent.sandboxName}: the volume rollback failed ` +
-              `(${errorCode(rollbackErr) ?? 'unknown'}); the next attempt re-checks the claim`,
+            `agent create: ${agent.sandboxName}: could not re-read the sandbox before the volume rollback ` +
+              `(${errorCode(readErr) ?? 'unknown'}); the next attempt re-checks the claim`,
           );
+        }
+        if (live !== undefined && live.id !== acceptedSandboxId) {
+          warn(
+            `agent create: ${agent.sandboxName}: the sandbox was replaced before the volume rollback ` +
+              `(accepted ${acceptedSandboxId}, live ${live.id}); not deleting it`,
+          );
+        } else if (live !== undefined) {
+          try {
+            await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, acceptedSandboxId);
+          } catch (rollbackErr) {
+            warn(
+              `agent create: ${agent.sandboxName}: the volume rollback failed ` +
+                `(${errorCode(rollbackErr) ?? 'unknown'}); the next attempt re-checks the claim`,
+            );
+          }
         }
       }
       throw new AgentRuntimeError('volume_provision_failed', err);

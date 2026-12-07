@@ -17,8 +17,9 @@ export type ReconcileAction = 'converged' | 'pending' | 'start' | 'stop' | 'recr
  * - desired running, observed starting/stopping: pending (a recreate when the
  *   generation is behind); `pending` deliberately never re-runs `start` on a
  *   starting sandbox — #373 owns host supervision.
- * - desired running, observed off/error: start (create-or-start), or recreate
- *   when the generation is behind.
+ * - desired running, observed starting: start at the current generation
+ *   (the runtime re-checks the claim's Bound; #401), recreate behind it;
+ *   observed stopping: pending.
  * - desired stopped, observed off/error: converged (an errored sandbox is not
  *   stopped by a stop call); observed stopping: pending; observed
  *   running/starting: stop.
@@ -35,7 +36,16 @@ export function selectAction(input: {
     if (input.observedState === 'running') {
       return appliedCurrent ? 'converged' : 'recreate';
     }
-    if (input.observedState === 'starting' || input.observedState === 'stopping') {
+    if (input.observedState === 'starting') {
+      // #401 — a current-generation `starting` sandbox re-enters the start
+      // step: the runtime's starting branch re-checks the agent claim
+      // (`awaitBound`) and fails with `volume_provision_failed` if it did
+      // not bind. Without this the row would stay `starting` forever after a
+      // crash between the create and the bind wait (the create step's own
+      // wait cannot run again on the next claim).
+      return appliedCurrent ? 'start' : 'recreate';
+    }
+    if (input.observedState === 'stopping') {
       return appliedCurrent ? 'pending' : 'recreate';
     }
     // off | error

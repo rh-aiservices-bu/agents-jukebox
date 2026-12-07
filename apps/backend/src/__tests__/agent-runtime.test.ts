@@ -1100,6 +1100,8 @@ function makeRuntimeDeps(opts?: {
     publicOrigin: string;
     permissionTimeoutS?: number;
   };
+  // #401 — the delete bound the pod-reap retries are clamped to.
+  deleteTimeoutMs?: number;
 }) {
   const gateway = makeGateway(opts?.gateway);
   const runtimeStore = opts?.runtimeStore ?? makeRuntimeStore().store;
@@ -1176,7 +1178,7 @@ function makeRuntimeDeps(opts?: {
       ? { listSharedProviders: opts.listSharedProviders }
       : {}),
     ...(opts?.networkCeiling !== undefined ? { networkCeiling: opts.networkCeiling } : {}),
-    deleteTimeoutMs: 45_000,
+    deleteTimeoutMs: opts?.deleteTimeoutMs ?? 45_000,
     volumes,
     ...(opts?.statusMapCacheMs !== undefined ? { statusMapCacheMs: opts.statusMapCacheMs } : {}),
     ...(opts?.warn !== undefined ? { warn: opts.warn } : {}),
@@ -2713,6 +2715,70 @@ describe('#401 — single-attach volume lifecycle', () => {
     });
     // The rollback is the create's own sandbox, named by the accepted id.
     expect(gateway.deleteAndWait).toHaveBeenCalledWith(SANDBOX_NAME, 45_000, 'sbx-1');
+  });
+
+  it('a sandbox replaced during the bind wait is not deleted by the rollback', async () => {
+    let created = false;
+    let bound = false;
+    const { runtime, gateway } = makeRuntimeDeps({
+      gateway: {
+        createAgentSandbox: vi.fn(async () => {
+          created = true;
+          return { sandboxId: 'sbx-1' };
+        }),
+        getSandbox: vi.fn(async () => {
+          if (!created) throw new SdkError('not_found', 'no sandbox');
+          // The name now belongs to a different sandbox: an out-of-band
+          // replacement appeared while the claim was waiting.
+          return sandbox({ id: bound ? 'sbx-9' : 'sbx-1', phase: 'provisioning' });
+        }),
+        deleteAndWait: vi.fn(async () => undefined),
+      },
+      volumes: {
+        awaitBound: vi.fn(async () => {
+          bound = true;
+          throw new AgentVolumeError('bind_timeout', 'agent volume did not reach Bound');
+        }),
+      },
+    });
+
+    await expect(runtime.start(makeAgent())).rejects.toMatchObject({
+      code: 'volume_provision_failed',
+      httpStatus: 502,
+    });
+    // The rollback admission is by name; the pre-delete re-read saw a
+    // different id, so the replacement is left alone.
+    expect(gateway.deleteAndWait).not.toHaveBeenCalled();
+  });
+
+  it('a short delete bound never issues a retry create after the deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const createAgentSandbox = vi.fn(async () => {
+        throw new SdkError(
+          'rpc',
+          'workload Pod openshell--agent--svc is not controlled by the created Sandbox UID',
+        );
+      });
+      const { runtime } = makeRuntimeDeps({
+        deleteTimeoutMs: 1_000,
+        gateway: { createAgentSandbox },
+        getAgentWithShares: vi.fn(async (id: string) => ({
+          agent: makeAgent({ id, generation: 2 }),
+          shares: [],
+        })),
+      });
+
+      const pending = runtime.recreate(makeAgent());
+      const settled = expect(pending).rejects.toMatchObject({ code: 'agent_busy' });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settled;
+      // The wait is clamped to the remaining delete budget; the create that
+      // would have run at the old fixed 10 s interval never happens.
+      expect(createAgentSandbox).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('recreate waits for the old workload Pod before creating again (fresh requestId per retry)', async () => {

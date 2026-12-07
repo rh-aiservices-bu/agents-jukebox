@@ -641,7 +641,13 @@ nothing new may require shared storage or a snapshot class):
   timeout rolls the created sandbox back and records the same
   `volume_provision_failed` on the row (`last_error` → the wire
   `errorCode`; the projection reaches `error` at the attempt bound, never
-  an indefinite `starting`).
+  an indefinite `starting`). A current-generation `starting` sandbox
+  re-enters the start step on the next reconcile, so the claim re-check
+  runs again after a crash between the create and the bind wait. The
+  rollback admission on the gateway is by sandbox NAME; the console
+  re-reads the sandbox immediately before deleting and skips a name now
+  owned by a different id (the residual check-to-delete window is the
+  pinned gateway API's limit, not a console choice).
 - **No two pods on one volume.** On single-attach storage a replacement
   pod cannot mount a claim the old pod still holds. The console cannot
   read Pods (`#224`); the gateway's sandbox-create precondition — the

@@ -714,9 +714,9 @@ describe('selectAction (the decision table)', () => {
     ).toBe('recreate');
   });
 
-  it('desired running: transitional observations are pending (never a second start)', () => {
+  it('desired running: starting re-enters start (the claim recheck); stopping is pending', () => {
     expect(selectAction({ ...base, desiredState: 'running', observedState: 'starting' })).toBe(
-      'pending',
+      'start',
     );
     expect(selectAction({ ...base, desiredState: 'running', observedState: 'stopping' })).toBe(
       'pending',
@@ -1910,11 +1910,15 @@ describe('reconciler loop (unit)', () => {
     });
 
     // The replacement is starting at the generation the step applied: the
-    // next tick is pending, never a second delete-and-create of it.
+    // next tick re-enters the start step for the claim recheck (#401), never
+    // a second delete-and-create of it.
     harness.setPhase(A, 'starting');
     harness.due(A);
     await harness.loop.tickOnce();
-    expect(harness.stepCalls).toHaveLength(1);
+    expect(harness.stepCalls).toEqual([
+      { op: 'recreate', agentId: A },
+      { op: 'start', agentId: A },
+    ]);
     expect(harness.rows.get(A)?.applied).toBe(2);
   });
 
@@ -1935,17 +1939,27 @@ describe('reconciler loop (unit)', () => {
     expect(harness.projectionOf(A)).toBe('running');
   });
 
-  it('desired running / observed starting -> pending, no start, ~2 s next attempt', async () => {
+  it('desired running / observed starting -> one start (the claim recheck), never a silent pending', async () => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, { desired: 'running', observed: 'starting' });
     harness.setPhase(A, 'starting');
     await harness.loop.tickOnce();
-    expect(harness.stepCalls).toEqual([]);
+    expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
+    expect(harness.rows.get(A)?.observed).toBe('starting');
+  });
+
+  it('a starting sandbox whose claim does not bind is the recorded volume_provision_failed', async () => {
+    const harness = makeHarness({
+      agentIds: [A],
+      stepError: new AgentRuntimeError('volume_provision_failed'),
+    });
+    addRow(harness, A, { desired: 'running', observed: 'starting' });
+    harness.setPhase(A, 'starting');
+    await harness.loop.tickOnce();
+    expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
     const finish = harness.finishCalls.at(-1);
-    expect(finish?.outcome.attempts).toBe('keep');
-    const delta = (finish?.outcome.nextAttemptAt.getTime() ?? 0) - Date.now();
-    expect(delta).toBeGreaterThanOrEqual(RECONCILE_PENDING_INTERVAL_MS - 250);
-    expect(delta).toBeLessThanOrEqual(RECONCILE_PENDING_INTERVAL_MS + 250);
+    expect(finish?.outcome.attempts).toBe('increment');
+    expect(finish?.outcome.lastError).toBe('volume_provision_failed');
   });
 
   it('desired stopped / observed running -> one stop; observed stopping -> pending, no stop', async () => {
