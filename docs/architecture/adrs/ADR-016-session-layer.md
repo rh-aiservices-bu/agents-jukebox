@@ -177,11 +177,14 @@ in `docs/project/plans/phase-5.md` § Decisions.
 
 ## Amendment (2026-12-06, M33 — the command set and the skill gate)
 
-The channel's console-originated command set is fixed to **`prompt`** and
-**`session_new`**; anything else is refused by name. With offering skills
-present, `canExecute` is false from hello until every recorded skill
-confirms for the current generation, so `prompt`/`session_new` queue in
-the outbox (202, undelivered) and flush only after confirmation. Install
+The command set is the typed `SessionCommand` union — `prompt`,
+`session_new`, `session_load`, `cancel` and `permission_decision`
+(`packages/shared/src/sessions.ts`); anything else is refused by name.
+With offering skills present, `canExecute` is false from hello until every
+recorded skill confirms for the current generation, so `prompt` and
+`session_new` queue in the outbox (202, undelivered) and flush only after
+confirmation; `cancel`/`permission_decision` are accepted and act on the
+current session. Install
 traffic — `install_skills`, its chunk frames and the `skill_installed`
 ACKs (`<uuid>:<sequence>`) — is channel-internal: it never enters the
 session outbox, never becomes an event and never reaches a sandbox log.
