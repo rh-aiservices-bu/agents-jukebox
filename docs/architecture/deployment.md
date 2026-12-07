@@ -735,8 +735,10 @@ chmod: a foreign symlink at the skill root, at `skillDir/<id>` or at
 `.jukebox/<id>` is refused, and nothing is ever chmod'd or written through a
 link. A version leaf is replaced only when it is a real directory carrying
 the installer's own marker for that skill and revision: an ordinary file, an
-unmarked directory or a foreign link at that path is refused untouched, and
-the real-root check runs before a same-revision no-op. A
+unmarked directory, a foreign link or a marker naming another revision at
+that path is refused untouched, a marker must match its leaf's own name
+before a link is followed or an old leaf cleaned, and the real-root check
+runs before a same-revision no-op. A
 confirmation is recorded per (agent, generation, skill) in
 `030-agent-skill-installs.sql`, so a reconnect at the same generation does
 not reinstall. Any fetch or install failure fails the start with

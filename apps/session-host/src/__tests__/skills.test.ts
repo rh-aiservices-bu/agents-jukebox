@@ -192,6 +192,8 @@ describe('SkillInstaller (#368)', () => {
     const resolved = realpathSync(join(directory, SKILL));
     expect(resolved.endsWith(`${SKILL}/${nextRevision}`)).toBe(true);
     expect(readdirSync(join(directory, '.jukebox', SKILL))).toEqual([nextRevision]);
+    // The matching old leaf was cleaned up.
+    expect(() => lstatSync(join(directory, '.jukebox', SKILL, REVISION))).toThrow();
     expect(readdirSync(directory).filter((name) => name.startsWith('.link-'))).toEqual([]);
   });
 
@@ -323,6 +325,38 @@ describe('SkillInstaller (#368)', () => {
 
     expect(await installer.handle(command())).toEqual({ status: 'installed', ok: true });
     expect(readFileSync(join(real, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+  });
+
+  it('leaves a leaf untouched when its marker names another revision', async () => {
+    const directory = root();
+    await new SkillInstaller(directory, { home: tmpdir() }).handle(command());
+    const leaf = realpathSync(join(directory, SKILL));
+    const otherRevision = 'f'.repeat(40);
+    const markerPath = join(leaf, SKILL_MARKER);
+    chmodSync(markerPath, 0o644);
+    writeFileSync(markerPath, JSON.stringify({ id: SKILL, revision: otherRevision }));
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
+
+    // The discovery link's target marker disagrees with the leaf's own name.
+    expect(await installer.handle(command({ installId: 'install-mismatch-1' }))).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'invalid_entry',
+    });
+    // Nor may the pin alone rebuild a path: installing the marker's revision
+    // is refused as well, and the leaf is never deleted or rewritten.
+    expect(
+      await installer.handle(
+        command({ installId: 'install-mismatch-2', revision: otherRevision, data: 'next' }),
+      ),
+    ).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+
+    expect(JSON.parse(readFileSync(markerPath, 'utf8'))).toEqual({
+      id: SKILL,
+      revision: otherRevision,
+    });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+    expect(realpathSync(join(directory, SKILL))).toBe(leaf);
   });
 
   it('refuses a pre-existing symlink it does not own, leaving its target untouched', async () => {

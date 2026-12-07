@@ -167,8 +167,30 @@ function readMarker(directory: string, skillId: string): string | undefined {
   }
 }
 
+/** A version leaf the installer OWNS: a real directory (never a link) whose
+ *  marker names the same skill AND the leaf's own 40-hex name. A marker that
+ *  points at another revision, or an unmarked leaf, is not ours — and a
+ *  cleanup path is never rebuilt from the marker alone. */
+function ownedLeaf(leafPath: string, skillId: string): string | undefined {
+  try {
+    const stat = lstatSync(leafPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  const leafName = leafPath.slice(leafPath.lastIndexOf(sep) + 1);
+  if (!REVISION_PATTERN.test(leafName)) {
+    return undefined;
+  }
+  return readMarker(leafPath, skillId) === leafName ? leafName : undefined;
+}
+
 /** The installed revision of `<root>/<skillId>`, or undefined when the path is
- *  absent, unmarked (agent-owned) or a link outside this installer's tree. */
+ *  absent, unmarked (agent-owned) or a link outside this installer's tree.
+ *  Following the discovery link requires the target leaf's marker to match
+ *  the leaf's own name (ownedLeaf). */
 function installedRevision(root: string, skillId: string): string | undefined {
   const final = join(root, skillId);
   let stat: Stats;
@@ -187,10 +209,10 @@ function installedRevision(root: string, skillId: string): string | undefined {
       return undefined;
     }
     const versions = join(realRoot, SKILL_VERSIONS_DIR, skillId);
-    if (real !== versions && !real.startsWith(versions + sep)) {
+    if (dirname(real) !== versions) {
       return undefined;
     }
-    return readMarker(real, skillId);
+    return ownedLeaf(real, skillId);
   }
   if (stat.isDirectory()) {
     return readMarker(final, skillId);
@@ -479,7 +501,7 @@ export class SkillInstaller {
           removeManaged(temp, realHome);
           return { status: 'installed', ok: false, code: 'invalid_entry' };
         }
-        if (readMarker(version, install.skillId) !== install.revision) {
+        if (ownedLeaf(version, install.skillId) !== install.revision) {
           removeManaged(temp, realHome);
           return { status: 'installed', ok: false, code: 'invalid_entry' };
         }
@@ -513,7 +535,12 @@ export class SkillInstaller {
         previousRevision !== install.revision &&
         REVISION_PATTERN.test(previousRevision)
       ) {
-        removeManaged(join(versions, previousRevision), realHome);
+        // Clean up the old leaf only when its marker still matches its own
+        // name and this skill; anything else is left untouched.
+        const oldLeaf = join(versions, previousRevision);
+        if (ownedLeaf(oldLeaf, install.skillId) === previousRevision) {
+          removeManaged(oldLeaf, realHome);
+        }
       }
       return { status: 'installed', ok: true };
     } catch {

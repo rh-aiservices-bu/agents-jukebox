@@ -36,9 +36,11 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   directory must resolve inside the agent home, every managed path is
   `lstat`ed (a foreign symlink is refused, nothing is chmod'd through a
   link), a version leaf is replaced only when it carries the installer's own
-  marker (an ordinary file or unmarked directory is refused untouched), the
-  real-root check precedes a same-revision no-op, and only a parseable 40-hex
-  marker revision is trusted. The session
+  marker matching its leaf's own 40-hex name (an ordinary file, unmarked
+  directory or marker naming another revision is refused untouched and never
+  cleaned via a path rebuilt from the pin), the real-root check precedes a
+  same-revision no-op, and only a parseable 40-hex marker revision is
+  trusted. The session
   channel protocol is version 2 for a skills agent, and a version-1 host is
   refused at hello with `skill_install_unsupported`. A start reports
   `starting`, never `running`, until the `agent_skill_installs` row for the

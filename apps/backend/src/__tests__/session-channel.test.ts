@@ -1198,6 +1198,51 @@ describe('offering skill delivery gate (#368)', () => {
     }
   });
 
+  it('fails the start with skill_install_failed when the skill FETCH is rejected', async () => {
+    const session = sessionRow(
+      'a0000000-0000-4000-8000-000000000001',
+      's0000000-0000-4000-8000-000000000368',
+    );
+    const row = promptRow(session.agentId, session.id);
+    const errors: Array<string | null> = [];
+    fixture = await createFixture({
+      seededSession: session,
+      seededOutbox: row,
+      skillRevisions: revisions,
+      // The console-side fetch refuses (e.g. a bound or an unfetchable pin):
+      // no install frame is ever sent, so this is never a host `io` reply.
+      skillPrepare: async () => {
+        throw new Error('skill_too_large');
+      },
+      startError: async (_agentId, code) => {
+        errors.push(code);
+      },
+    });
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(errors).toEqual(['skill_install_failed']));
+      expect(
+        messages.some(
+          (message) =>
+            (message.command as { kind?: string } | undefined)?.kind === 'install_skills',
+        ),
+      ).toBe(false);
+      expect(
+        messages.some(
+          (message) => (message.command as { kind?: string } | undefined)?.kind === 'prompt',
+        ),
+      ).toBe(false);
+      expect(row.deliveredAt).toBeNull();
+      // Not executable, so the agent cannot report as running.
+      expect(fixture.registry.canExecute(fixture.agentA.agent.id)).toBe(false);
+    } finally {
+      socket.close();
+    }
+  });
+
   it('fails the start and releases no prompt when the host reports a failed install', async () => {
     const session = sessionRow(
       'a0000000-0000-4000-8000-000000000001',
