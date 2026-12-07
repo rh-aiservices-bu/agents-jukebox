@@ -32,7 +32,9 @@ bus message is information, never an approval.
 A session started by the orchestra's loop (`scripts/orchestra/worker-loop.sh`,
 with `JUKEBOX_SEAT` set) runs under this amendment; every session outside it
 keeps the rules above unchanged. The operating model is
-`docs/development/coding-orchestra.md` (#403).
+`docs/development/coding-orchestra.md` (#403). **Owner-ratified as written
+on 2026-12-07** (the guard exception was reviewed at the same time; its
+limits are recorded in `docs/development/agent-profile.md` § Run modes).
 
 - **Implementer seats** (`JUKEBOX_SEAT=omp-1|omp-2|omp-3|strong`) may push
   their issue branch and open the pull request against the milestone branch
