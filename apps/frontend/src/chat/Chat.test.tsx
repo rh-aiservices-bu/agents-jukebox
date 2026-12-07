@@ -826,6 +826,140 @@ describe('Chat', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
+  // #375 — the deadline is only judged while its target conversation is the
+  // one the page reads. An answer stored offscreen must never surface as a
+  // wake failure; a real outage still fails once the backlog proves no answer.
+  it('an answer stored while the target is offscreen never becomes a wake failure', async () => {
+    vi.useFakeTimers();
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    const s2Backlog: { events: SessionEvent[]; nextSeq: number } = { events: [], nextSeq: 0 };
+    stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: { status: 200, body: s2Backlog },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`POST ${SESSIONS_PATH}/s2/messages`]: {
+          status: 202,
+          body: { sessionId: 's2', seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await flushMicrotasks();
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`);
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await flushMicrotasks();
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    // The target's stream closes with the switch: while s1 is on screen
+    // nobody reads s2, so its deadline cannot be judged from here.
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
+    await flushMicrotasks();
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
+    act(() => streams.current()?.open());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    // The answer arrived meanwhile, but only s2's backlog can show it: no
+    // failure and no Retry while the target is offscreen.
+    expect(screen.queryByText(WAKE_TIMEOUT_MESSAGE)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    s2Backlog.events = [messageEvent({ seq: 3, role: 'agent', text: 'The answer', final: true })];
+    s2Backlog.nextSeq = 3;
+    fireEvent.click(screen.getAllByRole('button', { name: /Newest topic/ })[0] as HTMLElement);
+    await flushMicrotasks();
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream?after=3`);
+    act(() => streams.current()?.open());
+    // The backlog read on return proves the answer (it is shown); the failed
+    // deadline was never real.
+    await flushMicrotasks();
+    expect(screen.getByText('The answer')).toBeInTheDocument();
+    expect(screen.queryByText(WAKE_TIMEOUT_MESSAGE)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.queryByText('Waking the agent…')).toBeNull();
+  });
+
+  it('a real outage while the target is offscreen fails once its backlog proves no answer', async () => {
+    vi.useFakeTimers();
+    const newest: SessionSummary = { ...SESSION, id: 's2', title: 'Newest topic' };
+    const older: SessionSummary = { ...SESSION, id: 's1', title: 'Older topic' };
+    const mock = stubApi(
+      handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [newest, older] } },
+        [`GET ${SESSIONS_PATH}/s2/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`GET ${SESSIONS_PATH}/s1/events?limit=500`]: {
+          status: 200,
+          body: { events: [], nextSeq: 0 },
+        },
+        [`POST ${SESSIONS_PATH}/s2/messages`]: {
+          status: 202,
+          body: { sessionId: 's2', seq: 2, agentStatus: 'starting', wakeTimeoutMs: 60_000 },
+        },
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        streamFactory={streams.factory}
+      />,
+    );
+    await flushMicrotasks();
+    act(() => streams.current()?.open());
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'Wake up' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await flushMicrotasks();
+    expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
+    await flushMicrotasks();
+    act(() => streams.current()?.open());
+    // The gateway stayed out: the deadline passes while s1 is on screen, but
+    // the failure is deferred until the target is observed.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.queryByText(WAKE_TIMEOUT_MESSAGE)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /Newest topic/ })[0] as HTMLElement);
+    await flushMicrotasks();
+    expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`);
+    act(() => streams.current()?.open());
+    // No answer in the backlog: the past-due deadline is a real failure now.
+    await flushMicrotasks();
+    expect(screen.getByText(WAKE_TIMEOUT_MESSAGE)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await flushMicrotasks();
+    expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(1);
+    expect(
+      mock.mock.calls.filter(([input]) => String(input) === `${SESSIONS_PATH}/s2/messages`),
+    ).toHaveLength(1);
+  });
+
   it('a wake-on-open failure is replaced by a cap refusal, not shown twice', async () => {
     const openCopy = 'The maximum number of running agents has been reached (1).';
     const messageCopy =
