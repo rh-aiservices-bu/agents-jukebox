@@ -318,17 +318,18 @@ describeWithDatabase('session message accept — stop-first serialization (#374 
     const { s, pool, agent, sessionId } = await setup();
     try {
       await runningQuiet(pool, agent.id);
-      // The idle stop committed, then the reconciler CLAIMED it: a live lease
-      // means the stop may already be dispatching, so the old host can be
-      // retiring. The accept wakes but must leave the prompt to the claim's
-      // aborted-stop drain or the replacement's hello — never a frame into a
-      // closing socket.
+      // The idle stop committed and its claim is DISPATCHING: the durable
+      // token is set (a lease alone is any other claim — #462 r19). The
+      // accept wakes but must leave the prompt to the claim's aborted-stop
+      // drain or the replacement's hello — never a frame into a closing
+      // socket.
       const runtimeStore = bindAgentRuntimeStore(pool);
       await runtimeStore.setDesiredState(agent.id, 'stopped', SYSTEM);
       await pool.query(
         `UPDATE agent_runtime SET lease_holder = 'reconciler-test',
                 lease_expires_at = now() + interval '60 seconds',
-                next_attempt_at = now() + interval '60 seconds'
+                next_attempt_at = now() + interval '60 seconds',
+                stop_intent = 'stop-token'
           WHERE agent_id = $1`,
         [agent.id],
       );
