@@ -19,6 +19,14 @@ export const OFFERING_REVISION_PATTERN = /^[0-9a-f]{40}$/;
 
 export const OFFERING_ID_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 
+/** #369 r4 — a credential named after a DECLARED offering connection id
+ *  follows the schema's id pattern (which, unlike the user-name rules, may
+ *  end in `-`); the backend still requires the id to be declared by the
+ *  agent's offering. */
+export function isConnectionCredentialName(name: string): boolean {
+  return OFFERING_ID_PATTERN.test(name);
+}
+
 export const OFFERING_VERSION_PATTERN =
   /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$/;
 
@@ -400,6 +408,12 @@ export const OFFERING_ERROR_CODES = [
   'offering_source_unavailable',
   'binding_unresolved',
   'idempotency_conflict',
+  // #368 — skill delivery bounds and safety. A bound is never a truncation.
+  'skill_too_large',
+  'skill_too_many_files',
+  'skill_path_too_deep',
+  'skill_path_invalid',
+  'skill_limit_exceeded',
 ] as const;
 export type OfferingErrorCode = (typeof OFFERING_ERROR_CODES)[number];
 

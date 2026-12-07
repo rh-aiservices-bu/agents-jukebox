@@ -109,9 +109,22 @@ export async function createEnumerationApp(deps?: {
             maxDocumentBytes: 1024,
             cacheEntries: 1,
             cacheMaxBytes: 1024,
+            skills: {
+              maxBytesPerSkill: 1024,
+              maxFilesPerSkill: 1,
+              maxDepthPerSkill: 1,
+              maxSkillsPerOffering: 1,
+              maxBytesPerOffering: 1024,
+            },
           },
           resolveOffering: async () => {
             throw new Error('enumeration stub: resolveOffering is never called');
+          },
+          skills: {
+            bounds: { maxBytesPerSkill: 1024, maxFilesPerSkill: 1, maxDepthPerSkill: 1 },
+            async prepare() {
+              return [];
+            },
           },
         },
         requests: {
@@ -180,6 +193,12 @@ export async function createEnumerationApp(deps?: {
     },
     sessions: {
       ...sessions,
+      skillInstalls: {
+        async listConfirmed() {
+          return new Map<string, string>();
+        },
+        async record() {},
+      },
       frameRate: 100,
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
       // #356 — the route registers; the auth gate answers before any decide.

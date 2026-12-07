@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -194,9 +194,24 @@ export async function startHost(
     stop: async () => {
       host.stop();
       await console.stop();
+      // #368 — installed skills are read-only; unlock before removing.
+      makeWritable(home);
       rmSync(home, { recursive: true, force: true });
     },
   };
+}
+
+function makeWritable(directory: string): void {
+  try {
+    chmodSync(directory, 0o755);
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        makeWritable(join(directory, entry.name));
+      }
+    }
+  } catch {
+    // Already gone.
+  }
 }
 
 export function delay(ms: number): Promise<void> {

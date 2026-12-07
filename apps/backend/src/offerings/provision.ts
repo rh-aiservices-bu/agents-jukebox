@@ -152,7 +152,21 @@ export interface ProvisionDeps {
   recordAllowedHosts(agentId: string, hosts: readonly string[]): Promise<void>;
   recordHostsError(agentId: string, code: string | null): Promise<void>;
   recordStartError(agentId: string, code: string): Promise<void>;
-  clearStartError(agentId: string): Promise<void>;
+  /** #368 r4 — confirmation-guarded: returns false and clears nothing when
+   *  the recorded failure is a skill delivery error. */
+  clearStartError(agentId: string): Promise<boolean>;
+  /** #368 r4 — the offering-skill confirmations for a generation. Absent = a
+   *  skills agent is always reported not-ready (fail closed). */
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
+  /** #369 — store the request's first task with the new agent. Absent = a
+   *  request carrying a first task fails closed (it is never dropped). The
+   *  text is conversation content: it is written once here and never logged,
+   *  audited or copied into the agents row (invariant 9). */
+  firstTasks?: {
+    record(agentId: string, text: string, createdBy: string): Promise<void>;
+  };
   /** Bounded wait for a concurrent winner to record its agent (#367 r1):
    *  default 7000 ms; tests set 0 to exercise the in-progress answer. */
   provisionPollMs?: number;
@@ -476,17 +490,61 @@ async function collectUnsupported(
   };
 }
 
+/** #368 r4 — how many recorded skills lack a confirmation for the agent's
+ *  current generation. A missing seam fails closed. */
+async function pendingSkillCount(deps: ProvisionDeps, agent: Agent): Promise<number> {
+  const revisions = agent.offering?.skillRevisions ?? [];
+  if (revisions.length === 0) return 0;
+  if (deps.skillInstalls === undefined) return revisions.length;
+  const confirmed = await deps.skillInstalls.listConfirmed(agent.id, agent.generation);
+  return revisions.filter((revision) => confirmed.get(revision.id) !== revision.revision).length;
+}
+
+/** Append one missing entry unless the same kind+name+code is already there
+ *  (#368 r5): a failed same-key retry keeps exactly one `start` failure and
+ *  exactly one distinct `skill_install_pending` entry. */
+function appendMissing(
+  setup: AgentSetupResponse,
+  entry: AgentSetupResponse['missing'][number],
+): AgentSetupResponse {
+  const duplicate = setup.missing.some(
+    (existing) =>
+      existing.kind === entry.kind &&
+      existing.name === entry.name &&
+      (existing.code ?? '') === (entry.code ?? ''),
+  );
+  if (duplicate) {
+    return setup;
+  }
+  return { ready: false, missing: [...setup.missing, entry] };
+}
+
+/** The skill-install state is part of readiness (#368 r4): a skills agent
+ *  without its confirmation rows never reports `ready`. */
+function withSkillPending(setup: AgentSetupResponse): AgentSetupResponse {
+  return appendMissing(setup, {
+    kind: 'start',
+    name: 'skills',
+    code: 'skill_install_pending',
+  });
+}
+
 async function setupForAgent(
   deps: ProvisionDeps,
   agent: Agent,
   connections: readonly OfferingConnection[],
-): Promise<AgentSetupResponse> {
-  return computeOfferingSetup({
+): Promise<{ setup: AgentSetupResponse; connectionReady: boolean }> {
+  const computed = await computeOfferingSetup({
     connections,
     resolveBinding: deps.resolveBinding,
     attachedProviderNames: await deps.listAttachedProviderNames(agent.id),
     credentialNames: await deps.listCredentialNames(agent.id),
   });
+  const pending = await pendingSkillCount(deps, agent);
+  return {
+    setup: pending > 0 ? withSkillPending(computed) : computed,
+    connectionReady: computed.ready,
+  };
 }
 
 function releaseFor(resolved: ResolvedOffering): AgentOfferingRelease {
@@ -597,10 +655,7 @@ function withStartError(setup: AgentSetupResponse, code: string | undefined): Ag
   if (code === undefined) {
     return setup;
   }
-  return {
-    ready: false,
-    missing: [...setup.missing, { kind: 'start', name: 'start', code }],
-  };
+  return appendMissing(setup, { kind: 'start', name: 'start', code });
 }
 
 /** The remaining steps after the row exists: providers, hosts, setup. A
@@ -612,7 +667,7 @@ async function finishProvisioning(
   agent: Agent,
   offering: Offering,
   guard?: () => Promise<void>,
-): Promise<AgentSetupResponse> {
+): Promise<{ setup: AgentSetupResponse; startable: boolean }> {
   const providerNames: string[] = [];
   for (const connection of offering.configuration.connections) {
     if (connection.source === 'organization' && connection.bindingRef !== undefined) {
@@ -666,7 +721,11 @@ async function finishProvisioning(
     await deps.recordHostsError(agent.id, code);
     hostsFailure = { kind: 'hosts', name: 'hosts', code };
   }
-  const computed = await setupForAgent(deps, agent, offering.configuration.connections);
+  const { setup: computed, connectionReady } = await setupForAgent(
+    deps,
+    agent,
+    offering.configuration.connections,
+  );
   let setup = withProvisioningEntries(computed, refused);
   if (attachFailure !== undefined) {
     setup = { ready: false, missing: [...setup.missing, attachFailure] };
@@ -674,7 +733,13 @@ async function finishProvisioning(
   if (hostsFailure !== undefined) {
     setup = { ready: false, missing: [...setup.missing, hostsFailure] };
   }
-  return setup;
+  // The sandbox must start for its channel to install the skills, so the
+  // START decision uses `startable` (connections/hosts/providers), while the
+  // published setup carries the pending-skill state.
+  return {
+    setup,
+    startable: connectionReady && attachFailure === undefined && hostsFailure === undefined,
+  };
 }
 
 /** Start when the setup is complete; a cap refusal propagates (the route
@@ -842,7 +907,7 @@ async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<Provisi
       current = fresh.agent;
     }
   }
-  const base = await setupForAgent(deps, current, connections);
+  const { setup: base, connectionReady } = await setupForAgent(deps, current, connections);
   let setup = withProvisioningEntries(base, current.offeringPendingOpenings ?? []);
   if (current.offeringHostsError !== undefined) {
     setup = {
@@ -867,15 +932,23 @@ async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<Provisi
       ],
     };
   }
-  if (base.ready && resumedPartial) {
+  if (connectionReady && resumedPartial) {
     // The resumed step completed the setup: start now (the runtime treats an
-    // already-running agent as an idempotent no-op), cap-aware.
+    // already-running agent as an idempotent no-op), cap-aware. A skill
+    // install can only happen once the sandbox runs, so pending skills do not
+    // block the start; they keep the SETUP not-ready.
     const started = await startProvision(
       deps,
       current,
       withProvisioningEntries(base, current.offeringPendingOpenings ?? []),
     );
     setup = started.setup;
+    // Re-read after the conditional clear: a typed skill failure survives it
+    // and must stay surfaced on the retry.
+    const fresh = await deps.store.getAgentWithShares(current.id).catch(() => undefined);
+    if (fresh?.agent.offeringStartError !== undefined) {
+      setup = withStartError(setup, fresh.agent.offeringStartError);
+    }
   } else if (current.offeringStartError !== undefined) {
     setup = withStartError(setup, current.offeringStartError);
   }
@@ -1063,6 +1136,15 @@ export async function executeProvision(
       // Ensure the PVC on the resume path too. An already-Existing claim is
       // success; every other volume error is mapped to the shipped 507/502.
       await guard();
+      if (request.firstTask !== undefined) {
+        if (deps.firstTasks === undefined) {
+          // Wiring failure, never a silent drop of the user's task.
+          throw new Error('first-task store is not wired');
+        }
+        // ON CONFLICT DO NOTHING: a resume of the same key carries the same
+        // text (the hash covers it), so this never duplicates.
+        await deps.firstTasks.record(agent.id, request.firstTask, ownerSub);
+      }
       try {
         await deps.provisionVolume({
           agentId: agent.id,
@@ -1077,11 +1159,11 @@ export async function executeProvision(
         }
       }
       const setupBase = await finishProvisioning(deps, agent, resolved.offering, guard);
-      let setup = setupBase;
+      let setup = setupBase.setup;
       let outcome: ProvisionOutcome = 'provisioned';
       let refusal: AgentErrorBody | undefined;
-      if (setupBase.ready) {
-        const started = await startProvision(deps, agent, setupBase, guard);
+      if (setupBase.startable) {
+        const started = await startProvision(deps, agent, setupBase.setup, guard);
         setup = started.setup;
         outcome = started.outcome;
         refusal = started.refusal;

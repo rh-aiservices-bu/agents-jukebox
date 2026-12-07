@@ -61,7 +61,7 @@ import { EditAgentModal } from '../components/EditAgentModal';
 import { useAuth } from '../contexts/AuthContext';
 import { useNotifications } from '../contexts/NotificationContext';
 import { listEnabledHarnesses } from '../lib/adminApi';
-import { getAgent } from '../lib/agentApi';
+import { getAgent, getAgentSetup } from '../lib/agentApi';
 import {
   useAgentPresenceNotifications,
   useAgentStatusNotifications,
@@ -168,6 +168,9 @@ export function AgentPage() {
   const { addNotification } = useNotifications();
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [reloadKey, setReloadKey] = useState(0);
+  // #369 r4 — the setup status drives a visible "Complete setup" action; an
+  // unavailable status never blocks the page.
+  const [setupMissing, setSetupMissing] = useState(false);
   const [activeTab, setActiveTab] = useState<
     'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
   >('terminal');
@@ -378,6 +381,27 @@ export function AgentPage() {
     };
   }, [id, storeLoaded, idMissing, storeName, storeRole, detailId, detailName, detailRole]);
 
+  const readyAgentId = view.kind === 'ready' ? view.agent.id : null;
+  // #369 r4 — a failed setup read leaves the page exactly as before (no
+  // action), never a toast or a blank.
+  useEffect(() => {
+    setSetupMissing(false);
+    if (readyAgentId === null) {
+      return;
+    }
+    let cancelled = false;
+    void getAgentSetup(readyAgentId)
+      .then((setup) => {
+        if (!cancelled) {
+          setSetupMissing(setup.missing.length > 0);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [readyAgentId]);
+
   if (view.kind === 'loading') {
     return (
       <Bullseye>
@@ -492,6 +516,14 @@ export function AgentPage() {
             </Content>
           </div>
           <Flex gap={{ default: 'gapSm' }}>
+            {canManage && setupMissing && (
+              <Button
+                variant="secondary"
+                onClick={() => navigate(`/agents/${encodeURIComponent(agent.id)}/setup`)}
+              >
+                Complete setup
+              </Button>
+            )}
             <AgentLifecycleActions agent={{ ...agent, status }} showOpen={false} />
             {/* #113 — the harness web UI, only when the catalog row declares
                 one (`appPath` is server-computed; absent = not computed,

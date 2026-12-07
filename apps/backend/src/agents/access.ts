@@ -115,6 +115,14 @@ export const RUNNING_LIMIT_REACHED = (limit: number): AgentErrorBody =>
     'running_limit_reached',
     `the agent owner has the maximum of ${limit} agents running; stop one to start another`,
   );
+// #369 r2 — a manual start of an offering agent whose setup is incomplete
+// (409): the missing entries ride the body as names/kinds only, never a
+// value. A recoverable typed start failure and a recorded network opening do
+// not block a retry (the page and the gate agree on that list).
+export const SETUP_INCOMPLETE: AgentErrorBody = agentError(
+  'setup_incomplete',
+  'the agent setup is incomplete; finish the missing entries before starting it',
+);
 // #143 — the kept-volume bound: 409, owner-scoped, self-resolvable by
 // purging a kept volume or deleting this agent's data. Owner wording mirrors
 // RUNNING_LIMIT_REACHED: an admin deleting someone else's agent is refused

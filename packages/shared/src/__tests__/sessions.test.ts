@@ -217,6 +217,36 @@ describe('session frames and commands (#351)', () => {
     ).toBe(false);
     expect(isSessionCommand({ kind: 'prompt', sessionId: 's1', text: 42 })).toBe(false);
   });
+
+  it('requires string identities on install commands and results', () => {
+    const revision = 'a'.repeat(40);
+    const command = {
+      kind: 'install_skills',
+      installId: 'install-1',
+      skillId: 'demo',
+      revision,
+      chunkIndex: 0,
+      chunks: 1,
+      done: true,
+      entry: { path: 'SKILL.md', mode: 0o644, bytesBase64: '' },
+    };
+    expect(isSessionCommand(command)).toBe(true);
+    expect(isSessionCommand({ ...command, skillId: ['demo'] })).toBe(false);
+    expect(isSessionCommand({ ...command, revision: 0 })).toBe(false);
+    expect(isSessionCommand({ ...command, installId: ['install-1'] })).toBe(false);
+
+    const result = {
+      type: 'skill_installed',
+      installId: 'install-1',
+      skillId: 'demo',
+      revision,
+      ok: true,
+    };
+    expect(isSessionFrame(result)).toBe(true);
+    expect(isSessionFrame({ ...result, skillId: ['demo'] })).toBe(false);
+    expect(isSessionFrame({ ...result, revision: 0 })).toBe(false);
+    expect(isSessionFrame({ ...result, installId: {} })).toBe(false);
+  });
 });
 
 describe('channel constants and the endpoint predicate (#351)', () => {
@@ -224,7 +254,7 @@ describe('channel constants and the endpoint predicate (#351)', () => {
     expect(SESSION_EVENT_PAYLOAD_MAX_BYTES).toBe(245_760);
     expect(SESSION_FRAME_MAX_BYTES).toBe(262_144);
     expect(SESSION_MESSAGE_MAX_BYTES).toBe(32_768);
-    expect(SESSION_PROTOCOL_VERSION).toBe(1);
+    expect(SESSION_PROTOCOL_VERSION).toBe(2);
     expect(SESSION_HOST_PATH).toBe('/usr/local/bin/jukebox-session-host');
     expect(SESSION_CHANNEL_BINARIES).toEqual([SESSION_HOST_PATH]);
     expect(SESSION_ENV_NAMES).toEqual({

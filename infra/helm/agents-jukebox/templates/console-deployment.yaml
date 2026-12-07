@@ -273,6 +273,28 @@ spec:
             - name: OFFERING_CACHE_MAX_BYTES
               value: {{ $offerings.cacheMaxBytes | int | quote }}
             {{- end }}
+            {{- with $offerings.skills }}
+            {{- if not (kindIs "invalid" .maxBytesPerSkill) }}
+            - name: OFFERING_SKILL_MAX_BYTES
+              value: {{ .maxBytesPerSkill | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .maxFilesPerSkill) }}
+            - name: OFFERING_SKILL_MAX_FILES
+              value: {{ .maxFilesPerSkill | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .maxDepthPerSkill) }}
+            - name: OFFERING_SKILL_MAX_DEPTH
+              value: {{ .maxDepthPerSkill | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .maxSkills) }}
+            - name: OFFERING_SKILLS_MAX
+              value: {{ .maxSkills | int | quote }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .maxBytesTotal) }}
+            - name: OFFERING_SKILLS_MAX_BYTES
+              value: {{ .maxBytesTotal | int | quote }}
+            {{- end }}
+            {{- end }}
             # File PATHS only — the console reads each path to a Buffer;
             # secret material never transits env (invariant 6).
             - name: OPENSHELL_CLIENT_CERT

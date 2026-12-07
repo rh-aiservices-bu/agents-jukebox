@@ -1,4 +1,4 @@
-import type { Agent, Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentSetupResponse, Harness } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -18,6 +18,7 @@ import {
   registerSharedRegistryRoutes,
 } from './admin/index.js';
 import type { AgentCaller } from './agents/access.js';
+import { computeAgentSetup } from './agents/agent-setup.js';
 import {
   type AgentLimits,
   type AgentRuntime,
@@ -70,6 +71,7 @@ import {
   type SessionApiStores,
   type SessionBus,
   type SessionPermissionStore,
+  type SessionService,
   type SessionStores,
   type SessionStreamLimits,
   type SessionStreams,
@@ -117,6 +119,12 @@ export interface CreateAppOptions {
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
     harnessStore?: HarnessStore;
+    // #368 r3 — the offering-skill confirmations for the start route's
+    // `starting` verdict. Optional like the rest of the block: absent = an
+    // agent with recorded skills never reports `running` after a start.
+    skillInstalls?: {
+      listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+    };
     // #94 — the DB quotas singleton: present = the create cap reads
     // `max_agents_per_user`, the start route enforces
     // `max_running_agents_per_user`, and `GET /api/quotas` +
@@ -132,7 +140,7 @@ export interface CreateAppOptions {
     // Production wires both (index.ts); absent = the routes stay off for
     // DB-free test apps.
     provisioning?: {
-      offerings: Pick<Offerings, 'config' | 'resolveOffering'>;
+      offerings: Pick<Offerings, 'config' | 'resolveOffering' | 'skills'>;
       requests: ProvisionRequestStore;
       /** #367 r1 — the bounded concurrent-winner wait (ms); absent = 7000. */
       provisionPollMs?: number;
@@ -140,6 +148,11 @@ export interface CreateAppOptions {
       provisionLeaseMs?: number;
       /** #367 r4 — the heartbeat timer (ms); absent = 1000. */
       provisionHeartbeatMs?: number;
+      /** #369 — the first task stored with a new agent (migration 033).
+       *  Absent = a request carrying one fails closed. */
+      firstTasks?: {
+        record(agentId: string, text: string, createdBy: string): Promise<void>;
+      };
     };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
@@ -526,19 +539,82 @@ export async function registerRoutes(
     });
   }
 
+  // #369 r2 — the ONE setup readiness read (the same computation
+  // `GET /api/agents/:id/setup` answers): the channel's first-task gate, the
+  // manual start gate and the credential auto-start's delivery attempt all
+  // consult it. Absent without an agents block (no setup surface exists).
+  const setupInspection =
+    options?.agents === undefined
+      ? undefined
+      : (() => {
+          const agentsBlock = options.agents;
+          const inspect = (agent: Agent): Promise<AgentSetupResponse> =>
+            computeAgentSetup(agent, {
+              resolveBinding: async (bindingRef) => {
+                const registry = agentsBlock.sharedRegistry;
+                if (registry === undefined) {
+                  return undefined;
+                }
+                const rows = await registry.getSharedProvidersByNames([bindingRef]);
+                return rows[0]?.providerName;
+              },
+              attachedProviderNames: async (agentId) => {
+                const registry = agentsBlock.sharedRegistry;
+                return registry === undefined
+                  ? []
+                  : (await registry.listAttachedSharedProviders(agentId)).map(
+                      (row) => row.providerName,
+                    );
+              },
+              credentialNames: async (agentId) => {
+                const credentialStore = agentsBlock.credentials?.store;
+                return credentialStore === undefined
+                  ? []
+                  : (await deriveCredentialEnvVars(credentialStore)(agentId)).map(
+                      (row) => row.name,
+                    );
+              },
+              ...(agentsBlock.skillInstalls === undefined
+                ? {}
+                : { skillInstalls: agentsBlock.skillInstalls }),
+            });
+          return {
+            inspect,
+            isReady: async (agentId: string) => {
+              const row = await agentsBlock.store.getAgentWithShares(agentId);
+              return row !== undefined && (await inspect(row.agent)).ready;
+            },
+          };
+        })();
+  const inspectSetup = setupInspection?.inspect;
+  const isSetupReady = setupInspection?.isReady;
+  // #369 r6 — the session service is registered later; the start route and
+  // the credential hook reach its readiness-recovery delivery through this
+  // late binding (route handlers run after boot).
+  let sessionService: SessionService | undefined;
+
   // #353 — the channel needs the term/apps dispatcher's shared table and the
   // agent store. Registered after the term surface (order is irrelevant: the
   // dispatcher closes over the array and is installed once below).
   if (options?.sessions !== undefined && options.agents !== undefined) {
+    const agentStore = options.agents.store;
     registerSessionChannelRoutes({
       ...options.sessions,
-      store: options.agents.store,
+      store: agentStore,
       upgradeRoutes,
       log: app.log,
       registry: channelRegistry,
+      // #368 — skill delivery is part of provisioning; an app without it
+      // keeps today's behavior (and fails closed only when an agent actually
+      // declares skills).
+      ...(options.agents.provisioning === undefined
+        ? {}
+        : { skills: options.agents.provisioning.offerings.skills }),
+      setOfferingStartError: (agentId, error) => agentStore.setOfferingStartError(agentId, error),
       ...(sessionBus === undefined
         ? {}
         : { publish: (event) => sessionBus.publish(event.sessionId, event) }),
+      ...(isSetupReady === undefined ? {} : { isSetupReady }),
     });
   }
 
@@ -622,6 +698,16 @@ export async function registerRoutes(
       revocation,
       harnessStore,
       quotas,
+      // #368 r3 — confirmation-only start status.
+      ...(options.agents.skillInstalls === undefined
+        ? {}
+        : { skillInstalls: options.agents.skillInstalls }),
+      // #369 r2 — the manual start gate (delivery happens only from the
+      // channel's executable welcome or a readiness retry on a live host).
+      ...(inspectSetup === undefined ? {} : { inspectSetup }),
+      onStarted: async (agent) => {
+        await sessionService?.tryDeliverFirstTask(agent.id);
+      },
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
@@ -688,6 +774,9 @@ export async function registerRoutes(
             : { publicOrigin: options.auth.config.publicOrigin },
         offerings: options.agents.provisioning.offerings,
         requests: options.agents.provisioning.requests,
+        ...(options.agents.skillInstalls === undefined
+          ? {}
+          : { skillInstalls: options.agents.skillInstalls }),
         ...(options.agents.provisioning.provisionPollMs !== undefined
           ? { provisionPollMs: options.agents.provisioning.provisionPollMs }
           : {}),
@@ -697,6 +786,9 @@ export async function registerRoutes(
         ...(options.agents.provisioning.provisionHeartbeatMs !== undefined
           ? { provisionHeartbeatMs: options.agents.provisioning.provisionHeartbeatMs }
           : {}),
+        ...(options.agents.provisioning.firstTasks === undefined
+          ? {}
+          : { firstTasks: options.agents.provisioning.firstTasks }),
         lockWaitMs: options.agents.lockWaitMs,
       });
     }
@@ -747,7 +839,7 @@ export async function registerRoutes(
       sessionBus !== undefined &&
       channelRegistry !== undefined
     ) {
-      registerSessionRoutes(app, {
+      sessionService = registerSessionRoutes(app, {
         loadAgentForUser,
         adminGroup,
         projectionOf: (agentId) => runtime.projectionOf(agentId),
@@ -774,6 +866,14 @@ export async function registerRoutes(
         channels: channelRegistry,
         streams: sessionStreams,
         permissions: options.sessions.permissions,
+        ...(options.sessions.firstTasks === undefined
+          ? {}
+          : { firstTasks: options.sessions.firstTasks }),
+        ...(isSetupReady === undefined ? {} : { isSetupReady }),
+        firstTaskAgent: async (agentId) => {
+          const row = await store.getAgentWithShares(agentId);
+          return row === undefined ? undefined : { id: row.agent.id, name: row.agent.name };
+        },
       });
     }
   }
@@ -853,10 +953,20 @@ export async function registerRoutes(
             if (!setup.ready) {
               return;
             }
+            // #369 r6 — the setup may become ready while a host is already
+            // connected and executable: retry the delivery through the
+            // session service (it writes nothing without such a channel, so
+            // a `starting` sandbox or a cap refusal keeps the task
+            // undelivered with no marker).
             const status = await agents.runtime.statusOf(row.agent);
-            if (status === 'running' || status === 'starting' || status === 'stopping') {
+            if (status === 'running' || status === 'starting') {
+              await sessionService?.tryDeliverFirstTask(agentId);
               return;
             }
+            if (status === 'stopping') {
+              return;
+            }
+            // The same cap-aware start the manual route runs.
             if (agents.quotas !== undefined) {
               const refusal = await checkRunningCap({
                 agent: row.agent,
@@ -866,6 +976,8 @@ export async function registerRoutes(
                 runtime: agents.runtime,
               });
               if (refusal !== undefined) {
+                // Surface the refusal on the setup status; the task stays
+                // undelivered.
                 await agents.store.setOfferingStartError(agentId, refusal.error.code);
                 return;
               }
@@ -875,10 +987,15 @@ export async function registerRoutes(
               // the gateway start (a synchronous start would be undone by the
               // next reconcile, whose desired state is `stopped`).
               await agents.runtime.requestStart(row.agent, { type: 'user', sub: caller.sub });
-              await agents.store.setOfferingStartError(agentId, null);
+              // #368 r3 — one conditional UPDATE: a typed skill failure is
+              // cleared by the channel's confirmation only, never by a start.
+              await agents.store.clearOfferingStartError(agentId);
+              // #369 r6 — retry only when a live executable host exists.
+              await sessionService?.tryDeliverFirstTask(agentId);
             } catch (err) {
               // Persist the failure so `GET setup` (and a same-key replay)
               // sees the `start` entry; the credential answer is unchanged.
+              // No delivery: the task waits for a real start.
               const code = err instanceof AgentRuntimeError ? err.code : 'start_failed';
               await agents.store.setOfferingStartError(agentId, code);
             }

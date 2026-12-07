@@ -18,6 +18,7 @@ import {
 } from '@agents-jukebox/shared';
 
 import { createOfferingFetcher, type OfferingFetchDeps } from './fetch.js';
+import { createSkillFetcher, type SkillDelivery } from './skills.js';
 import type {
   OfferingInput,
   OfferingsConfig,
@@ -51,6 +52,8 @@ export interface Offerings {
     offering: Offering,
     supported: { harnesses: readonly string[]; interfaces: readonly string[] },
   ): void;
+  /** #368 — offering skill delivery to the session channel. */
+  readonly skills: SkillDelivery;
   /** Drop the pinned-document cache (tests and operator tooling only). */
   clearCache(): void;
 }
@@ -61,10 +64,12 @@ function documentSha256(text: string): string {
 
 export function createOfferings(config: OfferingsConfig, deps: OfferingFetchDeps = {}): Offerings {
   const fetcher = createOfferingFetcher(config, deps);
+  const skillFetcher = createSkillFetcher(config, deps);
   const maxBytes = config.maxDocumentBytes;
 
   return {
     config,
+    skills: skillFetcher,
     async resolveOffering(input: OfferingInput): Promise<ResolvedOffering> {
       if ('document' in input) {
         const offering = validateOfferingDocument(input.document, {
@@ -98,7 +103,10 @@ export function createOfferings(config: OfferingsConfig, deps: OfferingFetchDeps
     },
     unsupportedRequirements: unsupportedOfferingRequirements,
     assertSupported: validateSupportedRequirements,
-    clearCache: () => fetcher.clearCache(),
+    clearCache: () => {
+      fetcher.clearCache();
+      skillFetcher.clearCache();
+    },
   };
 }
 
@@ -113,6 +121,12 @@ export {
 export type { OfferingFetchDeps, OfferingTransport } from './fetch.js';
 export { createOfferingFetcher } from './fetch.js';
 export { loadOfferingSchemas } from './schemas.js';
+export {
+  createSkillFetcher,
+  type PreparedSkill,
+  type SkillDelivery,
+  type SkillFile,
+} from './skills.js';
 export {
   assertOfferingReference,
   rawContentUrl,

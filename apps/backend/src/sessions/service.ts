@@ -50,6 +50,8 @@ import type {
 } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { SessionBus } from './bus.js';
+import type { FirstTaskStore } from './channel.js';
+import { deliverGatedFirstTask } from './first-task.js';
 import type { ChannelRegistry } from './registry.js';
 
 /** Console session ids are UUIDs; a malformed one is normalized to
@@ -270,6 +272,10 @@ export interface SessionService {
     agentId: string;
     sessionId: string;
   }): Promise<SessionResult<{ sessionId: string }>>;
+  /** #369 r6 — retry the first-task delivery when the setup becomes ready
+   *  while a live executable host is already connected. Writes nothing
+   *  without one; never throws. */
+  tryDeliverFirstTask(agentId: string): Promise<void>;
 }
 
 export function createSessionService(deps: {
@@ -277,8 +283,9 @@ export function createSessionService(deps: {
   bus: SessionBus;
   /** #374 (fix r10) — `requestDrain` runs the channel's ordered outbox walk
    *  (the hello drain) after a wake restored `running` on a still-live
-   *  sandbox; the delivery decision is the pick's reason. */
-  channels: Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
+   *  sandbox; the delivery decision is the pick's reason. #368 — `canExecute`
+   *  gates immediate commands until the offering skills confirm. */
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute' | 'requestDrain'>;
   /** #375 — the durable projection (one DB read; no gateway call). The
    *  message accept reads it under its own agents-row lock instead (#374
    *  fix r8, `AppendSessionOptions.agentLock`), so this serves the cancel
@@ -297,6 +304,11 @@ export function createSessionService(deps: {
   /** #375 — SESSION_WAKE_TIMEOUT_S × 1000, projected into the 202. */
   wakeTimeoutMs: number;
   log: Pick<FastifyBaseLogger, 'warn'>;
+  /** #369 r6 — readiness-recovery delivery: the task store, the readiness
+   *  gate and the agent lookup (title) it needs. Absent = no delivery. */
+  firstTasks?: FirstTaskStore;
+  isSetupReady?: (agentId: string) => Promise<boolean>;
+  firstTaskAgent?: (agentId: string) => Promise<Pick<Agent, 'id' | 'name'> | undefined>;
 }): SessionService {
   const {
     stores,
@@ -314,7 +326,10 @@ export function createSessionService(deps: {
    *  never a request failure: the row stays undelivered and #353's reconnect
    *  flush replays it, the host de-duplicating by command id. */
   function flushCommand(agentId: string, command: { id: string; payload: SessionCommand }): void {
-    if (!channels.has(agentId)) return;
+    // #368 — a live channel whose offering skills are not confirmed yet must
+    // not execute anything: the row stays queued and the channel's flush
+    // delivers it after the confirmations.
+    if (!channels.has(agentId) || !channels.canExecute(agentId)) return;
     try {
       channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
     } catch (err) {
@@ -647,6 +662,49 @@ export function createSessionService(deps: {
         return failure(404, SESSION_NOT_FOUND);
       }
       return { ok: true, value: { sessionId } };
+    },
+
+    async tryDeliverFirstTask(agentId) {
+      if (
+        deps.firstTasks === undefined ||
+        deps.isSetupReady === undefined ||
+        deps.firstTaskAgent === undefined
+      ) {
+        return;
+      }
+      try {
+        const agent = await deps.firstTaskAgent(agentId);
+        if (agent === undefined) {
+          return;
+        }
+        // The helper itself requires a connected, executable channel before
+        // writing, so a `starting` sandbox with no host writes nothing.
+        const delivered = await deliverGatedFirstTask(
+          {
+            firstTasks: deps.firstTasks,
+            channels,
+            isSetupReady: deps.isSetupReady,
+            publish: (event) => bus.publish(event.sessionId, event),
+            log,
+          },
+          agent,
+        );
+        // #369 r7 — the committed commands go out now on the live channel
+        // (the welcome's own flush cannot run again without a reconnect).
+        // The shared flush path re-checks the channel and leaves the rows
+        // undelivered until the host's `command_ack`, exactly like every
+        // other command. A second trigger has no delivery to dispatch.
+        if (delivered !== undefined) {
+          for (const command of delivered.commands) {
+            flushCommand(agentId, command);
+          }
+        }
+      } catch (err) {
+        log.warn(
+          { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'first task readiness delivery failed',
+        );
+      }
     },
   };
 }

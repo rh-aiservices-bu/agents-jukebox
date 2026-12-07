@@ -31,6 +31,7 @@ import {
 } from '../lib/agentApi';
 import {
   validateConfigHost,
+  validateConnectionCredentialName,
   validateCredentialEnvVar,
   validateCredentialHosts,
   validateCredentialName,
@@ -39,7 +40,12 @@ import {
 import { ApiError } from '../lib/api';
 
 export type CredentialModalMode =
-  | { kind: 'add' }
+  | {
+      kind: 'add';
+      /** #369 — the setup page's connection id: the credential name is
+       *  prefilled with it and read-only (the documented convention). */
+      fixedName?: string;
+    }
   | { kind: 'replace'; credential: AgentCredential };
 
 // Replace-mode 409 recovery: the name is read-only there, so the user needs a
@@ -58,7 +64,9 @@ export interface CredentialModalProps {
 export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialModalProps) {
   const isReplace = mode.kind === 'replace';
   const existing = isReplace ? mode.credential : undefined;
-  const [name, setName] = useState(existing?.name ?? '');
+  const fixedName = mode.kind === 'add' ? mode.fixedName : undefined;
+  const nameLocked = isReplace || fixedName !== undefined;
+  const [name, setName] = useState(existing?.name ?? fixedName ?? '');
   const [envVar, setEnvVar] = useState(existing?.envVar ?? '');
   const [hosts, setHosts] = useState<string[]>(existing?.hosts ?? []);
   const [hostValue, setHostValue] = useState('');
@@ -97,7 +105,13 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
 
   const submit = async (): Promise<void> => {
     const next: CredentialErrors = {
-      name: validateCredentialName(name),
+      // #369 r4 — a fixed (setup-page) name is a declared connection id and
+      // follows the offering schema's id pattern; user-chosen names keep the
+      // regular rules.
+      name:
+        fixedName !== undefined
+          ? validateConnectionCredentialName(name)
+          : validateCredentialName(name),
       envVar: validateCredentialEnvVar(envVar),
       hosts: validateCredentialHosts(hosts),
       value: validateCredentialValue(value),
@@ -207,7 +221,7 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
               id="credential-name"
               isRequired
               value={name}
-              readOnlyVariant={isReplace ? 'default' : undefined}
+              readOnlyVariant={nameLocked ? 'default' : undefined}
               aria-describedby="credential-name-helper"
               validated={errors.name ? 'error' : 'default'}
               onChange={(_e, v) => {

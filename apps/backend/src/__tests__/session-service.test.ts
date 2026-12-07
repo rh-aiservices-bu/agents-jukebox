@@ -104,6 +104,7 @@ async function makeHarness(opts?: {
     stores: memory.api,
     bus,
     channels: {
+      canExecute: () => true,
       has: () => opts?.live ?? false,
       send: (agentId, frame) => {
         sends.push({ agentId, frame });

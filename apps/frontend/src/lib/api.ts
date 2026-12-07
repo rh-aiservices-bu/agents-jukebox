@@ -15,16 +15,28 @@ export const AUTH_UNAUTHORIZED_EVENT = 'auth:unauthorized';
 export class ApiError extends Error {
   readonly status: number; // 0 for a network failure
   readonly code: string; // API error.code, or 'network_error' / `http_${status}`
+  // #370 — the 422 refusals (`offering_unsupported`, `binding_unresolved`)
+  // carry a top-level `requirements` array naming the rule that failed; the
+  // from-offering modal renders those names. Other errors carry none.
+  readonly requirements: readonly string[];
+
   /** #375 — carried by the message route's cap refusal (409): the
    *  deploy-time wake wait, so the client bounds its retried start exactly as
    *  it would the 202's waking state. Absent on every other error. */
   readonly wakeTimeoutMs?: number;
 
-  constructor(status: number, code: string, message: string, wakeTimeoutMs?: number) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requirements: readonly string[] = [],
+    wakeTimeoutMs?: number,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.requirements = requirements;
     if (wakeTimeoutMs !== undefined) {
       this.wakeTimeoutMs = wakeTimeoutMs;
     }
@@ -38,6 +50,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   try {
     const body = (await res.json()) as {
       error?: { code?: string; message?: string } | string;
+      requirements?: unknown;
       /** #375 — additive on the cap refusal only. */
       wakeTimeoutMs?: unknown;
     };
@@ -50,11 +63,15 @@ async function toApiError(res: Response): Promise<ApiError> {
       typeof error.code === 'string' &&
       typeof error.message === 'string'
     ) {
+      const requirements = Array.isArray(body.requirements)
+        ? body.requirements.filter((rule): rule is string => typeof rule === 'string')
+        : [];
       const wait = body.wakeTimeoutMs;
       return new ApiError(
         res.status,
         error.code,
         error.message,
+        requirements,
         typeof wait === 'number' && Number.isFinite(wait) && wait > 0 ? wait : undefined,
       );
     }

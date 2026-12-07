@@ -119,6 +119,17 @@ describe('AgentSharedProvidersSection', () => {
           available: [],
         },
       },
+      // A successful remove re-renders from the PUT response. Without this
+      // stub the fallback 404 makes the component's catch refresh the list
+      // from a late microtask (#274), which both misnames this case and lets
+      // the reload land after the file's afterEach unstubs fetch.
+      [`PUT ${attachedUrl()}`]: {
+        status: 200,
+        body: {
+          attached: [summary({ providerName: 'm8-qcbox-qwen-maas', displayName: 'Qwen (MaaS)' })],
+          available: [summary()],
+        },
+      },
     };
     const mock = stubApi(handlers);
     renderSection();
@@ -132,10 +143,13 @@ describe('AgentSharedProvidersSection', () => {
     );
     const call = mock.mock.calls.find(([, init]) => init?.method === 'PUT');
     expect(JSON.parse(String(call?.[1]?.body))).toEqual({ providerNames: ['m8-qcbox-qwen-maas'] });
+    // The PUT response re-renders the chips; settle it before the test ends so
+    // no state update outlives the stub.
+    await waitFor(() => expect(screen.queryByText('Claude (MaaS)')).not.toBeInTheDocument());
   });
 
   it('a 400 shared_provider_not_registered shows the gone message', async () => {
-    stubApi({
+    const mock = stubApi({
       [`GET ${attachedUrl()}`]: {
         status: 200,
         body: { attached: [], available: [summary()] },
@@ -157,6 +171,16 @@ describe('AgentSharedProvidersSection', () => {
     expect(
       await screen.findByText('This shared provider is no longer registered. Pick another.'),
     ).toBeInTheDocument();
+    // The failed PUT re-reads the list (the catch's `refresh`). That reload is
+    // dispatched from an async catch, so its render can land after this test
+    // returns — i.e. after the file's `afterEach` unstubs fetch, leaking a real
+    // GET (#274). Settling it here keeps the request on the stub and pins the
+    // re-read contract.
+    await waitFor(() =>
+      expect(mock.mock.calls.filter(([, init]) => (init?.method ?? 'GET') === 'GET')).toHaveLength(
+        2,
+      ),
+    );
   });
 
   it('a load failure shows the inline alert with Retry', async () => {

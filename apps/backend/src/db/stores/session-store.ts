@@ -339,6 +339,19 @@ export async function deleteSessionContent(
       await client.query('DELETE FROM session_permission_requests WHERE session_id = $1', [
         sessionId,
       ]);
+      // #369 r3 — the archived first task is conversation content too: the
+      // session content deletion clears its delivered text in the same
+      // transaction (the row and its delivered marker stay; migration 032's
+      // `content_deleted` flag is what allows the empty text).
+      await client.query(
+        `UPDATE first_tasks
+            SET text = '', content_deleted = true
+          WHERE agent_id = $1
+            AND session_id = $2
+            AND delivered_at IS NOT NULL
+            AND NOT content_deleted`,
+        [row.agent_id, sessionId],
+      );
       await client.query('COMMIT');
       return toSession(row);
     } catch (err) {
@@ -363,13 +376,54 @@ export async function deleteSessionContent(
  *  accident). A message append racing this delete is serialized by the
  *  session row lock; whichever commits last wins. */
 export async function deleteSession(
-  db: Queryable,
+  db: TransactionalDb,
   agentId: string,
   sessionId: string,
 ): Promise<boolean> {
-  const result = await db.query<{ id: string }>(
-    'DELETE FROM sessions WHERE id = $1 AND agent_id = $2 RETURNING id',
-    [sessionId, agentId],
-  );
-  return (result.rowCount ?? 0) > 0;
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      // #369 r6 — the SAME lock order as `deleteSessionContent`: the session
+      // row first, then `first_tasks`. A concurrent expiry and owner delete
+      // can therefore never hold each other's row (no deadlock); the plain
+      // uuid link in migration 033 permits acting on `first_tasks` afterwards.
+      const locked = await client.query<{ id: string }>(
+        'SELECT id FROM sessions WHERE id = $1 AND agent_id = $2 FOR UPDATE',
+        [sessionId, agentId],
+      );
+      if (locked.rows[0] === undefined) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      // #369 r5 — the archived first task's text follows the originating
+      // session's content: the owner's immediate delete scrubs it in the
+      // same transaction (the row and its delivered marker stay).
+      await client.query(
+        `UPDATE first_tasks
+            SET text = '', content_deleted = true
+          WHERE agent_id = $1
+            AND session_id = $2
+            AND delivered_at IS NOT NULL
+            AND NOT content_deleted`,
+        [agentId, sessionId],
+      );
+      await client.query('DELETE FROM sessions WHERE id = $1 AND agent_id = $2', [
+        sessionId,
+        agentId,
+      ]);
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
 }

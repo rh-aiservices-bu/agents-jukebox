@@ -54,6 +54,17 @@ describe('Agents page', () => {
     expect(buttons[0]).toBeEnabled();
   });
 
+  it('the Create from file action opens the from-offering modal (#370)', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<App />, { route: '/agents' });
+    expect(await screen.findByText('No agents yet')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Create from file' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Create agent from an offering file' }),
+    ).toBeInTheDocument();
+    expect(document.getElementById('create-from-offering-file')).not.toBeNull();
+  });
+
   it('populated, mixed roles: cards, owner text, shared badge, delete gating, lifecycle actions', async () => {
     const owned = { ...toSummary(AGENT_OWNED), status: 'off' as const };
     const shared = { ...toSummary(AGENT_SHARED), status: 'running' as const };

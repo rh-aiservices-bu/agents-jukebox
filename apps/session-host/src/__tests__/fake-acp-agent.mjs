@@ -202,6 +202,10 @@ async function onPrompt(message) {
         usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
       });
     }
+    case 'slow-new': {
+      chunk(sessionId, 'agent', 'm1', 'ok');
+      return respond(message.id, { stopReason: 'end_turn' });
+    }
     case 'big': {
       chunk(sessionId, 'agent', 'big', 'é'.repeat(150_000));
       return respond(message.id, { stopReason: 'end_turn' });
@@ -232,6 +236,12 @@ async function handle(message) {
   }
   if (message.method === 'session/new') {
     sessionCounter += 1;
+    // #450 — a slow harness: the first prompt must wait for this reply.
+    if (scenario === 'slow-new') {
+      const sessionId = `ses_fake_${sessionCounter}`;
+      await sleep(250);
+      return respond(message.id, { sessionId });
+    }
     return respond(message.id, { sessionId: `ses_fake_${sessionCounter}` });
   }
   if (message.method === 'session/load') {

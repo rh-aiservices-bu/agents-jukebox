@@ -22,8 +22,11 @@ import {
   offeringInvalid,
 } from './types.js';
 
-/** The only host the fetcher opens a TCP connection to. */
+/** The raw-content host the fetcher opens a TCP connection to. */
 export const OFFERING_RAW_HOST = 'raw.githubusercontent.com';
+/** The fixed archive host (#368): ONE pinned-commit tarball request per skill
+ *  (the owner's Q4 decision, 2026-12-06). Never a caller-supplied URL. */
+export const OFFERING_TARBALL_HOST = 'codeload.github.com';
 
 const RAW_CONTENT_BASE: Readonly<Record<string, string>> = {
   'github.com': `https://${OFFERING_RAW_HOST}`,
@@ -87,6 +90,20 @@ export function rawContentUrl(
     .map((segment) => encodeURIComponent(segment))
     .join('/');
   return `${base}${repository.pathname}/${revision}/${encodedPath}`;
+}
+
+/**
+ * The pinned-commit tarball URL for `<repository>` (#368): one request
+ * (`codeload.github.com/<repo>/tar.gz/<commit>`), no redirects, no branch or
+ * tag. The skill fetcher extracts only the pinned directory from the stream.
+ */
+export function repositoryTarballUrl(source: OfferingSourceConfig, revision: string): string {
+  const repository = new URL(source.repository);
+  if (repository.hostname !== 'github.com') {
+    throw new Error('offering source host is not supported');
+  }
+  const [owner, name] = repository.pathname.replace(/^\//, '').split('/');
+  return `https://${OFFERING_TARBALL_HOST}/${encodeURIComponent(owner ?? '')}/${encodeURIComponent(name ?? '')}/tar.gz/${encodeURIComponent(revision)}`;
 }
 
 /** The token PATH for a source: its own, else the deployment-wide default. */

@@ -8,18 +8,123 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
-## [0.8.0] — 2026-12-07
+## [0.8.1] — 2026-12-07
 
-The M25 offerings and M26 declarative-lifecycle releases. A portal user can
-provision an agent from an offering document with delegated identity, and an
-agent is now a declarative object: intent-only creates, desired state
-reconciled by a leased leader, a self-idle stop with keep-running and the
-agent hold, wake on message, and a session that resumes after a stop. The
-M26 live gate rows remain owed by the deployment owner; #462 lists the last
-two narrow stop/wake interleavings.
+Offering skills, the first task and the setup page, delivered through the
+session layer: a sandbox installs an agent's recorded offering skills over
+its authenticated channel before the first prompt runs, the provisioning
+first task opens a chat exactly once, and the console's setup page closes
+each remaining gap.
 
 ### Added
 
+- feat(m33): deliver the first task after the skills and add the setup page
+  (#369, M33) — the `firstTask` of a provisioning request is now stored once
+  in `first_tasks` (`033-first-tasks.sql`; the text never enters the agents
+  row, a log or an audit line) and delivered after the same confirmation gate
+  as the offering skills: one transaction creates the session, appends the
+  owner's user `message` event, enqueues `session_new` and then its `prompt`
+  and flips the delivered marker, so a reconnect or a concurrent confirmation
+  never delivers it twice and a failed transaction leaves it for the next
+  confirmation. Delivery waits for the agent's full setup status (skills
+  confirmed AND no missing entry) and is attempted at the channel
+  confirmation, a successful manual start and the credential save; a manual
+  start of an incomplete setup is refused with a typed 409 `setup_incomplete`
+  listing the missing kinds/names. The SPA gains `/agents/:id/setup`: it
+  lists every required connection by state (a satisfied one — attached
+  organization or saved credential — renders read-only Ready; refreshing
+  itself while a skill installation is pending) and the remaining issues by
+  kind, adds a user connection's credential through
+  the existing `POST /api/agents/:id/credentials` form with the connection id
+  as its prefilled read-only name (the value is never echoed), and offers
+  "Start and open chat" (cap-aware, and enabled to retry a typed start
+  failure; a refused start shows the server's copy) or "Finish later" for a
+  stopped agent (the agent page carries a "Complete setup" action while the
+  status reports missing entries). The first task is delivered only from the
+  channel's executable welcome, or by a readiness retry when the setup
+  becomes ready while a live executable host is connected (the retry also
+  dispatches the two committed commands on that socket in order) — a start
+  that never becomes ready or is cap-refused leaves it undelivered with no
+  marker;
+  the pending page refreshes a bounded number of times with a stable ready
+  view, and a credential named after a declared connection id (which may end
+  in `-`) is accepted. The delivered row records its originating session
+  (`first_tasks.session_id`, migration `033`); the retention sweep and the
+  owner's immediate session delete clear the archived text only for THAT
+  session's content (migration `032`; the row and its delivered marker stay,
+  `content_deleted` records the wipe) and both take the session row first so
+  a concurrent erasure cannot deadlock; a visit from a link survives the
+  OAuth round trip (the remembered internal path is restored at `/`).
+- feat(m33): a reference offering client, a console create-from-file action
+  and a provisioning guide (#370, M33) — `scripts/offering-client/create.mjs`
+  sends an offering document (YAML or JSON, capped locally at the console's
+  default 256 KiB) with a name and an idempotency key, prints the agent id,
+  its offering identity and the setup list, reads the setup status with
+  `--status`, and exits non-zero with the server's error code; it takes the
+  delegated token from an environment variable or a file and never prints,
+  writes or logs it. The clients page gains "Create from file": pick a YAML or
+  JSON offering, see a JSON-only summary (id, name, version, harness, image
+  registry, interfaces, required connections, network openings; YAML shows the
+  name and size and leaves the detail to the server), name the agent,
+  optionally give a first task and create it. The idempotency key is minted
+  for one exact submission (document, name, first task) and reused only by an
+  identical retry; editing any hashed field rotates it, a 422 lists every
+  refused rule name, and success opens the new agent. `docs/architecture/provisioning-guide.md`
+  documents both request forms, the rules and their error codes, the
+  idempotency key, the setup status and auto-start, the delegated identity
+  (the S20 exchange; the owner is the token's `sub`; never an administrator)
+  and what a client must never do.
+- feat(m33): deliver offering skills before the harness starts (#368, M33) —
+  an agent that records `skill_revisions` now has every pinned skill
+  directory installed before its first prompt is released. The console
+  fetches ONE pinned-commit tarball per skill (`codeload.github.com`, the
+  owner's Q4 decision) and extracts only the directory with a ustar parser
+  over `node:zlib` that honours pax extended-header paths, refuses
+  links/unknown entry types and unsafe paths, requires a root `SKILL.md`
+  (modes normalized to 0644; content never logged), enforces the operator
+  bounds per skill (5 MB / 200 files / depth 8) and per offering (20 skills
+  / 25 MB) as typed errors, and caches by repository, revision and
+  directory. A live channel is not executable until every skill confirms:
+  the session service queues prompts and `session_new` in the outbox, and
+  the host's per-chunk install ACKs (`<uuid>:<sequence>`) never reach the
+  UUID-only outbox. The session host assembles each
+  `install_skills` delivery atomically under the adapter's skill directory
+  (`$HOME/.config/opencode/skills/<id>/`), read-only and separate from
+  agent-written skills, and answers `skill_installed`; the console's
+  effective per-skill bounds ride the first frame and the host enforces them
+  under a compiled 64 MB / 1000 files / depth-32 ceiling, naming the bound it
+  refused. Each skill is published as `<skillDir>/<id>` — a symlink swapped
+  by one rename(2) into a versioned read-only directory, so a pin change
+  converges on the volume that survives recreate while the discovery path is
+  present at every instant; staging is checked on real paths, the skill
+  directory must resolve inside the agent home, every managed path is
+  `lstat`ed (a foreign symlink is refused, nothing is chmod'd through a
+  link), a version leaf is replaced only when it carries the installer's own
+  marker matching its leaf's own 40-hex name (an ordinary file, unmarked
+  directory or marker naming another revision is refused untouched and never
+  cleaned via a path rebuilt from the pin), the real-root check precedes a
+  same-revision no-op, and only a parseable 40-hex marker revision is
+  trusted. The session
+  channel protocol is version 2 for a skills agent, and a version-1 host is
+  refused at hello with `skill_install_unsupported`. A start reports
+  `starting`, never `running`, until the `agent_skill_installs` row for the
+  current generation exists; its clear is a conditional UPDATE that can never
+  remove a typed skill failure (only the channel's confirmation does), the
+  same-key provision retry reports the pending skills in the setup instead of
+  ready (each distinct setup entry appears once), and the frame guards
+  require string ids/revisions. A
+  confirmation is recorded per (agent, generation, skill) in
+  `032-agent-skill-installs.sql`, so a reconnect at the same generation does
+  not reinstall. The new
+  `install_skills` command and `skill_installed` result ride the existing
+  session channel in frames under the 256 KiB cap. Any fetch or install
+  failure — or an adapter/host without skill support — fails the start with
+  `skill_install_failed` / `skill_install_unsupported`, records it on the
+  setup status and releases no prompt, with no fallback to another revision.
+  New chart settings `offerings.skills.{maxBytesPerSkill,maxFilesPerSkill,
+  maxDepthPerSkill,maxSkills,maxBytesTotal}` render
+  `OFFERING_SKILL_{MAX_BYTES,MAX_FILES,MAX_DEPTH}` and
+  `OFFERING_SKILLS_{MAX,MAX_BYTES}`.
 - feat(m25): provision agents from offering documents (#367, M25) — `POST
   /api/agents/from-offering` creates an agent from a Record Store v0.2
   offering (the document itself, or a reference to an approved repository at
@@ -291,6 +396,15 @@ two narrow stop/wake interleavings.
 
 ### Fixed
 
+- fix(session-host): the first message of a new session waits for the
+  session to load instead of failing with `session_not_loaded` (#450) — the
+  host runs `session_new`, `session_load` and a prompt on one per-session
+  chain, so a prompt sent back to back with its session's creation (as the
+  chat's first turn does) executes after the load; `cancel` and the
+  permission decisions stay immediate. A slow-harness test proves the
+  ordering, and the same chain keeps the first task's `session_new` →
+  `prompt` pair ordered on the host.
+
 - fix(sessions): an accepted message is never lost to the old channel or to a
   replay (#374, M26) — the accept's flush is the locked projection's
   decision, the same one that chose the wake: only `running`/`starting`
@@ -316,6 +430,16 @@ two narrow stop/wake interleavings.
   running, keeping the sandbox and draining the prompts the `stopping`
   projection held back. The session-host image must be rebuilt for the live
   gate (the host ships inside the ocbox image).
+
+## [0.8.0] — 2026-12-07
+
+The M25 offerings and M26 declarative-lifecycle releases. A portal user can
+provision an agent from an offering document with delegated identity, and an
+agent is now a declarative object: intent-only creates, desired state
+reconciled by a leased leader, a self-idle stop with keep-running and the
+agent hold, wake on message, and a session that resumes after a stop. The
+M26 live gate rows remain owed by the deployment owner; #462 lists the last
+two narrow stop/wake interleavings.
 
 ## [0.7.0] — 2026-12-06
 

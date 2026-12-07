@@ -61,6 +61,53 @@ describe('CredentialModal', () => {
     expect(screen.getByText('api.github.com')).toBeInTheDocument();
   });
 
+  it('a fixed name is prefilled and read-only in add mode (#369)', () => {
+    renderWithProviders(
+      <CredentialModal
+        agentId={AGENT_ID}
+        mode={{ kind: 'add', fixedName: 'gitlab' }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const name = screen.getByLabelText('Name', { exact: false }) as HTMLInputElement;
+    expect(name.value).toBe('gitlab');
+    expect(name).toHaveAttribute('readonly');
+    // The value stays empty regardless of the fixed name (invariant 3).
+    expect(passwordValue().value).toBe('');
+  });
+
+  it('a fixed connection-id name ending in "-" passes the setup-page validation', async () => {
+    const mock = stubApi({
+      [`POST /api/agents/${AGENT_ID}/credentials`]: {
+        status: 201,
+        body: { ...CREDENTIAL, name: 'gitlab-' },
+      },
+    });
+    const onSaved = vi.fn();
+    renderWithProviders(
+      <CredentialModal
+        agentId={AGENT_ID}
+        mode={{ kind: 'add', fixedName: 'gitlab-' }}
+        onClose={vi.fn()}
+        onSaved={onSaved}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Environment variable', { exact: false }), {
+      target: { value: 'GITLAB_TOKEN' },
+    });
+    fireEvent.change(screen.getByLabelText('Add an authorized host'), {
+      target: { value: 'gitlab.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add host' }));
+    fireEvent.change(passwordValue(), { target: { value: SENTINEL } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    await vi.waitFor(() => expect(onSaved).toHaveBeenCalled());
+    const posts = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(String(posts[0]?.[1]?.body))).toMatchObject({ name: 'gitlab-' });
+  });
+
   it('submits the value in the POST body exactly once and clears it from the DOM', async () => {
     const mock = stubApi({
       [`POST /api/agents/${AGENT_ID}/credentials`]: { status: 201, body: CREDENTIAL },

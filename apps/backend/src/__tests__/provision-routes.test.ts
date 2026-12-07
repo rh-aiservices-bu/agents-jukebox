@@ -5,12 +5,13 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
-import type { Offering } from '@agents-jukebox/shared';
+import { agentSandboxName, type Offering } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AgentVolumeError } from '../agents/volumes.js';
 import { createApp } from '../app.js';
+import type { SandboxSummary } from '../gateway/client.js';
 import { buildLoggerOptions } from '../logging.js';
 import { createOfferings, type Offerings } from '../offerings/index.js';
 import {
@@ -20,6 +21,7 @@ import {
   TaskInputError,
 } from '../offerings/provision.js';
 import { DEFAULT_OFFERINGS_CONFIG } from '../offerings/types.js';
+import { createChannelRegistry, createSessionBus } from '../sessions/index.js';
 import {
   agentLifecycleStates,
   createFakeAgentRuntime,
@@ -37,6 +39,7 @@ import { createFakeCredentialGateway, createMemoryCredentialStore } from './help
 import { deferred } from './helpers/deferred.js';
 import { createMemoryHarnessStore } from './helpers/harnesses.js';
 import { createMemoryQuotasStore } from './helpers/quotas.js';
+import { createMemorySessions } from './helpers/sessions.js';
 import { createMemorySharedRegistryStore } from './helpers/shared-registry.js';
 
 const DOCUMENT = readFileSync(
@@ -195,6 +198,8 @@ interface Ctx {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
   registry: ReturnType<typeof createMemorySharedRegistryStore>;
   requests: ProvisionRequestStore;
+  /** #369 — the stored first tasks, keyed by agent id. */
+  firstTasks: Map<string, { text: string; createdBy: string }>;
   log: string[];
 }
 
@@ -209,6 +214,8 @@ async function buildApp(deps: {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
   registry: ReturnType<typeof createMemorySharedRegistryStore>;
   requests: ProvisionRequestStore;
+  /** #369 — a memory first-task store; absent = one is provided. */
+  firstTasks?: Map<string, { text: string; createdBy: string }>;
   networkGlobalAllow?: readonly string[];
   provisionPollMs?: number;
   provisionLeaseMs?: number;
@@ -220,8 +227,14 @@ async function buildApp(deps: {
     gateway: ReturnType<typeof createFakeCredentialGateway>;
   };
   harnessStore?: ReturnType<typeof createMemoryHarnessStore>;
+  /** #368 r4 — confirmations; absent = the fixture offering's skills are
+   *  already confirmed (the pre-#368 readiness expectations). */
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
   lines: string[];
 }): Promise<FastifyInstance> {
+  const firstTaskRows = deps.firstTasks ?? new Map<string, { text: string; createdBy: string }>();
   const stream = new Writable({
     write(chunk, _encoding, callback) {
       deps.lines.push(String(chunk));
@@ -248,9 +261,27 @@ async function buildApp(deps: {
       harnessStore: deps.harnessStore ?? createMemoryHarnessStore(),
       sharedRegistry: deps.registry,
       networkGlobalAllow: deps.networkGlobalAllow ?? ['*'],
+      skillInstalls:
+        deps.skillInstalls ??
+        ({
+          async listConfirmed() {
+            // The fixture offering's two skills at their pinned revisions.
+            return new Map([
+              ['code-troubleshooting', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+              ['code-review', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+            ]);
+          },
+        } satisfies {
+          listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+        }),
       provisioning: {
         offerings: provisioningOfferings(),
         requests: deps.requests,
+        firstTasks: {
+          async record(agentId, text, createdBy) {
+            if (!firstTaskRows.has(agentId)) firstTaskRows.set(agentId, { text, createdBy });
+          },
+        },
         ...(deps.provisionPollMs !== undefined ? { provisionPollMs: deps.provisionPollMs } : {}),
         ...(deps.provisionLeaseMs !== undefined ? { provisionLeaseMs: deps.provisionLeaseMs } : {}),
         ...(deps.provisionHeartbeatMs !== undefined
@@ -290,6 +321,7 @@ async function setup(opts?: {
     });
   }
   const requests = memoryRequests();
+  const firstTasks = new Map<string, { text: string; createdBy: string }>();
   const lines: string[] = [];
   const app = await buildApp({
     store,
@@ -297,12 +329,13 @@ async function setup(opts?: {
     runtime,
     registry,
     requests,
+    firstTasks,
     ...(opts?.networkGlobalAllow !== undefined
       ? { networkGlobalAllow: opts.networkGlobalAllow }
       : {}),
     lines,
   });
-  return { app, store, volumes, runtime, registry, requests, log: lines };
+  return { app, store, volumes, runtime, registry, requests, firstTasks, log: lines };
 }
 
 async function releaseFromFixture(document = OFFERING_DOCKUMENT) {
@@ -375,6 +408,40 @@ describe('#367 provisioning and setup', () => {
     expect(audits[0]).toContain('"outcome":"provisioned"');
     // No document content or task input reaches the log.
     expect(ctx.log.join('\n')).not.toContain('repositoryUrl');
+  });
+
+  it('stores the first task once, never in a log or audit line, and a replay does not duplicate it', async () => {
+    const headers = sessionHeaders(ctx.app, OWNER);
+    const payload = {
+      ...body('paul-agent', 'idem-key-0031'),
+      firstTask: 'Summarize the repository readme',
+    };
+    const first = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const agentId = (first.json() as { agent: { id: string } }).agent.id;
+    expect(ctx.firstTasks.get(agentId)).toEqual({
+      text: 'Summarize the repository readme',
+      createdBy: OWNER.sub,
+    });
+    expect(ctx.firstTasks.size).toBe(1);
+    // Invariant 9 — the task text never reaches a log or the audit line.
+    const audit = ctx.log.filter((line) => line.includes('"event":"agent.provision"'));
+    expect(audit).toHaveLength(1);
+    expect(ctx.log.join('\n')).not.toContain('Summarize the repository readme');
+
+    const replay = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload,
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(ctx.firstTasks.size).toBe(1);
   });
 
   it('same key + same body replays the agent without a second create/start', async () => {
@@ -1277,6 +1344,153 @@ describe('#367 provisioning and setup', () => {
     }
   });
 
+  it('a retry keeps a typed skill error and stays not-ready until confirmation', async () => {
+    const confirmed = new Map<string, string>();
+    const skillInstalls = {
+      async listConfirmed() {
+        return new Map(confirmed);
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      skillInstalls,
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0020'),
+      });
+      expect(first.statusCode).toBe(201);
+      const payload = first.json() as {
+        agent: { id: string };
+        setup: { ready: boolean; missing: Array<{ kind: string; name: string; code?: string }> };
+      };
+      // The sandbox still starts (its channel installs the skills), but the
+      // setup is not ready while the confirmation rows are absent.
+      expect(ctx.runtime.calls.filter((c) => c.op === 'requestStart')).toHaveLength(1);
+      expect(payload.setup.ready).toBe(false);
+      expect(payload.setup.missing).toContainEqual({
+        kind: 'start',
+        name: 'skills',
+        code: 'skill_install_pending',
+      });
+
+      // The channel's typed failure; the same key retries with no
+      // confirmation row.
+      await ctx.store.setOfferingStartError(payload.agent.id, 'skill_install_failed');
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0020'),
+      });
+      expect(retry.statusCode).toBe(200);
+      const retrySetup = (retry.json() as { setup: { ready: boolean; missing: unknown[] } }).setup;
+      expect(retrySetup.ready).toBe(false);
+      expect(retrySetup.missing).toContainEqual({
+        kind: 'start',
+        name: 'skills',
+        code: 'skill_install_pending',
+      });
+      expect(retrySetup.missing).toContainEqual({
+        kind: 'start',
+        name: 'start',
+        code: 'skill_install_failed',
+      });
+      // #368 r5 — exactly one failure entry and one distinct pending entry.
+      expect(
+        retrySetup.missing.filter(
+          (entry) => (entry as { code?: string }).code === 'skill_install_failed',
+        ),
+      ).toHaveLength(1);
+      expect(
+        retrySetup.missing.filter(
+          (entry) => (entry as { code?: string }).code === 'skill_install_pending',
+        ),
+      ).toHaveLength(1);
+      expect((await ctx.store.getAgentWithShares(payload.agent.id))?.agent.offeringStartError).toBe(
+        'skill_install_failed',
+      );
+
+      // The channel confirms (rows recorded) and clears the typed error.
+      confirmed.set('code-troubleshooting', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66');
+      confirmed.set('code-review', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66');
+      await ctx.store.setOfferingStartError(payload.agent.id, null);
+      const setupRead = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${payload.agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setupRead.json()).toMatchObject({ ready: true, missing: [] });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a failed same-key retry keeps exactly one start failure entry', async () => {
+    const failing = () =>
+      createFakeAgentRuntime({
+        startStatus: 'running',
+        statusOf: 'off',
+        failStart: 'agent_runtime_failed',
+      });
+    const requests = memoryRequests();
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: failing(),
+      registry: ctx.registry,
+      requests,
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0021'),
+      });
+      expect(first.statusCode).toBe(201);
+      expect(
+        (first.json() as { setup: { missing: Array<{ code?: string }> } }).setup.missing.filter(
+          (entry) => entry.code === 'agent_runtime_failed',
+        ),
+      ).toHaveLength(1);
+
+      const retryApp = await buildApp({
+        store: ctx.store,
+        volumes: ctx.volumes,
+        runtime: failing(),
+        registry: ctx.registry,
+        requests,
+        lines: [],
+      });
+      try {
+        const retry = await retryApp.inject({
+          method: 'POST',
+          url: '/api/agents/from-offering',
+          headers: sessionHeaders(retryApp, OWNER),
+          payload: body('paul-agent', 'idem-key-0021'),
+        });
+        expect(retry.statusCode).toBe(200);
+        const missing = (retry.json() as { setup: { missing: Array<{ code?: string }> } }).setup
+          .missing;
+        expect(missing.filter((entry) => entry.code === 'agent_runtime_failed')).toHaveLength(1);
+      } finally {
+        await retryApp.close();
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it('a post-commit start failure is one audited provision line and a setup entry', async () => {
     const lines: string[] = [];
     const runtime = createFakeAgentRuntime({
@@ -1957,6 +2171,429 @@ describe('#367 provisioning and setup', () => {
         ready: false,
         missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('accepts a credential named after a declared connection id that ends in "-"', async () => {
+    const document = OFFERING_DOCKUMENT.replace('    - id: github', '    - id: gitlab-');
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: createMemoryCredentialStore(), gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    try {
+      const declared = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'gitlab-',
+          envVar: 'GITLAB_TOKEN',
+          hosts: ['gitlab.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(declared.statusCode).toBe(201);
+      // A name that is not a declared connection id keeps the regular rules:
+      // the trailing punctuation is refused.
+      const undeclared = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'other-',
+          envVar: 'OTHER_TOKEN',
+          hosts: ['example.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(undeclared.statusCode).toBe(400);
+      expect((undeclared.json() as { error: { code: string } }).error.code).toBe(
+        'invalid_credential_name',
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a start that returns starting delivers nothing without a live channel', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({ statusOf: 'off', startStatus: 'starting' });
+    const memory = createMemorySessions();
+    await memory.firstTasks.record(agent.id, 'Wait for the host', OWNER.sub);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: ctx.registry,
+        harnessStore: createMemoryHarnessStore(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        provisioning: { offerings: provisioningOfferings(), requests: memoryRequests() },
+      },
+      sessions: {
+        ...memory,
+        sessionResumeSupported: async () => true,
+        frameRate: 100,
+        permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
+        permissions: memory.permissions,
+        bus: createSessionBus(),
+        registry: createChannelRegistry(),
+        streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      },
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      // The start was accepted (`starting`) but no host ever welcomed: the
+      // task is neither delivered nor marked.
+      expect(runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+      expect(memory.rows.size).toBe(0);
+      expect(memory.outbox).toHaveLength(0);
+      expect(await memory.firstTasks.deliver(agent.id, { title: 'demo' })).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('delivers when the setup becomes ready on an already connected executable host', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running', startStatus: 'running' });
+    const registry = createChannelRegistry();
+    // A connected, skill-confirmed host (a sentinel socket: the registry only
+    // reads `readyState`/`send` and `send` records the frames).
+    const sentinel = () => {
+      const frames: Array<{ type: string; id?: string; command?: { kind: string } }> = [];
+      const socket = {
+        readyState: 1,
+        send: (data: string) => frames.push(JSON.parse(data)),
+        close: () => undefined,
+      } as unknown as import('ws').WebSocket;
+      registry.register(agent.id, socket);
+      // #375 — a command frame waits for the hello drain; a live host that
+      // already drained is the state the readiness retry sees.
+      registry.markReady(agent.id, socket);
+      registry.setExecuteAllowed(agent.id, socket);
+      return { socket, frames };
+    };
+    const { frames } = sentinel();
+    const memory = createMemorySessions();
+    await memory.firstTasks.record(agent.id, 'Deliver on readiness', OWNER.sub);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: ctx.registry,
+        harnessStore: createMemoryHarnessStore(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        skillInstalls: {
+          async listConfirmed() {
+            // The fixture offering's two skills at their pinned revisions.
+            return new Map([
+              ['code-troubleshooting', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+              ['code-review', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+            ]);
+          },
+        },
+        provisioning: { offerings: provisioningOfferings(), requests: memoryRequests() },
+      },
+      sessions: {
+        ...memory,
+        sessionResumeSupported: async () => true,
+        frameRate: 100,
+        permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
+        permissions: memory.permissions,
+        bus: createSessionBus(),
+        registry,
+        streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      },
+    });
+    try {
+      // Saving the last required credential makes the setup ready while the
+      // host is already connected: the retry delivers exactly once.
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(memory.rows.size).toBe(1);
+      expect(memory.outbox).toHaveLength(2);
+      // #369 r7 — the committed commands reached the live socket in replay
+      // order without a reconnect, under the same command ids as the rows.
+      expect(frames.map((frame) => frame.command?.kind)).toEqual(['session_new', 'prompt']);
+      expect(frames.map((frame) => frame.id)).toEqual(memory.outbox.map((row) => row.id));
+      // Exactly one user-message event was written.
+      expect([...memory.eventsBySession.values()].flat()).toHaveLength(1);
+
+      // A reconnect (a fresh gated socket, re-confirmed) and another trigger
+      // never dispatch or deliver a second time.
+      const reconnected = sentinel();
+      const start = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/start`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(start.statusCode).toBe(200);
+      expect(reconnected.frames).toHaveLength(0);
+      expect(frames).toHaveLength(2);
+      expect(memory.rows.size).toBe(1);
+      expect(memory.outbox).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a cap-refused credential auto-start leaves the first task undelivered', async () => {
+    // Stopped, skill-free offering with one missing required tool credential;
+    // another owned agent fills the single running slot.
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const other = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'other-agent',
+      description: '',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+    });
+    const quotas = createMemoryQuotasStore({ maxRunningAgentsPerUser: 1 });
+    const runtime = createFakeAgentRuntime({ statusOf: 'off', startStatus: 'running' });
+    const otherSandbox = agentSandboxName(other.id);
+    runtime.setStatusMap(
+      new Map<string, SandboxSummary>([
+        [
+          otherSandbox,
+          {
+            id: 'sbx-other',
+            name: otherSandbox,
+            workspace: 'default',
+            phase: 'ready',
+            labels: { 'agents-jukebox.io/agent': other.id },
+            resourceVersion: '1',
+            serviceUrls: {},
+            restartCount: 0,
+          },
+        ],
+      ]),
+    );
+    const memory = createMemorySessions();
+    await memory.firstTasks.record(agent.id, 'Do the thing', OWNER.sub);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        quotas,
+        sharedRegistry: ctx.registry,
+        harnessStore: createMemoryHarnessStore(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        provisioning: { offerings: provisioningOfferings(), requests: memoryRequests() },
+      },
+      sessions: {
+        ...memory,
+        sessionResumeSupported: async () => true,
+        frameRate: 100,
+        permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
+        permissions: memory.permissions,
+        bus: createSessionBus(),
+        registry: createChannelRegistry(),
+        streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      },
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      // #372 — the credential save writes the running intent; the cap is the
+      // reconciler's (the route never calls the gateway). What this test
+      // pins is the delivery half: no session, no command, no marker.
+      expect(runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+      expect(memory.rows.size).toBe(0);
+      expect(memory.outbox).toHaveLength(0);
+      // The setup still reports the not-ready state while the skills are
+      // unconfirmed; the cap refusal itself is the projected error.
+      const setup = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setup.json()).toMatchObject({ ready: false });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the credential auto-start starts the agent when the last required credential completes setup', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: createMemoryCredentialStore(), gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      // The last required connection is satisfied: the hook starts the agent.
+      expect(runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+      const setupRead = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setupRead.json()).toEqual({ ready: true, missing: [] });
     } finally {
       await app.close();
     }
