@@ -1,0 +1,282 @@
+/**
+ * Offering setup page (#369, M33 item 25.6) — the one page where a user
+ * finishes the credential setup an offering agent needs before landing in the
+ * chat. It reads `GET /api/agents/:id/setup` (names and ids only) plus the
+ * agent detail's connection declarations, opens the existing credential form
+ * with the connection id as its read-only name (the documented convention),
+ * and starts the agent cap-aware.
+ *
+ * The page never holds, renders or echoes a credential value: the value lives
+ * only inside `CredentialModal` while it is open (invariant 3).
+ */
+import {
+  AGENT_ID_PATTERN,
+  type AgentDetail,
+  type AgentSetupMissingItem,
+  type AgentSetupResponse,
+  type OfferingConnection,
+} from '@agents-jukebox/shared';
+import {
+  Alert,
+  Bullseye,
+  Button,
+  Card,
+  CardBody,
+  CardTitle,
+  Content,
+  EmptyState,
+  EmptyStateActions,
+  EmptyStateBody,
+  EmptyStateFooter,
+  Label,
+  List,
+  ListItem,
+  PageSection,
+  Spinner,
+} from '@patternfly/react-core';
+import ExclamationCircleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-circle-icon';
+import ExclamationTriangleIcon from '@patternfly/react-icons/dist/esm/icons/exclamation-triangle-icon';
+import { useEffect, useState } from 'react';
+import { useNavigate, useParams } from 'react-router';
+import { CredentialModal } from '../components/CredentialModal';
+import { getAgent, getAgentSetup, mapLifecycleError, startAgent } from '../lib/agentApi';
+import { ApiError } from '../lib/api';
+
+type View =
+  | { kind: 'loading' }
+  | { kind: 'not-found' }
+  | { kind: 'error'; message: string }
+  | {
+      kind: 'ready';
+      agent: AgentDetail;
+      setup: AgentSetupResponse;
+    };
+
+const CONNECTION_KIND_LABEL: Record<OfferingConnection['kind'], string> = {
+  model: 'Model',
+  tool: 'Tool',
+};
+
+/** The copy for a missing entry that is not a user credential; the code (a
+ *  typed refusal) is the only extra detail and is never a value. */
+function missingCopy(item: AgentSetupMissingItem): string {
+  switch (item.kind) {
+    case 'shared-provider':
+      return `A shared provider is not registered for this offering (${item.name}). Ask an administrator to register it.`;
+    case 'binding':
+      return `A shared provider is registered but not attached (${item.name}). Re-save the agent to retry.`;
+    case 'provider':
+      return `The shared providers could not be attached (${(item.providers ?? []).join(', ')}). Re-save the agent to retry.`;
+    case 'network-opening':
+      return `The network host ${item.host ?? item.name} is not allowed by the administrator's policy. Request it from the agent's network page.`;
+    case 'hosts':
+      return "The agent's allowed hosts could not be saved. Retry the provisioning request.";
+    case 'start':
+      return item.code === undefined
+        ? 'The agent could not start. Fix the missing setup and start it again.'
+        : `The last start failed (${item.code}). Fix the missing setup and start it again.`;
+    default:
+      return 'This setup step is not complete.';
+  }
+}
+
+export function AgentSetup() {
+  const { id = '' } = useParams();
+  const navigate = useNavigate();
+  const [view, setView] = useState<View>({ kind: 'loading' });
+  const [reloadKey, setReloadKey] = useState(0);
+  const [credentialFor, setCredentialFor] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
+  useEffect(() => {
+    let cancelled = false;
+    setView({ kind: 'loading' });
+    if (!AGENT_ID_PATTERN.test(id)) {
+      setView({ kind: 'not-found' });
+      return;
+    }
+    const load = async (): Promise<void> => {
+      try {
+        const [agent, setup] = await Promise.all([getAgent(id), getAgentSetup(id)]);
+        if (!cancelled) {
+          setView({ kind: 'ready', agent, setup });
+        }
+      } catch (err) {
+        if (cancelled) {
+          return;
+        }
+        setView(
+          err instanceof ApiError && err.status === 404 && err.code === 'agent_not_found'
+            ? { kind: 'not-found' }
+            : {
+                kind: 'error',
+                message: err instanceof ApiError ? err.message : 'Failed to load the agent setup.',
+              },
+        );
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, reloadKey]);
+
+  if (view.kind === 'loading') {
+    return (
+      <Bullseye>
+        <Spinner aria-label="Loading agent setup" />
+      </Bullseye>
+    );
+  }
+
+  if (view.kind === 'not-found') {
+    return (
+      <PageSection isFilled>
+        <EmptyState titleText="Agent not found" headingLevel="h2" icon={ExclamationTriangleIcon}>
+          <EmptyStateBody>This agent does not exist, or it is not shared with you.</EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="primary" onClick={() => navigate('/agents')}>
+                Back to agents
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      </PageSection>
+    );
+  }
+
+  if (view.kind === 'error') {
+    return (
+      <PageSection isFilled>
+        <EmptyState
+          status="danger"
+          icon={ExclamationCircleIcon}
+          titleText="Could not load the agent setup"
+          headingLevel="h2"
+        >
+          <EmptyStateBody>{view.message}</EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="primary" onClick={() => setReloadKey((key) => key + 1)}>
+                Retry
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      </PageSection>
+    );
+  }
+
+  const { agent, setup } = view;
+  const connections = agent.offering?.connections ?? [];
+  const running = agent.status === 'running' || agent.status === 'starting';
+  const hasMissing = setup.missing.length > 0;
+
+  const openChat = (): void => {
+    setStartError(null);
+    navigate(`/agents/${encodeURIComponent(agent.id)}`);
+  };
+
+  const startAndOpen = async (): Promise<void> => {
+    setStartError(null);
+    setStarting(true);
+    try {
+      if (!running) {
+        await startAgent(agent.id);
+      }
+      openChat();
+    } catch (err) {
+      setStartError(mapLifecycleError(err));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
+    <PageSection>
+      <Content>
+        <Content component="h1">Set up {agent.name}</Content>
+        <Content component="p">
+          {setup.ready
+            ? 'Everything the agent needs is ready. Start it and open the chat.'
+            : 'Finish the steps below, then start the agent and open the chat.'}
+        </Content>
+      </Content>
+      {startError !== null && <Alert variant="danger" isInline isLiveRegion title={startError} />}
+      {hasMissing && (
+        <Card>
+          <CardTitle>Still needed</CardTitle>
+          <CardBody>
+            <List>
+              {setup.missing.map((item) => {
+                const connection =
+                  item.kind === 'connection'
+                    ? connections.find((candidate) => candidate.id === item.name)
+                    : undefined;
+                return (
+                  <ListItem key={`${item.kind}:${item.name}`}>
+                    {item.kind === 'connection' ? (
+                      <>
+                        <strong>{item.name}</strong>{' '}
+                        {connection !== undefined && (
+                          <Label isCompact color="blue">
+                            {CONNECTION_KIND_LABEL[connection.kind]} connection
+                          </Label>
+                        )}{' '}
+                        needs a credential.{' '}
+                        {connection?.description !== undefined && (
+                          <Content component="p">{connection.description}</Content>
+                        )}
+                        <Button variant="secondary" onClick={() => setCredentialFor(item.name)}>
+                          Add credential
+                        </Button>
+                      </>
+                    ) : (
+                      <span>{missingCopy(item)}</span>
+                    )}
+                  </ListItem>
+                );
+              })}
+            </List>
+          </CardBody>
+        </Card>
+      )}
+      {!hasMissing && (
+        <Alert
+          variant="success"
+          isInline
+          isLiveRegion
+          title={running ? 'The agent is running.' : 'The agent is ready to start.'}
+        />
+      )}
+      <Button
+        variant="primary"
+        isDisabled={!setup.ready || starting}
+        isLoading={starting}
+        onClick={() => void startAndOpen()}
+        data-testid="setup-start"
+      >
+        {running ? 'Open chat' : 'Start and open chat'}
+      </Button>{' '}
+      <Button variant="link" onClick={openChat} data-testid="setup-finish-later">
+        Finish later
+      </Button>
+      {credentialFor !== null && (
+        <CredentialModal
+          agentId={agent.id}
+          mode={{ kind: 'add', fixedName: credentialFor }}
+          onClose={() => setCredentialFor(null)}
+          onSaved={() => {
+            setCredentialFor(null);
+            // The credential-save hook may have started the agent; re-read
+            // the setup status so the page reflects it without a reload.
+            setReloadKey((key) => key + 1);
+          }}
+        />
+      )}
+    </PageSection>
+  );
+}

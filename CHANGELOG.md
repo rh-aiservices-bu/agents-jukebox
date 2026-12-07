@@ -10,6 +10,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(m33): deliver the first task after the skills and add the setup page
+  (#369, M33) — the `firstTask` of a provisioning request is now stored once
+  in `first_tasks` (`031-first-tasks.sql`; the text never enters the agents
+  row, a log or an audit line) and delivered after the same confirmation gate
+  as the offering skills: one transaction creates the session, appends the
+  owner's user `message` event, enqueues `session_new` and then its `prompt`
+  and flips the delivered marker, so a reconnect or a concurrent confirmation
+  never delivers it twice and a failed transaction leaves it for the next
+  confirmation. The SPA gains `/agents/:id/setup`: it lists each missing
+  setup entry by name and kind, adds a user connection's credential through
+  the existing `POST /api/agents/:id/credentials` form with the connection id
+  as its prefilled read-only name (the value is never echoed), and offers
+  "Start and open chat" (cap-aware; a refused start shows the server's copy)
+  or "Finish later" for a stopped agent. Saving the last required credential
+  still auto-starts the agent, and a visit from a link survives the OAuth
+  round trip (the remembered internal path is restored at `/`).
 - feat(m33): deliver offering skills before the harness starts (#368, M33) —
   an agent that records `skill_revisions` now has every pinned skill
   directory installed before its first prompt is released. The console

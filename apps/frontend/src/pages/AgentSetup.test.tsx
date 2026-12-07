@@ -1,0 +1,209 @@
+// #369 — the offering setup page: the missing list, the shared credential
+// form (connection id as its read-only name), the start action and the
+// stopped "Finish later" path. The value never echoes (invariant 3).
+import type { AgentDetail, AgentOfferingRelease } from '@agents-jukebox/shared';
+import { fireEvent, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { stubApi } from '../test/api';
+import { anonymousApi, authenticatedApi, ME_USER, makeAgent } from '../test/fixtures';
+import { renderWithProviders } from '../test/renderWithProviders';
+
+const AGENT_ID = '22222222-2222-4222-8222-222222222222';
+const SENTINEL = 'sentinel-credential-value';
+
+const CONNECTIONS = [
+  {
+    id: 'gitlab',
+    kind: 'tool',
+    source: 'user',
+    required: true,
+    description: 'The GitLab token the agent uses to read repositories.',
+  },
+  {
+    id: 'model',
+    kind: 'model',
+    source: 'organization',
+    bindingRef: 'model-binding',
+    required: true,
+    description: 'Model access.',
+  },
+] as const;
+
+// The page reads only the release's identity and connection declarations;
+// the full release shape is the backend's fixture, not this test's subject.
+const OFFERING = {
+  id: 'paul',
+  version: '1.3.1',
+  connections: CONNECTIONS,
+} as unknown as AgentOfferingRelease;
+
+function agentDetail(over: Partial<AgentDetail> = {}) {
+  return makeAgent({
+    id: AGENT_ID,
+    name: 'lisa-paul',
+    status: 'off',
+    offering: OFFERING,
+    ...over,
+  });
+}
+
+function setupHandlers(over: {
+  agent?: ReturnType<typeof agentDetail>;
+  setup?: Record<string, unknown>;
+  extra?: Record<string, { status: number; body?: unknown }>;
+}) {
+  return authenticatedApi(ME_USER, {
+    [`GET /api/agents/${AGENT_ID}`]: { status: 200, body: over.agent ?? agentDetail() },
+    [`GET /api/agents/${AGENT_ID}/setup`]: {
+      status: 200,
+      body: over.setup ?? {
+        ready: false,
+        missing: [
+          { kind: 'connection', name: 'gitlab' },
+          { kind: 'shared-provider', name: 'model-binding', bindingRef: 'model-binding' },
+        ],
+      },
+    },
+    ...over.extra,
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  sessionStorage.clear();
+});
+
+describe('AgentSetup', () => {
+  it('lists each missing connection with its kind and its add action, and keeps start disabled', async () => {
+    stubApi(setupHandlers({}));
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    expect(await screen.findByText('gitlab', { selector: 'strong' })).toBeInTheDocument();
+    expect(screen.getByText('Tool connection')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add credential' })).toBeInTheDocument();
+    // An unresolved organization binding is copy only — the user cannot add it.
+    expect(screen.getByText(/shared provider is not registered/i)).toBeInTheDocument();
+    expect(screen.getByTestId('setup-start')).toBeDisabled();
+  });
+
+  it('adds a credential through the existing route with the connection id as its read-only name', async () => {
+    const base = stubApi(
+      setupHandlers({
+        extra: {
+          [`POST /api/agents/${AGENT_ID}/credentials`]: {
+            status: 201,
+            body: {
+              id: 'cred-1',
+              name: 'gitlab',
+              envVar: 'GITLAB_TOKEN',
+              hosts: ['gitlab.com'],
+              createdAt: '2026-12-06T00:00:00.000Z',
+            },
+          },
+        },
+      }),
+    );
+    // The POST answers after the modal's focus trap has activated, so the
+    // unmount cannot race the trap's own timer (the production answer is a
+    // network round trip, not a resolved stub).
+    const mock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        // The frontend tsconfig lib predates `Promise.withResolvers`.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return base(input, init);
+    });
+    vi.stubGlobal('fetch', mock);
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    fireEvent.click(await screen.findByRole('button', { name: 'Add credential' }));
+    const name = screen.getByLabelText('Name', { exact: false });
+    expect(name).toHaveValue('gitlab');
+    expect(name).toHaveAttribute('readonly');
+    fireEvent.change(screen.getByLabelText('Environment variable', { exact: false }), {
+      target: { value: 'GITLAB_TOKEN' },
+    });
+    fireEvent.change(screen.getByLabelText('Add an authorized host'), {
+      target: { value: 'gitlab.com' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add host' }));
+    fireEvent.change(screen.getByLabelText('Value', { exact: false }), {
+      target: { value: SENTINEL },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    await vi.waitFor(() => {
+      const posts = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
+      expect(posts).toHaveLength(1);
+      expect(JSON.parse(String(posts[0]?.[1]?.body))).toEqual({
+        name: 'gitlab',
+        envVar: 'GITLAB_TOKEN',
+        hosts: ['gitlab.com'],
+        value: SENTINEL,
+      });
+    });
+    // The value never stays in the DOM (the modal unmounts after the save).
+    await vi.waitFor(() => expect(screen.queryByLabelText('Value', { exact: false })).toBeNull());
+    expect(document.body.innerHTML).not.toContain(SENTINEL);
+  });
+
+  it('starts the agent and opens the chat when the setup is ready', async () => {
+    stubApi(
+      setupHandlers({
+        setup: { ready: true, missing: [] },
+        extra: {
+          [`POST /api/agents/${AGENT_ID}/start`]: { status: 202, body: agentDetail() },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    const start = await screen.findByTestId('setup-start');
+    expect(start).toBeEnabled();
+    fireEvent.click(start);
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_ID}`),
+    );
+  });
+
+  it('a cap-refused start shows the server copy and does not navigate', async () => {
+    stubApi(
+      setupHandlers({
+        setup: { ready: true, missing: [] },
+        extra: {
+          [`POST /api/agents/${AGENT_ID}/start`]: {
+            status: 409,
+            body: {
+              error: {
+                code: 'running_limit_reached',
+                message: 'The owner already has the maximum number of running agents.',
+              },
+            },
+          },
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    fireEvent.click(await screen.findByTestId('setup-start'));
+    expect(
+      await screen.findByText('The owner already has the maximum number of running agents.'),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_ID}/setup`);
+  });
+
+  it('Finish later starts nothing and returns to the agent page', async () => {
+    const mock = stubApi(setupHandlers({}));
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    fireEvent.click(await screen.findByTestId('setup-finish-later'));
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(`/agents/${AGENT_ID}`),
+    );
+    const starts = mock.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(starts).toHaveLength(0);
+  });
+
+  it('an unauthenticated visit goes through login', async () => {
+    stubApi(anonymousApi());
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    expect(
+      await screen.findByRole('heading', { name: 'Log in to agents-jukebox' }),
+    ).toBeInTheDocument();
+  });
+});

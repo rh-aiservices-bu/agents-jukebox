@@ -288,8 +288,12 @@ Record Store v0.2 offering — the document is the base form:
 blueprint's alias, never both) maps the offering's input
 properties to values and is validated against the declared schema with
 defaults applied.
-`firstTask` is accepted for later delivery and is not persisted with the
-body (M33).
+`firstTask` is stored once in `first_tasks` (migration `031`) and delivered
+after the agent's skills are confirmed (#369): one transaction creates the
+session (title = the agent name), appends the owner's user `message` event,
+enqueues the `session_new` and `prompt` commands and sets the delivered
+marker, so a reconnect never delivers it twice. The text is conversation
+content — never in the agents row, a log or an audit line (invariant 9).
 
 Idempotency is per owner: the request hash covers the offering form, name,
 inputs and first task, never the key. The insert-or-conflict IS the claim:
@@ -415,6 +419,17 @@ convention). Names, ids and refs only — never a credential value.
 
 Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
 answers `{ ready: true, missing: [] }`.
+
+The SPA's `/agents/:id/setup` page (#369) reads this route plus the agent
+detail's connection declarations: each `kind: 'connection'` entry is a user
+connection whose "Add credential" opens the shared credential form with the
+connection id as its prefilled read-only name and posts the existing
+`POST /api/agents/:id/credentials` body (`envVar`, `hosts`, `value` — the
+value never echoes); any other entry is copy only. When `ready`, "Start and
+open chat" posts the start route (a 409 shows the route's own cap copy) and
+navigates to the agent page, whose Chat tab is the default for a declared
+harness; "Finish later" leaves the agent stopped and returns to the agent
+page. An unauthenticated visit goes through login and returns to the page.
 
 ### `GET /api/agents/:id`
 

@@ -30,6 +30,10 @@ export interface EnqueueOutboxInput {
   kind: SessionCommandKind;
   payload: SessionCommand;
   createdBy: string;
+  /** #369 — an explicit timestamp for a caller that inserts two commands in
+   *  one transaction and must fix their replay order (`session_new` before
+   *  its `prompt`). Absent = the column default (`now()`). */
+  createdAt?: Date;
 }
 
 interface OutboxDbRow {
@@ -61,8 +65,8 @@ function toOutbox(row: OutboxDbRow): OutboxRow {
 
 export async function enqueueOutbox(db: Queryable, input: EnqueueOutboxInput): Promise<OutboxRow> {
   const result = await db.query<OutboxDbRow>(
-    `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO session_outbox (id, agent_id, session_id, kind, payload, created_by, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()))
      RETURNING ${OUTBOX_COLUMNS}`,
     [
       input.id ?? randomUUID(),
@@ -71,6 +75,7 @@ export async function enqueueOutbox(db: Queryable, input: EnqueueOutboxInput): P
       input.kind,
       JSON.stringify(input.payload),
       input.createdBy,
+      input.createdAt ?? null,
     ],
   );
   const row = result.rows[0];

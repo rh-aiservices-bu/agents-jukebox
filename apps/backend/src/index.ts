@@ -368,7 +368,12 @@ async function run(): Promise<void> {
       // routes + the composer sites.
       sharedRegistry: sharedRegistryStore,
       // #367 — from-offering provisioning and the setup status.
-      provisioning: { offerings, requests: provisionRequests },
+      provisioning: {
+        offerings,
+        requests: provisionRequests,
+        // #369 — the same bound store the channel delivers from.
+        firstTasks: sessionStores.firstTasks,
+      },
       // #368 r3 — skill confirmations gate the start route's status.
       skillInstalls: {
         listConfirmed: (agentId, generation) => listAgentSkillInstalls(db, agentId, generation),

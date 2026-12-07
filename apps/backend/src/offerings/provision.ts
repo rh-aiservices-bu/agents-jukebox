@@ -160,6 +160,13 @@ export interface ProvisionDeps {
   skillInstalls?: {
     listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
   };
+  /** #369 — store the request's first task with the new agent. Absent = a
+   *  request carrying a first task fails closed (it is never dropped). The
+   *  text is conversation content: it is written once here and never logged,
+   *  audited or copied into the agents row (invariant 9). */
+  firstTasks?: {
+    record(agentId: string, text: string, createdBy: string): Promise<void>;
+  };
   /** Bounded wait for a concurrent winner to record its agent (#367 r1):
    *  default 7000 ms; tests set 0 to exercise the in-progress answer. */
   provisionPollMs?: number;
@@ -1129,6 +1136,15 @@ export async function executeProvision(
       // Ensure the PVC on the resume path too. An already-Existing claim is
       // success; every other volume error is mapped to the shipped 507/502.
       await guard();
+      if (request.firstTask !== undefined) {
+        if (deps.firstTasks === undefined) {
+          // Wiring failure, never a silent drop of the user's task.
+          throw new Error('first-task store is not wired');
+        }
+        // ON CONFLICT DO NOTHING: a resume of the same key carries the same
+        // text (the hash covers it), so this never duplicates.
+        await deps.firstTasks.record(agent.id, request.firstTask, ownerSub);
+      }
       try {
         await deps.provisionVolume({
           agentId: agent.id,

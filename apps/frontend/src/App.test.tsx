@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { rememberLoginReturn } from './lib/loginReturn';
 import { stubApi } from './test/api';
 import { anonymousApi, authenticatedApi, ME_ADMIN, makeHarnessEntry } from './test/fixtures';
 import { renderWithProviders } from './test/renderWithProviders';
@@ -15,6 +16,7 @@ vi.mock('./term/Terminal', () => {
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
+  sessionStorage.clear();
   document.documentElement.classList.remove('pf-v6-theme-dark');
 });
 
@@ -207,5 +209,27 @@ describe('App', () => {
     renderWithProviders(<App />, { route: '/agents/not-a-uuid' });
     await screen.findByText('Agent not found');
     expect(screen.getByRole('link', { name: 'Agents' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('#369 — an anonymous visit to the setup page is remembered across the login round trip', async () => {
+    stubApi(anonymousApi());
+    renderWithProviders(<App />, { route: '/agents/22222222-2222-4222-8222-222222222222/setup' });
+    expect(
+      await screen.findByRole('heading', { name: 'Log in to agents-jukebox' }),
+    ).toBeInTheDocument();
+    expect(sessionStorage.getItem('agents-jukebox.login-return')).toBe(
+      '/agents/22222222-2222-4222-8222-222222222222/setup',
+    );
+  });
+
+  it('#369 — the post-login root restores the remembered internal path and nothing else', async () => {
+    stubApi(authenticatedApi());
+    rememberLoginReturn('/agents/22222222-2222-4222-8222-222222222222/setup');
+    renderWithProviders(<App />, { route: '/' });
+    await waitFor(() =>
+      expect(screen.getByTestId('location')).toHaveTextContent(
+        '/agents/22222222-2222-4222-8222-222222222222/setup',
+      ),
+    );
   });
 });

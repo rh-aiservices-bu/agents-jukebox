@@ -4,7 +4,7 @@
 // flush. No test prints a frame body; the handler's log lines are captured to
 // prove they carry ids/codes/counts only.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { AgentOfferingRelease, OfferingSkillRevision } from '@agents-jukebox/shared';
 import {
@@ -31,6 +31,7 @@ import type { PreparedSkill } from '../offerings/skills.js';
 import {
   type ChannelKeyStore,
   type ChannelLog,
+  type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
   type SessionStore,
@@ -103,6 +104,8 @@ async function createFixture(opts?: {
   startError?: (agentId: string, error: string | null) => Promise<unknown>;
   /** Seeds the recorded start failure the channel may clear (#368 r2). */
   offeringStartError?: string;
+  /** #369 — an undelivered first task for agent A. */
+  firstTask?: { text: string; createdBy: string };
 }): Promise<ChannelFixture> {
   const store = createMemoryAgentStore();
   const offering =
@@ -125,6 +128,71 @@ async function createFixture(opts?: {
   const markedDelivered: string[] = [];
   const logs: string[] = [];
   const seq = new Map<string, number>();
+
+  // #369 — the first-task delivery, once: the marker is the map entry's
+  // removal, mirroring the SQL row's `delivered_at`.
+  const firstTaskRows = new Map<string, { text: string; createdBy: string }>();
+  if (opts?.firstTask !== undefined) {
+    firstTaskRows.set(a.id, opts.firstTask);
+  }
+  const firstTasks: FirstTaskStore = {
+    async record(agentId, text, createdBy) {
+      if (!firstTaskRows.has(agentId)) firstTaskRows.set(agentId, { text, createdBy });
+    },
+    async deliver(agentId, input) {
+      const task = firstTaskRows.get(agentId);
+      if (task === undefined) return undefined;
+      firstTaskRows.delete(agentId);
+      const sessionId = randomUUID();
+      const createdAt = new Date().toISOString();
+      sessions.set(sessionId, {
+        id: sessionId,
+        agentId,
+        harnessSessionId: null,
+        title: input.title,
+        state: 'active',
+        nextSeq: 2,
+        lastSeq: 1,
+        createdBy: task.createdBy,
+        createdAt,
+        lastEventAt: createdAt,
+        contentDeletedAt: null,
+      });
+      events.push({ sessionId, seq: 1 });
+      const command = {
+        agentId,
+        sessionId,
+        createdBy: task.createdBy,
+        createdAt,
+        deliveredAt: null,
+      };
+      outbox.push({
+        ...command,
+        id: randomUUID(),
+        kind: 'session_new',
+        payload: { kind: 'session_new', sessionId },
+      });
+      outbox.push({
+        ...command,
+        id: randomUUID(),
+        kind: 'prompt',
+        payload: { kind: 'prompt', sessionId, text: task.text },
+      });
+      return {
+        sessionId,
+        seq: 1,
+        hostEventId: `console:${randomUUID()}`,
+        type: 'message',
+        at: createdAt,
+        payload: {
+          role: 'user',
+          text: task.text,
+          final: true,
+          author: { sub: task.createdBy, name: task.createdBy },
+        },
+      } as SessionEvent;
+    },
+  };
 
   const keyStore: ChannelKeyStore = {
     async get(agentId: string): Promise<ChannelKeyRow | undefined> {
@@ -229,6 +297,7 @@ async function createFixture(opts?: {
       },
       async record() {},
     },
+    firstTasks,
     ...(opts?.skillPrepare === undefined
       ? {}
       : {
@@ -663,6 +732,67 @@ describe('session channel endpoint', () => {
     }
   });
 
+  it('delivers the first task once as a session with one user message and its two commands', async () => {
+    fixture = await createFixture({
+      firstTask: { text: 'Summarize the repository', createdBy: 'owner-sub' },
+    });
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages: Record<string, unknown>[] = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      // No seeded session means no resume ack — `session_new` and its
+      // `prompt` are the two frames.
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2));
+      const commands = messages.filter((message) => message.type === 'command');
+      const commandKinds = commands.map((message) => {
+        const command = message.command;
+        return typeof command === 'object' && command !== null && 'kind' in command
+          ? command.kind
+          : undefined;
+      });
+      expect(commandKinds).toEqual(['session_new', 'prompt']);
+      expect(commands[1]?.command).toMatchObject({
+        kind: 'prompt',
+        text: 'Summarize the repository',
+      });
+      expect(fixture.events).toHaveLength(1);
+      expect(fixture.published).toHaveLength(1);
+      expect(fixture.published[0]).toMatchObject({
+        type: 'message',
+        payload: {
+          role: 'user',
+          text: 'Summarize the repository',
+          final: true,
+          author: { sub: 'owner-sub' },
+        },
+      });
+      expect(fixture.outbox).toHaveLength(2);
+
+      // A reconnect replays the unacked commands but never delivers a second
+      // session or a second user message.
+      const second = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+      const secondMessages: Record<string, unknown>[] = [];
+      second.on('message', (data) => secondMessages.push(JSON.parse(data.toString())));
+      try {
+        second.send(hello(fixture.agentA.agent.id));
+        await vi.waitFor(() =>
+          expect(secondMessages.filter((message) => message.type === 'command')).not.toHaveLength(
+            0,
+          ),
+        );
+        expect(fixture.events).toHaveLength(1);
+        expect(fixture.published).toHaveLength(1);
+        expect(fixture.outbox).toHaveLength(2);
+        expect(fixture.sessions.size).toBe(1);
+      } finally {
+        second.close();
+      }
+    } finally {
+      socket.close();
+    }
+  });
+
   it('refuses a mismatching Origin with 403', async () => {
     fixture = await createFixture();
     await expect(
@@ -755,6 +885,12 @@ describe('session channel endpoint', () => {
             return new Map<string, string>();
           },
           async record() {},
+        },
+        firstTasks: {
+          async record() {},
+          async deliver() {
+            return undefined;
+          },
         },
         frameRate: 100,
         permissions: permissionsStub(),

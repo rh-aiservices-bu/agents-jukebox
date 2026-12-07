@@ -88,6 +88,11 @@ export {
   upsertChannelKey,
 } from './channel-key-store.js';
 export {
+  type DeliverFirstTaskInput,
+  deliverFirstTask,
+  recordFirstTask,
+} from './first-task-store.js';
+export {
   type GlobalNetworkPolicyRow,
   getGlobalNetworkPolicy,
   type UpsertGlobalNetworkPolicyInput,

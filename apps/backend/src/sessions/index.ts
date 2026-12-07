@@ -8,6 +8,7 @@ import {
   getChannelKey,
   upsertChannelKey,
 } from '../db/stores/channel-key-store.js';
+import { deliverFirstTask, recordFirstTask } from '../db/stores/first-task-store.js';
 import {
   appendSessionEvent,
   appendSessionEventWithEffect,
@@ -41,6 +42,7 @@ import {
   recordAgentSkillInstall,
 } from '../db/stores/skill-install-store.js';
 import type {
+  FirstTaskStore,
   SessionEventStore,
   SessionOutboxStore,
   SessionStore,
@@ -58,6 +60,9 @@ export interface SessionStores {
   outboxStore: SessionOutboxStore;
   /** #368 — offering skill confirmations (migration 030). */
   skillInstalls: SkillInstallStore;
+  /** #369 — the first task written at provisioning and delivered once after
+   *  the skill confirmation (migration 031). */
+  firstTasks: FirstTaskStore;
 }
 
 export function bindSessionStores(db: TransactionalDb): SessionStores {
@@ -89,6 +94,10 @@ export function bindSessionStores(db: TransactionalDb): SessionStores {
       listConfirmed: (agentId, generation) => listAgentSkillInstalls(db, agentId, generation),
       record: (agentId, generation, skillId, revision) =>
         recordAgentSkillInstall(db, { agentId, generation, skillId, revision }),
+    },
+    firstTasks: {
+      record: (agentId, text, createdBy) => recordFirstTask(db, agentId, text, createdBy),
+      deliver: (agentId, input) => deliverFirstTask(db, agentId, input),
     },
   };
 }
@@ -137,6 +146,7 @@ export function bindSessionRetention(db: TransactionalDb): {
 export { createSessionBus, type SessionBus } from './bus.js';
 export {
   type ChannelLog,
+  type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
   type SessionEventStore,

@@ -95,6 +95,11 @@ export interface ProvisionRouteDeps {
   skillInstalls?: {
     listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
   };
+  /** #369 — the first-task store (migration 031). Absent = a request that
+   *  carries a first task fails closed instead of dropping it. */
+  firstTasks?: {
+    record(agentId: string, text: string, createdBy: string): Promise<void>;
+  };
   /** The bounded concurrent-winner wait (#367 r1); absent = 7000 ms. */
   provisionPollMs?: number;
   /** The pending-claim lease (#367 r3); absent = 3x the poll window. */
@@ -168,8 +173,12 @@ export function parseFromOfferingBody(body: unknown, maxDocumentBytes: number): 
   }
   if (
     body.firstTask !== undefined &&
-    (typeof body.firstTask !== 'string' || body.firstTask.length > FIRST_TASK_MAX_LENGTH)
+    (typeof body.firstTask !== 'string' ||
+      body.firstTask.length === 0 ||
+      body.firstTask.length > FIRST_TASK_MAX_LENGTH)
   ) {
+    // An empty task is never stored (the table's CHECK) and never delivered:
+    // the caller meant no task, so name the input instead of failing later.
     return { ok: false, body: INVALID_BODY };
   }
   if (!isPlainObject(body.offering)) {
@@ -337,6 +346,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     provisionLeaseMs,
     provisionHeartbeatMs,
     skillInstalls,
+    firstTasks,
   } = deps;
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
 
@@ -457,6 +467,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
         recordStartError: (agentId, code) => store.setOfferingStartError(agentId, code),
         clearStartError: (agentId) => store.clearOfferingStartError(agentId),
         ...(skillInstalls === undefined ? {} : { skillInstalls }),
+        ...(firstTasks === undefined ? {} : { firstTasks }),
         ...(provisionPollMs !== undefined ? { provisionPollMs } : {}),
         ...(provisionLeaseMs !== undefined ? { provisionLeaseMs } : {}),
         ...(provisionHeartbeatMs !== undefined ? { provisionHeartbeatMs } : {}),

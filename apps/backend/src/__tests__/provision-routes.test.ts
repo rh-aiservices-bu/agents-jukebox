@@ -195,6 +195,8 @@ interface Ctx {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
   registry: ReturnType<typeof createMemorySharedRegistryStore>;
   requests: ProvisionRequestStore;
+  /** #369 — the stored first tasks, keyed by agent id. */
+  firstTasks: Map<string, { text: string; createdBy: string }>;
   log: string[];
 }
 
@@ -209,6 +211,8 @@ async function buildApp(deps: {
   runtime: ReturnType<typeof createFakeAgentRuntime>;
   registry: ReturnType<typeof createMemorySharedRegistryStore>;
   requests: ProvisionRequestStore;
+  /** #369 — a memory first-task store; absent = one is provided. */
+  firstTasks?: Map<string, { text: string; createdBy: string }>;
   networkGlobalAllow?: readonly string[];
   provisionPollMs?: number;
   provisionLeaseMs?: number;
@@ -227,6 +231,7 @@ async function buildApp(deps: {
   };
   lines: string[];
 }): Promise<FastifyInstance> {
+  const firstTaskRows = deps.firstTasks ?? new Map<string, { text: string; createdBy: string }>();
   const stream = new Writable({
     write(chunk, _encoding, callback) {
       deps.lines.push(String(chunk));
@@ -269,6 +274,11 @@ async function buildApp(deps: {
       provisioning: {
         offerings: provisioningOfferings(),
         requests: deps.requests,
+        firstTasks: {
+          async record(agentId, text, createdBy) {
+            if (!firstTaskRows.has(agentId)) firstTaskRows.set(agentId, { text, createdBy });
+          },
+        },
         ...(deps.provisionPollMs !== undefined ? { provisionPollMs: deps.provisionPollMs } : {}),
         ...(deps.provisionLeaseMs !== undefined ? { provisionLeaseMs: deps.provisionLeaseMs } : {}),
         ...(deps.provisionHeartbeatMs !== undefined
@@ -308,6 +318,7 @@ async function setup(opts?: {
     });
   }
   const requests = memoryRequests();
+  const firstTasks = new Map<string, { text: string; createdBy: string }>();
   const lines: string[] = [];
   const app = await buildApp({
     store,
@@ -315,12 +326,13 @@ async function setup(opts?: {
     runtime,
     registry,
     requests,
+    firstTasks,
     ...(opts?.networkGlobalAllow !== undefined
       ? { networkGlobalAllow: opts.networkGlobalAllow }
       : {}),
     lines,
   });
-  return { app, store, volumes, runtime, registry, requests, log: lines };
+  return { app, store, volumes, runtime, registry, requests, firstTasks, log: lines };
 }
 
 async function releaseFromFixture(document = OFFERING_DOCKUMENT) {
@@ -393,6 +405,40 @@ describe('#367 provisioning and setup', () => {
     expect(audits[0]).toContain('"outcome":"provisioned"');
     // No document content or task input reaches the log.
     expect(ctx.log.join('\n')).not.toContain('repositoryUrl');
+  });
+
+  it('stores the first task once, never in a log or audit line, and a replay does not duplicate it', async () => {
+    const headers = sessionHeaders(ctx.app, OWNER);
+    const payload = {
+      ...body('paul-agent', 'idem-key-0031'),
+      firstTask: 'Summarize the repository readme',
+    };
+    const first = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const agentId = (first.json() as { agent: { id: string } }).agent.id;
+    expect(ctx.firstTasks.get(agentId)).toEqual({
+      text: 'Summarize the repository readme',
+      createdBy: OWNER.sub,
+    });
+    expect(ctx.firstTasks.size).toBe(1);
+    // Invariant 9 — the task text never reaches a log or the audit line.
+    const audit = ctx.log.filter((line) => line.includes('"event":"agent.provision"'));
+    expect(audit).toHaveLength(1);
+    expect(ctx.log.join('\n')).not.toContain('Summarize the repository readme');
+
+    const replay = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/agents/from-offering',
+      headers,
+      payload,
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(ctx.firstTasks.size).toBe(1);
   });
 
   it('same key + same body replays the agent without a second create/start', async () => {
@@ -2120,6 +2166,60 @@ describe('#367 provisioning and setup', () => {
         ready: false,
         missing: [{ kind: 'start', code: 'agent_runtime_failed' }],
       });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('the credential auto-start starts the agent when the last required credential completes setup', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: createMemoryCredentialStore(), gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      // The last required connection is satisfied: the hook starts the agent.
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(1);
+      const setupRead = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(setupRead.json()).toEqual({ ready: true, missing: [] });
     } finally {
       await app.close();
     }

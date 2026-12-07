@@ -111,6 +111,14 @@ export interface SkillInstallStore {
   record(agentId: string, generation: number, skillId: string, revision: string): Promise<void>;
 }
 
+/** #369 — the first task (migration 031): stored at provisioning, delivered
+ *  once after the skill confirmation. `deliver` returns the published user
+ *  event, or undefined when there is nothing left to deliver. */
+export interface FirstTaskStore {
+  record(agentId: string, text: string, createdBy: string): Promise<void>;
+  deliver(agentId: string, input: { title: string }): Promise<SessionEvent | undefined>;
+}
+
 /** An install result the console waits for. `unsupported` (an adapter or host
  *  without skill installation) is a named start error distinct from a failed
  *  write or a timeout. */
@@ -147,6 +155,9 @@ export interface SessionChannelDeps {
   registry?: ChannelRegistry;
   /** #368 — offering skills must be confirmed before any prompt is released. */
   skillInstalls: SkillInstallStore;
+  /** #369 — the undelivered first task, released with the same gate. Absent
+   *  = no first-task delivery (a DB-free app / a channel test). */
+  firstTasks?: FirstTaskStore;
   /** The console-side fetcher; absent means every declared skill fails the
    *  start (`skill_install_failed`), never a prompt without its skills. */
   skills?: SkillDelivery;
@@ -531,6 +542,27 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
                 'skill start error clear failed',
               ),
             );
+        }
+      }
+      // #369 — the agent's first task waits for the same gate: the skills
+      // are confirmed, so its session + user message + prompt can be written
+      // and replayed by the flush below. A store failure leaves the task
+      // undelivered for the next confirmation and never holds the prompts
+      // or flips the start into a skill failure.
+      if (deps.firstTasks !== undefined) {
+        try {
+          const delivered = await deps.firstTasks.deliver(agentId, {
+            title: lookup.agent.agent.name,
+          });
+          if (delivered !== undefined) {
+            deps.publish?.(delivered);
+          }
+        } catch (err) {
+          // The code only — never the task text (invariant 9).
+          deps.log.warn(
+            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'first task delivery failed; left undelivered',
+          );
         }
       }
       // #368 — only now may the session service execute commands on this

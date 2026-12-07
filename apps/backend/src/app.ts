@@ -143,6 +143,11 @@ export interface CreateAppOptions {
       provisionLeaseMs?: number;
       /** #367 r4 — the heartbeat timer (ms); absent = 1000. */
       provisionHeartbeatMs?: number;
+      /** #369 — the first task stored with a new agent (migration 031).
+       *  Absent = a request carrying one fails closed. */
+      firstTasks?: {
+        record(agentId: string, text: string, createdBy: string): Promise<void>;
+      };
     };
     // #92 (review r1 H1) — the attached shared providers' declared hosts
     // for one agent, feeding the #171 budget guard's ceiling-blind
@@ -704,6 +709,9 @@ export async function registerRoutes(
         ...(options.agents.provisioning.provisionHeartbeatMs !== undefined
           ? { provisionHeartbeatMs: options.agents.provisioning.provisionHeartbeatMs }
           : {}),
+        ...(options.agents.provisioning.firstTasks === undefined
+          ? {}
+          : { firstTasks: options.agents.provisioning.firstTasks }),
         lockWaitMs: options.agents.lockWaitMs,
       });
     }

@@ -6,8 +6,9 @@
 import type { AuthRole } from '@agents-jukebox/shared';
 import { Bullseye, Spinner } from '@patternfly/react-core';
 import type { ReactNode } from 'react';
-import { Navigate } from 'react-router';
+import { Navigate, useLocation } from 'react-router';
 import { useAuth } from '../contexts/AuthContext';
+import { rememberLoginReturn } from '../lib/loginReturn';
 import { AccessDenied } from '../pages/AccessDenied';
 import { LOGIN_ROUTE } from '../routes';
 
@@ -18,6 +19,7 @@ export interface ProtectedRouteProps {
 
 export function ProtectedRoute({ children, requiredRole }: ProtectedRouteProps) {
   const { isLoading, isAuthenticated, hasRole } = useAuth();
+  const location = useLocation();
 
   if (isLoading) {
     return (
@@ -28,6 +30,9 @@ export function ProtectedRoute({ children, requiredRole }: ProtectedRouteProps) 
   }
 
   if (!isAuthenticated) {
+    // #369 — a link opened before login returns to the page after the OAuth
+    // round trip (`App` restores the remembered path on `/`).
+    rememberLoginReturn(`${location.pathname}${location.search}${location.hash}`);
     return <Navigate to={LOGIN_ROUTE} replace />;
   }
 

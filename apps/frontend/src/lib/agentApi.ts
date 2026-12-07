@@ -11,6 +11,7 @@ import {
   type AgentDetail,
   type AgentListResponse,
   type AgentPolicyReport,
+  type AgentSetupResponse,
   type AgentShare,
   type AgentSharedProvidersResponse,
   adminKeptVolumesPath,
@@ -75,6 +76,13 @@ export function getAgent(id: string): Promise<AgentDetail> {
 
 export function createAgent(req: CreateAgentRequest): Promise<AgentDetail> {
   return apiJson<AgentDetail>('/api/agents', jsonRequest('POST', req));
+}
+
+// #369 — the offering setup status (`GET /api/agents/:id/setup`): names and
+// ids only, never a credential value. The setup page reads this and the
+// agent detail (the connection declarations).
+export function getAgentSetup(id: string): Promise<AgentSetupResponse> {
+  return apiJson<AgentSetupResponse>(`/api/agents/${encodeURIComponent(id)}/setup`);
 }
 
 export function updateAgent(id: string, req: UpdateAgentRequest): Promise<AgentDetail> {
