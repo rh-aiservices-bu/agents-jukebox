@@ -347,8 +347,11 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   it never splits, rephrases or reroutes the command, and the
   orchestrator never runs a denied subagent command itself.
 - **Tool guard:** `.omp/hooks/pre/safety.js` rejects the handover's
-  destructive bash patterns (including heredoc bodies), `kubectl delete`,
-  `helm uninstall`, and agent-run `helm upgrade`/`helm rollback`; it rejects
+  destructive bash patterns (including heredoc bodies), `kubectl`/`oc`
+  delete, `helm uninstall`, and agent-run `helm upgrade`/`helm rollback`;
+  the pilot seat's exception (§ Coding orchestra) is evaluated per simple
+  command, so a compound command cannot mix an allowed and a denied
+  mutation. It rejects
   direct `edit`/`write` targets under `.git/`, `.env*`, and
   `package-lock.json`. It applies in repo worktrees when native project
   hooks load. It is a tool-call gate, **not a filesystem sandbox**:

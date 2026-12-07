@@ -21,7 +21,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   orchestra (implementers push/PR without asking; the pilot merges into
   `milestone/*` and deploys to the development namespace). The tool guard
   gains the pilot-seat exception (dev namespace only, gate-prefixed
-  agents only).
+  agents only, evaluated per simple command, with `oc` treated like
+  `kubectl`).
 
 - feat(volumes): agent home volumes on single-attach storage (#401, M29
   29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /

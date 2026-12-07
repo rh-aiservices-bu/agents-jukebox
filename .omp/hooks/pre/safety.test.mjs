@@ -83,26 +83,37 @@ test('the pilot seat may deploy and delete only its gate agents in the developme
       'helm rollback agents-jukebox 30 --namespace aj-dev',
       'kubectl -n aj-dev delete sandbox gate-374-a',
       'kubectl --namespace aj-dev delete sandbox gate-374-a gate-374-b',
+      // `oc` is the same transport and gets the same narrow exception
+      'oc -n aj-dev delete sandbox gate-374-a',
     ])
       assert.equal(commandDenial(command), undefined, command);
     for (const command of [
       // another namespace keeps the owner gate
       'helm upgrade agents-jukebox chart -n prod',
       'kubectl -n prod delete sandbox gate-374-a',
+      'oc -n prod delete sandbox gate-374-a',
       // helm uninstall is never the pilot's
       'helm uninstall agents-jukebox -n aj-dev',
       // only gate-prefixed names, and never a blanket selector
       'kubectl -n aj-dev delete sandbox someone-else',
+      'oc -n aj-dev delete sandbox someone-else',
       'kubectl -n aj-dev delete sandbox gate-374-a other',
       'kubectl -n aj-dev delete sandboxes --all',
       'kubectl -n aj-dev delete -f gate.yaml',
+      'kubectl -n aj-dev delete sandbox gate-374-a -k overlays',
+      // a compound command may not smuggle a denied namespace past the check
+      'kubectl -n aj-dev get pods && kubectl -n prod delete sandbox gate-374-a',
+      'helm upgrade a c -n aj-dev && helm upgrade b c -n aj-stable',
+      // a trailing namespace flag wins at the CLI; it must fail the check
+      'kubectl -n aj-dev delete sandbox gate-374-a --namespace=prod',
     ])
       assert.ok(commandDenial(command), command);
-    // Outside the pilot seat the rules are unchanged.
+    // Outside the pilot seat the rules are unchanged, `oc` included.
     process.env.JUKEBOX_SEAT = 'omp-1';
     for (const command of [
       'helm upgrade agents-jukebox chart -n aj-dev',
       'kubectl -n aj-dev delete sandbox gate-374-a',
+      'oc -n aj-dev delete sandbox gate-374-a',
     ])
       assert.ok(commandDenial(command), command);
   } finally {
