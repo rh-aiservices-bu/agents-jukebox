@@ -32,7 +32,14 @@ const EXEMPT = new Set([
   'POST /api/agents/:id/term/ticket',
   ...APPS_TRANSPORT_ROUTES,
 ]);
+// #381 — a content-reading GET may audit without appearing in this UNSAFE-only
+// table: `GET /files/export` streams the memory archive, so it emits
+// `file.export` (bytes only). Every other event still needs an unsafe row.
+const READ_ROUTE_EVENTS: readonly AuditEvent[] = [AUDIT_EVENTS.fileExport];
 const ROUTE_EVENTS: Record<string, AuditEvent> = {
+  // #135 — `GET /api/agents/:id/user-lookup` is a READ (exact-match lookup,
+  // no listing, no committed state): it stays outside this UNSAFE-only
+  // contract, so it has no event and no exemption row.
   'POST /api/admin/harnesses': AUDIT_EVENTS.harnessCreate,
   'PUT /api/admin/harnesses/:key': AUDIT_EVENTS.harnessUpdate,
   'DELETE /api/admin/harnesses/:key': AUDIT_EVENTS.harnessDelete,
@@ -71,6 +78,14 @@ const ROUTE_EVENTS: Record<string, AuditEvent> = {
   'POST /api/agents/:id/sessions/:sid/permissions/:requestId': AUDIT_EVENTS.sessionPermission,
   // #362 — the owner-only session DELETE (one line, ids only).
   'DELETE /api/agents/:id/sessions/:sid': AUDIT_EVENTS.sessionDelete,
+  // #379 — one line per committed upload: sizes and counts only.
+  'POST /api/agents/:id/files': AUDIT_EVENTS.fileUpload,
+  'POST /api/agents/:id/files/import': AUDIT_EVENTS.fileImport,
+  // #381 — the owner-only save-point writes and the memory remote.
+  'POST /api/agents/:id/save-points/:commit/revert': AUDIT_EVENTS.savePointRevert,
+  'POST /api/agents/:id/save-points/:commit/tag': AUDIT_EVENTS.savePointTag,
+  'PUT /api/agents/:id/memory-remote': AUDIT_EVENTS.memoryRemoteSet,
+  'POST /api/agents/:id/memory-remote/push': AUDIT_EVENTS.memoryRemotePush,
 };
 
 /** Every unsafe route registered on the console app instance (#113 widened
@@ -136,20 +151,24 @@ describe('#194 audit coverage', () => {
   });
 
   it('the vocabulary matches AUDIT_EVENTS in both directions', () => {
-    expect(new Set(Object.values(ROUTE_EVENTS))).toEqual(new Set(Object.values(AUDIT_EVENTS)));
-    // No event mapped to two routes: 31 rows, 31 distinct events.
+    expect(new Set([...Object.values(ROUTE_EVENTS), ...READ_ROUTE_EVENTS])).toEqual(
+      new Set(Object.values(AUDIT_EVENTS)),
+    );
+    // No event mapped to two routes: 38 rows, 38 distinct events.
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('32 mapped + 6 exempt = 38 unsafe routes', async () => {
-    // 38 = 32 audited + 2 exemptions + #113's four-row transport class
+  it('38 mapped + 6 exempt = 44 unsafe routes', async () => {
+    // 44 = 38 audited + 2 exemptions + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
-    // a route also disappeared. The two lanes each added one row:
-    // `POST /api/agents/from-offering` (#367, M25) and
-    // `PUT /api/agents/:id/keep-running` (#374, M26).
+    // a route also disappeared. Each lane added its rows:
+    // `POST /api/agents/from-offering` (#367, M25),
+    // `PUT /api/agents/:id/keep-running` (#374, M26),
+    // `POST /api/agents/:id/files` (#379, M27) and #381's five save-point /
+    // archive writes.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(38);
-    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(32);
+    expect(routes).toHaveLength(44);
+    expect(Object.keys(ROUTE_EVENTS)).toHaveLength(38);
     expect(EXEMPT.size).toBe(6);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.

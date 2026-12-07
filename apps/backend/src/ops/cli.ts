@@ -98,7 +98,7 @@ async function runProfiles(gateway: GatewayClient): Promise<void> {
  * `status` is read-only (no create/import/update/delete calls) and compares
  * CONTENT, not presence: it takes the same profile bundle on stdin as
  * `profiles` and runs the same comparison `profiles` uses to decide its
- * writes, so "6/6 in sync" proves a re-run would be a no-op. Prints the
+ * writes, so "N/N in sync" proves a re-run would be a no-op. Prints the
  * missing/drifted ids; exits 1 unless everything is in sync.
  */
 async function runStatus(gateway: GatewayClient): Promise<void> {

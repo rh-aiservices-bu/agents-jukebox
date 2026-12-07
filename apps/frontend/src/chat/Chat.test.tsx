@@ -41,6 +41,15 @@ const EMPTY_REQUESTS: NetworkRequestsResponse = {
   applyNote: 'live',
 };
 
+function sessionNav(): HTMLElement {
+  return screen.getByRole('navigation', { name: 'Sessions' });
+}
+
+function deleteSession(title: string): void {
+  fireEvent.click(screen.getByRole('button', { name: `Session actions for ${title}` }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+}
+
 const SESSION: SessionSummary = {
   id: SESSION_ID,
   agentId: AGENT_ID,
@@ -165,6 +174,15 @@ describe('Chat', () => {
     await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=${SESSION_ID}`));
   });
 
+  it('renders the Files toggle in a live conversation and issues no file request while collapsed', async () => {
+    const mock = stubApi(handlers());
+    const streams = fakeStreams();
+    renderSession(streams);
+    await openStream(streams);
+    expect(await screen.findByRole('button', { name: 'Files' })).toBeInTheDocument();
+    expect(mock.mock.calls.some(([url]) => String(url).includes('/files/list'))).toBe(false);
+  });
+
   it('shows the connecting skeleton until the backlog answers', async () => {
     const backlog = deferred<Response>();
     vi.stubGlobal(
@@ -270,7 +288,9 @@ describe('Chat', () => {
       );
     });
 
-    expect(screen.queryByText('exit code 0')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Tool call: bash' })).toHaveTextContent(
+      'exit code 0',
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Tool call: bash' }));
     expect(screen.getByText('exit code 0')).toBeInTheDocument();
     expect(screen.getByText('Done')).toBeInTheDocument();
@@ -1128,7 +1148,7 @@ describe('Chat', () => {
     await flushMicrotasks();
     expect(screen.getByText('Waking the agent…')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    deleteSession('Existing topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await flushMicrotasks();
     // The target is gone: no view can ever observe its answer, so the notice
@@ -1713,8 +1733,8 @@ describe('Chat', () => {
     const streams = fakeStreams();
     renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
 
-    expect(await screen.findByText('Newest topic')).toBeInTheDocument();
-    expect(screen.getByText('Older topic')).toBeInTheDocument();
+    expect(await within(sessionNav()).findByText('Newest topic')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Older topic')).toBeInTheDocument();
     await waitFor(() => expect(streams.current()).toBeDefined());
     expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`);
     // #362 — the auto-opened selection is the URL's, so the next reload
@@ -2123,7 +2143,7 @@ describe('Chat', () => {
     // The link is not rewritten merely for being loaded with another spelling.
     expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=${sessionId.toUpperCase()}`);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Restored topic' }));
+    deleteSession('Restored topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     // Deleting that row ends the selection and the URL: the raw spelling must
@@ -2172,7 +2192,7 @@ describe('Chat', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'New session' }));
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/sNew/stream`));
-    expect(screen.getByText('Untitled session')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Untitled session')).toBeInTheDocument();
     await openStream(streams);
 
     const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
@@ -2185,7 +2205,7 @@ describe('Chat', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => expect(messagePosts()).toBe(1));
     await waitFor(() => expect(listCalls).toBe(2));
-    expect(screen.getByText('Hello agent')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Hello agent')).toBeInTheDocument();
     expect(screen.queryByText('Untitled session')).toBeNull();
 
     // A second send never refetches the list again.
@@ -2297,8 +2317,8 @@ describe('Chat', () => {
     // instead of replacing the sidebar with it; the created session stays
     // selected and streamed.
     expect(screen.getAllByRole('listitem')).toHaveLength(2);
-    expect(screen.getByText('Untitled session')).toBeInTheDocument();
-    expect(screen.getByText('Existing topic')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Untitled session')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Existing topic')).toBeInTheDocument();
     const current = screen
       .getAllByRole('button')
       .find((button) => button.getAttribute('aria-current') === 'page');
@@ -2361,11 +2381,11 @@ describe('Chat', () => {
 
     // Both created rows survive the stale snapshot in creation order: the
     // second create is newest and stays selected.
-    expect(screen.getAllByText(/topic$/).map((element) => element.textContent)).toEqual([
-      'Second topic',
-      'First topic',
-      'Existing topic',
-    ]);
+    expect(
+      within(sessionNav())
+        .getAllByText(/topic$/)
+        .map((element) => element.textContent),
+    ).toEqual(['Second topic', 'First topic', 'Existing topic']);
     const current = screen
       .getAllByRole('button')
       .find((button) => button.getAttribute('aria-current') === 'page');
@@ -2388,11 +2408,11 @@ describe('Chat', () => {
     const { rerender } = renderChat(<Chat agentId={AGENT_ID} streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
     // Shared users and non-owner admins get no control the backend refuses.
-    expect(screen.queryByRole('button', { name: 'Delete session Existing topic' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Session actions for Existing topic' })).toBeNull();
 
     rerender(chatTree(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />));
     expect(
-      screen.getByRole('button', { name: 'Delete session Existing topic' }),
+      screen.getByRole('button', { name: 'Session actions for Existing topic' }),
     ).toBeInTheDocument();
   });
 
@@ -2413,7 +2433,7 @@ describe('Chat', () => {
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
     act(() => streams.current()?.open());
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    deleteSession('Existing topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
@@ -2451,7 +2471,7 @@ describe('Chat', () => {
     renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Newest topic' }));
+    deleteSession('Newest topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     // While the DELETE is in flight the user selects the older session.
     fireEvent.click(screen.getAllByRole('button', { name: /Older topic/ })[0] as HTMLElement);
@@ -2465,7 +2485,7 @@ describe('Chat', () => {
     // A's row goes, but the completion must not clear the URL of the newly
     // selected B.
     await waitFor(() => expect(screen.queryByText('Newest topic')).toBeNull());
-    expect(screen.getByText('Older topic')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Older topic')).toBeInTheDocument();
     expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=s1`);
     expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`);
     const current = screen
@@ -2515,7 +2535,7 @@ describe('Chat', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => expect(listCalls).toBe(2));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    deleteSession('Existing topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
 
@@ -2597,7 +2617,7 @@ describe('Chat', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => expect(listCalls).toBe(2));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Restored topic' }));
+    deleteSession('Restored topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(screen.queryByText('Restored topic')).toBeNull());
     expect(screen.getByText('Start a conversation')).toBeInTheDocument();
@@ -2686,7 +2706,7 @@ describe('Chat', () => {
     await waitFor(() => expect(listCalls).toBe(2));
 
     // Delete the restored session while that refresh is still in flight.
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Restored topic' }));
+    deleteSession('Restored topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     // The server committed before the refresh read, so the snapshot omits the
@@ -2779,7 +2799,7 @@ describe('Chat', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' });
     await waitFor(() => expect(listCalls).toBe(2));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Restored topic' }));
+    deleteSession('Restored topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     // While the DELETE is pending a refresh that sees the commit cannot move
@@ -2891,14 +2911,14 @@ describe('Chat', () => {
     await waitFor(() => expect(listCalls).toBe(2));
 
     // First confirmation of the active session: its DELETE stays pending.
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    deleteSession('Active topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     // A background delete takes the spinner, which re-enables the active
     // row's button while its first DELETE is still pending.
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Other topic' }));
+    deleteSession('Other topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     // A second confirmation of the active session takes over the claim.
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    deleteSession('Active topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     expect(activeDeleteCalls).toBe(2);
 
@@ -3005,11 +3025,11 @@ describe('Chat', () => {
 
     // Two confirmations of the active session plus a background delete that
     // re-enables its button while the first request is still pending.
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    deleteSession('Active topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Other topic' }));
+    deleteSession('Other topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Active topic' }));
+    deleteSession('Active topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     expect(activeDeleteCalls).toBe(2);
 
@@ -3056,7 +3076,7 @@ describe('Chat', () => {
     renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    deleteSession('Existing topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     await waitFor(() => expect(screen.queryByText('Existing topic')).toBeNull());
@@ -3084,11 +3104,11 @@ describe('Chat', () => {
     renderChat(<Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />);
     await waitFor(() => expect(streams.current()?.url).toBe(`${SESSIONS_PATH}/s1/stream`));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Existing topic' }));
+    deleteSession('Existing topic');
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
 
     expect(await screen.findByText(OWNER_REQUIRED_MESSAGE)).toBeInTheDocument();
-    expect(screen.getByText('Existing topic')).toBeInTheDocument();
+    expect(within(sessionNav()).getByText('Existing topic')).toBeInTheDocument();
   });
 
   it('a failed list shows its mapped copy and Retry refetches', async () => {
@@ -3121,7 +3141,7 @@ describe('Chat', () => {
 
     expect(await screen.findByText('list failed')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('Existing topic')).toBeInTheDocument();
+    expect(await within(sessionNav()).findByText('Existing topic')).toBeInTheDocument();
     expect(listCalls).toBe(2);
   });
 
@@ -3175,7 +3195,8 @@ describe('Chat', () => {
     fireEvent.change(textarea, { target: { value: 'racing message' } });
     fireEvent.keyDown(textarea, { key: 'Enter' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Conversation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for Conversation' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(screen.queryByText('Conversation')).toBeNull());
     // The user opens another conversation while the send is still in flight.
@@ -3258,7 +3279,8 @@ describe('Chat', () => {
     fireEvent.keyDown(textarea, { key: 'Enter' });
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete session Conversation' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for Conversation' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(screen.queryByText('Conversation')).toBeNull());
     fireEvent.click(screen.getByTitle('Survivor topic'));

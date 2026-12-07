@@ -29,6 +29,7 @@ import {
   type Agent,
   CONSOLE_CHANNEL_PATH_PREFIX,
   checkSessionEventDraft,
+  isSessionFrame,
   type OfferingSkillRevision,
   SESSION_CLOSE_FOREIGN,
   SESSION_CLOSE_FRAME_TOO_LARGE,
@@ -65,7 +66,9 @@ import {
   type UpgradeRoute,
 } from '../upgrade.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import type { FileTransfers } from './files.js';
 import { deliverGatedFirstTask } from './first-task.js';
+import type { MemoryBroker } from './memory.js';
 import { permissionRequestInput } from './permissions.js';
 import { type ChannelRegistry, createChannelRegistry } from './registry.js';
 
@@ -225,6 +228,21 @@ export interface SessionChannelDeps {
   skillInstallTimeoutMs?: number;
   /** #368 — the recorded start failure #367's setup status surfaces. */
   setOfferingStartError?: (agentId: string, error: string | null) => Promise<unknown>;
+  /** #379 — the file transfer broker: the hello's `features` marks the agent
+   *  file-capable and inbound file frames are dispatched to it. */
+  files?: FileTransfers;
+  /** #381 — the save-point broker: the hello's `memory` feature and the
+   *  result frames are dispatched to it. */
+  memory?: MemoryBroker;
+  /** #381 — the remote row at hello, so a restarted host knows to push after
+   *  every commit (URL + credential NAME only). `undefined` = no remote
+   *  configured; the channel then sends no frame at all. */
+  memoryRemoteConfig?: (
+    agentId: string,
+  ) => Promise<{ url: string; credentialName: string | null } | undefined>;
+  /** #381 — the push-time credential lookup (the in-memory relay); the value
+   *  rides one reply frame and is never logged or stored. */
+  memoryCredential?: (agentId: string, credentialName: string) => string | undefined;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -871,7 +889,11 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       });
     };
 
-    const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
+    const onHello = async (frame: {
+      protocol: number;
+      agentId: string;
+      features: string[] | undefined;
+    }): Promise<void> => {
       if (state.hello) {
         close(SESSION_CLOSE_PROTOCOL, 'duplicate_hello');
         return;
@@ -905,7 +927,37 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       const previous = registry.register(agentId, ws, requestDrain);
       if (previous !== undefined) {
+        // #379 — a replaced channel's transfers cannot be answered; fail them
+        // before the successor's capability is recorded.
+        deps.files?.abortAgent(agentId);
+        deps.memory?.abortAgent(agentId);
         closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
+      }
+      deps.files?.setSupported(agentId, frame.features?.includes('files') === true);
+      deps.memory?.setSupported(agentId, frame.features?.includes('memory') === true);
+      if (frame.features?.includes('memory') === true && deps.memoryRemoteConfig !== undefined) {
+        // The host keeps no copy across restarts: hand it the current remote
+        // (URL + credential NAME only) so the per-turn push works from the
+        // first commit. Only a CONFIGURED remote is sent: a host built
+        // before this frame's validator (the 0.1.0-23 pin, from 512ba1929)
+        // closes the channel on any `memory_remote_set`, so an agent with no
+        // remote must get no frame at all. "Cleared" is the row's absence —
+        // migration 039 clears by DELETE and `url` is NOT NULL — so a cleared
+        // agent is the same no-row case: send nothing (a live host already got
+        // its null reset from the PUT route).
+        void deps
+          .memoryRemoteConfig(agentId)
+          .then((remote) => {
+            if (remote === undefined || remote.url.length === 0) {
+              return;
+            }
+            send(ws, {
+              type: 'memory_remote_set',
+              url: remote.url,
+              credentialName: remote.credentialName,
+            });
+          })
+          .catch(() => undefined);
       }
       deps.log.info({ agentId }, 'session channel open');
       try {
@@ -1102,6 +1154,17 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         // limiter the prompts/events depend on.
         tokens = Math.min(frameRate * 2, tokens + 1);
       }
+      // #379 — the same refund for bulk file frames, ONLY while a matching
+      // transfer is active: a 100 MB download must not trip 4412, while every
+      // non-transfer frame still spends a token normally (A12, the #368
+      // install-ACK pattern).
+      if (
+        (frame.type === 'file_chunk' || frame.type === 'file_chunk_ack') &&
+        typeof frame.transferId === 'string' &&
+        deps.files?.ownsTransfer(agentId, frame.transferId) === true
+      ) {
+        tokens = Math.min(frameRate * 2, tokens + 1);
+      }
       switch (frame.type) {
         case 'hello': {
           if (
@@ -1113,7 +1176,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
             return;
           }
-          await onHello({ protocol: frame.protocol, agentId: frame.agentId });
+          if (
+            frame.features !== undefined &&
+            (!Array.isArray(frame.features) ||
+              frame.features.some((feature) => typeof feature !== 'string'))
+          ) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
+            return;
+          }
+          await onHello({
+            protocol: frame.protocol,
+            agentId: frame.agentId,
+            features: frame.features as string[] | undefined,
+          });
           return;
         }
         case 'event': {
@@ -1187,6 +1262,82 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           });
           return;
         }
+        case 'memory_credential_request': {
+          // #381 — the host asks for the relayed value at push time. The
+          // value rides only this reply frame; no log line carries it.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame) || frame.type !== 'memory_credential_request') {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          // #381 r3 — the reply is scoped to the agent's configured remote:
+          // only the exact credential NAME that remote row carries (and only
+          // while the row has a URL) may be answered. The host also names the
+          // exact URL it is about to push: a row the owner changed meanwhile
+          // (same name, new URL) must never lend its credential to the older
+          // URL, so both must match. Any other case is refused with no value,
+          // and the relay is never consulted for it.
+          const remote = await deps
+            .memoryRemoteConfig?.(agentId)
+            .catch(() => undefined as { url: string; credentialName: string | null } | undefined);
+          const credential =
+            remote !== undefined &&
+            remote.url.length > 0 &&
+            remote.credentialName !== null &&
+            remote.credentialName === frame.credentialName &&
+            remote.url === frame.url
+              ? deps.memoryCredential?.(agentId, frame.credentialName)
+              : undefined;
+          send(ws, {
+            type: 'memory_credential_reply',
+            requestId: frame.requestId,
+            ...(typeof credential === 'string' && credential.length > 0 ? { credential } : {}),
+          });
+          return;
+        }
+        case 'save_point_list_result':
+        case 'save_point_op_result':
+        case 'memory_push_result':
+        case 'memory_status': {
+          // #381 — host → console results answer an active request; a host
+          // never sends them unsolicited.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame)) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.memory?.handleFrame(agentId, frame) !== true) {
+            close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+          }
+          return;
+        }
+        case 'file_result':
+        case 'file_chunk':
+        case 'file_end':
+        case 'file_list_result':
+        case 'file_export_begin':
+        case 'file_import_result': {
+          // #379 — host → console file frames answer an active transfer; a
+          // host never sends them unsolicited.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame)) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.files?.handleFrame(agentId, frame) !== true) {
+            close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+          }
+          return;
+        }
         default:
           close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
       }
@@ -1239,6 +1390,9 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // queue (prior errors swallowed) so an in-flight status write always
       // lands before the clear — otherwise it could resurrect the tier.
       if (registry.remove(agentId, ws)) {
+        // #379 — the channel is gone: fail its transfer and clear support.
+        deps.files?.abortAgent(agentId);
+        deps.memory?.abortAgent(agentId);
         void enqueuePresence(agentId, async () => {
           // A successor may have registered before this clear's turn: its
           // tier is live, so the predecessor must not clear it.

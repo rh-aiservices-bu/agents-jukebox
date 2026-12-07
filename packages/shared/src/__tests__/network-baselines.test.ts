@@ -39,6 +39,7 @@ describe('HARNESS_NETWORK_BASELINE', () => {
       'qcbox',
       'cxbox',
       'ompbox',
+      'hmbox',
     ]);
     for (const harness of HARNESS_NAMES) {
       expect(HARNESS_NETWORK_BASELINE[harness]).toBeDefined();

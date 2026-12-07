@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -789,6 +790,39 @@ describe('session host (#352)', () => {
           event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
       );
       expect(payload<{ reason: string }>(ended).reason).toBe('end_turn');
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a Hermes session/load that answers {} falls back to a new session (#378)', async () => {
+    // The fake harness always answers session/load with {}; the Hermes
+    // adapter's isLoadResultValid turns that into the fresh-session path.
+    const harness = await startHost('history', { harness: 'hmbox' });
+    try {
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+      );
+      const body = payload<{ harnessSessionId: string; continuesFrom?: string }>(started);
+      expect(body.harnessSessionId).toMatch(/^ses_fake_/);
+      expect(body.continuesFrom).toBe('ses_old');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toBe(false);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.logs.lines.some((line) => line.code === 'session_load_failed')).toBe(true);
     } finally {
       await harness.stop();
     }
@@ -1679,6 +1713,65 @@ describe('session host (#352)', () => {
               payload<{ detail?: string }>(event).detail === 'session_not_loaded',
           ),
       ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+});
+
+describe('#379 file frames', () => {
+  it('a file_put round trip journals and sends one file event (change uploaded)', async () => {
+    const harness = await startHost('echo');
+    try {
+      const body = Buffer.from('from the console');
+      harness.console.send({
+        type: 'file_put_begin',
+        transferId: 'file-1',
+        sessionId: SESSION,
+        path: 'uploads/notes.txt',
+        bytes: body.length,
+        limits: { maxBytes: 4096 },
+      });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'file_result' && frame.transferId === 'file-1',
+      );
+      harness.console.send({
+        type: 'file_chunk',
+        transferId: 'file-1',
+        chunkIndex: 0,
+        data: body.toString('base64'),
+      });
+      harness.console.send({
+        type: 'file_put_end',
+        transferId: 'file-1',
+        sha256: createHash('sha256').update(body).digest('hex'),
+      });
+      const event = await harness.console.waitForEvent((draft) => draft.type === 'file');
+      expect(event).toMatchObject({
+        sessionId: SESSION,
+        payload: { path: 'uploads/notes.txt', change: 'uploaded', bytes: body.length },
+      });
+      expect(readFileSync(join(harness.home, 'uploads', 'notes.txt'))).toEqual(body);
+    } finally {
+      await harness.stop();
+    }
+  });
+});
+
+describe('SessionHost — memory status across a reconnect (#381 r3)', () => {
+  it('resends the last memory status after the hello, not only on change', async () => {
+    const harness = await startHost('echo', { memoryDir: '.hermes' });
+    try {
+      const statuses = () =>
+        harness.console.frames.filter((frame) => frame.type === 'memory_status');
+      // The init status lands on the first connection; let it settle.
+      await waitUntil(() => statuses().length >= 1);
+      await delay(100);
+      const before = statuses().length;
+      harness.console.closeAll();
+      await harness.console.waitForConnection(2);
+      await waitUntil(() => statuses().length > before);
+      expect(statuses().at(-1)).toMatchObject({ type: 'memory_status', state: 'ready' });
     } finally {
       await harness.stop();
     }

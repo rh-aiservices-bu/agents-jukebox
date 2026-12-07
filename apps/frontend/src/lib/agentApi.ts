@@ -18,13 +18,21 @@ import {
   adminQuotasPath,
   agentApprovedRuleRevokePath,
   agentApprovedRulesPath,
+  agentFilesExportPath,
+  agentFilesImportPath,
   agentKeepRunningPath,
+  agentMemoryRemotePath,
+  agentMemoryRemotePushPath,
   agentNetworkRequestDecisionPath,
   agentNetworkRequestsPath,
   agentPolicyOverridePath,
   agentPolicyPath,
+  agentSavePointRevertPath,
+  agentSavePointsPath,
+  agentSavePointTagPath,
   agentSharedProvidersPath,
   agentTermTicketPath,
+  agentUserLookupPath,
   type CreateAgentRequest,
   type CreateCredentialRequest,
   type EffectivePolicy,
@@ -34,6 +42,8 @@ import {
   type KeptVolumeListResponse,
   keptVolumePath,
   keptVolumesPath,
+  type MemoryRemote,
+  type MemoryRemoteInput,
   type NetworkRequestDecisionResponse,
   type NetworkRequestsResponse,
   type ProvisionAgentResponse,
@@ -45,6 +55,8 @@ import {
   type ReplaceSharedProvidersRequest,
   type ReplaceSharesResponse,
   type RevokeApprovedRuleResponse,
+  type SavePoint,
+  type SavePointList,
   SESSION_CHANNEL_UNAVAILABLE_CODE,
   type SharedVolumeSummary,
   type ShareGrantRequest,
@@ -53,6 +65,9 @@ import {
   type UpdateAgentConfigRequest,
   type UpdateAgentRequest,
   type UpdateQuotasRequest,
+  USER_LOOKUP_UNAVAILABLE_CODE,
+  USER_NOT_FOUND_CODE,
+  type UserLookupResponse,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
@@ -287,6 +302,49 @@ export async function replaceShares(
     jsonRequest('PUT', { shares }),
   );
   return res.shares;
+}
+
+// #135 — the exact-match lookup (owner/admin of the agent). The response is
+// a principal, never a directory page.
+export function lookupUser(agentId: string, username: string): Promise<UserLookupResponse> {
+  return apiJson<UserLookupResponse>(agentUserLookupPath(agentId, username));
+}
+
+export interface UserLookupFailure {
+  message: string;
+  /** true = "add the typed value as a sub" stays a valid escape hatch. */
+  offerSub: boolean;
+}
+
+export const USER_NOT_FOUND_MESSAGE =
+  'No unique account matches this username. The person may not have signed in yet, or more than one account uses this username. Ask them to sign in first, or add their Keycloak sub instead.';
+export const USER_LOOKUP_UNAVAILABLE_MESSAGE =
+  "Username lookup is unavailable right now. Add the person's Keycloak sub instead.";
+export const USER_LOOKUP_FORBIDDEN_MESSAGE =
+  'Only the owner or an administrator can look up users.';
+export const USER_LOOKUP_RATE_LIMITED_MESSAGE =
+  'Too many username lookups. Wait a minute, or add the Keycloak sub.';
+export const USER_LOOKUP_FAILED_MESSAGE = 'Unexpected error. Try again, or add the Keycloak sub.';
+
+export function mapUserLookupError(err: unknown): UserLookupFailure {
+  if (err instanceof ApiError) {
+    if (err.code === USER_NOT_FOUND_CODE) {
+      return { message: USER_NOT_FOUND_MESSAGE, offerSub: true };
+    }
+    if (err.code === USER_LOOKUP_UNAVAILABLE_CODE) {
+      return { message: USER_LOOKUP_UNAVAILABLE_MESSAGE, offerSub: true };
+    }
+    if (err.code === 'rate_limited') {
+      return { message: USER_LOOKUP_RATE_LIMITED_MESSAGE, offerSub: true };
+    }
+    if (err.code === 'agent_owner_required') {
+      return { message: USER_LOOKUP_FORBIDDEN_MESSAGE, offerSub: false };
+    }
+    if (err.code === 'agent_not_found') {
+      return { message: AGENT_GONE_MESSAGE, offerSub: false };
+    }
+  }
+  return { message: USER_LOOKUP_FAILED_MESSAGE, offerSub: true };
 }
 
 export interface AgentFormErrors {
@@ -587,4 +645,66 @@ export function putAgentSharedProviders(
     agentSharedProvidersPath(id),
     jsonRequest('PUT', req),
   );
+}
+
+// #381 — save points, the memory remote and archive transfer. The list is
+// readable by the owner and every principal the agent is shared with; every
+// write is owner-only server-side (the UI only hides the control).
+export interface SavePointOperationReply {
+  commit: string;
+  savePoint?: SavePoint;
+}
+
+export function listSavePoints(id: string): Promise<SavePointList> {
+  return apiJson<SavePointList>(agentSavePointsPath(id));
+}
+
+export function revertSavePoint(id: string, commit: string): Promise<SavePointOperationReply> {
+  return apiJson<SavePointOperationReply>(
+    agentSavePointRevertPath(id, commit),
+    jsonRequest('POST', {}),
+  );
+}
+
+export function tagSavePoint(
+  id: string,
+  commit: string,
+  name: string,
+): Promise<SavePointOperationReply & { tag?: string }> {
+  return apiJson<SavePointOperationReply & { tag?: string }>(
+    agentSavePointTagPath(id, commit),
+    jsonRequest('POST', { name }),
+  );
+}
+
+export function getMemoryRemote(id: string): Promise<MemoryRemote> {
+  return apiJson<MemoryRemote>(agentMemoryRemotePath(id));
+}
+
+export function putMemoryRemote(id: string, input: MemoryRemoteInput): Promise<MemoryRemote> {
+  return apiJson<MemoryRemote>(agentMemoryRemotePath(id), jsonRequest('PUT', input));
+}
+
+export function pushMemoryRemote(id: string): Promise<{ pushed: true }> {
+  return apiJson<{ pushed: true }>(agentMemoryRemotePushPath(id), jsonRequest('POST', {}));
+}
+
+export interface ArchiveImportReply {
+  dir: string;
+  bytes: number;
+  entries: number;
+  sha256: string;
+}
+
+export async function downloadArchive(id: string, dir: string): Promise<Blob> {
+  const response = await apiFetch(agentFilesExportPath(id, dir));
+  return response.blob();
+}
+
+export function uploadArchive(id: string, dir: string, body: Blob): Promise<ArchiveImportReply> {
+  return apiJson<ArchiveImportReply>(agentFilesImportPath(id, dir), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body,
+  });
 }

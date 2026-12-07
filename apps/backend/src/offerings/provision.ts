@@ -560,6 +560,10 @@ function releaseFor(resolved: ResolvedOffering): AgentOfferingRelease {
     },
     policyBaseline: offering.openshell.policy,
     connections: offering.configuration.connections,
+    // #380 — the Agents home card's provenance labels, recorded here so no
+    // render/list path ever calls the Record Store.
+    name: offering.metadata.name,
+    role: offering.metadata.role,
   };
 }
 

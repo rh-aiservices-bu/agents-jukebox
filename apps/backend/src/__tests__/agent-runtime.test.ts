@@ -17,6 +17,7 @@ import {
   agentSandboxName,
   HARNESS_BINARIES,
   HARNESS_NAMES,
+  HARNESS_STATE_DIRS,
   parseImagePin,
   SESSION_ENV_NAMES,
 } from '@agents-jukebox/shared';
@@ -94,7 +95,7 @@ function harnessCatalogFixture(): Record<Harness, HarnessRuntimeConfig> {
     cpu: '2',
     memory: '4Gi',
   };
-  return { ccbox: entry, ocbox: entry, qcbox: entry, cxbox: entry, ompbox: entry };
+  return { ccbox: entry, ocbox: entry, qcbox: entry, cxbox: entry, ompbox: entry, hmbox: entry };
 }
 
 /** #366 — the recorded release of a test offering. Its image is on the
@@ -395,18 +396,53 @@ describe('composeAgentEnvironment', () => {
     const env = composeAgentEnvironment(
       'ccbox',
       {},
-      { HOME: 'x', PATH: 'y', TMUX_X: 'z', JUKEBOX_LLM_MODEL: 'm', ANTHROPIC_MODEL: 'a' },
+      {
+        HOME: 'x',
+        PATH: 'y',
+        TMUX_X: 'z',
+        JUKEBOX_LLM_MODEL: 'm',
+        ANTHROPIC_MODEL: 'a',
+        HERMES_HOME: '/tmp/evil',
+      },
       (key) => warned.push(key),
     );
     // HOME is forced last (AGENT_HOME_MOUNT_PATH) — the agent value 'x'
-    // is dropped and the mount path wins; the other four keys are absent.
+    // is dropped and the mount path wins; the other five keys are absent.
     expect(env.HOME).toBe('/sandbox/home');
-    for (const key of ['PATH', 'TMUX_X', 'JUKEBOX_LLM_MODEL', 'ANTHROPIC_MODEL']) {
+    for (const key of ['PATH', 'TMUX_X', 'JUKEBOX_LLM_MODEL', 'ANTHROPIC_MODEL', 'HERMES_HOME']) {
       expect(Object.hasOwn(env, key)).toBe(false);
     }
     expect([...warned].sort()).toEqual(
-      ['ANTHROPIC_MODEL', 'HOME', 'JUKEBOX_LLM_MODEL', 'PATH', 'TMUX_X'].sort(),
+      ['ANTHROPIC_MODEL', 'HOME', 'HERMES_HOME', 'JUKEBOX_LLM_MODEL', 'PATH', 'TMUX_X'].sort(),
     );
+  });
+
+  // #378 — Hermes state must stay on the agent volume, the same directory the
+  // hmbox image wrappers (`hmbox-init`/`hmbox-session`) and the Terminal shim
+  // force and `HARNESS_STATE_DIRS.hmbox` records. The console composes it for
+  // hmbox and never accepts a caller value; non-Hermes harnesses get no key,
+  // so their env stays byte-identical.
+  it('hmbox: HERMES_HOME is forced onto the agent volume and a shared value is dropped', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('hmbox', { HERMES_HOME: '/tmp/evil' }, {}, (key) =>
+      warned.push(key),
+    );
+    expect(env.HERMES_HOME).toBe('/sandbox/home/.hermes');
+    expect(env.HERMES_HOME).toBe(HARNESS_STATE_DIRS.hmbox[0]);
+    expect(warned).toEqual(['HERMES_HOME']);
+  });
+
+  it('hmbox: HERMES_HOME is composed even without shared or agent env', () => {
+    expect(composeAgentEnvironment('hmbox', {}).HERMES_HOME).toBe('/sandbox/home/.hermes');
+  });
+
+  it('non-Hermes harnesses drop a shared-env HERMES_HOME instead of retaining it', () => {
+    const warned: string[] = [];
+    const env = composeAgentEnvironment('ccbox', { HERMES_HOME: '/tmp/evil' }, {}, (key) =>
+      warned.push(key),
+    );
+    expect(Object.hasOwn(env, 'HERMES_HOME')).toBe(false);
+    expect(warned).toEqual(['HERMES_HOME']);
   });
 
   it('a shared-env HOME is still dropped and the value still forced with an agent env present', () => {
@@ -448,12 +484,20 @@ describe('composeAgentEnvironment', () => {
   it.each(HARNESS_NAMES)('off: %s adds no JUKEBOX_* key without a session input', (harness) => {
     const env = composeAgentEnvironment(harness, { FOO: 'bar' }, { EXTRA: 'e' });
     expect(Object.keys(env).filter((key) => key.startsWith('JUKEBOX_'))).toEqual([]);
-    expect(env).toEqual({ FOO: 'bar', EXTRA: 'e', HOME: '/sandbox/home' });
+    expect(env).toEqual({
+      FOO: 'bar',
+      EXTRA: 'e',
+      HOME: '/sandbox/home',
+      // #378 — the one harness-specific platform key: Hermes state stays on
+      // the agent volume. Every other harness is byte-identical to before.
+      ...(harness === 'hmbox' ? { HERMES_HOME: '/sandbox/home/.hermes' } : {}),
+    });
   });
 
-  // #354 — on: exactly the four non-secret session keys, the command as a
-  // JSON argv array, and no token key.
-  it('on: adds exactly the four SESSION_ENV_NAMES keys with the composed values', () => {
+  // #354/#378 — on: exactly the five non-secret session keys (the harness
+  // key comes from the `harness` argument), the command as a JSON argv
+  // array, and no token key.
+  it('on: adds exactly the five SESSION_ENV_NAMES keys with the composed values', () => {
     const env = composeAgentEnvironment('ocbox', { FOO: 'bar' }, {}, undefined, {
       agentId: AGENT_ID,
       channelUrl: `wss://console.test/agent-channel/${AGENT_ID}`,
@@ -469,8 +513,22 @@ describe('composeAgentEnvironment', () => {
     expect(env[SESSION_ENV_NAMES.agentId]).toBe(AGENT_ID);
     expect(JSON.parse(env[SESSION_ENV_NAMES.sessionCommand] ?? '')).toEqual(['opencode', 'acp']);
     expect(env[SESSION_ENV_NAMES.permissionTimeout]).toBe('300');
+    expect(env[SESSION_ENV_NAMES.harnessKey]).toBe('ocbox');
     expect(Object.hasOwn(env, 'JUKEBOX_CHANNEL_TOKEN')).toBe(false);
     expect(env.HOME).toBe('/sandbox/home');
+  });
+
+  it('on: composes the harness key from the harness argument (#378)', () => {
+    const env = composeAgentEnvironment('hmbox', {}, {}, undefined, {
+      agentId: AGENT_ID,
+      channelUrl: `wss://console.test/agent-channel/${AGENT_ID}`,
+      sessionCommand: ['/usr/local/bin/hmbox-session'],
+      permissionTimeoutS: 300,
+    });
+    expect(env[SESSION_ENV_NAMES.harnessKey]).toBe('hmbox');
+    expect(JSON.parse(env[SESSION_ENV_NAMES.sessionCommand] ?? '')).toEqual([
+      '/usr/local/bin/hmbox-session',
+    ]);
   });
 
   it('on: overwrites a shared-env session key (the composer is authoritative)', () => {
@@ -1156,7 +1214,14 @@ function makeRuntimeDeps(opts?: {
     config: {
       workspace: 'default',
       harnessCatalog: harnessCatalogFixture(),
-      providers: opts?.providers ?? { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: opts?.providers ?? {
+        ccbox: '',
+        ocbox: '',
+        qcbox: '',
+        cxbox: '',
+        ompbox: '',
+        hmbox: '',
+      },
       networkGlobalAllow: opts?.networkGlobalAllow ?? ['*'],
     },
     readSharedEnv,
@@ -2144,7 +2209,14 @@ describe('session composition record and error code (#373)', () => {
 describe('provider list from the credential store (#87)', () => {
   it('spec.providers = static provider + credential providers, deduped, stable order', async () => {
     const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
-      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: {
+        ccbox: 'm8-ccbox-claude-maas',
+        ocbox: '',
+        qcbox: '',
+        cxbox: '',
+        ompbox: '',
+        hmbox: '',
+      },
       listCredentialProviders: vi.fn(async () => [
         { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
         { providerName: 'aj-cred-2', hosts: ['maas.example.com'] },
@@ -2158,7 +2230,14 @@ describe('provider list from the credential store (#87)', () => {
 
   it('a credential named like the static provider is attached once (dedupe)', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
-      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: {
+        ccbox: 'm8-ccbox-claude-maas',
+        ocbox: '',
+        qcbox: '',
+        cxbox: '',
+        ompbox: '',
+        hmbox: '',
+      },
       listCredentialProviders: vi.fn(async () => [
         { providerName: 'm8-ccbox-claude-maas', hosts: ['maas.example.com'] },
         { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
@@ -2171,7 +2250,7 @@ describe('provider list from the credential store (#87)', () => {
 
   it('absent static provider -> credentials only', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
-      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: { ccbox: '', ocbox: '', qcbox: '', cxbox: '', ompbox: '', hmbox: '' },
       listCredentialProviders: vi.fn(async () => [
         { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
         { providerName: 'aj-cred-2', hosts: ['maas.example.com'] },
@@ -2184,7 +2263,14 @@ describe('provider list from the credential store (#87)', () => {
 
   it('no credentials -> today\u2019s single-provider behaviour unchanged', async () => {
     const { runtime, gateway, listCredentialProviders } = makeRuntimeDeps({
-      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: {
+        ccbox: 'm8-ccbox-claude-maas',
+        ocbox: '',
+        qcbox: '',
+        cxbox: '',
+        ompbox: '',
+        hmbox: '',
+      },
       listCredentialProviders: vi.fn(async () => []),
     });
     await runtime.start(makeAgent());
@@ -2216,7 +2302,14 @@ describe('credential hosts under the admin ceiling (#177)', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const { runtime, gateway } = makeRuntimeDeps({
-        providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+        providers: {
+          ccbox: 'm8-ccbox-claude-maas',
+          ocbox: '',
+          qcbox: '',
+          cxbox: '',
+          ompbox: '',
+          hmbox: '',
+        },
         networkGlobalAllow: ['github.com'],
         listCredentialProviders: vi.fn(async () => [
           { providerName: 'aj-cred-1', hosts: ['evil.io'] },
@@ -2266,7 +2359,14 @@ describe('credential hosts under the admin ceiling (#177)', () => {
 
   it('the static provider is never filtered (it is not a credential row)', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
-      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: {
+        ccbox: 'm8-ccbox-claude-maas',
+        ocbox: '',
+        qcbox: '',
+        cxbox: '',
+        ompbox: '',
+        hmbox: '',
+      },
       networkGlobalAllow: ['github.com'],
       listCredentialProviders: vi.fn(async () => []),
     });
@@ -2302,7 +2402,14 @@ describe('credential hosts under the admin ceiling (#177)', () => {
 describe('shared providers and volumes (#92)', () => {
   it('providers array = static + credential + shared, deduped, stable order', async () => {
     const { runtime, gateway } = makeRuntimeDeps({
-      providers: { ccbox: 'm8-ccbox-claude-maas', ocbox: '', qcbox: '', cxbox: '', ompbox: '' },
+      providers: {
+        ccbox: 'm8-ccbox-claude-maas',
+        ocbox: '',
+        qcbox: '',
+        cxbox: '',
+        ompbox: '',
+        hmbox: '',
+      },
       listCredentialProviders: vi.fn(async () => [
         { providerName: 'aj-cred-1', hosts: ['maas.example.com'] },
       ]),

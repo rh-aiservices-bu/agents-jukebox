@@ -106,7 +106,7 @@ describe('GET /api/harnesses (enabled-only read)', () => {
     const res = await withSession(ctx.app, TEST_USER)({ method: 'GET', url: '/api/harnesses' });
     expect(res.statusCode).toBe(200);
     const keys = (res.json() as Array<{ key: string }>).map((entry) => entry.key);
-    expect(keys).toEqual(['ccbox', 'cxbox', 'ocbox', 'ompbox']);
+    expect(keys).toEqual(['ccbox', 'cxbox', 'hmbox', 'ocbox', 'ompbox']);
     expect(keys).not.toContain('qcbox');
   });
 
@@ -191,12 +191,12 @@ describe('GET /api/admin/harnesses', () => {
     });
     expect(res.statusCode).toBe(200);
     const keys = (res.json() as Array<{ key: string }>).map((entry) => entry.key);
-    expect(keys).toEqual(['ccbox', 'cxbox', 'ocbox', 'ompbox', 'qcbox']);
+    expect(keys).toEqual(['ccbox', 'cxbox', 'hmbox', 'ocbox', 'ompbox', 'qcbox']);
   });
 });
 
 describe('POST /api/admin/harnesses', () => {
-  it('unknown key -> 400 invalid_harness (the key set is the fixed five)', async () => {
+  it('unknown key -> 400 invalid_harness (the key set is fixed)', async () => {
     const res = await withSession(
       ctx.app,
       TEST_ADMIN,

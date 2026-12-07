@@ -9,6 +9,7 @@ import {
   type AgentShare,
   type PrincipalType,
   type ShareGrantRequest,
+  USER_SUB_PATTERN,
 } from '@agents-jukebox/shared';
 import {
   Alert,
@@ -36,7 +37,13 @@ import PlusCircleIcon from '@patternfly/react-icons/dist/esm/icons/plus-circle-i
 import TimesIcon from '@patternfly/react-icons/dist/esm/icons/times-icon';
 import { useEffect, useRef, useState } from 'react';
 import { useNotifications } from '../contexts/NotificationContext';
-import { mapAgentFormError, replaceShares } from '../lib/agentApi';
+import {
+  lookupUser,
+  mapAgentFormError,
+  mapUserLookupError,
+  replaceShares,
+  type UserLookupFailure,
+} from '../lib/agentApi';
 import { validatePrincipal } from '../lib/agentValidation';
 
 export interface AgentSharingTabProps {
@@ -72,6 +79,16 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
   const [inputError, setInputError] = useState<string | undefined>(undefined);
   const [saveError, setSaveError] = useState<string | undefined>(undefined);
   const [isSaving, setIsSaving] = useState(false);
+  // #135 — the username→sub resolution for the current draft: a lookup
+  // failure keeps the typed identifier in the input and offers the sub.
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const [lookupFailure, setLookupFailure] = useState<UserLookupFailure | undefined>(undefined);
+  // #135 — resolved names carry the agent they were resolved for, so a
+  // name map never leaks to another agent's draft.
+  const [lookedUp, setLookedUp] = useState<{
+    agentId: string;
+    names: ReadonlyMap<string, string>;
+  }>(() => ({ agentId: agent.id, names: new Map() }));
   // Tracked locally (not derived from `agent.shares` on every render) so Save
   // becomes disabled right after a successful save, without waiting for the
   // parent to re-render with a fresh `agent` prop.
@@ -103,17 +120,73 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
     setSavedGrants(next);
     setInputError(undefined);
     setSaveError(undefined);
+    setLookupFailure(undefined);
   }, [sharesSignature, agent.shares, savedGrants]);
 
-  const add = (): void => {
+  // #135 — the row's display form: a group keeps its full path (never
+  // expanded), the caller reads "you", a user shows the username resolved
+  // this session or carried by the saved share, and falls back to the sub
+  // (never signed in, or a name read failed).
+  const displayFor = (g: ShareGrantRequest): string => {
+    if (g.principalType === 'group') return g.principal;
+    if (g.principal === currentSub) return 'you';
+    return (
+      (lookedUp.agentId === agent.id ? lookedUp.names.get(g.principal) : undefined) ??
+      agent.shares.find((s) => s.principalType === 'user' && s.principal === g.principal)
+        ?.principalName ??
+      g.principal
+    );
+  };
+
+  const addDirect = (principal: string): void => {
+    setDraft((prev) => [...prev, { principalType, principal }]);
+    setValue('');
+    setInputError(undefined);
+    setLookupFailure(undefined);
+  };
+
+  const add = async (): Promise<void> => {
     const p = value.trim();
-    const err = validatePrincipal(principalType, p, draft);
-    if (err) {
+    const pre = validatePrincipal(principalType, p, draft);
+    if (pre !== undefined) {
+      setInputError(pre);
+      return;
+    }
+    // Groups and a pasted sub never call the lookup.
+    if (principalType === 'group' || USER_SUB_PATTERN.test(p)) {
+      addDirect(principalType === 'user' ? p.toLowerCase() : p);
+      return;
+    }
+    setIsLookingUp(true);
+    setLookupFailure(undefined);
+    try {
+      const match = await lookupUser(agent.id, p);
+      const post = validatePrincipal('user', match.sub, draft);
+      if (post !== undefined) {
+        setInputError(post);
+        return;
+      }
+      setLookedUp((prev) => ({
+        agentId: agent.id,
+        names: new Map(prev.agentId === agent.id ? prev.names : []).set(match.sub, match.username),
+      }));
+      addDirect(match.sub);
+    } catch (err) {
+      // The identifier stays in the input; the sub fallback stays offered.
+      setLookupFailure(mapUserLookupError(err));
+    } finally {
+      setIsLookingUp(false);
+    }
+  };
+
+  const addTypedAsSub = (): void => {
+    const p = value.trim();
+    const err = validatePrincipal('user', p, draft);
+    if (err !== undefined) {
       setInputError(err);
       return;
     }
-    setDraft((prev) => [...prev, { principalType, principal: p }]);
-    setValue('');
+    addDirect(p);
   };
 
   const remove = (g: ShareGrantRequest): void => {
@@ -150,7 +223,7 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
       <Form
         onSubmit={(e) => {
           e.preventDefault();
-          add();
+          void add();
         }}
       >
         <FormGroup label="Share with" fieldId="share-principal">
@@ -171,22 +244,27 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
           <TextInput
             id="share-principal"
             value={value}
-            aria-label={
-              principalType === 'user' ? 'Share with: user sub' : 'Share with: group path'
-            }
+            aria-label={principalType === 'user' ? 'Share with: user' : 'Share with: group path'}
             aria-describedby="share-principal-helper"
             placeholder={
               principalType === 'user'
-                ? 'Keycloak user sub (UUID)'
+                ? 'Keycloak username (e.g. alice) or sub'
                 : 'Keycloak group path (e.g. /devs)'
             }
             validated={inputError ? 'error' : 'default'}
             onChange={(_e, v) => {
               setValue(v);
               setInputError(undefined);
+              setLookupFailure(undefined);
             }}
           />
-          <Button type="submit" variant="secondary" icon={<PlusCircleIcon />}>
+          <Button
+            type="submit"
+            variant="secondary"
+            icon={<PlusCircleIcon />}
+            isLoading={isLookingUp}
+            isDisabled={isLookingUp}
+          >
             Add
           </Button>
           <FormHelperText>
@@ -196,10 +274,21 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
                 variant={inputError ? 'error' : undefined}
               >
                 {inputError ??
-                  "Enter the user's Keycloak sub or the group's full path (e.g. /devs)."}
+                  (principalType === 'user'
+                    ? "Enter the person's Keycloak username (exact, case-sensitive) or their sub. They must have signed in once to be found by username."
+                    : "Enter the group's full path (e.g. /devs).")}
               </HelperTextItem>
             </HelperText>
           </FormHelperText>
+          {lookupFailure !== undefined && (
+            <Alert variant="warning" isInline isLiveRegion title={lookupFailure.message}>
+              {lookupFailure.offerSub && (
+                <Button variant="link" onClick={addTypedAsSub}>
+                  Add as Keycloak sub
+                </Button>
+              )}
+            </Alert>
+          )}
         </FormGroup>
       </Form>
       {draft.length === 0 ? (
@@ -207,8 +296,7 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
       ) : (
         <DataList aria-label="Shares" isCompact>
           {draft.map((g, index) => {
-            const display =
-              g.principalType === 'user' && g.principal === currentSub ? 'you' : g.principal;
+            const display = displayFor(g);
             // Index-based, not derived from `principal` (free text up to 255
             // chars, may contain spaces): a principal-derived id can produce
             // an invalid HTML id token (conformance review L1, security
@@ -222,7 +310,7 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
                     dataListCells={[
                       <DataListCell key="principal" id={principalCellId}>
                         <Label isCompact>{g.principalType === 'user' ? 'User' : 'Group'}</Label>{' '}
-                        {display}
+                        <span title={g.principal}>{display}</span>
                       </DataListCell>,
                     ]}
                   />
@@ -234,7 +322,7 @@ export function AgentSharingTab({ agent, currentSub, onSaved }: AgentSharingTabP
                     <Button
                       variant="plain"
                       icon={<TimesIcon />}
-                      aria-label={`Remove ${g.principalType} ${display}`}
+                      aria-label={`Remove ${g.principalType} ${display} (${g.principal})`}
                       onClick={() => remove(g)}
                     />
                   </DataListAction>

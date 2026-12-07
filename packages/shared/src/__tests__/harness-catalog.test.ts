@@ -99,6 +99,13 @@ describe('isChatCatalogDeclared', () => {
     expect(isChatCatalogDeclared({ interfaces: ['terminal'], sessionCommand: ['opencode'] })).toBe(
       false,
     );
+    // #378 — the hmbox row's declaration is a valid chat surface.
+    expect(
+      isChatCatalogDeclared({
+        interfaces: ['terminal', 'chat'],
+        sessionCommand: ['/usr/local/bin/hmbox-session'],
+      }),
+    ).toBe(true);
     expect(isChatCatalogDeclared({ interfaces: ['chat'], sessionCommand: [] })).toBe(false);
     expect(isChatCatalogDeclared({ interfaces: ['chat'], sessionCommand: ['a;b'] })).toBe(false);
     expect(

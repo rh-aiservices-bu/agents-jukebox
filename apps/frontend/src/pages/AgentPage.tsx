@@ -13,6 +13,7 @@ import {
   AGENT_ID_PATTERN,
   type AgentDetail,
   type AgentPresence,
+  type AgentPrimaryInterface,
   type AgentStatus,
   isChatDeclared,
 } from '@agents-jukebox/shared';
@@ -46,14 +47,15 @@ import ExternalLinkAltIcon from '@patternfly/react-icons/dist/esm/icons/external
 import PencilAltIcon from '@patternfly/react-icons/dist/esm/icons/pencil-alt-icon';
 import TerminalIcon from '@patternfly/react-icons/dist/esm/icons/terminal-icon';
 import TrashIcon from '@patternfly/react-icons/dist/esm/icons/trash-icon';
-import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Chat } from '../chat/Chat';
 import { AgentConfigTab } from '../components/AgentConfigTab';
 import { AgentKeepRunningSection } from '../components/AgentKeepRunningSection';
 import { AgentLifecycleActions, NOT_RUNNING_TOOLTIP } from '../components/AgentLifecycleActions';
 import { AgentPolicyPanel } from '../components/AgentPolicyPanel';
 import { AgentPresenceLabel, PRESENCE_KIND_TEXT } from '../components/AgentPresenceLabel';
+import { AgentSavePointsSection } from '../components/AgentSavePointsSection';
 import { AgentSharingTab } from '../components/AgentSharingTab';
 import { AgentStatusLabel, SLEEPING_COPY } from '../components/AgentStatusLabel';
 import { DeleteAgentModal } from '../components/DeleteAgentModal';
@@ -67,6 +69,7 @@ import {
   useAgentStatusNotifications,
 } from '../lib/agentNotifications';
 import { refresh, useAgents } from '../lib/agentStore';
+import { AGENT_TAB_QUERY_PARAM, type AgentTab, parseAgentTab } from '../lib/agentTabs';
 import { ApiError } from '../lib/api';
 import { markSeen } from '../lib/presenceSeen';
 import { Terminal } from '../term/Terminal';
@@ -101,6 +104,27 @@ const TERMINAL_EMPTY_STATE: Record<
     body: 'Stop and start it again; the terminal opens when it is running.',
   },
 };
+
+/** #361/#380 — the tab an agent opens on when the URL names none: the
+ *  recorded primary from the list's server projection when there is one
+ *  (Terminal, Chat, or a web app with no tab of its own), else the catalog
+ *  declaration (Chat when declared, Terminal otherwise). The catalog-only
+ *  Chat default is withheld until the list has settled (`primaryKnown`):
+ *  mounting Chat wakes a stopped agent, so a recorded Terminal primary must
+ *  arrive before Chat can be selected. */
+function defaultAgentTab(
+  primary: AgentPrimaryInterface | undefined,
+  chatDeclared: boolean,
+  primaryKnown: boolean,
+): AgentTab {
+  if (primary === 'chat') {
+    return chatDeclared ? 'chat' : 'terminal';
+  }
+  if (primary === 'terminal' || primary === 'web') {
+    return 'terminal';
+  }
+  return chatDeclared && primaryKnown ? 'chat' : 'terminal';
+}
 
 // #205 — upper bound for the pane title kept in state/DOM (see
 // `sanitizePaneTitle`); comfortably above any real harness title (a
@@ -171,20 +195,34 @@ export function AgentPage() {
   // #369 r4 — the setup status drives a visible "Complete setup" action; an
   // unavailable status never blocks the page.
   const [setupMissing, setSetupMissing] = useState(false);
-  const [activeTab, setActiveTab] = useState<
-    'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy'
-  >('terminal');
+  // #380 — the `?tab=` deep link (Share/Configure from a card menu). It is
+  // read per render through a ref so the per-id reset effect can seed the
+  // tab without selecting a tab ever refetching the page.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = parseAgentTab(searchParams.get(AGENT_TAB_QUERY_PARAM));
+  const requestedTabRef = useRef(requestedTab);
+  requestedTabRef.current = requestedTab;
+  // #380 acceptance — `null` = no tab chosen yet. Neither panel renders until
+  // the data that decides the choice has settled (derived at render below):
+  // PF 6 mounts the first active tab, so seeding Terminal for a render and
+  // flipping to Chat would request a terminal ticket and bootstrap a second
+  // harness process the user never asked for.
+  const [activeTab, setActiveTab] = useState<AgentTab | null>(null);
   // #361 — Chat tab visibility and default: only a positive catalog
   // declaration shows it (the spec: an agent without chat behaves exactly as
   // before; the enabled list omits disabled rows, and unknown is not a
-  // declaration). `tabTouched` stops the default from overriding a tab the
-  // user picked.
+  // declaration). `tabTouched` holds a tab the user picked against the
+  // default; an explicit `?tab=` still outranks it.
   const [chatKnown, setChatKnown] = useState(false);
   // The catalog answer gates the tab bar: rendering Terminal first and
   // flipping would let a chat-capable agent be attached before capability is
   // known (acceptance gate 1).
   const [chatResolved, setChatResolved] = useState(false);
   const [tabTouched, setTabTouched] = useState(false);
+  // #380 acceptance — the recorded primary arrives with the list; a hung list
+  // must not spinner-lock the tab area, so a bounded wait falls back to the
+  // catalog answer (same 4 s bound as the catalog fetch).
+  const [primaryWaitExpired, setPrimaryWaitExpired] = useState(false);
   const chatVisible = chatKnown;
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
@@ -206,6 +244,22 @@ export function AgentPage() {
   // supersedes the "no new per-agent fetch" half of that 2026-11-12
   // decision.
   const storeSummary = agents.find((a) => a.id === id);
+  // #380 — the list's server projection of the recorded primary; the detail
+  // route does not carry it. While the list is still loading without this
+  // row, the primary is unknown (a catalog-only Chat default must wait).
+  const storePrimary = storeSummary?.primaryInterface;
+  const storePrimaryKnown = storeSummary !== undefined || !storeLoading;
+  const primarySettled = storePrimaryKnown || primaryWaitExpired;
+  // #380 acceptance — a hung list falls back to the catalog answer after a
+  // bounded wait instead of holding the tab area on a spinner forever.
+  useEffect(() => {
+    if (storePrimaryKnown) {
+      setPrimaryWaitExpired(false);
+      return;
+    }
+    const timer = setTimeout(() => setPrimaryWaitExpired(true), 4_000);
+    return () => clearTimeout(timer);
+  }, [storePrimaryKnown]);
   const liveStatus = view.kind === 'ready' ? (storeSummary?.status ?? view.agent.status) : null;
   const harnessKey = view.kind === 'ready' ? view.agent.harness : null;
   useEffect(() => {
@@ -234,11 +288,9 @@ export function AgentPage() {
       }
       settled = true;
       clearTimeout(fallback);
-      // Same batch as the tab bar's first paint: a chat-capable agent opens
-      // on Chat, never on Terminal-then-flip.
-      if (declared) {
-        setActiveTab('chat');
-      }
+      // Only the capability answer lands here; the default tab is chosen by
+      // the effect below from the recorded primary (server field, catalog
+      // fallback) unless the URL asked for a specific tab (#380's `?tab=`).
       setChatKnown(declared);
       setChatResolved(true);
     };
@@ -260,20 +312,35 @@ export function AgentPage() {
     };
   }, [harnessKey]);
 
-  // The default tab (#361, 24.3): Chat once the catalog positively declares
-  // it, Terminal otherwise. Runs only until the user has picked a tab, and
-  // steps off a Chat tab that the next harness no longer offers.
+  // #380 acceptance — a `?tab=` naming a tab this agent does not offer is
+  // dropped once the fact that decides availability is known (a still-loading
+  // catalog must not drop `?tab=chat` before it answers). The derived
+  // selection below then falls through to the next source.
+  const canManageNow =
+    view.kind === 'ready' ? view.agent.role === 'owner' || view.agent.role === 'admin' : undefined;
   useEffect(() => {
-    if (tabTouched) {
+    if (requestedTab === undefined) {
       return;
     }
-    if (chatKnown === true && activeTab === 'terminal') {
-      setActiveTab('chat');
+    const unavailable =
+      (requestedTab === 'chat' && chatResolved && !chatVisible) ||
+      (requestedTab === 'sharing' && canManageNow === false) ||
+      (requestedTab === 'policy' && !isAdmin);
+    if (!unavailable) {
+      return;
     }
-    if (chatKnown === false && activeTab === 'chat') {
-      setActiveTab('terminal');
-    }
-  }, [chatKnown, tabTouched, activeTab]);
+    const next = new URLSearchParams(searchParams);
+    next.delete(AGENT_TAB_QUERY_PARAM);
+    setSearchParams(next, { replace: true });
+  }, [
+    requestedTab,
+    chatResolved,
+    chatVisible,
+    canManageNow,
+    isAdmin,
+    searchParams,
+    setSearchParams,
+  ]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body; the mount effect runs once per id — `user` cannot resolve mid-mount here because `App` renders its routes only after `auth.status` is `authenticated`, at which point `user` is already set (batched `setUser`/`setStatus`, `AuthContext.tsx`).
   useEffect(() => {
@@ -283,9 +350,11 @@ export function AgentPage() {
     // the param changes); reset per-agent UI state here so a tab or modal
     // left open for one agent cannot leak into the next (quality review
     // M2) — e.g. landing on `activeTab: 'sharing'` for an id whose role
-    // turns out to be `shared`, which has no Sharing tab.
-    setActiveTab('terminal');
-    setTabTouched(false);
+    // turns out to be `shared`, which has no Sharing tab. #380 — a `?tab=`
+    // deep link seeds the tab and counts as a deliberate choice; without one
+    // the selection stays open (`null`) until the choosing data has settled.
+    setActiveTab(requestedTabRef.current ?? null);
+    setTabTouched(requestedTabRef.current !== undefined);
     setIsEditOpen(false);
     setIsDeleteOpen(false);
     // #205 — a pane title minted for the previous agent must not survive
@@ -457,6 +526,41 @@ export function AgentPage() {
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
+  // #380 acceptance — the one selection, derived here instead of applied by a
+  // later effect: PF 6 mounts and retains the first active tab, so any commit
+  // with Terminal selected before the choice settles would request a terminal
+  // ticket (and bootstrap a second harness process) for a Chat-primary agent.
+  // The choosing data must be in: the catalog declaration (`chatResolved`)
+  // and the list's recorded primary (`primarySettled`). Order: an explicit,
+  // available `?tab=` always wins (so a same-route navigation to a new value
+  // selects it even after a click); then a user click for the same request;
+  // then the recorded primary, catalog Chat, Terminal. `null` = keep the tab
+  // area on its spinner.
+  const tabAvailable = (tab: AgentTab): boolean => {
+    switch (tab) {
+      case 'chat':
+        return chatVisible;
+      case 'sharing':
+        return canManage;
+      case 'policy':
+        return isAdmin;
+      default:
+        return true;
+    }
+  };
+  const chooseTab = (): AgentTab | null => {
+    if (!primarySettled || !chatResolved) {
+      return null;
+    }
+    if (requestedTab !== undefined && tabAvailable(requestedTab)) {
+      return requestedTab;
+    }
+    if (tabTouched && activeTab !== null && tabAvailable(activeTab)) {
+      return activeTab;
+    }
+    return defaultAgentTab(storePrimary, chatVisible, primarySettled);
+  };
+  const displayTab = chooseTab();
   // #374 — the idle-stop projection follows the polled list when it carries
   // the fields (the detail is the fallback). An explicit null from the list
   // is authoritative: no stale "Sleeping" or warning from a lagging detail.
@@ -477,7 +581,7 @@ export function AgentPage() {
 
   return (
     <>
-      <PageSection>
+      <PageSection className="aj-agent-header">
         <Breadcrumb>
           <BreadcrumbItem
             render={({ className, ariaCurrent }) => (
@@ -491,10 +595,19 @@ export function AgentPage() {
         <Flex
           justifyContent={{ default: 'justifyContentSpaceBetween' }}
           alignItems={{ default: 'alignItemsCenter' }}
+          flexWrap={{ default: 'wrap' }}
+          gap={{ default: 'gapMd' }}
         >
-          <div>
-            <Title headingLevel="h2">{agent.name}</Title>
-            <Flex gap={{ default: 'gapSm' }}>
+          <div className="aj-agent-heading">
+            <Flex
+              gap={{ default: 'gapSm' }}
+              alignItems={{ default: 'alignItemsCenter' }}
+              flexWrap={{ default: 'wrap' }}
+              className="aj-agent-identity"
+            >
+              <Title headingLevel="h2" size="lg" className="aj-agent-title">
+                {agent.name}
+              </Title>
               <AgentStatusLabel status={status} errorCode={errorCode} stopReason={stopReason} />
               {/* #361 — the page's agent-level presence, outside the selected
                   conversation: a chat-declared agent's header follows the
@@ -508,14 +621,12 @@ export function AgentPage() {
               <Label variant="outline">{agent.harness}</Label>
               {agent.role === 'shared' && <Label color="blue">Shared with you</Label>}
             </Flex>
-            {agent.description !== '' && (
-              <Content component={ContentVariants.p}>{agent.description}</Content>
-            )}
-            <Content component={ContentVariants.small}>
-              Owner: {agent.ownerSub === user?.sub ? 'you' : agent.ownerSub}
+            <Content component={ContentVariants.small} className="aj-agent-meta">
+              {agent.description !== '' ? `${agent.description} · ` : ''}
+              Owner: {agent.ownerSub === user?.sub ? 'you' : (agent.ownerName ?? agent.ownerSub)}
             </Content>
           </div>
-          <Flex gap={{ default: 'gapSm' }}>
+          <Flex gap={{ default: 'gapSm' }} flexWrap={{ default: 'wrap' }}>
             {canManage && setupMissing && (
               <Button
                 variant="secondary"
@@ -587,44 +698,51 @@ export function AgentPage() {
           />
         )}
       </PageSection>
-      <PageSection isFilled>
-        {chatResolved ? (
+      <PageSection isFilled className="aj-agent-tabs-section">
+        {displayTab === null ? (
+          <Bullseye>
+            <Spinner aria-label="Loading agent capabilities" />
+          </Bullseye>
+        ) : (
           <Tabs
-            activeKey={activeTab}
+            activeKey={displayTab}
             onSelect={(_e, k) => {
+              const next = k as AgentTab;
               setTabTouched(true);
-              setActiveTab(k as 'terminal' | 'chat' | 'sharing' | 'configuration' | 'policy');
+              setActiveTab(next);
+              // #380 — mirror the selection into `?tab=` with `replace`, so
+              // the back button is not flooded and the Chat tab's `?session=`
+              // survives (its writer copies the current params the same way).
+              const nextParams = new URLSearchParams(searchParams);
+              if (next === 'terminal') {
+                nextParams.delete(AGENT_TAB_QUERY_PARAM);
+              } else {
+                nextParams.set(AGENT_TAB_QUERY_PARAM, next);
+              }
+              setSearchParams(nextParams, { replace: true });
             }}
             aria-label="Agent sections"
             mountOnEnter
           >
             {chatVisible && (
               <Tab eventKey="chat" title={<TabTitleText>Chat</TabTitleText>}>
-                {/* #361 (24.3) — the decided note at the switch: chat and
-                  terminal are separate harness processes; they share files
-                  and settings, not the conversation in progress. */}
-                <Alert
-                  variant="info"
-                  isInline
-                  isPlain
-                  title="Chat and Terminal are separate processes of this agent; they share files and settings, not the conversation in progress."
-                />
                 {/*
                   #375 — the Chat tab opens for every status: a stopped
                   agent's chat is woken by opening it (one start intent) and
-                  a message. Rendered only while selected: the Tabs block
-                  keeps mounted children in the DOM across switches, and a
-                  hidden Chat would hold a stream slot; unmounting closes
-                  its EventSource. A metadata-only administrator never wakes.
+                  a message. It stays mounted once opened (the Tabs block
+                  keeps entered panels): unmounting on a tab switch tore
+                  down the EventSource and the remount paid a fresh open plus
+                  the whole backlog read while the UI sat in "Connecting" —
+                  a reconnect on every switch. One stream slot per open agent
+                  page is the cost, well inside the per-agent bound. A
+                  metadata-only administrator never wakes.
                 */}
-                {activeTab === 'chat' && (
-                  <Chat
-                    agentId={agent.id}
-                    agentStatus={status}
-                    wakeOnOpen={agent.role !== 'admin'}
-                    canDelete={agent.role === 'owner'}
-                  />
-                )}
+                <Chat
+                  agentId={agent.id}
+                  agentStatus={status}
+                  wakeOnOpen={agent.role !== 'admin'}
+                  canDelete={agent.role === 'owner'}
+                />
               </Tab>
             )}
             {/* #205 — the pane's OSC 0/2 title while the tab body shows the
@@ -710,6 +828,9 @@ export function AgentPage() {
                     setView({ kind: 'ready', agent: { ...agent, keepRunningUntil: until } })
                   }
                 />
+                {(agent.role === 'owner' || agent.role === 'shared') && (
+                  <AgentSavePointsSection agentId={agent.id} role={agent.role} />
+                )}
                 <AgentConfigTab
                   agent={agent}
                   status={status}
@@ -727,10 +848,6 @@ export function AgentPage() {
               </Tab>
             )}
           </Tabs>
-        ) : (
-          <Bullseye>
-            <Spinner aria-label="Loading agent capabilities" />
-          </Bullseye>
         )}
       </PageSection>
       {isEditOpen && (

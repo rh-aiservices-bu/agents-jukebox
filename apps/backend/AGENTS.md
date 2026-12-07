@@ -366,6 +366,8 @@
      `binaries` list the real egress executable (ADR-012 as amended);
   4. its rows in `src/__tests__/profiles-consistency.test.ts`
      (`EXPECTED_CREDENTIAL_ENV`, `EXPECTED_PROFILE_ID`).
+  The session host selects its adapter from `JUKEBOX_HARNESS`; a new chat
+  harness adds a factory case, not a host edit.
 
 ## Commands
 

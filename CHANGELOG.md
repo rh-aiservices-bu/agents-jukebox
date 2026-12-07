@@ -8,6 +8,104 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-07
+
+The M27 Everyone release. A person who is not a developer creates the
+data-analysis agent from its offering file, drops a file into its chat and
+gets a report with a chart back, never opening a terminal: the sixth harness
+(Hermes, `hmbox`), Files over the agent's authenticated session channel, the
+My agents home, git-backed save points with an archive and a plain git remote,
+exact-username sharing with display names, and the first non-coding offering.
+The M27 live gate rows remain owed by the deployment owner
+(`docs/development/m27-gate.md`); the 0.9.0 tag is cut after them.
+
+### Added
+
+- feat(chat): redesign the chat surface — a fill-height two-pane layout,
+  a compact session rail (a drawer below 60rem) with a per-row kebab and
+  confirmation, role-aware message rows (agent full-width, user right bubble),
+  a capped transcript measure and a pinned composer, inline tool rows, and a
+  Files drawer; the transcript also folds harness reasoning (`kind:
+  'thinking'`) into the same compact, collapsed row shape. The session host
+  maps ACP `agent_thought_chunk` to an additive `kind: 'thinking'` message;
+  older consoles render it as ordinary agent text. The chat now fills the
+  remaining viewport instead of a fixed `70vh` pane.
+- feat(m27): publish the first non-coding example offering, a data-analysis
+  assistant on Hermes (`#382`, M27) — `examples/offerings/data-analysis/`
+  (chat-only, no network opening, one organization model binding
+  `org-model-default`) with two commit-pinned skills (CSV/XLSX profiling and
+  a self-contained HTML report with a matplotlib chart); the hmbox image
+  gains a pinned pandas/matplotlib/openpyxl venv
+  (`/usr/local/bin/data-python`); the document is validated and provisioned
+  through `POST /api/agents/from-offering` in tests.
+- feat(m27): add save points, the memory remote and memory archives
+  (`#381`, M27) — hmbox's `$HERMES_HOME` is one git repository that the
+  session host commits after each changing turn; the console lists, reverts
+  (history kept), tags and pushes it to a plain git remote, and exports or
+  imports the directory as a validated tar (regular files/directories only,
+  size cap both ways). Six owner-only/read-matrix routes, the
+  `agent_memory_remote` row and four audit events; a push credential is
+  relayed once and never stored.
+- feat(m27): share an agent by exact Keycloak username and show names
+  for owners and share principals (`#135`, M27) — an owner/admin
+  `GET /api/agents/:id/user-lookup?username=` (exact, case-sensitive,
+  10/min, no listing; zero or multiple matches answer one 404
+  `user_not_found`), `ownerName` on agent summaries and `principalName`
+  on user shares resolved in one batch per response for principals the
+  caller can already read (never a group, never a per-UUID endpoint), and
+  a Sharing tab that accepts a username or a sub and explains the
+  never-signed-in case.
+- feat(m27): add the Hermes harness (`hmbox`, #378, M27) — a new
+  repository-built image (`images/hmbox`) with `hermes-agent[acp]==0.19.0`
+  in a Python 3.12 venv and the session host, a templated
+  `$HERMES_HOME/config.yaml` under `/sandbox/home/.hermes` that references
+  `${OPENAI_BASE_URL}`/`${OPENAI_MODEL}`/`${OPENAI_API_KEY}` (no credential
+  value on disk), the `hmbox` catalog/provider/presence/terminal tables,
+  and a session-host ACP adapter that offers only allow once, allow for this
+  session and deny, never a permanent allow. The messaging gateway and cron
+  scheduler are not started.
+- feat(m27): upload and download files through the session channel
+  (#379, M27) — the chat gains a Files panel: a file dropped there is streamed
+  over the agent's authenticated session channel (never the gRPC exec stream)
+  into the agent home's `uploads/` in 128 KiB chunks, staged beside the target,
+  SHA-256 verified and renamed atomically, and the agent is told about it with
+  one fixed notification message; an agent's products in `outputs/` download
+  as `Content-Disposition: attachment` with a generic content type, so an
+  agent-authored HTML file is never rendered on the console origin. Path
+  confinement is enforced in the session host (`realpath`, symlinks followed,
+  anything outside the agent home refused) and validated again in the console;
+  one transfer at a time per agent, downloads keep four unacked chunks
+  (backpressure) and the console never holds a whole file. The new
+  `SESSION_FILES_MAX_BYTES` (100 MiB), `SESSION_FILES_MAX_PER_REQUEST` (20) and
+  `SESSION_FILES_RATE_PER_MINUTE` (60) deployment settings bound a transfer
+  with `413`/`429`, and every committed upload writes one `file.upload` audit
+  line carrying sizes and counts only — never the file name.
+- feat(m27): the Agents home and the Record Store create action (#380, M27) —
+  the Agents page is now a home for people who are not developers: cards
+  grouped as *Mine* / *Shared with me* (admins also see *Other users'
+  agents*) show the offering's recorded name and role (harness and
+  description fallbacks for rows created before the labels), a
+  presence-first status (Working / Needs you / Done / Error / Idle, or the
+  pod phase when no live presence is fresh) and last activity, and their
+  primary *Open* leads to the agent's primary interface — the chat or
+  terminal page, or the server-computed proxied app path for a running
+  web-declared agent. A secondary actions menu offers Start/Stop, Share,
+  Configure (`?tab=` deep links; Sharing falls back to Terminal for a
+  caller who cannot manage the agent) and Delete. Administrators keep
+  today's dense card view as an *All agents* option and default to it (the
+  owner filter lives there; switching to Home clears it). When the new
+  non-secret `console.recordStoreUrl` (`RECORD_STORE_URL`, validated as an
+  absolute https URL — http on loopback only — with no credentials, query
+  or fragment, and served publicly by `GET /api/auth/info` only when set)
+  the header and empty state offer a primary *New agent* link to the Record
+  Store in a new tab, with *Create manually* and *Create from file* beside
+  it; unset, exactly today's manual create stays. The offering labels are
+  recorded at provisioning in migration `037`
+  (`offering_name`/`offering_role`, a pair CHECK that rejects half-filled
+  labels and labels without an offering; pre-037 rows legitimately carry
+  none and are never backfilled). The list route now carries
+  `primaryInterface` and, only for a web primary, the `appPath`.
+
 ### Fixed
 
 - fix(sessions): close the claimed-stop/wake interleavings (#462, M26) — a

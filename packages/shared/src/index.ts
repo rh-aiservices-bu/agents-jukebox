@@ -1,6 +1,13 @@
-export type Harness = 'ccbox' | 'ocbox' | 'qcbox' | 'cxbox' | 'ompbox';
+export type Harness = 'ccbox' | 'ocbox' | 'qcbox' | 'cxbox' | 'ompbox' | 'hmbox';
 
-export const HARNESS_NAMES: readonly Harness[] = ['ccbox', 'ocbox', 'qcbox', 'cxbox', 'ompbox'];
+export const HARNESS_NAMES: readonly Harness[] = [
+  'ccbox',
+  'ocbox',
+  'qcbox',
+  'cxbox',
+  'ompbox',
+  'hmbox',
+];
 
 // Unbounded on purpose: length is a separate NAME_MAX_LENGTH check at the
 // call sites (agent create, shared-volume names), not part of the regex.
@@ -15,12 +22,20 @@ export const HARNESS_CLI: Record<Harness, string> = {
   qcbox: 'qwen',
   cxbox: 'codex',
   ompbox: 'omp',
+  hmbox: 'hermes',
 };
 
 // Per-harness state dirs each harness needs in `read_write` (#68). Each dir
 // is pre-created 0777 in the image and listed in
 // `/etc/codebox/sandbox-state-dirs`. Landlock skips any path that does not
 // exist at start, so the two lists must match exactly.
+//
+// #378 — hmbox's leaf is under the agent volume (`/sandbox/home`), not the
+// ephemeral `/sandbox` root: the image copy exists for the contract check
+// (which runs without the volume), the `hmbox-init` wrapper recreates the
+// real directory inside the volume before the harness starts, and the
+// filesystem policy already grants `/sandbox` hierarchically, so the path
+// is neither a new grant nor a narrowing.
 export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
   ccbox: ['/sandbox/.claude'],
   ocbox: [
@@ -32,6 +47,7 @@ export const HARNESS_STATE_DIRS: Record<Harness, readonly string[]> = {
   qcbox: ['/sandbox/.qwen'],
   cxbox: ['/sandbox/.codex'],
   ompbox: ['/sandbox/.omp'],
+  hmbox: ['/sandbox/home/.hermes'],
 };
 
 // Agent configuration wire types, validators and reserved lists (#85).
@@ -61,6 +77,10 @@ export * from './harness-catalog.js';
 // (#334, #394, M21). See harness-credentials.ts for the committed-profile
 // provenance and the consistency guard.
 export * from './harness-credentials.js';
+// Save points and the memory remote (#381, M27): the tag/commit patterns, the
+// URL and directory validators, the wire types and the API path builders.
+// See memory.ts for the no-secret-in-the-URL rule.
+export * from './memory.js';
 export * from './network-baselines.js';
 // Composed network-policy shapes (#86, 9.3): the console-side semantic
 // rule/host/policy types the composer and the effective-policy route emit.

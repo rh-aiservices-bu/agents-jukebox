@@ -84,6 +84,15 @@ export const HARNESS_NETWORK_BASELINE: Record<Harness, readonly string[]> = {
     'omp.sh',
     'my.omp.sh',
   ],
+  // #378 — documented minimal list, NOT imported: no upstream
+  // `firewall-domains-hermes.txt` exists at the pinned ccbox commit, so
+  // this row is derived from spike S24. Hermes's compiled default provider
+  // is OpenRouter; the generated `$HERMES_HOME/config.yaml` points at the
+  // deployment's MaaS host, which is deployment policy (the agent's
+  // approved hosts), not a static vendor baseline. Update checks against
+  // PyPI/GitHub are already in HARNESS_NETWORK_BASELINE_COMMON. The
+  // refresh script stays ccbox-only; do not invent a mapping.
+  hmbox: ['openrouter.ai'],
 };
 
 // Effective baseline for a harness: common ∪ harness-specific, deduped.

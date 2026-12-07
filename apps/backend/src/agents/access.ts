@@ -88,6 +88,19 @@ export const AGENT_OWNER_REQUIRED: AgentErrorBody = agentError(
   'agent_owner_required',
   'only the agent owner or an administrator can do this',
 );
+// #135 — ONE body for "no such username" and "more than one account uses
+// it": the caller cannot distinguish the two (recorded assumption), and the
+// message names both remedies without confirming either.
+export const USER_NOT_FOUND: AgentErrorBody = agentError(
+  'user_not_found',
+  'no unique account matches this username; the person may not have signed in yet, or more than one account uses this username',
+);
+// #135 — the users directory is not wired (DB-free app) or the read failed:
+// distinct from a 404 so the UI can tell the caller to enter the sub.
+export const USER_LOOKUP_UNAVAILABLE: AgentErrorBody = agentError(
+  'user_lookup_unavailable',
+  'user lookup is unavailable; enter the Keycloak sub instead',
+);
 // #374 — the admin cap is 0: the keep-running switch is forbidden.
 export const KEEP_RUNNING_FORBIDDEN: AgentErrorBody = agentError(
   'keep_running_forbidden',

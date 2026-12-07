@@ -55,7 +55,7 @@ function seededEntry(key: Harness): HarnessCatalogEntry {
 }
 
 export function createMemoryHarnessStore(opts?: {
-  seed?: boolean; // default true: the five boot-seeded rows
+  seed?: boolean; // default true: the six boot-seeded rows
   agentHarnesses?: string[];
 }): MemoryHarnessStore {
   const byKey = new Map<Harness, HarnessCatalogEntry>();
