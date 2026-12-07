@@ -3144,4 +3144,147 @@ describe('Chat', () => {
     expect(await within(sessionNav()).findByText('Existing topic')).toBeInTheDocument();
     expect(listCalls).toBe(2);
   });
+
+  // #461 — a late response for a session deleted while it was in flight must
+  // never restore the wake banner in whichever conversation the user opens
+  // next: no view can ever observe the deleted target's answer.
+  it('a 202 that lands after its session was deleted shows no wake banner (#461)', async () => {
+    const survivor: SessionSummary = {
+      ...SESSION,
+      id: 's2',
+      title: 'Survivor topic',
+      createdAt: '2026-12-04T00:00:00.000Z',
+    };
+    const accepted = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          return Promise.resolve(jsonResponse(200, { sessions: [SESSION, survivor] }));
+        }
+        if (method === 'GET' && path === EVENTS_PATH) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === NETWORK_REQUESTS_PATH) {
+          return Promise.resolve(jsonResponse(200, EMPTY_REQUESTS));
+        }
+        if (method === 'POST' && path === MESSAGES_PATH) {
+          return accepted.promise;
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/${SESSION_ID}`) {
+          return Promise.resolve(jsonResponse(204, undefined));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat agentId={AGENT_ID} canDelete streamFactory={streams.factory} />,
+      `/agents/${AGENT_ID}?session=${SESSION_ID}`,
+    );
+    await openStream(streams);
+
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'racing message' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Conversation' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByText('Conversation')).toBeNull());
+    // The user opens another conversation while the send is still in flight.
+    fireEvent.click(screen.getByTitle('Survivor topic'));
+    await waitFor(() => expect(streams.sources.at(-1)?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+
+    await act(async () => {
+      accepted.resolve(
+        jsonResponse(202, {
+          sessionId: SESSION_ID,
+          seq: 2,
+          agentStatus: 'starting',
+          wakeTimeoutMs: 60_000,
+        }),
+      );
+    });
+    expect(screen.queryByText('Waking the agent…')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('a Retry that settles after its session was deleted shows no wake banner (#461)', async () => {
+    const survivor: SessionSummary = {
+      ...SESSION,
+      id: 's2',
+      title: 'Survivor topic',
+      createdAt: '2026-12-04T00:00:00.000Z',
+    };
+    const started = deferred<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: unknown, init?: RequestInit) => {
+        const path = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && path === SESSIONS_PATH) {
+          return Promise.resolve(jsonResponse(200, { sessions: [SESSION, survivor] }));
+        }
+        if (method === 'GET' && path === EVENTS_PATH) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === `${SESSIONS_PATH}/s2/events?limit=500`) {
+          return Promise.resolve(jsonResponse(200, { events: [], nextSeq: 0 }));
+        }
+        if (method === 'GET' && path === NETWORK_REQUESTS_PATH) {
+          return Promise.resolve(jsonResponse(200, EMPTY_REQUESTS));
+        }
+        if (method === 'POST' && path === MESSAGES_PATH) {
+          return Promise.resolve(
+            jsonResponse(409, {
+              error: { code: 'running_limit_reached', message: 'Agent limit reached.' },
+              wakeTimeoutMs: 30_000,
+            }),
+          );
+        }
+        if (method === 'POST' && path === START_PATH) {
+          return started.promise;
+        }
+        if (method === 'DELETE' && path === `${SESSIONS_PATH}/${SESSION_ID}`) {
+          return Promise.resolve(jsonResponse(204, undefined));
+        }
+        return Promise.resolve(
+          jsonResponse(404, { error: { code: 'route_not_found', message: 'not stubbed' } }),
+        );
+      }),
+    );
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        agentStatus="off"
+        wakeOnOpen={false}
+        canDelete
+        streamFactory={streams.factory}
+      />,
+      `/agents/${AGENT_ID}?session=${SESSION_ID}`,
+    );
+    await openStream(streams);
+
+    const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(textarea, { target: { value: 'cap refused' } });
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session Conversation' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByText('Conversation')).toBeNull());
+    fireEvent.click(screen.getByTitle('Survivor topic'));
+    await waitFor(() => expect(streams.sources.at(-1)?.url).toBe(`${SESSIONS_PATH}/s2/stream`));
+
+    await act(async () => started.resolve(jsonResponse(200, {})));
+    expect(screen.queryByText('Waking the agent…')).toBeNull();
+  });
 });

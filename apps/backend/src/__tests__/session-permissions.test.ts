@@ -123,6 +123,7 @@ function createFakeRegistry(order: string[]): {
       requestDrain() {
         return false;
       },
+      markStopHeld() {},
     },
   };
 }
@@ -176,6 +177,10 @@ async function createPermissionFixture(opts?: {
       frameRate: 100,
       permissionTimeoutS: timeoutS,
       sessionResumeSupported: async () => false,
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       bus,

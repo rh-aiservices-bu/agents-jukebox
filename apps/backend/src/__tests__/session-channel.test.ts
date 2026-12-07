@@ -386,6 +386,10 @@ async function createFixture(opts?: {
     ...(opts?.startError === undefined ? {} : { setOfferingStartError: opts.startError }),
     registry,
     sessionResumeSupported: async () => opts?.resumeSupported ?? false,
+    drainGuard: async (_agentId, run) => {
+      await run();
+      return 'ran' as const;
+    },
     ...(opts?.resumeGateTimeoutMs === undefined
       ? {}
       : { resumeGateTimeoutMs: opts.resumeGateTimeoutMs }),
@@ -1089,6 +1093,10 @@ describe('session channel endpoint', () => {
         permissions: permissionsStub(),
         permissionTimeoutS: 300,
         sessionResumeSupported: async () => false,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         upsertSession: async () => undefined,
         clearSession: async () => undefined,
       },
@@ -1797,6 +1805,8 @@ describe('session channel — replay/live ordering (#375)', () => {
     setProjection(status: AgentStatus): void;
     /** #374 (fix r10) — the accept's wake outcome for the next messages. */
     setWake(intent: { status: AgentStatus; wrote: boolean; stopClaimed: boolean }): void;
+    /** #462 — a stop dispatch in flight: the ordered drain must hold. */
+    setStopPending(value: boolean): void;
     message(text: string): ReturnType<ReturnType<typeof createSessionService>['message']>;
   }
 
@@ -1855,6 +1865,7 @@ describe('session channel — replay/live ordering (#375)', () => {
     };
 
     const registry = createChannelRegistry();
+    let stopPending = false;
     let wake: { status: AgentStatus; wrote: boolean; stopClaimed: boolean } = {
       status: 'starting',
       wrote: true,
@@ -1894,6 +1905,11 @@ describe('session channel — replay/live ordering (#375)', () => {
       frameRate: 1000,
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
+      drainGuard: async (_agentId, run) => {
+        if (stopPending) return 'stopped' as const;
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       upgradeRoutes: [] as UpgradeRoute[],
@@ -1922,6 +1938,9 @@ describe('session channel — replay/live ordering (#375)', () => {
       },
       setWake(intent) {
         wake = intent;
+      },
+      setStopPending(value) {
+        stopPending = value;
       },
       message: (text) =>
         service.message({
@@ -2016,6 +2035,35 @@ describe('session channel — replay/live ordering (#375)', () => {
         commands.map((command) => (command.command as { kind: string; text?: string }).text),
       ).toEqual(['one', 'two']);
       expect(new Set(commands.map((command) => command.id)).size).toBe(2);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('a reconnect hello holds the backlog while a stop dispatch is in flight (#462)', async () => {
+    const f = await createOrderingFixture();
+    // The reconciler wrote its stop token: the old host is being retired, so
+    // even its reconnect hello must not receive the queued prompt.
+    f.setStopPending(true);
+    expect((await f.message('one')).ok).toBe(true);
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      socket.send(hello(f.agentId));
+      // Give the hello's drain every chance to run; it must read no outbox.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(commandsOf(messages)).toEqual([]);
+      // The stop aborted; its finish cleared the token and the loop asks for
+      // the ordered walk. Only now may the prompt go out on this socket.
+      f.setStopPending(false);
+      f.registry.requestDrain(f.agentId);
+      await f.firstRead;
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1));
+      const delivered = commandsOf(messages)[0]?.command as { text?: string } | undefined;
+      expect(delivered?.text).toBe('one');
     } finally {
       socket.close();
       await f.app.close();

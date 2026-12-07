@@ -549,3 +549,141 @@ close the loop:
   stay, and the loop asks the channel for the ordered drain because the
   prompts the `stopping` projection held back now have a live executor. A
   stop whose intent did not move dispatches exactly as before.
+
+**Amendment 2026-12-07, fix r11 (#462 — the stop's dispatch window).** The
+r10 abort re-read the intent once, right before `runtime.stop`, but the step
+then performs its own agent and sandbox reads before `gateway.stopSandbox`.
+Two interleavings survived, both found by the #374 acceptance round 9:
+
+- a wake that committed *after* the re-read flips `desired` to `running`
+  while the old observed word still says `running`, so a second prompt reads
+  `running`, flushes into the socket the stop is about to cut, and loses the
+  turn (the accept's locked projection could not see a stop in flight);
+- a failed sandbox observation on a claimed stop finished the claim without
+  a drain, stranding a prompt whose 202 had deliberately stayed queued
+  because a live lease owned the row.
+
+The fix makes the dispatch window durable and serialized on the same
+`agents` row lock the accept already takes:
+
+- **`agent_runtime.stop_intent`** (migration `036`, additive, nullable) is
+  an opaque per-claim token. `markStopIntent` writes it in one transaction
+  after locking the agents row: it verifies lease ownership and the claimed
+  intent tuple, refuses when any prompt is undelivered or was ACKed after
+  the idle sweep's own prompt grace, and otherwise writes the token. A
+  prompt row is the send's in-flight marker — the accept commits it before
+  its flush — so the guard either aborts the stop (a live turn is never
+  cut) or provably precedes the accept (the accept's projection read runs
+  under the same lock).
+- **The accept reads the token as `stopping`** (`lockAgentAndProject`), so
+  a post-wake accept takes the wake branch and leaves its prompt for the
+  replacement host's hello. `ensureRunning` reports a token (not only a
+  live lease) as `stopClaimed`, so a token left by a crashed holder cannot
+  be bypassed by a drain either.
+- **The token dies with its claim**: `finishClaim` clears it, and
+  `claimDueAgents` clears a stale one before re-deciding the row. A claim
+  that drops a stale token records it (`droppedStopIntent`) and the
+  converged, connected supervision pass drains — the prompts that token held
+  back have a live executor and no stop behind them.
+- **A failed observation on a stopped claim drains** the queued prompt
+  when a channel is connected: no stop dispatched and the socket proves the
+  host is alive.
+- A `prompt_pending` abort charges no attempt and backs off one observe
+  interval (the prompt's own turn/existing intent drives the next claim).
+
+The marker is console-side state; the session-host protocol and the image
+chain are unchanged.
+
+**Amendment 2026-12-07, fix r12 (#462 acceptance round 1 — the drain paths).**
+The r11 token closed the accept's own flush window, but two ways to reach the
+old host with a prompt remained:
+
+- **A reconnect hello drained past the token.** The ordered outbox walk ran
+  on every hello without asking whether a stop was in flight, so an old host
+  that reconnected while `stopSandbox` was dispatching received the backlog.
+  The channel now reads the durable token (`isStopPending`) before every
+  walk; the walk returns and the registry records `stopHeld` for that socket.
+  A later drain request — the claim's aborted-stop drain after its finish
+  clears the token — starts the walk again instead of leaving a nudge no
+  walk would read.
+- **A stop step that failed before the gateway dispatch stranded its
+  prompt.** The step's own agent/sandbox reads can fail after the token is
+  written; the generic failure path finished (clearing the token) without a
+  drain, and the next healthy convergence left the prompt parked. `stop` now
+  throws `AgentStopError` with `dispatched = false` for every failure before
+  `stopSandbox` and `dispatched = true` for a dispatch whose outcome is
+  unknown. A pre-dispatch failure finishes and drains (the old host is still
+  the executor). An unknown dispatch does **not** finish: the lease and the
+  token stay until the lease expires, the accept keeps reading `stopping`,
+  and the next claim clears them and decides from the observed state (a
+  stopping/off sandbox routes the prompt to the replacement host's hello; a
+  still-running one is drained by the supervision path).
+
+`stopPending` is a token-presence read (`agent_runtime.stop_intent IS NOT
+NULL`); like the projection it deliberately ignores lease liveness, because a
+token left by a crashed holder still means the stop may have been dispatched
+and the next claim clears it before re-deciding.
+
+**Amendment 2026-12-07, fix r13 (#462 acceptance round 2 — the drain is
+serialized, not sampled).** r12 checked the token once before the outbox
+walk and cleared it at the claim; both were unsound:
+
+- **The walk's send is now under the same row lock as the marker write.**
+  `bindSessionDrainGuard` takes the agents row `FOR NO KEY UPDATE` (the
+  accept's lock) and re-reads the token inside that transaction; the channel
+  reads a page first and then sends it inside the guard. `markStopIntent`
+  takes `FOR UPDATE` on the same row, so a marker either precedes the page's
+  guard (the walk refuses) or waits for it, and its own prompt guard then
+  sees the delivered row. The callback is frame-only, so no second pool
+  connection is needed while the lock is held. A refused walk is remembered
+  (`registry.stopHeld`) so the claim's post-finish request starts it instead
+  of leaving a nudge no walk reads.
+- **The claim keeps an inherited token; the finish resolves it.** Dropping
+  it at the claim left an observation-failure window in which the accept saw
+  no marker and the hint was lost. `claimDueAgents` now keeps it and returns
+  `stopIntentPending`; `finishClaim` clears it unless the outcome asks to
+  keep it. The observation-failure, grace, ensure and disconnected branches
+  keep it (the accept keeps queueing, the next claim re-sees the hint); a
+  converged, connected supervision pass clears it **first** and then drains.
+  The token therefore never outlives the decision it guarded.
+- **An observed stopping sandbox is a delivery fence too.** After a
+  successful stop RPC the finish clears the token while the old socket may
+  still be open; the locked projection and `ensureRunning`'s `stopClaimed`
+  now also treat `observed_state = 'stopping'` as `stopping`, so the accept
+  queues and never drains until the row is observed off/running. The drain
+  guard refuses on the same condition.
+- **The prompt veto is for idle stops only.** An explicit user Stop is
+  authoritative: it dispatches even with an undelivered prompt (the prompt
+  stays queued for the next start), so a prompt that cannot ACK can no
+  longer veto a human's Stop forever. The idle stop keeps the veto — its
+  whole premise is "no work in progress".
+
+**Amendment 2026-12-07, fix r17 (#462 acceptance round 3 — release only what
+this claim wrote).** The r16 resolve path re-ran the stop on an inherited
+token, but its failure branches still released the fence: a resolve whose own
+`getSandbox` failed pre-dispatch finished with the token cleared and drained,
+even though the INHERITED token named an earlier dispatch that could still
+land; an `intent_moved` abort on an inherited token did the same. The release
+rule is now explicit:
+
+- **A pre-dispatch failure or an intent abort proves only that THIS attempt
+  sent nothing.** It licenses `finish` + `requestDrain` only when the claim
+  wrote the token itself. When the token was inherited
+  (`stopIntentPending`), the finish keeps it (`keepStopIntent`), no drain
+  runs, and the next claim resolves the ambiguity again (a running
+  observation under a running intent re-runs the stop; a stopping/off
+  observation or a successful stop is the authoritative release).
+- A resolve that SUCCEEDS is authoritative: the gateway's phase says the
+  sandbox is stopping/off, so the finish clears the token and no prompt can
+  be delivered to that socket; the queued prompt follows the replacement
+  host's hello.
+
+**Amendment 2026-12-07, fix r18 (#462 acceptance round 4 — resolve before
+anything else).** Restricting the resolve to a *running* observation left a
+late stop able to cut a sandbox that a start/recreate of the same agent
+brought up (the inherited dispatch is not tied to a phase). Any claim that
+carries an inherited stop token now runs the stop step FIRST, whatever the
+observed phase: the gateway phase is authoritative, the token is cleared by
+that outcome, and only the next claim decides start/pending/recreate. A
+failure of the resolve keeps the token (r17's rule) and the next claim
+retries; no other step can run while the ambiguity exists.

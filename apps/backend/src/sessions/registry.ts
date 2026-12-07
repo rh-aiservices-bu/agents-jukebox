@@ -79,6 +79,12 @@ export interface ChannelRegistry {
    *  the running drain re-reads instead. False when no OPEN channel is
    *  registered — a closing socket is never woken. */
   requestDrain(agentId: string): boolean;
+  /** #462 — the channel's ordered walk returned without sending because a
+   *  stop dispatch was in flight (the old host is being retired, so even its
+   *  reconnect hello must not receive the backlog). The walk will not restart
+   *  itself; a later `requestDrain` after the stop finishes must start it,
+   *  although the socket is still replay-pending. Identity-checked. */
+  markStopHeld(agentId: string, socket: WebSocket): void;
 }
 
 interface ChannelEntry {
@@ -90,6 +96,9 @@ interface ChannelEntry {
   queued: boolean;
   /** #374 (fix r10) — the channel's ordered outbox walk. */
   onDrainRequest: (() => void) | undefined;
+  /** #462 — the walk ended because a stop dispatch was in flight (a later
+   *  request must start it; the socket is replay-pending and no walk runs). */
+  stopHeld: boolean;
   /** #368 — offering skills are confirmed for this socket. */
   executable: boolean;
 }
@@ -108,6 +117,7 @@ export function createChannelRegistry(): ChannelRegistry {
         ready: false,
         queued: false,
         onDrainRequest,
+        stopHeld: false,
         // #368 — a new channel starts gated: its skills are not confirmed.
         executable: false,
       });
@@ -176,6 +186,7 @@ export function createChannelRegistry(): ChannelRegistry {
         return false;
       }
       entry.ready = true;
+      entry.stopHeld = false;
       return true;
     },
     takeQueued(agentId, socket) {
@@ -196,11 +207,16 @@ export function createChannelRegistry(): ChannelRegistry {
         return false;
       }
       if (!entry.ready) {
-        // The hello replay (or the resume gate holding it) is in flight: the
-        // drain re-reads this nudge at its last turn, so nothing can be
-        // overtaken by a second pass.
-        entry.queued = true;
-        return true;
+        if (!entry.stopHeld) {
+          // The hello replay (or the resume gate holding it) is in flight: the
+          // drain re-reads this nudge at its last turn, so nothing can be
+          // overtaken by a second pass.
+          entry.queued = true;
+          return true;
+        }
+        // #462 — the walk already ended on a stop token; no walk is running
+        // to re-read a nudge, so this request starts one.
+        entry.stopHeld = false;
       }
       const onDrainRequest = entry.onDrainRequest;
       if (onDrainRequest === undefined) {
@@ -208,6 +224,12 @@ export function createChannelRegistry(): ChannelRegistry {
       }
       onDrainRequest();
       return true;
+    },
+    markStopHeld(agentId, socket) {
+      const entry = channels.get(agentId);
+      if (entry !== undefined && entry.socket === socket) {
+        entry.stopHeld = true;
+      }
     },
   };
 }

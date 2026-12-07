@@ -238,6 +238,14 @@ export interface ClaimedRuntime {
   /** The intent marker at claim time (migration 028): bumped by every intent
    *  write, never by the claim, a renewal or the composition write. */
   intentVersion: number;
+  /** #462 — a stop-intent token was present when this claim took the row
+   *  (a crashed holder's dispatch, or one that outlived a heartbeat error).
+   *  The claim KEEPS it: the accept's projection must stay `stopping` until
+   *  this claim's finish clears it, so a prompt committed during the
+   *  observation cannot be flushed into the old host. A converged+connected
+   *  supervision pass clears it and drains; every branch that leaves the
+   *  token in place preserves the hint for the next claim. */
+  stopIntentPending: boolean;
 }
 
 interface ClaimRow {
@@ -251,6 +259,7 @@ interface ClaimRow {
   intent_version: string;
   desired_state: string;
   generation: number;
+  prior_stop_intent: string | null;
 }
 
 /** Claims up to `limit` due rows: `next_attempt_at` due, no live lease.
@@ -263,7 +272,7 @@ export async function claimDueAgents(
   const ttlMs = opts.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
   const result = await db.query<ClaimRow>(
     `WITH candidate AS (
-       SELECT ar.agent_id
+       SELECT ar.agent_id, ar.stop_intent AS prior_stop_intent
          FROM agent_runtime ar
         WHERE ar.next_attempt_at IS NOT NULL
           AND ar.next_attempt_at <= now()
@@ -276,13 +285,18 @@ export async function claimDueAgents(
         SET lease_holder = $2,
             lease_expires_at = now() + ($3::int * interval '1 second'),
             next_attempt_at = now() + ($3::int * interval '1 second'),
+            -- #462 — the token is NOT cleared here: a stale one means a stop
+            -- may have been dispatched, and the accept must keep queueing
+            -- until this claim's finish (which clears it) or the next claim
+            -- re-decides. Dropping it at the claim would reopen the old host
+            -- to a flush during the observation window.
             updated_at = now()
        FROM candidate c
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
                ar.last_error, ar.chat_composed, ar.channel_state, ar.intent_version,
-               a.desired_state, a.generation`,
+               a.desired_state, a.generation, c.prior_stop_intent`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -298,6 +312,7 @@ export async function claimDueAgents(
     // pg returns bigint as a string (precision guard); the marker is a small
     // counter, so Number() is exact.
     intentVersion: Number(row.intent_version),
+    stopIntentPending: row.prior_stop_intent !== null,
   }));
 }
 
@@ -437,6 +452,12 @@ export async function finishClaim(
      *  that composed it (#373). `null` clears it; a string writes it. The
      *  durable composition (`chat_composed`) is never part of an outcome. */
     channelState: string | null | undefined;
+    /** #462 — keep a stop-intent token this claim did not resolve (a stale
+     *  holder's, or one whose observation failed): the accept keeps queueing
+     *  and the next claim sees the hint again. Default false = clear it, the
+     *  normal end of this claim's own stop or of a decision that supersedes
+     *  it. */
+    keepStopIntent?: boolean;
   },
 ): Promise<boolean> {
   const client = await db.connect();
@@ -486,6 +507,10 @@ export async function finishClaim(
                 last_error = $6,
                 next_attempt_at = $7,
                 channel_state = CASE WHEN $9::boolean THEN $8::text ELSE channel_state END,
+                -- #462 — the claim's own stop marker ends with it, unless the
+                -- finish could not resolve the row (an observation failure
+                -- keeps the hint for the next claim).
+                stop_intent = CASE WHEN $10::boolean THEN stop_intent ELSE NULL END,
                 updated_at = now()
           WHERE agent_id = $1 AND lease_holder = $2`,
         [
@@ -505,6 +530,7 @@ export async function finishClaim(
           intentUnchanged ? outcome.nextAttemptAt : row.next_attempt_at,
           outcome.channelState ?? null,
           writeChannelState,
+          outcome.keepStopIntent === true,
         ],
       );
       await client.query('COMMIT');

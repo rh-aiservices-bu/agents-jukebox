@@ -1027,6 +1027,11 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       states.set(agentId, next);
       return next.keepRunningUntil;
     },
+    // #462 — the DB-free runtime fixture never dispatches a stop; the loop's
+    // own guard/write is covered by the PostgreSQL suites.
+    async markStopIntent() {
+      return { outcome: 'marked' as const };
+    },
     async ensureRunning(agentId, _actor, opts2) {
       const current = states.get(agentId);
       if (
@@ -2613,7 +2618,24 @@ describe('stop', () => {
       },
     });
     await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      name: 'AgentStopError',
       code: 'sandbox_name_conflict',
+      dispatched: false,
+    });
+  });
+
+  it('a sandbox read failure before dispatch is marked not dispatched (#462)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => {
+          throw new Error('gateway down');
+        }),
+      },
+    });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      name: 'AgentStopError',
+      code: 'agent_runtime_failed',
+      dispatched: false,
     });
   });
 });
@@ -3085,8 +3107,8 @@ describe('abort-uncertain classification (#181)', () => {
     await expect(runtime.start(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
   });
 
-  it('stopSandbox throws the deadline marker (ready) -> agent_busy', async () => {
-    const { runtime } = makeRuntimeDeps({
+  it('stopSandbox throws the deadline marker (ready) -> two same-id attempts, unknown dispatch', async () => {
+    const { runtime, gateway } = makeRuntimeDeps({
       gateway: {
         getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
         stopSandbox: vi.fn(async () => {
@@ -3094,7 +3116,44 @@ describe('abort-uncertain classification (#181)', () => {
         }),
       },
     });
-    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({ code: 'agent_busy' });
+    await expect(runtime.stop(makeAgent())).rejects.toMatchObject({
+      name: 'AgentStopError',
+      code: 'agent_busy',
+      dispatched: true,
+    });
+    // #462 — the uncertain admission is retried once with the same
+    // at-most-once requestId before it is declared unknown.
+    expect(gateway.stopSandbox).toHaveBeenCalledTimes(2);
+    const calls = vi.mocked(gateway.stopSandbox).mock.calls;
+    expect(calls[1]?.[1]).toBe(calls[0]?.[1]);
+  });
+
+  it('an uncertain stop admission is resolved by the same-requestId retry (#462)', async () => {
+    const stopSandbox = vi
+      .fn()
+      .mockRejectedValueOnce(new SdkError('aborted', MUTATING_ABORT_MESSAGE))
+      .mockResolvedValueOnce(undefined);
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox,
+      },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('stopping');
+    expect(stopSandbox).toHaveBeenCalledTimes(2);
+    expect(stopSandbox.mock.calls[1]?.[1]).toBe(stopSandbox.mock.calls[0]?.[1]);
+  });
+
+  it('a stop admission answered not_found is off, not an unknown dispatch (#462)', async () => {
+    const { runtime } = makeRuntimeDeps({
+      gateway: {
+        getSandbox: vi.fn(async () => sandbox({ phase: 'ready' })),
+        stopSandbox: vi.fn(async () => {
+          throw new SdkError('not_found', 'sandbox not found');
+        }),
+      },
+    });
+    expect(await runtime.stop(makeAgent())).toBe('off');
   });
 
   it('deleteAndWait throws the deadline marker -> recreate maps agent_busy', async () => {

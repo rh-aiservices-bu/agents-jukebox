@@ -586,6 +586,22 @@ export class AgentRuntimeError extends Error {
   }
 }
 
+/** #462 — the reconciler's stop step distinguishes a failure BEFORE the
+ *  gateway dispatch from a dispatch whose outcome is unknown. A pre-dispatch
+ *  failure leaves the old session host as the only executor: a prompt the
+ *  stop claim held back can drain now. An unknown dispatch may have started
+ *  the sandbox teardown, so draining then could cut the turn being delivered.
+ *  Only the reconciler loop reads this marker; the routes never see it. */
+export class AgentStopError extends AgentRuntimeError {
+  readonly dispatched: boolean;
+
+  constructor(code: AgentRuntimeErrorCode, dispatched: boolean, cause?: unknown) {
+    super(code, cause);
+    this.name = 'AgentStopError';
+    this.dispatched = dispatched;
+  }
+}
+
 function isWaitDeletedTimeout(err: unknown): boolean {
   return err instanceof Error && /timed out waiting for sandbox '.*' to delete/.test(err.message);
 }
@@ -1558,13 +1574,26 @@ export function createAgentRuntime(deps: {
   // operator flow "stop the leftover sandbox of a deleted agent" keeps
   // working. `row` feeds assertOwnedByAgent/requestId.
   async function stop(agent: Agent): Promise<AgentStatus> {
-    const fresh = await store.getAgentWithShares(agent.id);
-    const row = fresh?.agent ?? agent;
-    const sandbox = await getSandboxOrNull(row.sandboxName);
+    let row: Agent = agent;
+    let sandbox: SandboxSummary | null;
+    try {
+      const fresh = await store.getAgentWithShares(agent.id);
+      row = fresh?.agent ?? agent;
+      sandbox = await getSandboxOrNull(row.sandboxName);
+    } catch (err) {
+      // #462 — nothing reached the gateway: the old session host is still the
+      // only executor, so the loop may drain a prompt the claim held back.
+      const mapped = mapError(err);
+      throw new AgentStopError(mapped.code, false, err);
+    }
     if (sandbox === null) {
       return 'off';
     }
-    assertOwnedByAgent(sandbox, row.id);
+    try {
+      assertOwnedByAgent(sandbox, row.id);
+    } catch (err) {
+      throw new AgentStopError('sandbox_name_conflict', false, err);
+    }
     switch (sandbox.phase) {
       case 'stopped':
       case 'completed':
@@ -1584,7 +1613,26 @@ export function createAgentRuntime(deps: {
         try {
           await gateway.stopSandbox(row.sandboxName, requestId);
         } catch (err) {
-          throw mapError(err);
+          // #462 — the admission may have been accepted before the error
+          // surfaced. A not_found is definitive (the sandbox is gone); an
+          // uncertain outcome is retried ONCE with the SAME requestId, which
+          // the gateway dedupes, so a lost success is replayed instead of
+          // leaving an unknown dispatch behind. A second failure is the
+          // residual unknown: never drain into it.
+          if (errorCode(err) === 'not_found') {
+            return 'off';
+          }
+          if (isMutatingOutcomeUncertain(err)) {
+            try {
+              await gateway.stopSandbox(row.sandboxName, requestId);
+              return 'stopping';
+            } catch (retryErr) {
+              const mapped = mapError(retryErr);
+              throw new AgentStopError(mapped.code, true, retryErr);
+            }
+          }
+          const mapped = mapError(err);
+          throw new AgentStopError(mapped.code, true, err);
         }
         return 'stopping';
       }
