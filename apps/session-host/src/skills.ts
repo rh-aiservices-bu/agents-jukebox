@@ -89,6 +89,12 @@ export interface SkillInstallerHooks {
   beforeSwap?: () => void;
 }
 
+export interface SkillInstallerOptions {
+  /** The agent home the adapter's skill directory must resolve under. */
+  home: string;
+  hooks?: SkillInstallerHooks;
+}
+
 interface PendingFile {
   chunks: number;
   received: Map<number, Buffer>;
@@ -144,7 +150,11 @@ function readMarker(directory: string, skillId: string): string | undefined {
       id?: unknown;
       revision?: unknown;
     };
-    return marker.id === skillId && typeof marker.revision === 'string'
+    // The revision derives a cleanup path: a marker that does not parse, or a
+    // revision that is not the pinned 40-hex shape, is never trusted.
+    return marker.id === skillId &&
+      typeof marker.revision === 'string' &&
+      REVISION_PATTERN.test(marker.revision)
       ? marker.revision
       : undefined;
   } catch {
@@ -204,23 +214,42 @@ function validLimits(limits: SkillInstallLimits): boolean {
 
 export class SkillInstaller {
   private readonly root: string;
+  private readonly home: string;
   private readonly hooks: SkillInstallerHooks;
+  /** Lexical anchor: the adapter's skill directory must sit under the home. */
+  private readonly anchored: boolean;
   private readonly pending = new Map<string, PendingInstall>();
   /** Installs already answered (the no-op repeat or a failed one). */
   private readonly settled = new Map<string, SkillInstallResult>();
 
-  constructor(root: string, hooks: SkillInstallerHooks = {}) {
+  constructor(root: string, options: SkillInstallerOptions) {
     this.root = root;
-    this.hooks = hooks;
+    this.home = options.home;
+    this.hooks = options.hooks ?? {};
+    const nominalRoot = resolve(root);
+    const nominalHome = resolve(options.home);
+    this.anchored = nominalRoot === nominalHome || nominalRoot.startsWith(nominalHome + sep);
   }
 
   /** `install_skills` is chunked; return `pending` until the last chunk of a
    *  complete skill arrives, then the one result to send. */
   async handle(command: SessionCommand & { kind: 'install_skills' }): Promise<SkillInstallResult> {
-    // The wire is untrusted: the directory name and the revision are checked
+    // The wire is untrusted: the ids are STRINGS (a coercible number/array
+    // is not a string), the directory name and the revision are checked
     // before any filesystem join, exactly like an entry path.
-    if (!SKILL_ID_PATTERN.test(command.skillId) || !REVISION_PATTERN.test(command.revision)) {
+    if (
+      typeof command.installId !== 'string' ||
+      typeof command.skillId !== 'string' ||
+      typeof command.revision !== 'string' ||
+      !SKILL_ID_PATTERN.test(command.skillId) ||
+      !REVISION_PATTERN.test(command.revision)
+    ) {
       return invalid();
+    }
+    if (!this.anchored) {
+      const result: SkillInstallResult = { status: 'installed', ok: false, code: 'unsupported' };
+      this.settled.set(command.installId, result);
+      return result;
     }
     const settled = this.settled.get(command.installId);
     if (settled !== undefined) {
@@ -340,10 +369,18 @@ export class SkillInstaller {
     let stagedVersion: string | undefined;
     let stagedLink: string | undefined;
     try {
-      mkdirSync(temp, { recursive: true, mode: 0o700 });
-      // REAL-path containment: a pre-existing symlink under the skill root
-      // must not redirect the staging directory outside it.
+      // REAL-path anchor BEFORE staging: the skill directory (and everything
+      // under it) must resolve inside the agent home. The root itself is
+      // created only at its lexically validated path.
+      const realHome = realpathSync(this.home);
+      mkdirSync(this.root, { recursive: true, mode: 0o755 });
       const realRoot = realpathSync(this.root);
+      if (realRoot !== realHome && !realRoot.startsWith(realHome + sep)) {
+        return { status: 'installed', ok: false, code: 'unsupported' };
+      }
+      mkdirSync(temp, { recursive: true, mode: 0o700 });
+      // A pre-existing symlink under the skill root must not redirect the
+      // staging directory outside it either.
       const realTemp = realpathSync(temp);
       if (realTemp !== realRoot && !realTemp.startsWith(realRoot + sep)) {
         throw new Error('staging_escape');
@@ -421,7 +458,11 @@ export class SkillInstaller {
       } else {
         renameSync(linkTemp, final);
       }
-      if (previousRevision !== undefined && previousRevision !== install.revision) {
+      if (
+        previousRevision !== undefined &&
+        previousRevision !== install.revision &&
+        REVISION_PATTERN.test(previousRevision)
+      ) {
         forceRemove(join(versions, previousRevision));
       }
       return { status: 'installed', ok: true };

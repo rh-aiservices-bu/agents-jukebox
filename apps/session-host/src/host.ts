@@ -137,7 +137,8 @@ export class SessionHost {
       emit: (events) => this.emitMany(events),
     });
     const skillDir = this.adapter.skillDir(options.home);
-    this.skillInstaller = skillDir === undefined ? undefined : new SkillInstaller(skillDir);
+    this.skillInstaller =
+      skillDir === undefined ? undefined : new SkillInstaller(skillDir, { home: options.home });
     this.channel = new ChannelClient({
       url: options.channelUrl,
       agentId: options.agentId,

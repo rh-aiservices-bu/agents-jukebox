@@ -201,6 +201,36 @@ describe('session frames and commands (#351)', () => {
     ).toBe(false);
     expect(isSessionCommand({ kind: 'prompt', sessionId: 's1', text: 42 })).toBe(false);
   });
+
+  it('requires string identities on install commands and results', () => {
+    const revision = 'a'.repeat(40);
+    const command = {
+      kind: 'install_skills',
+      installId: 'install-1',
+      skillId: 'demo',
+      revision,
+      chunkIndex: 0,
+      chunks: 1,
+      done: true,
+      entry: { path: 'SKILL.md', mode: 0o644, bytesBase64: '' },
+    };
+    expect(isSessionCommand(command)).toBe(true);
+    expect(isSessionCommand({ ...command, skillId: ['demo'] })).toBe(false);
+    expect(isSessionCommand({ ...command, revision: 0 })).toBe(false);
+    expect(isSessionCommand({ ...command, installId: ['install-1'] })).toBe(false);
+
+    const result = {
+      type: 'skill_installed',
+      installId: 'install-1',
+      skillId: 'demo',
+      revision,
+      ok: true,
+    };
+    expect(isSessionFrame(result)).toBe(true);
+    expect(isSessionFrame({ ...result, skillId: ['demo'] })).toBe(false);
+    expect(isSessionFrame({ ...result, revision: 0 })).toBe(false);
+    expect(isSessionFrame({ ...result, installId: {} })).toBe(false);
+  });
 });
 
 describe('channel constants and the endpoint predicate (#351)', () => {

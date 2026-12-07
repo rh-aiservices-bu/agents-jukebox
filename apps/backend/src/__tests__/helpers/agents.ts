@@ -796,6 +796,19 @@ export function createMemoryAgentStore(opts?: {
       stored.agent.updatedAt = nextTimestamp();
     },
 
+    async clearOfferingStartError(agentId) {
+      const stored = byId.get(agentId);
+      if (stored === undefined) return false;
+      const current = stored.agent.offeringStartError;
+      if (current === undefined) return true;
+      if (current === 'skill_install_failed' || current === 'skill_install_unsupported') {
+        return false;
+      }
+      delete stored.agent.offeringStartError;
+      stored.agent.updatedAt = nextTimestamp();
+      return true;
+    },
+
     async setOfferingStartError(agentId, error) {
       const stored = byId.get(agentId);
       if (stored === undefined) return;

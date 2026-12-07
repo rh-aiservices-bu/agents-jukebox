@@ -709,9 +709,10 @@ any prompt is released. The transport is the owner's Q4 decision: ONE pinned
 commit tarball per skill directory (`codeload.github.com/<repo>/tar.gz/<40-hex>`),
 decompressed with `node:zlib` and parsed as ustar in the console (the
 workspace has no tar package); only regular files under the pinned directory
-are extracted, links and unknown entry types are refused, every path is
-checked (`..`, absolute, backslash, NUL, depth) and modes are normalized to
-0644. Content is never logged. Once a channel is live, the session service
+are extracted, pax extended-header paths are honoured (Git's long names),
+links and unknown entry types are refused, every path is checked (`..`,
+absolute, backslash, NUL, depth), a directory without a root `SKILL.md` is
+`skill_path_invalid`, and modes are normalized to 0644. Content is never logged. Once a channel is live, the session service
 queues prompts and `session_new` until every skill for the current generation
 is confirmed (`canExecute`); the host's per-chunk `command_ack` ids
 (`<install uuid>:<sequence>`) never touch the UUID-only outbox. The
@@ -723,10 +724,13 @@ names the bound it refused. The session channel protocol is version 2 for an
 agent that records skills: a version-1 host is refused at hello with
 `skill_install_unsupported`, because it would close on the first
 `install_skills` frame. The host writes each skill atomically under the
-adapter's skill directory (`$HOME/.config/opencode/skills/<id>/`), read-only
-(0444 files, 0555 directories), never over a directory it did not mark, and
-swaps in a different revision of a marked directory so a pin change converges
-on the volume that survives recreate. A
+adapter's skill directory, which must resolve inside the agent home (real
+paths, checked before staging) — `<home>/.config/opencode/skills/<id>` is a
+symlink into a versioned read-only directory (0444 files, 0555 directories),
+never over a directory it did not mark; a different revision of a marked
+directory is swapped in by one atomic rename so a pin change converges on the
+volume that survives recreate, and only a 40-hex revision in a parseable
+marker is trusted. A
 confirmation is recorded per (agent, generation, skill) in
 `030-agent-skill-installs.sql`, so a reconnect at the same generation does
 not reinstall. Any fetch or install failure fails the start with

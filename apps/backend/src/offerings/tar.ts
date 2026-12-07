@@ -175,6 +175,7 @@ export async function extractSkillDirectory(
   let total = 0;
   let offset = 0;
   let paxPath: string | undefined;
+  let globalPath: string | undefined;
 
   while (offset + BLOCK <= buffer.length) {
     const header = buffer.subarray(offset, offset + BLOCK);
@@ -198,21 +199,25 @@ export async function extractSkillDirectory(
     const data = buffer.subarray(dataStart, dataEnd);
     offset = dataStart + Math.ceil(size / BLOCK) * BLOCK;
 
+    // A pax header ('x'/'g') carries the real path (Git uses it for long
+    // names); it applies to the entries that follow.
+    const effective = paxPath ?? globalPath ?? full;
     switch (type) {
       case 0x78: // 'x' — per-file pax metadata
         paxPath = parsePaxPath(data) ?? paxPath;
         continue;
-      case 0x67: // 'g' — global pax metadata: no path override
+      case 0x67: // 'g' — global pax metadata
+        globalPath = parsePaxPath(data) ?? globalPath;
         continue;
       case 0x35: // '5' — directory
         // A directory entry inside the pinned tree is expected; its own path
         // still has to be safe. Nothing is written for it.
-        relativeSkillPath(full, directory, bounds.maxDepth);
+        relativeSkillPath(effective, directory, bounds.maxDepth);
+        paxPath = undefined;
         continue;
       case 0x30: // '0' — regular file
       case 0x00: {
-        const path = full;
-        const relative = relativeSkillPath(path, directory, bounds.maxDepth);
+        const relative = relativeSkillPath(effective, directory, bounds.maxDepth);
         paxPath = undefined;
         if (relative === undefined) {
           continue;
@@ -232,13 +237,13 @@ export async function extractSkillDirectory(
       }
       case 0x31: // '1' — hard link
       case 0x32: // '2' — symbolic link
-        if (relativeSkillPath(full, directory, bounds.maxDepth) !== undefined) {
+        if (relativeSkillPath(effective, directory, bounds.maxDepth) !== undefined) {
           throw invalidPath('link entry');
         }
         paxPath = undefined;
         continue;
       default:
-        if (relativeSkillPath(full, directory, bounds.maxDepth) !== undefined) {
+        if (relativeSkillPath(effective, directory, bounds.maxDepth) !== undefined) {
           throw invalidPath('unknown archive entry type');
         }
         paxPath = undefined;
@@ -248,6 +253,11 @@ export async function extractSkillDirectory(
 
   if (files.size === 0) {
     throw invalidPath('skill directory has no files');
+  }
+  // The harness discovers a skill from its entry point: an auxiliary-only
+  // directory is a missing skill, never an installed one.
+  if (!files.has('SKILL.md')) {
+    throw invalidPath('skill directory has no SKILL.md');
   }
   return [...files.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }

@@ -89,7 +89,7 @@ afterEach(() => {
 describe('SkillInstaller (#368)', () => {
   it('lands files under the skill directory, read-only, with a revision marker', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
 
     const result = await installer.handle(command());
 
@@ -106,7 +106,7 @@ describe('SkillInstaller (#368)', () => {
 
   it('assembles a chunked file in order', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
 
     expect(
       await installer.handle(command({ data: 'first', chunks: 2, chunkIndex: 0, done: false })),
@@ -119,10 +119,10 @@ describe('SkillInstaller (#368)', () => {
 
   it('is a no-op for the same revision and never re-sends the body', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
     await installer.handle(command());
 
-    const repeated = await new SkillInstaller(directory).handle(
+    const repeated = await new SkillInstaller(directory, { home: tmpdir() }).handle(
       command({ installId: 'install-2', data: 'different' }),
     );
 
@@ -136,7 +136,7 @@ describe('SkillInstaller (#368)', () => {
     const directory = root();
     mkdirSync(join(directory, SKILL), { recursive: true });
     writeFileSync(join(directory, SKILL, 'SKILL.md'), 'agent-owned');
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
 
     const result = await installer.handle(command());
 
@@ -146,7 +146,7 @@ describe('SkillInstaller (#368)', () => {
 
   it('leaves nothing behind when an entry escapes the skill directory', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
     const result = await installer.handle(command({ path: '../escape.md' }));
 
     expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
@@ -155,7 +155,7 @@ describe('SkillInstaller (#368)', () => {
 
   it('leaves nothing behind when a chunk is missing', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
     await installer.handle(command({ chunks: 3, chunkIndex: 0, done: false }));
 
     const result = await installer.handle(command({ chunks: 3, chunkIndex: 2, done: true }));
@@ -166,7 +166,7 @@ describe('SkillInstaller (#368)', () => {
 
   it('replaces a marked directory whose revision differs', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
     await installer.handle(command());
 
     const nextRevision = 'c'.repeat(40);
@@ -197,16 +197,19 @@ describe('SkillInstaller (#368)', () => {
 
   it('keeps the discovery path present at the swap instant (one atomic rename)', async () => {
     const directory = root();
-    await new SkillInstaller(directory).handle(command());
+    await new SkillInstaller(directory, { home: tmpdir() }).handle(command());
     const final = join(directory, SKILL);
     const nextRevision = 'c'.repeat(40);
     let presentAtSwap = false;
     const swapping = new SkillInstaller(directory, {
-      beforeSwap: () => {
-        // Called immediately before the ONE rename that swaps the symlink:
-        // the discovery path and the old content are still there.
-        presentAtSwap = lstatSync(final).isSymbolicLink();
-        expect(readFileSync(join(final, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+      home: tmpdir(),
+      hooks: {
+        beforeSwap: () => {
+          // Called immediately before the ONE rename that swaps the symlink:
+          // the discovery path and the old content are still there.
+          presentAtSwap = lstatSync(final).isSymbolicLink();
+          expect(readFileSync(join(final, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+        },
       },
     });
 
@@ -224,7 +227,7 @@ describe('SkillInstaller (#368)', () => {
     const outside = root();
     writeFileSync(join(outside, 'SKILL.md'), 'outside');
     symlinkSync(outside, join(directory, SKILL));
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
 
     const result = await installer.handle(command());
 
@@ -235,7 +238,7 @@ describe('SkillInstaller (#368)', () => {
 
   it("enforces the console's sent limits and names the bound", async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
     const result = await installer.handle(
       command({ data: '12345', limits: { ...SKILL_DEFAULT_LIMITS, maxBytes: 4 } }),
     );
@@ -247,7 +250,7 @@ describe('SkillInstaller (#368)', () => {
       bound: 'bytes',
     });
 
-    const files = await new SkillInstaller(root()).handle(
+    const files = await new SkillInstaller(root(), { home: tmpdir() }).handle(
       command({
         data: 'x',
         limits: { ...SKILL_DEFAULT_LIMITS, maxFiles: 0 },
@@ -258,7 +261,7 @@ describe('SkillInstaller (#368)', () => {
 
   it('refuses a sent limit above the compiled ceiling, naming the bound', async () => {
     const directory = root();
-    const installer = new SkillInstaller(directory);
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
     const result = await installer.handle(
       command({
         limits: { ...SKILL_DEFAULT_LIMITS, maxBytes: SKILL_CEILING_LIMITS.maxBytes + 1 },
@@ -277,7 +280,53 @@ describe('SkillInstaller (#368)', () => {
   it('refuses a skill id or revision that the catalog patterns do not allow', async () => {
     for (const overrides of [{ skillId: '../escape' }, { skillId: 'Upper' }, { revision: 'abc' }]) {
       const directory = root();
-      const installer = new SkillInstaller(directory);
+      const installer = new SkillInstaller(directory, { home: tmpdir() });
+      expect(await installer.handle(command(overrides))).toEqual({
+        status: 'installed',
+        ok: false,
+        code: 'invalid_entry',
+      });
+    }
+  });
+
+  it('refuses a skill directory that escapes the agent home', async () => {
+    const home = root();
+    const outside = root();
+    const installer = new SkillInstaller(outside, { home });
+
+    expect(await installer.handle(command())).toEqual({
+      status: 'installed',
+      ok: false,
+      code: 'unsupported',
+    });
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it('refuses a marker whose revision is not the pinned 40-hex shape', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
+    await installer.handle(command());
+    const versionDir = realpathSync(join(directory, SKILL));
+    const markerPath = join(versionDir, SKILL_MARKER);
+    chmodSync(markerPath, 0o644);
+    writeFileSync(markerPath, JSON.stringify({ id: SKILL, revision: '../../escape' }));
+
+    const result = await new SkillInstaller(directory, { home: tmpdir() }).handle(
+      command({ installId: 'install-2', revision: 'e'.repeat(40), data: 'next' }),
+    );
+
+    expect(result).toEqual({ status: 'installed', ok: false, code: 'invalid_entry' });
+    expect(readFileSync(join(directory, SKILL, 'SKILL.md'), 'utf8')).toBe('---\nname: demo\n');
+  });
+
+  it('requires string identities (numbers and arrays are refused)', async () => {
+    const directory = root();
+    const installer = new SkillInstaller(directory, { home: tmpdir() });
+    for (const overrides of [
+      { skillId: ['demo'] as unknown as string },
+      { revision: 42 as unknown as string },
+      { installId: {} as unknown as string },
+    ]) {
       expect(await installer.handle(command(overrides))).toEqual({
         status: 'installed',
         ok: false,
@@ -289,7 +338,7 @@ describe('SkillInstaller (#368)', () => {
   it('refuses an absolute path and a backslash path', async () => {
     for (const path of ['/etc/passwd', 'a\\b.md', 'a/../../b.md']) {
       const directory = root();
-      const installer = new SkillInstaller(directory);
+      const installer = new SkillInstaller(directory, { home: tmpdir() });
       expect(await installer.handle(command({ path }))).toEqual({
         status: 'installed',
         ok: false,

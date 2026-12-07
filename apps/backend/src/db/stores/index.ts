@@ -45,6 +45,7 @@ export {
   type AgentWithShares,
   bumpAgentGeneration,
   type CreateAgentInput,
+  clearAgentOfferingStartErrorUnlessSkillGated,
   countAgentsByOwner,
   countAllAgents,
   countVisibleAgents,

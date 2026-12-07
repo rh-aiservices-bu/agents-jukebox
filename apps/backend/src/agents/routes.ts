@@ -141,6 +141,12 @@ export interface AgentRouteDeps {
   // an agent deletion re-decide the agent's attached terminals. Absent =
   // no live revocation (the connect-time re-check still runs).
   revocation?: TermRevocation;
+  // #368 r3 — the recorded offering-skill confirmations for a generation.
+  // Absent = an agent with recorded skills never reports `running` after a
+  // start (fail closed); production always wires it (index.ts).
+  skillInstalls?: {
+    listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+  };
   // #90 — optional like the rest of the block; present = `POST /api/agents`
   // refuses a harness the admin disabled (invariant 8's server-side half).
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
@@ -478,7 +484,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     credentials,
     presencePollMs,
     sessionChannel,
+    skillInstalls,
   } = deps;
+  /** #368 r3 — true while any recorded offering skill lacks a confirmation
+   *  row for the agent's current generation. A missing seam fails closed. */
+  async function skillsPending(agent: Agent): Promise<boolean> {
+    const revisions = agent.offering?.skillRevisions ?? [];
+    if (revisions.length === 0) return false;
+    if (skillInstalls === undefined) return true;
+    const confirmed = await skillInstalls.listConfirmed(agent.id, agent.generation);
+    return revisions.some((revision) => confirmed.get(revision.id) !== revision.revision);
+  }
+
   // #179 — one resolution for both locked routes (DELETE, config PUT);
   // the runtime resolves the same default in production (index.ts).
   const lockWaitMs = deps.lockWaitMs ?? 30_000;
@@ -1740,24 +1757,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const replied = await ensureAgentPvc(req, reply, lookup.agent);
       if (replied) return; // the ensure already answered (500/502/507)
       try {
-        // #368 — a skill start failure is cleared ONLY by the channel's
-        // confirmation. A manual Start that returns before confirmation must
-        // not claim the agent is ready, and must keep the typed error.
-        const skillGatePending =
-          lookup.agent.offeringStartError === 'skill_install_failed' ||
-          lookup.agent.offeringStartError === 'skill_install_unsupported';
         const status = await runtime.start(lookup.agent);
-        // #367 r2 — a successful start clears the offering auto-start's
-        // recorded failure, so the setup read no longer reports it. A pending
-        // skill delivery keeps its error (the channel clears it on confirm).
-        if (lookup.agent.offering !== undefined && !skillGatePending) {
-          await store.setOfferingStartError(lookup.agent.id, null).catch((err) => {
-            req.log.warn(
-              { agentId: lookup.agent.id, err },
-              'agent start: start-error clear failed',
-            );
-          });
-        }
         // #224 — stamp the attempt BEFORE the post-lock re-read so the 202
         // body carries the new `updatedAt`.
         await stampUpdatedAt(req, req.params.id);
@@ -1774,17 +1774,25 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             );
             return undefined;
           })) ?? lookup;
+        const fresh = detail.agent;
+        // #368 r3 — confirmation-only clear, one conditional UPDATE: it never
+        // removes a typed skill failure, including one written concurrently
+        // with this start. Only the channel's confirmation clears those.
+        await store.clearOfferingStartError(fresh.id).catch((err) => {
+          req.log.warn({ agentId: fresh.id, err }, 'agent start: start-error clear failed');
+        });
+        // Until the `agent_skill_installs` row exists for the current
+        // generation a start answers `starting`, never `running`.
+        const pendingSkills = await skillsPending(fresh);
+        const skillFailure =
+          fresh.offeringStartError === 'skill_install_failed' ||
+          fresh.offeringStartError === 'skill_install_unsupported';
+        const reportedStatus =
+          (pendingSkills || skillFailure) && status === 'running' ? 'starting' : status;
         auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
         return reply
           .code(202)
-          .send(
-            toAgentDetail(
-              detail.agent,
-              lookup.role,
-              detail.shares,
-              skillGatePending && status === 'running' ? 'starting' : status,
-            ),
-          );
+          .send(toAgentDetail(fresh, lookup.role, detail.shares, reportedStatus));
       } catch (err) {
         // #179 — the runtime's in-lock re-check can 404 a start whose
         // pre-lock auth read predates a concurrent DELETE (the same

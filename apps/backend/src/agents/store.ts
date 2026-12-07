@@ -16,6 +16,7 @@ import {
   bumpAgentConfigVersion,
   bumpAgentGeneration,
   type CreateAgentInput,
+  clearAgentOfferingStartErrorUnlessSkillGated,
   countAgentsByOwner,
   countAllAgents,
   countKeptVolumes,
@@ -162,6 +163,9 @@ export interface AgentStore {
   setOfferingAllowedHosts(agentId: string, hosts: readonly string[]): Promise<void>;
   setOfferingHostsError(agentId: string, error: string | null): Promise<void>;
   setOfferingStartError(agentId: string, error: string | null): Promise<void>;
+  /** #368 r3 — confirmation-only clear: returns false (and clears nothing)
+   *  when the recorded failure is a skill delivery error. */
+  clearOfferingStartError(agentId: string): Promise<boolean>;
   putPolicyOverride(input: {
     agentId: string;
     rawYaml: string;
@@ -218,5 +222,6 @@ export function bindAgentStore(db: TransactionalDb): AgentStore {
     setOfferingAllowedHosts: (agentId, hosts) => setAgentOfferingAllowedHosts(db, agentId, hosts),
     setOfferingHostsError: (agentId, error) => setAgentOfferingHostsError(db, agentId, error),
     setOfferingStartError: (agentId, error) => setAgentOfferingStartError(db, agentId, error),
+    clearOfferingStartError: (agentId) => clearAgentOfferingStartErrorUnlessSkillGated(db, agentId),
   };
 }

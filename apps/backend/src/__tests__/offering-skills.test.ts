@@ -122,6 +122,16 @@ function tarball(entries: TarEntry[]): Buffer {
   return gzipSync(Buffer.concat([...entries.map(tarEntry), Buffer.alloc(1024)]));
 }
 
+/** One pax extended-header record ('<len> key=value\n', len counts itself). */
+function paxRecord(key: string, value: string): string {
+  const body = ` ${key}=${value}\n`;
+  let length = body.length + 1;
+  while (`${length}${body}`.length !== length) {
+    length += 1;
+  }
+  return `${length}${body}`;
+}
+
 function archive(entries: TarEntry[]): Route {
   // The archive's own top-level directory is stripped by the extractor.
   return {
@@ -193,6 +203,41 @@ describe('fetchSkillDirectory (#368, pinned tarball)', () => {
     expect(prepared[0]?.files[1]?.bytes.toString()).toBe('guide\n');
     // Q4: exactly ONE request per skill directory.
     expect(calls).toEqual([TARBALL_URL]);
+  });
+
+  it('honours a pax extended-header path (long Git names)', async () => {
+    const longName = `${'x'.repeat(120)}.md`;
+    const pax = paxRecord('path', `${ROOT}/skills/demo/references/${longName}`);
+    const routes = new Map(open);
+    routes.set(TARBALL_URL, {
+      status: 200,
+      body: tarball([
+        { path: `${ROOT}/skills/demo/SKILL.md`, data: '---\nname: demo\n' },
+        { path: `${ROOT}/skills/demo/PaxHeader`, type: 'x', data: pax },
+        { path: `${ROOT}/skills/demo/placeholder.md`, data: 'pax content' },
+      ]),
+    });
+    const fetcher = createSkillFetcher(config(), {
+      transport: fakeTransport(routes).transport,
+    });
+
+    const prepared = await fetcher.prepare([skill()]);
+
+    expect(prepared[0]?.files.map((file) => file.path)).toEqual([
+      'SKILL.md',
+      `references/${longName}`,
+    ]);
+    expect(prepared[0]?.files[1]?.bytes.toString()).toBe('pax content');
+  });
+
+  it('requires SKILL.md at the skill directory root', async () => {
+    const routes = new Map(open);
+    routes.set(TARBALL_URL, archive([{ path: 'skills/demo/api.md', data: 'api' }]));
+    const fetcher = createSkillFetcher(config(), {
+      transport: fakeTransport(routes).transport,
+    });
+
+    await expectCode(fetcher.prepare([skill()]), 'skill_path_invalid');
   });
 
   it('refuses traversal, absolute, backslash, link and unknown entry types', async () => {

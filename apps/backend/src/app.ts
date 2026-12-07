@@ -114,6 +114,12 @@ export interface CreateAppOptions {
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
     harnessStore?: HarnessStore;
+    // #368 r3 — the offering-skill confirmations for the start route's
+    // `starting` verdict. Optional like the rest of the block: absent = an
+    // agent with recorded skills never reports `running` after a start.
+    skillInstalls?: {
+      listConfirmed(agentId: string, generation: number): Promise<Map<string, string>>;
+    };
     // #94 — the DB quotas singleton: present = the create cap reads
     // `max_agents_per_user`, the start route enforces
     // `max_running_agents_per_user`, and `GET /api/quotas` +
@@ -616,6 +622,10 @@ export async function registerRoutes(
       revocation,
       harnessStore,
       quotas,
+      // #368 r3 — confirmation-only start status.
+      ...(options.agents.skillInstalls === undefined
+        ? {}
+        : { skillInstalls: options.agents.skillInstalls }),
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
@@ -848,14 +858,9 @@ export async function registerRoutes(
             }
             try {
               await agents.runtime.start(row.agent);
-              // #368 — a skill start failure is cleared by the channel's
-              // confirmation only, never by a start that returned early.
-              if (
-                row.agent.offeringStartError !== 'skill_install_failed' &&
-                row.agent.offeringStartError !== 'skill_install_unsupported'
-              ) {
-                await agents.store.setOfferingStartError(agentId, null);
-              }
+              // #368 r3 — one conditional UPDATE: a typed skill failure is
+              // cleared by the channel's confirmation only, never by a start.
+              await agents.store.clearOfferingStartError(agentId);
             } catch (err) {
               // Persist the failure so `GET setup` (and a same-key replay)
               // sees the `start` entry; the credential answer is unchanged.

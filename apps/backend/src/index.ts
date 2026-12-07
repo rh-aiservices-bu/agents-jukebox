@@ -54,6 +54,7 @@ import {
   getProvisionRequest,
   holdsProvisionAttempt,
   insertProvisionRequestIfAbsent,
+  listAgentSkillInstalls,
   loadDatabaseConfig,
   markProvisionRequestFailed,
   recordIntendedProvisionAgent,
@@ -368,6 +369,10 @@ async function run(): Promise<void> {
       sharedRegistry: sharedRegistryStore,
       // #367 — from-offering provisioning and the setup status.
       provisioning: { offerings, requests: provisionRequests },
+      // #368 r3 — skill confirmations gate the start route's status.
+      skillInstalls: {
+        listConfirmed: (agentId, generation) => listAgentSkillInstalls(db, agentId, generation),
+      },
       // #201 (review r1) — the SAME hoisted instance the presence
       // collector's statusMap reads (one labelSelector sweep, no
       // duplicated literal, no double instantiation).

@@ -781,7 +781,10 @@ amendment; realm setup in
   them, and the host's per-chunk install ACKs are ignored by the outbox path.
   The host publishes each skill at `<skillDir>/<id>` as a symlink swapped by
   one rename(2) into a versioned read-only directory, so the discovery path
-  is present at every instant. A failure fails the
+  is present at every instant. A start answers `starting` (never `running`)
+  until the `agent_skill_installs` row for the current generation exists; the
+  start path's clear is one conditional UPDATE that can never remove a typed
+  skill error. A failure fails the
   start with `skill_install_failed` / `skill_install_unsupported`
   (`agent_skill_installs`, migration `030`) and releases nothing. Because
   substitution is endpoint-scoped rather than binary-scoped (S18), the

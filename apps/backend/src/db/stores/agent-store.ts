@@ -350,6 +350,27 @@ export async function setAgentOfferingHostsError(
   ]);
 }
 
+/**
+ * #368 r3 — clear the recorded auto-start failure ONLY when it is not a skill
+ * delivery error. One conditional UPDATE: a typed skill failure written
+ * concurrently with a successful start can never be cleared by that start;
+ * only the channel's confirmation clears it.
+ */
+export async function clearAgentOfferingStartErrorUnlessSkillGated(
+  db: Queryable,
+  agentId: string,
+): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE agents SET offering_start_error = NULL, updated_at = now()
+      WHERE id = $1
+        AND (offering_start_error IS NULL
+             OR offering_start_error NOT IN ('skill_install_failed', 'skill_install_unsupported'))
+      RETURNING id`,
+    [agentId],
+  );
+  return result.rows.length > 0;
+}
+
 export async function setAgentOfferingStartError(
   db: Queryable,
   agentId: string,

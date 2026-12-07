@@ -442,7 +442,9 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
     case 'skill_installed':
       return (
         isNonEmptyString(value.installId) &&
+        typeof value.skillId === 'string' &&
         isNonEmptyString(value.skillId) &&
+        typeof value.revision === 'string' &&
         isNonEmptyString(value.revision) &&
         typeof value.ok === 'boolean' &&
         (value.code === undefined ||
@@ -488,8 +490,10 @@ export function isSessionCommand(value: unknown): value is SessionCommand {
       const limits = value.limits;
       return (
         isNonEmptyString(value.installId) &&
-        SKILL_ID_PATTERN.test(value.skillId as string) &&
-        /^[0-9a-f]{40}$/.test(value.revision as string) &&
+        typeof value.skillId === 'string' &&
+        SKILL_ID_PATTERN.test(value.skillId) &&
+        typeof value.revision === 'string' &&
+        /^[0-9a-f]{40}$/.test(value.revision) &&
         isSeqOrZero(value.chunkIndex) &&
         isSeqOrZero(value.chunks) &&
         value.chunks > 0 &&

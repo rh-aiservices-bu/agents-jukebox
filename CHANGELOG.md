@@ -15,7 +15,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   directory installed before its first prompt is released. The console
   fetches ONE pinned-commit tarball per skill (`codeload.github.com`, the
   owner's Q4 decision) and extracts only the directory with a ustar parser
-  over `node:zlib`, refusing links/unknown entry types and unsafe paths
+  over `node:zlib` that honours pax extended-header paths, refuses
+  links/unknown entry types and unsafe paths, requires a root `SKILL.md`
   (modes normalized to 0644; content never logged), enforces the operator
   bounds per skill (5 MB / 200 files / depth 8) and per offering (20 skills
   / 25 MB) as typed errors, and caches by repository, revision and
@@ -31,11 +32,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   refused. Each skill is published as `<skillDir>/<id>` — a symlink swapped
   by one rename(2) into a versioned read-only directory, so a pin change
   converges on the volume that survives recreate while the discovery path is
-  present at every instant; staging is checked on real paths. The session
+  present at every instant; staging is checked on real paths, the skill
+  directory must resolve inside the agent home, and only a parseable 40-hex
+  marker revision is trusted. The session
   channel protocol is version 2 for a skills agent, and a version-1 host is
-  refused at hello with `skill_install_unsupported`. A manual Start keeps a
-  recorded skill failure and reports `starting`; only the channel's
-  confirmation clears it. A
+  refused at hello with `skill_install_unsupported`. A start reports
+  `starting`, never `running`, until the `agent_skill_installs` row for the
+  current generation exists; its clear is a conditional UPDATE that can never
+  remove a typed skill failure (only the channel's confirmation does), and
+  the frame guards require string ids/revisions. A
   confirmation is recorded per (agent, generation, skill) in
   `030-agent-skill-installs.sql`, so a reconnect at the same generation does
   not reinstall. The new
