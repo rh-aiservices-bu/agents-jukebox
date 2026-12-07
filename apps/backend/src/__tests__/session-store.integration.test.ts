@@ -648,39 +648,47 @@ describeWithDatabase('session stores (integration, #351)', () => {
     });
   });
 
-  it('delivers a prompt accepted first but committed after the first-page snapshot before the later one (#375)', async () => {
+  it('delivers a prompt whose transaction commits behind the first-page timestamp cursor ahead of the later one (#375)', async () => {
     await withAgentDb(async (pool, agentId, sessionId) => {
-      // Two committed prompts fill page one.
-      const seed = async (text: string): Promise<void> => {
-        const client = await pool.connect();
-        try {
-          await client.query('BEGIN');
-          const appended = await appendSessionEventTo(client, messageDraft(sessionId, text));
-          await enqueueOutbox(
-            client,
-            {
-              agentId,
-              sessionId,
-              kind: 'prompt',
-              payload: { kind: 'prompt', sessionId, text },
-              createdBy: 'alice',
-            },
-            appended.seq,
-          );
-          await client.query('COMMIT');
-        } finally {
-          client.release();
-        }
-      };
-      await seed('q1');
-      await seed('q2');
-
-      // A: accepted first — its event seq and outbox number are assigned —
-      // but still uncommitted when the drain reads its first page.
       const acceptedFirst = await pool.connect();
       const acceptedLater = await pool.connect();
       try {
+        // A starts its transaction before page one is seeded. `created_at`
+        // is `now()`, i.e. the transaction START, so A's row will carry the
+        // session's oldest timestamp — behind the first-page cursor in the
+        // pre-fix `(created_at, id)` order — even though it is only accepted
+        // (and committed) later. It takes no session lock until below, so
+        // the seeds do not block on it.
         await acceptedFirst.query('BEGIN');
+
+        // Two committed prompts fill page one. Their transactions start
+        // after A's, so their timestamps sort after it.
+        const seed = async (text: string): Promise<void> => {
+          const client = await pool.connect();
+          try {
+            await client.query('BEGIN');
+            const appended = await appendSessionEventTo(client, messageDraft(sessionId, text));
+            await enqueueOutbox(
+              client,
+              {
+                agentId,
+                sessionId,
+                kind: 'prompt',
+                payload: { kind: 'prompt', sessionId, text },
+                createdBy: 'alice',
+              },
+              appended.seq,
+            );
+            await client.query('COMMIT');
+          } finally {
+            client.release();
+          }
+        };
+        await seed('q1');
+        await seed('q2');
+
+        // A: accepted now — its event seq and outbox number are assigned —
+        // but still uncommitted when the drain reads its first page.
         const aSeq = (await appendSessionEventTo(acceptedFirst, messageDraft(sessionId, 'a'))).seq;
         const a = await enqueueOutbox(
           acceptedFirst,
@@ -695,14 +703,16 @@ describeWithDatabase('session stores (integration, #351)', () => {
         );
 
         // The first page (the two committed seeds) is read here: A committed
-        // after this snapshot, exactly the late-commit timeline the ordering
-        // key must survive.
+        // after this snapshot, and its timestamp sits behind this cursor.
         const page1 = await listUndeliveredOutbox(pool, agentId, sessionId, 2);
         expect(page1.map((row) => row.acceptSeq)).toEqual([1, 2]);
-        const cursor = page1.at(-1)?.acceptSeq;
-        if (cursor === undefined) throw new Error('page one is empty');
+        const pageOneLast = page1.at(-1);
+        if (pageOneLast === undefined) throw new Error('page one is empty');
+        const cursor = pageOneLast.acceptSeq;
+        expect(Date.parse(a.createdAt)).toBeLessThan(Date.parse(pageOneLast.createdAt));
 
-        // B: accepted second; the session row lock parks it behind A.
+        // B: accepted second; the session row lock parks it behind A, so it
+        // cannot become visible before A's commit.
         const pid = (await acceptedLater.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))
           .rows[0]?.pid;
         if (pid === undefined) throw new Error('second connection has no backend pid');
@@ -723,8 +733,8 @@ describeWithDatabase('session stores (integration, #351)', () => {
         })();
         await waitForLockWait(pool, pid);
 
-        // The first-page snapshot was taken before A committed: neither A
-        // nor B is visible behind its cursor yet.
+        // The snapshot was taken before A committed: neither A nor B is
+        // visible behind its cursor yet.
         expect(await listUndeliveredOutbox(pool, agentId, sessionId, 2, cursor)).toEqual([]);
 
         await acceptedFirst.query('COMMIT');
@@ -734,16 +744,30 @@ describeWithDatabase('session stores (integration, #351)', () => {
         // A committed behind the snapshot and is still delivered, ahead of
         // the later acceptance B: the keyset is the per-session acceptance
         // number, which A already held under the session row lock.
-        expect(a.acceptSeq).toBeLessThan(b.acceptSeq);
-        expect(b.acceptSeq).toBe(a.acceptSeq + 1);
-        expect(
-          (await listUndeliveredOutbox(pool, agentId, sessionId, 2, cursor)).map(
-            (row) => row.payload,
-          ),
-        ).toEqual([
+        expect([a.acceptSeq, b.acceptSeq]).toEqual([cursor + 1, cursor + 2]);
+        const page2 = await listUndeliveredOutbox(pool, agentId, sessionId, 2, cursor);
+        expect(page2.map((row) => row.payload)).toEqual([
           { kind: 'prompt', sessionId, text: 'a' },
           { kind: 'prompt', sessionId, text: 'b' },
         ]);
+        // Each row once on the walk, and the advanced cursor is exhausted.
+        expect(new Set(page2.map((row) => row.id)).size).toBe(2);
+        expect(await listUndeliveredOutbox(pool, agentId, sessionId, 2, b.acceptSeq)).toEqual([]);
+
+        // The regression: the pre-#375 `(created_at, id)` keyset resolved
+        // from the same page-one row misses A (already behind the cursor)
+        // and would deliver B first. Reverting only the ordering key fails
+        // the acceptance-order assertion above.
+        const oldCursorPage = await pool.query<{ id: string }>(
+          `SELECT o.id
+             FROM session_outbox o
+             LEFT JOIN session_outbox c ON c.id = $3
+            WHERE o.agent_id = $1 AND o.session_id = $2 AND o.delivered_at IS NULL
+              AND (c.id IS NULL OR (o.created_at, o.id) > (c.created_at, c.id))
+            ORDER BY o.created_at, o.id`,
+          [agentId, sessionId, pageOneLast.id],
+        );
+        expect(oldCursorPage.rows.map((row) => row.id)).toEqual([b.id]);
       } finally {
         await acceptedFirst.query('ROLLBACK');
         await acceptedLater.query('ROLLBACK');
