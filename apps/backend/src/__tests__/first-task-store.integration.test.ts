@@ -81,14 +81,14 @@ describeWithDatabase('first-task store (integration, #369)', () => {
         payload: { role: 'user', text: 'Summarize the repository' },
       });
       // The replay order is load-bearing: the host needs `session_new` first.
-      const outbox = await listUndeliveredOutbox(pool, agentId, 10);
+      const outbox = await listUndeliveredOutbox(pool, agentId, sessionId ?? '', 10);
       expect(outbox.map((row) => row.kind)).toEqual(['session_new', 'prompt']);
       expect(outbox[1]?.payload).toMatchObject({ text: 'Summarize the repository' });
 
       // A second confirmation (a reconnect) writes nothing.
       expect(await deliverFirstTask(pool, agentId, { title: 'demo-agent' })).toBeUndefined();
       expect(await listSessionsForAgent(pool, agentId, 10)).toHaveLength(1);
-      expect(await listUndeliveredOutbox(pool, agentId, 10)).toHaveLength(2);
+      expect(await listUndeliveredOutbox(pool, agentId, sessionId ?? '', 10)).toHaveLength(2);
       const marker = await pool.query<{ delivered: boolean }>(
         'SELECT delivered_at IS NOT NULL AS delivered FROM first_tasks WHERE agent_id = $1',
         [agentId],

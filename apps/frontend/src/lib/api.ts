@@ -20,12 +20,26 @@ export class ApiError extends Error {
   // from-offering modal renders those names. Other errors carry none.
   readonly requirements: readonly string[];
 
-  constructor(status: number, code: string, message: string, requirements: readonly string[] = []) {
+  /** #375 — carried by the message route's cap refusal (409): the
+   *  deploy-time wake wait, so the client bounds its retried start exactly as
+   *  it would the 202's waking state. Absent on every other error. */
+  readonly wakeTimeoutMs?: number;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    requirements: readonly string[] = [],
+    wakeTimeoutMs?: number,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.requirements = requirements;
+    if (wakeTimeoutMs !== undefined) {
+      this.wakeTimeoutMs = wakeTimeoutMs;
+    }
   }
 }
 
@@ -37,6 +51,8 @@ async function toApiError(res: Response): Promise<ApiError> {
     const body = (await res.json()) as {
       error?: { code?: string; message?: string } | string;
       requirements?: unknown;
+      /** #375 — additive on the cap refusal only. */
+      wakeTimeoutMs?: unknown;
     };
     const error =
       body.error !== undefined && typeof body.error === 'object' && body.error !== null
@@ -50,7 +66,14 @@ async function toApiError(res: Response): Promise<ApiError> {
       const requirements = Array.isArray(body.requirements)
         ? body.requirements.filter((rule): rule is string => typeof rule === 'string')
         : [];
-      return new ApiError(res.status, error.code, error.message, requirements);
+      const wait = body.wakeTimeoutMs;
+      return new ApiError(
+        res.status,
+        error.code,
+        error.message,
+        requirements,
+        typeof wait === 'number' && Number.isFinite(wait) && wait > 0 ? wait : undefined,
+      );
     }
   } catch {
     // non-JSON or missing body — fall through to the fixed message

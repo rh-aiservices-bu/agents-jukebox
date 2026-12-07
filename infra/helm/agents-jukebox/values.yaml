@@ -72,7 +72,11 @@ console:
   # statement_timeout=0 (startup `options` GUC) so the advisory-lock wait
   # and migration DDL stay unbounded while workload queries keep the 10 s
   # bound.
-  # The backend fails loud on a non-positive-integer.
+  # The backend fails loud on a non-positive-integer. These are the pool's
+  # EFFECTIVE deadlines: a `statement_timeout`/`query_timeout` query
+  # parameter in an external DATABASE_URL is dropped before pg sees it, so
+  # the URL cannot override them (the reconciler lease is priced from these
+  # values, #372).
   database:
     mountPath: /etc/agents-jukebox-db
     poolMax: 10
@@ -337,6 +341,13 @@ consoleLimits:
 # only — no per-agent/session/request knob.
 sessions:
   permissionTimeoutSeconds: 300
+  # #375 — how long the chat shows the waking state after sending a message
+  # to a stopped agent before reporting the failure (SESSION_WAKE_TIMEOUT_S;
+  # served to the client in the message 202). Positive integer; the backend
+  # fails loud at boot on 0 or a non-integer and the schema rejects < 1.
+  # Nil-safe: a release predating the key renders nothing and the backend
+  # default (300) applies. Deploy-time only — no per-agent/session knob.
+  wakeTimeoutSeconds: 300
   # #362 — how long conversation content is kept after a session's last
   # activity (SESSION_RETENTION_DAYS, D1). 90 is the owner's default; 0 = keep
   # everything (valid here, unlike the positive-only session values). Expiry

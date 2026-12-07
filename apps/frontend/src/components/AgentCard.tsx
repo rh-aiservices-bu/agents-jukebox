@@ -46,7 +46,12 @@ export function AgentCard({ agent, currentSub, onDelete }: AgentCardProps) {
           <Content component={ContentVariants.p}>{agent.description}</Content>
         )}
         <Flex gap={{ default: 'gapSm' }}>
-          <AgentStatusLabel status={agent.status} isCompact />
+          <AgentStatusLabel
+            status={agent.status}
+            errorCode={agent.errorCode}
+            stopReason={agent.stopReason}
+            isCompact
+          />
           {/* #203 — live presence beside the pod phase: Working / Needs
               you / Done / Error / Idle; undefined/null = neutral "—".
               `unseen` marks a `done` report newer than this principal's

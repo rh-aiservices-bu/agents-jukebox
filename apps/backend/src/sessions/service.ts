@@ -1,7 +1,11 @@
 // Session API service (#355, M23; ADR-016). The message flow lives here so
-// #375 (wake on message) changes one place: validate, require a running
-// agent, append the user event and the prompt outbox row in ONE transaction,
-// publish, then flush the command when a channel is live. `delivered_at` is
+// #375 (wake on message) changes one place: validate, then append the user
+// event and the prompt outbox row in ONE transaction whose first statement
+// takes the agent's intent-row lock and reads the durable projection under
+// it (#374 fix r8: the idle stop contends for that row, so the accept and the
+// stop serialize), wake when the locked projection is not running/starting,
+// publish, then flush the command only when that same projection says a live
+// channel is the sandbox that will run it. `delivered_at` is
 // never set here — only the host's `command_ack` flips it (#353), so a
 // channel-down message is queued and replayed exactly once on reconnect.
 //
@@ -22,12 +26,17 @@ import {
 import type { FastifyBaseLogger } from 'fastify';
 
 import {
+  AGENT_NOT_FOUND,
   AGENT_NOT_RUNNING,
-  AGENT_RUNTIME_FAILED,
+  type AgentCaller,
   type AgentErrorBody,
   agentError,
   INVALID_BODY,
 } from '../agents/access.js';
+import type { PvcHealOutcome } from '../agents/pvc-heal.js';
+import type { WakeIntent } from '../agents/runtime.js';
+import type { LifecycleActor } from '../db/stores/agent-runtime-store.js';
+import { AgentNotFoundError } from '../db/stores/agent-store.js';
 import {
   type AppendSessionEventResult,
   type AppendSessionOptions,
@@ -79,9 +88,9 @@ export const INVALID_AFTER: AgentErrorBody = agentError(
 
 export type SessionResult<T> =
   | { ok: true; value: T }
-  | { ok: false; status: 400 | 404 | 409 | 502; body: AgentErrorBody };
+  | { ok: false; status: 400 | 404 | 409; body: AgentErrorBody };
 
-function failure<S extends 400 | 404 | 409 | 502>(
+function failure<S extends 400 | 404 | 409>(
   status: S,
   body: AgentErrorBody,
 ): { ok: false; status: S; body: AgentErrorBody } {
@@ -187,6 +196,9 @@ export interface SessionApiStores {
   ): Promise<SessionRow>;
   get(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
   list(agentId: string, limit: number): Promise<SessionRow[]>;
+  /** #374 (fix r8) — the message accept passes `agentLock`: the transaction
+   *  locks that agent's intent row before the projection read, appends under
+   *  it, and returns the projection as `acceptedAgent`. */
   appendEvent(
     draft: SessionEventDraft,
     outbox: EnqueueOutboxInput,
@@ -204,6 +216,29 @@ export interface SessionApiStores {
   /** Owner delete (#362): true when the agent-scoped row was deleted. */
   remove(agentId: string, sessionId: string): Promise<boolean>;
 }
+
+export interface MessageAccepted {
+  seq: number;
+  textBytes: number;
+  agentStatus: AgentStatus;
+  wakeTimeoutMs?: number;
+  /** #375 — present only when this message itself wrote/reset the
+   *  `desired_state = 'running'` intent. The route writes it on the one
+   *  `session.message` audit line, so the wake needs no second event. */
+  woke?: true;
+}
+
+export type SessionMessageResult =
+  | { ok: true; value: MessageAccepted }
+  | {
+      ok: false;
+      status: 400 | 404 | 409;
+      body: AgentErrorBody;
+      /** #375 — the cap refusal: the user event and its undelivered prompt
+       *  committed before the 409 (the route audits the commit from these
+       *  fields). Absent on every other refusal (nothing was written). */
+      committed?: { seq: number; textBytes: number };
+    };
 
 export interface SessionService {
   create(input: {
@@ -224,7 +259,9 @@ export interface SessionService {
     sessionId: string;
     text: string;
     author: { sub: string; name: string };
-  }): Promise<SessionResult<{ seq: number; textBytes: number }>>;
+    /** #375 — the cap check's principal (admin exemption + owner count). */
+    caller: AgentCaller;
+  }): Promise<SessionMessageResult>;
   cancel(input: {
     agent: Agent;
     sessionId: string;
@@ -244,8 +281,28 @@ export interface SessionService {
 export function createSessionService(deps: {
   stores: SessionApiStores;
   bus: SessionBus;
-  channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute'>;
-  statusOf(agent: Agent): Promise<AgentStatus>;
+  /** #374 (fix r10) — `requestDrain` runs the channel's ordered outbox walk
+   *  (the hello drain) after a wake restored `running` on a still-live
+   *  sandbox; the delivery decision is the pick's reason. #368 — `canExecute`
+   *  gates immediate commands until the offering skills confirm. */
+  channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute' | 'requestDrain'>;
+  /** #375 — the durable projection (one DB read; no gateway call). The
+   *  message accept reads it under its own agents-row lock instead (#374
+   *  fix r8, `AppendSessionOptions.agentLock`), so this serves the cancel
+   *  pre-check. */
+  projectionOf(agentId: string): Promise<AgentStatus | undefined>;
+  /** #375 — the wake intent (runtime.requestWake); `wrote` is the transition
+   *  the audit marker records. */
+  wakeAgent(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined>;
+  /** #375 — the owner's running cap for a wakeable message; absent in
+   *  DB-free apps (the start route's optional `quotas` precedent). */
+  checkWakeCap?: (agent: Agent, caller: AgentCaller) => Promise<AgentErrorBody | undefined>;
+  /** #375 — the start route's #180 PVC self-heal, reused before the wake
+   *  intent (security review). Absent in a DB-free harness; the wake still
+   *  works, it just cannot heal. */
+  healAgentPvc?: (agent: Agent) => Promise<PvcHealOutcome>;
+  /** #375 — SESSION_WAKE_TIMEOUT_S × 1000, projected into the 202. */
+  wakeTimeoutMs: number;
   log: Pick<FastifyBaseLogger, 'warn'>;
   /** #369 r6 — readiness-recovery delivery: the task store, the readiness
    *  gate and the agent lookup (title) it needs. Absent = no delivery. */
@@ -253,7 +310,17 @@ export function createSessionService(deps: {
   isSetupReady?: (agentId: string) => Promise<boolean>;
   firstTaskAgent?: (agentId: string) => Promise<Pick<Agent, 'id' | 'name'> | undefined>;
 }): SessionService {
-  const { stores, bus, channels, statusOf, log } = deps;
+  const {
+    stores,
+    bus,
+    channels,
+    projectionOf,
+    wakeAgent,
+    checkWakeCap,
+    healAgentPvc,
+    wakeTimeoutMs,
+    log,
+  } = deps;
 
   /** Delivers a committed command when a channel is live. A failure here is
    *  never a request failure: the row stays undelivered and #353's reconnect
@@ -273,6 +340,16 @@ export function createSessionService(deps: {
     }
   }
 
+  /** #374 (fix r10) — runs the channel's ordered outbox walk (the same one a
+   *  hello runs) after a wake left a live sandbox on its existing socket: a
+   *  prompt committed under a `stopping` projection would otherwise wait for
+   *  a hello that never comes, because nothing restarted the host. A
+   *  channel-less or closing socket is never woken (the row stays
+   *  undelivered), and a failure here is never a request failure. */
+  function requestDrain(agentId: string): void {
+    channels.requestDrain(agentId);
+  }
+
   /** The stored row plus the canonical spelling of the id (the row's own id
    *  in production; the validated lower-case form keeps the memory doubles
    *  and every later write on the same key). */
@@ -284,23 +361,6 @@ export function createSessionService(deps: {
     if (canonical === undefined) return undefined;
     const row = await stores.get(agentId, canonical);
     return row === undefined ? undefined : { row, sessionId: canonical };
-  }
-
-  async function requireRunning(
-    agent: Agent,
-  ): Promise<{ ok: true } | { ok: false; status: 409 | 502; body: AgentErrorBody }> {
-    let status: AgentStatus;
-    try {
-      status = await statusOf(agent);
-    } catch {
-      // The status read's own failure is not a session verdict; answer the
-      // family's runtime error and write nothing.
-      return failure(502, AGENT_RUNTIME_FAILED);
-    }
-    if (status !== 'running') {
-      return failure(409, AGENT_NOT_RUNNING);
-    }
-    return { ok: true };
   }
 
   return {
@@ -353,10 +413,6 @@ export function createSessionService(deps: {
       if (session.state !== 'active') {
         return failure(409, SESSION_ENDED);
       }
-      const running = await requireRunning(input.agent);
-      if (!running.ok) {
-        return failure(running.status, running.body);
-      }
       const draft: SessionEventDraft = {
         sessionId,
         hostEventId: `console:${randomUUID()}`,
@@ -389,17 +445,30 @@ export function createSessionService(deps: {
       // untitled session takes its title from this first message in the same
       // transaction; a supplied title is never overwritten.
       const sessionTitle = session.title === '' ? sessionTitleFromMessage(input.text) : undefined;
+      const textBytes = Buffer.byteLength(input.text, 'utf8');
       let appended: AppendSessionEventResult;
       try {
-        // `requireActive`: re-check the state under the append's row lock, so
-        // an expiry tick that committed between the read above and here
-        // answers session_ended instead of stranding an event on deleted
-        // content (the `state` check above stays the common-path fast no).
         appended = await stores.appendEvent(
           draft,
           outbox,
           sessionTitle === undefined ? undefined : { sessionTitle },
-          { requireActive: true },
+          {
+            // `requireActive`: re-check the state under the append's row
+            // lock, so an expiry tick that committed between the read above
+            // and here answers session_ended instead of stranding an event
+            // on deleted content (the `state` check above stays the
+            // common-path fast no).
+            requireActive: true,
+            // #374 (fix r8) — the accept takes the agents row lock BEFORE
+            // its projection read and holds it through this commit. The idle
+            // stop locks the same row first, so the two serialize: an accept
+            // that wins makes the guard's post-lock re-read see the queued
+            // prompt (the stop aborts), and an accept that loses reads
+            // `stopped` in its own locked snapshot and wakes the agent. The
+            // old read-before-append could commit the prompt AFTER the stop
+            // and still answer 202 `running` with no wake (stranded prompt).
+            agentLock: { agentId: input.agent.id },
+          },
         );
       } catch (err) {
         if (err instanceof SessionEndedError) {
@@ -410,16 +479,126 @@ export function createSessionService(deps: {
         if (err instanceof SessionNotFoundError) {
           return failure(404, SESSION_NOT_FOUND);
         }
+        // #374 (fix r8) — the agents row vanished during the lock wait (a
+        // delete raced the message): the transaction rolled back, so this
+        // 404 commits nothing, exactly as the old projection read did.
+        if (err instanceof AgentNotFoundError) {
+          return failure(404, AGENT_NOT_FOUND);
+        }
         throw err;
       }
+      if (appended.acceptedAgent === undefined) {
+        // The store always answers it when the lock is requested; a missing
+        // value is a wiring bug, never a request outcome.
+        throw new Error('session message: appendEvent returned no locked agent projection');
+      }
+      // #375 — the locked projection decides. `running`/`starting` accept
+      // without a cap read; off/error/stopping are wakeable. The cap read
+      // now rides AFTER the durable commit: it can only refuse the wake (the
+      // message is kept, D4), never the message itself.
+      const projected = appended.acceptedAgent.status;
+      const needsWake = projected === 'off' || projected === 'error' || projected === 'stopping';
+      const refusal = needsWake ? await checkWakeCap?.(input.agent, input.caller) : undefined;
       if (!appended.duplicate) {
         // Before the 202 reaches the caller, so a live stream sees it first.
         bus.publish(sessionId, { ...draft, seq: appended.seq } as SessionEvent);
-        flushCommand(input.agent.id, outbox);
+        // #374 (fix r9) — the flush is the locked projection's decision, the
+        // same one that chose the wake. Only `running`/`starting` have a
+        // channel whose sandbox is the one that will execute the prompt; an
+        // `off`/`error`/`stopping` socket belongs to a sandbox the reconciler
+        // has already claimed or will tear down, so a prompt sent into it can
+        // be lost with that host while its ACK retires the outbox row. Those
+        // stay undelivered for the wake's new host hello replay (D4), exactly
+        // like the cap refusal.
+        if (!needsWake) flushCommand(input.agent.id, outbox);
+      }
+      if (!needsWake) {
+        return {
+          ok: true,
+          value: {
+            seq: appended.seq,
+            textBytes,
+            agentStatus: projected,
+            ...(projected === 'starting' ? { wakeTimeoutMs } : {}),
+          },
+        };
+      }
+      if (refusal !== undefined) {
+        // The message is kept and its prompt is queued (delivered_at NULL is
+        // the durable "undelivered" mark); the wake is not written.
+        return {
+          ok: false,
+          status: 409,
+          body: refusal,
+          committed: { seq: appended.seq, textBytes },
+        };
+      }
+      // #375 (security review) — the start route's #180 self-heal runs
+      // before the intent too: a row cut from the create path would
+      // otherwise compose a spec mounting a missing claim and burn the
+      // reconcile budget to `error`. After the cap refusal (a refused wake
+      // stays zero-volume), fail-closed: a failed heal writes no intent.
+      let healFailed = false;
+      if (healAgentPvc !== undefined) {
+        try {
+          healFailed = !(await healAgentPvc(input.agent)).ok;
+        } catch (err) {
+          healFailed = true;
+          log.warn(
+            { agentId: input.agent.id, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session message: PVC heal failed',
+          );
+        }
+      }
+      let woke = false;
+      let wakeStatus: AgentStatus | undefined;
+      let stopClaimed = false;
+      if (!healFailed) {
+        try {
+          const intent = await wakeAgent(input.agent, { type: 'user', sub: input.author.sub });
+          if (intent === undefined) {
+            // The row vanished between the append and the intent; its cascade
+            // removed the session content too. No committed ref, no audit.
+            return failure(404, AGENT_NOT_FOUND);
+          }
+          // The locked transaction's outcome, not "a wake was attempted": the
+          // burst guard's no-op wrote nothing, so it carries no marker.
+          woke = intent.wrote;
+          wakeStatus = intent.status;
+          // #374 (fix r10) — a live lease means a claimed stop may already be
+          // dispatching: the old host is retiring and the prompt must wait
+          // for the replacement's hello (or the claim's own aborted-stop
+          // drain). Without one the stop was never claimed.
+          stopClaimed = intent.stopClaimed;
+        } catch (err) {
+          // D5: the message is durable and queued; the UI's wait surfaces a
+          // retry. Codes only (invariant 3).
+          log.warn(
+            { agentId: input.agent.id, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session message: wake intent write failed',
+          );
+        }
+      }
+      // #374 (fix r10) — the wake superseded an UNCLAIMED stop, so the same
+      // still-running sandbox keeps its socket and no hello follows to
+      // replay the prompt this accept left queued (r9). Run the channel's
+      // ordered outbox walk now, the same one a hello runs. A wake that
+      // leaves `starting`/`stopping` (the sandbox is being created, replaced
+      // or retired) leaves the row to the new host's hello.
+      if (wakeStatus === 'running' && !stopClaimed) {
+        requestDrain(input.agent.id);
       }
       return {
         ok: true,
-        value: { seq: appended.seq, textBytes: Buffer.byteLength(input.text, 'utf8') },
+        value: {
+          seq: appended.seq,
+          textBytes,
+          agentStatus: 'starting',
+          wakeTimeoutMs,
+          // The audit line records the lifecycle fact: this message woke the
+          // agent. A failed write (above) leaves it absent — nothing committed.
+          ...(woke ? { woke: true } : {}),
+        },
       };
     },
 
@@ -433,10 +612,14 @@ export function createSessionService(deps: {
         return failure(409, SESSION_ENDED);
       }
       // A queued cancel would fire against a later host lifetime, so the
-      // agent must be running now (the message rule).
-      const running = await requireRunning(input.agent);
-      if (!running.ok) {
-        return failure(running.status, running.body);
+      // agent must be running now. #375 — the durable projection decides (a
+      // projection read failure is the route handler's 500, not a 502).
+      const projected = await projectionOf(input.agent.id);
+      if (projected === undefined) {
+        return failure(404, AGENT_NOT_FOUND);
+      }
+      if (projected !== 'running') {
+        return failure(409, AGENT_NOT_RUNNING);
       }
       const outbox = {
         id: randomUUID(),

@@ -163,6 +163,27 @@ export async function bindHarnessSession(
   return stored === undefined ? undefined : toSession(stored);
 }
 
+/** #376 — a `started` carrying `continuesFrom` means the host replaced the
+ *  stored harness session (a failed/unsupported `session/load`, or the
+ *  catalog declined resume): the new id must win so the next prompt and the
+ *  next connect gate use it. Every other lifecycle event keeps
+ *  `bindHarnessSession`'s first-wins rule, which is what makes a replayed
+ *  started/resumed event idempotent. */
+export async function replaceHarnessSession(
+  db: Queryable,
+  sessionId: string,
+  harnessSessionId: string,
+): Promise<SessionRow | undefined> {
+  const result = await db.query<SessionDbRow>(
+    `UPDATE sessions SET harness_session_id = $2
+      WHERE id = $1
+      RETURNING ${SESSION_COLUMNS}`,
+    [sessionId, harnessSessionId],
+  );
+  const row = result.rows[0];
+  return row === undefined ? undefined : toSession(row);
+}
+
 export async function endSession(
   db: Queryable,
   sessionId: string,

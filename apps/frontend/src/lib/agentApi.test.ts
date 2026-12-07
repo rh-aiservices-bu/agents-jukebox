@@ -18,6 +18,7 @@ import {
   OWNER_REQUIRED_MESSAGE,
   recreateAgent,
   replaceShares,
+  SESSION_CHANNEL_UNAVAILABLE_MESSAGE,
   startAgent,
   stopAgent,
   UNEXPECTED_ERROR_MESSAGE,
@@ -103,7 +104,7 @@ describe('agentApi', () => {
     ['recreateAgent', recreateAgent, 'recreate'],
   ] as const)('%s POSTs /api/agents/<id>/%s with an empty body', async (_label, fn, segment) => {
     const detail = { id: 'a1', status: 'starting' };
-    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(202, detail));
+    const mock = vi.fn(async (_url: string, _init?: RequestInit) => json(200, detail));
     vi.stubGlobal('fetch', mock);
     const result = await fn('agent-1');
     const [url, init] = mock.mock.calls[0] as [string, RequestInit];
@@ -150,6 +151,11 @@ describe('mapLifecycleError', () => {
   it('a 502 agent_runtime_failed still returns the generic message', () => {
     expect(mapLifecycleError(new ApiError(502, 'agent_runtime_failed', 'refused'))).toBe(
       UNEXPECTED_ERROR_MESSAGE,
+    );
+  });
+  it('a 502 session_channel_unavailable returns the actionable supervision copy', () => {
+    expect(mapLifecycleError(new ApiError(502, 'session_channel_unavailable', 'server copy'))).toBe(
+      SESSION_CHANNEL_UNAVAILABLE_MESSAGE,
     );
   });
   it('maps any other ApiError to the generic message', () => {

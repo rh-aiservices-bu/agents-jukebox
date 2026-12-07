@@ -21,7 +21,7 @@ import { loadPresencePacks } from './agents/presence/index.js';
 import { createRecompose } from './agents/recompose.js';
 import { createApp } from './app.js';
 import { createAppExposure } from './apps/exposure.js';
-import { AUDIT_EVENTS, auditLog } from './audit.js';
+import { AUDIT_EVENTS, auditLog, auditSystem } from './audit.js';
 import {
   bindAuthStores,
   createOidcClient,
@@ -35,6 +35,7 @@ import {
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
   SESSION_MAX_STREAMS_PER_USER_DEFAULT,
   SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+  SESSION_WAKE_TIMEOUT_S_DEFAULT,
 } from './config.js';
 import {
   bindCredentialStore,
@@ -43,6 +44,8 @@ import {
 } from './credentials/index.js';
 import { deriveCredentialHosts } from './credentials/store.js';
 import {
+  bindAgentRuntimeStore,
+  bindIdleStore,
   clearAllSessionTiers,
   clearManifestTier,
   clearReportedTier,
@@ -82,6 +85,11 @@ import {
   deriveSharedProviderHosts,
 } from './policy/network-ceiling.js';
 import {
+  createReconciler,
+  deriveReconcileLeaseTtlMs,
+  RECONCILE_POLL_MS,
+} from './reconciler/index.js';
+import {
   bindSessionApiStores,
   bindSessionPermissionStore,
   bindSessionRetention,
@@ -94,6 +102,7 @@ import {
 } from './sessions/index.js';
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
+import { createTermAttachments } from './term/attachments.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
@@ -182,6 +191,9 @@ async function run(): Promise<void> {
   const sessionPermissions = bindSessionPermissionStore(db);
   const sessionBus = createSessionBus();
   const channelRegistry = createChannelRegistry();
+  // #374 — the one in-process terminal-attachment registry: the term routes'
+  // per-agent cap/bookkeeping and the idle sweep's evidence read.
+  const termAttachments = createTermAttachments();
   // #92 — the shared registries: one bound store shared by the admin routes,
   // the agent routes and the runtime read.
   const sharedRegistryStore = bindSharedRegistryStore(db);
@@ -225,6 +237,13 @@ async function run(): Promise<void> {
     warn: (message) => runtimeWarn(message),
     cacheMs: config.appProxy?.endpointCacheMs ?? 30_000,
   });
+  // #372 — the intent/runtime-row store: the routes write through the
+  // runtime's intent methods; the reconciler claims/seeds through the same
+  // bound store.
+  const agentRuntimeStore = bindAgentRuntimeStore(db);
+  // #372 — the reconciler's wake signal, same late-binding shape as
+  // `runtimeWarn`: the runtime is built before the loop exists.
+  let reconcilerSignal = (): void => {};
   // #201 (review r1) — ONE runtime instance shared by the agents block
   // and the presence collector's statusMap (no duplicated label-selector
   // literal, no double sweep). Hoisted above the collector so both
@@ -252,9 +271,11 @@ async function run(): Promise<void> {
     listSharedProviders: (agentId) => sharedRegistryStore.listAttachedSharedProviders(agentId),
     getHarness: (harness) => harnessStore.getHarness(harness),
     deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
-    // #179 — the same loaded value the agents block passes to
-    // registerAgentRoutes (one lock configuration per process).
-    lockWaitMs: agentLockConfig.lockWaitMs,
+    // #372 — the intent writes and the runtime row; the reconciler shares
+    // the same bound store.
+    runtimeStore: agentRuntimeStore,
+    // #372 — the loop's wake signal (repointed after the loop is built).
+    notify: () => reconcilerSignal(),
     // #148 — dereference the late-bound sink per call, never a captured
     // function: the repoint after `createApp` must take effect.
     warn: (message) => runtimeWarn(message),
@@ -328,7 +349,7 @@ async function run(): Promise<void> {
   const credentialEndpointPathFor = (harness: Harness): string =>
     relayEndpointPath(harness, credentialSharedEnv);
   const app = await createApp({
-    term: { gateway, config },
+    term: { gateway, config, attachments: termAttachments },
     agents: {
       store: agentStore,
       volumes: agentVolumes,
@@ -508,6 +529,14 @@ async function run(): Promise<void> {
       // runtime composes the same value into the sandbox as
       // JUKEBOX_PERMISSION_TIMEOUT_S for the host backstop (setting + 30 s).
       permissionTimeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
+      // #376 — the connect gate's catalog read: the effective (DB) harness
+      // row, boot-seeded from DEFAULT_HARNESS_CATALOG. A missing row fails
+      // closed to "no resume" (new session + divider), never to a load.
+      sessionResumeSupported: async (agent) =>
+        (await harnessStore.getHarness(agent.harness))?.sessionResume ?? false,
+      // #375 — the deploy-time wake wait projected into the message 202
+      // (the client's waking-state bound). Not enforced server-side.
+      wakeTimeoutS: config.sessionWakeTimeoutS ?? SESSION_WAKE_TIMEOUT_S_DEFAULT,
       frameRate: config.sessionChannelFrameRate ?? SESSION_CHANNEL_FRAME_RATE_DEFAULT,
       streamLimits: {
         maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
@@ -535,6 +564,52 @@ async function run(): Promise<void> {
   // #148 — the app exists now, so the runtime's warnings go through the pino
   // logger and its #87 credential scrubber for the rest of the process.
   runtimeWarn = (message) => app.log.warn(message);
+  // #372 — the reconciler: one loop, leases in PostgreSQL. `start()`
+  // schedules the first tick; until the durable seed marker is set, each tick
+  // sweeps the gateway and seeds every agent that lacks a runtime row before
+  // any row can be claimed. The signal is late-bound into the runtime above
+  // so a route's intent write wakes the loop without a dependency cycle.
+  const reconciler = createReconciler({
+    db,
+    agentStore,
+    // #373 — the upgrade seed derives a legacy agent's composition from its
+    // harness catalog declaration at upgrade time (one read while unseeded).
+    harnessStore,
+    runtimeStore: agentRuntimeStore,
+    runtime: agentRuntime,
+    // #373 — the same registry the channel endpoint writes; supervision reads
+    // a live channel as proof that no exec is needed (in-process read).
+    channels: channelRegistry,
+    // #374 — the idle rule's inputs and its ONE system-actor line (ADR-015
+    // amendment): `auditSystem` writes `actor: 'system'` last, once per
+    // committed guarded stop, never on a retry or an observation.
+    idleStore: bindIdleStore(db),
+    termAttachments,
+    quotasStore,
+    auditIdleStop: (fields) =>
+      auditSystem(app.log, AUDIT_EVENTS.agentStop, { ...fields, reason: 'idle' }),
+    log: {
+      info: (message, fields) => app.log.info(fields ?? {}, message),
+      warn: (message, fields) => app.log.warn(fields ?? {}, message),
+    },
+    // #372 — the lease TTL covers the whole supported step envelope from
+    // THIS deployment's loaded deadlines (lease.ts's arithmetic: gateway
+    // read/create, the two delete legs, the awaited ConfigMap read and the
+    // database statement/query/pool timers), so a failed heartbeat cannot
+    // let a second replica claim a step that is still inside its own
+    // deadlines. No knobs: derived, like the DELETE budget.
+    leaseTtlMs: deriveReconcileLeaseTtlMs({
+      deleteTimeoutMs: agentRuntimeConfig.deleteTimeoutMs,
+      rpcTimeoutMs: config.rpcTimeoutMs,
+      rpcCreateTimeoutMs: config.rpcCreateTimeoutMs,
+      dbStatementTimeoutMs: dbConfig.statementTimeoutMs,
+      dbQueryTimeoutMs: dbConfig.queryTimeoutMs,
+      dbConnectTimeoutMs: dbConfig.connectTimeoutMs,
+    }),
+    pollMs: RECONCILE_POLL_MS,
+  });
+  reconciler.start();
+  reconcilerSignal = () => reconciler.signal();
   // #356 — the permission timeout sweep starts beside the presence collector
   // (after the logger exists, before the listener): an unanswered request is
   // expired to `deny` at the deploy setting, one `session.permission` audit
@@ -569,6 +644,7 @@ async function run(): Promise<void> {
   // app.close().
   const onShutdown = createShutdownHandler({
     app,
+    reconciler,
     presenceCollector,
     permissionSweeper,
     retentionSweeper,

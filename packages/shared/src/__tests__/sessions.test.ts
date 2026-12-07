@@ -87,6 +87,10 @@ describe('session event union (#351)', () => {
         type: 'lifecycle',
         payload: { state: 'resumed', harnessSessionId: 'ses_1', reason: 'reconnect' },
       }),
+      event({
+        type: 'lifecycle',
+        payload: { state: 'started', harnessSessionId: 'ses_2', continuesFrom: 'ses_1' },
+      }),
     ];
 
     for (const sample of samples) {
@@ -133,6 +137,14 @@ describe('session event union (#351)', () => {
       ok: false,
       reason: 'invalid_shape',
     });
+
+    expect(
+      checkSessionEvent({
+        ...event(),
+        type: 'lifecycle',
+        payload: { state: 'started', harnessSessionId: 'ses_2', continuesFrom: 3 },
+      }),
+    ).toEqual({ ok: false, reason: 'invalid_shape' });
   });
 
   it('a draft has no seq: it passes the draft check and fails the event check', () => {
@@ -182,6 +194,7 @@ describe('session frames and commands (#351)', () => {
   it('validates all five command kinds and their fields', () => {
     const commands: SessionCommand[] = [
       { kind: 'session_new', sessionId: 's1' },
+      { kind: 'session_new', sessionId: 's1', continuesFrom: 'ses_1' },
       { kind: 'session_load', sessionId: 's1', harnessSessionId: 'ses_1' },
       { kind: 'prompt', sessionId: 's1', harnessSessionId: 'ses_1', text: 'hi' },
       { kind: 'cancel', sessionId: 's1' },
@@ -191,6 +204,9 @@ describe('session frames and commands (#351)', () => {
       expect(isSessionCommand(command)).toBe(true);
     }
     expect(isSessionCommand({ kind: 'session_new' })).toBe(false);
+    expect(isSessionCommand({ kind: 'session_new', sessionId: 's1', continuesFrom: 7 })).toBe(
+      false,
+    );
     expect(
       isSessionCommand({
         kind: 'permission_decision',

@@ -6,18 +6,27 @@
 // are logged — never a frame, a header or a payload (invariant 9).
 //
 // The handler owns one frame pipeline per channel: hello (5 s) → resume acks
-// + outbox flush → events (stored, acked) / command_ack. A second valid
-// channel replaces the first (4414). A foreign agent `hello` closes 4413; an
+// + ordered outbox drain → events (stored, acked) / command_ack. Registration
+// is replay-pending until that drain finishes (#375): a command committed in
+// the window stays in the outbox and the drain retries, so a wake can never
+// deliver a live prompt ahead of the queued backlog. A second valid channel
+// replaces the first (4414). A foreign agent `hello` closes 4413; an
 // event for a session this agent does not have (deleted, another agent's) or
 // whose content retention already deleted answers a per-session `revoked`
 // frame and is never stored, acked or published — the channel stays open for
 // the agent's other sessions (#362).
 // Frames above the protocol cap close 4411; the token bucket closes 4412.
+//
+// #376 — after the resume acks a synthesized `session_load`/`session_new`
+// command continues the agent's most recent session; the outbox drain is held
+// until its ack (the load-before-prompts order), and a `started` carrying
+// `continuesFrom` replaces the stored harness id.
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import {
   AGENT_ID_PATTERN,
+  type Agent,
   CONSOLE_CHANNEL_PATH_PREFIX,
   checkSessionEventDraft,
   type OfferingSkillRevision,
@@ -76,12 +85,24 @@ const SKILL_INSTALL_TIMEOUT_MS = 60_000;
 const INSTALL_COMMAND_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]+$/;
 const PING_MISS_LIMIT = 2;
 
+/** #376 — how long the hello holds the outbox drain for the resume/new
+ *  command's ack. Sized for a cold ACP spawn plus a multi-turn `session/load`
+ *  replay (S19: a five-turn replay completed in a few seconds), and far
+ *  inside #375's 300 s wake wait. A timeout fails open to the drain, whose
+ *  prompts still carry their own harness-id hint. */
+const RESUME_GATE_TIMEOUT_MS = 30_000;
+
 /** The session stores the channel reads. The bound forms live in
  *  `sessions/index.ts`; the channel never sees a pool. */
 export interface SessionStore {
   listForAgent(agentId: string, limit: number): Promise<SessionRow[]>;
   getForAgent(agentId: string, sessionId: string): Promise<SessionRow | undefined>;
   bindHarnessSession(sessionId: string, harnessSessionId: string): Promise<SessionRow | undefined>;
+  /** #376 — the fallback's new harness session wins (see the store). */
+  replaceHarnessSession(
+    sessionId: string,
+    harnessSessionId: string,
+  ): Promise<SessionRow | undefined>;
   end(sessionId: string): Promise<SessionRow | undefined>;
 }
 
@@ -97,7 +118,19 @@ export interface SessionEventStore {
 }
 
 export interface SessionOutboxStore {
-  listUndelivered(agentId: string, limit: number): Promise<OutboxRow[]>;
+  /** #375 — the sessions with at least one undelivered command; the drain
+   *  walks each session's keyset separately because acceptance order is per
+   *  session. */
+  listPendingSessions(agentId: string): Promise<string[]>;
+  /** Acceptance order within the session (#375); `after` is the previous
+   *  page's last `acceptSeq` (a monotone number unique per session,
+   *  migration `030`). */
+  listUndelivered(
+    agentId: string,
+    sessionId: string,
+    limit: number,
+    after?: number,
+  ): Promise<OutboxRow[]>;
   markDelivered(agentId: string, id: string): Promise<boolean>;
 }
 
@@ -148,6 +181,13 @@ export interface SessionChannelDeps {
   /** #356 — the deploy setting every `requested` row's `expires_at` uses
    *  (the same value #354 composes into the sandbox as the host backstop). */
   permissionTimeoutS: number;
+  /** #376 — the harness catalog's `sessionResume` for this agent (one PK read
+   *  per hello). Required: a forgotten production wiring is a compile error,
+   *  never a silent "never resume". DB-free test blocks pass
+   *  `async () => false` (the fail-closed new-session path). */
+  sessionResumeSupported: (agent: Agent) => Promise<boolean>;
+  /** Test seam; production uses RESUME_GATE_TIMEOUT_MS. */
+  resumeGateTimeoutMs?: number;
   /** #355 wires the in-process event bus; absent is a no-op in #353. */
   publish?: (event: SessionEvent) => void;
   /** #361 — the session presence tier: a stored `status` event writes it,
@@ -254,11 +294,55 @@ function closeWith(socket: WebSocket, code: number, reason: string): void {
   }
 }
 
+/** #376 — the most recently active session a fresh host can continue:
+ *  active, harness session id stored, content not deleted. Recency is
+ *  `lastEventAt ?? createdAt` (ISO-8601 UTC, so string order is time order);
+ *  `lastSeq` then `id` break ties deterministically. */
+function selectResumeTarget(sessions: readonly SessionRow[]): ResumeTarget | undefined {
+  let best: ResumeTarget | undefined;
+  let bestAt = '';
+  for (const session of sessions) {
+    const harnessSessionId = session.harnessSessionId;
+    if (
+      session.state !== 'active' ||
+      harnessSessionId === null ||
+      session.contentDeletedAt !== null
+    ) {
+      continue;
+    }
+    const at = session.lastEventAt ?? session.createdAt;
+    if (
+      best === undefined ||
+      at > bestAt ||
+      (at === bestAt && session.lastSeq > best.session.lastSeq) ||
+      (at === bestAt && session.lastSeq === best.session.lastSeq && session.id > best.session.id)
+    ) {
+      best = { session, harnessSessionId };
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
 interface ChannelLookup {
   agentId: string;
-  key: ChannelKeyRow;
-  /** The row the upgrade's own lookup already read (#368 uses its offering). */
+  /** The row the upgrade's own lookup already read: #368 uses its offering
+   *  and #376 the catalog read at hello (`harness`, and the create-time pin
+   *  the console composed). */
   agent: AgentWithShares;
+  key: ChannelKeyRow;
+}
+
+/** #376 — the session the connect gate continues, with the id narrowed. */
+interface ResumeTarget {
+  session: SessionRow;
+  harnessSessionId: string;
+}
+
+/** #376 — one synthesized command per hello whose ack releases the drain. */
+interface ResumeGate {
+  id: string;
+  timer: NodeJS.Timeout;
 }
 
 /**
@@ -294,15 +378,15 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       return;
     }
     const lookup = (async (): Promise<ChannelLookup | undefined> => {
-      const agent = await deps.store.getAgentWithShares(rawId);
-      if (agent === undefined) {
+      const found = await deps.store.getAgentWithShares(rawId);
+      if (found === undefined) {
         return undefined;
       }
       const key = await deps.keyStore.get(rawId);
       if (key === undefined) {
         return undefined;
       }
-      return { agentId: rawId, key, agent };
+      return { agentId: rawId, agent: found, key };
     })();
     void (async () => {
       let outcome: UpgradeLookup<ChannelLookup>;
@@ -350,6 +434,16 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     let pingTimer: NodeJS.Timeout | undefined;
     let queue = Promise.resolve();
 
+    const resumeGateTimeoutMs = deps.resumeGateTimeoutMs ?? RESUME_GATE_TIMEOUT_MS;
+    let resumeGate: ResumeGate | undefined;
+
+    const clearResumeGate = (): void => {
+      if (resumeGate !== undefined) {
+        clearTimeout(resumeGate.timer);
+        resumeGate = undefined;
+      }
+    };
+
     const close = (code: number, reason: string): void => {
       state.closeReason = reason;
       closeWith(ws, code, reason);
@@ -368,8 +462,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       return true;
     };
 
-    const flushAcks = async (): Promise<void> => {
-      const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
+    const flushResume = (sessions: readonly SessionRow[]): void => {
       for (const session of sessions) {
         // The resume ack carries no host id; the host trims its journal from
         // event acks, where the host id is known.
@@ -382,17 +475,163 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
     };
 
-    const flushOutbox = async (): Promise<void> => {
-      // A replaced socket must never release prompts the successor will also
-      // replay; the successor's own gate re-reads the confirmations.
+    // #375 — the ordered outbox drain. The socket registered before this ran
+    // is replay-pending: the registry refuses command sends and records a
+    // nudge instead, so a prompt committed mid-drain cannot overtake the
+    // backlog. The walk is per session — acceptance order is per session —
+    // and keyset-paged over the durable outbox in that session's acceptance
+    // order (`accept_seq`, migration `030`: the accepting event's `seq` or
+    // the session counter's next number, both assigned under the session row
+    // lock inside the accepting transaction, so it is the accepting
+    // transaction's commit order — the `202` is answered after that commit —
+    // not the transaction-start `created_at`).
+    // A row that commits late can therefore never sort behind the cursor —
+    // no higher number can commit before it within the session — which is
+    // the ordering a `created_at` cursor could not give. A full page asks
+    // for the rows after its last acceptance number, so a backlog larger
+    // than one page is fully sent before the socket may turn ready. Ids
+    // already sent are skipped (a row stays undelivered until its
+    // `command_ack`). A nudge restarts the walk from the oldest pending
+    // session, so a row accepted after the last read still goes out before
+    // the socket turns ready. Only when no nudge is pending does the channel
+    // turn ready — that check and `markReady` run without an await between
+    // them, so a send either lands in this drain or starts after it.
+    const drainOutbox = async (): Promise<void> => {
+      // #368 — never release a command before the offering skills of this
+      // socket are confirmed; the skill flow above calls the gate again once
+      // it is. A replaced socket must not drain either.
+      if (!registry.isCurrent(agentId, ws) || !registry.canExecute(agentId)) {
+        return;
+      }
+      const sent = new Set<string>();
+      for (;;) {
+        for (const sessionId of await deps.outboxStore.listPendingSessions(agentId)) {
+          let after: number | undefined;
+          for (;;) {
+            const pending = await deps.outboxStore.listUndelivered(
+              agentId,
+              sessionId,
+              OUTBOX_FLUSH_LIMIT,
+              after,
+            );
+            for (const row of pending) {
+              if (sent.has(row.id)) {
+                continue;
+              }
+              sent.add(row.id);
+              send(ws, { type: 'command', id: row.id, command: row.payload });
+              state.commands += 1;
+            }
+            if (pending.length < OUTBOX_FLUSH_LIMIT) {
+              break;
+            }
+            after = pending.at(-1)?.acceptSeq;
+          }
+        }
+        if (!registry.takeQueued(agentId, ws)) {
+          break;
+        }
+      }
+      registry.markReady(agentId, ws);
+    };
+
+    /** #376 — runs the held drain; a replaced/closed socket never drains. */
+    const startDrain = async (): Promise<void> => {
       if (!registry.isCurrent(agentId, ws)) {
         return;
       }
-      const pending = await deps.outboxStore.listUndelivered(agentId, OUTBOX_FLUSH_LIMIT);
-      for (const row of pending) {
-        send(ws, { type: 'command', id: row.id, command: row.payload });
-        state.commands += 1;
+      try {
+        await drainOutbox();
+      } catch (err) {
+        deps.log.error(
+          { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'session channel: resume flush failed',
+        );
+        close(1011, 'resume_failed');
       }
+    };
+
+    // #374 (fix r10) — delivery without a later hello. A message accepted
+    // while the intent looked stopped leaves its prompt in the outbox, and
+    // the wake can restore `running` on the SAME sandbox (or the reconciler
+    // aborts the stop it claimed), so no hello follows to replay it. The
+    // accept, and the reconciler's aborted stop, ask this channel for the
+    // same ordered walk again. One walk at a time: a request inside a walk
+    // sets the flag the walk re-reads. The walk is idempotent — only
+    // un-ACKed rows are re-offered, in `accept_seq` order, and the host
+    // de-duplicates by command id.
+    let drainRequested = false;
+    let drainRunning = false;
+    const requestDrain = (): void => {
+      if (!registry.isCurrent(agentId, ws)) {
+        return;
+      }
+      drainRequested = true;
+      if (drainRunning) {
+        return;
+      }
+      drainRunning = true;
+      void (async () => {
+        try {
+          while (drainRequested) {
+            drainRequested = false;
+            await drainOutbox();
+          }
+        } catch (err) {
+          deps.log.error(
+            { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session channel: outbox drain failed',
+          );
+          close(1011, 'resume_failed');
+        } finally {
+          drainRunning = false;
+        }
+      })();
+    };
+
+    /** #376 — the connect gate. No eligible session: drain now. Otherwise
+     *  send ONE synthesized command (the catalog's `sessionResume` picks
+     *  `session_load` vs `session_new` + `continuesFrom`) and hold the drain
+     *  for its ack; the timeout fails open. The host decides freshness, so a
+     *  reconnect's load is a no-op there (D4). */
+    const openResumeGate = async (sessions: readonly SessionRow[]): Promise<void> => {
+      const target = selectResumeTarget(sessions);
+      if (target === undefined) {
+        await startDrain();
+        return;
+      }
+      const resume = await deps.sessionResumeSupported(lookup.agent.agent);
+      if (!registry.isCurrent(agentId, ws)) {
+        return;
+      }
+      const command: SessionCommand = resume
+        ? {
+            kind: 'session_load',
+            sessionId: target.session.id,
+            harnessSessionId: target.harnessSessionId,
+          }
+        : {
+            kind: 'session_new',
+            sessionId: target.session.id,
+            continuesFrom: target.harnessSessionId,
+          };
+      const id = randomUUID();
+      resumeGate = {
+        id,
+        timer: setTimeout(() => {
+          if (resumeGate?.id !== id) {
+            return;
+          }
+          resumeGate = undefined;
+          deps.log.warn(
+            { agentId, sessionId: target.session.id },
+            'session channel: resume gate timed out',
+          );
+          void startDrain();
+        }, resumeGateTimeoutMs),
+      };
+      send(ws, { type: 'command', id, command });
+      state.commands += 1;
     };
 
     // #368 — a skill install the console is waiting for, keyed by install id.
@@ -497,8 +736,9 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
     };
 
     /** Deliver every unconfirmed skill for the agent's current generation,
-     *  then release the queued prompts. Any failure holds them for good. */
-    const deliverSkillsThenFlush = async (): Promise<void> => {
+     *  then arm the resume gate, which releases the queued prompts. Any
+     *  failure holds them for good. */
+    const deliverSkillsThenFlush = async (sessions: readonly SessionRow[]): Promise<void> => {
       const agent = lookup.agent.agent;
       const revisions: readonly OfferingSkillRevision[] = agent.offering?.skillRevisions ?? [];
       if (revisions.length > 0) {
@@ -575,24 +815,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           lookup.agent.agent,
         );
       }
-      await flushOutbox();
+      // #376 — the drain stays held for the resume command from here on; the
+      // skill flow never releases a prompt itself.
+      await openResumeGate(sessions);
     };
 
-    const startSkillDelivery = (): void => {
-      void deliverSkillsThenFlush().catch((err: unknown) => {
+    const startSkillDelivery = (sessions: readonly SessionRow[]): void => {
+      void deliverSkillsThenFlush(sessions).catch((err: unknown) => {
         deps.log.error(
           { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
           'skill delivery failed',
         );
         void failStart('skill_install_failed');
       });
-    };
-
-    const flushResume = async (): Promise<void> => {
-      await flushAcks();
-      // Not awaited: `skill_installed` arrives on the frame queue that awaits
-      // this handler; blocking it here would deadlock the confirmation.
-      startSkillDelivery();
     };
 
     const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
@@ -627,13 +862,25 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         clearTimeout(helloTimer);
         helloTimer = undefined;
       }
-      const previous = registry.register(agentId, ws);
+      const previous = registry.register(agentId, ws, requestDrain);
       if (previous !== undefined) {
         closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
       }
       deps.log.info({ agentId }, 'session channel open');
       try {
-        await flushResume();
+        const sessions = await deps.sessionStore.listForAgent(agentId, RESUME_SESSION_LIMIT);
+        flushResume(sessions);
+        // #375 — a replacement during the resume reads owns the next drain;
+        // this socket must not keep draining or turn anything ready.
+        if (!registry.isCurrent(agentId, ws)) {
+          return;
+        }
+        // #368 — the one flow for every agent: confirm the recorded skills
+        // (a no-op when there are none), mark the socket executable, deliver
+        // a ready first task (#369), then arm the resume gate (#376). Not
+        // awaited: `skill_installed` arrives on the frame queue that awaits
+        // this handler, so blocking here would deadlock the confirmation.
+        startSkillDelivery(sessions);
       } catch (err) {
         deps.log.error(
           { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
@@ -703,14 +950,22 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         throw err;
       }
       if (draft.type === 'lifecycle') {
-        const harnessSessionId = draft.payload.harnessSessionId;
+        const { state: lifecycleState, harnessSessionId, continuesFrom } = draft.payload;
         if (
-          (draft.payload.state === 'started' || draft.payload.state === 'resumed') &&
+          (lifecycleState === 'started' || lifecycleState === 'resumed') &&
           typeof harnessSessionId === 'string' &&
           harnessSessionId.length > 0
         ) {
-          await deps.sessionStore.bindHarnessSession(draft.sessionId, harnessSessionId);
-        } else if (draft.payload.state === 'ended') {
+          // #376 — a `started` carrying `continuesFrom` replaced the stored
+          // harness session: the new id wins. The ordinary bind stays
+          // first-wins so a replayed started/resumed event can never clobber a
+          // newer binding.
+          if (lifecycleState === 'started' && continuesFrom !== undefined) {
+            await deps.sessionStore.replaceHarnessSession(draft.sessionId, harnessSessionId);
+          } else {
+            await deps.sessionStore.bindHarnessSession(draft.sessionId, harnessSessionId);
+          }
+        } else if (lifecycleState === 'ended') {
           await deps.sessionStore.end(draft.sessionId);
         }
       }
@@ -849,6 +1104,14 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           if (INSTALL_COMMAND_ID.test(frame.id)) {
             return;
           }
+          // #376 — the resume/new command's ack releases the held drain. The
+          // gate id is synthesized and never belongs to an outbox row, so the
+          // delivery write is skipped for it.
+          if (resumeGate !== undefined && frame.id === resumeGate.id) {
+            clearResumeGate();
+            await startDrain();
+            return;
+          }
           await deps.outboxStore.markDelivered(agentId, frame.id);
           return;
         }
@@ -928,6 +1191,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // A dropped socket cannot confirm anything; the start fails and the
       // successor gate retries the unconfirmed skills.
       settleAllSkills({ ok: false, code: 'closed' });
+      clearResumeGate();
       // #361 — the session tier's lifetime is the connection. Only the socket
       // that was still the registered one may clear it: a replaced socket's
       // close must not clear its successor's tier. Chained onto the frame

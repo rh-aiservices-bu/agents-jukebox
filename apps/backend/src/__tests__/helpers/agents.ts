@@ -16,6 +16,7 @@ import {
   type AgentRuntime,
   AgentRuntimeError,
   type AgentRuntimeErrorCode,
+  projectAgentStatus,
 } from '../../agents/runtime.js';
 import type { AgentStore } from '../../agents/store.js';
 import {
@@ -32,6 +33,7 @@ import {
   type AgentPrincipal,
   AgentSandboxNameTakenError,
   type CreateAgentInput,
+  type LifecycleState,
   resolveAgentAccess,
   SharedVolumeRegistryMissingError,
 } from '../../db/index.js';
@@ -1000,23 +1002,142 @@ export function agentStatusMap(
   );
 }
 
-/** #80 fake `AgentRuntime` for route tests: records every call and
- *  returns fixed/configurable statuses without a gateway. Defaults
- *  project a quiescent 'off' agent everywhere so most route tests never
- *  need to configure it at all. */
+/** #372 — the lifecycle state that projects to a given wire status (the
+ *  running-cap / list fixtures). `generation` defaults to the agent's own, so
+ *  `running` projects `running` (applied >= generation). */
+export function lifecycleStateFor(
+  agent: Pick<Agent, 'id' | 'generation'>,
+  status: AgentStatus,
+): LifecycleState {
+  switch (status) {
+    case 'running':
+      return {
+        agentId: agent.id,
+        desiredState: 'running',
+        observedState: 'running',
+        appliedGeneration: agent.generation,
+        generation: agent.generation,
+        attempts: 0,
+        lastError: null,
+        chatComposed: false,
+        channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
+      };
+    case 'starting':
+      return {
+        agentId: agent.id,
+        desiredState: 'running',
+        observedState: 'off',
+        appliedGeneration: agent.generation,
+        generation: agent.generation,
+        attempts: 0,
+        lastError: null,
+        chatComposed: false,
+        channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
+      };
+    case 'stopping':
+      return {
+        agentId: agent.id,
+        desiredState: 'stopped',
+        observedState: 'running',
+        appliedGeneration: agent.generation,
+        generation: agent.generation,
+        attempts: 0,
+        lastError: null,
+        chatComposed: false,
+        channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
+      };
+    case 'error':
+      return {
+        agentId: agent.id,
+        desiredState: 'running',
+        observedState: 'error',
+        appliedGeneration: agent.generation,
+        generation: agent.generation,
+        attempts: 0,
+        lastError: null,
+        chatComposed: false,
+        channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
+      };
+    case 'off':
+      return {
+        agentId: agent.id,
+        desiredState: 'stopped',
+        observedState: 'off',
+        appliedGeneration: agent.generation,
+        generation: agent.generation,
+        attempts: 0,
+        lastError: null,
+        chatComposed: false,
+        channelState: null,
+        stopReason: null,
+        idleStopAt: null,
+        keepRunningUntil: null,
+      };
+  }
+}
+
+/** #372 — a lifecycle-states map fixture (the `agentStatusMap` counterpart
+ *  for the durable projection): one entry per (agent, projected status). */
+export function agentLifecycleStates(
+  entries: ReadonlyArray<{ agent: Pick<Agent, 'id' | 'generation'>; status?: AgentStatus }>,
+): Map<string, LifecycleState> {
+  return new Map(
+    entries.map(({ agent, status }) => [agent.id, lifecycleStateFor(agent, status ?? 'off')]),
+  );
+}
+
+/** #80/#372 fake `AgentRuntime` for route tests: records every call and
+ *  returns fixed/configurable statuses without a gateway. Defaults project a
+ *  quiescent 'off' agent everywhere so most route tests never need to
+ *  configure it at all. The step ops (`start`/`stop`/`recreate`/`remove`)
+ *  exist so a test can prove a ROUTE never calls them (#372: only the
+ *  reconciler does). */
 export function createFakeAgentRuntime(opts?: {
   statusOf?: AgentStatus;
-  // #94 — a real projection map (keyed by sandbox name) so the running-cap
-  // tests can arrange phases; the pre-#94 callers passed `new Map()` (or
-  // nothing), which stays valid.
+  // #94 — a real projection map (keyed by sandbox name) so the app-proxy /
+  // presence tests can arrange phases.
   statusMap?: Map<string, SandboxSummary>;
+  // #372 — the durable projection fixture (the list/cap/quotas read path).
+  lifecycleStates?: Map<string, LifecycleState>;
   statusOfThrows?: boolean;
-  // #94 — the statusMap sweep itself fails (the fail-closed running-cap
-  // contract: a failed sweep must 500, never an uncapped start).
+  // #94 — the statusMap sweep itself fails (the apps-proxy/presence contract).
   statusMapThrows?: boolean;
+  // #372 — the durable read fails (the list degrades, the cap 500s).
+  lifecycleStatesThrows?: boolean;
+  projectionThrows?: boolean;
   startStatus?: AgentStatus;
   stopStatus?: AgentStatus;
   recreateStatus?: AgentStatus;
+  // #372 — `requestX` returning undefined = the agent row vanished (404).
+  requestStartUndefined?: boolean;
+  requestStopUndefined?: boolean;
+  requestRecreateUndefined?: boolean;
+  // #375 — the message wake: an undefined return (the row vanished), a
+  // projected status, or a thrown AgentRuntimeError.
+  requestWakeUndefined?: boolean;
+  wakeStatus?: AgentStatus;
+  /** #375 — the store's write outcome: false models the burst guard's no-op
+   *  (the intent was already current), so the route must not mark `woke`. */
+  wakeWrote?: boolean;
+  /** #374 (fix r10) — a live reconciler lease on the row (the claimed stop). */
+  wakeStopClaimed?: boolean;
+  wakeThrows?: AgentRuntimeErrorCode;
+  // #372 — the fake's `observe` answer (the reconciler's read).
+  observeStatus?: AgentStatus;
+  observeThrows?: boolean;
+  discardState?: LifecycleState;
   failStart?: AgentRuntimeErrorCode;
   failStop?: AgentRuntimeErrorCode;
   failRecreate?: AgentRuntimeErrorCode;
@@ -1031,46 +1152,104 @@ export function createFakeAgentRuntime(opts?: {
   // shape `mapError` (`runtime.ts`) produces for a real gateway error.
   failCause?: unknown;
   recreateAgent?: Agent;
+  // #374 — the idle reads and the keep-running switch.
+  idleClass?: 'chat' | 'terminal' | 'web';
+  idleClassThrows?: boolean;
+  readIdleHold?: Date;
+  readIdleHoldThrows?: boolean;
+  requestKeepRunningUndefined?: boolean;
+  keepRunningUntilIso?: string | null;
 }): AgentRuntime & {
   calls: Array<{
-    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
+    op:
+      | 'statusOf'
+      | 'statusMap'
+      | 'observe'
+      | 'projectionOf'
+      | 'lifecycleStates'
+      | 'errorCodeOf'
+      | 'requestStart'
+      | 'requestWake'
+      | 'requestStop'
+      | 'requestRecreate'
+      | 'discardLifecycleState'
+      | 'restoreLifecycleState'
+      | 'start'
+      | 'stop'
+      | 'recreate'
+      | 'remove'
+      | 'applyNetworkPolicy'
+      | 'idleClass'
+      | 'readIdleHold'
+      | 'lifecycleStateOf'
+      | 'requestKeepRunning';
     agentId?: string;
     // #86 — the composed rules the PUT live apply pushed (so a test can
     // pin them, not only the call's occurrence).
     rules?: readonly NetworkPolicyRule[];
+    // #372 — the state a DELETE's failure path restored.
+    state?: LifecycleState;
+    // #374 — the keep-running write's effective minutes.
+    minutes?: number;
   }>;
   // #94 — late statusMap injection for the usage/count tests.
   setStatusMap(next: Map<string, SandboxSummary>): void;
+  // #372 — late lifecycle-state injection for the list/cap tests.
+  setLifecycleStates(next: Map<string, LifecycleState>): void;
 } {
   const calls: Array<{
-    op: 'statusOf' | 'statusMap' | 'start' | 'stop' | 'recreate' | 'remove' | 'applyNetworkPolicy';
+    op:
+      | 'statusOf'
+      | 'statusMap'
+      | 'observe'
+      | 'projectionOf'
+      | 'lifecycleStates'
+      | 'errorCodeOf'
+      | 'requestStart'
+      | 'requestWake'
+      | 'requestStop'
+      | 'requestRecreate'
+      | 'discardLifecycleState'
+      | 'restoreLifecycleState'
+      | 'start'
+      | 'stop'
+      | 'recreate'
+      | 'remove'
+      | 'applyNetworkPolicy'
+      | 'idleClass'
+      | 'readIdleHold'
+      | 'lifecycleStateOf'
+      | 'requestKeepRunning';
     agentId?: string;
     rules?: readonly NetworkPolicyRule[];
+    state?: LifecycleState;
+    minutes?: number;
   }> = [];
   // #94 — the CURRENT projection map, held locally so late injection works
-  // even when the fake was built without opts (the usage tests call
-  // `setStatusMap` after construction).
+  // even when the fake was built without opts.
   let currentStatusMap: Map<string, SandboxSummary> | undefined = opts?.statusMap;
+  // #372 — the CURRENT durable-projection map (late injection, as above).
+  let currentLifecycleStates: Map<string, LifecycleState> | undefined = opts?.lifecycleStates;
+  // The synthetic state an unconfigured agent projects: the same five words
+  // the old `statusOf` default produced.
+  const syntheticState = (agentId: string): LifecycleState =>
+    lifecycleStateFor({ id: agentId, generation: 1 }, opts?.statusOf ?? 'off');
+  const stateFor = (agentId: string): LifecycleState =>
+    currentLifecycleStates?.get(agentId) ?? syntheticState(agentId);
   const runtime: AgentRuntime & {
-    calls: Array<{
-      op:
-        | 'statusOf'
-        | 'statusMap'
-        | 'start'
-        | 'stop'
-        | 'recreate'
-        | 'remove'
-        | 'applyNetworkPolicy';
-      agentId?: string;
-      rules?: readonly NetworkPolicyRule[];
-    }>;
+    calls: typeof calls;
     setStatusMap(next: Map<string, SandboxSummary>): void;
+    setLifecycleStates(next: Map<string, LifecycleState>): void;
   } = {
     calls,
     // #94 — late statusMap injection for the usage/count tests (the map the
     // fake returns can be swapped after construction).
     setStatusMap(next: Map<string, SandboxSummary>): void {
       currentStatusMap = next;
+    },
+    // #372 — late lifecycle-state injection (the list/cap tests).
+    setLifecycleStates(next: Map<string, LifecycleState>): void {
+      currentLifecycleStates = next;
     },
     async statusOf(agent) {
       calls.push({ op: 'statusOf', agentId: agent.id });
@@ -1085,6 +1264,85 @@ export function createFakeAgentRuntime(opts?: {
         throw new Error('fake statusMap failure');
       }
       return currentStatusMap ?? new Map();
+    },
+    async observe(agent) {
+      calls.push({ op: 'observe', agentId: agent.id });
+      if (opts?.observeThrows) {
+        throw new Error('fake observe failure');
+      }
+      return opts?.observeStatus ?? opts?.statusOf ?? 'off';
+    },
+    async projectionOf(agentId) {
+      calls.push({ op: 'projectionOf', agentId });
+      if (opts?.projectionThrows) {
+        throw new Error('fake projectionOf failure');
+      }
+      return projectAgentStatus(stateFor(agentId));
+    },
+    async errorCodeOf(agentId) {
+      calls.push({ op: 'errorCodeOf', agentId });
+      return stateFor(agentId).lastError;
+    },
+    async lifecycleStates(agentIds) {
+      calls.push({ op: 'lifecycleStates' });
+      if (opts?.lifecycleStatesThrows) {
+        throw new Error('fake lifecycleStates failure');
+      }
+      const out = new Map<string, LifecycleState>();
+      for (const agentId of agentIds) {
+        out.set(agentId, stateFor(agentId));
+      }
+      return out;
+    },
+    async requestStart(agent) {
+      calls.push({ op: 'requestStart', agentId: agent.id });
+      if (opts?.failStart !== undefined) {
+        // The intent write is the only start the routes perform (#372); a
+        // failed write is the same AgentRuntimeError the step would raise.
+        throw new AgentRuntimeError(opts.failStart, opts.failCause);
+      }
+      if (opts?.requestStartUndefined) {
+        return undefined;
+      }
+      return opts?.startStatus ?? 'starting';
+    },
+    async requestWake(agent) {
+      calls.push({ op: 'requestWake', agentId: agent.id });
+      if (opts?.wakeThrows !== undefined) {
+        throw new AgentRuntimeError(opts.wakeThrows, opts.failCause);
+      }
+      if (opts?.requestWakeUndefined) {
+        return undefined;
+      }
+      return {
+        status: opts?.wakeStatus ?? 'starting',
+        wrote: opts?.wakeWrote ?? true,
+        stopClaimed: opts?.wakeStopClaimed ?? false,
+      };
+    },
+    async requestStop(agent) {
+      calls.push({ op: 'requestStop', agentId: agent.id });
+      if (opts?.requestStopUndefined) {
+        return undefined;
+      }
+      return opts?.stopStatus ?? 'stopping';
+    },
+    async requestRecreate(agent) {
+      calls.push({ op: 'requestRecreate', agentId: agent.id });
+      if (opts?.requestRecreateUndefined) {
+        return undefined;
+      }
+      return {
+        agent: opts?.recreateAgent ?? { ...agent, generation: agent.generation + 1 },
+        status: opts?.recreateStatus ?? 'starting',
+      };
+    },
+    async discardLifecycleState(agentId) {
+      calls.push({ op: 'discardLifecycleState', agentId });
+      return opts?.discardState ?? lifecycleStateFor({ id: agentId, generation: 1 }, 'running');
+    },
+    async restoreLifecycleState(state) {
+      calls.push({ op: 'restoreLifecycleState', agentId: state.agentId, state });
     },
     async start(agent) {
       calls.push({ op: 'start', agentId: agent.id });
@@ -1123,6 +1381,43 @@ export function createFakeAgentRuntime(opts?: {
       if (opts?.failApplyNetworkPolicy !== undefined) {
         throw new AgentRuntimeError(opts.failApplyNetworkPolicy, opts.failCause);
       }
+    },
+    // #373 — the reconciler's supervision methods. Routes never call them;
+    // the fake only has to satisfy the type contract.
+    async ensureSessionHost() {
+      return true;
+    },
+    // #374 — the idle class / hold reads and the keep-running switch.
+    async idleClass() {
+      calls.push({ op: 'idleClass' });
+      if (opts?.idleClassThrows === true) {
+        throw new Error('fake idleClass failure');
+      }
+      return opts?.idleClass ?? 'chat';
+    },
+    async readIdleHold(agentId) {
+      calls.push({ op: 'readIdleHold', agentId });
+      if (opts?.readIdleHoldThrows === true) {
+        throw new Error('fake readIdleHold failure');
+      }
+      return opts?.readIdleHold;
+    },
+    async lifecycleStateOf(agentId) {
+      calls.push({ op: 'lifecycleStateOf', agentId });
+      if (opts?.projectionThrows === true) {
+        throw new Error('fake lifecycleStateOf failure');
+      }
+      return stateFor(agentId);
+    },
+    async requestKeepRunning(agent, minutes) {
+      calls.push({ op: 'requestKeepRunning', agentId: agent.id, minutes });
+      if (opts?.requestKeepRunningUndefined === true) {
+        return undefined;
+      }
+      if (minutes === 0) {
+        return null;
+      }
+      return opts?.keepRunningUntilIso ?? '2026-01-01T01:00:00.000Z';
     },
   };
   return runtime;

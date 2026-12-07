@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { KubeClientRequest, KubeResponse, KubeTransport } from '../kube/request.js';
 import {
   createKubernetesRequest,
@@ -397,6 +397,38 @@ describe('createKubernetesRequest', () => {
     expect(harness.clients[0]?.destroyedWith?.message).toBe(
       'agent volume PATCH /api/v1/x timed out',
     );
+  });
+
+  it('enforces a wall-clock deadline on a response that keeps trickling', async () => {
+    vi.useFakeTimers();
+    try {
+      const files = makeReadFile(SA_FILES);
+      const harness = makeHarness();
+      const client = createKubernetesRequest({
+        timeoutMessage: ({ method, pathname }) => `agent volume ${method} ${pathname} timed out`,
+        transport: harness.transport,
+        readFile: files.readFile,
+      });
+
+      const pending = client({ method: 'GET', url: URL });
+      const rejection = expect(pending).rejects.toThrow('agent volume GET /api/v1/x timed out');
+      harness.respond(0);
+      harness.responses[0]?.emitData(Buffer.from('{"slow":'));
+      // The socket-inactivity callback is never fired — the fake transport
+      // does not schedule it — so only the wall-clock timer can settle this
+      // below-cap trickle. Without it the promise would hang indefinitely.
+      await vi.advanceTimersByTimeAsync(KUBERNETES_TIMEOUT_MS);
+      await rejection;
+      harness.responses[0]?.emitEnd(); // a late end must not resolve the settled promise
+      expect(harness.clients[0]?.destroyedWith?.message).toBe(
+        'agent volume GET /api/v1/x timed out',
+      );
+      expect(harness.responses[0]?.destroyedWith?.message).toBe(
+        'agent volume GET /api/v1/x timed out',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects on a request-level error before any response', async () => {

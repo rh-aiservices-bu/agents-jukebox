@@ -440,7 +440,7 @@ describe('delegated bearer authentication (#364)', () => {
         url: `/api/agents/${agentA.id}/start`,
         headers: bearer(token),
       });
-      expect(res.statusCode).toBe(202);
+      expect(res.statusCode).toBe(200);
       const audit = (lines() as Array<Record<string, unknown>>).filter((l) => l.msg === 'audit');
       expect(audit).toHaveLength(1);
       expect(audit[0]).toMatchObject({
@@ -460,10 +460,10 @@ describe('delegated bearer authentication (#364)', () => {
     const auth = await bearerAuth();
     const runtime = createFakeAgentRuntime();
     let starts = 0;
-    const realStart = runtime.start.bind(runtime);
-    runtime.start = async (agent) => {
+    const realStart = runtime.requestStart.bind(runtime);
+    runtime.requestStart = async (agent, actor) => {
       starts += 1;
-      return realStart(agent);
+      return realStart(agent, actor);
     };
     const { app, agentA } = await bearerAgentsApp(auth, undefined, runtime);
     try {
@@ -487,7 +487,7 @@ describe('delegated bearer authentication (#364)', () => {
         headers: bearer(token),
         payload: { reason: 'delegated start' },
       });
-      expect(ok.statusCode).toBe(202);
+      expect(ok.statusCode).toBe(200);
       expect(starts).toBe(1);
     } finally {
       await app.close();

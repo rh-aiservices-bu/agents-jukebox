@@ -80,6 +80,13 @@ RUN set -e; \
       exit 1; \
     fi
 
+# #374 — the agent-side idle hold command: `aj-hold [<n><s|m|h|d>]` writes
+# $HOME/.jukebox/idle-hold (one epoch-seconds expiry, 24 h cap); `release`
+# removes it. It is not a harness CLI and is deliberately absent from
+# HARNESS_BINARIES and the MaaS profile.
+COPY images/ocbox/aj-hold /usr/local/bin/aj-hold
+RUN chmod 0755 /usr/local/bin/aj-hold
+
 # Contract entry 3: the four state dirs at 0777 and the exact manifest
 # lines. The paths equal HARNESS_STATE_DIRS.ocbox in packages/shared; the
 # drift test pins the contract table against it.

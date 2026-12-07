@@ -3,6 +3,27 @@
 // and a replaced socket's `close` must not evict its successor — every
 // removal is identity-checked. #355 reads `has`/`send` to deliver a command
 // immediately when the channel is live; `send` is the only writer and never
+// returns a frame body. #373 adds `connectedSince`: supervision observes a
+// live channel as proof that no exec is needed.
+//
+// #375 — the hello replay handoff: a registered socket is OPEN before its
+// resume acks + outbox drain finish, so a direct command sent in that window
+// would overtake the queued backlog (A queued while stopped, B sent while
+// A replays → the host runs B before A). Until `markReady`, `send` refuses a
+// command frame and records the nudge (`takeQueued`), so the channel's drain
+// runs one more ordered pass. Non-command frames (a `revoked`) carry no
+// backlog order and are delivered immediately.
+//
+// #374 (fix r10) — the hello replay is not the only way a queued command
+// becomes deliverable. A message accepted while the intent looked stopped
+// leaves its prompt in the outbox, and the wake can restore `running`
+// WITHOUT restarting the host (or the reconciler aborts the claimed stop), so
+// no hello follows to replay it. `requestDrain` runs the same ordered walk on
+// the current channel: a replay-pending socket records the nudge the running
+// drain re-reads, a ready socket runs another pass, and a closing/absent
+// socket is never woken.
+
+//
 // returns a frame body.
 //
 // #368 — a live channel is not executable until its offering skills are
@@ -15,12 +36,17 @@ import type { SessionFrame } from '@agents-jukebox/shared';
 import type { WebSocket } from 'ws';
 
 export interface ChannelRegistry {
-  /** Returns the connection this one replaced, if any. */
-  register(agentId: string, socket: WebSocket): WebSocket | undefined;
+  /** Returns the connection this one replaced, if any. The registered socket
+   *  starts replay-pending: `send` refuses commands until `markReady`.
+   *  `onDrainRequest` is the channel's own ordered outbox walk (#374 fix
+   *  r10); `requestDrain` invokes it once the socket is ready. */
+  register(agentId: string, socket: WebSocket, onDrainRequest?: () => void): WebSocket | undefined;
   /** True only when `socket` is still the registered connection. */
   remove(agentId: string, socket: WebSocket): boolean;
   /** True when `socket` is the connection the registry currently owns. */
   isCurrent(agentId: string, socket: WebSocket): boolean;
+  /** True when an OPEN socket is registered (replay-pending included: this is
+   *  the presence/supervision question, not the dispatch one). */
   has(agentId: string): boolean;
   /** #368 — true when the registered channel may execute session commands:
    *  skill delivery is confirmed for this socket. */
@@ -28,52 +54,139 @@ export interface ChannelRegistry {
   /** #368 — marks the CURRENT socket executable (called only after every
    *  offering skill is confirmed). A replaced or closed socket is ignored. */
   setExecuteAllowed(agentId: string, socket: WebSocket): void;
-  /** Serializes and sends one frame; false when no live channel accepted it. */
+  /** #373 — epoch ms when the current channel registered (hello accepted);
+   *  undefined when there is no OPEN channel. A replacement restarts it. */
+  connectedSince(agentId: string): number | undefined;
+  /** Serializes and sends one frame; false when no live channel accepted it.
+   *  #375 — a command frame is refused while the hello replay is pending
+   *  (the call records the nudge instead of dropping the row). */
   send(agentId: string, frame: SessionFrame): boolean;
+  /** #375 — the hello replay (resume acks + outbox drain) finished: from
+   *  here a direct send is ordered after it. Identity-checked; false when
+   *  the socket was replaced or closed. */
+  markReady(agentId: string, socket: WebSocket): boolean;
+  /** #375 — clear and report the "a command committed while replaying"
+   *  nudge. Identity-checked: a replaced socket cannot consume its
+   *  successor's flag. */
+  takeQueued(agentId: string, socket: WebSocket): boolean;
+  /** #374 (fix r10) — run the channel's ordered outbox walk once more (the
+   *  same walk the hello/gate-arming path runs), for a command committed
+   *  after the replay finished. A replay-pending socket records the nudge
+   *  the running drain re-reads instead. False when no OPEN channel is
+   *  registered — a closing socket is never woken. */
+  requestDrain(agentId: string): boolean;
 }
 
+interface ChannelEntry {
+  socket: WebSocket;
+  since: number;
+  /** #375 — false until the channel's hello replay finished. */
+  ready: boolean;
+  /** #375 — a command frame was refused during replay; drain again. */
+  queued: boolean;
+  /** #374 (fix r10) — the channel's ordered outbox walk. */
+  onDrainRequest: (() => void) | undefined;
+  /** #368 — offering skills are confirmed for this socket. */
+  executable: boolean;
+}
+
+const isOpen = (entry: ChannelEntry | undefined): entry is ChannelEntry =>
+  entry !== undefined && entry.socket.readyState === 1; // WebSocket.OPEN
+
 export function createChannelRegistry(): ChannelRegistry {
-  const channels = new Map<string, WebSocket>();
-  const executable = new Map<string, WebSocket>();
+  const channels = new Map<string, ChannelEntry>();
   return {
-    register(agentId, socket) {
+    register(agentId, socket, onDrainRequest) {
       const previous = channels.get(agentId);
-      channels.set(agentId, socket);
-      if (previous !== socket) {
-        // A new channel starts gated: its skills are not confirmed yet.
-        executable.delete(agentId);
-      }
-      return previous === socket ? undefined : previous;
+      channels.set(agentId, {
+        socket,
+        since: Date.now(),
+        ready: false,
+        queued: false,
+        onDrainRequest,
+        // #368 — a new channel starts gated: its skills are not confirmed.
+        executable: false,
+      });
+      return previous?.socket === socket ? undefined : previous?.socket;
     },
     remove(agentId, socket) {
-      if (channels.get(agentId) !== socket) {
+      if (channels.get(agentId)?.socket !== socket) {
         return false;
       }
       channels.delete(agentId);
-      executable.delete(agentId);
       return true;
     },
     canExecute(agentId) {
-      const socket = channels.get(agentId);
-      return socket !== undefined && executable.get(agentId) === socket && socket.readyState === 1;
+      const entry = channels.get(agentId);
+      return isOpen(entry) && entry.executable;
     },
     setExecuteAllowed(agentId, socket) {
-      if (channels.get(agentId) === socket && socket.readyState === 1) {
-        executable.set(agentId, socket);
+      const entry = channels.get(agentId);
+      if (isOpen(entry) && entry.socket === socket) {
+        entry.executable = true;
       }
     },
     isCurrent(agentId, socket) {
-      return channels.get(agentId) === socket;
+      return channels.get(agentId)?.socket === socket;
     },
     has(agentId) {
-      return channels.get(agentId)?.readyState === 1; // WebSocket.OPEN
+      return isOpen(channels.get(agentId));
+    },
+    connectedSince(agentId) {
+      const entry = channels.get(agentId);
+      return isOpen(entry) ? entry.since : undefined;
     },
     send(agentId, frame) {
-      const socket = channels.get(agentId);
-      if (socket === undefined || socket.readyState !== 1) {
+      const entry = channels.get(agentId);
+      if (!isOpen(entry)) {
         return false;
       }
-      socket.send(JSON.stringify(frame));
+      // #375 — commands keep their outbox order: never write one ahead of a
+      // replay that has not finished. The drain sees the nudge and retries.
+      if (!entry.ready && frame.type === 'command') {
+        entry.queued = true;
+        return false;
+      }
+      entry.socket.send(JSON.stringify(frame));
+      return true;
+    },
+    markReady(agentId, socket) {
+      const entry = channels.get(agentId);
+      if (!isOpen(entry) || entry.socket !== socket) {
+        return false;
+      }
+      entry.ready = true;
+      return true;
+    },
+    takeQueued(agentId, socket) {
+      const entry = channels.get(agentId);
+      if (entry === undefined || entry.socket !== socket) {
+        return false;
+      }
+      const queued = entry.queued;
+      entry.queued = false;
+      return queued;
+    },
+    requestDrain(agentId) {
+      const entry = channels.get(agentId);
+      if (!isOpen(entry)) {
+        // A closing socket is never woken: the row stays undelivered for the
+        // replacement host's hello (the #375 replay), which is exactly the
+        // "stop was claimed and the old host is retiring" path.
+        return false;
+      }
+      if (!entry.ready) {
+        // The hello replay (or the resume gate holding it) is in flight: the
+        // drain re-reads this nudge at its last turn, so nothing can be
+        // overtaken by a second pass.
+        entry.queued = true;
+        return true;
+      }
+      const onDrainRequest = entry.onDrainRequest;
+      if (onDrainRequest === undefined) {
+        return false;
+      }
+      onDrainRequest();
       return true;
     },
   };

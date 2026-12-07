@@ -88,7 +88,19 @@ function createFakeRegistry(): { registry: ChannelRegistry; live: Set<string> } 
         return live.has(agentId);
       },
       setExecuteAllowed() {},
+      connectedSince() {
+        return undefined;
+      },
       send() {
+        return false;
+      },
+      markReady() {
+        return false;
+      },
+      takeQueued() {
+        return false;
+      },
+      requestDrain() {
         return false;
       },
     },
@@ -154,6 +166,7 @@ async function createStreamFixture(opts?: {
       api: memory.api,
       permissions: permissionsStub(),
       permissionTimeoutS: 300,
+      sessionResumeSupported: async () => false,
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       frameRate: 100,

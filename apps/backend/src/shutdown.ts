@@ -14,6 +14,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import type { PresenceCollector } from './agents/presence/collector.js';
+import type { Reconciler } from './reconciler/index.js';
 import type { PermissionSweeper, RetentionSweeper } from './sessions/index.js';
 
 // --- loadShutdownConfig (SHUTDOWN_GRACE_MS) --------------------------------
@@ -48,6 +49,13 @@ export function loadShutdownConfig(env: Record<string, string | undefined>): Shu
 
 export function createShutdownHandler(deps: {
   app: Pick<FastifyInstance, 'close' | 'log'>;
+  // #372 — the reconciler stops FIRST: its timer is cleared, so no new tick
+  // starts during the drain. A tick already in flight still runs — it can
+  // claim one more batch before it observes the stop, and its current step
+  // is not canceled; that step's lease heartbeat stops when the process
+  // does, so a step cut at pool close leaves its lease to expire for the
+  // next pod/boot (idempotent by design, ADR-018).
+  reconciler: Pick<Reconciler, 'stop'>;
   presenceCollector: Pick<PresenceCollector, 'stop'>;
   // #356 — the permission timeout sweep stops before `app.close()`, like the
   // presence collector. A cut in-flight tick's rows stay due; the decision
@@ -75,10 +83,14 @@ export function createShutdownHandler(deps: {
     }
     shuttingDown = true;
     deps.app.log.info({ signal, graceMs: deps.graceMs }, 'shutdown: signal received; draining');
-    // Stop scheduling sweeps first: no new presence tick can start while
-    // the drain waits. (An in-flight tick's DB writes may still be cut at
-    // pool close — accepted residual: rows are idempotent upserts and the
-    // next pod re-derives state from the taps.)
+    // Stop scheduling work first: the reconciler's timer is cleared, so no
+    // new tick starts, and the sweeps take no new batch. A tick already in
+    // flight still runs — one awaiting the upgrade seed can still claim a
+    // batch, and its workers can start further claimed rows; the current
+    // step is not canceled and its heartbeat stops when the process does,
+    // leaving the lease to expire for the next pod/boot (idempotent by
+    // design, ADR-018).
+    deps.reconciler.stop();
     deps.presenceCollector.stop();
     deps.permissionSweeper.stop();
     deps.retentionSweeper.stop();

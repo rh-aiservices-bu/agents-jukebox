@@ -53,6 +53,11 @@ published SHA-256 verified in the build. It is deliberately absent from
 `HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
 the only allow-list.
 
+ocbox also installs `aj-hold` (`/usr/local/bin/aj-hold`, #374): the
+agent-side idle hold command, which writes `$HOME/.jukebox/idle-hold` (one
+epoch-seconds expiry, 24 h cap) and removes it on `aj-hold release`. It is not
+a harness CLI and is likewise absent from `HARNESS_BINARIES`.
+
 Every Containerfile requires `BASE_IMAGE` and `HARNESS_VERSION` and fails
 the build when the installed CLI's `--version` does not contain
 `HARNESS_VERSION`; no default hides a wrong base or a drifting version.

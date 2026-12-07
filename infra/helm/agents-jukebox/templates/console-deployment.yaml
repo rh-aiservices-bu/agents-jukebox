@@ -211,6 +211,13 @@ spec:
             - name: SESSION_PERMISSION_TIMEOUT_S
               value: {{ $sessions.permissionTimeoutSeconds | int | quote }}
             {{- end }}
+            # #375 — nil-safe; the backend's compiled default (300) applies
+            # when the key is absent. `| int` keeps the fail-loud
+            # positiveIntEnv contract.
+            {{- if not (kindIs "invalid" $sessions.wakeTimeoutSeconds) }}
+            - name: SESSION_WAKE_TIMEOUT_S
+              value: {{ $sessions.wakeTimeoutSeconds | int | quote }}
+            {{- end }}
             # #362 — nil-safe; 0 is VALID (keep everything), so `| int` keeps
             # integer coercion without the positive-only contract.
             {{- if not (kindIs "invalid" $sessions.retentionDays) }}

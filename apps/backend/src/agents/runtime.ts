@@ -22,16 +22,23 @@ import type {
 } from '@agents-jukebox/shared';
 import {
   agentExposure,
+  agentSandboxName,
   channelUrlFor,
   isChatCatalogDeclared,
   isReservedAgentEnvName,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
+  SESSION_CHANNEL_UNAVAILABLE_CODE,
   SESSION_ENV_NAMES,
 } from '@agents-jukebox/shared';
 import type { AppExposure } from '../apps/exposure.js';
 import { type HarnessRuntimeConfig, SESSION_PERMISSION_TIMEOUT_S_DEFAULT } from '../config.js';
 import { AgentNotFoundError } from '../db/index.js';
+import type {
+  AgentRuntimeStore,
+  LifecycleActor,
+  LifecycleState,
+} from '../db/stores/agent-runtime-store.js';
 import {
   AGENT_HOME_MOUNT_PATH,
   composeAgentDriverConfig,
@@ -65,7 +72,6 @@ import {
   parsePolicyOverrideYaml,
 } from '../policy/override.js';
 import { type ChannelKeyStore, ensureChannelCredential } from '../sessions/index.js';
-import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import type { AgentStore } from './store.js';
 import { AGENT_LABEL_KEY } from './volumes.js';
 
@@ -115,7 +121,9 @@ export function loadAgentRuntimeConfig(
 
 // --- D3: status projection --------------------------------------------------
 
-export function projectAgentStatus(
+/** The observed sandbox phase bucket (#372, ADR-018): the same five words as
+ *  `AgentStatus`, straight from one sandbox read. No intent, no generation. */
+export function observedStateOf(
   sandbox: Pick<SandboxSummary, 'phase' | 'labels'> | null,
   agentId: string,
 ): AgentStatus {
@@ -147,18 +155,64 @@ export function projectAgentStatus(
   }
 }
 
-/** #94 — the max-running cap's count: one projection per agent, `running` and
- *  `starting` occupy a slot (`off`/`stopping`/`error` do not — the status
- *  model, api.md § Status projection). Pure so the start route and the
- *  `GET /api/quotas` usage share one definition. */
+// #372 — the projection and its attempt bound live in a pure module so a DB
+// store can project rows it read under a row lock without importing this
+// gateway-facing file; re-exported here for the existing importers.
+import { projectAgentStatus, RECONCILE_MAX_ATTEMPTS } from './lifecycle-projection.js';
+
+export {
+  type AgentStatusProjectionInput,
+  projectAgentStatus,
+  RECONCILE_MAX_ATTEMPTS,
+} from './lifecycle-projection.js';
+
+/** A synthetic `stopped`/`off` state for an agent with no `agent_runtime`
+ *  row (a fresh create, or a row this process has not read): projects
+ *  `off`, so it occupies no running slot and answers `off` on every read. */
+export const DEFAULT_LIFECYCLE_STATE: LifecycleState = {
+  agentId: '',
+  desiredState: 'stopped',
+  observedState: 'off',
+  appliedGeneration: null,
+  generation: 0,
+  attempts: 0,
+  lastError: null,
+  chatComposed: false,
+  channelState: null,
+  stopReason: null,
+  idleStopAt: null,
+  keepRunningUntil: null,
+};
+
+/** #94/#372 — does this row occupy a running slot? A slot is occupied while
+ *  the projected status is `running`/`starting` (a pending create included)
+ *  OR the observed sandbox state is `running`/`starting`. The second arm is
+ *  what keeps a display `error` from releasing a physical slot: the #373
+ *  session-channel bound and the attempt bound both project `error` while
+ *  the sandbox keeps running, and `error` is a UI word, never a capacity
+ *  fact. A row that is neither projected nor observed running/starting (a
+ *  genuinely stopped or errored sandbox) occupies nothing. Pure so the
+ *  start/recreate routes and the `GET /api/quotas` usage share one
+ *  definition (api.md § Status projection). */
+export function occupiesRunningSlot(state: LifecycleState): boolean {
+  const status = projectAgentStatus(state);
+  if (status === 'running' || status === 'starting') {
+    return true;
+  }
+  return state.observedState === 'running' || state.observedState === 'starting';
+}
+
+/** #94 — the max-running cap's count: one durable projection per agent,
+ *  `running` and `starting` occupy a slot, plus any observed-running/starting
+ *  sandbox the display projection calls `error` or `stopping`
+ *  (`occupiesRunningSlot`; api.md § Status projection). */
 export function countActiveAgents(
   agents: readonly Agent[],
-  statusMap: Map<string, SandboxSummary>,
+  states: ReadonlyMap<string, LifecycleState>,
 ): number {
   let active = 0;
   for (const agent of agents) {
-    const status = projectAgentStatus(statusMap.get(agent.sandboxName) ?? null, agent.id);
-    if (status === 'running' || status === 'starting') {
+    if (occupiesRunningSlot(states.get(agent.id) ?? DEFAULT_LIFECYCLE_STATE)) {
       active += 1;
     }
   }
@@ -446,7 +500,8 @@ export type AgentRuntimeErrorCode =
   | 'credential_rule_l4_only' // #212 — create legs only: start (absent) / recreate
   | 'credential_env_var_conflict' // #334 — create legs only: start (absent) / recreate
   | 'skill_install_failed' // #368 — a declared offering skill could not be delivered
-  | 'skill_install_unsupported'; // #368 — the host/adapter has no skill directory
+  | 'skill_install_unsupported' // #368 — the host/adapter has no skill directory
+  | 'session_channel_unavailable'; // #373 — the supervision bound: the session service never connected
 
 const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> = {
   agent_busy: 409,
@@ -459,6 +514,7 @@ const HTTP_STATUS_BY_CODE: Record<AgentRuntimeErrorCode, 409 | 500 | 502 | 504> 
   credential_env_var_conflict: 502,
   skill_install_failed: 502,
   skill_install_unsupported: 502,
+  session_channel_unavailable: 502,
 };
 
 // Fixed, never the gateway/Kubernetes message (CWE-209, as in #79) — the
@@ -480,7 +536,14 @@ const MESSAGE_BY_CODE: Record<AgentRuntimeErrorCode, string> = {
     "a skill declared by this agent's offering could not be installed; the agent did not start and no prompt was delivered",
   skill_install_unsupported:
     "this agent's harness cannot accept offering skills; the agent did not start and no prompt was delivered",
+  session_channel_unavailable:
+    'the agent started but its session service did not connect; try Recreate',
 };
+
+/** #373 — the named `last_error` at the supervision bound. The fixed message
+ *  above is the copy the frontend mirrors; the code word also rides the
+ *  agent read wire as `AgentSummary.errorCode`. */
+export const SESSION_CHANNEL_UNAVAILABLE: AgentRuntimeErrorCode = SESSION_CHANNEL_UNAVAILABLE_CODE;
 
 export class AgentRuntimeError extends Error {
   readonly code: AgentRuntimeErrorCode;
@@ -576,24 +639,96 @@ export type AgentRuntimeGateway = Pick<
   | 'execStream'
 >;
 
+/** #375 — one wake call's outcome. `wrote` is false for the burst guard's
+ *  no-op (the intent was already current and the budget intact), so the
+ *  session route cannot claim a transition it did not commit. #374 (fix r10)
+ *  — `stopClaimed` reports a live reconciler lease on the runtime row: the
+ *  old host may be retiring with the claimed stop, so the accept must not
+ *  drain into it. */
+export interface WakeIntent {
+  status: AgentStatus;
+  wrote: boolean;
+  stopClaimed: boolean;
+}
+
 export interface AgentRuntime {
-  statusOf(agent: Agent): Promise<AgentStatus>;
-  statusMap(): Promise<Map<string, SandboxSummary>>;
+  // reads (existing meanings)
+  statusOf(agent: Agent): Promise<AgentStatus>; // live observed phase
+  statusMap(): Promise<Map<string, SandboxSummary>>; // cached sweep (apps proxy/presence)
+  // #372 — one live getSandbox → the observed phase bucket (the loop's read).
+  observe(agent: Agent): Promise<AgentStatus>;
+  // #372 — the durable projection for one agent; undefined = no agent row.
+  projectionOf(agentId: string): Promise<AgentStatus | undefined>;
+  // #372 — the durable projection inputs for the list/cap/quotas read path.
+  lifecycleStates(agentIds: readonly string[]): Promise<Map<string, LifecycleState>>;
+  // #373 — the reconciler's supervision input. The sandbox's composition is
+  // the durable `agent_runtime.chat_composed` the create/recreate step
+  // brackets its gateway call with (`markCompositionUnknown` before,
+  // `setComposition` after the accept, atomically with the runtime status),
+  // never re-derived from the live catalog row. A replacement whose record
+  // did not commit stays fail-closed (not chat): no exec.
+  // `channel_state` beside it is the resettable phase; an intent resets the
+  // phase only, so a Start on an existing chat sandbox stays supervised.
+  // #374 — the idle class: one catalog read, cached per sweep by the caller.
+  idleClass(harness: Harness): Promise<AgentIdleClass>;
+  // #374 — ONE bounded read of the agent-side hold; undefined = no hold.
+  readIdleHold(agentId: string): Promise<Date | undefined>;
+  // #374 — the whole durable state for the detail/list projection extras.
+  lifecycleStateOf(agentId: string): Promise<LifecycleState | undefined>;
+  // #374 — the owner keep-running switch's store write (the route calls
+  // this; the runtime never calls the gateway for it). undefined = no agent
+  // row.
+  requestKeepRunning(agent: Agent, minutes: number): Promise<string | null | undefined>;
+  // #373 — ONE bounded ensure-running exec in a running sandbox (see the
+  // implementation comment). true = exit 0, false = the sandbox is gone,
+  // throws AgentRuntimeError on any other failure.
+  ensureSessionHost(agent: Agent): Promise<boolean>;
+  // #373 — the durable failure code for the read wire: the stored
+  // `last_error` (a fixed code word, never gateway text) or null. One row
+  // read; the detail route projects status and code from the same table.
+  errorCodeOf(agentId: string): Promise<string | null>;
+  // #372 — intents: written by the routes, signalled to the reconciler. The
+  // routes never call the gateway; 0 ms is the only wait (ADR-018 D5).
+  requestStart(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  // #375 — the message wake: idempotent running intent (see
+  // AgentRuntimeStore.ensureRunning). Returns the durable projection and
+  // whether THIS call wrote the intent (the audit marker); undefined = the
+  // agent row vanished.
+  requestWake(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined>;
+  requestStop(agent: Agent, actor: LifecycleActor): Promise<AgentStatus | undefined>;
+  requestRecreate(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<{ agent: Agent; status: AgentStatus } | undefined>;
+  // #372 — DELETE clears the runtime row after the sandbox is removed and
+  // restores it if a later delete step fails.
+  discardLifecycleState(agentId: string): Promise<LifecycleState | undefined>;
+  restoreLifecycleState(state: LifecycleState): Promise<void>;
+  // #372 — the steps: called by the reconciler, never by a route. No
+  // in-process lock: the PostgreSQL lease is the cross-replica serialization;
+  // the fresh-row read is the deleted-row guard.
   start(agent: Agent): Promise<AgentStatus>;
   stop(agent: Agent): Promise<AgentStatus>;
-  // #263 — the route's commit signal: invoked with the bumped generation
-  // after the bump commits and before `createSandbox`. A pre-bump throw
-  // (missing row, ownership, delete timeout, lock expiry) never calls it.
-  recreate(
-    agent: Agent,
-    onCommitted?: (generation: number) => void,
-  ): Promise<{ agent: Agent; status: AgentStatus }>;
+  recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }>;
   remove(agent: Agent): Promise<void>;
   // #86 — live-applies the composed network policy to the running sandbox
   // (S11 Q2: additions and removals apply live). Throws
   // AgentRuntimeError('agent_runtime_failed') on a gateway failure.
   applyNetworkPolicy(agent: Agent, rules: readonly NetworkPolicyRule[]): Promise<void>;
 }
+
+// #374 — the idle class (D3): `chat`/`terminal` may stop, `web` never does.
+export type AgentIdleClass = 'chat' | 'terminal' | 'web';
+
+// #374 — the agent-side hold (`aj-hold` in the ocbox image). ONE fixed
+// literal: no catalog/agent/user value is ever interpolated (the
+// SESSION_HOST_START_SCRIPT discipline). The file is one epoch-seconds line;
+// the console reads it only when the deadline is due.
+const IDLE_HOLD_READ_SCRIPT = 'cat "$HOME/.jukebox/idle-hold" 2>/dev/null || true';
+const IDLE_HOLD_EXEC_TIMEOUT_MS = 5_000;
+/** A hand-written far-future file cannot hold: > 24 h ahead is no hold. */
+export const IDLE_HOLD_MAX_MS = 24 * 60 * 60 * 1000;
+const IDLE_HOLD_OUTPUT_MAX_BYTES = 32;
 
 // --- #354: session host start ------------------------------------------------
 
@@ -602,40 +737,49 @@ export interface AgentRuntime {
 // `$HOME` and the log path are expanded by the SANDBOX shell only. The tmux
 // `has-session` makes a second call a no-op (one host per sandbox); the
 // harness argv reaches the host through `JUKEBOX_SESSION_COMMAND`, never the
-// command line.
+// command line. #373 — the reconciler's one supervised start: the create
+// path and the lifecycle steps never exec it.
 const SESSION_HOST_START_SCRIPT =
   'mkdir -p "$HOME/.jukebox/session-host"; ' +
   'tmux -L jukebox-session-host has-session -t host 2>/dev/null || ' +
   'tmux -L jukebox-session-host new-session -d -s host -- /usr/local/bin/jukebox-session-host ' +
   '>>"$HOME/.jukebox/session-host/tmux.log" 2>&1';
-// The fire-and-forget start waits for `ready` this long, polling at this
-// interval; the exec itself is bounded separately. Neither gates the HTTP
-// response.
-const SESSION_HOST_READY_TIMEOUT_MS = 30_000;
-const SESSION_HOST_READY_POLL_MS = 1_000;
+// #373 — bounds ONE supervision exec. It never gates an HTTP answer: the
+// loop's observation is the readiness signal, so there is no poll here.
 const SESSION_HOST_EXEC_TIMEOUT_MS = 5_000;
-// Phases that will not become `ready` by themselves: stop polling.
-const SESSION_HOST_ABORTED_PHASES: readonly string[] = [
-  'stopped',
-  'completed',
-  'error',
-  'stopping',
-  'deleting',
-  'suspended',
-];
 
 export function createAgentRuntime(deps: {
   gateway: AgentRuntimeGateway;
   store: Pick<
     AgentStore,
-    | 'bumpGeneration'
     | 'getConfig'
     | 'markConfigApplied'
     | 'listApprovedNetworkRules'
     | 'getPolicyOverride'
-    // #179 — the mandatory in-lock row re-check (start/stop/recreate).
+    // #179/#372 — the step's fresh-row re-check (the deleted-row guard).
     | 'getAgentWithShares'
   >;
+  // #372 — the intent/runtime-row seam (ADR-018): the routes write the
+  // intent through these methods; the reconciler's lease lives beside it.
+  runtimeStore: Pick<
+    AgentRuntimeStore,
+    | 'get'
+    | 'list'
+    | 'setDesiredState'
+    | 'setKeepRunningUntil'
+    | 'ensureRunning'
+    | 'requestRecreate'
+    | 'discard'
+    | 'restore'
+    // #373 — the create step brackets the gateway create with the fail-closed
+    // marker and the accepted-request record (see the store's composition
+    // rule); the lifecycle intents never write the composition.
+    | 'markCompositionUnknown'
+    | 'setComposition'
+  >;
+  // #372 — the loop's wake signal, late-bound in index.ts (the #148
+  // `runtimeWarn` late-binding pattern: the runtime exists before the loop).
+  notify: () => void;
   config: {
     workspace: string;
     harnessCatalog: Record<Harness, HarnessRuntimeConfig>;
@@ -679,18 +823,14 @@ export function createAgentRuntime(deps: {
   // wiring is a compile error, not a silently stale image.
   getHarness: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   deleteTimeoutMs: number;
-  // #179 — the per-agent lock's bounded wait (`AGENT_LOCK_WAIT_TIMEOUT_MS`,
-  // loadAgentLockConfig). Required like `deleteTimeoutMs`: a forgotten
-  // wiring is a compile error, not an unbounded queue.
-  lockWaitMs: number;
   // #183 — the statusMap cache's TTL, test-injectable like
   // network-request-counts.ts's ttlMs. Optional with the compiled-in
   // 3000 default; production never passes it (index.ts unchanged).
   statusMapCacheMs?: number;
   // #353 — the session channel credential: one provider per agent,
   // minted/rotated in createSandbox before composition (#354 narrows the
-  // attach and the host start to chat-declared harnesses). Optional so
-  // DB-free tests and every existing call site stay unchanged.
+  // attach to chat-declared harnesses; #373 owns the supervised host start).
+  // Optional so DB-free tests and every existing call site stay unchanged.
   channel?: {
     keyStore: ChannelKeyStore;
     publicOrigin: string;
@@ -706,9 +846,9 @@ export function createAgentRuntime(deps: {
   warn?: (message: string) => void;
   // #113 — the ONE exposure instance (index.ts builds it and passes the same
   // object to the proxy). The runtime only warms/adopts after a successful
-  // start/recreate (after the per-agent lock, best-effort) and forgets the
-  // cached decision on stop/delete/recreate. Optional so DB-free tests and
-  // every existing `createAgentRuntime` call site stay unchanged.
+  // start/recreate step (best-effort) and forgets the cached decision on
+  // stop/delete/recreate. Optional so DB-free tests and every existing
+  // `createAgentRuntime` call site stay unchanged.
   appExposure?: Pick<AppExposure, 'ensure' | 'forget'>;
   // #366 — the approved image registries an offering-pinned runtime may come
   // from (`config.offerings.approvedRegistries`). Optional with the compiled
@@ -726,7 +866,8 @@ export function createAgentRuntime(deps: {
     listSharedProviders,
     getHarness,
     deleteTimeoutMs,
-    lockWaitMs,
+    runtimeStore,
+    notify,
     statusMapCacheMs,
     channel,
     // Dereference `console.warn` per call, never capture it: a test that
@@ -736,18 +877,6 @@ export function createAgentRuntime(deps: {
     appExposure,
     approvedRegistries = DEFAULT_OFFERINGS_CONFIG.approvedRegistries,
   } = deps;
-
-  // #179 — the ONE lock wrapping site: a lock-wait expiry becomes the
-  // shipped 409 `agent_busy` (mapError's first branch and sendRuntimeError
-  // already render it); every other error passes through untouched.
-  function withLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
-    return withAgentLock(agentId, lockWaitMs, fn).catch((err) => {
-      if (err instanceof AgentLockWaitTimeoutError) {
-        throw new AgentRuntimeError('agent_busy', err);
-      }
-      throw err;
-    });
-  }
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
     try {
@@ -766,73 +895,131 @@ export function createAgentRuntime(deps: {
     }
   }
 
-  // #354 — after a create/start, if this harness declares chat, run ONE
-  // fixed-literal tmux command that starts the session host (idempotent:
-  // `has-session` makes a second call a no-op). Fire-and-forget by
-  // contract: it never throws and it never gates the HTTP response; a
-  // failure surfaces as "channel not connected" (#373 names the state).
-  // Warn lines carry the agent id and a fixed code only — never gateway
-  // text, never command output (invariant 3).
-  async function maybeStartSessionHost(agent: Agent, row?: HarnessCatalogEntry): Promise<void> {
-    if (channel === undefined) {
-      return;
-    }
+  // #373 — the reconciler's supervision step. ONE fixed-literal, idempotent
+  // ensure-running exec: the caller (the loop) owns the when — observed
+  // ready, chat-capable, channel absent past its grace. No readiness poll:
+  // the loop's observation is the readiness signal, so a slow first start
+  // (cold pull, >30 s provisioning) never burns an attempt. No second
+  // ownership read either: the loop's `observedStateOf` maps a label mismatch
+  // to `error`, which routes to the lifecycle step, so a row reaching this
+  // call has already proved the sandbox is this agent's. `true` = the exec
+  // completed (exit 0); `false` = the sandbox vanished (not_found — nothing
+  // to start; the lifecycle step owns it); any other failure throws a mapped
+  // AgentRuntimeError. The tmux `has-session` makes a redundant call a no-op.
+  async function ensureSessionHost(agent: Agent): Promise<boolean> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SESSION_HOST_EXEC_TIMEOUT_MS);
+    let exitCode: number | null = null;
     try {
-      const catalogRow = row ?? (await getHarness(agent.harness));
-      if (catalogRow === undefined || !isChatCatalogDeclared(catalogRow)) {
-        return;
+      for await (const event of gateway.execStream(
+        agent.sandboxName,
+        ['sh', '-c', SESSION_HOST_START_SCRIPT],
+        { signal: controller.signal },
+      )) {
+        // Drain and discard every chunk: pane output stays in tmux.
+        if ('type' in event) {
+          exitCode = event.exitCode;
+        }
       }
-      const deadline = Date.now() + SESSION_HOST_READY_TIMEOUT_MS;
-      for (;;) {
-        let sandbox: SandboxSummary | null;
-        try {
-          sandbox = await gateway.getSandbox(agent.sandboxName);
-        } catch {
-          // Absent (not_found) or unreadable: nothing to start a host in.
-          return;
-        }
-        if (sandbox === null) {
-          return;
-        }
-        if (sandbox.phase === 'ready') {
-          break;
-        }
-        if (SESSION_HOST_ABORTED_PHASES.includes(sandbox.phase)) {
-          return;
-        }
-        if (Date.now() >= deadline) {
-          warn(`agent session host: ${agent.id}: not ready (session_host_not_ready)`);
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, SESSION_HOST_READY_POLL_MS));
+    } catch (err) {
+      if (errorCode(err) === 'not_found') {
+        return false;
       }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), SESSION_HOST_EXEC_TIMEOUT_MS);
-      let exitCode: number | null = null;
-      try {
-        for await (const event of gateway.execStream(
-          agent.sandboxName,
-          ['sh', '-c', SESSION_HOST_START_SCRIPT],
-          { signal: controller.signal },
-        )) {
-          // Drain and discard every chunk: pane output stays in tmux.
-          if ('type' in event) {
-            exitCode = event.exitCode;
-          }
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-      if (exitCode !== 0) {
-        warn(`agent session host: ${agent.id}: start failed (session_host_exec_failed)`);
-      }
-    } catch {
-      warn(`agent session host: ${agent.id}: start failed (session_host_exec_failed)`);
+      throw mapError(err);
+    } finally {
+      clearTimeout(timer);
     }
+    if (exitCode !== 0) {
+      throw new AgentRuntimeError('agent_runtime_failed');
+    }
+    return true;
   }
 
-  // #179 — the caller always holds the per-agent lock (start and recreate
-  // are the only call sites, both wrapped in `withLock`); no lock inside.
+  // #373 — the durable failure code for the detail/read wire. `last_error`
+  // is written only as a fixed code word (#372 `codeOf`/the named bound), so
+  // exposing it as `errorCode` carries no content: no gateway text, no
+  // request target, no secret. null = no row or no recorded failure.
+  async function errorCodeOf(agentId: string): Promise<string | null> {
+    const state = await runtimeStore.get(agentId);
+    return state?.lastError ?? null;
+  }
+
+  // #374 — the idle class (D3). A missing catalog row, an unknown interface
+  // list or a chat-declared row without the channel dep degrades to `web`
+  // (never stop). One catalog read per harness; the sweeper caches it.
+  async function idleClass(harness: Harness): Promise<AgentIdleClass> {
+    const row = await getHarness(harness);
+    if (row === undefined) {
+      return 'web';
+    }
+    if (channel !== undefined && isChatCatalogDeclared(row)) {
+      return 'chat';
+    }
+    return row.interfaces.includes('terminal') ? 'terminal' : 'web';
+  }
+
+  // #374 — ONE bounded read of the agent-side hold (`$HOME/.jukebox/idle-hold`,
+  // one epoch-seconds line, written by `aj-hold`). The caller reads only when
+  // the deadline is due. Exit != 0, empty, unparsable, past or more than
+  // IDLE_HOLD_MAX_MS ahead => no hold. A vanished sandbox => no hold; any
+  // other failure throws a mapped AgentRuntimeError (the sweep defers — the
+  // read fails closed for the stop). The value is never logged (invariant 9).
+  async function readIdleHold(agentId: string): Promise<Date | undefined> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IDLE_HOLD_EXEC_TIMEOUT_MS);
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let exitCode: number | null = null;
+    try {
+      for await (const event of gateway.execStream(
+        agentSandboxName(agentId),
+        ['sh', '-c', IDLE_HOLD_READ_SCRIPT],
+        { signal: controller.signal },
+      )) {
+        if ('type' in event) {
+          exitCode = event.exitCode;
+          continue;
+        }
+        if (event.stream !== 'stdout' || bytes >= IDLE_HOLD_OUTPUT_MAX_BYTES) {
+          continue;
+        }
+        const room = IDLE_HOLD_OUTPUT_MAX_BYTES - bytes;
+        const chunk = event.data.length > room ? event.data.subarray(0, room) : event.data;
+        chunks.push(chunk);
+        bytes += chunk.length;
+      }
+    } catch (err) {
+      if (errorCode(err) === 'not_found') {
+        return undefined;
+      }
+      throw mapError(err);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (exitCode !== 0) {
+      return undefined;
+    }
+    const text = Buffer.concat(chunks, bytes).toString('utf8').trim();
+    if (!/^[0-9]{1,12}$/.test(text)) {
+      return undefined;
+    }
+    const untilMs = Number.parseInt(text, 10) * 1000;
+    const now = Date.now();
+    if (untilMs <= now) {
+      return undefined;
+    }
+    if (untilMs - now > IDLE_HOLD_MAX_MS) {
+      // Code only — never the value or the file content.
+      warn(`idle stop: invalid hold for agent ${agentId} (idle_hold_invalid)`);
+      return undefined;
+    }
+    return new Date(untilMs);
+  }
+
+  // #372 — the reconciler's lease serializes lifecycle across replicas; no
+  // in-process lock here. The caller is the reconciler's `start`/`recreate`
+  // step (a route never calls this): the conditional `markConfigApplied`
+  // write below is the honest-marker guard, not a lock.
   async function createSandbox(agent: Agent): Promise<AgentStatus> {
     // The config read stays OUTSIDE the composition try: a database failure
     // is a 500 from the generic handler, never a misleading
@@ -1104,14 +1291,23 @@ export function createAgentRuntime(deps: {
       ...(serviceExposure !== undefined ? { serviceExposure } : {}),
       ...(session !== undefined ? { session } : {}),
     });
-    // Recreate deletes, bumps the generation, then calls
-    // createSandbox(bumped) — the recreate path therefore reads the CURRENT
-    // config version and marks it applied here, in one place; start on an
-    // absent sandbox does the same. Nothing outside createSandbox may write
-    // the applied marker. #179: createSandbox runs only inside the per-agent
-    // lock (agent-lock.ts), so the D5 stale-replay retry below and this
-    // marker write share the caller's locked scope — no separate lock here.
-    let specApplied = false;
+    // Recreate deletes the old sandbox then calls createSandbox(fresh) — the
+    // generation was bumped by the route's intent write before the step — so
+    // the recreate path reads the CURRENT config version and marks it applied
+    // here, in one place; start on an absent sandbox does the same. Nothing
+    // outside createSandbox may write the applied marker. #372: the
+    // reconciler's PostgreSQL lease serializes lifecycle, so the D5
+    // stale-replay retry below and this marker write share the step's scope —
+    // no in-process lock here.
+    //
+    // #373 round 4 — the ACCEPTED create's sandbox id, and nothing weaker,
+    // decides whether this operation may record a composition: the gateway
+    // replays an old success for the same requestId (ADR-009), so a replay
+    // alone proves nothing about the sandbox that now exists. Null = no
+    // accepted create attributable to the observed sandbox — the pre-create
+    // marker's fail-closed (non-chat/unsupervised) record stands until the
+    // next create/recreate records one.
+    let acceptedSandboxId: string | null = null;
     // #224 — the create legs' one classification + observability point: the
     // leftover-workload-Pod class is warned (sandbox name + fixed class only,
     // never the gateway's text) and then mapped like any other error.
@@ -1136,38 +1332,91 @@ export function createAgentRuntime(deps: {
       }
       return mapError(err);
     };
+    // #373 — fail-closed pre-create marker, BEFORE the first create RPC: a
+    // replacement must never keep the previous sandbox's chat composition
+    // while its own request is not recorded. From here until the accepted
+    // record below (or the next accepted create), the row reads non-chat, so
+    // a crash, a console exit or a failed record can only under-claim chat —
+    // supervision can never exec into a terminal-only replacement. A failed
+    // marker fails the step before any gateway mutation: nothing is created
+    // for a row whose composition could not be invalidated.
     try {
-      await gateway.createAgentSandbox(req);
-      specApplied = true;
+      await runtimeStore.markCompositionUnknown(agent.id);
+    } catch (err) {
+      throw new AgentRuntimeError('agent_runtime_failed', err);
+    }
+    try {
+      acceptedSandboxId = (await gateway.createAgentSandbox(req)).sandboxId;
     } catch (err) {
       if (errorCode(err) !== 'already_exists') {
         throw mapCreateError(err);
       }
       // already_exists: our composition was NOT what the gateway accepted —
       // leave the applied marker untouched; restartRequired stays true, the
-      // safe direction.
+      // safe direction. No accepted id: whatever sandbox exists is not ours.
     }
     // D5 stale-replay guard: a replayed create "success" for a sandbox
     // that was deleted out of band shows up as not_found right after.
     const after = await getSandboxOrNull(agent.sandboxName);
     if (after === null) {
       try {
-        await gateway.createAgentSandbox({ ...req, requestId: randomUUID() });
-        specApplied = true;
+        // #373 r4 — a fresh requestId cannot be replayed, so an ACCEPT here
+        // is attributable to the sandbox this operation created.
+        acceptedSandboxId = (await gateway.createAgentSandbox({ ...req, requestId: randomUUID() }))
+          .sandboxId;
       } catch (err) {
         if (errorCode(err) !== 'already_exists') {
           throw mapCreateError(err);
         }
+        // #373 r4 — the retry collided with a sandbox this operation did
+        // not create (e.g. a same-generation terminal-only replacement
+        // whose own create's outcome was uncertain while the first
+        // "success" above was a REPLAY of an older create). There is no
+        // accepted id for the sandbox that now exists: fail closed.
+        acceptedSandboxId = null;
       }
+    } else if (after.id !== acceptedSandboxId) {
+      // #373 r4 — the sandbox that exists is not the one this operation's
+      // create was accepted for (the replay returned another sandbox's id,
+      // or another actor created the replacement): its composition is
+      // unknown here and must not be claimed.
+      acceptedSandboxId = null;
     }
-    if (specApplied) {
+    if (acceptedSandboxId !== null) {
+      // #373 — record what this create ACTUALLY composed, in the same
+      // statement as the accepted create's runtime status (observed
+      // `starting`): `chatComposed` true with a NULL phase when the chat
+      // channel env/provider was composed (an absence, so supervision spends
+      // its grace before the first ensure), false with `none` for a
+      // terminal-only sandbox. `chatComposed` is durable and the lifecycle
+      // intents never reset it, so a Start on this sandbox keeps supervision
+      // armed; the phase beside it is resettable. Supervision decides from
+      // this record, never the live catalog, so a later admin edit (enabling
+      // Chat) can never exec the host into a sandbox that was created
+      // without it — the edit applies to the next create/recreate. Only a
+      // create the gateway ACCEPTED for the sandbox that is observed to
+      // exist records a composition (`already_exists` and an id mismatch
+      // above leave the marker: the sandbox may be foreign). A failed record
+      // fails the step and leaves the fail-closed pre-create marker in place
+      // (unknown/not-chat): under-claiming the new sandbox is the only safe
+      // direction — the old composition was already replaced, so supervision
+      // can never exec into this replacement until a later accepted
+      // create/recreate records one.
+      try {
+        await runtimeStore.setComposition(agent.id, {
+          chatComposed: session !== undefined,
+          channelState: session !== undefined ? null : 'none',
+        });
+      } catch (err) {
+        throw new AgentRuntimeError('agent_runtime_failed', err);
+      }
       // TOCTOU guard: the env above was composed from the config version
       // read at the top of this function. The re-read below narrows the
       // window; the conditional write (issue #169) closes it — the marker
-      // stamps only the version this create composed. The per-agent lock is
-      // per-process, so a lockless bumper (PUT /api/agents/:id/shared-
-      // providers) can still land inside the window; the refused stamp, not
-      // the lock, is what keeps the marker honest there.
+      // stamps only the version this create composed. The config PUT's
+      // per-agent lock is per-process, so a lockless bumper (PUT
+      // /api/agents/:id/shared-providers) can still land inside the window;
+      // the refused stamp, not the lock, is what keeps the marker honest.
       try {
         const current = await store.getConfig(agent.id);
         if (current.configVersion !== agentConfig.configVersion) {
@@ -1214,158 +1463,134 @@ export function createAgentRuntime(deps: {
         );
       }
     }
-    // #354 — after the create attempts, the chat-declared harness gets its
-    // one idempotent session-host exec. Fire-and-forget: the helper polls
-    // readiness and never throws, so the HTTP answer is not gated and a
-    // failure surfaces as "channel not connected", never a failed start.
-    if (chatDeclared) {
-      void maybeStartSessionHost(agent, catalogRow);
-    }
+    // #373 — the session host is the reconciler's supervision step: the
+    // create path only asks the gateway for the sandbox.
     return 'starting';
   }
 
-  // #179 — the whole body runs inside the per-agent lock; the FIRST
-  // statement inside is the mandatory in-lock row re-check: the
-  // loadAgentForUser read at the route may predate a concurrent DELETE's
-  // commit, and creating a sandbox for a row that is (about to be) gone is
-  // the orphan-sandbox hole the lock exists to close. Operate on
-  // `fresh.agent` — it carries the current generation for the requestId and
-  // the applied marker.
+  // #372 — called by the reconciler; no in-process lock — the DB lease is
+  // the cross-replica serialization. The fresh-row read is the deleted-row
+  // guard: creating a sandbox for a row that is (about to be) gone is the
+  // orphan direction. Operate on `fresh.agent` — it carries the current
+  // generation for the requestId and the applied marker.
   async function start(agent: Agent): Promise<AgentStatus> {
-    return withLock(agent.id, async () => {
-      const fresh = await store.getAgentWithShares(agent.id);
-      if (fresh === undefined) {
-        throw new AgentNotFoundError();
-      }
-      const sandbox = await getSandboxOrNull(agent.sandboxName);
-      if (sandbox === null) {
-        return createSandbox(fresh.agent);
-      }
-      assertOwnedByAgent(sandbox, fresh.agent.id);
-      switch (sandbox.phase) {
-        case 'stopped':
-        case 'completed':
-        case 'error':
-        case 'unknown':
-        case 'unspecified':
-        // 0.1.10 phase: StartSandbox on a suspended sandbox discards its
-        // retained memory state (openshell_pb `SUSPENDED`); the console has
-        // no resume operation, so start is the recovery from an out-of-band
-        // suspend instead of a silent no-op `error`.
-        case 'suspended': {
-          const requestId = agentRequestId({
-            workspace: config.workspace,
-            agentId: fresh.agent.id,
-            generation: fresh.agent.generation,
-            op: 'start',
-            sandboxId: sandbox.id,
-            resourceVersion: sandbox.resourceVersion,
-          });
-          try {
-            await gateway.startSandbox(agent.sandboxName, requestId);
-          } catch (err) {
-            throw mapError(err);
-          }
-          // #354 — idempotent, fire-and-forget: whatever path woke the
-          // sandbox, a chat-declared harness gets its host start attempted.
-          void maybeStartSessionHost(fresh.agent);
-          return 'starting';
+    const fresh = await store.getAgentWithShares(agent.id);
+    if (fresh === undefined) {
+      throw new AgentNotFoundError();
+    }
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox === null) {
+      return createSandbox(fresh.agent);
+    }
+    assertOwnedByAgent(sandbox, fresh.agent.id);
+    // #373 — the session host is the reconciler's supervision step; the
+    // start path only moves the sandbox.
+    switch (sandbox.phase) {
+      case 'stopped':
+      case 'completed':
+      case 'error':
+      case 'unknown':
+      case 'unspecified':
+      // 0.1.10 phase: StartSandbox on a suspended sandbox discards its
+      // retained memory state (openshell_pb `SUSPENDED`); the console has
+      // no resume operation, so start is the recovery from an out-of-band
+      // suspend instead of a silent no-op `error`.
+      case 'suspended': {
+        const requestId = agentRequestId({
+          workspace: config.workspace,
+          agentId: fresh.agent.id,
+          generation: fresh.agent.generation,
+          op: 'start',
+          sandboxId: sandbox.id,
+          resourceVersion: sandbox.resourceVersion,
+        });
+        try {
+          await gateway.startSandbox(agent.sandboxName, requestId);
+        } catch (err) {
+          throw mapError(err);
         }
-        case 'provisioning':
-        case 'starting':
-          void maybeStartSessionHost(fresh.agent);
-          return 'starting';
-        case 'ready':
-          // A second start adds no second host (tmux `has-session`).
-          void maybeStartSessionHost(fresh.agent);
-          return 'running';
-        case 'stopping':
-        case 'deleting':
-        // 0.1.10 phase: suspension in flight — a transition, so retry later.
-        case 'suspending':
-          throw new AgentRuntimeError('agent_busy');
-        default:
-          return 'error';
+        return 'starting';
       }
-    });
+      case 'provisioning':
+      case 'starting':
+        return 'starting';
+      case 'ready':
+        return 'running';
+      case 'stopping':
+      case 'deleting':
+      // 0.1.10 phase: suspension in flight — a transition, so retry later.
+      case 'suspending':
+        throw new AgentRuntimeError('agent_busy');
+      default:
+        return 'error';
+    }
   }
 
-  // #179 — locked like start, but the re-check is SOFT: a row that
-  // vanished mid-wait does NOT 404 — stop is idempotent (the phase
-  // machine no-ops on a gone sandbox) and the operator flow "stop the
-  // leftover sandbox of a deleted agent" (pre-#179 orphans) keeps
+  // #372 — called by the reconciler (no lock, the lease serializes). The
+  // fresh-row re-check is SOFT: a row that vanished mid-step does NOT 404 —
+  // stop is idempotent (the phase machine no-ops on a gone sandbox) and the
+  // operator flow "stop the leftover sandbox of a deleted agent" keeps
   // working. `row` feeds assertOwnedByAgent/requestId.
   async function stop(agent: Agent): Promise<AgentStatus> {
-    return withLock(agent.id, async () => {
-      const fresh = await store.getAgentWithShares(agent.id);
-      const row = fresh?.agent ?? agent;
-      const sandbox = await getSandboxOrNull(row.sandboxName);
-      if (sandbox === null) {
+    const fresh = await store.getAgentWithShares(agent.id);
+    const row = fresh?.agent ?? agent;
+    const sandbox = await getSandboxOrNull(row.sandboxName);
+    if (sandbox === null) {
+      return 'off';
+    }
+    assertOwnedByAgent(sandbox, row.id);
+    switch (sandbox.phase) {
+      case 'stopped':
+      case 'completed':
         return 'off';
-      }
-      assertOwnedByAgent(sandbox, row.id);
-      switch (sandbox.phase) {
-        case 'stopped':
-        case 'completed':
-          return 'off';
-        case 'stopping':
-        case 'deleting':
-          return 'stopping';
-        default: {
-          const requestId = agentRequestId({
-            workspace: config.workspace,
-            agentId: row.id,
-            generation: row.generation,
-            op: 'stop',
-            sandboxId: sandbox.id,
-            resourceVersion: sandbox.resourceVersion,
-          });
-          try {
-            await gateway.stopSandbox(row.sandboxName, requestId);
-          } catch (err) {
-            throw mapError(err);
-          }
-          return 'stopping';
+      case 'stopping':
+      case 'deleting':
+        return 'stopping';
+      default: {
+        const requestId = agentRequestId({
+          workspace: config.workspace,
+          agentId: row.id,
+          generation: row.generation,
+          op: 'stop',
+          sandboxId: sandbox.id,
+          resourceVersion: sandbox.resourceVersion,
+        });
+        try {
+          await gateway.stopSandbox(row.sandboxName, requestId);
+        } catch (err) {
+          throw mapError(err);
         }
+        return 'stopping';
       }
-    });
+    }
   }
 
-  // #179 — locked; the HARD re-check runs FIRST, before deleteAndWait
-  // (deleting a sandbox whose row is gone is the orphan direction), and
-  // the bump's own undefined → AgentNotFoundError stays as the second net.
-  async function recreate(
-    agent: Agent,
-    onCommitted?: (generation: number) => void,
-  ): Promise<{ agent: Agent; status: AgentStatus }> {
-    return withLock(agent.id, async () => {
-      const fresh = await store.getAgentWithShares(agent.id);
-      if (fresh === undefined) {
-        throw new AgentNotFoundError();
-      }
-      // #113 — the exposure (serviceName/host) can change with a recreate:
-      // drop the cached decision BEFORE the old generation goes away, so
-      // the proxy cannot serve the previous host from a stale hit.
-      appExposure?.forget(agent.id);
-      const sandbox = await getSandboxOrNull(agent.sandboxName);
-      if (sandbox !== null) {
-        assertOwnedByAgent(sandbox, agent.id);
-      }
-      try {
-        await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
-      } catch (err) {
-        // A delete timeout leaves the generation untouched (D6) — thrown
-        // before the bump below.
-        throw mapError(err);
-      }
-      const bumped = await store.bumpGeneration(agent.id);
-      if (bumped === undefined) {
-        throw new AgentNotFoundError();
-      }
-      onCommitted?.(bumped.generation);
-      const status = await createSandbox(bumped);
-      return { agent: bumped, status };
-    });
+  // #372 — called by the reconciler (no lock, the lease serializes). The
+  // HARD fresh-row re-check runs FIRST, before deleteAndWait (deleting a
+  // sandbox whose row is gone is the orphan direction). The generation was
+  // already bumped by the route's `requestRecreate` BEFORE this step, so the
+  // create requestId folds the bumped generation — byte-identical to the
+  // pre-#372 id (ADR-009).
+  async function recreate(agent: Agent): Promise<{ agent: Agent; status: AgentStatus }> {
+    const fresh = await store.getAgentWithShares(agent.id);
+    if (fresh === undefined) {
+      throw new AgentNotFoundError();
+    }
+    // #113 — the exposure (serviceName/host) can change with a recreate:
+    // drop the cached decision BEFORE the old generation goes away, so the
+    // proxy cannot serve the previous host from a stale hit.
+    appExposure?.forget(agent.id);
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    if (sandbox !== null) {
+      assertOwnedByAgent(sandbox, agent.id);
+    }
+    try {
+      await gateway.deleteAndWait(agent.sandboxName, deleteTimeoutMs, sandbox?.id);
+    } catch (err) {
+      throw mapError(err);
+    }
+    const status = await createSandbox(fresh.agent);
+    return { agent: fresh.agent, status };
   }
 
   // #179 — caller must hold the per-agent lock (`withAgentLock`, see
@@ -1527,6 +1752,69 @@ export function createAgentRuntime(deps: {
     });
   }
 
+  async function observe(agent: Agent): Promise<AgentStatus> {
+    const sandbox = await getSandboxOrNull(agent.sandboxName);
+    return observedStateOf(sandbox, agent.id);
+  }
+
+  // #372 — every intent write signals the loop, so a stale no-op converges
+  // in one gateway read and the UI's poll picks it up (ADR-018 D5: the route
+  // waits 0 ms and never calls the gateway).
+  async function requestStart(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<AgentStatus | undefined> {
+    const state = await runtimeStore.setDesiredState(agent.id, 'running', actor);
+    if (state === undefined) {
+      return undefined;
+    }
+    notify();
+    return projectAgentStatus(state);
+  }
+
+  // #375 — the message wake. Unlike requestStart this never resets an
+  // already-current intent (the store's guard): a burst of messages wakes
+  // once. `notify()` is unconditional so a message that lands while the
+  // loop is mid-tick still reschedules it.
+  async function requestWake(agent: Agent, actor: LifecycleActor): Promise<WakeIntent | undefined> {
+    const intent = await runtimeStore.ensureRunning(agent.id, actor, {
+      attemptBound: RECONCILE_MAX_ATTEMPTS,
+    });
+    if (intent === undefined) {
+      return undefined;
+    }
+    notify();
+    return {
+      status: projectAgentStatus(intent.state),
+      wrote: intent.wrote,
+      stopClaimed: intent.stopClaimed,
+    };
+  }
+
+  async function requestStop(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<AgentStatus | undefined> {
+    const state = await runtimeStore.setDesiredState(agent.id, 'stopped', actor);
+    if (state === undefined) {
+      return undefined;
+    }
+    notify();
+    return projectAgentStatus(state);
+  }
+
+  async function requestRecreate(
+    agent: Agent,
+    actor: LifecycleActor,
+  ): Promise<{ agent: Agent; status: AgentStatus } | undefined> {
+    const result = await runtimeStore.requestRecreate(agent.id, actor);
+    if (result === undefined) {
+      return undefined;
+    }
+    notify();
+    return { agent: result.agent, status: projectAgentStatus(result.state) };
+  }
+
   return {
     async statusOf(agent) {
       // #80 round-1 fix: no longer swallows the error here (it used to
@@ -1534,19 +1822,34 @@ export function createAgentRuntime(deps: {
       // (the get/PATCH routes) logs a `warn` and degrades to `error`
       // itself, the same pattern `statusMap`'s caller already uses
       // (`routes.ts` list route).
-      const sandbox = await getSandboxOrNull(agent.sandboxName);
-      return projectAgentStatus(sandbox, agent.id);
+      return observe(agent);
     },
+    observe,
     statusMap: () => cachedStatusMap(),
+    async projectionOf(agentId) {
+      const state = await runtimeStore.get(agentId);
+      return state === undefined ? undefined : projectAgentStatus(state);
+    },
+    lifecycleStates: (agentIds) => runtimeStore.list(agentIds),
+    idleClass,
+    readIdleHold,
+    lifecycleStateOf: (agentId) => runtimeStore.get(agentId),
+    requestKeepRunning: (agent, minutes) => runtimeStore.setKeepRunningUntil(agent.id, minutes),
+    ensureSessionHost,
+    errorCodeOf,
+    requestStart,
+    requestWake,
+    requestStop,
+    requestRecreate,
+    discardLifecycleState: (agentId) => runtimeStore.discard(agentId),
+    restoreLifecycleState: (state) => runtimeStore.restore(state),
     // #183 — every wrapper invalidates in a `finally` (boundary r1 LOW):
     // `start` can throw after the gateway created the sandbox and
-    // `recreate` after deleteAndWait+bumpGeneration — the map must expire
-    // on the failure path too, not only on success. Invalidate is cheap
-    // and idempotent (over-invalidating costs one extra sweep at worst).
+    // `recreate` after deleteAndWait — the map must expire on the failure
+    // path too, not only on success. Invalidate is cheap and idempotent
+    // (over-invalidating costs one extra sweep at worst).
     start: async (agent) => {
       try {
-        // `start` resolves only after the per-agent lock is released, so the
-        // exposure warm-up never runs inside the critical section.
         const status = await start(agent);
         warmExposure(agent, status);
         return status;
@@ -1564,9 +1867,9 @@ export function createAgentRuntime(deps: {
         appExposure?.forget(agent.id);
       }
     },
-    recreate: async (agent, onCommitted) => {
+    recreate: async (agent) => {
       try {
-        const result = await recreate(agent, onCommitted);
+        const result = await recreate(agent);
         warmExposure(result.agent, result.status);
         return result;
       } finally {

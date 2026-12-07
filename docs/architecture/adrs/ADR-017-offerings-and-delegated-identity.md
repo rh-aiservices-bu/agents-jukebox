@@ -214,12 +214,13 @@ document. Evidence: `__tests__/offering-validate.test.ts`,
    `offering_pending_openings`, `offering_attach_failure`,
    `offering_allowed_hosts`, `offering_hosts_error` and
    `offering_start_error`. *Flag:* the spec expected `025` for the release
-   and `026` for the ledger; `026` is not in this tree, the ledger ships as
-   `027-provision-requests.sql`.
+   and `026` for the ledger; the ledger ships as
+   `027-provision-requests.sql` (`026-agent-runtime.sql` lands with M26, so
+   that lane's later migrations are `028`–`031`).
 2. **The recorded release is the runtime on every create and recreate.**
    `resolveAgentRuntime` (`agents/runtime.ts`) uses the recorded
    `image_pin`/`runtime_resources` when present: image, CPU/memory and the
-   PVC size (`agents/routes.ts` reads `offering.runtime.volumeSize`). The
+   PVC size (`agents/pvc-heal.ts` reads `offering.runtime.volumeSize`). The
    recorded image is re-checked against `HARNESS_IMAGE_PATTERN` and the
    deployment's approved registries; the recorded resources and interface
    against the same patterns the admin catalog PUT enforces. On the

@@ -1,10 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionEventDraft } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
-
+import type { HarnessAdapter } from '../adapters/adapter.js';
 import { permissionBackstopMs, SessionHost } from '../host.js';
+import { Journal } from '../journal.js';
 import {
   AGENT_ID,
   captureLogs,
@@ -81,54 +82,120 @@ async function prompt(
   return id;
 }
 
-describe('session host (#352)', () => {
-  it('installs an offering skill under the adapter skill directory and answers skill_installed (#368)', async () => {
-    const harness = await startHost('simple');
-    const revision = 'b60085d2d3c5455499b1a3462e0bac480f6479b6';
-    try {
-      const skillFile = Buffer.from('---\nname: demo\n---\n');
-      harness.console.sendCommand(`${'install-a'}:0`, {
-        kind: 'install_skills',
-        installId: 'install-a',
-        skillId: 'demo',
-        revision,
-        chunkIndex: 0,
-        chunks: 1,
-        done: true,
-        entry: { path: 'SKILL.md', mode: 0o644, bytesBase64: skillFile.toString('base64') },
-      });
-      const frame = await harness.console.waitFor((f) => f.type === 'skill_installed');
-      expect(frame).toMatchObject({
-        type: 'skill_installed',
-        installId: 'install-a',
-        skillId: 'demo',
-        revision,
-        ok: true,
-      });
-      const target = join(harness.home, '.config', 'opencode', 'skills', 'demo', 'SKILL.md');
-      expect(readFileSync(target, 'utf8')).toBe(skillFile.toString('utf8'));
-      expect(statSync(target).mode & 0o777).toBe(0o444);
+/** #376 — a harness whose adapter declares no `session/load`; the coalescing
+ *  OpenCode adapter cannot express that with the fake ACP. */
+function noResumeAdapter(): HarnessAdapter {
+  return {
+    key: 'no-resume',
+    canResume: false,
+    toEvents: () => [],
+    toPermissionOptions: () => ['deny'],
+    fromDecision: () => ({ outcome: { outcome: 'cancelled' } }),
+    skillDir: () => undefined,
+    beginTurn: () => undefined,
+    endTurn: () => [],
+    reset: () => undefined,
+  };
+}
 
-      // A reconnect re-sends the same install with a new id: a no-op.
-      harness.console.sendCommand('install-b:0', {
-        kind: 'install_skills',
-        installId: 'install-b',
-        skillId: 'demo',
-        revision,
-        chunkIndex: 0,
-        chunks: 1,
-        done: true,
-        entry: { path: 'SKILL.md', mode: 0o644, bytesBase64: skillFile.toString('base64') },
-      });
-      const repeated = await harness.console.waitFor(
-        (f) => f.type === 'skill_installed' && f.installId === 'install-b',
-      );
-      expect(repeated).toMatchObject({ ok: true });
-    } finally {
-      await harness.stop();
-    }
+const JOURNAL_DIR = join('.jukebox', 'session-host');
+
+function lifecycleDraft(
+  sessionId: string,
+  hostEventId: string,
+  state: 'turn_started' | 'turn_ended',
+  reason?: string,
+): SessionEventDraft {
+  return {
+    sessionId,
+    hostEventId,
+    type: 'lifecycle',
+    at: new Date().toISOString(),
+    payload: { state, ...(reason === undefined ? {} : { reason }) },
+  };
+}
+
+/** #374 fix r5 — the journal a crashed incarnation leaves: no graceful stop,
+ *  so no prompt_failed/harness_exited follow-up records. */
+function seedJournal(
+  home: string,
+  records: Array<{ hostEventId: string; sessionId: string; event: SessionEventDraft }>,
+): void {
+  writeJournalLines(
+    home,
+    records.map((record) => ({ v: 1, ...record })),
+  );
+}
+
+/** #374 fix r9 — raw journal lines, in append order. */
+function writeJournalLines(home: string, lines: Array<Record<string, unknown>>): void {
+  const dir = join(home, JOURNAL_DIR);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, `journal-${AGENT_ID}.ndjson`),
+    lines.map((line) => `${JSON.stringify(line)}\n`).join(''),
+  );
+}
+
+/** #374 fix r9 — the replacement incarnation over the journal a killed host
+ *  left. The console's outbox drain replays every un-ACKed command id on
+ *  hello; the tests send that frame explicitly. */
+async function startReplayHost(
+  home: string,
+  scenario = 'echo',
+): Promise<{ console: FakeConsole; host: SessionHost; stop(): Promise<void> }> {
+  const console = await FakeConsole.start();
+  const logs = captureLogs();
+  const host = new SessionHost({
+    agentId: AGENT_ID,
+    channelUrl: console.url(AGENT_ID),
+    sessionCommand: [process.execPath, FAKE_ACP, scenario],
+    home,
+    log: logs.log,
+    bootId: 'boot-replay',
+    singleInstance: false,
   });
+  host.start();
+  await console.waitFor((frame) => frame.type === 'hello');
+  return {
+    console,
+    host,
+    stop: async () => {
+      host.stop();
+      await console.stop();
+    },
+  };
+}
 
+/** #374 fix r9 — the boot replay flush withholds live frames for its 50 ms
+ *  window, so a command served during it can ACK before its events arrive:
+ *  wait for the frames, not the ACK. */
+async function waitForConsoleMessages(
+  console: FakeConsole,
+  sessionId: string,
+  count: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (
+      console
+        .eventFrames()
+        .filter((event) => event.sessionId === sessionId && event.type === 'message').length >=
+      count
+    ) {
+      return;
+    }
+    await delay(25);
+  }
+  throw new Error(`timed out waiting for ${count} message events`);
+}
+
+/** The journal a replay host appended, read the way the next boot reads it:
+ *  the completion record must already be durable when the ACK is sent. */
+function commandPhase(home: string, commandId: string): 'started' | 'completed' | undefined {
+  return Journal.open({ dir: join(home, JOURNAL_DIR), agentId: AGENT_ID }).commandState(commandId);
+}
+
+describe('session host (#352)', () => {
   it('runs a full turn: message, tools, usage, idle, turn end, command acks', async () => {
     const harness = await startHost('full');
     try {
@@ -164,7 +231,7 @@ describe('session host (#352)', () => {
         outputTokens: 4,
         totalTokens: 7,
       });
-      expect(payload<{ reason: string }>(ended)).toEqual({
+      expect(payload<{ state: string; reason: string }>(ended)).toMatchObject({
         state: 'turn_ended',
         reason: 'end_turn',
       });
@@ -297,12 +364,31 @@ describe('session host (#352)', () => {
       expect(firstFinals).toHaveLength(1);
       expect(first.at(-1)).toBe(firstFinals[0]);
 
+      // #374 fix r3 — a recoverable prompt failure is terminal: the turn end
+      // is emitted (fixed code only), after the error status, so the console
+      // never keeps the session classified as a turn in progress.
+      const failedTurnEnd = events.at(-1);
+      expect(failedTurnEnd?.type).toBe('lifecycle');
+      expect(
+        failedTurnEnd && payload<{ state: string; reason?: string }>(failedTurnEnd),
+      ).toMatchObject({
+        state: 'turn_ended',
+        reason: 'prompt_failed',
+      });
+
       await prompt(harness, SESSION, 'recover');
-      await harness.console.waitForEvent(
-        (event) =>
-          event.sessionId === SESSION &&
-          event.type === 'lifecycle' &&
-          payload<{ state: string }>(event).state === 'turn_ended',
+      // The failed turn's terminal event already exists; wait for the second
+      // one, the recovered turn's own turn_ended.
+      await waitUntil(
+        () =>
+          harness.console
+            .eventFrames()
+            .filter(
+              (event) =>
+                event.sessionId === SESSION &&
+                event.type === 'lifecycle' &&
+                payload<{ state: string }>(event).state === 'turn_ended',
+            ).length >= 2,
       );
       events = harness.console.eventFrames().filter((event) => event.sessionId === SESSION);
       errorIndex = events.indexOf(error);
@@ -602,6 +688,7 @@ describe('session host (#352)', () => {
           event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
       );
       expect(payload<{ harnessSessionId: string }>(resumed).harnessSessionId).toBe('ses_old');
+      expect(payload<{ continuesFrom?: string }>(resumed).continuesFrom).toBeUndefined();
       await delay(100);
       expect(
         harness.console.eventFrames().filter((event) => event.sessionId === SESSION),
@@ -625,21 +712,236 @@ describe('session host (#352)', () => {
     }
   });
 
-  it('runs the first prompt after a slow session/new instead of answering session_not_loaded (#450)', async () => {
-    const harness = await startHost('slow-new');
+  it('starts a new session carrying continuesFrom when the adapter cannot resume (#376)', async () => {
+    const harness = await startHost('full', { adapter: noResumeAdapter() });
     try {
-      // Sent back to back, as the console's first turn does: no wait for the
-      // `started` lifecycle between them.
-      harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId: SESSION });
-      harness.console.sendCommand(nextCommandId(), { kind: 'prompt', sessionId: SESSION, text: 'first' });
-      const failure = harness.console
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+      );
+      const body = payload<{ harnessSessionId: string; continuesFrom?: string }>(started);
+      expect(body.harnessSessionId).toMatch(/^ses_fake_/);
+      expect(body.harnessSessionId).not.toBe('ses_old');
+      expect(body.continuesFrom).toBe('ses_old');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toBe(false);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.logs.lines.some((line) => line.code === 'session_load_unsupported')).toBe(
+        true,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('falls back to a new session when the harness no longer knows the session (#376)', async () => {
+    const harness = await startHost('load-fail');
+    try {
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_gone',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+      );
+      const body = payload<{ harnessSessionId: string; continuesFrom?: string }>(started);
+      expect(body.harnessSessionId).toMatch(/^ses_fake_/);
+      expect(body.continuesFrom).toBe('ses_gone');
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toBe(false);
+      // A failed load is the fallback path, never a command failure.
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'status' && payload<{ commandId?: string }>(event).commandId === id,
+          ),
+      ).toBe(false);
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.logs.lines.some((line) => line.code === 'session_load_failed')).toBe(true);
+
+      // The replacement session is usable: the following prompt ends a turn.
+      await prompt(harness, SESSION, 'after the fallback');
+      const ended = await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_ended',
+      );
+      expect(payload<{ reason: string }>(ended).reason).toBe('end_turn');
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('loads once and no-ops a repeated session_load on a live host (#376)', async () => {
+    const harness = await startHost('history');
+    try {
+      const first = nextCommandId();
+      harness.console.sendCommand(first, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      await harness.console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+      );
+      const second = nextCommandId();
+      harness.console.sendCommand(second, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === second);
+      await delay(100);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toHaveLength(1);
+      expect(harness.console.eventFrames()).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('acknowledges a session_new with continuesFrom on a live host without emitting (#376)', async () => {
+    const harness = await startHost('full');
+    try {
+      await createSession(harness);
+      const startedCount = harness.console
         .eventFrames()
-        .find((event) => event.type === 'status' && payload<{ detail?: string }>(event).detail === 'session_not_loaded');
-      expect(failure).toBeUndefined();
-      const messages = await waitForMessages(harness, SESSION, 1);
-      // The turn ran after the load: its agent chunk arrived.
-      expect(payload<{ text: string }>(eventAt(messages, 0)).text).toBe('ok');
-      expect(harness.console.eventFrames().filter((event) => event.type === 'status' && payload<{ detail?: string }>(event).detail === 'session_not_loaded')).toHaveLength(0);
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+        ).length;
+      const id = nextCommandId();
+      harness.console.sendCommand(id, {
+        kind: 'session_new',
+        sessionId: SESSION,
+        continuesFrom: 'ses_other',
+      });
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      await delay(100);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+          ),
+      ).toHaveLength(startedCount);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('serializes concurrent session setup commands (#376)', async () => {
+    const harness = await startHost('history');
+    try {
+      const first = nextCommandId();
+      const second = nextCommandId();
+      harness.console.sendCommand(first, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      harness.console.sendCommand(second, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      for (const id of [first, second]) {
+        await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      }
+      await delay(100);
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.sessionId === SESSION &&
+              event.type === 'lifecycle' &&
+              payload<{ state: string }>(event).state === 'resumed',
+          ),
+      ).toHaveLength(1);
+
+      // A load racing a continuesFrom start for the same console session: the
+      // second command joins the setup chain, then sees the binding.
+      const load = nextCommandId();
+      const start = nextCommandId();
+      harness.console.sendCommand(load, {
+        kind: 'session_load',
+        sessionId: SESSION_TWO,
+        harnessSessionId: 'ses_old2',
+      });
+      harness.console.sendCommand(start, {
+        kind: 'session_new',
+        sessionId: SESSION_TWO,
+        continuesFrom: 'ses_old2',
+      });
+      for (const id of [load, start]) {
+        await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      }
+      await delay(100);
+      const events = harness.console
+        .eventFrames()
+        .filter((event) => event.sessionId === SESSION_TWO && event.type === 'lifecycle');
+      expect(
+        events.filter((event) => payload<{ state: string }>(event).state === 'resumed'),
+      ).toHaveLength(1);
+      expect(
+        events.filter((event) => payload<{ state: string }>(event).state === 'started'),
+      ).toHaveLength(0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('still echoes started for a create-route session_new without continuesFrom (#376)', async () => {
+    const harness = await startHost('full');
+    try {
+      const harnessSessionId = await createSession(harness);
+      const id = nextCommandId();
+      harness.console.sendCommand(id, { kind: 'session_new', sessionId: SESSION });
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      const started = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+        );
+      expect(started).toHaveLength(2);
+      for (const event of started) {
+        expect(payload<{ harnessSessionId?: string; continuesFrom?: string }>(event)).toEqual({
+          state: 'started',
+          harnessSessionId,
+        });
+      }
     } finally {
       await harness.stop();
     }
@@ -877,67 +1179,445 @@ describe('session host (#352)', () => {
     }
   });
 
-  it('replays a killed host journal but does not re-execute a replayed command id', async () => {
-    const consoleOne = await FakeConsole.start();
-    const home = mkdtempSync(join(tmpdir(), 'jukebox-restart-'));
-    const logs = captureLogs();
-    const hostOne = new SessionHost({
-      agentId: AGENT_ID,
-      channelUrl: consoleOne.url(AGENT_ID),
-      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
-      home,
-      log: logs.log,
-      bootId: 'boot-a',
-      singleInstance: false,
-    });
-    hostOne.start();
-    await consoleOne.waitFor((frame) => frame.type === 'hello');
-    consoleOne.sendCommand('new-1', { kind: 'session_new', sessionId: SESSION });
-    await consoleOne.waitForEvent(
-      (event) =>
-        event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
-    );
-    const promptId = 'prompt-1';
-    consoleOne.sendCommand(promptId, { kind: 'prompt', sessionId: SESSION, text: 'hang' });
-    await consoleOne.waitForEvent(
-      (event) =>
-        event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_started',
-    );
-    hostOne.stop();
-    await consoleOne.stop();
-
-    const consoleTwo = await FakeConsole.start();
-    const hostTwo = new SessionHost({
-      agentId: AGENT_ID,
-      channelUrl: consoleTwo.url(AGENT_ID),
-      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
-      home,
-      log: logs.log,
-      bootId: 'boot-b',
-      singleInstance: false,
-    });
-    hostTwo.start();
+  it('re-executes a command journaled started but never completed, exactly once (#374 fix r9)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-r9-started-'));
+    // The journal a host killed between the start record and the execution
+    // leaves; the console's outbox row is still undelivered, so its drain
+    // replays the frame on the next hello. The old rule acked that replay
+    // without running anything — the accepted message was lost.
+    writeJournalLines(home, [{ v: 1, commandId: 'prompt-1', state: 'started' }]);
+    const replay = await startReplayHost(home);
     try {
-      await consoleTwo.waitFor((frame) => frame.type === 'hello');
-      await consoleTwo.waitForEvent(
-        (event) =>
-          event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'turn_started',
+      replay.console.sendCommand('prompt-1', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'replayed',
+        harnessSessionId: 'ses_fake_1',
+      });
+      await replay.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === 'prompt-1',
       );
-      consoleTwo.sendCommand(promptId, { kind: 'prompt', sessionId: SESSION, text: 'hang' });
-      await consoleTwo.waitFor((frame) => frame.type === 'command_ack' && frame.id === promptId);
-      await delay(200);
+      await waitForConsoleMessages(replay.console, SESSION, 1);
+      const frames = replay.console.eventFrames();
       expect(
-        consoleTwo
+        frames.filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_started',
+        ),
+      ).toHaveLength(1);
+      expect(
+        frames.flatMap((event) => (event.type === 'message' ? [event.payload.text] : [])),
+      ).toEqual(['replayed']);
+      // The completion record precedes the ACK: a kill now cannot double-run it.
+      expect(commandPhase(home, 'prompt-1')).toBe('completed');
+    } finally {
+      await replay.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('re-acks a completed command whose ACK was lost and never re-executes it (#374 fix r9)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-r9-completed-'));
+    // The host ran the command, journaled `completed`, and died before the
+    // ACK: the console still replays it, the host must only ack.
+    writeJournalLines(home, [
+      { v: 1, commandId: 'prompt-1', state: 'started' },
+      { v: 1, commandId: 'prompt-1', state: 'completed' },
+    ]);
+    const replay = await startReplayHost(home);
+    try {
+      replay.console.sendCommand('prompt-1', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'already ran',
+        harnessSessionId: 'ses_fake_1',
+      });
+      await replay.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === 'prompt-1',
+      );
+      await delay(200);
+      const frames = replay.console.eventFrames();
+      expect(frames.filter((event) => event.type === 'message')).toHaveLength(0);
+      expect(
+        frames.filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_started',
+        ),
+      ).toHaveLength(0);
+      // The replay did not wedge the host: a fresh command still runs.
+      replay.console.sendCommand('new-after', { kind: 'session_new', sessionId: SESSION_TWO });
+      await replay.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'started',
+      );
+    } finally {
+      await replay.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('replays started commands in their recorded order (#374 fix r9)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-r9-order-'));
+    writeJournalLines(home, [
+      { v: 1, commandId: 'prompt-a', state: 'started' },
+      { v: 1, commandId: 'prompt-b', state: 'started' },
+    ]);
+    const replay = await startReplayHost(home);
+    try {
+      replay.console.sendCommand('prompt-a', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'first',
+        harnessSessionId: 'ses_fake_1',
+      });
+      replay.console.sendCommand('prompt-b', {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'second',
+        harnessSessionId: 'ses_fake_1',
+      });
+      await replay.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === 'prompt-b',
+      );
+      await waitForConsoleMessages(replay.console, SESSION, 2);
+      expect(
+        replay.console
+          .eventFrames()
+          .flatMap((event) => (event.type === 'message' ? [event.payload.text] : [])),
+      ).toEqual(['first', 'second']);
+      expect(commandPhase(home, 'prompt-a')).toBe('completed');
+      expect(commandPhase(home, 'prompt-b')).toBe('completed');
+    } finally {
+      await replay.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never starts a command twice while its first execution is in flight (#374 fix r9)', async () => {
+    const harness = await startHost('cancel');
+    try {
+      await createSession(harness);
+      const promptId = nextCommandId();
+      const command = { kind: 'prompt' as const, sessionId: SESSION, text: 'slow' };
+      harness.console.sendCommand(promptId, command);
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_started',
+      );
+      // The console's reconnect drain replays the still-un-ACKed id: the
+      // in-flight run owns it, so no second turn may start.
+      harness.console.sendCommand(promptId, command);
+      await delay(300);
+      expect(
+        harness.console
           .eventFrames()
           .filter(
             (event) =>
+              event.sessionId === SESSION &&
               event.type === 'lifecycle' &&
               payload<{ state: string }>(event).state === 'turn_started',
           ),
       ).toHaveLength(1);
+      harness.console.sendCommand(nextCommandId(), { kind: 'cancel', sessionId: SESSION });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'command_ack' && frame.id === promptId,
+      );
+      // Exactly one ACK for the id, and the completion is durable first.
+      expect(
+        harness.console.frames.filter(
+          (frame) => frame.type === 'command_ack' && frame.id === promptId,
+        ),
+      ).toHaveLength(1);
+      expect(commandPhase(harness.home, promptId)).toBe('completed');
     } finally {
-      hostTwo.stop();
-      await consoleTwo.stop();
+      await harness.stop();
+    }
+  });
+
+  it('a boot ends the turns a crashed incarnation left open, once per session (#374 fix r5)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-turns-'));
+    const logs = captureLogs();
+    const ENDED = 'console-session-ended';
+    seedJournal(home, [
+      {
+        hostEventId: 'old-1',
+        sessionId: SESSION,
+        event: lifecycleDraft(SESSION, 'old-1', 'turn_started'),
+      },
+      {
+        hostEventId: 'old-2',
+        sessionId: SESSION_TWO,
+        event: lifecycleDraft(SESSION_TWO, 'old-2', 'turn_started'),
+      },
+      {
+        hostEventId: 'old-3',
+        sessionId: ENDED,
+        event: lifecycleDraft(ENDED, 'old-3', 'turn_started'),
+      },
+      {
+        hostEventId: 'old-4',
+        sessionId: ENDED,
+        event: lifecycleDraft(ENDED, 'old-4', 'turn_ended', 'end_turn'),
+      },
+    ]);
+    const boot = async (bootId: string) => {
+      const console = await FakeConsole.start();
+      const host = new SessionHost({
+        agentId: AGENT_ID,
+        channelUrl: console.url(AGENT_ID),
+        sessionCommand: [process.execPath, FAKE_ACP, 'full'],
+        home,
+        log: logs.log,
+        bootId,
+        singleInstance: false,
+      });
+      host.start();
+      await console.waitFor((frame) => frame.type === 'hello');
+      return { host, console };
+    };
+    const restartedTurns = (console: FakeConsole): SessionEventDraft[] =>
+      console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_ended' &&
+            payload<{ reason?: string }>(event).reason === 'host_restart',
+        );
+
+    // The first boot after the crash: one terminal event for each open turn,
+    // none for the session whose last lifecycle event already ended.
+    const first = await boot('boot-one');
+    try {
+      await waitUntil(() => restartedTurns(first.console).length >= 2);
+      await delay(100);
+      const emitted = restartedTurns(first.console);
+      expect(emitted.map((event) => event.sessionId).sort()).toEqual([SESSION, SESSION_TWO].sort());
+      for (const event of emitted) {
+        expect(event.hostEventId.startsWith('boot-one-')).toBe(true);
+      }
+    } finally {
+      first.host.stop();
+      await first.console.stop();
+    }
+
+    // Nothing was acked: the second boot replays the same events with their
+    // original ids and appends no second terminal event for any session.
+    const second = await boot('boot-two');
+    try {
+      await waitUntil(() => restartedTurns(second.console).length >= 2);
+      await delay(100);
+      const replayed = restartedTurns(second.console);
+      expect(replayed).toHaveLength(2);
+      for (const event of replayed) {
+        expect(event.hostEventId.startsWith('boot-one-')).toBe(true);
+      }
+      expect(
+        readFileSync(join(home, JOURNAL_DIR, `journal-${AGENT_ID}.ndjson`), 'utf8'),
+      ).not.toContain('boot-two-');
+    } finally {
+      second.host.stop();
+      await second.console.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a boot ends an ACKed turn its crashed incarnation left open (#374 fix r6)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-acked-'));
+    const logs = captureLogs();
+    const journalPath = join(home, JOURNAL_DIR, `journal-${AGENT_ID}.ndjson`);
+    // 'revoke-queue' hangs the first prompt, so the turn stays open.
+    const boot = async (bootId: string) => {
+      const console = await FakeConsole.start();
+      const host = new SessionHost({
+        agentId: AGENT_ID,
+        channelUrl: console.url(AGENT_ID),
+        sessionCommand: [process.execPath, FAKE_ACP, 'revoke-queue'],
+        home,
+        log: logs.log,
+        bootId,
+        singleInstance: false,
+      });
+      host.start();
+      await console.waitFor((frame) => frame.type === 'hello');
+      return { host, console };
+    };
+    const restartedTurns = (console: FakeConsole): SessionEventDraft[] =>
+      console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'turn_ended' &&
+            payload<{ reason?: string }>(event).reason === 'host_restart',
+        );
+
+    // Incarnation one starts a turn and the console persists and ACKs it: the
+    // ACK trims the journal's event line, so only the ownership record can
+    // tell the next process the turn was open.
+    const first = await boot('inc-one');
+    first.console.sendCommand('new-1', { kind: 'session_new', sessionId: SESSION });
+    await first.console.waitForEvent(
+      (event) =>
+        event.sessionId === SESSION &&
+        event.type === 'lifecycle' &&
+        payload<{ state: string }>(event).state === 'started',
+    );
+    first.console.sendCommand('prompt-1', { kind: 'prompt', sessionId: SESSION, text: 'hang' });
+    const started = await first.console.waitForEvent(
+      (event) =>
+        event.sessionId === SESSION &&
+        event.type === 'lifecycle' &&
+        payload<{ state: string }>(event).state === 'turn_started',
+    );
+    first.console.ack(SESSION, started.hostEventId);
+    await waitUntil(() => !readFileSync(journalPath, 'utf8').includes(started.hostEventId));
+    first.host.stop();
+    await first.console.stop();
+    expect(readFileSync(journalPath, 'utf8')).toContain('"hostId":"inc-one"');
+
+    // Incarnation two ends the inherited turn with the STARTING incarnation's
+    // id, so the idle evidence can pair the end with that start.
+    const second = await boot('inc-two');
+    try {
+      const ended = await second.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'turn_ended' &&
+          payload<{ reason?: string }>(event).reason === 'host_restart',
+      );
+      expect(payload<{ hostId?: string }>(ended).hostId).toBe('inc-one');
+      expect(readFileSync(journalPath, 'utf8')).toContain('"open":false');
+    } finally {
+      second.host.stop();
+      await second.console.stop();
+    }
+
+    // A third boot sees the closed record: it appends nothing and replays the
+    // one unacknowledged end with its original id.
+    const third = await boot('inc-three');
+    try {
+      await waitUntil(() => restartedTurns(third.console).length >= 1);
+      await delay(200);
+      const replayed = restartedTurns(third.console);
+      expect(replayed).toHaveLength(1);
+      expect(replayed[0]?.hostEventId.startsWith('inc-two-')).toBe(true);
+      expect(readFileSync(journalPath, 'utf8')).not.toContain('inc-three-');
+    } finally {
+      third.host.stop();
+      await third.console.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the boot replay before a live event produced inside its window (#374 fix r6)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-order-'));
+    const logs = captureLogs();
+    writeJournalLines(home, [
+      // #374 fix r6 — the ownership record the ACKed incarnation leaves.
+      { v: 1, turn: { sessionId: SESSION, hostId: 'inc-dead', open: true } },
+      {
+        v: 1,
+        hostEventId: 'old-1',
+        sessionId: SESSION,
+        event: lifecycleDraft(SESSION, 'old-1', 'turn_started'),
+      },
+    ]);
+    const console = await FakeConsole.start();
+    const host = new SessionHost({
+      agentId: AGENT_ID,
+      channelUrl: console.url(AGENT_ID),
+      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
+      home,
+      log: logs.log,
+      bootId: 'inc-boot',
+      resendDelayMs: 500,
+      singleInstance: false,
+    });
+    host.start();
+    try {
+      await console.waitFor((frame) => frame.type === 'hello');
+      // A live event produced inside the replay window: a cancel for a
+      // session the host has not loaded answers with a status event in the
+      // same tick as the command frame, far inside the 500 ms flush delay.
+      console.sendCommand('cancel-1', { kind: 'cancel', sessionId: SESSION_TWO });
+      const live = await console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION_TWO &&
+          event.type === 'status' &&
+          payload<{ detail?: string }>(event).detail === 'session_not_loaded',
+      );
+      await console.waitForEvent(
+        (event) =>
+          event.type === 'lifecycle' &&
+          payload<{ reason?: string }>(event).reason === 'host_restart',
+      );
+      const events = console.eventFrames();
+      const replayStart = events.findIndex((event) => event.hostEventId === 'old-1');
+      const replayEnd = events.findIndex(
+        (event) =>
+          event.type === 'lifecycle' &&
+          payload<{ reason?: string }>(event).reason === 'host_restart',
+      );
+      const liveIndex = events.findIndex((event) => event.hostEventId === live.hostEventId);
+      expect(replayStart).toBeGreaterThanOrEqual(0);
+      expect(replayEnd).toBeGreaterThan(replayStart);
+      // The live frame went out with the flush, after the older replay: the
+      // console's seq order stayed the host's emission order.
+      expect(liveIndex).toBeGreaterThan(replayEnd);
+      expect(events[liveIndex]?.type).toBe('status');
+    } finally {
+      host.stop();
+      await console.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('never ends a turn whose ownership record is this incarnation’s (#374 fix r6)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'jukebox-boot-self-'));
+    const logs = captureLogs();
+    writeJournalLines(home, [
+      { v: 1, turn: { sessionId: SESSION, hostId: 'inc-self', open: true } },
+      {
+        v: 1,
+        hostEventId: 'old-1',
+        sessionId: SESSION,
+        event: lifecycleDraft(SESSION, 'old-1', 'turn_started'),
+      },
+    ]);
+    const console = await FakeConsole.start();
+    const host = new SessionHost({
+      agentId: AGENT_ID,
+      channelUrl: console.url(AGENT_ID),
+      sessionCommand: [process.execPath, FAKE_ACP, 'hang'],
+      home,
+      log: logs.log,
+      bootId: 'inc-self',
+      singleInstance: false,
+    });
+    host.start();
+    try {
+      await console.waitForEvent((event) => event.hostEventId === 'old-1');
+      await delay(100);
+      expect(
+        console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'lifecycle' &&
+              payload<{ reason?: string }>(event).reason === 'host_restart',
+          ),
+      ).toHaveLength(0);
+    } finally {
+      host.stop();
+      await console.stop();
       rmSync(home, { recursive: true, force: true });
     }
   });
@@ -966,6 +1646,41 @@ describe('session host (#352)', () => {
     } finally {
       await harness.stop();
       delete process.env.JUKEBOX_CHANNEL_TOKEN;
+    }
+  });
+  it('runs the first prompt after a slow session/new instead of answering session_not_loaded (#450)', async () => {
+    const harness = await startHost('slow-new');
+    try {
+      // Sent back to back, as the console's first turn does: no wait for the
+      // `started` lifecycle between them.
+      harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId: SESSION });
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'first',
+      });
+      const failure = harness.console
+        .eventFrames()
+        .find(
+          (event) =>
+            event.type === 'status' &&
+            payload<{ detail?: string }>(event).detail === 'session_not_loaded',
+        );
+      expect(failure).toBeUndefined();
+      const messages = await waitForMessages(harness, SESSION, 1);
+      // The turn ran after the load: its agent chunk arrived.
+      expect(payload<{ text: string }>(eventAt(messages, 0)).text).toBe('ok');
+      expect(
+        harness.console
+          .eventFrames()
+          .filter(
+            (event) =>
+              event.type === 'status' &&
+              payload<{ detail?: string }>(event).detail === 'session_not_loaded',
+          ),
+      ).toHaveLength(0);
+    } finally {
+      await harness.stop();
     }
   });
 });

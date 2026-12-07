@@ -16,6 +16,9 @@ import type {
 import {
   AGENT_ID_PATTERN,
   agentSandboxName,
+  DEFAULT_IDLE_STOP_MINUTES,
+  DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+  DEFAULT_MAX_KEEP_RUNNING_MINUTES,
   HARNESS_NAMES,
   platformEnvConflicts,
 } from '@agents-jukebox/shared';
@@ -72,6 +75,10 @@ export function makeQuotasUsage(over: Partial<QuotasUsage> = {}): QuotasUsage {
     maxAgentsPerUser: 5,
     maxRunningAgentsPerUser: 2,
     maxKeptVolumesPerUser: 5,
+    // #374 — the migration-seeded idle periods and keep-running cap.
+    idleStopMinutes: DEFAULT_IDLE_STOP_MINUTES,
+    idleStopTerminalMinutes: DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+    maxKeepRunningMinutes: DEFAULT_MAX_KEEP_RUNNING_MINUTES,
     ownedAgents: 0,
     runningAgents: 0,
     keptVolumes: 0,

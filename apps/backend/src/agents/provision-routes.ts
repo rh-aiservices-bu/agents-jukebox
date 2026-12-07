@@ -66,7 +66,7 @@ import { composeAgentPolicy } from '../policy/filesystem.js';
 import { adminCeilingAllows } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import { computeAgentSetup } from './agent-setup.js';
-import { checkRunningCap } from './routes.js';
+import { checkRunningCap } from './running-cap.js';
 
 export interface ProvisionRouteDeps {
   store: AgentStore;
@@ -444,7 +444,10 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
           if (refusal !== undefined) {
             throw new ProvisionStartCapRefused(refusal);
           }
-          await runtime.start(agent);
+          // #372 — the durable running intent; the reconciler starts the
+          // sandbox. A synchronous gateway start here would leave the row's
+          // desired state at `stopped` and the next reconcile would undo it.
+          await runtime.requestStart(agent, { type: 'user', sub: caller.sub });
         },
         statusOf: (agent) => runtime.statusOf(agent),
         recordPendingOpenings: (agentId, hosts) => store.setOfferingPendingOpenings(agentId, hosts),

@@ -204,6 +204,7 @@ export async function createEnumerationApp(deps?: {
       // #356 — the route registers; the auth gate answers before any decide.
       permissions: sessions.permissions,
       permissionTimeoutS: 300,
+      sessionResumeSupported: async () => false,
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
     },

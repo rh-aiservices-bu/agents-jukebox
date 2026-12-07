@@ -197,7 +197,7 @@ describe('AgentLifecycleActions', () => {
   it('clicking Start calls POST /api/agents/<id>/start with body {}, then refreshes the list', async () => {
     const mock = stubApi({
       [`POST /api/agents/${AGENT_ID}/start`]: {
-        status: 202,
+        status: 200,
         body: { id: AGENT_ID, status: 'starting' },
       },
       'GET /api/agents': {
@@ -227,7 +227,7 @@ describe('AgentLifecycleActions', () => {
           resolveStart = () =>
             resolve({
               ok: true,
-              status: 202,
+              status: 200,
               json: async () => ({ id: AGENT_ID, status: 'starting' }),
             });
         }),

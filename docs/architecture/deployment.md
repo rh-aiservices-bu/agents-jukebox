@@ -106,16 +106,22 @@ consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
 plus a purge of expired rows on every mint bounds the table — single use
 holds across replicas and under concurrency, so ticket statelessness is no
 longer a reason for one replica. What remains per pod: (1) `#179`'s
-per-agent lifecycle/config locks (`agents/agent-lock.ts`) — no DB-level
-lock guard is built; (2) the live-revocation registry
+per-agent config/delete locks and the credential/approval locks
+(`agents/agent-lock.ts`) — no DB-level lock guard is built for those;
+during a rollout the reconciler's DB lease (#372, ADR-018) is cross-pod
+but the config writes are not, so two pods can still race a config PUT;
+(2) the live-revocation registry
 (`term/revocation.ts`) — a share replacement closes only the sockets
 registered on the pod that served it; (3) the per-agent/per-user socket
 caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
-the effective cap. The chart pins no pod update strategy, so
+the effective cap. Lifecycle is **no longer** a per-pod fact: start/stop/
+recreate write the desired state and a PostgreSQL-leased reconciler
+converges the sandbox, so #271 still holds for the other three facts, not
+for lifecycle. The chart pins no pod update strategy, so
 Kubernetes' default RollingUpdate briefly runs old and new pods side by
-side during a rollout — inside that window the locks, the registry and
-the caps are per pod. Scaling out (or a long-lived two-pod window) needs
-those three shared, not the ticket store.
+side during a rollout — inside that window the config locks, the
+registry and the caps are per pod. Scaling out (or a long-lived two-pod
+window) needs those three shared, not the ticket store.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -576,15 +582,15 @@ console's own ServiceAccount namespace — leave it unset.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | How long `DELETE /api/agents/:id` and `recreate` wait for the gateway to confirm the sandbox is gone before answering `504 agent_runtime_timeout`. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both delete legs — the admission RPC and the `waitDeleted` poll — use this value, so the sandbox leg is up to `2 ×` it plus the volume step; the #236 credential teardown is budget-bounded rather than unbounded: the DELETE derives one budget of `lockWaitMs + 2 × deleteTimeoutMs + 10 s − 5 s` (`agents/delete-budget.ts`, 125 s at these defaults) and starts a credential row only while the remaining budget funds both of its gateway calls (`2 × agentGateway.rpcTimeoutMs`) plus the volume step's own 10 s reserve — 40 s at the defaults. A step the budget cannot fund answers the fixed `502 credential_teardown_failed` with the row, the volume and the credential rows kept, so a retry converges; at the pathological bound (every gateway delete hitting its 15 s deadline) a 20-credential agent can need ~7 converging attempts. Raising `agentGateway.rpcTimeoutMs` widens that per-credential worst case and shrinks how many rows fit per attempt. |
-| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long a lifecycle/config operation (DELETE, start/stop/recreate, config PUT — #179), a credential POST (#176), a credential DELETE (#235, the same per-agent lock) or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) waits for the agent's per-agent lock before answering `409 agent_busy`; the 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a lifecycle holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and a lifecycle op queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its three teardown RPCs — the provider detach from the agent's sandbox (#248), then the provider delete and the profile delete, each bounded by `GATEWAY_RPC_TIMEOUT_MS` — so its wait plus that span is at most `lockWaitMs + 3 × 15 s` = 30 s + 45 s = ≤ 75 s at the defaults, inside `route.timeoutSeconds` (130 s) (#235, #248). Raising `GATEWAY_RPC_TIMEOUT_MS` re-prices that worst case, so it must be re-checked against `route.timeoutSeconds`. Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a CONTENDED lifecycle op adds its full wait in front of the delete/create steps — a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default), while a contended recreate adds its create and two reads on top of the same delete legs (~180 s, NOT covered; raise `route.timeoutSeconds` on recreate-heavy installs) (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
+| `agentRuntime.deleteTimeoutMs` | `AGENT_SANDBOX_DELETE_TIMEOUT_MS` | `45000` | The delete bound used by the synchronous `DELETE /api/agents/:id` (it waits for the gateway to confirm the sandbox is gone before clearing the row and the volume; a timeout answers `504 agent_runtime_timeout`) and by the reconciler's `recreate` step (`deleteAndWait` in `agents/runtime.ts`). Start/Stop/Recreate routes do not wait for the gateway: they write the desired state and answer `200` with the projected status, and the reconciler owns the gateway calls under its PostgreSQL lease (#372, ADR-018) — the lease TTL envelope covers both delete legs. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. `agentRuntime: null` (the chart's nil-safe default) renders nothing, falling back to the backend's compiled-in `45000`. Raising it past roughly 70 s needs `route.timeoutSeconds` raised too (below): both DELETE legs — the admission RPC and the `waitDeleted` poll — use this value, so DELETE's sandbox leg is up to `2 ×` it plus the volume step; the #236 credential teardown is budget-bounded rather than unbounded: the DELETE derives one budget of `lockWaitMs + 2 × deleteTimeoutMs + 10 s − 5 s` (`agents/delete-budget.ts`, 125 s at these defaults) and starts a credential row only while the remaining budget funds both of its gateway calls (`2 × agentGateway.rpcTimeoutMs`) plus the volume step's own 10 s reserve — 40 s at the defaults. A step the budget cannot fund answers the fixed `502 credential_teardown_failed` with the row, the volume and the credential rows kept, so a retry converges; at the pathological bound (every gateway delete hitting its 15 s deadline) a 20-credential agent can need ~7 converging attempts. Raising `agentGateway.rpcTimeoutMs` widens that per-credential worst case and shrinks how many rows fit per attempt. |
+| `agentRuntime.lockWaitMs` | `AGENT_LOCK_WAIT_TIMEOUT_MS` | `30000` | How long an operation that still takes the in-process per-agent lock — a configuration write (config PUT — #179 — or the credential POST/DELETE — #176/#235, the same lock), a synchronous `DELETE /api/agents/:id`, or a network-request approval (#175, its OWN per-agent `network-approval:` key space, so an approval never queues behind a lifecycle holder) — waits for it before answering `409 agent_busy`. Start/Stop/Recreate no longer take this lock: the routes write the desired state and answer `200` with the projected status, and the reconciler's PostgreSQL lease serializes the gateway steps across replicas (#372, ADR-018). The 409'd operation is CANCELLED, not deferred — it never runs after the 409. Accepted range 1000–80000 (integer, pattern `^[1-9][0-9]{3,4}$`); the backend refuses to start on an out-of-range value. 30 s is the chosen wait bound, not an RPC deadline: a config-write holder is bounded by one mutating RPC (`GATEWAY_RPC_CREATE_TIMEOUT_MS`), but a credential POST's holder spans a profile import and a provider create (each up to that deadline) plus database and ceiling work, so a single holder can exceed 30 s and an operation queued behind it answers `409` — correct (the agent IS busy). A credential DELETE's holder span is its three teardown RPCs — the provider detach from the agent's sandbox (#248), then the provider delete and the profile delete, each bounded by `GATEWAY_RPC_TIMEOUT_MS` — so its wait plus that span is at most `lockWaitMs + 3 × 15 s` = 30 s + 45 s = ≤ 75 s at the defaults, inside `route.timeoutSeconds` (130 s) (#235, #248). Raising `GATEWAY_RPC_TIMEOUT_MS` re-prices that worst case, so it must be re-checked against `route.timeoutSeconds`. Chart-reachable through `agentRuntime.lockWaitMs` (nil-safe like `deleteTimeoutMs`). Route-timeout interaction (#179, #236): a contended config write or DELETE adds its full wait in front of its own steps; a contended DELETE is roughly `lockWaitMs + 2×deleteTimeoutMs + volume` (~130 s, covered by the 130 s default). Start/Stop/Recreate add nothing to `route.timeoutSeconds`: no gateway call runs inside the request — the reconciler's step runs under its lease after the route has answered (the `route.timeoutSeconds` paragraph in the values block below carries the same arithmetic). |
 
 ### `agentGateway.*` (#181)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `agentGateway.rpcTimeoutMs` | `GATEWAY_RPC_TIMEOUT_MS` | `15000` | The per-call deadline on the console→gateway facade's read/list calls and the start/stop admission legs (connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout` header, which the gateway can enforce server-side). DELETE's sandbox-removal admission is NOT bounded here: it uses `agentRuntime.deleteTimeoutMs` (#236, so a slow controller admission is not misclassified), and a deadline abort on it scopes as 409 `lifecycle_outcome_unknown` while keeping the row and volume (#224). A deadline abort on the other mutating RPCs classifies as 409 `agent_busy` (outcome uncertain, no automatic second attempt); on a read it maps to the route's sanitized 5xx. The credential teardown prices one credential row at `2 ×` this value and the DELETE's budget admits only rows it can fund (#236). The two interactive exec streams stay unbounded by design. Accepted range: any positive integer — the backend fails loud at boot on `0` or an unparsable value. Nil-safe chart key: a release predating it renders nothing (backend default 15000). |
-| `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). |
+| `agentGateway.rpcCreateTimeoutMs` | `GATEWAY_RPC_CREATE_TIMEOUT_MS` | `30000` | The per-call deadline on the facade's create/import/update calls (a provider import carries a profile body; a create provisions). Same contract, fail-loud and nil-safety as `rpcTimeoutMs` (backend default 30000). `deleteAndWait`'s admission and wait legs are both bounded by `agentRuntime.deleteTimeoutMs`; `route.timeoutSeconds` (130 s) covers `2 ×` that plus the volume/lock legs (#236). The reconciler's lease TTL is derived from this bound at boot (#372, ADR-018), so raising it also lengthens the crash-recovery window — the time a crashed worker's agent stays leased. |
 
 ### `agentLimits.*` (#139, #143)
 
@@ -625,7 +631,7 @@ out-of-range value at boot — the schema just fails the deploy earlier.
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the presence collector stops, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
+| `shutdown.graceMs` | `SHUTDOWN_GRACE_MS` | `30000` | How long the backend drains after `SIGTERM`/`SIGINT` before force-exiting. On signal: new requests answer `503` (Fastify `return503OnClosing`), live terminal sockets close `1001` (the frontend's retryable close branch auto-reconnects to the replacement pod), the reconciler stops **first** (its timer is cleared: no new tick starts, though a tick already in flight can still claim one more batch before it observes the stop; its current step is not canceled and its lease heartbeat stops when the process does — a step cut at pool close leaves its lease to expire and the next pod/boot retries, idempotent by design, #372/ADR-018), then the presence collector, the permission and retention sweeps, then the Fastify `onClose` hooks run (DB pool `end()`, `wss.close()`); clean drain exits 0, an overrun force-exits 1. Accepted range 1000–120000 (integer); the backend refuses to start on an out-of-range value. Nil-safe chart key: a release predating it renders nothing (backend default 30000). |
 
 The chart's console container adds `lifecycle.preStop` (`sleep 5` — the
 OpenShift Route/Service stops sending new connections to the pod before
@@ -657,6 +663,12 @@ database rows.
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
 | `sessions.permissionTimeoutSeconds` | `SESSION_PERMISSION_TIMEOUT_S` | `300` | How long a pending session permission request may stay unanswered before the console's sweeper expires it (`expired` event + `deny` command + one `session.permission` audit line). Positive integer; the backend fails loud at boot on `0` or a non-integer (`positiveIntEnv`), and `values.schema.json` rejects `< 1` before render. Nil-safe chart key: a release predating it renders nothing and the compiled-in default (300) applies. Two consumers from the one loaded value: the console's row `expires_at` + sweep cadence (`clamp(timeout/4, 1 s, 30 s)`), and the sandbox's `JUKEBOX_PERMISSION_TIMEOUT_S` (#354's runtime composition) for the host's own backstop at **setting + 30 s**. Both sides deny; whichever fires first wins and the other is a no-op. Deploy-time only — no per-agent, per-session or per-request override. |
+
+### `sessions.wakeTimeoutSeconds` (#375)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.wakeTimeoutSeconds` | `SESSION_WAKE_TIMEOUT_S` | `300` | How long the chat shows the waking state after a message to a stopped agent before reporting the failure (#375). Served to the client in the message 202 and in the cap refusal's 409 (so the retried start is bounded the same way); the stored message is never expired or dropped. Positive integer; the backend fails loud at boot on `0`/non-integers (`positiveIntEnv`) and `values.schema.json` rejects `< 1`. Nil-safe chart key: a release predating it renders nothing and the compiled default (300) applies. |
 
 ### `sessions.retentionDays` (#362)
 
@@ -798,6 +810,121 @@ today, `raw.githubusercontent.com` for documents and `codeload.github.com`
 for skill directories (#368) — or every reference answers
 `offering_source_unavailable`.
 
+### Reconciler and lease (#372)
+
+The declarative lifecycle has **no chart value**: the loop's cadence and
+bounds are compiled constants (`reconciler/loop.ts`, `lease.ts`) with test
+seams, and the projection and lease live in `agent_runtime` (the intent is
+`agents.desired_state`; migration `026`, with `028`'s
+`chat_composed`/`intent_version`, `029`'s idle fields and `031`'s
+`running_since`). One loop runs per console replica,
+and every replica is safe on the lifecycle path: a due row is claimed with
+`FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
+holder-checked. Configuration writes, the revocation registry and the socket
+caps are still per pod, so `replicaCount: 1` stays for those.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| poll | `3 s` | cadence, not a latency bound: the next tick starts 3 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately |
+| re-observe | `5 s` / `2 s` | converged / transitional rows |
+| observation retry | `10 s` | a failed gateway read burns no attempt |
+| step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
+| lease TTL | derived | the next whole minute strictly above the full supported step envelope; 2 940 000 ms (49 min) at the shipped 45 s delete default, 3 000 000 ms (50 min) only at the compiled fallback bounds |
+
+The TTL is derived at boot from the deployment's own deadlines
+(`deriveReconcileLeaseTtlMs`): both delete legs
+(`agentRuntime.deleteTimeoutMs`, the `waitDeleted` leg ceiled to whole
+seconds), seven create-class calls (`agentGateway.rpcCreateTimeoutMs`), six
+read-class calls plus the paginated profile list
+(`agentGateway.rpcTimeoutMs`), the awaited shared-env ConfigMap GET (the
+Kubernetes client's 10 s wall-clock deadline), 19 database statements under
+both `DATABASE_STATEMENT_TIMEOUT_MS` and `DATABASE_QUERY_TIMEOUT_MS`, 16
+pool checkouts under `DATABASE_CONNECT_TIMEOUT_MS`, and one minute of slack.
+With the shipped defaults (45 s delete, 15 s read, 30 s create; 10 s
+statement, 30 s query, 10 s connect) the envelope is 2 880 000 ms and the
+TTL 2 940 000 ms (49 min); the 50 min figure belongs to the compiled
+fallback used only by a loop built without the deployment values (80 s
+delete maximum).
+No renewal is needed for a supported step; the heartbeat only covers a
+pathological process pause. **A configurable deadline added to a step must
+be added to `ReconcileStepBounds`**, or the lease no longer covers it.
+Raising any of those values lengthens the crash-recovery window: a crashed
+worker's row is claimable only after its lease expires.
+
+The upgrade seed is what makes an upgrade restart nothing: until
+`reconciler_state.seed_completed_at` is set, every tick reads one gateway
+status sweep and inserts a baseline row (`observed = desired = the current
+phase`, `applied_generation = generation`) for each agent that still lacks
+one; a failed sweep or failed catalog read retries the seed, and the marker
+is written only after both the sweep and the insert succeed. The loop starts
+and stops nothing for a seeded row — the next action is `converged` or
+`pending`. Shutdown stops the reconciler first (`shutdown.graceMs`); a step
+cut by pool close leaves its lease to expire and the next pod or boot retries
+it, idempotent by design.
+
+### Idle stop (#374)
+
+Idle stop is **DB-backed, not a chart value** (ADR-018 amendment
+2026-12-06): the periods and the keep-running cap live in the `quotas`
+singleton (migration `029`), editable in Administration → Quotas, so a
+deployment cannot pin them and an administrator changes them without a
+restart.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `idleStopMinutes` | `30` | idle stop for chat agents, minutes; `0` disables the class |
+| `idleStopTerminalMinutes` | `120` | idle stop for terminal-only agents, minutes; `0` disables the class |
+| `maxKeepRunningMinutes` | `480` | the most an owner can suspend the idle stop; `0` forbids the switch |
+
+**On by default after upgrade**: an agent idle longer than its class period
+stops on the first sweeps, and its volume and session history remain. The
+rule is the reconciler's third path (a 30 s compiled cadence, no cron, no
+second scheduler); web-only agents never stop, and a missing catalog row, an
+unknown interface list or a chat-declared row without the channel wire
+degrades to web. Only an administrator's `0` disables a class. A live turn —
+a `turn_started` with no `turn_ended` in the current run — blocks the stop
+regardless of age, so a long turn is never stopped; turns end at the source:
+a recoverable prompt failure emits `turn_ended`, and a booted host emits
+`turn_ended` reason `host_restart` for every turn its predecessor left in the
+journal. Only a bare `working`/`blocked` session word with no live marker
+ages, past the two-sweep stale-word grace. A chat agent that was never
+prompted still sleeps: with no live session word the clock runs from the
+later of `running_since` (the observed → `running` transition) and
+`last_activity_at`.
+
+The agent-side hold ships in the **ocbox** image: `aj-hold [<n><s|m|h|d>]`
+writes `$HOME/.jukebox/idle-hold` (one epoch-seconds expiry, capped at 24 h)
+and `aj-hold release` removes it; the console reads it with one fixed-literal,
+5 s-bounded exec only when the deadline is due, and a read failure defers the
+stop. **Image chain (deploy-only).** Two changes of this milestone ride the
+sandbox images: `aj-hold` is added under `images/ocbox/`, and #374's
+turn-ending fixes (a recoverable prompt failure, and the boot-time
+`turn_ended` reason `host_restart` for a turn a crashed incarnation left in
+the journal) are in `apps/session-host/src/host.ts`, which ocbox copies
+from `images/ocbox/session-host.pin`. A live gate therefore needs the full
+chain — session-host image build → `session-host.pin` → harness-images
+`ocbox` build → `DEFAULT_HARNESS_CATALOG.ocbox` in
+`apps/backend/src/config.ts` → console image — and the live `harnesses.ocbox`
+row must be saved with the new pin (the compiled catalog default is a
+seed/fallback, not an override — the boot seed is `ON CONFLICT (key) DO
+NOTHING`). The tree carries pins for the harness chain (session-host
+`0.1.0-12`, ocbox `1.19.3-19`); the console image
+`milestone-m26-declarative-lifecycle-c4e813d` was a historical deploy for
+the boot evidence, not a committed pin. Each was built from an earlier
+tree (session-host and ocbox from the `a75093181`/`2e0a1cee2` era, console
+from `c4e813db5`) and they therefore **predate** the boot-time
+`host_restart` fix (`79ff3c379`) and the later idle guards: they prove the
+chain and the deploy, not the final behaviour. A final live pass must
+rebuild session-host and ocbox from the final milestone tip, re-pin,
+rebuild the console and save the live `harnesses.ocbox` row; deploying and
+saving that row are the owner's gate step, and neither is a chart value.
+
+A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
+and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
+is in-process: the console runs one replica, so an attachment on another
+replica would be invisible (the DB guard is the only cross-replica safety) —
+a documented residual, ADR-018.
+
 ### Session channel bound (#353)
 
 `SESSION_CHANNEL_FRAME_RATE` (default `100`) is the session channel's
@@ -805,13 +932,16 @@ per-agent token bucket: `frameRate` inbound frames/s with a 2× burst, and a
 burst over it closes the channel with 4412. It is an environment value, not a
 chart key in M23 — a deployment that needs another bound sets it on the
 console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
-at boot on `0` or a non-integer (`positiveIntEnv`). Install chunk ACKs have
-their own bounded budget (#368 r7): an ACK naming a chunk this channel sent
-is refunded to the bucket, up to the number of chunks sent, so a 300-file
-skill at the configured file bound cannot close 4412 with zero confirmations;
-every other frame — and any ACK beyond the sent count — spends a token
-normally. The hello deadline (5 s), the 20 s ping and the two-miss
-termination are protocol constants, not values.
+at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
+the 20 s ping and the two-miss termination are protocol constants, not values.
+The #376 connect gate is one too: `RESUME_GATE_TIMEOUT_MS` = 30 s is the
+longest a hello holds the outbox drain for the synthesized
+`session_load`/`session_new` ack, after which it fails open to the drain.
+Install chunk ACKs have their own bounded budget (#368 r7): an ACK naming a
+chunk this channel sent is refunded to the bucket, up to the number of
+chunks sent, so a 300-file skill at the configured file bound cannot close
+4412 with zero confirmations; every other frame — and any ACK beyond the
+sent count — spends a token normally.
 
 ### Session stream bounds (#355)
 
@@ -1445,7 +1575,7 @@ Values (all under `postgresql.*` unless noted; the last row is console keys):
 | `postgresql.caSecret.{name,key}` | Pre-created Secret NAME + key holding a private CA for an external PostgreSQL; mounted read-only at `/etc/agents-jukebox-postgresql-ca` and exported as `NODE_EXTRA_CA_CERTS` (process-global: it also anchors the console's Keycloak token/JWKS HTTPS — the gateway connection pins its own CA — and rotation needs a console rollout restart; quote both values in a values file, Helm's loader is YAML 1.1). Empty = off (#107; dev-install `POSTGRESQL_CA_SECRET` / `POSTGRESQL_CA_SECRET_KEY`) |
 | `postgresql.networkPolicy.enabled` | `true` = render the `agents-jukebox-postgresql` Ingress NetworkPolicy: 5432/TCP admitted only from this release's console pod (same namespace, `podSelector` on `app.kubernetes.io/component: console` + `name`/`instance`), no egress rule, PostgreSQL pods only (#100). `false` = no policy (an operator needs `psql`/jobs from another pod). Not the agent-egress ceiling — that is the top-level `networkPolicy.*`. Dev-install key `POSTGRESQL_NETWORK_POLICY_ENABLED`; set it in the params file, because `--reset-values` erases a manual `--set` |
 | `console.database.{mountPath,poolMax}` | Where the console mounts the DB Secret; `DATABASE_POOL_MAX` |
-| `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). |
+| `console.database.{statementTimeoutMs,idleTxTimeoutMs,queryTimeoutMs}` | The workload pool's timeouts (#181, `DATABASE_STATEMENT_TIMEOUT_MS` 10000 / `DATABASE_IDLE_TX_TIMEOUT_MS` 5000 / `DATABASE_QUERY_TIMEOUT_MS` 30000): `statement_timeout`/`idle_in_transaction_session_timeout` ride the startup packet as server GUCs (`statement_timeout` also bounds the per-user create lock's `FOR NO KEY UPDATE` wait), `query_timeout` is a client-side read timer — safe because the backend never pipelines queries. Migrations are exempt: the backend runs them on a dedicated pool with `statement_timeout=0` (startup `options` GUC, no client query timer) so the advisory-lock wait and migration DDL stay unbounded. All three fail loud on a non-positive-integer; nil-safe chart keys (absent → the backend defaults). These are the pool's EFFECTIVE deadlines (#372): the backend drops a `statement_timeout`/`query_timeout` query parameter from the external `DATABASE_URL` before pg sees it, so a URL cannot override them (the reconciler lease is priced from these values). |
 
 External alternative: set `postgresql.enabled=false` and
 `postgresql.externalUrlSecret.name` to a Secret whose `key` (default
@@ -1459,6 +1589,11 @@ onto the TLS options and leaves `rejectUnauthorized` at its default
 deprecation warning — use `verify-full`). Do not use
 `sslmode=no-verify` or `uselibpqcompat=true&sslmode=require`.
 The chart has no separate `sslmode` value — it is part of the URL.
+The URL's `statement_timeout`/`query_timeout` query parameters are dropped
+by the backend (#372): the pool deadlines come from
+`console.database.statementTimeoutMs`/`queryTimeoutMs` and are authoritative
+(pg parses URI parameters over explicit options, and the reconciler lease is
+priced from the effective values).
 
 ### Private CA for an external PostgreSQL (#107)
 

@@ -4,7 +4,8 @@
 // seed/fallback), the caller's usage projection on `GET /api/quotas`, and the
 // admin write body on `PUT /api/admin/quotas`. Change
 // `apps/backend/src/db/migrations/009-quotas.sql` (and `014-kept-volumes.sql`
-// for the kept bound), this module and the quota sections of
+// for the kept bound, `029-idle-stop.sql` for the idle periods and the
+// keep-running cap), this module and the quota sections of
 // `docs/architecture/api.md` together.
 //
 // `0 = no cap` for all three limits (the `AgentLimits` semantics). The usage
@@ -12,11 +13,21 @@
 // `runningAgents` counts the gateway status sweep) — never stored counters
 // (ADR-010 #80 amendment). No credential material is involved (invariant 3).
 
-/** The singleton's three limits (`QuotasSettings` is the admin write's reply). */
+/** #374 — compiled defaults pinned by migration 029's SQL DEFAULTs and the
+ *  DB-gated test (the 009/014 rule). 0 disables idle stop for that class;
+ *  maxKeepRunningMinutes 0 forbids the owner switch. */
+export const DEFAULT_IDLE_STOP_MINUTES = 30;
+export const DEFAULT_IDLE_STOP_TERMINAL_MINUTES = 120;
+export const DEFAULT_MAX_KEEP_RUNNING_MINUTES = 480;
+
+/** The singleton's limits (`QuotasSettings` is the admin write's reply). */
 export interface QuotasSettings {
   maxAgentsPerUser: number; // 0 = no cap
   maxRunningAgentsPerUser: number; // 0 = no cap
   maxKeptVolumesPerUser: number; // 0 = no bound
+  idleStopMinutes: number; // #374, 0 = disabled (chat)
+  idleStopTerminalMinutes: number; // #374, 0 = disabled (terminal-only)
+  maxKeepRunningMinutes: number; // #374, 0 = keep-running forbidden
 }
 
 /** `GET /api/quotas`: the limits plus the caller's own usage. */
@@ -31,6 +42,10 @@ export interface UpdateQuotasRequest {
   maxAgentsPerUser?: number;
   maxRunningAgentsPerUser?: number;
   maxKeptVolumesPerUser?: number;
+  // #374 — minutes; 0 disables (periods) / forbids (cap).
+  idleStopMinutes?: number;
+  idleStopTerminalMinutes?: number;
+  maxKeepRunningMinutes?: number;
 }
 
 /** The bound the admin write enforces — the `limits.ts` env ceiling. */

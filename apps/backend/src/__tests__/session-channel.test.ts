@@ -8,6 +8,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { AgentOfferingRelease, OfferingSkillRevision } from '@agents-jukebox/shared';
 import {
+  type Agent,
+  type AgentStatus,
   SESSION_CLOSE_FRAME_TOO_LARGE,
   SESSION_CLOSE_PROTOCOL,
   SESSION_CLOSE_RATE_LIMIT,
@@ -28,6 +30,7 @@ import {
 import type { OutboxRow } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { PreparedSkill } from '../offerings/skills.js';
+import { createSessionBus } from '../sessions/bus.js';
 import {
   type ChannelKeyStore,
   type ChannelLog,
@@ -35,9 +38,11 @@ import {
   type FirstTaskStore,
   registerSessionChannelRoutes,
   type SessionChannelDeps,
+  type SessionOutboxStore,
   type SessionStore,
 } from '../sessions/index.js';
 import { createChannelRegistry } from '../sessions/registry.js';
+import { createSessionService } from '../sessions/service.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from '../upgrade.js';
 import {
   createFakeAgentRuntime,
@@ -47,7 +52,8 @@ import {
   seedAgentFixture,
 } from './helpers/agents.js';
 import { TEST_PUBLIC_URL } from './helpers/auth.js';
-import { permissionsStub } from './helpers/sessions.js';
+import { deferred } from './helpers/deferred.js';
+import { createMemorySessions, permissionsStub } from './helpers/sessions.js';
 
 const SECRET = 'channel-secret-9f8e7d6c5b4a';
 
@@ -88,12 +94,17 @@ interface ChannelFixture {
   setSetupReady: (ready: boolean) => void;
   /** How many times a hello evaluated the readiness gate. */
   setupChecks: () => number;
+  /** #376 — outbox list calls; 0 proves the gate held the drain. */
+  outboxReads: () => number;
 }
 
 async function createFixture(opts?: {
   frameRate?: number;
   seededSession?: SessionRow;
   seededOutbox?: OutboxRow;
+  /** #376 — the catalog's `sessionResume` for this fixture's agent. */
+  resumeSupported?: boolean;
+  resumeGateTimeoutMs?: number;
   upsertSession?: (
     agentId: string,
     input: { state: string; kind: string | null },
@@ -135,6 +146,7 @@ async function createFixture(opts?: {
   const markedDelivered: string[] = [];
   const logs: string[] = [];
   const seq = new Map<string, number>();
+  let outboxReads = 0;
 
   // #369 — the first-task delivery, once: the marker is the map entry's
   // removal, mirroring the SQL row's `delivered_at`.
@@ -180,12 +192,14 @@ async function createFixture(opts?: {
         id: randomUUID(),
         kind: 'session_new',
         payload: { kind: 'session_new', sessionId },
+        acceptSeq: 1,
       };
       const prompt: OutboxRow = {
         ...command,
         id: randomUUID(),
         kind: 'prompt',
         payload: { kind: 'prompt', sessionId, text: task.text },
+        acceptSeq: 2,
       };
       outbox.push(sessionNew, prompt);
       const delivered: DeliveredFirstTask = {
@@ -242,6 +256,13 @@ async function createFixture(opts?: {
       }
       return row;
     },
+    async replaceHarnessSession(sessionId: string, harnessSessionId: string) {
+      const row = sessions.get(sessionId);
+      if (row !== undefined) {
+        row.harnessSessionId = harnessSessionId;
+      }
+      return row;
+    },
     async end(sessionId: string) {
       const row = sessions.get(sessionId);
       if (row !== undefined) row.state = 'ended';
@@ -293,9 +314,26 @@ async function createFixture(opts?: {
       },
     },
     outboxStore: {
-      async listUndelivered(agentId, limit) {
+      async listPendingSessions(agentId) {
+        return [
+          ...new Set(
+            outbox
+              .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+              .map((row) => row.sessionId),
+          ),
+        ].sort();
+      },
+      async listUndelivered(agentId, sessionId, limit, after) {
+        outboxReads += 1;
         return outbox
-          .filter((row) => row.agentId === agentId && row.deliveredAt === null)
+          .filter(
+            (row) =>
+              row.agentId === agentId &&
+              row.sessionId === sessionId &&
+              row.deliveredAt === null &&
+              (after === undefined || row.acceptSeq > after),
+          )
+          .sort((a, b) => a.acceptSeq - b.acceptSeq)
           .slice(0, limit);
       },
       async markDelivered(agentId, id) {
@@ -334,6 +372,10 @@ async function createFixture(opts?: {
         }),
     ...(opts?.startError === undefined ? {} : { setOfferingStartError: opts.startError }),
     registry,
+    sessionResumeSupported: async () => opts?.resumeSupported ?? false,
+    ...(opts?.resumeGateTimeoutMs === undefined
+      ? {}
+      : { resumeGateTimeoutMs: opts.resumeGateTimeoutMs }),
     frameRate: opts?.frameRate ?? 1000,
     permissionTimeoutS: 300,
     publish: (event) => published.push(event),
@@ -365,6 +407,7 @@ async function createFixture(opts?: {
       setupReady = ready;
     },
     setupChecks: () => setupChecks,
+    outboxReads: () => outboxReads,
   };
 }
 
@@ -736,6 +779,7 @@ describe('session channel endpoint', () => {
       kind: 'prompt',
       payload: { kind: 'prompt', sessionId: session.id, text: 'hello' },
       createdBy: 'owner-sub',
+      acceptSeq: 1,
       createdAt: '2026-12-04T00:00:00.000Z',
       deliveredAt: null,
     };
@@ -941,6 +985,9 @@ describe('session channel endpoint', () => {
           async bindHarnessSession() {
             return undefined;
           },
+          async replaceHarnessSession() {
+            return undefined;
+          },
           async end() {
             return undefined;
           },
@@ -954,6 +1001,9 @@ describe('session channel endpoint', () => {
           },
         },
         outboxStore: {
+          async listPendingSessions() {
+            return [];
+          },
           async listUndelivered() {
             return [];
           },
@@ -976,6 +1026,7 @@ describe('session channel endpoint', () => {
         frameRate: 100,
         permissions: permissionsStub(),
         permissionTimeoutS: 300,
+        sessionResumeSupported: async () => false,
         upsertSession: async () => undefined,
         clearSession: async () => undefined,
       },
@@ -1199,6 +1250,7 @@ describe('offering skill delivery gate (#368)', () => {
     kind: 'prompt',
     payload: { kind: 'prompt', sessionId, text: 'first task' },
     createdBy: 'owner-sub',
+    acceptSeq: 1,
     createdAt: '2026-12-06T00:00:00.000Z',
     deliveredAt: null,
   });
@@ -1656,6 +1708,670 @@ describe('offering skill delivery gate (#368)', () => {
         ).toBe(true),
       );
       expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      socket.close();
+    }
+  });
+});
+
+// #375 acceptance round 2 — the replay/live handoff. A prompt A committed
+// while the agent was stopped is pending when the socket registers; the
+// hello replay is held while a second prompt B commits. B must not be sent
+// directly (the host would run it before A): it stays in the outbox and the
+// drain delivers A then B, once each.
+describe('session channel — replay/live ordering (#375)', () => {
+  interface OrderingFixture {
+    app: FastifyInstance;
+    service: ReturnType<typeof createSessionService>;
+    memory: ReturnType<typeof createMemorySessions>;
+    agent: Agent;
+    agentId: string;
+    sessionId: string;
+    url: string;
+    registry: ReturnType<typeof createChannelRegistry>;
+    /** Resolves when the hello's first outbox read starts (and is held). */
+    firstRead: Promise<void>;
+    release(): void;
+    setProjection(status: AgentStatus): void;
+    /** #374 (fix r10) — the accept's wake outcome for the next messages. */
+    setWake(intent: { status: AgentStatus; wrote: boolean; stopClaimed: boolean }): void;
+    message(text: string): ReturnType<ReturnType<typeof createSessionService>['message']>;
+  }
+
+  const AGENT_ID = 'a0000000-0000-4000-8000-000000000001';
+  const SESSION_ID = '11111111-1111-4111-8111-111111111111';
+
+  async function createOrderingFixture(): Promise<OrderingFixture> {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    let clock = Date.parse('2026-12-04T00:00:00.000Z');
+    let projection: AgentStatus = 'off';
+    const memory = createMemorySessions({
+      now: () => (clock += 1000),
+      // #374 (fix r8) — the accept's decision is the append's locked
+      // projection, the same value the cancel pre-check reads.
+      agentStatusOf: () => projection,
+    });
+    await memory.api.create(
+      { id: SESSION_ID, agentId: AGENT_ID, createdBy: 'owner-sub' },
+      {
+        agentId: AGENT_ID,
+        sessionId: SESSION_ID,
+        kind: 'session_new',
+        payload: { kind: 'session_new', sessionId: SESSION_ID },
+        createdBy: 'owner-sub',
+      },
+    );
+    // The session's own create command is delivered; this fixture tests
+    // prompts only.
+    for (const row of memory.outbox) {
+      memory.markDelivered(AGENT_ID, row.id);
+    }
+
+    const firstReadStarted = deferred<void>();
+    const gate = deferred<void>();
+    let reads = 0;
+    const outboxStore: SessionOutboxStore = {
+      async listPendingSessions(agentId) {
+        return memory.outboxStore.listPendingSessions(agentId);
+      },
+      async listUndelivered(agentId, sessionId, limit, after) {
+        // Snapshot BEFORE the gate: a command committed while it is held is
+        // not in this pass and must arrive through the drain's retry. `after`
+        // is the page keyset the channel walked to.
+        const rows = await memory.outboxStore.listUndelivered(agentId, sessionId, limit, after);
+        reads += 1;
+        if (reads === 1) {
+          firstReadStarted.resolve();
+          await gate.promise;
+        }
+        return rows;
+      },
+      async markDelivered(agentId, id) {
+        return memory.markDelivered(agentId, id);
+      },
+    };
+
+    const registry = createChannelRegistry();
+    let wake: { status: AgentStatus; wrote: boolean; stopClaimed: boolean } = {
+      status: 'starting',
+      wrote: true,
+      stopClaimed: false,
+    };
+    const service = createSessionService({
+      stores: memory.api,
+      bus: createSessionBus(),
+      channels: registry,
+      projectionOf: async () => projection,
+      wakeAgent: async () => wake,
+      wakeTimeoutMs: 60_000,
+      log: { warn() {} },
+    });
+
+    const deps: SessionChannelDeps = {
+      store,
+      keyStore: {
+        async get(agentId: string): Promise<ChannelKeyRow | undefined> {
+          if (agentId !== AGENT_ID) return undefined;
+          return {
+            agentId,
+            keySha256: sha256(SECRET),
+            generation: 1,
+            createdAt: '2026-12-04T00:00:00.000Z',
+            updatedAt: '2026-12-04T00:00:00.000Z',
+          };
+        },
+        async upsert(): Promise<ChannelKeyRow> {
+          throw new Error('not used by the endpoint');
+        },
+      },
+      sessionStore: memory.sessionStore,
+      eventStore: memory.eventStore,
+      outboxStore,
+      skillInstalls: memory.skillInstalls,
+      frameRate: 1000,
+      permissionTimeoutS: 300,
+      sessionResumeSupported: async () => false,
+      upsertSession: async () => undefined,
+      clearSession: async () => undefined,
+      upgradeRoutes: [] as UpgradeRoute[],
+      log: { info() {}, warn() {}, error() {} } satisfies ChannelLog,
+      registry,
+    };
+
+    const app = Fastify();
+    registerSessionChannelRoutes(deps);
+    installUpgradeDispatcher(app, deps.upgradeRoutes, { allowedOrigin: TEST_PUBLIC_URL });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const port = (app.server.address() as AddressInfo).port;
+    return {
+      app,
+      service,
+      memory,
+      agent: agentA,
+      agentId: agentA.id,
+      sessionId: SESSION_ID,
+      url: `ws://127.0.0.1:${port}/agent-channel/${AGENT_ID}`,
+      registry,
+      firstRead: firstReadStarted.promise,
+      release: () => gate.resolve(),
+      setProjection(status) {
+        projection = status;
+      },
+      setWake(intent) {
+        wake = intent;
+      },
+      message: (text) =>
+        service.message({
+          agent: agentA,
+          sessionId: SESSION_ID,
+          text,
+          author: { sub: 'owner-sub', name: 'owner' },
+          caller: { sub: 'owner-sub', groups: [], admin: false },
+        }),
+    };
+  }
+
+  const commandsOf = (messages: Array<Record<string, unknown>>) =>
+    messages.filter((message) => message.type === 'command');
+
+  it('delivers A then B exactly once when B commits during the hello replay', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // A: committed while stopped — a durable outbox row, no channel.
+      const a = await f.message('one');
+      expect(a.ok).toBe(true);
+      expect(f.registry.has(f.agentId)).toBe(false);
+
+      socket.send(hello(f.agentId));
+      await f.firstRead; // registered, first backlog read held
+      expect(f.registry.has(f.agentId)).toBe(true);
+
+      // B: commits in the replay window. The flush path must queue it (the
+      // channel is not ready) instead of sending it ahead of A.
+      f.setProjection('starting');
+      const b = await f.message('two');
+      expect(b.ok).toBe(true);
+      expect(commandsOf(messages)).toEqual([]);
+
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(2));
+      const commands = commandsOf(messages);
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      expect(commands.map((command) => command.id)).toEqual([prompts[0]?.id, prompts[1]?.id]);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual(['one', 'two']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(2);
+
+      for (const command of commands) {
+        socket.send(JSON.stringify({ type: 'command_ack', id: command.id }));
+      }
+      await vi.waitFor(() => expect(prompts.every((row) => row.deliveredAt !== null)).toBe(true));
+      // The prompt rows committed before their first send and the ack is
+      // agent-scoped: the same one-shot flip the host retries against.
+      expect(f.memory.markDelivered(f.agentId, prompts[0]?.id ?? '')).toBe(false);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('a post-wake drain request delivers a queued prompt with no second hello (#374 fix r10)', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // ONE hello for the whole test. The first prompt is queued before it
+      // and rides the hello replay.
+      const first = await f.message('one');
+      expect(first.ok).toBe(true);
+      socket.send(hello(f.agentId));
+      await f.firstRead;
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1));
+      // Retire the replayed row first: an un-ACKed row is legitimately
+      // re-offered by any later walk (the host deduplicates by id), and this
+      // test asserts the drain's own delivery, not the replay overlap.
+      const firstId = commandsOf(messages)[0]?.id as string;
+      socket.send(JSON.stringify({ type: 'command_ack', id: firstId }));
+      const firstRow = f.memory.outbox.find((row) => row.id === firstId);
+      await vi.waitFor(() => expect(firstRow?.deliveredAt).not.toBeNull());
+      // The wakeable accept: a stopping projection, and the wake restores
+      // running on the same sandbox (no claim, no restart, no hello). The
+      // accept must ask this channel for the ordered walk itself.
+      f.setProjection('stopping');
+      f.setWake({ status: 'running', wrote: true, stopClaimed: false });
+      const second = await f.message('two');
+      expect(second.ok).toBe(true);
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(2));
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual(['one', 'two']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(2);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('keeps a burst committed during the replay in commit order', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      expect((await f.message('one')).ok).toBe(true);
+      socket.send(hello(f.agentId));
+      await f.firstRead;
+      f.setProjection('starting');
+      for (const text of ['two', 'three']) {
+        expect((await f.message(text)).ok).toBe(true);
+      }
+      expect(commandsOf(messages)).toEqual([]);
+
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(3));
+      const commands = commandsOf(messages);
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      expect(commands.map((command) => command.id)).toEqual(prompts.map((row) => row.id));
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual(['one', 'two', 'three']);
+      // Exactly once each: the retry pass re-listed the unacked rows and
+      // skipped every id it had already sent.
+      expect(new Set(commands.map((command) => command.id)).size).toBe(3);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('drains every page before a live prompt may follow the backlog', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // A full page plus one: a drain that stopped at the first page left
+      // the current row unsent and turned the socket ready, so a live
+      // prompt could overtake it.
+      for (let i = 1; i <= 1001; i += 1) {
+        expect((await f.message(`q${i}`)).ok).toBe(true);
+      }
+      socket.send(hello(f.agentId));
+      await f.firstRead; // page one is held from here
+      f.setProjection('starting');
+      // Committed while the first page is in flight: the registry must
+      // refuse the direct send and the drain must still deliver it last.
+      expect((await f.message('live')).ok).toBe(true);
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1002), { timeout: 10_000 });
+
+      // A prompt committed after the drain follows the whole backlog: the
+      // socket could only accept it because the drain marked ready at its end.
+      expect((await f.message('after')).ok).toBe(true);
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1003), { timeout: 10_000 });
+
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual([...Array.from({ length: 1001 }, (_, i) => `q${i + 1}`), 'live', 'after']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
+
+      for (const command of commands) {
+        socket.send(JSON.stringify({ type: 'command_ack', id: command.id }));
+      }
+      const prompts = f.memory.outbox.filter((row) => row.payload.kind === 'prompt');
+      expect(prompts).toHaveLength(1003);
+      await vi.waitFor(() => expect(prompts.every((row) => row.deliveredAt !== null)).toBe(true));
+      // One-shot: a replayed ACK for an already delivered row is a no-op.
+      expect(f.memory.markDelivered(f.agentId, prompts[0]?.id ?? '')).toBe(false);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  it('keeps a burst committed at the page boundary in commit order', async () => {
+    const f = await createOrderingFixture();
+    const socket = await open(f.url, { secret: SECRET });
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    try {
+      // Exactly one full page: the burst lands after the cursor, so only the
+      // page-by-page walk can see it — a re-read of page one cannot.
+      for (let i = 1; i <= 1000; i += 1) {
+        expect((await f.message(`q${i}`)).ok).toBe(true);
+      }
+      socket.send(hello(f.agentId));
+      await f.firstRead;
+      f.setProjection('starting');
+      for (const text of ['b1', 'b2', 'b3']) {
+        expect((await f.message(text)).ok).toBe(true);
+      }
+      expect(commandsOf(messages)).toEqual([]);
+
+      f.release();
+      await vi.waitFor(() => expect(commandsOf(messages)).toHaveLength(1003), { timeout: 10_000 });
+      const commands = commandsOf(messages);
+      expect(
+        commands.map((command) => (command.command as { kind: string; text?: string }).text),
+      ).toEqual([...Array.from({ length: 1000 }, (_, i) => `q${i + 1}`), 'b1', 'b2', 'b3']);
+      expect(new Set(commands.map((command) => command.id)).size).toBe(1003);
+    } finally {
+      socket.close();
+      await f.app.close();
+    }
+  });
+
+  // The late-commit interleaving (a prompt accepted first whose transaction
+  // commits behind the first-page snapshot, with the later acceptance
+  // queued on the session row lock) needs two live PostgreSQL transactions;
+  // it lives in `session-store.integration.test.ts` (#375 acceptance fix).
+});
+
+// #376 — the connect gate. After the resume acks the console sends ONE
+// synthesized command (never an outbox row) for the agent's most recently
+// active resumable session and holds the outbox drain until its ack, so a
+// queued prompt can never reach a fresh host before the load.
+describe('session channel — resume gate (#376)', () => {
+  const GATE_SESSION = 's0000000-0000-4000-8000-0000000000a1';
+  const OTHER_SESSION = 's0000000-0000-4000-8000-0000000000a2';
+
+  function outboxRow(agentId: string, sessionId: string, text = 'queued question'): OutboxRow {
+    return {
+      id: 'c0000000-0000-4000-8000-0000000000b1',
+      agentId,
+      sessionId,
+      kind: 'prompt',
+      payload: { kind: 'prompt', sessionId, text },
+      createdBy: 'owner-sub',
+      acceptSeq: 1,
+      createdAt: '2026-12-04T00:00:00.000Z',
+      deliveredAt: null,
+    };
+  }
+
+  function resumeSession(
+    agentId: string,
+    id: string,
+    harnessSessionId: string | null,
+    lastSeq = 0,
+  ): SessionRow {
+    const row = sessionRow(agentId, id, lastSeq);
+    row.harnessSessionId = harnessSessionId;
+    return row;
+  }
+
+  function collect(socket: WebSocket): Array<Record<string, unknown>> {
+    const messages: Array<Record<string, unknown>> = [];
+    socket.on('message', (data) => messages.push(JSON.parse(data.toString())));
+    return messages;
+  }
+
+  it('sends one session_load before the drain when the catalog supports resume', async () => {
+    fixture = await createFixture({ resumeSupported: true });
+    const session = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_stored', 3);
+    fixture.sessions.set(session.id, session);
+    const row = outboxRow(fixture.agentA.agent.id, session.id);
+    fixture.outbox.push(row);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2));
+      expect(messages[0]).toMatchObject({ type: 'ack', sessionId: session.id, upTo: 3 });
+      const gate = messages[1] as { id: string; command: Record<string, unknown> };
+      expect(gate).toMatchObject({
+        type: 'command',
+        command: {
+          kind: 'session_load',
+          sessionId: session.id,
+          harnessSessionId: 'ses_stored',
+        },
+      });
+      // The gate is synthesized, not an outbox row, and the drain has not
+      // read the outbox yet.
+      expect(gate.id).not.toBe(row.id);
+      expect(fixture.outboxReads()).toBe(0);
+      expect(row.deliveredAt).toBeNull();
+
+      socket.send(JSON.stringify({ type: 'command_ack', id: gate.id }));
+      await vi.waitFor(() => expect(messages.some((message) => message.id === row.id)).toBe(true));
+      expect(fixture.outboxReads()).toBeGreaterThan(0);
+      const gateIndex = messages.findIndex((message) => message.id === gate.id);
+      const promptIndex = messages.findIndex((message) => message.id === row.id);
+      expect(promptIndex).toBeGreaterThan(gateIndex);
+      expect(row.deliveredAt).toBeNull();
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('asks for a new session with continuesFrom when the catalog declines resume', async () => {
+    fixture = await createFixture({ resumeSupported: false });
+    const session = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_stored');
+    fixture.sessions.set(session.id, session);
+    const row = outboxRow(fixture.agentA.agent.id, session.id);
+    fixture.outbox.push(row);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2));
+      const gate = messages[1] as { id: string; command: Record<string, unknown> };
+      expect(gate).toMatchObject({
+        type: 'command',
+        command: { kind: 'session_new', sessionId: session.id, continuesFrom: 'ses_stored' },
+      });
+      expect(fixture.outboxReads()).toBe(0);
+      socket.send(JSON.stringify({ type: 'command_ack', id: gate.id }));
+      await vi.waitFor(() => expect(messages.some((message) => message.id === row.id)).toBe(true));
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('sends no gate command when the most recent session has no harness id', async () => {
+    fixture = await createFixture({ resumeSupported: true });
+    const session = resumeSession(fixture.agentA.agent.id, GATE_SESSION, null);
+    fixture.sessions.set(session.id, session);
+    const row: OutboxRow = {
+      ...outboxRow(fixture.agentA.agent.id, session.id),
+      id: 'c0000000-0000-4000-8000-0000000000b2',
+      kind: 'session_new',
+      payload: { kind: 'session_new', sessionId: session.id },
+    };
+    fixture.outbox.push(row);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2));
+      expect(messages[0]).toMatchObject({ type: 'ack', sessionId: session.id, upTo: 0 });
+      // The queued session_new arrives directly: there is nothing to load.
+      expect(messages[1]).toMatchObject({ type: 'command', id: row.id });
+      const commandIds = messages
+        .filter((message) => message.type === 'command')
+        .map((message) => message.id);
+      expect(commandIds).toEqual([row.id]);
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('sends no gate command for an ended or content-deleted session', async () => {
+    fixture = await createFixture({ resumeSupported: true });
+    const ended = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_ended');
+    ended.state = 'ended';
+    const purged = resumeSession(fixture.agentA.agent.id, OTHER_SESSION, 'ses_purged');
+    purged.contentDeletedAt = '2026-12-04T00:00:00.000Z';
+    fixture.sessions.set(ended.id, ended);
+    fixture.sessions.set(purged.id, purged);
+    const row = outboxRow(fixture.agentA.agent.id, ended.id);
+    fixture.outbox.push(row);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(3));
+      const commandIds = messages
+        .filter((message) => message.type === 'command')
+        .map((message) => message.id);
+      expect(commandIds).toEqual([row.id]);
+      expect(fixture.outboxReads()).toBeGreaterThan(0);
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('targets the most recently active eligible session', async () => {
+    fixture = await createFixture({ resumeSupported: true });
+    const older = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_older', 1);
+    older.lastEventAt = '2026-12-04T01:00:00.000Z';
+    const newer = resumeSession(fixture.agentA.agent.id, OTHER_SESSION, 'ses_newer', 1);
+    newer.lastEventAt = '2026-12-04T02:00:00.000Z';
+    const tie = resumeSession(
+      fixture.agentA.agent.id,
+      's0000000-0000-4000-8000-0000000000a3',
+      'ses_tie',
+      5,
+    );
+    tie.lastEventAt = '2026-12-04T02:00:00.000Z';
+    for (const session of [older, newer, tie]) {
+      fixture.sessions.set(session.id, session);
+    }
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(4));
+      const gate = messages.find((message) => message.type === 'command' && 'command' in message);
+      expect(gate).toMatchObject({
+        command: {
+          kind: 'session_load',
+          sessionId: tie.id,
+          harnessSessionId: 'ses_tie',
+        },
+      });
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('fails open to the drain when the gate ack never arrives', async () => {
+    fixture = await createFixture({ resumeSupported: true, resumeGateTimeoutMs: 20 });
+    const session = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_stored');
+    fixture.sessions.set(session.id, session);
+    const row = outboxRow(fixture.agentA.agent.id, session.id);
+    fixture.outbox.push(row);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() =>
+        expect(
+          messages.some((message) => message.type === 'command' && message.id === row.id),
+        ).toBe(true),
+      );
+      await vi.waitFor(() =>
+        expect(fixture?.logs.some((line) => line.includes('resume gate timed out'))).toBe(true),
+      );
+      const line = fixture.logs.find((entry) => entry.includes('resume gate timed out')) ?? '';
+      expect(line).toContain(session.id);
+      expect(line).not.toContain('ses_stored');
+      expect(line).not.toContain('queued question');
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('a started event carrying continuesFrom replaces the stored harness id', async () => {
+    fixture = await createFixture();
+    const session = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_old');
+    fixture.sessions.set(session.id, session);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2));
+      socket.send(
+        JSON.stringify({
+          type: 'event',
+          event: {
+            sessionId: session.id,
+            hostEventId: 'marker-1',
+            at: '2026-12-04T00:00:01.000Z',
+            type: 'lifecycle',
+            payload: {
+              state: 'started',
+              harnessSessionId: 'ses_new',
+              continuesFrom: 'ses_old',
+            },
+          },
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(messages.some((message) => message.hostEventId === 'marker-1')).toBe(true),
+      );
+      expect(fixture.sessions.get(session.id)?.harnessSessionId).toBe('ses_new');
+      expect(
+        fixture.published.some(
+          (event) =>
+            event.type === 'lifecycle' &&
+            event.payload.state === 'started' &&
+            event.payload.continuesFrom === 'ses_old',
+        ),
+      ).toBe(true);
+
+      // A started WITHOUT continuesFrom keeps the first-wins bind: a replayed
+      // create-route echo can never clobber the replacement.
+      socket.send(
+        JSON.stringify({
+          type: 'event',
+          event: {
+            sessionId: session.id,
+            hostEventId: 'marker-2',
+            at: '2026-12-04T00:00:02.000Z',
+            type: 'lifecycle',
+            payload: { state: 'started', harnessSessionId: 'ses_other' },
+          },
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(messages.some((message) => message.hostEventId === 'marker-2')).toBe(true),
+      );
+      expect(fixture.sessions.get(session.id)?.harnessSessionId).toBe('ses_new');
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('the gate command never carries stored prompt text', async () => {
+    fixture = await createFixture({ resumeSupported: true });
+    const session = resumeSession(fixture.agentA.agent.id, GATE_SESSION, 'ses_stored');
+    fixture.sessions.set(session.id, session);
+    const row = outboxRow(fixture.agentA.agent.id, session.id, 'TOP-SECRET-PROMPT');
+    fixture.outbox.push(row);
+    const socket = await open(fixture.url(fixture.agentA.agent.id), { secret: SECRET });
+    const messages = collect(socket);
+    try {
+      socket.send(hello(fixture.agentA.agent.id));
+      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2));
+      const gate = messages[1] as { id: string; command: { kind: string } };
+      expect(['session_load', 'session_new']).toContain(gate.command.kind);
+      expect(JSON.stringify(messages.slice(0, 2))).not.toContain('TOP-SECRET-PROMPT');
+      socket.send(JSON.stringify({ type: 'command_ack', id: gate.id }));
+      await vi.waitFor(() => expect(messages.some((message) => message.id === row.id)).toBe(true));
+      expect(JSON.stringify(messages.find((message) => message.id === row.id))).toContain(
+        'TOP-SECRET-PROMPT',
+      );
     } finally {
       socket.close();
     }

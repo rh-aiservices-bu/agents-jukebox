@@ -63,6 +63,7 @@ import {
   type TermStreamEvent,
 } from '../gateway/client.js';
 import { awaitUpgradeLookup, rejectUpgrade, type UpgradeRoute } from '../upgrade.js';
+import type { TermAttachments } from './attachments.js';
 import {
   agentBootstrapRecipe,
   attachCommand,
@@ -76,6 +77,10 @@ export interface TermDeps {
   config: BackendConfig;
   app: FastifyInstance;
   tickets?: TicketStore;
+  // #374 — the one in-process attachment registry: the per-agent cap read,
+  // the attach/detach bookkeeping, and the reconciler's idle evidence (the
+  // same instance reaches both surfaces, index.ts).
+  attachments: TermAttachments;
   // #81 — needed to re-authorize and bootstrap an agent terminal; absent
   // when no agent API is wired (every upgrade is then refused 401).
   agents?: {
@@ -271,38 +276,29 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
   });
 
   // #184 — connection caps: each socket is tracked ONCE in each of two
-  // DISTINCT maps — `socketsByAgent` under the agent id (the per-agent
-  // bound) and `socketsBySub` under the caller's sub (the per-user bound).
-  // The two keys are equal by construction (the lookup runs BY the
-  // ticket's agentId and term.ts's upgrade listener refuses a path !=
-  // ticket id), but they index different maps. A socket is added in the
-  // handleUpgrade callback and removed by its own 'close' listener (own
-  // bookkeeping — the revocation registry is entitlement-driven and
-  // optional, never a counter).
-  const socketsByAgent = new Map<string, Set<WebSocket>>();
+  // DISTINCT maps — the shared `TermAttachments` registry under the agent id
+  // (the per-agent bound, also the #374 idle evidence) and `socketsBySub`
+  // under the caller's sub (the per-user bound). The two keys are equal by
+  // construction (the lookup runs BY the ticket's agentId and term.ts's
+  // upgrade listener refuses a path != ticket id), but they index different
+  // maps. A socket is added in the handleUpgrade callback and removed by its
+  // own 'close' listener (own bookkeeping — the revocation registry is
+  // entitlement-driven and optional, never a counter).
   const socketsBySub = new Map<string, Set<WebSocket>>();
   function trackSocket(sub: string, agentId: string, ws: WebSocket): void {
-    for (const [map, key] of [
-      [socketsByAgent, agentId],
-      [socketsBySub, sub],
-    ] as const) {
-      let set = map.get(key);
-      if (set === undefined) {
-        set = new Set<WebSocket>();
-        map.set(key, set);
-      }
-      set.add(ws);
+    deps.attachments.attach(agentId);
+    let subSet = socketsBySub.get(sub);
+    if (subSet === undefined) {
+      subSet = new Set<WebSocket>();
+      socketsBySub.set(sub, subSet);
     }
+    subSet.add(ws);
     ws.once('close', () => {
-      for (const [map, key] of [
-        [socketsByAgent, agentId],
-        [socketsBySub, sub],
-      ] as const) {
-        const set = map.get(key);
-        if (set === undefined) continue;
-        set.delete(ws);
-        if (set.size === 0) map.delete(key);
-      }
+      deps.attachments.detach(agentId);
+      const current = socketsBySub.get(sub);
+      if (current === undefined) return;
+      current.delete(ws);
+      if (current.size === 0) socketsBySub.delete(sub);
     });
   }
   app.addHook('onClose', (_instance, done) => {
@@ -379,8 +375,8 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
       // cannot read it and the frontend's reconnect budget applies).
       // Admin exempt from the per-user bound ONLY (ADR-011, D2); the
       // per-agent cap applies to admins too.
-      const agentSet = socketsByAgent.get(lookup.agent.id);
-      if (agentSet !== undefined && agentSet.size >= config.termMaxSocketsPerAgent) {
+      const attached = deps.attachments.count(lookup.agent.id);
+      if (attached >= config.termMaxSocketsPerAgent) {
         rejectUpgrade(socket, 503, 'terminal_limit_reached');
         return;
       }

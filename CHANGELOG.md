@@ -17,17 +17,6 @@ pinned offering, the sandbox installs the offering's skills over its
 authenticated channel before the first prompt runs, and the console's
 setup page closes each remaining gap.
 
-### Fixed
-
-- fix(session-host): the first message of a new session waits for the
-  session to load instead of failing with `session_not_loaded` (#450) — the
-  host runs `session_new`, `session_load` and a prompt on one per-session
-  chain, so a prompt sent back to back with its session's creation (as the
-  chat's first turn does) executes after the load; `cancel` and the
-  permission decisions stay immediate. A slow-harness test proves the
-  ordering, and the same chain keeps the first task's `session_new` →
-  `prompt` pair ordered on the host.
-
 ### Added
 
 - feat(m33): deliver the first task after the skills and add the setup page
@@ -260,6 +249,188 @@ setup page closes each remaining gap.
   index and invariant 4 (the bearer credential) follow, and
   `docs/development/m25-gate.md` is the M25 live-gate runbook (realm step,
   egress preflight, the five rows and five negatives, cleanup).
+- feat(sessions): continue an agent's conversation after a stop (#376, M26) —
+  on a fresh session channel the console asks the session host to load the
+  agent's most recently active session with its stored harness session id
+  when the harness catalog declares `sessionResume`; the queued prompts wait
+  for the load. When the catalog declines it, the adapter cannot load, or the
+  harness no longer knows the session, the host starts a new harness session,
+  stores its id, and emits `lifecycle: started` with `continuesFrom`; the chat
+  renders that as a divider (“The agent was restarted here and may not
+  remember the conversation above”) with the earlier conversation still
+  displayed. A reconnect of a live host reloads nothing, and stored history is
+  never replayed as prompts.
+
+- docs(m26): the declarative lifecycle as shipped (#377, M26) — the
+  architecture overview now describes the desired-state reconciler and its
+  PostgreSQL lease, the upgrade seed, the supervised session host, the idle
+  sweep and its `actor: 'system'` audit line, and the connect-time session
+  resume with its restart marker; the API reference documents the durable
+  status projection, `errorCode`, the wake 202 and its cap 409, the
+  keep-running switch and the idle fields, and the `continuesFrom` resume
+  contract; the deployment guide gains the reconciler/lease derivation, the
+  idle periods, the hold and keep-running cap, the resume gate bound, and
+  the session-host → ocbox → catalog → console image chain the live gate
+  needs; `lessons.md` records the M26 code-verified facts and the live gate
+  still owed; `agent-profile.md` and `apps/backend/AGENTS.md` carry the new
+  module and hard triggers.
+
+### Changed
+
+- feat(lifecycle): declarative desired state and a PostgreSQL-leased
+  reconciler (#372, M26) — start/stop/recreate now write the agent's desired
+  state (`agents.desired_state`) and answer `200` with the durable projection
+  (`starting`/`stopping`/`error` from desired vs observed); one console loop
+  claims due `agent_runtime` rows with `FOR UPDATE SKIP LOCKED` + a time
+  lease derived at boot above the full supported step envelope — both delete
+  legs, the create chain with its bump-once retries, the chat-provider
+  rotation, the paginated profile read, the awaited ConfigMap read and the
+  database statement/query/pool deadlines — so a failed heartbeat cannot let
+  a second replica claim a step still inside its own deadlines (a heartbeat
+  extends the lease only for pathological scheduling), observes the sandbox
+  and runs one existing gateway step toward the intent, retrying with an
+  8-attempt bound (an exponential 2 s → 128 s across attempts 1–7, then
+  hourly) and a code-only `last_error`. The upgrade
+  seed sweeps the gateway on every tick until its durable completion marker
+  is set, inserting a runtime row for every legacy agent that still lacks
+  one — so an upgrade neither starts nor stops anything, even when the first
+  sweep fails. Delete stays synchronous and clears/restores the runtime row
+  inside its locked span; configuration writes keep the per-agent lock. The
+  gateway request-id recipes are unchanged (ADR-009), and the lifecycle
+  routes audit their one committed intent while the reconciler emits nothing
+  (ADR-018, ADR-015 amendment). The database statement/query timers are the
+  pool's EFFECTIVE deadlines (a URL's `statement_timeout`/`query_timeout`
+  parameters are dropped so pg cannot override them), the awaited ConfigMap
+  read is a wall-clock bound rather than socket inactivity, and the running
+  cap counts an observed `running`/`starting` sandbox even when the display
+  projects `error` (#373's `session_channel_unavailable`), so a display
+  error never releases a physical slot.
+- feat(lifecycle): supervised session-host start (#373, M26) — the session
+  host now starts from the reconciler instead of the create path: the
+  create/recreate step records the composition it actually composed in the
+  durable `agent_runtime.chat_composed` marker (true for a chat-composed
+  sandbox, false for a terminal-only or unknown one) beside the resettable
+  supervision phase, and supervision decides from that record, never from
+  the live catalog row — an admin enabling Chat later applies to the next
+  create/recreate, and a terminal-only sandbox is never executed even when
+  the catalog now says chat. A replacement is marked fail-closed before its
+  gateway create and records what it composed in the same statement as its
+  runtime status, so a record that did not commit can only under-claim chat.
+  Every absence on a chat-composed sandbox — a fresh create/recreate, a
+  lifecycle intent, a dropped channel — first spends one 20 s grace (the
+  host's own ≤15 s reconnect backoff), then gets one bounded 5 s
+  `has-session || new-session` exec, rechecked every 10 s. Lifecycle
+  intents reset the phase only, never the composition, so a Start on an
+  existing chat sandbox whose host is gone resumes supervision instead
+  of projecting `running` with no host. A connected channel is proof and
+  executes nothing: the pre-exec check is re-sampled after the lease
+  renewal, so a hello landing during that await skips the exec and its
+  attempt charge, a Start that commits during that renewal is requeued for
+  its fresh grace instead of exec'ing, and a healthy sandbox is never
+  touched. Ensures share the lifecycle 8-attempt budget: at the bound the
+  server-side `last_error = session_channel_unavailable` makes the agent
+  project `error` and surfaces as the `errorCode` on the agent read wire
+  (codes only), where the UI shows the "try Recreate" remedy, while
+  observation-only rechecks let a late-connecting host heal. A row without a
+  recorded chat composition (a restore, a refused create, or a seeded
+  legacy row whose catalog declaration is missing, disabled or
+  terminal-only) is never executed — fail-closed until the next accepted
+  create/recreate records one. The upgrade seed derives a legacy row's
+  composition once from its harness catalog declaration (the sandbox was
+  built under that row); a later catalog edit applies only to the next
+  create/recreate. A slow cold pull burns no attempt because
+  the loop's observation is the only readiness signal — the old 30 s poll
+  and its stranded host are gone.
+  Migration 028 adds the `chat_composed` marker and the per-row
+  `intent_version` counter, so a stale finish can no longer undo a
+  same-state Start's budget/phase/due reset.
+
+- feat(chat): wake a stopped agent from a message or by opening its chat
+  (#375, M26) — a message to an agent whose durable projection is `off`,
+  `error` or `stopping` is stored with its `prompt` outbox row, the running
+  intent is written through an idempotent wake (one intent per burst), and the
+  route answers `202 { sessionId, seq, agentStatus: 'starting',
+  wakeTimeoutMs }`; delivery rides the existing outbox flush when the channel
+  connects. The agent-owner running cap is checked first: over it the message
+  is kept and queued (undelivered), the answer is `409 running_limit_reached`,
+  and nothing is woken. Opening the Chat tab on a stopped agent calls the
+  existing start route once, without a new endpoint. The chat shows the waking
+  state until the first agent event, the projected error, or the deploy-time
+  wait (`SESSION_WAKE_TIMEOUT_S`, new chart key, default 300 s), with a Retry
+  that starts the agent rather than re-sending the queued message. Cancel
+  keeps `agent_not_running`; the message route no longer returns it, and no
+  `setup_incomplete` check ships in this milestone. Migration 030 adds the
+  per-session outbox acceptance sequence (`accept_seq`) the 202 ack's
+  delivery order rides.
+
+- feat(lifecycle): idle stop (#374, M26) — agents now sleep when idle and
+  wake on a message. Every 30 s the reconciler sweeps the running agents and
+  stops one whose class period elapsed with no evidence of work: chat agents
+  (chat-declared harness with the channel wired) after 30 minutes, terminal
+  agents after 120 minutes — both administrator settings in Quotas, on by
+  default after upgrade, `0` disables a class, and a per-agent offering
+  default can only shorten the period. Web-only agents never stop. The stop
+  is a guarded system intent (re-checked under the agents row lock against
+  the keep-running switch, a queued or just-delivered prompt, a pending
+  permission, the activity stamp and the terminal attachment registry),
+  writes exactly one `agent.stop` audit line with
+  `reason: 'idle'` and `actor: 'system'`, and leaves the agent volume and
+  session history untouched. A live turn (a `turn_started` with no
+  `turn_ended` in the current run) blocks regardless of age, so a long turn
+  is never stopped; turns end at the source — a recoverable prompt failure
+  or a harness exit emits `turn_ended`, and a host boot emits `turn_ended`
+  reason `host_restart` for every turn another incarnation left open. A
+  turn-ownership record survives the event ACK that trims a persisted
+  `turn_started`, so an ACKed turn cannot keep an agent awake; the end is
+  stamped with the starting incarnation's id, so a delayed boot replay can
+  never close a newer live turn, and the host defers live frames behind the
+  boot replay so the store's seq order is the host's emission order.
+  Only a bare `working`/`blocked` session word with no live marker ages,
+  past the two-sweep stale-word grace; an errored turn is idle from its
+  error stamp. The API projects `stopReason: 'idle'`,
+  `idleStopAt` and `keepRunningUntil`: the UI renders "Sleeping — wakes on a
+  message" and a "Sleeps at …" warning, and the owner can pause the stop with
+  a keep-running switch clamped to an administrator cap (`0` forbids it).
+  The ocbox image ships `aj-hold` (the agent-side hold file, 24 h cap; the
+  image pin and deploy ride #377). Migration 029 adds the nullable/durable
+  columns and the three admin defaults.
+
+### Fixed
+
+- fix(session-host): the first message of a new session waits for the
+  session to load instead of failing with `session_not_loaded` (#450) — the
+  host runs `session_new`, `session_load` and a prompt on one per-session
+  chain, so a prompt sent back to back with its session's creation (as the
+  chat's first turn does) executes after the load; `cancel` and the
+  permission decisions stay immediate. A slow-harness test proves the
+  ordering, and the same chain keeps the first task's `session_new` →
+  `prompt` pair ordered on the host.
+
+- fix(sessions): an accepted message is never lost to the old channel or to a
+  replay (#374, M26) — the accept's flush is the locked projection's
+  decision, the same one that chose the wake: only `running`/`starting`
+  deliver the committed prompt to the live channel, while an
+  `off`/`error`/`stopping` (claimed or dispatched stop) leaves it
+  undelivered for the wake's new host hello replay, so a prompt can no longer
+  be sent into a sandbox being torn down (whose ACK would have retired the
+  outbox row). The session host now journals each command as `started`
+  before it runs and `completed` after it returned and before its
+  `command_ack`: a host killed before execution has its replay executed
+  (at-least-once, in the console's `accept_seq` order), a completed command
+  whose ACK was lost is only re-acked, and an id already running in the
+  process is never started twice. A pre-fix journal record is read as
+  `started`, so an interrupted command is re-executed rather than presumed
+  run; the console's per-`seq` event dedupe is unchanged. Delivery no longer
+  depends on a future hello: a wake that supersedes a stop no reconciler ever
+  claimed keeps the running sandbox and its socket, so the accept asks the
+  live channel for the same ordered outbox drain a hello runs (idempotent,
+  never a closing socket, and replay-pending sockets keep the existing
+  nudge); a wake that finds a live reconciler lease on the row leaves the
+  prompt to the claim or the replacement. The reconciler re-reads the intent
+  before dispatching a stop and aborts it when a wake flipped the row back to
+  running, keeping the sandbox and draining the prompts the `stopping`
+  projection held back. The session-host image must be rebuilt for the live
+  gate (the host ships inside the ocbox image).
 
 ## [0.7.0] — 2026-12-06
 

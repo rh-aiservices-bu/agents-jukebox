@@ -6,6 +6,12 @@
 // admin-edited); a test sets `quotas` to drive the caps and reads
 // `updates` to assert the admin write.
 
+import {
+  DEFAULT_IDLE_STOP_MINUTES,
+  DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+  DEFAULT_MAX_KEEP_RUNNING_MINUTES,
+} from '@agents-jukebox/shared';
+
 import type { QuotasStore } from '../../admin/store.js';
 import {
   DEFAULT_MAX_AGENTS_PER_USER,
@@ -28,7 +34,15 @@ export interface MemoryQuotasStore extends QuotasStore {
 
 export function createMemoryQuotasStore(
   initial?: Partial<
-    Pick<Quotas, 'maxAgentsPerUser' | 'maxRunningAgentsPerUser' | 'maxKeptVolumesPerUser'>
+    Pick<
+      Quotas,
+      | 'maxAgentsPerUser'
+      | 'maxRunningAgentsPerUser'
+      | 'maxKeptVolumesPerUser'
+      | 'idleStopMinutes'
+      | 'idleStopTerminalMinutes'
+      | 'maxKeepRunningMinutes'
+    >
   >,
 ): MemoryQuotasStore {
   let now = Date.parse('2026-01-01T00:00:00.000Z');
@@ -38,6 +52,10 @@ export function createMemoryQuotasStore(
       maxRunningAgentsPerUser:
         initial?.maxRunningAgentsPerUser ?? DEFAULT_MAX_RUNNING_AGENTS_PER_USER,
       maxKeptVolumesPerUser: initial?.maxKeptVolumesPerUser ?? DEFAULT_MAX_KEPT_VOLUMES_PER_USER,
+      idleStopMinutes: initial?.idleStopMinutes ?? DEFAULT_IDLE_STOP_MINUTES,
+      idleStopTerminalMinutes:
+        initial?.idleStopTerminalMinutes ?? DEFAULT_IDLE_STOP_TERMINAL_MINUTES,
+      maxKeepRunningMinutes: initial?.maxKeepRunningMinutes ?? DEFAULT_MAX_KEEP_RUNNING_MINUTES,
       updatedBy: null,
       updatedAt: null,
     },
@@ -54,6 +72,9 @@ export function createMemoryQuotasStore(
         maxAgentsPerUser: input.maxAgentsPerUser ?? store.row.maxAgentsPerUser,
         maxRunningAgentsPerUser: input.maxRunningAgentsPerUser ?? store.row.maxRunningAgentsPerUser,
         maxKeptVolumesPerUser: input.maxKeptVolumesPerUser ?? store.row.maxKeptVolumesPerUser,
+        idleStopMinutes: input.idleStopMinutes ?? store.row.idleStopMinutes,
+        idleStopTerminalMinutes: input.idleStopTerminalMinutes ?? store.row.idleStopTerminalMinutes,
+        maxKeepRunningMinutes: input.maxKeepRunningMinutes ?? store.row.maxKeepRunningMinutes,
         updatedBy,
         updatedAt: new Date(now).toISOString(),
       };
