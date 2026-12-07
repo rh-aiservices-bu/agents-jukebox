@@ -1,7 +1,7 @@
 # AGENTS.md — agents-jukebox
 
 OpenShift-native portal where users log in, create and share AI agents
-(ccbox harness images running as OpenShell sandboxes) and work with them
+(Jukebox harness images running as OpenShell sandboxes) and work with them
 in the browser. Lean index: knowledge lives in the docs — read what the
 task needs, don't guess.
 

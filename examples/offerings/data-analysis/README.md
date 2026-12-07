@@ -62,10 +62,11 @@ A changed skill body needs a new skill commit and a new `source.revision`. A
 changed behaviour or resource declaration needs a new `release.version`
 (`1.0.0` → `1.0.1` for a fix, a minor bump for new behaviour).
 
-This directory was written before the final rebuild, so `agent.yaml` carries
-the deliberate placeholder tag `0.19.0-pending` and an all-zero digest until
-the orchestrator pins the build of the final milestone ref. That single
-`runtime.image` value is the only consumer-visible pin to update.
+This directory is pinned: `runtime.image` carries the final `hmbox` build of
+the milestone (`0.19.0-28@sha256:e88c5855…`, the harness-images `Pinned ref`)
+and `software.lock.yaml` its matching `Base`. Re-pin both together when the
+image is rebuilt; that single `runtime.image` value is the only
+consumer-visible harness pin.
 
 ## Limits
 
