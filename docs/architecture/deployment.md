@@ -32,12 +32,12 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
-Harness images: the five catalog rows start from `DEFAULT_HARNESS_CATALOG`
-(`apps/backend/src/config.ts`). All five harnesses are built and
+Harness images: the six catalog rows start from `DEFAULT_HARNESS_CATALOG`
+(`apps/backend/src/config.ts`). All six harnesses are built and
 published by `.github/workflows/harness-images.yml` from `images/<key>/`
 to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
-contract check passes; ocbox additionally carries the session host from #352's
-digest-pinned image. The console consumes them through the full
+contract check passes; ocbox and hmbox additionally carry the session host
+from #352's digest-pinned image. The console consumes them through the full
 `tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
 seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
 through `PUT /api/admin/harnesses/:key`. See
@@ -1519,7 +1519,7 @@ end, as a reminder.
 
 ### 11. Provider profiles — `profiles`
 
-Converges the six platform provider profiles
+Converges the seven platform provider profiles
 (`infra/openshell/profiles/*.yaml`, MaaS host substituted from
 `MAAS_HOST`) against the gateway, through the console pod's own ops CLI
 — the recipe never talks to the gateway's SDK directly, since only the
@@ -1731,7 +1731,7 @@ that enforces the OpenShell sandbox policies.
 
 ## Re-seeding profiles after an image bump
 
-The six platform provider profiles are baked at install time and do not
+The seven platform provider profiles are baked at install time and do not
 pick up a later profile YAML edit on their own. Re-converge an
 already-deployed console to the repo's current desired state with the
 backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
@@ -2228,7 +2228,7 @@ its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
 `/api/auth/login` 302 to the realm, profiles
-6/6). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
+7/7). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
 that `agents-jukebox-console-web` is confidential (`publicClient=false`),
 that Secret `agents-jukebox-console-client` has its `client-secret` key and
 holds the web client's **current** Keycloak secret — compared byte-for-byte

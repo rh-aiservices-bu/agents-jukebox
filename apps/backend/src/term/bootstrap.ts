@@ -167,6 +167,14 @@ const HARNESS_CLI_SHIM: Readonly<Record<string, string>> = {
     'command omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; ' +
     'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
+  // #378 — Terminal-first sessions get the same first-start config as the
+  // chat path: `hmbox-init` writes the references-only template when the
+  // three OPENAI_* names are non-empty and never overwrites an existing
+  // config. Its failure is ignored so the terminal still opens on an empty
+  // volume or before credentials are attached; without credentials Hermes
+  // keeps its own first-run/setup path. Fixed literal, no interpolation.
+  hermes:
+    'hermes() { hmbox-init >/dev/null 2>&1 || :; command hermes "$@"; }; ' + 'export -f hermes; ',
 };
 
 /** `''` for a CLI word with no shim (defined, not thrown). Own-property

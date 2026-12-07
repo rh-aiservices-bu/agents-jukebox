@@ -416,8 +416,9 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
 - Per-harness firewall allowlists exist in ccbox
   (`firewall-domains-<harness>.txt`); they are the natural egress
   baseline per harness.
-- All five harnesses read a repo-root `AGENTS.md` natively (Claude Code
-  since v2.1.277, Qwen, OpenCode, Codex, omp).
+- All five coding harnesses read a repo-root `AGENTS.md` natively (Claude
+  Code since v2.1.277, Qwen, OpenCode, Codex, omp); Hermes (hmbox, #378)
+  was not probed for it, so do not claim it either way.
 - Each image now ships `/etc/codebox/sandbox-state-dirs`, a manifest of
   its exact per-harness state paths under `/sandbox`, pre-created at
   0777 and matching `HARNESS_STATE_DIRS` exactly (#68) — see the S2
@@ -642,6 +643,32 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   Its pin is
   `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
   (`DEFAULT_HARNESS_CATALOG.ompbox`).
+
+### hmbox — Hermes Agent (0.19.0, #378, 2026-12-07)
+
+- `hermes-agent[acp]==0.19.0` installs wheel-only in a Python 3.12
+  `--copies` venv at `/usr/local/lib/hermes`; `hermes --version` contains
+  `0.19.0` and `hermes acp --check` is an **import check only**, not a
+  wiring gate — the live row must exercise `session/new` + `session/prompt`.
+- `HERMES_HOME=/sandbox/home/.hermes` (inside the agent volume);
+  `$HERMES_HOME/config.yaml` is authoritative on the ACP path (spike S24):
+  `OPENAI_BASE_URL` env alone is ignored and `OPENAI_MODEL` is never read.
+  The image's `hmbox-init` writes a references-only template
+  (`${OPENAI_BASE_URL}`, `${OPENAI_MODEL}`, `${OPENAI_API_KEY}`)
+  idempotently, so no credential value is ever on disk.
+- The ACP entry point starts no messaging gateway and no cron scheduler
+  (`acp_adapter/entry.py` imports only the ACP adapter; S24's process
+  probe saw no listener and no long-lived child).
+- Approval options are mapped by **id**, not kind: Hermes's
+  `allow_session` carries kind `allow_always`, and its `allow_always` is a
+  permanent grant the console never offers or selects.
+- `session/load` returns `{}` for an unknown id instead of an error; the
+  host's `isLoadResultValid` hook turns that into a fresh session with
+  `continuesFrom`, never a false `resumed`.
+- The image digest is the harness-images run's `Pinned ref`, pinned in
+  `DEFAULT_HARNESS_CATALOG.hmbox.image`; the session host is the shared
+  `images/ocbox/session-host.pin` rebuilt from the branch that adds the
+  Hermes adapter.
 
 ### cxbox and the MaaS proxy profile (#398, 2026-12-04)
 

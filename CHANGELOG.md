@@ -8,6 +8,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- feat(m27): add the Hermes harness (`hmbox`, #378, M27) — a new
+  repository-built image (`images/hmbox`) with `hermes-agent[acp]==0.19.0`
+  in a Python 3.12 venv and the session host, a templated
+  `$HERMES_HOME/config.yaml` under `/sandbox/home/.hermes` that references
+  `${OPENAI_BASE_URL}`/`${OPENAI_MODEL}`/`${OPENAI_API_KEY}` (no credential
+  value on disk), the `hmbox` catalog/provider/presence/terminal tables,
+  and a session-host ACP adapter that offers only allow once, allow for this
+  session and deny, never a permanent allow. The messaging gateway and cron
+  scheduler are not started.
+
 ## [0.8.1] — 2026-12-07
 
 Offering skills, the first task and the setup page, delivered through the

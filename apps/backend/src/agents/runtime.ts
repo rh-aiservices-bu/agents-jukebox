@@ -280,8 +280,9 @@ export interface AgentSessionComposition extends AgentSessionEnvironment {
 /** Composed sandbox env, merged in a FIXED order (ADR-012 § Decision):
  *  admin shared env → agent env (wins key-for-key except reserved names)
  *  → derived inference env (wins over both; a collision still throws,
- *  inference-env.ts:149-155) → #354 session values (when given; the four
- *  non-secret keys only) → `HOME` forced last. `log` receives each
+ *  inference-env.ts:149-155) → #354/#378 session values (when given; the
+ *  five non-secret keys only, the harness key from the `harness` argument)
+ *  → `HOME` forced last. `log` receives each
  *  dropped reserved key and the forced `HOME` — key names only, never
  *  values (invariant 3). The compose-time drop is defence in depth for
  *  agent_config rows that predate #85's PUT rejection; the API-level
@@ -302,15 +303,19 @@ export function composeAgentEnvironment(
     filteredAgentEnv[key] = value;
   }
   const merged = harnessEnvironment(harness, { ...sharedEnv, ...filteredAgentEnv });
-  // #354 — exactly four non-secret keys, no derived keys, no
+  // #354 — the non-secret session values, no derived keys, no
   // `JUKEBOX_SESSION_HOST`, no `JUKEBOX_CHANNEL_TOKEN` (the provider's env
   // var). The session command rides as a JSON argv array, never a shell
   // string. With `session` absent nothing is added or overwritten.
+  // #378 — `JUKEBOX_HARNESS` comes from the composer's `harness` argument
+  // (not a caller field) so one session host binary can select its adapter;
+  // a pre-#378 console never sets it and the host stays on ocbox.
   if (session !== undefined) {
     merged[SESSION_ENV_NAMES.channelUrl] = session.channelUrl;
     merged[SESSION_ENV_NAMES.agentId] = session.agentId;
     merged[SESSION_ENV_NAMES.sessionCommand] = JSON.stringify(session.sessionCommand);
     merged[SESSION_ENV_NAMES.permissionTimeout] = String(session.permissionTimeoutS);
+    merged[SESSION_ENV_NAMES.harnessKey] = harness;
   }
   if (Object.hasOwn(merged, 'HOME')) {
     log?.('HOME');

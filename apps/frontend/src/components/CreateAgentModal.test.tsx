@@ -10,7 +10,7 @@ afterEach(() => {
 });
 
 // #90 — the modal fetches the enabled catalog on mount, so every render
-// needs the read stubbed (the five seeded rows by default).
+// needs the read stubbed (the six seeded rows by default).
 const CATALOG = HARNESS_NAMES.map((key) => makeHarnessEntry({ key }));
 
 function stubApiWithCatalog(handlers: Record<string, StubReply> = {}) {

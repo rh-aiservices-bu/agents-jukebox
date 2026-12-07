@@ -131,13 +131,14 @@ describe('loadConfig (providers + shared env keys)', () => {
     ).toBe(0);
   });
 
-  it('defaults providers to the five ratified D6 ids', async () => {
+  it('defaults providers to the six ratified D6 ids', async () => {
     const config = await loadWith({});
     expect(config.providers.ccbox).toBe('m8-ccbox-claude-maas');
     expect(config.providers.ocbox).toBe('m8-ocbox-opencode-maas');
     expect(config.providers.qcbox).toBe('m8-qcbox-qwen-maas');
     expect(config.providers.cxbox).toBe('m8-cxbox-codex-maas');
     expect(config.providers.ompbox).toBe('m8-ompbox-omp-maas');
+    expect(config.providers.hmbox).toBe('m8-hmbox-hermes-maas');
     expect(config.sharedEnvConfigMap).toBe('agents-jukebox-shared-env');
     expect(config.sharedEnvNamespace).toBeUndefined();
   });

@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 
 import {
   checkSessionEventDraft,
+  type Harness,
   type PermissionOption,
   SESSION_FRAME_MAX_BYTES,
   type SessionAckFrame,
@@ -29,7 +30,7 @@ import type {
   AcpPromptResult,
   HarnessAdapter,
 } from './adapters/adapter.js';
-import { OpenCodeAdapter } from './adapters/opencode.js';
+import { selectAdapter } from './adapters/factory.js';
 import { ChannelClient, type ChannelHandlers } from './channel/client.js';
 import { DEFAULT_JOURNAL_MAX_BYTES, Journal } from './journal.js';
 import { createLogger, type Logger } from './log.js';
@@ -60,9 +61,12 @@ export interface SessionHostOptions {
   singleInstance?: boolean;
   /** Test-only: the boot replay flush delay (default 50 ms). */
   resendDelayMs?: number;
+  /** #378 — the harness key the composed env carries (`JUKEBOX_HARNESS`);
+   *  selects the adapter. Absent = ocbox (a pre-#378 console). */
+  harness?: Harness;
   /** Test-only adapter override; production builds the catalog's adapter
-   *  (OpenCode today). The canResume=false fallback is unreachable with a
-   *  real fake harness otherwise. */
+   *  (OpenCode for every key but hmbox). The canResume=false fallback is
+   *  unreachable with a real fake harness otherwise. */
   adapter?: HarnessAdapter;
 }
 
@@ -160,7 +164,7 @@ export class SessionHost {
     });
     this.adapter =
       options.adapter ??
-      new OpenCodeAdapter({
+      selectAdapter(options.harness ?? 'ocbox', {
         nextHostEventId: () => this.journal.nextHostEventId(),
         now: this.now,
         emit: (events) => this.emitMany(events),
@@ -648,12 +652,18 @@ export class SessionHost {
     let loaded = false;
     this.suppressed.add(harnessSessionId);
     try {
-      await acp.request('session/load', {
+      const result = await acp.request('session/load', {
         sessionId: harnessSessionId,
         cwd: this.options.home,
         mcpServers: [],
       });
-      loaded = true;
+      // #378 — a harness may answer a known-but-not-loadable id with a
+      // non-error empty object (Hermes `session/load` → `{}`); only the
+      // adapter knows. Absent hook = every non-throwing response is a load.
+      loaded = this.adapter.isLoadResultValid?.(result) ?? true;
+      if (!loaded) {
+        this.log({ level: 'warn', code: 'session_load_failed', sessionId });
+      }
     } catch {
       // The harness no longer knows the session (or its store is gone): the
       // fallback path, never a command failure — the user gets the marker and

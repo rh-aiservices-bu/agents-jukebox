@@ -76,7 +76,7 @@ const TOOL_STATES: Record<string, 'started' | 'updated' | 'finished'> = {
 };
 
 export class OpenCodeAdapter implements HarnessAdapter {
-  readonly key = 'ocbox';
+  readonly key: string = 'ocbox';
   readonly canResume = true;
   private readonly nextHostEventId: () => string;
   private readonly now: () => Date;

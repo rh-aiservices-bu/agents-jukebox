@@ -56,6 +56,7 @@ on:
           - qcbox
           - cxbox
           - ompbox
+          - hmbox
           - ompbox-browser
       version:
         description: Override the version tag for every selected harness (empty = images/<key>/version)
@@ -106,7 +107,7 @@ jobs:
           # variant. ompbox has its own job (#415) because a matrix leg
           # cannot export the per-key digest the browser variant must
           # extend; ocbox has no dependent variant.
-          fixed="ccbox ocbox qcbox cxbox"
+          fixed="ccbox ocbox qcbox cxbox hmbox"
           selected=()
           ompbox=false
           browser=false
@@ -139,7 +140,7 @@ jobs:
               fi
               ;;
             all)
-              for key in ccbox ocbox qcbox cxbox ompbox; do
+              for key in ccbox ocbox qcbox cxbox ompbox hmbox; do
                 if [ ! -f "images/$key/Containerfile" ]; then
                   echo "::error::harness=all but images/$key/Containerfile is missing"
                   exit 1
@@ -149,13 +150,13 @@ jobs:
                 echo "::error::harness=all but images/browser/Containerfile or images/browser/playwright-smoke.cjs is missing"
                 exit 1
               fi
-              selected=(ccbox ocbox qcbox cxbox)
+              selected=(ccbox ocbox qcbox cxbox hmbox)
               ompbox=true
               browser=true
               ;;
             base)
               ;;
-            ccbox | ocbox | qcbox | cxbox)
+            ccbox | ocbox | qcbox | cxbox | hmbox)
               if [ ! -f "images/$harness/Containerfile" ]; then
                 echo "::error::harness=$harness but images/$harness/Containerfile is missing"
                 exit 1
@@ -178,7 +179,7 @@ jobs:
               browser=true
               ;;
             *)
-              echo "::error::unknown harness input '$harness' (expected auto, all, base, ccbox, ocbox, qcbox, cxbox, ompbox or ompbox-browser)"
+              echo "::error::unknown harness input '$harness' (expected auto, all, base, ccbox, ocbox, qcbox, cxbox, ompbox, hmbox or ompbox-browser)"
               exit 1
               ;;
           esac
@@ -421,6 +422,8 @@ jobs:
         with:
           persist-credentials: false
 
+      # The shared session-host pin for both carriers (ocbox and hmbox). It
+      # is refreshed from a session-host.yml run before an hmbox dispatch.
       - name: Read the session host pin
         id: session_host
         run: |

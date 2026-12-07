@@ -2,7 +2,7 @@
 # install.sh — reproducible dev-environment install recipe (#118): one
 # namespace holding a Keycloak realm (reconciled through the admin API,
 # never `partialImport` — that regenerates client UUIDs/secrets), a gateway
-# release, a console release and six platform provider profiles. Every
+# release, a console release and seven platform provider profiles. Every
 # agent sandbox is created inline at runtime (#80, ADR-014 amended) — there
 # is no sandbox template step anymore. Every step converges (GET/merge/PUT,
 # or `helm upgrade

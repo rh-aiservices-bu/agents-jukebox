@@ -154,7 +154,7 @@ async function run(): Promise<void> {
   // legitimately exceed the workload knob. The workload pool below keeps
   // the 10 s bound for runtime queries.
   await runMigrations(createMigrationPool(dbConfig));
-  // #90 — the harness catalog's boot seed: the five rows from the compiled
+  // #90 — the harness catalog's boot seed: the six rows from the compiled
   // defaults, ON CONFLICT DO NOTHING (never clobbers an admin edit, safe
   // under concurrent replicas). The rows exist before the API serves.
   await seedHarnessCatalog(db, DEFAULT_HARNESS_CATALOG, {

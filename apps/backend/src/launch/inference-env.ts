@@ -140,6 +140,16 @@ function derivedEnvFor(
       return {
         AIAND_BASE_URL: baseUrl,
       };
+    case 'hmbox':
+      // #378 — the image's $HERMES_HOME/config.yaml references these two;
+      // Hermes expands ${VAR} at config load (spike S24). config.yaml is
+      // authoritative on the ACP path: OPENAI_BASE_URL alone is ignored and
+      // OPENAI_MODEL is never read. OPENAI_API_KEY comes from the
+      // credential profile, not this derivation.
+      return {
+        OPENAI_BASE_URL: baseUrl,
+        OPENAI_MODEL: model,
+      };
     default:
       // Exhaustiveness guard — HARNESS_NAMES covers every Harness.
       throw new Error(`deriveInferenceEnv: unknown harness ${JSON.stringify(harness)}`);

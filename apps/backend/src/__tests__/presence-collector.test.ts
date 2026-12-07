@@ -52,6 +52,7 @@ const EMPTY_PACKS: PresenceCollectorDeps['packs'] = {
   qcbox: NEVER_PACK,
   cxbox: NEVER_PACK,
   ompbox: NEVER_PACK,
+  hmbox: NEVER_PACK,
 };
 const SB = 'agent-0123456789abc';
 const AGENT_ID = '01234567-89ab-cdef-0123-456789abcdef';
@@ -822,6 +823,7 @@ const WORKING_PACKS: PresenceCollectorDeps['packs'] = {
   qcbox: WORKING_PACK,
   cxbox: WORKING_PACK,
   ompbox: WORKING_PACK,
+  hmbox: WORKING_PACK,
 };
 
 /** The manifest exec's output for one working pane + one idle pane. */

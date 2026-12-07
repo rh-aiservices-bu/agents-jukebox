@@ -52,8 +52,9 @@ export const OFFERING_SOURCE_PATH_MAX_LENGTH = 1024;
 export const OFFERING_ALLOWED_HOST_PATTERN =
   /^(?![0-9.]+$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
-/** The harness keys contract v0.2 can name. `hmbox` is in the contract but is
- *  not a shipped harness key yet; the backend reports it as unsupported. */
+/** The harness keys contract v0.2 can name. All six are shipped keys now
+ *  (#378); the backend still reports a key unsupported when its live catalog
+ *  row is disabled or absent. */
 export const OFFERING_HARNESS_NAMES = [
   'ccbox',
   'ocbox',

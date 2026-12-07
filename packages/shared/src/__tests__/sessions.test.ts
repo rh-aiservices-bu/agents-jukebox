@@ -262,6 +262,7 @@ describe('channel constants and the endpoint predicate (#351)', () => {
       agentId: 'JUKEBOX_AGENT_ID',
       sessionCommand: 'JUKEBOX_SESSION_COMMAND',
       permissionTimeout: 'JUKEBOX_PERMISSION_TIMEOUT_S',
+      harnessKey: 'JUKEBOX_HARNESS',
     });
   });
 

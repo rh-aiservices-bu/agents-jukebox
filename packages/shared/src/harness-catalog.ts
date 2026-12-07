@@ -9,9 +9,10 @@
 // columns with terminal-only defaults, so a rollback leaves three inert
 // columns and a pre-#354 row reads as a terminal-only harness.
 //
-// The key set stays the fixed five (`Harness`); admin CRUD curates them, it
-// never introduces a sixth key — a new key has no `HARNESS_CLI`, no
-// `HARNESS_BINARIES` and no network baseline.
+// The key set is fixed (`Harness`); admin CRUD curates them, it never
+// introduces a key outside the union — a new key needs a `HARNESS_CLI`
+// word, a `HARNESS_BINARIES` list and a network baseline (#378 supplies
+// all three for hmbox).
 //
 // No credential value ever passes through this module: the profile template
 // is validated field-by-field against an allow-list, and `envVars`/`value`
