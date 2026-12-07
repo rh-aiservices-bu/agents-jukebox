@@ -389,15 +389,15 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       }
       return;
     }
-    // #462 — an inherited stop token whose sandbox is observed RUNNING under
-    // a running intent is an UNRESOLVED stop dispatch: the old observation
-    // cannot prove the stop will not land later, so do not converge and do not
-    // drain. Re-run the stop step once: the gateway's phase is then
-    // authoritative (stopping/off = the stop took; another failure keeps the
-    // token and this resolution retries on the next claim). No live turn can
-    // be cut: the token has fenced every prompt since it was written.
+    // #462 — an inherited stop token is an UNRESOLVED stop dispatch: no
+    // observation can prove the stop will not land later, so NO other step
+    // may run while it is pending (a start/recreate of the same sandbox could
+    // be cut by the late stop). Resolve it first by running the stop step:
+    // the gateway's phase is then authoritative (stopping/off = the stop took;
+    // another failure keeps the token and the next claim retries). No live
+    // turn can be cut: the token has fenced every prompt since it was written.
     const inheritedStop = row.stopIntentPending;
-    const resolveStop = inheritedStop && observed === 'running' && row.desiredState === 'running';
+    const resolveStop = inheritedStop;
     const action = resolveStop
       ? 'stop'
       : selectAction({

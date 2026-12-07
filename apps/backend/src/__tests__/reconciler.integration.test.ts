@@ -1646,6 +1646,38 @@ describeWithDatabase('reconciler — stop-intent dispatch guard (#462)', () => {
     }
   });
 
+  it('an inherited token resolves before a start step could run (#462)', async () => {
+    const { s, pools, agentIds } = await setup(1);
+    const pool = pools[0] as Pool;
+    const agentId = agentIds[0] as string;
+    try {
+      const runtimeStore = bindAgentRuntimeStore(pool);
+      await runtimeStore.setDesiredState(agentId, 'running', { type: 'user', sub: 'alice' });
+      await pool.query(
+        `UPDATE agent_runtime ar
+            SET observed_state = 'off',
+                applied_generation = (SELECT generation FROM agents WHERE id = $1),
+                attempts = 0, next_attempt_at = now(),
+                lease_holder = NULL, lease_expires_at = NULL,
+                stop_intent = 'stale'
+          WHERE ar.agent_id = $1`,
+        [agentId],
+      );
+      // Without the resolve step this row would `start`; a late stop from the
+      // inherited dispatch could cut the host it starts.
+      const fake = makeFakeRuntime(new Map([[agentId, 'off']]));
+      const drain = channels();
+      const { loop } = makeLoop(pool, fake.runtime, { channels: drain.slice });
+      await loop.tickOnce();
+      expect(fake.intervals.map((entry) => entry.op)).toEqual(['stop']);
+      const after = await row(pool, agentId);
+      expect(after?.stop_intent).toBeNull();
+      expect(after?.observed_state).toBe('stopping');
+    } finally {
+      await s.drop();
+    }
+  });
+
   it('a resolve whose own read fails keeps an inherited token and never drains (#462)', async () => {
     const { s, pools, agentIds } = await setup(1);
     const pool = pools[0] as Pool;
