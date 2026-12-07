@@ -852,15 +852,17 @@ chain — session-host image build → `session-host.pin` → harness-images
 `apps/backend/src/config.ts` → console image — and the live `harnesses.ocbox`
 row must be saved with the new pin (the compiled catalog default is a
 seed/fallback, not an override — the boot seed is `ON CONFLICT (key) DO
-NOTHING`). The tree carries pins for the chain (session-host `0.1.0-12`, ocbox
-`1.19.3-19`, console `milestone-m26-declarative-lifecycle-c4e813d`), but
-each was built from an earlier tree (session-host and ocbox from the
-`a75093181`/`2e0a1cee2` era, console from `c4e813db5`) and they therefore
-**predate** the boot-time `host_restart` fix (`79ff3c379`) and the later
-idle guards: they prove the chain and the deploy, not the final behaviour. A final live pass must rebuild session-host and
-ocbox from the final milestone tip, re-pin, rebuild the console and save
-the live `harnesses.ocbox` row; deploying and saving that row are the
-owner's gate step, and neither is a chart value.
+NOTHING`). The tree carries pins for the harness chain (session-host
+`0.1.0-12`, ocbox `1.19.3-19`); the console image
+`milestone-m26-declarative-lifecycle-c4e813d` was a historical deploy for
+the boot evidence, not a committed pin. Each was built from an earlier
+tree (session-host and ocbox from the `a75093181`/`2e0a1cee2` era, console
+from `c4e813db5`) and they therefore **predate** the boot-time
+`host_restart` fix (`79ff3c379`) and the later idle guards: they prove the
+chain and the deploy, not the final behaviour. A final live pass must
+rebuild session-host and ocbox from the final milestone tip, re-pin,
+rebuild the console and save the live `harnesses.ocbox` row; deploying and
+saving that row are the owner's gate step, and neither is a chart value.
 
 A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
 and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
