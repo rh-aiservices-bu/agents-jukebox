@@ -8,6 +8,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Added
+
+- spike(s22): record the 0.1.11 short-lived-credential surface (#399, M29) —
+  the CLI lists `github-app-installation` refresh and `provider update`, and
+  the pinned SDK exposes `configureProviderRefresh`/`getProviderRefreshStatus`
+  (enum value 7), so the console can configure and monitor refresh without a
+  CLI step; a live read-only probe with the console's service credential
+  listed nine static providers and no refresh metadata, and the renewal rows
+  are owner-gated on a throwaway GitHub App key.
+
 ### Fixed
 
 - fix(dev-install): a failed latest Helm revision is never reported as

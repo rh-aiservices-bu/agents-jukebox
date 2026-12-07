@@ -175,6 +175,28 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   snapshotted before Stop, so no general rule is inferred from it.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
+- **The 0.1.11 refresh surface is CLI *and* SDK (#399, 2026-12-07).** The
+  x86_64 musl CLI tarball from the `v0.1.11` release
+  (`sha256:2e967c253b3dcd1a2e8a46d1fba87204e47959c3afa4bea5bd53d48e57481c00`)
+  reports strategies `oauth2-refresh-token`, `oauth2-client-credentials`,
+  `google-service-account-jwt`, `aws-sts-assume-role` and
+  `github-app-installation`; `provider update` exists with `--credential`,
+  `--credential-expires-at`, `--from-oidc-token` and a `--wait` that reports
+  when **new processes** see the change. `@ai-openshell/sdk@0.1.11` also
+  declares `configureProviderRefresh`, `getProviderRefreshStatus`,
+  `inlineProviderRefreshSecrets`, `deleteProviderRefresh` and
+  `ProviderCredentialRefreshStrategy.GITHUB_APP_INSTALLATION = 7`, with a
+  status carrying `next_refresh_time`, `recovery_action` and `failure_code` —
+  so the console can configure and monitor refresh without the CLI. The CLI
+  itself has no non-interactive login for an OIDC gateway (`gateway login`
+  opens a browser; no token env), so configuring it live needs the owner.
+  Live on `aj-dev` 2026-12-07: the console's service credential (mTLS +
+  `agents-jukebox-gateway` client credentials) listed nine providers through
+  the SDK (five MaaS, `github`, three `aj-channel-*`) and
+  `getProviderRefreshStatus` answered "no refresh metadata" for every
+  credential — every provider is static, the read-side form of
+  `watched_count=0`. The configure write is unverified; whether a process
+  started before a renewal keeps working is also unverified.
 - **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
   0.1.5): its certgen hook
   creates `openshell-server-tls`/`openshell-client-tls` in the release
