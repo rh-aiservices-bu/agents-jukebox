@@ -296,16 +296,20 @@ after the agent's skills are confirmed AND its full setup status reports no
 missing entry (#369 r2): one transaction creates the session (title = the
 agent name), appends the owner's user `message` event, enqueues the
 `session_new` and `prompt` commands and sets the delivered marker, so a
-reconnect never delivers it twice. The attempt runs at the channel
-confirmation, a successful manual start, and the credential-save auto-start
-ONLY after its cap-aware start succeeded (a cap refusal or a start failure
-leaves the task undelivered and surfaces as a `start` entry); a not-ready
-status leaves the task undelivered for the next attempt. The
+reconnect never delivers it twice. The ONLY attempt is the channel's
+welcome/confirmation path once that socket is executable — a connected host
+proves the sandbox is running, so a start that never becomes ready (or a cap
+refusal) leaves the task undelivered and writes no marker; a not-ready setup
+status leaves it undelivered for the next welcome. The delivered row records
+its originating `session_id` (migration `033`): the retention sweep and the
+owner's immediate session delete clear the archived text only for THAT
+session's content, never for another session of the same agent. The
 text is conversation content — never in the agents row, a log or an audit
-line (invariant 9). The session content retention (#362) also clears the
-archived text in the same transaction: the `first_tasks` row and its
-delivered marker stay, `content_deleted` records the wipe, and migration
-`032` makes the non-empty CHECK conditional on that flag.
+line (invariant 9). The session content retention (#362) and the owner's
+session delete clear the archived text in the same transaction and only for
+the originating session (`first_tasks.session_id`): the row and its delivered
+marker stay, `content_deleted` records the wipe, and migration `032` makes
+the non-empty CHECK conditional on that flag.
 
 Idempotency is per owner: the request hash covers the offering form, name,
 inputs and first task, never the key. The insert-or-conflict IS the claim:

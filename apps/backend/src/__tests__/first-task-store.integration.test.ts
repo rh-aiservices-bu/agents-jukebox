@@ -10,6 +10,8 @@ import { expect, it } from 'vitest';
 
 import {
   createAgent,
+  createSession,
+  deleteSession,
   deleteSessionContent,
   deliverFirstTask,
   listSessionEvents,
@@ -133,6 +135,66 @@ describeWithDatabase('first-task store (integration, #369)', () => {
     });
   });
 
+  it('deleting a DIFFERENT session never touches the archived first task', async () => {
+    await withAgentDb(async (pool, agentId) => {
+      await recordFirstTask(pool, agentId, 'keep me', 'alice');
+      const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
+      expect(delivered).toBeDefined();
+      const other = await createSession(pool, {
+        id: randomUUID(),
+        agentId,
+        title: 'another conversation',
+        createdBy: 'alice',
+      });
+      // Both the retention sweep and the owner delete of the other session
+      // leave the delivered task's text alone.
+      await pool.query(
+        `UPDATE sessions
+            SET created_at = now() - interval '2 days',
+                last_event_at = now() - interval '2 days'
+          WHERE id = $1`,
+        [other.id],
+      );
+      expect(await deleteSessionContent(pool, other.id, 1)).toBeDefined();
+      expect(await deleteSession(pool, agentId, other.id)).toBe(true);
+      const row = await pool.query<{ text: string; content_deleted: boolean }>(
+        'SELECT text, content_deleted FROM first_tasks WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(row.rows[0]).toEqual({ text: 'keep me', content_deleted: false });
+    });
+  });
+
+  it("the owner's immediate delete of the originating session clears the text", async () => {
+    await withAgentDb(async (pool, agentId) => {
+      await recordFirstTask(pool, agentId, 'delete with me', 'alice');
+      const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
+      const sessionId = delivered?.sessionId ?? '';
+      expect(sessionId).not.toBe('');
+      // The marker carries the originating session (migration 033).
+      const linked = await pool.query<{ session_id: string | null }>(
+        'SELECT session_id FROM first_tasks WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(linked.rows[0]?.session_id).toBe(sessionId);
+
+      expect(await deleteSession(pool, agentId, sessionId)).toBe(true);
+      // The session row is gone; the task row and its marker remain with no
+      // text.
+      expect(await listSessionsForAgent(pool, agentId, 10)).toHaveLength(0);
+      const row = await pool.query<{
+        text: string;
+        delivered: boolean;
+        content_deleted: boolean;
+      }>(
+        `SELECT text, delivered_at IS NOT NULL AS delivered, content_deleted
+           FROM first_tasks WHERE agent_id = $1`,
+        [agentId],
+      );
+      expect(row.rows[0]).toEqual({ text: '', delivered: true, content_deleted: true });
+    });
+  });
+
   it('migration 032 re-runs and only a content-deleted row may hold empty text', async () => {
     const s = await createTestSchema();
     try {
@@ -144,6 +206,9 @@ describeWithDatabase('first-task store (integration, #369)', () => {
       );
       await expect(pool.query(sql)).resolves.toBeDefined();
       await expect(pool.query(sql)).resolves.toBeDefined();
+      const sessionSql = readFileSync(join(MIGRATIONS_DIR, '033-first-tasks-session.sql'), 'utf8');
+      await expect(pool.query(sessionSql)).resolves.toBeDefined();
+      await expect(pool.query(sessionSql)).resolves.toBeDefined();
 
       await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
       const agentId = randomUUID();

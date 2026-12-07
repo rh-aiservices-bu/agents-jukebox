@@ -102,8 +102,10 @@ export async function deliverFirstTask(
         createdAt: new Date(now.getTime() + 1),
       });
       await client.query(
-        'UPDATE first_tasks SET delivered_at = now() WHERE agent_id = $1 AND delivered_at IS NULL',
-        [agentId],
+        `UPDATE first_tasks
+            SET delivered_at = now(), session_id = $2
+          WHERE agent_id = $1 AND delivered_at IS NULL`,
+        [agentId, sessionId],
       );
       await client.query('COMMIT');
       return { ...draft, seq: appended.seq } as SessionEvent;

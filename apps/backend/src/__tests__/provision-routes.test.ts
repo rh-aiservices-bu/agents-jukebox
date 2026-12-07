@@ -2233,6 +2233,80 @@ describe('#367 provisioning and setup', () => {
     }
   });
 
+  it('a start that returns starting delivers nothing without a live channel', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({ statusOf: 'off', startStatus: 'starting' });
+    const memory = createMemorySessions();
+    await memory.firstTasks.record(agent.id, 'Wait for the host', OWNER.sub);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: ctx.registry,
+        harnessStore: createMemoryHarnessStore(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        provisioning: { offerings: provisioningOfferings(), requests: memoryRequests() },
+      },
+      sessions: {
+        ...memory,
+        frameRate: 100,
+        permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
+        permissions: memory.permissions,
+        bus: createSessionBus(),
+        registry: createChannelRegistry(),
+        streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      },
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      // The start was accepted (`starting`) but no host ever welcomed: the
+      // task is neither delivered nor marked.
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(1);
+      expect(memory.rows.size).toBe(0);
+      expect(memory.outbox).toHaveLength(0);
+      expect(await memory.firstTasks.deliver(agent.id, { title: 'demo' })).toBeDefined();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('a cap-refused credential auto-start leaves the first task undelivered', async () => {
     // Stopped, skill-free offering with one missing required tool credential;
     // another owned agent fills the single running slot.

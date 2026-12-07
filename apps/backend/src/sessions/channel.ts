@@ -548,15 +548,18 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             );
         }
       }
-      // #369 r2 — the agent's first task waits for this gate AND the full
-      // setup status: readiness re-checks the skills too, and a missing
-      // connection keeps the task undelivered for the next attempt. The
-      // channel flushes the outbox right below, so the helper sends nothing
-      // itself.
+      // #368 — only now may the session service execute commands on this
+      // socket; before this point its prompts/session_new stay in the outbox.
+      registry.setExecuteAllowed(agentId, ws);
+      // #369 r5 — the first task is attempted only from this executable
+      // welcome (the helper re-checks the registry state before writing)
+      // and only when the full setup status is ready. The flush below sends
+      // its two commands.
       if (deps.firstTasks !== undefined) {
         await deliverGatedFirstTask(
           {
             firstTasks: deps.firstTasks,
+            channels: registry,
             ...(deps.isSetupReady === undefined ? {} : { isSetupReady: deps.isSetupReady }),
             ...(deps.publish === undefined ? {} : { publish: deps.publish }),
             log: deps.log,
@@ -564,9 +567,6 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           lookup.agent.agent,
         );
       }
-      // #368 — only now may the session service execute commands on this
-      // socket; before this point its prompts/session_new stay in the outbox.
-      registry.setExecuteAllowed(agentId, ws);
       await flushOutbox();
     };
 

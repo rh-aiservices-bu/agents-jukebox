@@ -326,9 +326,10 @@ export async function deleteSessionContent(
         `UPDATE first_tasks
             SET text = '', content_deleted = true
           WHERE agent_id = $1
+            AND session_id = $2
             AND delivered_at IS NOT NULL
             AND NOT content_deleted`,
-        [row.agent_id],
+        [row.agent_id, sessionId],
       );
       await client.query('COMMIT');
       return toSession(row);
@@ -354,13 +355,42 @@ export async function deleteSessionContent(
  *  accident). A message append racing this delete is serialized by the
  *  session row lock; whichever commits last wins. */
 export async function deleteSession(
-  db: Queryable,
+  db: TransactionalDb,
   agentId: string,
   sessionId: string,
 ): Promise<boolean> {
-  const result = await db.query<{ id: string }>(
-    'DELETE FROM sessions WHERE id = $1 AND agent_id = $2 RETURNING id',
-    [sessionId, agentId],
-  );
-  return (result.rowCount ?? 0) > 0;
+  const client = await db.connect();
+  let destroy = false;
+  try {
+    await client.query('BEGIN');
+    try {
+      // #369 r5 — the archived first task's text follows the originating
+      // session's content: the owner's immediate delete scrubs it in the
+      // same transaction (the row and its delivered marker stay).
+      await client.query(
+        `UPDATE first_tasks
+            SET text = '', content_deleted = true
+          WHERE agent_id = $1
+            AND session_id = $2
+            AND delivered_at IS NOT NULL
+            AND NOT content_deleted`,
+        [agentId, sessionId],
+      );
+      const result = await client.query<{ id: string }>(
+        'DELETE FROM sessions WHERE id = $1 AND agent_id = $2 RETURNING id',
+        [sessionId, agentId],
+      );
+      await client.query('COMMIT');
+      return (result.rowCount ?? 0) > 0;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        destroy = true;
+      }
+      throw err;
+    }
+  } finally {
+    client.release(destroy ? true : undefined);
+  }
 }
