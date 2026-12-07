@@ -77,6 +77,11 @@ loads_with_suffix() {
 }
 check 'a -stable params file loads' loads_with_suffix "$PARAMS_DIR/valid.env"
 
+# #401 — STORAGE_CLASS_RWX is optional: a stable instance on single-attach
+# storage has no RWX class at all.
+sed '/^STORAGE_CLASS_RWX=/d' "$PARAMS_DIR/valid.env" >"$PARAMS_DIR/no-rwx.env"
+check 'a params file without STORAGE_CLASS_RWX loads' loads_with_suffix "$PARAMS_DIR/no-rwx.env"
+
 # 3b. An inherited/exported param never leaks into a file that omits it:
 # the development params file predates CLIENT_ID_SUFFIX, so an exported
 # -stable must not select the stable instance's clients.
