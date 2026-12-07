@@ -296,14 +296,18 @@ after the agent's skills are confirmed AND its full setup status reports no
 missing entry (#369 r2): one transaction creates the session (title = the
 agent name), appends the owner's user `message` event, enqueues the
 `session_new` and `prompt` commands and sets the delivered marker, so a
-reconnect never delivers it twice. The ONLY attempt is the channel's
-welcome/confirmation path once that socket is executable — a connected host
-proves the sandbox is running, so a start that never becomes ready (or a cap
-refusal) leaves the task undelivered and writes no marker; a not-ready setup
-status leaves it undelivered for the next welcome. The delivered row records
-its originating `session_id` (migration `033`): the retention sweep and the
-owner's immediate session delete clear the archived text only for THAT
-session's content, never for another session of the same agent. The
+reconnect never delivers it twice. The attempt sites are the channel's
+welcome/confirmation path once that socket is executable, and a readiness
+retry (`tryDeliverFirstTask`) when the setup becomes ready while a live,
+executable host is connected (the credential-save auto-start after a start,
+and a successful manual start). Every attempt re-checks the registry: with no
+connected executable channel nothing is written, so a start that never
+becomes ready (or a cap refusal) leaves the task undelivered and writes no
+marker. The delivered row records its originating `session_id` (migration
+`033`): the retention sweep and the owner's immediate session delete clear
+the archived text only for THAT session's content, never for another session
+of the same agent, and both paths take the session row before `first_tasks`
+so a concurrent erasure cannot deadlock. The
 text is conversation content — never in the agents row, a log or an audit
 line (invariant 9). The session content retention (#362) and the owner's
 session delete clear the archived text in the same transaction and only for

@@ -2307,6 +2307,115 @@ describe('#367 provisioning and setup', () => {
     }
   });
 
+  it('delivers when the setup becomes ready on an already connected executable host', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const release = await releaseFromFixture(document);
+    const agent = await ctx.store.createAgent({
+      id: randomUUID(),
+      name: 'paul-agent',
+      description: 'Coding Assistant',
+      ownerSub: OWNER.sub,
+      harness: 'ocbox',
+      storageMode: 'private',
+      volumeName: `agent-${randomUUID()}`,
+      sharedVolumeName: null,
+      offering: release,
+    });
+    await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
+    const runtime = createFakeAgentRuntime({ statusOf: 'running', startStatus: 'running' });
+    const registry = createChannelRegistry();
+    // A connected, skill-confirmed host (a sentinel socket: the registry only
+    // reads `readyState`/`send`).
+    const socket = {
+      readyState: 1,
+      send: () => undefined,
+      close: () => undefined,
+    } as unknown as import('ws').WebSocket;
+    registry.register(agent.id, socket);
+    registry.setExecuteAllowed(agent.id, socket);
+    const memory = createMemorySessions();
+    await memory.firstTasks.record(agent.id, 'Deliver on readiness', OWNER.sub);
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store: ctx.store,
+        volumes: ctx.volumes,
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: ctx.registry,
+        harnessStore: createMemoryHarnessStore(),
+        networkGlobalAllow: ['*'],
+        credentials: {
+          store: createMemoryCredentialStore(),
+          gateway: createFakeCredentialGateway(),
+          credentialMaxPerAgent: 20,
+        },
+        skillInstalls: {
+          async listConfirmed() {
+            // The fixture offering's two skills at their pinned revisions.
+            return new Map([
+              ['code-troubleshooting', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+              ['code-review', '7ca518781e26ba0f4a2b33d2a83ecc48b267dd66'],
+            ]);
+          },
+        },
+        provisioning: { offerings: provisioningOfferings(), requests: memoryRequests() },
+      },
+      sessions: {
+        ...memory,
+        frameRate: 100,
+        permissionTimeoutS: 300,
+        upsertSession: async () => undefined,
+        clearSession: async () => undefined,
+        permissions: memory.permissions,
+        bus: createSessionBus(),
+        registry,
+        streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
+      },
+    });
+    try {
+      // Saving the last required credential makes the setup ready while the
+      // host is already connected: the retry delivers exactly once.
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          name: 'github',
+          envVar: 'GITHUB_TOKEN',
+          hosts: ['github.com'],
+          value: 'sentinel-credential-value',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      expect(memory.rows.size).toBe(1);
+      expect(memory.outbox).toHaveLength(2);
+
+      // A reconnect (a fresh gated socket, re-confirmed) and another trigger
+      // never deliver a second time.
+      const reconnected = {
+        readyState: 1,
+        send: () => undefined,
+        close: () => undefined,
+      } as unknown as import('ws').WebSocket;
+      registry.register(agent.id, reconnected);
+      registry.setExecuteAllowed(agent.id, reconnected);
+      const start = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agent.id}/start`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      expect(start.statusCode).toBe(202);
+      expect(memory.rows.size).toBe(1);
+      expect(memory.outbox).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('a cap-refused credential auto-start leaves the first task undelivered', async () => {
     // Stopped, skill-free offering with one missing required tool credential;
     // another owned agent fills the single running slot.

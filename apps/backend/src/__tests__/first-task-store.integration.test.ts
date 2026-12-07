@@ -195,6 +195,33 @@ describeWithDatabase('first-task store (integration, #369)', () => {
     });
   });
 
+  it('a concurrent owner delete and expiry share the sessions -> first_tasks lock order', async () => {
+    await withAgentDb(async (pool, agentId) => {
+      await recordFirstTask(pool, agentId, 'race me', 'alice');
+      const delivered = await deliverFirstTask(pool, agentId, { title: 'demo-agent' });
+      const sessionId = delivered?.sessionId ?? '';
+      await pool.query(
+        `UPDATE sessions
+            SET created_at = now() - interval '2 days',
+                last_event_at = now() - interval '2 days'
+          WHERE id = $1`,
+        [sessionId],
+      );
+      // Both paths take the sessions row first, then `first_tasks`: whichever
+      // commits first, neither transaction can be aborted on a deadlock.
+      const results = await Promise.allSettled([
+        deleteSession(pool, agentId, sessionId),
+        deleteSessionContent(pool, sessionId, 1),
+      ]);
+      expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+      const row = await pool.query<{ text: string; content_deleted: boolean }>(
+        'SELECT text, content_deleted FROM first_tasks WHERE agent_id = $1',
+        [agentId],
+      );
+      expect(row.rows[0]).toEqual({ text: '', content_deleted: true });
+    });
+  });
+
   it('migration 032 re-runs and only a content-deleted row may hold empty text', async () => {
     const s = await createTestSchema();
     try {

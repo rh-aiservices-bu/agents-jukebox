@@ -364,6 +364,18 @@ export async function deleteSession(
   try {
     await client.query('BEGIN');
     try {
+      // #369 r6 — the SAME lock order as `deleteSessionContent`: the session
+      // row first, then `first_tasks`. A concurrent expiry and owner delete
+      // can therefore never hold each other's row (no deadlock); the plain
+      // uuid link in migration 033 permits acting on `first_tasks` afterwards.
+      const locked = await client.query<{ id: string }>(
+        'SELECT id FROM sessions WHERE id = $1 AND agent_id = $2 FOR UPDATE',
+        [sessionId, agentId],
+      );
+      if (locked.rows[0] === undefined) {
+        await client.query('ROLLBACK');
+        return false;
+      }
       // #369 r5 — the archived first task's text follows the originating
       // session's content: the owner's immediate delete scrubs it in the
       // same transaction (the row and its delivered marker stay).
@@ -376,12 +388,12 @@ export async function deleteSession(
             AND NOT content_deleted`,
         [agentId, sessionId],
       );
-      const result = await client.query<{ id: string }>(
-        'DELETE FROM sessions WHERE id = $1 AND agent_id = $2 RETURNING id',
-        [sessionId, agentId],
-      );
+      await client.query('DELETE FROM sessions WHERE id = $1 AND agent_id = $2', [
+        sessionId,
+        agentId,
+      ]);
       await client.query('COMMIT');
-      return (result.rowCount ?? 0) > 0;
+      return true;
     } catch (err) {
       try {
         await client.query('ROLLBACK');

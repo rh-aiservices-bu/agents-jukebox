@@ -41,6 +41,8 @@ import type {
 } from '../db/stores/session-outbox-store.js';
 import type { SessionRow } from '../db/stores/session-store.js';
 import type { SessionBus } from './bus.js';
+import type { FirstTaskStore } from './channel.js';
+import { deliverGatedFirstTask } from './first-task.js';
 import type { ChannelRegistry } from './registry.js';
 
 /** Console session ids are UUIDs; a malformed one is normalized to
@@ -233,6 +235,10 @@ export interface SessionService {
     agentId: string;
     sessionId: string;
   }): Promise<SessionResult<{ sessionId: string }>>;
+  /** #369 r6 — retry the first-task delivery when the setup becomes ready
+   *  while a live executable host is already connected. Writes nothing
+   *  without one; never throws. */
+  tryDeliverFirstTask(agentId: string): Promise<void>;
 }
 
 export function createSessionService(deps: {
@@ -241,6 +247,11 @@ export function createSessionService(deps: {
   channels: Pick<ChannelRegistry, 'has' | 'send' | 'canExecute'>;
   statusOf(agent: Agent): Promise<AgentStatus>;
   log: Pick<FastifyBaseLogger, 'warn'>;
+  /** #369 r6 — readiness-recovery delivery: the task store, the readiness
+   *  gate and the agent lookup (title) it needs. Absent = no delivery. */
+  firstTasks?: FirstTaskStore;
+  isSetupReady?: (agentId: string) => Promise<boolean>;
+  firstTaskAgent?: (agentId: string) => Promise<Pick<Agent, 'id' | 'name'> | undefined>;
 }): SessionService {
   const { stores, bus, channels, statusOf, log } = deps;
 
@@ -468,6 +479,39 @@ export function createSessionService(deps: {
         return failure(404, SESSION_NOT_FOUND);
       }
       return { ok: true, value: { sessionId } };
+    },
+
+    async tryDeliverFirstTask(agentId) {
+      if (
+        deps.firstTasks === undefined ||
+        deps.isSetupReady === undefined ||
+        deps.firstTaskAgent === undefined
+      ) {
+        return;
+      }
+      try {
+        const agent = await deps.firstTaskAgent(agentId);
+        if (agent === undefined) {
+          return;
+        }
+        // The helper itself requires a connected, executable channel before
+        // writing, so a `starting` sandbox with no host writes nothing.
+        await deliverGatedFirstTask(
+          {
+            firstTasks: deps.firstTasks,
+            channels,
+            isSetupReady: deps.isSetupReady,
+            publish: (event) => bus.publish(event.sessionId, event),
+            log,
+          },
+          agent,
+        );
+      } catch (err) {
+        log.warn(
+          { agentId, code: (err as NodeJS.ErrnoException).code ?? null },
+          'first task readiness delivery failed',
+        );
+      }
     },
   };
 }

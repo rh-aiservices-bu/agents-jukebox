@@ -69,6 +69,7 @@ import {
   type SessionApiStores,
   type SessionBus,
   type SessionPermissionStore,
+  type SessionService,
   type SessionStores,
   type SessionStreamLimits,
   type SessionStreams,
@@ -573,6 +574,10 @@ export async function registerRoutes(
         })();
   const inspectSetup = setupInspection?.inspect;
   const isSetupReady = setupInspection?.isReady;
+  // #369 r6 — the session service is registered later; the start route and
+  // the credential hook reach its readiness-recovery delivery through this
+  // late binding (route handlers run after boot).
+  let sessionService: SessionService | undefined;
 
   // #353 — the channel needs the term/apps dispatcher's shared table and the
   // agent store. Registered after the term surface (order is irrelevant: the
@@ -684,8 +689,11 @@ export async function registerRoutes(
         ? {}
         : { skillInstalls: options.agents.skillInstalls }),
       // #369 r2 — the manual start gate (delivery happens only from the
-      // channel's executable welcome, never from a start).
+      // channel's executable welcome or a readiness retry on a live host).
       ...(inspectSetup === undefined ? {} : { inspectSetup }),
+      onStarted: async (agent) => {
+        await sessionService?.tryDeliverFirstTask(agent.id);
+      },
       // #92 — the shared registries (the create lookup + the three user
       // routes + the composer sites).
       sharedRegistry: options.agents.sharedRegistry,
@@ -817,7 +825,7 @@ export async function registerRoutes(
       sessionBus !== undefined &&
       channelRegistry !== undefined
     ) {
-      registerSessionRoutes(app, {
+      sessionService = registerSessionRoutes(app, {
         loadAgentForUser,
         adminGroup,
         statusOf: (agent) => runtime.statusOf(agent),
@@ -826,6 +834,14 @@ export async function registerRoutes(
         channels: channelRegistry,
         streams: sessionStreams,
         permissions: options.sessions.permissions,
+        ...(options.sessions.firstTasks === undefined
+          ? {}
+          : { firstTasks: options.sessions.firstTasks }),
+        ...(isSetupReady === undefined ? {} : { isSetupReady }),
+        firstTaskAgent: async (agentId) => {
+          const row = await store.getAgentWithShares(agentId);
+          return row === undefined ? undefined : { id: row.agent.id, name: row.agent.name };
+        },
       });
     }
   }
@@ -905,13 +921,17 @@ export async function registerRoutes(
             if (!setup.ready) {
               return;
             }
-            // #369 r5 — the first task is delivered ONLY from the channel's
-            // executable welcome (a connected host proves the sandbox is up).
-            // Saving the last credential may start the sandbox, but nothing
-            // is delivered here: a sandbox that never becomes ready must not
-            // get a delivered marker.
+            // #369 r6 — the setup may become ready while a host is already
+            // connected and executable: retry the delivery through the
+            // session service (it writes nothing without such a channel, so
+            // a `starting` sandbox or a cap refusal keeps the task
+            // undelivered with no marker).
             const status = await agents.runtime.statusOf(row.agent);
-            if (status === 'running' || status === 'starting' || status === 'stopping') {
+            if (status === 'running' || status === 'starting') {
+              await sessionService?.tryDeliverFirstTask(agentId);
+              return;
+            }
+            if (status === 'stopping') {
               return;
             }
             // The same cap-aware start the manual route runs.
@@ -935,6 +955,8 @@ export async function registerRoutes(
               // #368 r3 — one conditional UPDATE: a typed skill failure is
               // cleared by the channel's confirmation only, never by a start.
               await agents.store.clearOfferingStartError(agentId);
+              // #369 r6 — retry only when a live executable host exists.
+              await sessionService?.tryDeliverFirstTask(agentId);
             } catch (err) {
               // Persist the failure so `GET setup` (and a same-key replay)
               // sees the `start` entry; the credential answer is unchanged.

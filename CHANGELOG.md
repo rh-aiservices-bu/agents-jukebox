@@ -31,17 +31,18 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   failure; a refused start shows the server's copy) or "Finish later" for a
   stopped agent (the agent page carries a "Complete setup" action while the
   status reports missing entries). The first task is delivered only from the
-  channel's executable welcome — a connected host proves the sandbox is up —
-  so a start that never becomes ready or is cap-refused leaves it undelivered
-  with no marker; the pending page refreshes a bounded number of times with a
-  stable ready view, and a credential named after a declared connection id
-  (which may end in `-`) is accepted. The delivered row records its
-  originating session (`first_tasks.session_id`, migration `033`); the
-  retention sweep and the owner's immediate session delete clear the archived
-  text only for THAT session's content (migration `032`; the row and its
-  delivered marker stay, `content_deleted` records the wipe), and a visit from
-  a link survives the OAuth round trip (the remembered internal path is
-  restored at `/`).
+  channel's executable welcome, or by a readiness retry when the setup
+  becomes ready while a live executable host is connected — a start that
+  never becomes ready or is cap-refused leaves it undelivered with no marker;
+  the pending page refreshes a bounded number of times with a stable ready
+  view, and a credential named after a declared connection id (which may end
+  in `-`) is accepted. The delivered row records its originating session
+  (`first_tasks.session_id`, migration `033`); the retention sweep and the
+  owner's immediate session delete clear the archived text only for THAT
+  session's content (migration `032`; the row and its delivered marker stay,
+  `content_deleted` records the wipe) and both take the session row first so
+  a concurrent erasure cannot deadlock; a visit from a link survives the
+  OAuth round trip (the remembered internal path is restored at `/`).
 - feat(m33): a reference offering client, a console create-from-file action
   and a provisioning guide (#370, M33) — `scripts/offering-client/create.mjs`
   sends an offering document (YAML or JSON, capped locally at the console's

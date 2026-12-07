@@ -154,6 +154,10 @@ export interface AgentRouteDeps {
    *  Present = a manual start refuses a blocking missing entry; absent = the
    *  pre-#369 behaviour (DB-free test apps). */
   inspectSetup?: (agent: Agent) => Promise<AgentSetupResponse>;
+  /** #369 r6 — after a successful manual start, retry the first-task
+   *  delivery when the setup is ready and a live executable host is
+   *  connected (the callee writes nothing otherwise). */
+  onStarted?: (agent: Agent) => Promise<void>;
   // #90 — optional like the rest of the block; present = `POST /api/agents`
   // refuses a harness the admin disabled (invariant 8's server-side half).
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
@@ -493,6 +497,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     sessionChannel,
     skillInstalls,
     inspectSetup,
+    onStarted,
   } = deps;
   /** #368 r3 — true while any recorded offering skill lacks a confirmation
    *  row for the agent's current generation. A missing seam fails closed. */
@@ -1815,6 +1820,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         const reportedStatus =
           (pendingSkills || skillFailure) && status === 'running' ? 'starting' : status;
         auditWrite(req, AUDIT_EVENTS.agentStart, { agentId: req.params.id, status });
+        // #369 r6 — readiness may have become true while a host is connected;
+        // the callee requires a live executable channel and never fails the
+        // start.
+        await onStarted?.(fresh);
         return reply
           .code(202)
           .send(toAgentDetail(fresh, lookup.role, detail.shares, reportedStatus));
