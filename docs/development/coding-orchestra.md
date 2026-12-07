@@ -30,9 +30,11 @@ orchestra, where every seat has its own sandbox and no common disk.
 ## Model profiles and cost
 
 - **A seat's model roster comes from its launch profile, never the
-  repository.** The two profiles — the free one for `worker/omp-1…3`, the
-  standard one for `worker/strong` and the pilot — live in the OMP launch
-  configuration outside this repo: the repository is profile-agnostic and
+  repository.** The free profile serves the three free implementer seats
+  (`worker/omp-1` through `worker/omp-3`); the standard profile serves the
+  strong implementer seat (`worker/strong`) and the pilot. Both live in
+  the OMP launch configuration outside this repo: the repository is
+  profile-agnostic and
   `scripts/harness/profile-agnostic.test.sh` refuses a model id under
   `.omp/` (AGENTS.md § Invariant). They are not committed here.
 - `worker-loop.sh next`/`wake` always start a session with
