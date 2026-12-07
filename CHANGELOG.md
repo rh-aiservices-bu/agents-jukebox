@@ -8,6 +8,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ## [Unreleased]
 
+### Fixed
+
+- fix(ci): the backend database integration suites run serially (#487) —
+  they share one CI postgres and the migration advisory lock plus the
+  schema-wide `information_schema` counts race under parallel test files,
+  failing unrelated tests at random. Unit files still run in parallel.
+
 ### Added
 
 - feat(volumes): agent home volumes on single-attach storage (#401, M29
