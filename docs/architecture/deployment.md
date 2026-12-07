@@ -755,6 +755,53 @@ operator who restricts console egress must allow the approved source hosts —
 today, `raw.githubusercontent.com` — or every reference answers
 `offering_source_unavailable`.
 
+### Reconciler and lease (#372)
+
+The declarative lifecycle has **no chart value**: the loop's cadence and
+bounds are compiled constants (`reconciler/loop.ts`, `lease.ts`) with test
+seams, and the projection and lease live in `agent_runtime` (the intent is
+`agents.desired_state`; migration `026`, with `028`'s
+`chat_composed`/`intent_version`, `029`'s idle fields and `031`'s
+`running_since`). One loop runs per console replica,
+and every replica is safe on the lifecycle path: a due row is claimed with
+`FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
+holder-checked. Configuration writes, the revocation registry and the socket
+caps are still per pod, so `replicaCount: 1` stays for those.
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| poll | `3 s` | a due row is observed at most this late; a route's intent signals the loop immediately |
+| re-observe | `5 s` / `2 s` | converged / transitional rows |
+| observation retry | `10 s` | a failed gateway read burns no attempt |
+| step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
+| lease TTL | derived | the next whole minute strictly above the full supported step envelope; 3 000 000 ms (50 min) at the compiled defaults |
+
+The TTL is derived at boot from the deployment's own deadlines
+(`deriveReconcileLeaseTtlMs`): both delete legs
+(`agentRuntime.deleteTimeoutMs`, the `waitDeleted` leg ceiled to whole
+seconds), seven create-class calls (`agentGateway.rpcCreateTimeoutMs`), six
+read-class calls plus the paginated profile list
+(`agentGateway.rpcTimeoutMs`), the awaited shared-env ConfigMap GET (the
+Kubernetes client's 10 s wall-clock deadline), 19 database statements under
+both `DATABASE_STATEMENT_TIMEOUT_MS` and `DATABASE_QUERY_TIMEOUT_MS`, 16
+pool checkouts under `DATABASE_CONNECT_TIMEOUT_MS`, and one minute of slack.
+No renewal is needed for a supported step; the heartbeat only covers a
+pathological process pause. **A configurable deadline added to a step must
+be added to `ReconcileStepBounds`**, or the lease no longer covers it.
+Raising any of those values lengthens the crash-recovery window: a crashed
+worker's row is claimable only after its lease expires.
+
+The upgrade seed is what makes an upgrade restart nothing: until
+`reconciler_state.seed_completed_at` is set, every tick reads one gateway
+status sweep and inserts a baseline row (`observed = desired = the current
+phase`, `applied_generation = generation`) for each agent that still lacks
+one; a failed sweep or failed catalog read retries the seed, and the marker
+is written only after both the sweep and the insert succeed. The loop starts
+and stops nothing for a seeded row — the next action is `converged` or
+`pending`. Shutdown stops the reconciler first (`shutdown.graceMs`); a step
+cut by pool close leaves its lease to expire and the next pod or boot retries
+it, idempotent by design.
+
 ### Idle stop (#374)
 
 Idle stop is **DB-backed, not a chart value** (ADR-018 amendment
@@ -780,9 +827,17 @@ The agent-side hold ships in the **ocbox** image: `aj-hold [<n><s|m|h|d>]`
 writes `$HOME/.jukebox/idle-hold` (one epoch-seconds expiry, capped at 24 h)
 and `aj-hold release` removes it; the console reads it with one fixed-literal,
 5 s-bounded exec only when the deadline is due, and a read failure defers the
-stop. The image chain is **ocbox build → `DEFAULT_HARNESS_CATALOG.ocbox` pin →
-console image** — no session-host change, and `images/ocbox/session-host.pin`
-does not move.
+stop. **Image chain (deploy-only).** Two changes of this milestone ride the
+sandbox images: `aj-hold` is added under `images/ocbox/`, and #374's
+failed-turn fix is in `apps/session-host/src/host.ts`, which ocbox copies
+from `images/ocbox/session-host.pin`. A live gate therefore needs the full
+chain — session-host image build → `session-host.pin` → harness-images
+`ocbox` build → `DEFAULT_HARNESS_CATALOG.ocbox` in
+`apps/backend/src/config.ts` → console image — and the live `harnesses.ocbox`
+row must be saved with the new pin (the compiled catalog default is a
+seed/fallback, not an override). The pins committed in this tree predate
+M26; bumping them and deploying are the owner's gate step, and neither is a
+chart value.
 
 A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
 and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
@@ -799,6 +854,9 @@ chart key in M23 — a deployment that needs another bound sets it on the
 console Deployment env (the `APP_PROXY_*` precedent); the backend fails loud
 at boot on `0` or a non-integer (`positiveIntEnv`). The hello deadline (5 s),
 the 20 s ping and the two-miss termination are protocol constants, not values.
+The #376 connect gate is one too: `RESUME_GATE_TIMEOUT_MS` = 30 s is the
+longest a hello holds the outbox drain for the synthesized
+`session_load`/`session_new` ack, after which it fails open to the drain.
 
 ### Session stream bounds (#355)
 

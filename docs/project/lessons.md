@@ -2336,7 +2336,7 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
 - **Migration numbers are not reserved.** The offering release is
   `025-agent-offering.sql` and the idempotency ledger is
   `027-provision-requests.sql`; `026-agent-runtime.sql` lands with the M26
-  lane, whose later files are `028`/`029`/`030` after integration (a
+  lane, whose later files are `028`/`029`/`030`/`031` after integration (a
   branch's numbers can move). Cite the file name, not a plan number.
 - **The idempotency key must not be part of the request hash.** Three
   identical agents are three keys; a replay under the same key returns the
@@ -2373,3 +2373,61 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   with a dotted requirement (`openshell.policy.filesystem.readWrite`), and
   `networkPolicies` must be empty — the composer owns the network
   (`policy/offering-baseline.ts`).
+
+## Declarative lifecycle (M26, code-verified 2026-12-06)
+
+- **The M26 live gate is owed, not proved.** The reconciler, idle stop,
+  wake and resume are covered by unit and store suites and were not
+  exercised against the dev gateway from this branch at documentation time.
+  The rows that need live evidence: a chat agent idles to
+  `stopReason: 'idle'` behind the visible `idleStopAt` warning; a message
+  wakes it, OpenCode answers, and the earlier turn is remembered; a message
+  at the running cap is refused `409 running_limit_reached` with the message
+  kept; a gateway outage during a start converges with no user action; a
+  killed session host is restored; and an upgrade restarts no agent. Every
+  network row starts with `deployment.md` § Sandbox egress. Record the
+  probes and quoted values in the milestone notes; this section is not a
+  pass.
+- **The gate needs a rebuilt session host and ocbox.** #374's failed-turn
+  fix is in `apps/session-host/src/host.ts`; the host is copied into the
+  ocbox image from `images/ocbox/session-host.pin`, and `aj-hold` ships from
+  `images/ocbox/`. The pins committed in this tree predate M26, so a console
+  rebuild alone cannot prove host-side behaviour: the sequence is
+  session-host image → `session-host.pin` → harness-images `ocbox` →
+  `DEFAULT_HARNESS_CATALOG.ocbox` (`apps/backend/src/config.ts`) → console
+  image, plus saving the live `harnesses.ocbox` row with the new pin. The
+  compiled catalog default is only a seed/fallback.
+- **The reconciler lease is derived, not configured.** At the compiled
+  defaults the supported step envelope is 2 950 000 ms and the lease rounds
+  to 3 000 000 ms (`reconciler/lease.ts`). The derivation sums the delete
+  admission plus the `waitDeleted` leg, seven create-class and six
+  read-class RPC deadlines plus the paginated profile list, the awaited
+  ConfigMap GET, 19 database statements under both statement and query
+  timers, 16 pool checkouts and one minute of slack. Raising any deployment
+  deadline lengthens the crash-recovery window, because an expired lease is
+  the only takeover.
+- **`waitDeleted` takes whole seconds.** The SDK poll is called with
+  `Math.ceil(deleteTimeoutMs / 1000)` (`gateway/client.ts`), which is why the
+  lease envelope prices the wait leg as a ceil, not the raw millisecond
+  value.
+- **The database pool's timers are authoritative.** `loadDatabaseConfig`
+  deletes a `DATABASE_URL`'s `statement_timeout` and `query_timeout` query
+  parameters, so pg's URI-over-options precedence cannot raise the deadlines
+  the lease is priced from; the environment values are the contract.
+- **The session presence word is last-writer-wins.** `agent_status.session_state`
+  is overwritten by whichever session reported last, so the idle rule tests
+  every session's latest lifecycle event. A `turn_started` counts only for
+  two idle sweeps (60 s); an `error` word is terminal evidence from its
+  stamp. The host now emits `turn_ended` on a recoverable prompt failure,
+  so a failed turn cannot pin an agent running forever.
+- **A refused wake keeps the message.** A cap-refused message commits its
+  user event and prompt row with `delivered_at IS NULL`; that row is the
+  durable undelivered mark, and the client's retry is a start, not a
+  re-send. The wake itself is one idempotent running intent per burst.
+- **Resume is a catalog + adapter decision, and a failed load is not a
+  command failure.** The console sends `session_load` only when the harness
+  catalog's `sessionResume` is true (ocbox seeds true and
+  `OpenCodeAdapter.canResume` is true); otherwise, or when the load fails,
+  the host starts a new harness session and marks it with `continuesFrom`,
+  which is the chat's restart boundary. A live multi-turn resume proof is
+  the gate's, not this section's.
