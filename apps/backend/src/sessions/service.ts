@@ -691,13 +691,14 @@ export function createSessionService(deps: {
         );
         // #369 r7 — the committed commands go out now on the live channel
         // (the welcome's own flush cannot run again without a reconnect).
-        // The shared flush path re-checks the channel and leaves the rows
+        // #462 — through the channel's ordered walk, never a direct send:
+        // the walk is serialized with a stop-intent write (the drain guard),
+        // so a Start that lands while an idle stop is dispatching cannot
+        // hand the first task's prompt to the retiring host. The rows stay
         // undelivered until the host's `command_ack`, exactly like every
-        // other command. A second trigger has no delivery to dispatch.
-        if (delivered !== undefined) {
-          for (const command of delivered.commands) {
-            flushCommand(agentId, command);
-          }
+        // other command; a second trigger has no delivery to dispatch.
+        if (delivered !== undefined && delivered.commands.length > 0) {
+          channels.requestDrain(agentId);
         }
       } catch (err) {
         log.warn(
