@@ -127,6 +127,11 @@ A worked document (the same one the reference client's test sends):
 }
 ```
 
+A real, in-repository document to try is
+[`examples/offerings/data-analysis/agent.yaml`](../../examples/offerings/data-analysis/agent.yaml);
+its [README](../../examples/offerings/data-analysis/README.md) has the console
+step and the live preconditions.
+
 ## Validation rules and the errors they answer
 
 The console validates the document before any write. The rules are

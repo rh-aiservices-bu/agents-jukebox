@@ -647,6 +647,24 @@ lock (the shared-providers PUT's discipline), saving the last required
 credential restarts a ready stopped offering agent (cap-aware), and an
 unresolved required binding answers the spec's `binding_unresolved` code.
 
+The first real, non-coding example lives in the repository:
+`examples/offerings/data-analysis/agent.yaml` (#382). It is a chat-only
+data-analysis assistant on `hmbox` with no network opening (empty
+`networkPolicies`, empty `allowedHosts`, no additional-host requests) and one
+required organization binding, `org-model-default`, so the user is never asked
+for a key. Its behaviour ships as two commit-pinned skills (CSV/XLSX profiling
+and a self-contained HTML report with a matplotlib chart); the hmbox image
+carries the matching pinned data software behind `/usr/local/bin/data-python`
+(`images/hmbox/software.lock.yaml`). The offline
+`apps/backend/src/__tests__/example-offering.test.ts` validates the document,
+its paths, its skill pins and the manifest/Containerfile agreement, and
+`provision-routes.test.ts` creates it through `POST /api/agents/from-offering`
+against the existing fake gateway. The live row is owned by the M27 gate and
+requires the deployment to approve the private repository as an offering
+source with a mounted read-only token (`offerings.sources` /
+`offerings.sourceToken`) and to register `org-model-default` as a shared
+provider.
+
 ## Save points and the memory remote (#381)
 
 The hmbox image runs the Hermes agent with `$HERMES_HOME=/sandbox/home/.hermes`

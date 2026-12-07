@@ -1,0 +1,97 @@
+apiVersion: record-store/v1alpha2
+kind: AgentOffering
+metadata:
+  id: data-analysis
+  name: Data Analysis
+  role: Data Analysis Assistant
+  maintainerTeam: data-and-analytics
+release:
+  version: 1.0.0
+selection:
+  capabilities:
+    - 'Profile an uploaded CSV or Excel file: shape, column types, missing values, duplicates'
+    - Answer questions about a dataset with computed numbers, not estimates
+    - Produce a short report with at least one chart in outputs/
+  goodFitExamples:
+    - Which region grew fastest in this sales CSV? Give me a chart.
+    - Find missing values and duplicate rows in this export and summarize the data quality.
+  notSuitableFor:
+    - Query a production database or a system requiring administrator credentials.
+    - Review source code or provide regulated financial, legal or medical advice.
+  clarifyingQuestions:
+    - Which uploaded file should I analyse?
+    - What question should the analysis answer, and how should the numbers be defined?
+runtime:
+  harness: hmbox
+  # Build-time pin: the harness-images `Pinned ref` for the commit that
+  # contains this directory (`0.19.0-<run>@sha256:<digest>`). The -pending
+  # tag and the all-zero digest are replaced by that one value; README.md
+  # records the procedure.
+  image: quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-pending@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  cpu: '2'
+  memory: 4Gi
+  volumeSize: 10Gi
+  interface:
+    primary: chat
+    supported:
+      - chat
+openshell:
+  policy:
+    version: 1
+    filesystem:
+      readOnly:
+        - /bin
+        - /usr
+        - /lib
+        - /proc
+        - /dev/urandom
+        - /etc
+        - /var/log
+      readWrite:
+        - /sandbox
+        - /tmp
+        - /dev/null
+        - /dev/pts
+    landlock:
+      compatibility: hard_requirement
+    networkPolicies: {}
+build:
+  containerfile: images/hmbox/Containerfile
+  softwareManifest: images/hmbox/software.lock.yaml
+contents:
+  instructions: examples/offerings/data-analysis/instructions.md
+  skills:
+    - id: tabular-analysis
+      version: 1.0.0
+      source:
+        repository: https://github.com/rh-aiservices-bu/agents-jukebox
+        # Commit A: the commit that first contains the skill directories.
+        revision: 69fb41e5fe899ca7780dd290e9f30c80d704349d
+        directory: examples/offerings/data-analysis/skills/tabular-analysis
+    - id: analysis-report
+      version: 1.0.0
+      source:
+        repository: https://github.com/rh-aiservices-bu/agents-jukebox
+        revision: 69fb41e5fe899ca7780dd290e9f30c80d704349d
+        directory: examples/offerings/data-analysis/skills/analysis-report
+configuration:
+  inputSchema:
+    type: object
+    additionalProperties: false
+    properties: {}
+    required: []
+  connections:
+    - id: model
+      kind: model
+      source: organization
+      bindingRef: org-model-default
+      required: true
+      description: Organization-approved model connection.
+  defaults:
+    allowedHosts: []
+  allowAdditionalHostRequests: false
+behavior:
+  constraints:
+    - Never modify the original upload; write derived files to outputs/ only.
+    - Never upload datasets to third-party services or infer access to production systems.
+    - State the columns and computations behind every number; do not estimate from a preview.

@@ -8,6 +8,7 @@ import { Writable } from 'node:stream';
 import { agentSandboxName, type Offering } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 import { AgentVolumeError } from '../agents/volumes.js';
 import { createApp } from '../app.js';
@@ -46,6 +47,14 @@ const DOCUMENT = readFileSync(
   new URL('./fixtures/offerings/coding-assistant/agent.yaml', import.meta.url),
   'utf8',
 );
+
+// #382 — the shipped in-repository example, validated and provisioned as the
+// user's file would be (no fetch, no cluster).
+const DATA_ANALYSIS_DOCUMENT = readFileSync(
+  new URL('../../../../examples/offerings/data-analysis/agent.yaml', import.meta.url),
+  'utf8',
+);
+const DATA_ANALYSIS_OFFERING = parse(DATA_ANALYSIS_DOCUMENT) as Offering;
 
 function memoryRequests(): ProvisionRequestStore {
   const rows = new Map<
@@ -416,6 +425,68 @@ describe('#367 provisioning and setup', () => {
     expect(audits[0]).toContain('"outcome":"provisioned"');
     // No document content or task input reaches the log.
     expect(ctx.log.join('\n')).not.toContain('repositoryUrl');
+  });
+
+  it('creates the data-analysis example offering from its file', async () => {
+    const confirmations = new Map(
+      DATA_ANALYSIS_OFFERING.contents.skills.map(
+        (skill) => [skill.id, skill.source.revision] as const,
+      ),
+    );
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      firstTasks: new Map<string, { text: string; createdBy: string }>(),
+      skillInstalls: {
+        async listConfirmed() {
+          return confirmations;
+        },
+      },
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          offering: { document: DATA_ANALYSIS_DOCUMENT },
+          name: 'data-analysis-demo',
+          idempotencyKey: 'example-382-0001',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        agent: { id: string; offering: { id: string; version: string } };
+        setup: unknown;
+      };
+      expect(payload.agent.offering).toEqual({ id: 'data-analysis', version: '1.0.0' });
+      expect(payload.setup).toEqual({ ready: true, missing: [] });
+      const created = await ctx.store.getAgentWithShares(payload.agent.id);
+      expect(created?.agent.harness).toBe('hmbox');
+      expect(created?.agent.offering?.image).toBe(DATA_ANALYSIS_OFFERING.runtime.image);
+      expect(created?.agent.offering?.name).toBe('Data Analysis');
+      expect(created?.agent.offering?.role).toBe('Data Analysis Assistant');
+      expect(created?.agent.offering?.skillRevisions).toEqual(
+        DATA_ANALYSIS_OFFERING.contents.skills.map((skill) => ({
+          id: skill.id,
+          version: skill.version,
+          repository: skill.source.repository,
+          revision: skill.source.revision,
+          directory: skill.source.directory,
+        })),
+      );
+      expect(created?.agent.offering?.policyBaseline).toEqual(
+        DATA_ANALYSIS_OFFERING.openshell.policy,
+      );
+      expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(1);
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
   });
 
   it('stores the first task once, never in a log or audit line, and a replay does not duplicate it', async () => {

@@ -45,7 +45,7 @@ images/
 | qcbox | `qwen` | 0.25.3 | npm registry SRI — `@qwen-code/qwen-code@<version>` | `/sandbox/.qwen` |
 | cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>` | `/sandbox/.codex` |
 | ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
-| hmbox | `hermes` | 0.19.0 | PyPI wheel `hermes-agent[acp]` (pip index hash + `--only-binary=:all:` in a Python 3.12 `--copies` venv); the session host is copied from the same digest-pinned pin as ocbox and checksum-verified (#378) | `/sandbox/home/.hermes` (under the agent volume) |
+| hmbox | `hermes` | 0.19.0 | PyPI wheel `hermes-agent[acp]` (pip index hash + `--only-binary=:all:` in a Python 3.12 `--copies` venv); the session host is copied from the same digest-pinned pin as ocbox and checksum-verified (#378); a data-analysis venv at `/usr/local/bin/data-python` carries pandas 3.1.2, NumPy 2.5.5, Matplotlib 3.11.2 and openpyxl 3.1.5 (inventory `images/hmbox/software.lock.yaml`, #382) | `/sandbox/home/.hermes` (under the agent volume) |
 
 ocbox and hmbox carry the same digest-pinned session host
 (`/usr/local/bin/jukebox-session-host`): `COPY --from` the #352 OCI image

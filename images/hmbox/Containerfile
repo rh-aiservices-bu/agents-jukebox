@@ -93,6 +93,21 @@ RUN set -e; \
       exit 1; \
     fi
 
+# Data-analysis venv (#382, M27 27.5): the data-analysis example offering
+# runs pandas/matplotlib/openpyxl through /usr/local/bin/data-python. Exact
+# versions, wheels only; the image digest is the reproducibility pin and
+# images/hmbox/software.lock.yaml is the inventory. Not a harness CLI — do
+# not add it to HARNESS_BINARIES or the MaaS profiles.
+RUN set -e; \
+    /usr/bin/python3 -m venv --copies /usr/local/lib/data-analysis/venv; \
+    /usr/local/lib/data-analysis/venv/bin/pip install --no-cache-dir --only-binary=:all: \
+      "pandas==3.1.2" "numpy==2.5.5" "matplotlib==3.11.2" "openpyxl==3.1.5"; \
+    /usr/local/lib/data-analysis/venv/bin/python3 -c \
+      'import pandas, numpy, matplotlib, openpyxl, sys; print(sys.version.split()[0], pandas.__version__, numpy.__version__, matplotlib.__version__, openpyxl.__version__)'; \
+    ln -sfn /usr/local/lib/data-analysis/venv/bin/python3 /usr/local/bin/data-python; \
+    test -x /usr/local/bin/data-python; \
+    chmod -R a+rX /usr/local/lib/data-analysis
+
 # The harness key the contract check and the session host expect.
 ENV HERMES_HOME=/sandbox/home/.hermes \
     JUKEBOX_HARNESS=hmbox

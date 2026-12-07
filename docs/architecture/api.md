@@ -295,7 +295,9 @@ allow-list; the owner is the token's `sub`). Creates an agent from a
 Record Store v0.2 offering — the document is the base form. A client's
 integration guide — both request forms, the idempotency key, the setup
 status, the delegated token exchange and the reference client — is
-[`provisioning-guide.md`](provisioning-guide.md).
+[`provisioning-guide.md`](provisioning-guide.md). A complete worked file from
+this repository is
+[`examples/offerings/data-analysis/agent.yaml`](../../examples/offerings/data-analysis/agent.yaml).
 
 ```json
 {

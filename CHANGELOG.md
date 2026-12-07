@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(m27): publish the first non-coding example offering, a data-analysis
+  assistant on Hermes (`#382`, M27) — `examples/offerings/data-analysis/`
+  (chat-only, no network opening, one organization model binding
+  `org-model-default`) with two commit-pinned skills (CSV/XLSX profiling and
+  a self-contained HTML report with a matplotlib chart); the hmbox image
+  gains a pinned pandas/matplotlib/openpyxl venv
+  (`/usr/local/bin/data-python`); the document is validated and provisioned
+  through `POST /api/agents/from-offering` in tests.
 - feat(m27): add save points, the memory remote and memory archives
   (`#381`, M27) — hmbox's `$HERMES_HOME` is one git repository that the
   session host commits after each changing turn; the console lists, reverts
