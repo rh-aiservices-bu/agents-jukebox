@@ -268,7 +268,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // #378: the CI build of this branch (harness-images run 47823030671,
     // Pinned ref). A catalog image change is audited (#194).
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-27@sha256:7f9754a8e24cc93359a0dc32034017a41f4132af03b03782fb5f0277837c93f5',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-28@sha256:e88c5855c2945ec3a34b746c13656e837fb5033514f9bc9a76257a67e4f4b330',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],

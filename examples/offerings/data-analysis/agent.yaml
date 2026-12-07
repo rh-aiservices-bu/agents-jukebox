@@ -27,7 +27,7 @@ runtime:
   # contains this directory (`0.19.0-<run>@sha256:<digest>`). The -pending
   # tag and the all-zero digest are replaced by that one value; README.md
   # records the procedure.
-  image: quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-pending@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  image: quay.io/rh-aiservices-bu/agents-jukebox-images/hmbox:0.19.0-28@sha256:e88c5855c2945ec3a34b746c13656e837fb5033514f9bc9a76257a67e4f4b330
   cpu: '2'
   memory: 4Gi
   volumeSize: 10Gi

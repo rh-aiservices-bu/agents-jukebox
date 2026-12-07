@@ -7,7 +7,7 @@
 # baseImage is the `Base` value of the same harness-images run as the hmbox
 # image pin (the `-pending` tag and all-zero digest are replaced together with
 # the offering's runtime.image).
-baseImage: quay.io/rh-aiservices-bu/agents-jukebox-images/base:stream10-pending@sha256:0000000000000000000000000000000000000000000000000000000000000000
+baseImage: quay.io/rh-aiservices-bu/agents-jukebox-images/base:stream10-28@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832
 packages:
   - name: python
     version: '3.12'
