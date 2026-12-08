@@ -21,92 +21,27 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   ADR-017 §5 amendment record the mapping. The Telegram spike is S24 in the
   phase plan (S23 is the cold-start spike, #496).
 
-- feat(orchestra): the seats' model-profile contract and the implementer's
-  model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
-  standard launch profile, `worker/omp-1…3` the free one; the loop starts
-  every session with `--config <seat overlay>` and the profiles stay
-  outside the repository (which is profile-agnostic and gated against
-  model ids). An implementer never edits its model configuration to
-  recover from a model error: it stops and reports. The read-only provider
-  configuration is recorded as OWED (sandbox-image policy, owner/infra).
-
-- feat(orchestra): distributed mode for the milestone skills and rules
-  (#403, M29 29.5) — `implement-milestone` gains the pilot's distributed
-  mode (tracking-issue state, labels, per-wave number reservations,
-  review-and-merge over GitHub) and `implement` gains the orchestrated
-  implementer mode. New `scripts/orchestra/worker-loop.sh` (the seat's next
-  issue + one fresh `omp -p` session per issue, the pilot's change-polling
-  wake, and the development namespace's cluster-lock Lease),
-  `docs/development/coding-orchestra.md`, and `.omp/RULES.md` § The coding
-  orchestra (implementers push/PR without asking; the pilot merges into
-  `milestone/*` and deploys to the development namespace). The tool guard
-  gains the pilot-seat exception (dev namespace only, gate-prefixed
-  agents only, evaluated per simple command, with `oc` treated like
-  `kubectl`, and revoked by a `--context`/`--kubeconfig` redirection).
-
-- feat(volumes): agent home volumes on single-attach storage (#401, M29
-  29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /
-  `AGENT_VOLUME_ACCESS_MODE`, default `ReadWriteOnce`) and the class's
-  binding mode is too (`agentVolumes.bindingMode` /
-  `AGENT_VOLUME_BINDING_MODE`; the console's namespaced Role cannot read
-  StorageClass). With `WaitForFirstConsumer` the create no longer waits for
-  `Bound` before the sandbox exists: it answers with the claim Pending and
-  the first start waits after the sandbox is created, recording the named
-  `volume_provision_failed` state on a timeout and leaving the sandbox for a
-  Recreate (the pinned gateway deletes by name only), so a pod that cannot
-  schedule for the volume is never a silent pending.
-  The create leg also waits (bounded by `agentRuntime.deleteTimeoutMs`) while
-  the gateway reports the previous sandbox's workload Pod still holds the
-  volume, so a single-attach claim is never mounted by two pods. The
-  reconciler's lease envelope prices both new waits. dev-install gains
-  `AGENT_VOLUME_STORAGE_CLASS`/`AGENT_VOLUME_ACCESS_MODE`/
-  `AGENT_VOLUME_BINDING_MODE`, makes `STORAGE_CLASS_RWX` optional, keeps the
-  development instance's shared pairing by default and points the stable
-  example at single-attach storage; `docs/architecture/deployment.md` §
-  Storage classes describes both class types and that shared volumes still
-  need shared storage. **Live rows OWED** (owner-run deploy): create, stop,
-  start, recreate and delete on the dev cluster's default
-  `WaitForFirstConsumer` class, and an agent created before this change
-  still starting.
-
-- spike(s22): record the 0.1.11 short-lived-credential surface (#399, M29) —
-  the CLI lists `github-app-installation` refresh and `provider update`, and
-  the pinned SDK exposes `configureProviderRefresh`/`getProviderRefreshStatus`
-  (enum value 7), so the console can configure and monitor refresh without a
-  CLI step; a live read-only probe with the console's service credential
-  listed nine static providers and no refresh metadata, and the renewal rows
-  are owner-gated on a throwaway GitHub App key.
-
-- feat(dev-install): a second, independent instance on one cluster (#400,
-  M29 29.2) — `CLIENT_ID_SUFFIX` scopes the console/console-web/gateway
-  OIDC clients (and their audience mapper) to the instance, so a stable
-  instance shares the realm, the controller and the cluster without
-  reconciling the development instance's clients; `params.stable.env.example`
-  documents the second params file, `stable-commands.sh` prints the
-  owner-run install steps (no `controller`, digest-pinned image required)
-  and `check-stable.sh` runs the recipe's verify against it;
-  `docs/architecture/deployment.md` § Two instances on one cluster records
-  what is shared and what each instance owns.
-
-- feat(offerings): a ceiling-refused network opening is actionable on the
-  setup page (#456) — the `network-opening` entry names the host, explains
-  that the gateway turns the agent's first attempt into a network request,
-  and offers *Open network requests* to the agent's Configuration tab. The
-  console still cannot create a gateway draft chunk (the SDK has no create
-  RPC; `ApproveDraftChunkRequest` carries no rule payload), and a host the
-  administrator's policy blocks needs an administrator — approval never
-  overrides the ceiling.
-- docs(spike): S23 cold-start latency measured on `aj-dev` (#496, M35) —
-  warm/wake timelines for ocbox and hmbox (start → running 7.1–13.9 s, the
-  reconciler's 20 s channel grace 61–75 % of running → channel, host boot
-  0.26–0.50 s, ACP initialise 7.0 s, first answer 3.3 s), per-candidate
-  adopt/reject/needs-upstream verdicts, a wake → chat-ready budget (p50 8 s,
-  worst 12 s with the adopted changes) and follow-ups #505–#510. Cold-image
-  rows are OWED (no uncached pin; no eviction path).
+- feat(credentials): link a relayed credential to an offering connection
+  (#455, migration 040) — `agent_credentials.connection_id` records the
+  declared user connection a credential satisfies, one credential per
+  connection by a partial unique index, and the credential POST/list carry
+  `connectionId`; the setup computation prefers the link and keeps the
+  name-equals-connection-id convention for pre-040 rows, which are never
+  backfilled. The setup page sends the link when it opens the credential
+  form for a connection.
 
 ### Changed
 
 ### Fixed
+
+- fix(offerings): a same-key retry never reports ready without its `hosts`
+  entry or starts past an unresolved host/attach failure, and a lost attempt
+  holder is never recorded as a `start_failed`/`hosts` failure on the
+  takeover winner (#458) — the resumed-start decision now uses the resolved
+  partial state, holder rejection is rethrown from the host/start steps, the
+  holder is re-checked before clearing a recorded failure, and both setup
+  surfaces have a sentinel test proving no credential value or placeholder
+  is emitted.
 
 ## [0.9.0] — 2026-12-08
 

@@ -3,13 +3,13 @@
 // delivery all read this shape. A second copy is where the surfaces drift.
 import type { Agent, AgentSetupMissingItem, AgentSetupResponse } from '@agents-jukebox/shared';
 
-import { computeOfferingSetup } from './offering-setup.js';
+import { type CredentialLink, computeOfferingSetup } from './offering-setup.js';
 
 export interface SetupInspectionDeps {
   /** Logical bindingRef -> registered provider name, or undefined. */
   resolveBinding(bindingRef: string): Promise<string | undefined>;
   attachedProviderNames(agentId: string): Promise<readonly string[]>;
-  credentialNames(agentId: string): Promise<readonly string[]>;
+  credentials(agentId: string): Promise<readonly CredentialLink[]>;
   /** #368 r4 — the offering-skill confirmations for a generation. Absent = a
    *  skills agent is never ready (fail closed). */
   skillInstalls?: {
@@ -42,7 +42,7 @@ export async function computeAgentSetup(
     connections: agent.offering?.connections ?? [],
     resolveBinding: deps.resolveBinding,
     attachedProviderNames: await deps.attachedProviderNames(agent.id),
-    credentialNames: await deps.credentialNames(agent.id),
+    credentials: await deps.credentials(agent.id),
   });
   for (const host of agent.offeringPendingOpenings ?? []) {
     setup.missing.push({ kind: 'network-opening', name: host, host });

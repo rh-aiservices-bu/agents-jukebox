@@ -19,6 +19,9 @@ interface AgentCredentialRow {
   provider_name: string;
   hosts: string[];
   env_var: string;
+  /** #455 — the offering connection this credential satisfies; NULL for a
+   *  pre-040 row or an unlinked credential. */
+  connection_id: string | null;
   created_at: Date;
 }
 
@@ -29,6 +32,8 @@ export interface AgentCredentialRowInput {
   providerName: string;
   hosts: string[];
   envVar: string;
+  /** #455 — optional explicit link to the offering connection. */
+  connectionId?: string | null;
 }
 
 // Thrown by insertAgentCredential for the `(agent_id, name)` unique
@@ -36,6 +41,19 @@ export interface AgentCredentialRowInput {
 // `credential_name_taken`). The `provider_name` unique is a generator
 // bug (a uuid-derived `aj-<uuid>` cannot collide in practice); it
 // surfaces as a 500 with an error log naming the provider name.
+// #455 — the `(agent_id, connection_id)` partial unique: one credential per
+// connection. The caller resolves it by unlinking/deleting the current one
+// (409 `credential_connection_taken`).
+export class AgentCredentialConnectionTakenError extends Error {
+  readonly connectionId: string;
+
+  constructor(connectionId: string) {
+    super(`a credential is already linked to the connection ${connectionId}`);
+    this.name = 'AgentCredentialConnectionTakenError';
+    this.connectionId = connectionId;
+  }
+}
+
 export class AgentCredentialNameTakenError extends Error {
   readonly credentialName: string;
 
@@ -58,6 +76,8 @@ function toAgentCredential(row: AgentCredentialRow): AgentCredential {
     envVar: row.env_var,
     hosts: row.hosts,
     createdAt: row.created_at.toISOString(),
+    // Present only when linked, so a pre-040 row's wire shape is unchanged.
+    ...(row.connection_id !== null ? { connectionId: row.connection_id } : {}),
   };
 }
 
@@ -71,14 +91,29 @@ export async function insertAgentCredential(
   let result: { rows: AgentCredentialRow[] };
   try {
     result = await db.query<AgentCredentialRow>(
-      `INSERT INTO agent_credentials (id, agent_id, name, provider_name, hosts, env_var)
-       VALUES ($1, $2, $3, $4, $5::text[], $6)
+      `INSERT INTO agent_credentials (id, agent_id, name, provider_name, hosts, env_var, connection_id)
+       VALUES ($1, $2, $3, $4, $5::text[], $6, $7)
        RETURNING *`,
-      [input.id, input.agentId, input.name, input.providerName, input.hosts, input.envVar],
+      [
+        input.id,
+        input.agentId,
+        input.name,
+        input.providerName,
+        input.hosts,
+        input.envVar,
+        input.connectionId ?? null,
+      ],
     );
   } catch (err) {
     if (isConstraintViolation(err, '23505', 'agent_credentials_agent_name_unique')) {
       throw new AgentCredentialNameTakenError(input.name);
+    }
+    if (
+      isConstraintViolation(err, '23505', 'agent_credentials_agent_connection_unique') &&
+      input.connectionId !== undefined &&
+      input.connectionId !== null
+    ) {
+      throw new AgentCredentialConnectionTakenError(input.connectionId);
     }
     throw err;
   }

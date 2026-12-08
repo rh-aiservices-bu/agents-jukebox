@@ -6,6 +6,7 @@ export {
   replaceAgentConfig,
 } from './agent-config-store.js';
 export {
+  AgentCredentialConnectionTakenError,
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
   type AgentCredentialRefreshRow,

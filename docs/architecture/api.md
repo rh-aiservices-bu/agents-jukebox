@@ -482,11 +482,13 @@ provision retry uses the same guarded clear: it never removes a typed skill
 failure and keeps answering not-ready until the confirmation row exists. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
 shared provider that is attached to the agent — the logical `bindingRefs`
-match first, `providerName` second for a pre-041 row (a missing
-registration is `kind: 'shared-provider'`); a user connection is satisfied when a relayed
-credential whose name is the connection id exists (the agent-credentials
-table has no connection-id column; the reference client uses the
-convention). Names, ids and refs only — never a credential value.
+match first, `providerName` second only for a registration with no binding
+names (a pre-041 row; a missing registration is `kind: 'shared-provider'`).
+A user connection is satisfied when a relayed
+credential's `connectionId` equals the connection id (#455, migration 040),
+or — for a pre-040 row with no link — when the credential's name equals the
+connection id (the M25 convention, still used by the reference client).
+Names, ids and refs only — never a credential value.
 
 Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
 answers `{ ready: true, missing: [] }`.
@@ -497,7 +499,8 @@ state (#369 r8): a satisfied one (a user connection with no missing entry, or
 an organization binding with no `shared-provider`/`binding` entry) renders
 read-only "Ready" with its name and kind; a missing user connection opens the
 shared credential form with the connection id as its prefilled read-only name
-and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
+and posts the existing `POST /api/agents/:id/credentials` body with the
+connection id in `connectionId` (#455; `envVar`,
 `hosts`, `value` — the value never echoes); an unattached or unregistered
 organization binding shows its provider/binding copy with no form. Other
 missing kinds (a provider attach failure, a host write, a network opening, a
@@ -1874,8 +1877,17 @@ Errors: 401; 404 `agent_not_found`; 500.
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
 — authorization precedes validation.
 
-Request JSON: `{ name, envVar, hosts[], value }`
-(`CreateCredentialRequest`). `name` follows
+Request JSON: `{ name, envVar, hosts[], value, connectionId? }`
+(`CreateCredentialRequest`). `connectionId` (#455, migration 040) explicitly
+links the credential to a declared `source: 'user'` connection of the
+agent's offering; anything else (an unknown id, an organization connection
+or a non-string) answers `400 invalid_connection_link`. A credential serves
+at most one connection: a second link to the same connection answers
+`409 credential_connection_taken` (the partial unique index on
+`(agent_id, connection_id)`). The response and the list carry `connectionId`
+when linked; a row created before migration 040 keeps `NULL` and is never
+backfilled — the setup computation falls back to the name-equals-connection
+convention for it. `name` follows
 `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` — except #369 r4: a name equal to one of
 the agent offering's DECLARED connection ids follows the schema's id pattern
 (`^[a-z][a-z0-9-]{0,62}$`, which may end in `-`), so the setup page's
@@ -2636,16 +2648,7 @@ provider instance name — the registry key; ≤ 255 characters),
 `displayName` (≤ 63),
 `harness` (absent or null = any harness, else one of the fixed five),
 `hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
-normalized and deduped), `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128) and the
-optional `bindingRefs` (#454, migration 041: 1..8 logical binding names,
-each trimmed, 1–255 characters, deduped). The logical binding names are what an
-offering's `bindingRef` resolves against — exact match first, then
-`providerName` as the fallback for a row registered before migration 041.
-A logical name is unique across the registry: a second registration
-claiming one answers 409 `binding_ref_taken` and leaves no row (the
-registration and its bindings are one transaction). No backfill: an
-existing row carries none. Every list response carries `bindingRefs`
-(empty for a legacy row).
+normalized and deduped) and `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128).
 
 The backend resolves the named provider instance on the gateway and
 validates against the profile that instance was created from: an
@@ -2681,15 +2684,13 @@ Success: 201 the created `SharedProvider` (with the computed
 `platformEnvConflicts` warning list).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
-`invalid_body` / `invalid_shared_provider` (the parser's bounds, including
-a malformed `bindingRefs`); 400
+`invalid_body` / `invalid_shared_provider` (the parser's bounds); 400
 `invalid_shared_provider` (no provider instance with this name exists
 on the gateway); 409 `shared_provider_unknown` (the instance's type has
 no matching platform profile); 400 `invalid_shared_provider` (a host
 that is not an endpoint host of the profile on port 443, or an env var
 its credentials do not carry); 409 `shared_provider_exists` (either
-unique constraint — provider name or display name); 409
-`binding_ref_taken` (a logical binding name is already registered); 500.
+unique constraint — provider name or display name); 500.
 
 ### `DELETE /api/admin/shared-providers/:providerName` (#92)
 
