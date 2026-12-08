@@ -8,7 +8,11 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { Harness, SessionEventDraft } from '@agents-jukebox/shared';
+import {
+  type Harness,
+  type SessionEventDraft,
+  USAGE_MODEL_MAX_LENGTH,
+} from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
 
@@ -194,6 +198,21 @@ describeWithDatabase('#388 usage metering store (integration)', () => {
         turns: 1,
       });
       expect(all.reduce((sum, row) => sum + Number(row.turns), 0)).toBe(3);
+    });
+  });
+
+  it('caps an over-long model id at the shared bound (the rollup key stays bounded)', async () => {
+    await withSchema(async (s) => {
+      const { pool, sessionId } = await base(s);
+      await appendSessionEvent(
+        pool,
+        usageDraft(sessionId, {
+          payload: { inputTokens: 1, outputTokens: 1, model: 'x'.repeat(5000) },
+        }),
+      );
+      const all = await rows(pool);
+      expect(all).toHaveLength(1);
+      expect(all[0]?.model).toBe('x'.repeat(USAGE_MODEL_MAX_LENGTH));
     });
   });
 

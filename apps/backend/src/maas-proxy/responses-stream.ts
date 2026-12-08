@@ -29,7 +29,9 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { USAGE_MODEL_MAX_LENGTH, type UsageCounts } from '@agents-jukebox/shared';
+import type { UsageCounts } from '@agents-jukebox/shared';
+
+import { normalizeModel } from './usage.js';
 
 export interface StreamLimits {
   /** Total assistant text bytes accumulated before the turn is failed. */
@@ -727,10 +729,8 @@ export class ChatToResponsesTranslator {
       typeof this.usage.total_tokens === 'number'
         ? tokenCount(this.usage.total_tokens)
         : input + output;
-    const model =
-      typeof parsed.model === 'string' && parsed.model !== '' ? parsed.model : 'unknown';
     this.onUsage({
-      model: model.slice(0, USAGE_MODEL_MAX_LENGTH),
+      model: normalizeModel(parsed.model),
       inputTokens: input,
       outputTokens: output,
       totalTokens,

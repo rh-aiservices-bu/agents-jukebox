@@ -25,7 +25,10 @@ function redirectToError(
   return reply.redirect(`${publicUrl}/?${AUTH_ERROR_QUERY_PARAM}=${code}`);
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
+/** Constant-time string compare for the CSRF state cookie and the internal
+ *  usage ingest's bearer. Only the length differs observably; the bytes are
+ *  compared by `timingSafeEqual`. */
+export function timingSafeStringEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
   if (bufA.length !== bufB.length) {

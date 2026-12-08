@@ -5,6 +5,12 @@
 // `hostEventId` returns the first `seq` and rolls the counter bump back — no
 // gap. The payload is conversation content: never log it (invariant 9).
 //
+// #388 — a stored `usage` event also upserts the metering rollup
+// (`agent_usage_daily`) inside the SAME transaction, in the new-row branch
+// only: a duplicate `host_event_id` rolls the whole append back and never
+// reaches the upsert, so replay stays exactly-once. The upsert reads token
+// counts and the model id only; never the content fields.
+//
 // #374 (fix r8) — a message accept asks for the agent's `agents` row lock
 // (`AppendSessionOptions.agentLock`) and takes it BEFORE its projection read
 // and append: the idle stop locks that same row first, so the two serialize.

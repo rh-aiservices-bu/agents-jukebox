@@ -261,11 +261,14 @@ carries the file PATH only — `USAGE_INGEST_SECRET_PATH` for both, and
 the proxy. With `secretName` empty (the default) both env vars are absent:
 the console's ingest route answers a constant 404 and the proxy starts no
 flusher. When set, the proxy meters only 2xx turns, aggregates per UTC
-day/model in memory (bounded: 256 keys, dropping the oldest with a
-count-only log) and flushes every 15 s (`USAGE_FLUSH_INTERVAL_MS`, the
-compiled default — not a chart key) and on shutdown; a failed flush retries
-the SAME batch id, so a lost HTTP response counts once. A crash loses at
-most the unflushed window. Create the Secret once, e.g.:
+day/model in memory (bounded: 256 keys and 8 pending batches, dropping the
+oldest with a count-only log) and flushes every 15 s
+(`USAGE_FLUSH_INTERVAL_MS`, the compiled default — not a chart key) and on
+shutdown; a failed flush retries the SAME batch id, so a lost HTTP response
+counts once, and repeated failures back off (1, 2, 4, 8 … skipped ticks,
+capped at 20 ticks ≈ 5 min) so a permanent 401/404 does not warn every
+tick. A crash loses at most the unflushed window. Create the Secret once,
+e.g.:
 
 ```sh
 oc create secret generic agents-jukebox-usage \

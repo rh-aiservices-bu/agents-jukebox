@@ -9,12 +9,13 @@
 // `quotas-store.ts`: `Queryable` first arg, a row interface mirroring the
 // snake_case columns, `$n` parameters only, no ORM.
 
-import type {
-  SessionUsageEvent,
-  UsageGroupBy,
-  UsageIngestCount,
-  UsageRow,
-  UsageSource,
+import {
+  type SessionUsageEvent,
+  USAGE_MODEL_MAX_LENGTH,
+  type UsageGroupBy,
+  type UsageIngestCount,
+  type UsageRow,
+  type UsageSource,
 } from '@agents-jukebox/shared';
 
 import type { Queryable, TransactionalDb } from '../connection.js';
@@ -67,6 +68,14 @@ export async function recordSessionUsage(
     typeof draft.payload.totalTokens === 'number' && Number.isFinite(draft.payload.totalTokens)
       ? tokenCount(draft.payload.totalTokens)
       : input + output;
+  // The model key is bounded exactly like the proxy feed (the shared
+  // `USAGE_MODEL_MAX_LENGTH`, empty -> `unknown`): a model id is not content,
+  // and an arbitrarily long one from a hostile harness must not widen the
+  // rollup's unique key.
+  const model =
+    typeof draft.payload.model === 'string' && draft.payload.model.length > 0
+      ? draft.payload.model.slice(0, USAGE_MODEL_MAX_LENGTH)
+      : 'unknown';
   await client.query(
     `INSERT INTO agent_usage_daily
        (day, source, agent_key, agent_id, owner_sub, harness, model,
@@ -82,16 +91,7 @@ export async function recordSessionUsage(
            total_tokens = agent_usage_daily.total_tokens + EXCLUDED.total_tokens,
            turns = agent_usage_daily.turns + EXCLUDED.turns,
            updated_at = now()`,
-    [
-      draft.sessionId,
-      draft.at,
-      typeof draft.payload.model === 'string' && draft.payload.model.length > 0
-        ? draft.payload.model
-        : 'unknown',
-      input,
-      output,
-      total,
-    ],
+    [draft.sessionId, draft.at, model, input, output, total],
   );
 }
 

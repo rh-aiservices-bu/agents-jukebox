@@ -7,8 +7,6 @@
 // `USAGE_INGEST_SECRET_PATH` only (D2). Counts only (invariant 9): no route
 // here reads or logs a body except the ingest's counts, and the ingest is the
 // named ADR-015 exemption (no audit line).
-import { timingSafeEqual } from 'node:crypto';
-
 import {
   USAGE_INGEST_PATH,
   type UsageResponse,
@@ -18,6 +16,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 
 import { agentError, INVALID_BODY, routeErrorHandlerFor } from '../agents/access.js';
+import { timingSafeStringEqual } from '../auth/routes.js';
 import type { UsageStore } from './store.js';
 import { parseAdminUsageQuery, parseUsageIngestBody, parseUsageRange } from './validation.js';
 
@@ -44,15 +43,6 @@ function sumUsageRows(rows: readonly UsageRow[]): UsageTotals {
 /** `Bearer <token>`; the header is never logged or decoded further. */
 function bearerToken(value: string | undefined): string | undefined {
   return /^Bearer\s+(.+)$/i.exec(value ?? '')?.[1];
-}
-
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return timingSafeEqual(bufA, bufB);
 }
 
 export function registerUsageRoutes(app: FastifyInstance, deps: UsageRouteDeps): void {

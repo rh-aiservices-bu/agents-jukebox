@@ -51,9 +51,13 @@ const GROUP_LABELS: Record<UsageGroupBy, string> = {
 
 const CSV_HEADER = 'day,key,model,source,inputTokens,outputTokens,totalTokens,turns';
 
-/** RFC-4180 cell: quoted when it carries a comma, a quote or a newline. */
+/** RFC-4180 cell: quoted when it carries a comma, a quote or a newline. A
+ *  cell that starts with a spreadsheet formula prefix (`=`, `+`, `-`, `@`, a
+ *  tab or a CR) gets one leading quote, so a downloaded report cannot execute
+ *  a formula (CSV injection) on the administrator's workstation. */
 function csvCell(value: string): string {
-  return /[",\n\r]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
 }
 
 export function usageCsv(rows: readonly UsageRow[]): string {

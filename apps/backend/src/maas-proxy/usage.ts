@@ -37,9 +37,11 @@ function tokenCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
 }
 
-/** An empty model is `unknown`; an over-long id is truncated (a model id is
- *  not content, and the rollup's model key stays bounded). */
-function normalizeModel(value: unknown): string {
+/** The one model-id convention, shared by the sniffer, the aggregate and the
+ *  responses translator: an empty/absent model is `unknown`; an over-long id
+ *  is truncated (a model id is not content, and the rollup's model key stays
+ *  bounded). */
+export function normalizeModel(value: unknown): string {
   return typeof value === 'string' && value.length > 0
     ? value.slice(0, USAGE_MODEL_MAX_LENGTH)
     : 'unknown';

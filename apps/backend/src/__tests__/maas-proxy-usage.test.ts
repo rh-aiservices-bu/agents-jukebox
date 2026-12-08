@@ -1,8 +1,16 @@
 // #388 — the proxy's counts-only metering primitives: the passive messages
-// sniffer (JSON and SSE), its bounds, and the bounded day/model aggregator.
-// Counts and a model id only; no request/response text is retained.
+// sniffer (JSON and SSE), its bounds, the bounded day/model aggregator, and
+// the flusher's bounded pending queue and failure backoff. Counts and a model
+// id only; no request/response text is retained.
 
-import { USAGE_MODEL_MAX_LENGTH, type UsageCounts } from '@agents-jukebox/shared';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import {
+  USAGE_MODEL_MAX_LENGTH,
+  type UsageCounts,
+  type UsageIngestCount,
+} from '@agents-jukebox/shared';
+import type { FastifyBaseLogger } from 'fastify';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -12,6 +20,7 @@ import {
   USAGE_SSE_MAX_LINE_BYTES,
   UsageAggregator,
 } from '../maas-proxy/usage.js';
+import { createUsageIngest, retrySkipTicks } from '../maas-proxy/usage-ingest.js';
 
 function sniff(contentType: string, chunks: readonly Buffer[]): UsageCounts | undefined {
   const sniffer = createUsageSniffer(contentType);
@@ -223,5 +232,134 @@ describe('UsageAggregator', () => {
     expect(batch.counts.some((count) => count.model === 'm0')).toBe(false);
     expect(aggregator.takeDropped()).toBe(1);
     expect(aggregator.takeDropped()).toBe(0);
+  });
+});
+
+const SILENT_LOG = {
+  info: () => undefined,
+  warn: () => undefined,
+} as unknown as Pick<FastifyBaseLogger, 'info' | 'warn'>;
+
+/** A `takeBatch` stub: each take yields one identifiable count, so a test can
+ *  name the batch a failed or successful push carried without inspecting the
+ *  private pending queue. */
+class CountingAggregator extends UsageAggregator {
+  private taken = 0;
+
+  constructor(private readonly limit: number = Number.POSITIVE_INFINITY) {
+    super();
+  }
+
+  override takeBatch(batchId: string): { batchId: string; counts: UsageIngestCount[] } {
+    this.taken += 1;
+    if (this.taken > this.limit) {
+      return { batchId, counts: [] };
+    }
+    return {
+      batchId,
+      counts: [
+        {
+          day: '2026-03-05',
+          model: `m${this.taken}`,
+          inputTokens: 1,
+          outputTokens: 0,
+          totalTokens: 1,
+          turns: 1,
+        },
+      ],
+    };
+  }
+}
+
+async function until(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) {
+      throw new Error('condition not met within the timeout');
+    }
+    await sleep(10);
+  }
+}
+
+describe('usage flusher queue and backoff (#388)', () => {
+  const USAGE_URL = 'http://console.invalid/internal/usage/maas';
+
+  it('retrySkipTicks grows 1, 2, 4, 8 … and caps at the 5-minute bound', () => {
+    expect([0, 1, 2, 3, 4, 5, 6, 50].map(retrySkipTicks)).toEqual([0, 1, 2, 4, 8, 16, 20, 20]);
+  });
+
+  it('does not attempt a flush on every tick while the console keeps failing', async () => {
+    let attempts = 0;
+    const ingest = createUsageIngest({
+      aggregator: new CountingAggregator(),
+      url: USAGE_URL,
+      secret: 'ingest-secret',
+      intervalMs: 1,
+      fetchImpl: async () => {
+        attempts += 1;
+        return new Response('{"error":"down"}', { status: 503 });
+      },
+      log: SILENT_LOG,
+    });
+    ingest.start();
+    try {
+      await sleep(30);
+    } finally {
+      await ingest.stop();
+    }
+    // Ticks 1, 3, 6, 11, 20 … attempt; without the backoff it would be one
+    // attempt per 1 ms tick (~30 in this window).
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(attempts).toBeLessThan(15);
+  });
+
+  it('drops the OLDEST pending batch past the bound and never accepts it', async () => {
+    const calls: Array<{ batchId: string; model: string }> = [];
+    const ingest = createUsageIngest({
+      aggregator: new CountingAggregator(9),
+      url: USAGE_URL,
+      secret: 'ingest-secret',
+      intervalMs: 1,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init.body)) as {
+          batchId: string;
+          counts: UsageIngestCount[];
+        };
+        calls.push({ batchId: body.batchId, model: body.counts[0]?.model ?? '' });
+        return calls.length <= 9
+          ? new Response('{"error":"down"}', { status: 503 })
+          : new Response('{"accepted":1}', { status: 200 });
+      },
+      log: SILENT_LOG,
+    });
+    ingest.start();
+    try {
+      // Nine failed attempts: the first eight fill the queue, the ninth drops
+      // the oldest (m1) as it pushes m9 and fails on the new head (m2). A
+      // recovery flush then drains m2..m9, m2 with the id it already failed
+      // with.
+      await until(() => calls.length >= 17);
+    } finally {
+      await ingest.stop();
+    }
+    const failed = calls.slice(0, 9);
+    expect(failed.slice(0, 8).every((call) => call.model === 'm1')).toBe(true);
+    expect(new Set(failed.slice(0, 8).map((call) => call.batchId)).size).toBe(1);
+    expect(failed[8]?.model).toBe('m2');
+    const accepted = calls.slice(9);
+    expect(accepted.map((call) => call.model)).toEqual([
+      'm2',
+      'm3',
+      'm4',
+      'm5',
+      'm6',
+      'm7',
+      'm8',
+      'm9',
+    ]);
+    // The retried head keeps its id across the failure; the dropped oldest
+    // batch id is never accepted.
+    expect(accepted[0]?.batchId).toBe(failed[8]?.batchId);
+    expect(accepted.some((call) => call.batchId === failed[0]?.batchId)).toBe(false);
   });
 });

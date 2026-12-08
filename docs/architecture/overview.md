@@ -865,6 +865,14 @@ list).
 - **Audit.** The internal ingest is the fourth ADR-015 exemption class (a
   system caller, no user actor, counts only, idempotent): no `audit` line,
   and the proxy's counts/status-only flush line is the trail.
+- **Residual surface.** The console Service is the edge the public Route
+  terminates, so `POST /internal/usage/maas` is reachable from outside the
+  cluster. The only control is the bearer: at least 32 random bytes, read
+  from the mounted file, compared in constant time; a constant 404 when
+  unconfigured; and a counts/ids-only body with no read primitive, so a
+  leaked secret can forge token counts but can neither read nor write
+  content. Limiting the path to the proxy pod with a NetworkPolicy is the
+  deployment-level hardening, not a code gate.
 - **Configuration.** `usage.ingestSecret.secretName`/`.secretKey` +
   `usage.mountPath` mount an existing Secret by name into both pods; the
   env carries only the file PATH (`USAGE_INGEST_SECRET_PATH`, and the

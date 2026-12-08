@@ -86,7 +86,7 @@ afterEach(async () => {
   apps.length = 0;
 });
 
-function injest(
+function ingest(
   ctx: Ctx,
   body: unknown,
   headers: Record<string, string> = {},
@@ -316,7 +316,7 @@ describe('GET /api/admin/usage (#388)', () => {
 describe('POST /internal/usage/maas (#388)', () => {
   it('answers a constant 404 when the secret is unconfigured', async () => {
     const ctx = await setup({ ingestSecret: null });
-    const res = await injest(ctx, ingestBody(), { authorization: `Bearer ${INGEST_SECRET}` });
+    const res = await ingest(ctx, ingestBody(), { authorization: `Bearer ${INGEST_SECRET}` });
     expect(res.statusCode).toBe(404);
     expect(res.json()).toEqual({ error: { code: 'not_found', message: expect.any(String) } });
     expect(ctx.store.calls).toEqual([]);
@@ -330,7 +330,7 @@ describe('POST /internal/usage/maas (#388)', () => {
       { authorization: 'Basic x' },
     ];
     for (const headers of cases) {
-      const res = await injest(ctx, ingestBody(), headers);
+      const res = await ingest(ctx, ingestBody(), headers);
       expect(res.statusCode).toBe(401);
       expect(res.json()).toEqual({
         error: { code: 'unauthenticated', message: expect.any(String) },
@@ -342,7 +342,7 @@ describe('POST /internal/usage/maas (#388)', () => {
   it('accepts the exact bearer without a session cookie and reports the count', async () => {
     const ctx = await setup();
     const body = ingestBody();
-    const res = await injest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
+    const res = await ingest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ accepted: 1 });
     expect(ctx.store.calls).toEqual([
@@ -357,8 +357,8 @@ describe('POST /internal/usage/maas (#388)', () => {
   it('a duplicate batch id is an idempotent success (accepted 0)', async () => {
     const ctx = await setup();
     const body = ingestBody();
-    const first = await injest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
-    const second = await injest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
+    const first = await ingest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
+    const second = await ingest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
     expect(first.json()).toEqual({ accepted: 1 });
     expect(second.statusCode).toBe(200);
     expect(second.json()).toEqual({ accepted: 0 });
@@ -382,7 +382,7 @@ describe('POST /internal/usage/maas (#388)', () => {
     ['fractional counter', { batchId: randomUUID(), counts: [countRow({ turns: 1.5 })] }],
   ])('rejects %s with 400 invalid_usage_ingest_body', async (_label, body) => {
     const ctx = await setup();
-    const res = await injest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
+    const res = await ingest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toEqual({
       error: { code: 'invalid_usage_ingest_body', message: expect.any(String) },
@@ -394,7 +394,7 @@ describe('POST /internal/usage/maas (#388)', () => {
     const captured = captureStream();
     const ctx = await setup({ logStream: captured.stream });
     const body = ingestBody();
-    const res = await injest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
+    const res = await ingest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
     expect(res.statusCode).toBe(200);
     const raw = captured.raw();
     expect(raw).not.toContain(String(body.batchId));

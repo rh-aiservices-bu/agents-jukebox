@@ -2609,8 +2609,8 @@ rows carry `day` and the model grouping carries `model` as `key`.
 Success: 200 `UsageResponse` with the requested `groupBy`; summed token
 counts and turns.
 
-Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
-`invalid_date_range` / `invalid_group_by`; 500.
+Errors (check order): 401; 403 `forbidden`; 400 `invalid_date_range` /
+`invalid_group_by`; 500.
 
 ### `POST /internal/usage/maas` (#388)
 
@@ -2633,7 +2633,9 @@ batch id was already delivered (an idempotent success, nothing
 double-counted). Old batch ids are pruned after 7 days.
 
 Errors: 404 `not_found` (unconfigured); 401 `unauthenticated`; 400
-`invalid_usage_ingest_body`; 500.
+`invalid_body` (a malformed JSON body — the parser's fixed family error; an
+oversized body answers that same constant body at its own 413); 400
+`invalid_usage_ingest_body` (a shape violation); 500.
 
 ### `GET /api/admin/kept-volumes` (#143)
 

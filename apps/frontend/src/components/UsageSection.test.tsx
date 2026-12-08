@@ -139,6 +139,24 @@ describe('UsageSection (#388)', () => {
     expect(screen.queryByText('MaaS proxy (unattributed)')).not.toBeInTheDocument();
   });
 
+  it('neutralizes spreadsheet formula prefixes in the exported cells', () => {
+    const csv = usageCsv([
+      makeUsageRow({ key: '=cmd', model: undefined }),
+      makeUsageRow({ key: '+cmd' }),
+      makeUsageRow({ key: '-cmd' }),
+      makeUsageRow({ key: '@cmd' }),
+      makeUsageRow({ key: '\tcmd' }),
+      makeUsageRow({ key: '\rcmd' }),
+    ]);
+    expect(csv).toContain("2026-03-05,'=cmd,");
+    expect(csv).toContain("2026-03-05,'+cmd,model-a");
+    expect(csv).toContain("2026-03-05,'-cmd,model-a");
+    expect(csv).toContain("2026-03-05,'@cmd,model-a");
+    expect(csv).toContain("2026-03-05,'\tcmd,model-a");
+    // A leading CR is neutralized too, and the cell is still RFC-4180-quoted.
+    expect(csv).toContain('2026-03-05,"\'\rcmd",model-a');
+  });
+
   it('builds the CSV with quoted cells and downloads it client-side', async () => {
     expect(
       usageCsv([makeUsageRow({ key: 'a,b"c', model: undefined, day: undefined }), makeUsageRow()]),
