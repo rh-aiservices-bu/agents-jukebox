@@ -125,6 +125,15 @@ shared:
   streams, then announces `access:<agentId>`; every other pod re-decides
   its own attachments within the same bound.
 
+**Rolling upgrade.** During a rollout an old pod (pre-#271) and a new one run
+side by side: the old pod neither announces nor listens, so a command it
+accepts for a channel on the new pod, and a revocation it performs, are
+reconciled by the NEW pod's 30 s outbox and revocation polls; the reverse (a
+new pod accepting while the channel reconnects to the old one) follows the
+same polls. No mixed-version pod pair loses a stored event — the stream's
+backlog and its heartbeat max-seq check repair a notice the old pod never
+sent.
+
 Remaining per-pod facts, documented rather than hidden: the terminal and
 stream **caps** (`socketsByAgent`/`socketsBySub`, `term/term.ts`,
 `sessionMaxStreams*`) are per pod, so `replicaCount: 2` doubles the
