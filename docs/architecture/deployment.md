@@ -907,8 +907,8 @@ per pod (the effective total doubles with two replicas). The chart's
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| poll | `3 s` | cadence, not a latency bound: the next tick starts 3 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately |
-| re-observe | `5 s` / `2 s` | converged / transitional rows |
+| poll | `1 s` | cadence, not a latency bound: the next tick starts 1 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately. #507 — 1 s makes the transitional re-observe below real (a 2 s interval under a 3 s tick was tick-bounded), and adds claim queries only: the claim gates on `next_attempt_at`, so each due row is still observed once per due interval |
+| re-observe | `5 s` / `1 s` | converged / transitional rows |
 | observation retry | `10 s` | a failed gateway read burns no attempt |
 | step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
 | lease TTL | derived | the next whole minute strictly above the full supported step envelope; 2 940 000 ms (49 min) at the shipped 45 s delete default, 3 000 000 ms (50 min) only at the compiled fallback bounds |

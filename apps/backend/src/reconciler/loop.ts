@@ -47,6 +47,15 @@
 // the guarded system `setDesiredState`, so a message wake, a keep-running
 // switch or an activity change serializes on the agents row. A sweep failure
 // never fails the tick.
+//
+// #507 — the transition cadence: the tick runs every 1 s and a transitional
+// observation (starting/stopping) re-arms the row 1 s out, so `running` is
+// observed within ~1 s of `SandboxReady` (S23 measured 0–3 s under the 3 s
+// tick). The wake-on-intent path is unchanged (every intent writer's `notify`
+// signals a zero-delay tick; `busy` + `wake` coalesce a burst into ONE
+// follow-up tick) and nothing here fans out: the claim still gates on
+// `next_attempt_at`, leases stay per agent, and no gateway watch is added
+// (SDK 0.1.11 has none).
 import { randomUUID } from 'node:crypto';
 import {
   type Agent,
@@ -83,14 +92,23 @@ import {
 } from './lease.js';
 import { runStep, type StepOutcome, selectAction, selectSessionHostAction } from './steps.js';
 
-export const RECONCILE_POLL_MS = 3_000;
+/** #507 — tick cadence: the next tick starts this long after the previous one
+ *  finishes. A tick claims only rows due at that instant (lease.ts), so a
+ *  shorter cadence adds claim queries only: each due row is still observed
+ *  exactly once per due interval, and the upgrade seed's `statusMap` read is
+ *  the 3 s-cached sweep. 1 s makes the transitional re-observation real — a
+ *  2 s pending interval under a 3 s tick was bounded by the tick, the S23
+ *  "running observed 0–3 s after SandboxReady" jitter. */
+export const RECONCILE_POLL_MS = 1_000;
 /** Converged/pending re-observation: an out-of-band sandbox death surfaces
  *  within this interval (the list's freshness bound). */
 export const RECONCILE_OBSERVE_INTERVAL_MS = 5_000;
 /** Observation failed (gateway down): retry the read; no attempt is burned. */
 export const RECONCILE_OBSERVE_RETRY_MS = 10_000;
-/** Transitional observed state: poll again soon. */
-export const RECONCILE_PENDING_INTERVAL_MS = 2_000;
+/** Transitional observed state: poll again soon. #507 — 1 s, the bounded
+ *  ≤1–2 s cut S23 predicted (it must stay at or below the tick cadence to
+ *  bind the observation). */
+export const RECONCILE_PENDING_INTERVAL_MS = 1_000;
 /** Exponential backoff between consecutive failed steps: attempts 1–7 walk
  *  this table (2 s → 128 s); the 8th failure parks the row 1 h. */
 export const RECONCILE_STEP_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000];
@@ -154,6 +172,8 @@ export interface ReconcileLoopDeps {
   pollMs?: number;
   leaseTtlMs?: number;
   observeIntervalMs?: number;
+  /** #507 — the transitional re-observe interval (compiled default 1 s). */
+  pendingIntervalMs?: number;
   /** Test seams only (compiled defaults; the #372 D12 pattern). */
   channelGraceMs?: number;
   channelRecheckMs?: number;
@@ -249,6 +269,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
   const pollMs = deps.pollMs ?? RECONCILE_POLL_MS;
   const leaseTtlMs = deps.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
   const observeIntervalMs = deps.observeIntervalMs ?? RECONCILE_OBSERVE_INTERVAL_MS;
+  const pendingIntervalMs = deps.pendingIntervalMs ?? RECONCILE_PENDING_INTERVAL_MS;
   const channelGraceMs = deps.channelGraceMs ?? RECONCILE_CHANNEL_GRACE_MS;
   const channelRecheckMs = deps.channelRecheckMs ?? RECONCILE_CHANNEL_RECHECK_MS;
   const idleIntervalMs = deps.idleIntervalMs ?? RECONCILE_IDLE_INTERVAL_MS;
@@ -432,7 +453,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         // A transitional observation (starting/stopping) must not erase the
         // composition the create recorded: preserve the stored phase.
         channelState: undefined,
-        nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+        nextAttemptAt: new Date(Date.now() + pendingIntervalMs),
       });
       return;
     }
@@ -614,7 +635,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
       // channel to keep and clears the phase. The durable `chat_composed`
       // marker is never touched by a step outcome — only the create writes it.
       channelState: action === 'stop' ? null : undefined,
-      nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+      nextAttemptAt: new Date(Date.now() + pendingIntervalMs),
     });
   }
 
@@ -772,7 +793,7 @@ export function createReconcileLoop(deps: ReconcileLoopDeps): ReconcileLoop {
         attempts: 'keep',
         lastError: row.lastError,
         channelState: null,
-        nextAttemptAt: new Date(Date.now() + RECONCILE_PENDING_INTERVAL_MS),
+        nextAttemptAt: new Date(Date.now() + pendingIntervalMs),
         keepStopIntent: row.stopIntentPending,
       });
       return;

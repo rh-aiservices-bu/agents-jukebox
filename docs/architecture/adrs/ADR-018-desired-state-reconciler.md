@@ -62,10 +62,10 @@ operation toward the intent, and records the outcome with backoff.
    second axis. Storing a finer phase would duplicate the gateway's state
    machine; storing the projection would lose the ability to re-derive.
 3. **One loop, leases in PostgreSQL.** Each console replica runs one loop.
-   Every poll (3 s, or immediately on a route's signal) claims up to 20 due
-   rows with `FOR UPDATE SKIP LOCKED` + a time lease, runs one step per row
-   in a 4-worker pool, and records the outcome only if the lease is still
-   its own (holder-checked `finishClaim`). The TTL is derived at boot from
+   Every poll (1 s since #507, or immediately on a route's signal) claims up
+   to 20 due rows with `FOR UPDATE SKIP LOCKED` + a time lease, runs one step
+   per row in a 4-worker pool, and records the outcome only if the lease is
+   still its own (holder-checked `finishClaim`). The TTL is derived at boot from
    the deployment's configured deadlines (`reconciler/lease.ts`) and covers
    the FULL supported step envelope without any renewal: the supported worst
    case is one chat-declared recreate, with its outcome write, and the sum
