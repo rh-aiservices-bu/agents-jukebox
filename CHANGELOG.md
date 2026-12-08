@@ -55,6 +55,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(reconciler): the idle sweep stops a past-due agent again (#510) — the
+  guarded stop compared the raw microsecond `agent_status.last_activity_at`
+  and `agent_runtime.running_since` columns against the sweep's
+  millisecond-precision evidence, so a row whose value *was* the stamp read
+  as "moved" on every sweep and the stop rolled back silently (`stopped 0`
+  for hours, past-due agents holding their CPU requests). Both sides are now
+  compared at the sweep's precision; a DB test reproduces a sub-millisecond
+  evidence row and fails on the 0.9.0 code.
 - fix(memory): a save-point push reaches the owner's git remote (#514) — the
   composed sandbox policy carried only the harness's egress binaries, while a
   `git push https://…` connects as git's separate HTTPS helper

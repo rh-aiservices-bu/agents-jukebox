@@ -421,15 +421,28 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                       -- An absent row is quiet; the old EXISTS form required
                       -- a row at exactly the stamp and aborted a never-used
                       -- agent with no presence row.
+                      -- #510: compare at the sweep's millisecond precision
+                      -- (the evidence Date is truncated; the column is not).
                       NOT EXISTS (SELECT 1 FROM agent_status s
-                                   WHERE s.agent_id = a.id AND s.last_activity_at > $2::timestamptz)
+                                   WHERE s.agent_id = a.id
+                                     AND date_trunc('milliseconds', s.last_activity_at)
+                                           > $2::timestamptz)
                         AS quiet,
                       -- fix r2: a restart after the sweep read resets the clock.
-                      (ar.running_since IS NULL OR ar.running_since <= $2::timestamptz)
+                      -- #510: the sweep's evidence is a JS Date (millisecond
+                      -- precision), while these columns carry microseconds.
+                      -- Comparing the raw column with a <=/> test against the
+                      -- sweep's truncated value made a row whose value IS the
+                      -- stamp look "moved" forever; compare both sides at the
+                      -- sweep's precision.
+                      (ar.running_since IS NULL
+                       OR date_trunc('milliseconds', ar.running_since) <= $2::timestamptz)
                         AS running_since_current,
                       -- fix r2: the visible warning must still be the one the
-                      -- sweep acted on (any intent clears it).
-                      (ar.idle_stop_at IS NOT DISTINCT FROM $4::timestamptz)
+                      -- sweep acted on (any intent clears it). Same #510
+                      -- precision rule as above.
+                      (date_trunc('milliseconds', ar.idle_stop_at)
+                         IS NOT DISTINCT FROM date_trunc('milliseconds', $4::timestamptz))
                         AS deadline_current,
                       -- fix r2: any session's in-progress turn in THIS run.
                       -- The single agent_status.session_state is overwritten
