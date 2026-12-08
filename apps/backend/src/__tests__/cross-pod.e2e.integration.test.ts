@@ -21,7 +21,7 @@ import { afterEach, expect, it } from 'vitest';
 import { bindAgentStore } from '../agents/index.js';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
-import { createAgent, upsertUser } from '../db/index.js';
+import { bindAgentRuntimeStore, createAgent, upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { listUndeliveredOutbox, markOutboxDelivered } from '../db/stores/session-outbox-store.js';
 import type { CrossPodWire } from '../sessions/index.js';
@@ -89,6 +89,16 @@ async function seed(pool: Pool): Promise<{ agent: Agent; sessionId: string }> {
     volumeName: `agent-${agentId}`,
     sharedVolumeName: null,
   });
+  // The agent is running: a message accept then flushes the command instead
+  // of taking the wake path (this test proves the cross-pod drain announce).
+  const runtime = bindAgentRuntimeStore(pool);
+  await runtime.setDesiredState(agentId, 'running', { type: 'user', sub: OWNER.sub });
+  await pool.query(
+    `UPDATE agent_runtime SET observed_state = 'running', applied_generation = 1,
+            attempts = 2, next_attempt_at = now()
+      WHERE agent_id = $1`,
+    [agentId],
+  );
   const sessionId = randomUUID();
   await pool.query('INSERT INTO sessions (id, agent_id, created_by) VALUES ($1, $2, $3)', [
     sessionId,
