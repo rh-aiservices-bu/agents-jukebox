@@ -686,6 +686,9 @@ async function finishProvisioning(
   try {
     await guard?.();
     await deps.attachSharedProviders(agent.id, uniqueProviders);
+    // Re-check before the success record: a takeover during the attach must
+    // not let this attempt clear the winner's state (#458).
+    await guard?.();
     await deps.recordAttachFailure(agent.id, null);
   } catch (err) {
     if (err instanceof SharedProviderAttachRefusal) {
@@ -717,8 +720,17 @@ async function finishProvisioning(
   try {
     await guard?.();
     await applyAllowedHosts(deps, agent.id, hosts);
+    // Re-check before the success record (#458): a takeover during the write
+    // must not let this attempt clear the winner's state.
+    await guard?.();
     await deps.recordHostsError(agent.id, null);
   } catch (err) {
+    // A lost holder is control flow, never a host failure: recording it on
+    // the takeover winner would fabricate a failure the winner never had
+    // (#458; ADR-017 §4 p.1).
+    if (err instanceof ProvisionInProgressError) {
+      throw err;
+    }
     // Partial failure (#367 r6): keep and publish the agent; the same key
     // resumes the host write from the recorded host list.
     const code = err instanceof Error ? err.name : 'hosts_write_failed';
@@ -758,9 +770,17 @@ async function startProvision(
   try {
     await guard?.();
     await deps.start(agent);
+    // Re-check before clearing (#458): a takeover during the start must not
+    // let this attempt touch the winner's recorded state.
+    await guard?.();
     await deps.clearStartError(agent.id);
     return { setup, outcome: 'provisioned' };
   } catch (err) {
+    // A rejected holder check is not a start failure: it must never write a
+    // `start_failed` marker onto the takeover winner (#458; ADR-017 §4 p.1).
+    if (err instanceof ProvisionInProgressError) {
+      throw err;
+    }
     if (err instanceof ProvisionStartCapRefused) {
       // Creation succeeded; only the start is deferred. Keep `created` and
       // surface the refusal as a `start` setup entry (the route also answers
@@ -936,7 +956,12 @@ async function readProvision(deps: ProvisionDeps, agent: Agent): Promise<Provisi
       ],
     };
   }
-  if (connectionReady && resumedPartial) {
+  // A recorded hosts/attach failure that the retry above did not clear keeps
+  // `startable` false exactly as on the first request (#458): starting here
+  // would answer `ready: true` without the failure it still carries.
+  const partialResolved =
+    current.offeringHostsError === undefined && current.offeringAttachFailure === undefined;
+  if (connectionReady && resumedPartial && partialResolved) {
     // The resumed step completed the setup: start now (the runtime treats an
     // already-running agent as an idempotent no-op), cap-aware. A skill
     // install can only happen once the sandbox runs, so pending skills do not

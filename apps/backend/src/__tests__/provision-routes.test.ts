@@ -2854,6 +2854,199 @@ describe('#367 provisioning and setup', () => {
       missing: [{ kind: 'connection', name: 'github' }],
     });
   });
+
+  it('a retry that keeps failing the host write stays not-ready and never starts (#458)', async () => {
+    const store = {
+      ...ctx.store,
+      async replaceConfig() {
+        throw new Error('host write failed');
+      },
+    };
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'running' });
+    const app = await buildApp({
+      store: store as MemoryAgentStore,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      networkGlobalAllow: ['trusted.example'],
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0458h'),
+      });
+      expect(first.statusCode).toBe(201);
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0458h'),
+      });
+      expect(retry.statusCode).toBe(200);
+      const payload = retry.json() as {
+        agent: { id: string };
+        setup: { ready: boolean; missing: Array<{ kind: string }> };
+      };
+      expect(payload.setup.ready).toBe(false);
+      expect(payload.setup.missing).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'hosts' })]),
+      );
+      expect(runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(0);
+      const read = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${payload.agent.id}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      const readSetup = read.json() as { ready: boolean; missing: Array<{ kind: string }> };
+      expect(readSetup.ready).toBe(false);
+      expect(readSetup.missing).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'hosts' })]),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a lost holder at the host guard records no failure on the winner (#458)', async () => {
+    const baseStore = ctx.store;
+    const entered = deferred();
+    const releaseGate = deferred();
+    let paused = false;
+    const store = {
+      ...baseStore,
+      async setOfferingAttachFailure(
+        agentId: string,
+        failure: { code: string; providers: string[] } | null,
+      ) {
+        if (failure === null && !paused) {
+          paused = true;
+          entered.resolve();
+          await releaseGate.promise;
+        }
+        return baseStore.setOfferingAttachFailure(agentId, failure);
+      },
+    };
+    const ledger = memoryRequests();
+    const stranded = { ...ledger, touch: async () => undefined };
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: store as MemoryAgentStore,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: stranded,
+      provisionPollMs: 50,
+      provisionLeaseMs: 150,
+      provisionHeartbeatMs: 50,
+      lines: [],
+    });
+    try {
+      const loserP = app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0458b'),
+      });
+      await entered.promise;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const winner = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0458b'),
+      });
+      expect(winner.statusCode).toBe(200);
+      const winnerBody = winner.json() as { agent: { id: string } };
+      const winnerId = winnerBody.agent.id;
+      releaseGate.resolve();
+      const loser = await loserP;
+      expect(loser.statusCode).toBe(409);
+      expect(loser.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      const row = await ctx.store.getAgentWithShares(winnerId);
+      expect(row?.agent.offeringHostsError).toBeUndefined();
+      expect(row?.agent.offeringStartError).toBeUndefined();
+      expect(runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a credential value and placeholder never reach the POST or GET setup surfaces (#458)', async () => {
+    const document = OFFERING_DOCKUMENT.replace(
+      '    - id: github\n      kind: tool\n      source: user\n      required: false',
+      '    - id: github\n      kind: tool\n      source: user\n      required: true',
+    );
+    const credentialStore = createMemoryCredentialStore();
+    const runtime = createFakeAgentRuntime({ startStatus: 'running', statusOf: 'off' });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      credentials: { store: credentialStore, gateway: createFakeCredentialGateway() },
+      lines: [],
+    });
+    const value = 'SENTINEL-VALUE-do-not-emit';
+    try {
+      const payload = {
+        offering: { document },
+        name: 'paul-agent',
+        inputs: { repositoryUrl: 'https://github.com/example/repo' },
+        idempotencyKey: 'idem-key-0458v',
+      };
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload,
+      });
+      expect(created.statusCode).toBe(201);
+      const createdBody = created.json() as { agent: { id: string } };
+      const agentId = createdBody.agent.id;
+      const credential = await app.inject({
+        method: 'POST',
+        url: `/api/agents/${agentId}/credentials`,
+        headers: sessionHeaders(app, OWNER),
+        payload: { name: 'github', envVar: 'GITHUB_TOKEN', hosts: ['github.com'], value },
+      });
+      expect(credential.statusCode).toBe(201);
+      const replay = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload,
+      });
+      expect(replay.statusCode).toBe(200);
+      const read = await app.inject({
+        method: 'GET',
+        url: `/api/agents/${agentId}/setup`,
+        headers: sessionHeaders(app, OWNER),
+      });
+      const readBody = read.json() as { ready: boolean };
+      expect(readBody.ready).toBe(true);
+      // The two setup surfaces carry ids, names and codes only — never the
+      // value, the env-var placeholder or a `value` key.
+      for (const bodyText of [
+        JSON.stringify(createdBody),
+        JSON.stringify(replay.json()),
+        JSON.stringify(readBody),
+      ]) {
+        expect(bodyText).not.toContain(value);
+        expect(bodyText).not.toContain('GITHUB_TOKEN');
+        expect(bodyText).not.toContain('"value"');
+      }
+      // The credential response may name the env var, never the value.
+      expect(JSON.stringify(credential.json())).not.toContain(value);
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('#367 request hash and inputs', () => {

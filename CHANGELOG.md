@@ -79,6 +79,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(offerings): a same-key retry never reports ready without its `hosts`
+  entry or starts past an unresolved host/attach failure, and a lost attempt
+  holder is never recorded as a `start_failed`/`hosts` failure on the
+  takeover winner (#458) — the resumed-start decision now uses the resolved
+  partial state, holder rejection is rethrown from the host/start steps, the
+  holder is re-checked before clearing a recorded failure, and both setup
+  surfaces have a sentinel test proving no credential value or placeholder
+  is emitted.
+
 - fix(ci): the backend database integration suites run serially (#487) —
   they share one CI postgres; the migration advisory lock and the
   schema-wide `information_schema` counts raced under parallel test files,
