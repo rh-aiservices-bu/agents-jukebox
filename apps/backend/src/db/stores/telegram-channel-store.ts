@@ -17,6 +17,12 @@
 // race against another purge is harmless because both remove only expired
 // rows.
 //
+// The notification projection's bound is two-fold: every feed read purges
+// past-retention rows inside its transaction, and the console's hourly
+// retention sweep calls `purgeExpiredChannelNotifications` without any bot
+// request — the guarantee with the channel switched off or the bot gone, when
+// the feed read never runs and links can no longer be unlinked.
+//
 // Concurrency authority: `channel_links_agent_telegram_unique` and
 // `channel_link_claims_one_pending` (a 23505 maps to `already_linked`);
 // `code_hash`'s UNIQUE is a guard only — a 50-bit collision fails loudly
@@ -335,16 +341,24 @@ export async function getTelegramChannelState(
   };
 }
 
-/** The bot's status read, aggregated across the account's agents. */
+/** The bot's status read, aggregated across the account's agents. The same
+ *  owner re-assertion as the feed (`agents.owner_sub = …user_sub`): after an
+ *  ownership transfer a stale link answers `linked: false`, so the two
+ *  booleans never advertise a binding the feed would not serve. */
 export async function getTelegramLinkStatus(
   db: Queryable,
   telegramUserId: string,
 ): Promise<TelegramLinkStatus> {
   const result = await db.query<{ linked: boolean; pending: boolean }>(
-    `SELECT EXISTS(SELECT 1 FROM channel_links WHERE telegram_user_id = $1) AS linked,
-            EXISTS(SELECT 1 FROM channel_link_claims
-                    WHERE telegram_user_id = $1
-                      AND state = 'pending' AND expires_at > now()) AS pending`,
+    `SELECT EXISTS(SELECT 1
+                     FROM channel_links l
+                     JOIN agents a ON a.id = l.agent_id AND a.owner_sub = l.user_sub
+                    WHERE l.telegram_user_id = $1) AS linked,
+            EXISTS(SELECT 1
+                     FROM channel_link_claims c
+                     JOIN agents a ON a.id = c.agent_id AND a.owner_sub = c.user_sub
+                    WHERE c.telegram_user_id = $1
+                      AND c.state = 'pending' AND c.expires_at > now()) AS pending`,
     [telegramUserId],
   );
   return {
@@ -481,6 +495,23 @@ interface FeedLinkRow {
   agent_name: string;
 }
 
+/** The table's bound outside the bot: the console's retention sweep calls
+ *  this on every hourly tick, with the channel enabled or not, so leftover
+ *  rows never accumulate when the feed read no longer runs (the channel was
+ *  switched off while links remain and can no longer be removed). A plain
+ *  idempotent DELETE outside any transaction; several replicas may run it.
+ *  Returns the number of rows removed (the sweep logs the count only). */
+export async function purgeExpiredChannelNotifications(
+  db: Queryable,
+  retentionDays: number,
+): Promise<number> {
+  const result = await db.query(
+    'DELETE FROM channel_notifications WHERE created_at <= now() - make_interval(days => $1)',
+    [retentionDays],
+  );
+  return result.rowCount ?? 0;
+}
+
 interface FeedNotificationRow {
   id: string;
   kind: TelegramNotificationKind;
@@ -503,10 +534,7 @@ export async function listTelegramFeed(
   try {
     await client.query('BEGIN');
     try {
-      await client.query(
-        'DELETE FROM channel_notifications WHERE created_at <= now() - make_interval(days => $1)',
-        [input.retentionDays],
-      );
+      await purgeExpiredChannelNotifications(client, input.retentionDays);
       const links = await client.query<FeedLinkRow>(
         `SELECT l.id, l.telegram_user_id, l.agent_id, l.feed_cursor,
                 a.name AS agent_name
@@ -571,7 +599,11 @@ export async function listTelegramFeed(
 /** Runs INSIDE a session-event transaction (`Queryable` client): one row for
  *  a linked agent only; no-op when no active link exists. `$3` is
  *  `requestId ?? null`; the ON CONFLICT targets the permission-notification
- *  partial unique index, so a replayed request cannot duplicate the message. */
+ *  partial unique index, so a replayed request cannot duplicate the message.
+ *  This function inserts on every call — the new-row-branch property (a
+ *  duplicate `host_event_id` rolls the append back and writes nothing) comes
+ *  from its callers, the `appendSessionEventWithEffect` effects bound in
+ *  `sessions/index.ts`, which run it only inside that guarded transaction. */
 export async function insertChannelNotification(
   client: Queryable,
   input: { sessionId: string; kind: TelegramNotificationKind; requestId?: string },

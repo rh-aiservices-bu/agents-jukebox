@@ -1064,7 +1064,7 @@ channel env and service-credential mount.
 | `channels.telegram.botUsername` | `TELEGRAM_BOT_USERNAME` | `""` | Non-secret; shown in the console; empty = no t.me link. |
 | `channels.telegram.pollTimeoutSeconds` | `TELEGRAM_POLL_TIMEOUT_SECONDS` | `25` | getUpdates long poll, 1..50. |
 | `channels.telegram.feedIntervalSeconds` | `TELEGRAM_FEED_INTERVAL_SECONDS` | `3` | Feed read cadence, 1..60. |
-| `channels.telegram.notificationsRetentionDays` | `TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` | `7` | The feed read's purge bound, 1..365. |
+| `channels.telegram.notificationsRetentionDays` | `TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` | `7` | The notification retention bound, 1..365: the console's hourly retention sweep purges `channel_notifications` past it (independent of the bot and of session retention), and every feed read purges too. With the channel off the sweep uses this default. |
 | `channels.telegram.resources` | — | `{}` | The bot container's requests/limits. |
 
 Create the Secret before the upgrade (never echoed to a log):
@@ -1084,7 +1084,10 @@ pollers on one token must never race. egress: the bot needs
 console itself needs no new egress (it never calls Telegram). Setting
 `enabled=false` and upgrading removes the bot Deployment and the console
 env/mount; the Secret and the database rows stay (an inert pair of tokens
-and four tables nothing reads). The `mode: full` conversation channel is a
+and four tables nothing reads). The console's hourly retention sweep still
+purges `channel_notifications` past the retention bound (the default 7 days
+while the channel is off), so a switch-off cannot grow the table while the
+links — now unremovable — remain. The `mode: full` conversation channel is a
 separately reviewed follow-up, not a value this chart accepts.
 
 ### `storageQuota.*` (#139)

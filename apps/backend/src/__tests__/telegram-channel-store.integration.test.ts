@@ -26,6 +26,7 @@ import {
   insertChannelNotification,
   mintTelegramLinkCode,
   peekTelegramLinkCode,
+  purgeExpiredChannelNotifications,
   unlinkTelegramChannel,
   upsertUser,
 } from '../db/index.js';
@@ -287,6 +288,50 @@ describeWithDatabase('telegram channel store (#390)', () => {
       const code3 = hash('8'.repeat(64));
       await mint(pool, agentId, code3);
       expect((await claim(pool, code3, '11111')).outcome).toBe('already_linked');
+    });
+  });
+
+  it('the status read re-asserts the owner: an ownership transfer turns both booleans false', async () => {
+    await withAgentDb(async ({ pool, agentId }) => {
+      await linkAccount(pool, agentId, '11111');
+      const pendingCode = hash('a'.repeat(64));
+      await mint(pool, agentId, pendingCode);
+      const pending = await claim(pool, pendingCode, '22222');
+      if (pending.outcome !== 'claimed') throw new Error('claim failed');
+      expect(await getTelegramLinkStatus(pool, '11111')).toEqual({ pending: false, linked: true });
+      expect(await getTelegramLinkStatus(pool, '22222')).toEqual({ pending: true, linked: false });
+
+      await upsertUser(pool, { sub: 'bob', username: 'bob', groups: [] });
+      await pool.query("UPDATE agents SET owner_sub = 'bob' WHERE id = $1", [agentId]);
+
+      // The link and claim rows still name alice, but the feed's join would
+      // serve neither: the status must not advertise a stale binding.
+      expect(await getTelegramLinkStatus(pool, '11111')).toEqual({ pending: false, linked: false });
+      expect(await getTelegramLinkStatus(pool, '22222')).toEqual({ pending: false, linked: false });
+    });
+  });
+
+  it('purges an old notification with no link left (channel off or unlinked)', async () => {
+    await withAgentDb(async ({ pool, agentId, sessionId }) => {
+      await pool.query(
+        `INSERT INTO channel_notifications (agent_id, session_id, kind)
+         VALUES ($1, $2, 'turn_finished')`,
+        [agentId, sessionId],
+      );
+      await pool.query("UPDATE channel_notifications SET created_at = now() - interval '10 days'");
+      // No channel_links row: the channel is off / the link was removed, so
+      // the bot's feed read can never run this purge.
+      expect(await purgeExpiredChannelNotifications(pool, 7)).toBe(1);
+      expect((await pool.query('SELECT 1 FROM channel_notifications')).rowCount).toBe(0);
+
+      // A row inside the bound is kept (and the purge is a plain DELETE).
+      await pool.query(
+        `INSERT INTO channel_notifications (agent_id, session_id, kind)
+         VALUES ($1, $2, 'turn_finished')`,
+        [agentId, sessionId],
+      );
+      expect(await purgeExpiredChannelNotifications(pool, 7)).toBe(0);
+      expect((await pool.query('SELECT 1 FROM channel_notifications')).rowCount).toBe(1);
     });
   });
 

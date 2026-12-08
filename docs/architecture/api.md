@@ -3119,3 +3119,16 @@ description. `mode: full` (conversation in and out, approvals over
 Telegram) is not implemented; the chart accepts only `notifications` and the
 bot refuses to boot otherwise. The service credential, its threats and its
 residual risks are ADR-019.
+
+**Retention and attempts.** `channel_notifications` rows past
+`TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS` (1..365, default 7) are
+purged by every feed read and again by the console's hourly retention
+sweep — the latter runs with the channel off and the bot gone, so leftover
+rows never accumulate while links can no longer be removed. The bot refuses
+a sixth code-shaped DM from one Telegram account inside a rolling 10-minute
+window locally (the fixed throttled reply, no console call); that window is
+in-memory and pod-local (the bot is the chart's singleton), so a restart
+forgets it early and the service route's own 10/min bucket remains the
+cross-restart bound. The link-status read re-asserts
+`agents.owner_sub = channel_links.user_sub` exactly as the feed does, so an
+ownership transfer turns both booleans false immediately.

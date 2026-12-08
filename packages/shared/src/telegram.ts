@@ -28,9 +28,6 @@ export const TELEGRAM_FEED_LIMIT_MAX = 100;
 export const TELEGRAM_USER_ID_PATTERN = /^[1-9][0-9]{0,18}$/;
 /** Telegram usernames are optional; this is the shape Telegram itself allows. */
 export const TELEGRAM_USERNAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{4,31}$/;
-/** The only channel mode this release implements; the chart accepts no other. */
-export const TELEGRAM_CHANNEL_MODES = ['notifications'] as const;
-export type TelegramChannelMode = (typeof TELEGRAM_CHANNEL_MODES)[number];
 
 export type TelegramNotificationKind = 'permission_requested' | 'turn_finished';
 
@@ -65,7 +62,8 @@ export interface TelegramPendingClaim {
 /** `GET /api/agents/:id/channels/telegram` — `enabled` is implied by the
  *  route existing at all (it is not registered when the channel is off). */
 export interface TelegramChannelState {
-  mode: TelegramChannelMode;
+  /** The only mode this release implements (the loaders refuse any other). */
+  mode: 'notifications';
   botUsername: string | null;
   links: TelegramChannelLink[]; // newest first, 0..n
   pendingClaims: TelegramPendingClaim[]; // newest first, 0..3

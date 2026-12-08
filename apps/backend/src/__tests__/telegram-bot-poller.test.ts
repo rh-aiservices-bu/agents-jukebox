@@ -140,6 +140,7 @@ function makePoller(opts?: {
   status?: TelegramLinkStatus | undefined;
   feed?: TelegramFeedResponse;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  now?: () => number;
 }) {
   const api = fakeApi();
   const log = captureLog();
@@ -177,6 +178,7 @@ function makePoller(opts?: {
     pollTimeoutSeconds: 25,
     feedIntervalSeconds: 3,
     sleep,
+    ...(opts?.now === undefined ? {} : { now: opts.now }),
   });
   return { poller, api, log, claims, statusCalls, sleeps };
 }
@@ -245,6 +247,37 @@ describe('telegram bot poller (#390)', () => {
         ).toEqual([expected]);
       }
     }
+  });
+
+  it('caps claim attempts per Telegram account at 5 per 10 minutes and resets the window', async () => {
+    let clock = 1_000_000;
+    const { poller, api, claims, log } = makePoller({ now: () => clock });
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      api.queue([messageUpdate('ABCDEFGH1K')]);
+      await poller.runUpdatesOnce();
+    }
+    expect(claims).toHaveLength(5);
+
+    // The sixth attempt inside the window is refused locally: no console
+    // call, the fixed throttled reply and a fixed-code log line.
+    api.queue([messageUpdate('ABCDEFGH1K')]);
+    await poller.runUpdatesOnce();
+    expect(claims).toHaveLength(5);
+    expect(api.sends.at(-1)?.text).toBe(THROTTLED);
+    expect(log.lines.some((line) => line.code === 'claim_attempt_cap')).toBe(true);
+
+    // A different account has its own window.
+    api.queue([messageUpdate('ABCDEFGH1K', { fromId: 777777, chatId: 777777 })]);
+    await poller.runUpdatesOnce();
+    expect(claims).toHaveLength(6);
+
+    // The window is rolling: once the first attempts age out, the original
+    // account may claim again.
+    clock += 10 * 60_000 + 1;
+    api.queue([messageUpdate('ABCDEFGH1K')]);
+    await poller.runUpdatesOnce();
+    expect(claims).toHaveLength(7);
   });
 
   it('a non-code DM reads the status: pending wins, then linked, then none; undefined replies nothing', async () => {

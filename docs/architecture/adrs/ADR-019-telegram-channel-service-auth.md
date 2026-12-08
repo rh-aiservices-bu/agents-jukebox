@@ -67,6 +67,10 @@ ADR-015 (the event vocabulary).
    Telegram account and the owner confirms or denies it — the second
    identity proof and the anti-forwarding control. Confirm binds
    `(telegram_user_id, user_sub, agent_id)`; unlink is an immediate DELETE.
+   The bot caps code-shaped DMs at 5 per Telegram account per rolling
+   10 minutes in memory (the fixed throttled reply, before any console
+   call); the window is pod-local because the bot is the chart's singleton,
+   and the service route's own 10/min bucket is the cross-restart bound.
 5. **Notifications.** A content-free projection (`channel_notifications`:
    agent/session/request ids + `permission_requested|turn_finished`),
    written in the session event's transaction (`afterInsert`, new-row
@@ -74,7 +78,11 @@ ADR-015 (the event vocabulary).
    permission row and drops a non-`requested` ask, advancing the per-link
    cursor past everything it considered (at-most-once). The bot posts fixed
    phrases + the agent name + a console URL; no conversation content is
-   ever selected, so a forgotten `SELECT *` has nothing to leak.
+   ever selected, so a forgotten `SELECT *` has nothing to leak. The table
+   is bounded by a purge on every feed read and by the console's hourly
+   retention sweep — the latter runs with the channel switched off, the bot
+   gone and session content retention set to "keep everything", so leftover
+   rows cannot grow while links can no longer be removed.
 6. **Secrets and administration.** Chart `channels.telegram.enabled`
    (default false) and `mode` (only `notifications`); one existing Secret
    with `bot-token` and `service-token`; the console projects only the
@@ -93,6 +101,7 @@ ADR-015 (the event vocabulary).
 | Leaked bot token | Read updates and send as the bot; cannot bind without the console confirmation; rotate at BotFather + Secret + restart | Full-mode content would be visible — out of scope |
 | Leaked service secret | Metadata feed plus link claims as linked users; rotate by Secret + restart; narrow allow-list, owner-only, never admin, rate-limited | In-cluster HTTP is not mTLS — the same trust as the console→DB traffic |
 | Forwarded code | Single use + the console confirmation of the exact account + 600 s | A user who confirms an unknown account defeats it (the UI shows the exact id) |
+| Code guessing / claim-bucket exhaustion | 50-bit single-use code + 600 s TTL; the bot refuses a sixth code DM from one account per rolling 10 min locally (fixed throttled reply, no console call); the service route's 10/min bucket | The bot's window is in-memory and pod-local (the singleton); a restart forgets it early — the route bucket is the cross-restart bound |
 | Telegram account takeover | Unlink is immediate; notifications expose metadata only | The attacker can read metadata until the owner unlinks |
 | Public Route exposure | The 32-byte token is the gate | The optional forwarded-header refusal is unverified and deferred |
 | At-most-once delivery | The cursor advances in the read transaction; the console is truth | A crash after the advance loses one notification |

@@ -1,5 +1,9 @@
 // #362 — content retention (D1, ADR-016). The sweep deletes conversation
 // content in bounded batches and keeps the session row; counts only in logs.
+// #390 — the Telegram notification projection's bound rides the same hourly
+// tick: the bot's feed read purges too, but it cannot be the guarantee (with
+// the channel switched off there is no bot and no unlink route, while linked
+// agents keep writing rows).
 import type { FastifyBaseLogger } from 'fastify';
 
 /** Hourly; a session's content expires only after the whole day is past. */
@@ -33,6 +37,15 @@ export interface RetentionLock {
   release(): Promise<void>;
 }
 
+/** #390 — the channel notification projection's bound. Its own retention days
+ *  (1..365, the channel's setting) are independent of the session content
+ *  setting, so it runs even when session retention is 0. */
+export interface ChannelNotificationRetention {
+  retentionDays: number;
+  /** Deletes rows past the bound; resolves to the number removed. */
+  purge(retentionDays: number): Promise<number>;
+}
+
 export interface RetentionSweeper {
   start(): void;
   stop(): void;
@@ -43,27 +56,32 @@ export interface RetentionSweeper {
 /** The sweep factory (the `createPermissionSweeper` shape): an in-process
  *  `ticking` guard and `unref()`ed timers. `retentionDays <= 0` is the
  *  deployment's "keep everything" setting — nothing is scheduled and a tick
- *  never touches the stores or the locker. The cutoff is re-checked inside
+ *  never touches the stores or the locker, except the optional
+ *  `notifications` purge, which has its own days and always runs (it is the
+ *  only bound when the channel is switched off and the bot's feed read never
+ *  happens). The cutoff is re-checked inside
  *  `deleteContent`'s transaction, so a message accepted between the
  *  candidate query and the delete keeps the session's content. One
  *  session's failure is isolated: it is counted, its id is excluded from
  *  every later candidate query in the same tick (so it cannot be
  *  re-selected ahead of later rows), and it stays due for the next tick
  *  (one attempt per row per tick) — never an aborted tick. A failed tick
- *  logs the error's code and the counts so far. */
+ *  logs the error's code and the counts so far; a failed notification purge
+ *  logs its code and never aborts the session sweep. */
 export function createRetentionSweeper(deps: {
   stores: RetentionStores;
   tryLock: () => Promise<RetentionLock | undefined>;
   retentionDays: number;
+  notifications?: ChannelNotificationRetention;
   log: Pick<FastifyBaseLogger, 'info' | 'warn'>;
 }): RetentionSweeper {
-  const { stores, tryLock, retentionDays, log } = deps;
+  const { stores, tryLock, retentionDays, notifications, log } = deps;
   let timer: NodeJS.Timeout | undefined;
   let firstTimer: NodeJS.Timeout | undefined;
   let ticking = false;
 
   async function sweepOnce(): Promise<number> {
-    if (retentionDays <= 0 || ticking) return 0;
+    if (ticking) return 0;
     ticking = true;
     let lock: RetentionLock | undefined;
     let deleted = 0;
@@ -75,6 +93,25 @@ export function createRetentionSweeper(deps: {
     // (one attempt per row per tick; it stays due for the next tick).
     const excluded = new Set<string>();
     try {
+      // #390 — before and independent of the session gate: the channel
+      // notification bound has its own retention days and must hold with
+      // session retention off and the bot gone. Idempotent DELETE, no lock
+      // (every replica may run it); a failure logs its code only and never
+      // aborts the session sweep.
+      if (notifications !== undefined) {
+        try {
+          const purged = await notifications.purge(notifications.retentionDays);
+          if (purged > 0) {
+            log.info({ purged }, 'channel notification retention sweep');
+          }
+        } catch (err) {
+          log.warn(
+            { code: (err as NodeJS.ErrnoException).code ?? null },
+            'channel notification retention sweep failed',
+          );
+        }
+      }
+      if (retentionDays <= 0) return 0;
       lock = await tryLock();
       if (lock === undefined) return 0; // another replica sweeps this tick
       for (;;) {
@@ -128,7 +165,9 @@ export function createRetentionSweeper(deps: {
 
   return {
     start() {
-      if (retentionDays <= 0 || timer !== undefined) return;
+      // #390 — the notification purge schedules even when session retention is
+      // off; with neither, `0` still means "keep everything, no timers".
+      if ((retentionDays <= 0 && notifications === undefined) || timer !== undefined) return;
       firstTimer = setTimeout(() => {
         firstTimer = undefined;
         void sweepOnce();

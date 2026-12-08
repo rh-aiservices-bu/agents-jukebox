@@ -18,7 +18,6 @@ export const STATUS_PENDING =
   'A link claim from this account is waiting for confirmation in the console.';
 export const STATUS_NONE =
   'This bot sends notifications only. Mint a link code on your agent page in the console, then send it here.';
-export const CONSOLE_BUTTON = 'Open console';
 
 /** `{agentName} is waiting for your approval.` */
 export function permissionMessage(agentName: string): string {

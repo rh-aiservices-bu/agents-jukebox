@@ -5,8 +5,12 @@
 import type { AgentLookup } from '../../agents/access.js';
 import type { TelegramChannelStore } from './store.js';
 
+// #390 — the console retention sweep's bound, usable with the channel off
+// (no bot, no routes, no bound store seam needed).
+export { purgeExpiredChannelNotifications } from '../../db/stores/telegram-channel-store.js';
 export {
   loadTelegramChannelConfig,
+  TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
   type TelegramChannelConsoleConfig,
 } from './config.js';
 export { registerTelegramChannelRoutes, type TelegramChannelRouteDeps } from './routes.js';

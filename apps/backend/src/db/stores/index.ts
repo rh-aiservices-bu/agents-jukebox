@@ -265,6 +265,7 @@ export {
   listTelegramFeed,
   mintTelegramLinkCode,
   peekTelegramLinkCode,
+  purgeExpiredChannelNotifications,
   type TelegramClaimRow,
   type TelegramFeedNotification,
   type TelegramFeedRow,

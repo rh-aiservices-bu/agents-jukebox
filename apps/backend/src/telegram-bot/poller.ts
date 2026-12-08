@@ -4,11 +4,16 @@
 //
 // Updates: a startup `offset:-1` drain (a restart deliberately drops the
 // pre-restart backlog — a lost code is re-minted), then long polling in
-// memory only, with a 5 s abortable backoff on a thrown error. Feed: one
-// console read every `feedIntervalSeconds`, sequential sends with a fixed
-// 50 ms gap between chats (Telegram's ~30 users/s bulk ceiling), one
-// `retry_after` retry, at-most-once (the cursor already advanced; the
-// console is truth).
+// memory only, with a 5 s abortable backoff on a thrown error. A code-shaped
+// DM is a claim attempt and carries the spike's per-Telegram-account window
+// (5 per rolling 10 minutes, S24 Q1): an over-limit attempt gets the fixed
+// throttled reply without a console call. That window is in-memory and
+// pod-local — the bot is the chart's singleton (`replicas: 1`,
+// `strategy: Recreate`), so a restart forgets it early; the console route's
+// own 10/min bucket remains the cross-restart bound. Feed: one console read
+// every `feedIntervalSeconds`, sequential sends with a fixed 50 ms gap
+// between chats (Telegram's ~30 users/s bulk ceiling), one `retry_after`
+// retry, at-most-once (the cursor already advanced; the console is truth).
 //
 // Every log line carries ids, `kind` and a fixed error code only — never
 // message text, an agent name, a console URL, the bot token or the service
@@ -55,6 +60,8 @@ export interface TelegramPollerDeps {
   feedIntervalSeconds: number;
   /** TEST SEAM; default aborts on the stop signal. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** TEST SEAM; the claim-attempt window's clock (default `Date.now`). */
+  now?: () => number;
 }
 
 export interface TelegramPoller {
@@ -66,6 +73,11 @@ export interface TelegramPoller {
 
 const FEED_SEND_GAP_MS = 50;
 const UPDATES_BACKOFF_MS = 5000;
+/** S24 Q1: 5 claim attempts per Telegram account per rolling 10 minutes. */
+const CLAIM_ATTEMPT_LIMIT = 5;
+const CLAIM_ATTEMPT_WINDOW_MS = 10 * 60_000;
+/** The map's memory bound: accounts with no attempt in the window age out. */
+const CLAIM_ATTEMPT_ACCOUNT_CAP = 10_000;
 
 function abortError(): Error {
   const err = new Error('aborted');
@@ -102,9 +114,45 @@ function errorCodeOf(err: unknown): string | number {
 export function createTelegramPoller(deps: TelegramPollerDeps): TelegramPoller {
   const controller = new AbortController();
   const sleep = deps.sleep ?? defaultSleep;
+  const now = deps.now ?? Date.now;
   // In-memory only: a restart drains from the newest again (deliberate).
   let offset: number | undefined;
   let running: Promise<void>[] = [];
+  // telegramUserId → the timestamps (ms) of its code-shaped DMs still inside
+  // the rolling window. In-memory and pod-local by design (the bot is the
+  // chart's singleton); a restart forgets it early, which is why the console
+  // route's 10/min bucket stays the cross-restart bound.
+  const claimAttempts = new Map<string, number[]>();
+
+  /** Records one claim attempt, or refuses when the rolling window is full.
+   *  The map is capped: fully aged-out accounts are dropped first, then the
+   *  oldest inserted ones, so a flood of distinct accounts cannot grow it
+   *  without bound. */
+  function claimAttemptAllowed(telegramUserId: string, at: number): boolean {
+    const windowStart = at - CLAIM_ATTEMPT_WINDOW_MS;
+    const attempts = (claimAttempts.get(telegramUserId) ?? []).filter(
+      (stamp) => stamp > windowStart,
+    );
+    if (attempts.length >= CLAIM_ATTEMPT_LIMIT) {
+      // Keep the pruned list: the window frees up as the old attempts age out.
+      claimAttempts.set(telegramUserId, attempts);
+      return false;
+    }
+    attempts.push(at);
+    claimAttempts.set(telegramUserId, attempts);
+    if (claimAttempts.size > CLAIM_ATTEMPT_ACCOUNT_CAP) {
+      for (const [id, stamps] of claimAttempts) {
+        if ((stamps[stamps.length - 1] ?? 0) <= windowStart) {
+          claimAttempts.delete(id);
+        }
+      }
+      for (const id of claimAttempts.keys()) {
+        if (claimAttempts.size <= CLAIM_ATTEMPT_ACCOUNT_CAP) break;
+        claimAttempts.delete(id);
+      }
+    }
+    return true;
+  }
 
   async function reply(chatId: string, text: string, signal: AbortSignal): Promise<void> {
     try {
@@ -125,6 +173,14 @@ export function createTelegramPoller(deps: TelegramPollerDeps): TelegramPoller {
     const telegramUserId = String(from.id);
     const code = normalizeTelegramLinkCode(message.text ?? '');
     if (code !== undefined) {
+      if (!claimAttemptAllowed(telegramUserId, now())) {
+        // The spike's per-account cap (S24 Q1): the console's 429 shape is
+        // this fixed reply, and the console is never called — a hostile DM
+        // flood cannot consume its shared claim bucket.
+        deps.log.warn({ chatId, code: 'claim_attempt_cap' }, 'telegram claim attempt cap');
+        await reply(chatId, THROTTLED, signal);
+        return;
+      }
       const outcome = await deps.console.claimLinkCode({
         telegramUserId,
         ...(from.username !== undefined && TELEGRAM_USERNAME_PATTERN.test(from.username)

@@ -30,7 +30,12 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
-import { bindTelegramChannelStore, loadTelegramChannelConfig } from './channels/telegram/index.js';
+import {
+  bindTelegramChannelStore,
+  loadTelegramChannelConfig,
+  purgeExpiredChannelNotifications,
+  TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+} from './channels/telegram/index.js';
 import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
@@ -741,6 +746,18 @@ async function run(): Promise<void> {
   const retentionSweeper = createRetentionSweeper({
     ...bindSessionRetention(db),
     retentionDays: config.sessionRetentionDays,
+    // #390 — the Telegram notification projection's bound rides this tick.
+    // The bot's feed read purges too, but it stops running when the channel
+    // is switched off (no bot Deployment, no unlink route) while linked
+    // agents keep writing rows; this purge is the guarantee. Its own days
+    // (the channel's setting, default 7 when the channel has never been
+    // enabled), independent of the session-retention setting.
+    notifications: {
+      retentionDays:
+        telegramChannel?.notificationsRetentionDays ??
+        TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+      purge: (days) => purgeExpiredChannelNotifications(db, days),
+    },
     log: app.log,
   });
   retentionSweeper.start();

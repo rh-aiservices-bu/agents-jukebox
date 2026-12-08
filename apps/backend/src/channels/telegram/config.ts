@@ -17,6 +17,13 @@ export interface TelegramChannelConsoleConfig {
   notificationsRetentionDays: number;
 }
 
+/** The bound the console's retention sweep uses with the channel off (the
+ *  chart then projects no `TELEGRAM_*` env): leftover `channel_notifications`
+ *  rows must still expire after the documented default. */
+export const TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT = 7;
+const NOTIFICATIONS_RETENTION_DAYS_MIN = 1;
+const NOTIFICATIONS_RETENTION_DAYS_MAX = 365;
+
 const PLAIN_INT_PATTERN = /^[0-9]+$/;
 
 function boundedIntEnv(
@@ -64,9 +71,9 @@ export function loadTelegramChannelConfig(
     notificationsRetentionDays: boundedIntEnv(
       env,
       'TELEGRAM_CHANNEL_NOTIFICATIONS_RETENTION_DAYS',
-      7,
-      1,
-      365,
+      TELEGRAM_NOTIFICATIONS_RETENTION_DAYS_DEFAULT,
+      NOTIFICATIONS_RETENTION_DAYS_MIN,
+      NOTIFICATIONS_RETENTION_DAYS_MAX,
     ),
   };
   const botUsername = (env.TELEGRAM_BOT_USERNAME ?? '').trim();
