@@ -110,6 +110,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `file_frame_stale` (type only) instead of closing the channel, and the
   close line names the offending frame type.
 
+- fix(images): rebuild `ocbox` and `hmbox` on the current CentOS Stream 10
+  base (#488) — the 2026-12-01 base digest was garbage collected when the
+  `stream10` tag moved on 2026-12-08 (an authenticated manifest fetch
+  answers 404) and every harness-images build failed at the base job. The
+  base is re-pinned to `fa5985a9…` (amd64 member `c6855b54…`), the session
+  host to `0.1.0-28` (the #488 null-success predicate), and the catalog plus
+  the data-analysis offering to `ocbox 1.19.3-37@sha256:9340b337…` and
+  `hmbox 0.19.0-38@sha256:de70c3c2…`.
+
 - fix(offerings): record the intended agent id before the agent insert
   (#457) — `POST /api/agents/from-offering` writes the fenced
   `intended_agent_id` first and creates the row with that id, so a process
