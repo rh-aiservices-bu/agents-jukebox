@@ -2854,6 +2854,105 @@ describe('#367 provisioning and setup', () => {
       missing: [{ kind: 'connection', name: 'github' }],
     });
   });
+
+  it('a crash between the intent write and the agent insert resumes on the intended id (#457)', async () => {
+    const ledger = memoryRequests();
+    // The first insert attempt simulates a process exit: it proves the
+    // ledger already names the id at that moment, then creates nothing.
+    let intendedAtInsert: string | null = null;
+    let crashed = false;
+    const store = {
+      ...ctx.store,
+      async createAgent(input: Parameters<MemoryAgentStore['createAgent']>[0]) {
+        intendedAtInsert = (await ledger.get(OWNER.sub, 'idem-key-0457'))?.intendedAgentId ?? null;
+        if (!crashed) {
+          crashed = true;
+          throw new Error('simulated process exit before the insert');
+        }
+        return ctx.store.createAgent(input);
+      },
+    };
+    const app = await buildApp({
+      store: store as MemoryAgentStore,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: ledger,
+      networkGlobalAllow: ['*'],
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0457'),
+      });
+      expect(first.statusCode).toBe(500);
+      expect(intendedAtInsert).not.toBeNull();
+      const row = await ledger.get(OWNER.sub, 'idem-key-0457');
+      expect(row?.intendedAgentId).toBe(intendedAtInsert);
+      expect(row?.state).toBe('failed');
+      // The durable id from BEFORE the retry: the resumed attempt must reuse
+      // it, not mint and record a fresh one (which would also satisfy the
+      // wrapper's read below).
+      const recordedId = row?.intendedAgentId;
+      expect(recordedId).not.toBeNull();
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0457'),
+      });
+      // This attempt performed the insert, so the route answers 201 (created).
+      expect(retry.statusCode).toBe(201);
+      const agents = await ctx.store.listOwnedAgents(OWNER.sub);
+      expect(agents).toHaveLength(1);
+      expect(agents[0]?.id).toBe(recordedId);
+      expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(1);
+      // The resumed attempt completed the provisioning: it started the agent
+      // once (the spec's "resumes and completes" row).
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a lost intent fence aborts before creating anything (#457)', async () => {
+    const ledger = memoryRequests();
+    const requests = {
+      ...ledger,
+      async recordIntendedAgent() {
+        return false;
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests,
+      networkGlobalAllow: ['*'],
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0458'),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+      expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(0);
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('#367 request hash and inputs', () => {
