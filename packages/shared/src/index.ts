@@ -106,5 +106,9 @@ export * from './sessions.js';
 // 10.3). See shared-registry.ts for the registry-key rule (D1) and the
 // metadata-only rule (invariant 3 — never a credential value).
 export * from './shared-registry.js';
+// Telegram notifications channel wire types, bounds and path builders (#390,
+// M28 28.5). See telegram.ts for the code-only-in-a-DM rule and the
+// content-free feed shape.
+export * from './telegram.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';
