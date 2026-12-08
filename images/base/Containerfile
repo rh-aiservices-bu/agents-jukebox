@@ -12,12 +12,14 @@
 #
 # BASE_IMAGE is an overridable argument so a UBI 10 / RHEL 10 variant needs
 # no rewrite: --build-arg BASE_IMAGE=<ref>. The default is pinned to the
-# Stream 10 OCI index digest (amd64 member verified 2026-12-04).
+# Stream 10 OCI index digest. The 2026-12-01 digest (abf577fc…) was garbage
+# collected when the `stream10` tag moved on 2026-12-08 (manifest 404); this
+# is the tag's new index (amd64 member c6855b54… verified 2026-12-08).
 #
 # Install-only: no `dnf upgrade`. The digest pin plus this file is the
 # reproducibility guarantee; upgrading packages at build time would make
 # the same digest produce a different image.
-ARG BASE_IMAGE=quay.io/centos/centos:stream10@sha256:abf577fce5826c48210096f341287db694188426dcc0f8b68a02d0d96b936d33
+ARG BASE_IMAGE=quay.io/centos/centos:stream10@sha256:fa5985a9820c44fa81a329a8c0d5fbe2dcc38b82ae9baeb38e7eeaaee68b14fe
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="agents-jukebox harness base" \
