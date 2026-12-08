@@ -2571,6 +2571,16 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   manifest fetch answered 404 and every `harness-images` build failed at the
   base job. Re-pin to the tag's current index and verify its amd64 member
   (`fa5985a9…` / `c6855b54…` on that date) before a rebuild.
+- **Sandbox DNS maps every name; the proxy denies by host + binary, not by
+  name.** On 0.1.11 a sandbox resolves the console Route to `198.18.0.2`
+  and `example.com` to `198.18.0.5` (`getent hosts`), yet `curl` to either is
+  `Could not connect` — the host is reachable only through a rule admitting
+  the calling binary. A browser row inside a sandbox therefore cannot load
+  the console (its platform rule names the session-host binary only), and
+  widening that rule for a browser would expose `/agent-channel/**` with the
+  channel bearer substituted (substitution is endpoint-scoped, S18). Browser
+  rows run on the workstation browser; #423 records the decision
+  (2026-12-08).
 - **A `git push https://…` connects as `git-remote-http`, not `git`.** git
   runs its transport helper as a separate process
   (`GIT_TRACE`: `run_command: git-remote-https …`), and the supervisor
