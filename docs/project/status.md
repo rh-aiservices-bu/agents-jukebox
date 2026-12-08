@@ -121,15 +121,21 @@ M33 row 9 (old-way agent start and channel acceptance): **PASS** — the old-way
 - **#423** — a sandbox browser cannot resolve the console Route (the console
   host rule is endpoint-scoped to the session-host binary; general DNS is
   not intercepted). Finding posted; gateway/product decision, OWED.
-- **#445** — the chat session rail's drawer lets a long title run under the
-  kebab and past the column (#445 reproduced on 0.9.0); CSS fix in review.
-- **#424** — the cxbox MaaS proxy profile rewrite landed (#398 era); the live
-  cxbox MaaS answer row still to record.
-- M29 live #400/#402/#405 (owner); the M26/M27 rows that depend on them.
+- **#514** — a save-point push answers `502 {"code":"network"}`: the
+  bundled policy opens `curl`/`hermes` for the remote host and denies `git`;
+  filed from M27 gate row 6.
+- **#400/#402/#405** — the M29 live items (owner): #400 stable deploy,
+  #402 the GitHub App, #405 the second-instance bring-up; the M26/M27 rows
+  that depend on them.
+- **M28 28.2** (#271 + #444) is delivered on `dev` — `replicaCount: 2` is
+  supported; the live two-replica rows are owner-run
+  (`logs/m28/runbook-two-replica.md`).
 
 ## Next
 
-**M28 — Scale out** (lane B's plan: more than one console replica / usage
-metering) and the **M35** offerings residuals (#499/#501/#502, queued behind
-the 0.9.0 tag); a 0.9.1 with those and #445. Phase 5 plan:
-[`plans/phase-5.md`](plans/phase-5.md).
+**M28 — Scale out** continues: 28.1 the harness chat adapters (cxbox wire
+record, then ccbox/qcbox/ompbox), 28.3 usage metering, 28.5 the Telegram
+spike (S24) and 28.6 the 0.10.0 stable step; 28.2 more than one replica is
+delivered (#271+#444, PRs #521/#523) with its live rows owner-run. #445
+(the chat drawer title) and #424 (the cxbox MaaS profile) are fixed on
+`dev` for 0.9.1. Phase 5 plan: [`plans/phase-5.md`](plans/phase-5.md).
