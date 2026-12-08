@@ -79,6 +79,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(session): file transfers no longer report a flushed frame as failed
+  (#488) — the channel registry and the session host resolved a `ws` write
+  callback with `err === undefined`, but Node reports success as `null`; on a
+  healthy channel every `file_list`/`file_put_begin`/`file_chunk` send
+  therefore resolved false. The routes answered `502 file_transfer_failed`
+  while the host had in fact received the frame, and the host's answer then
+  hit the console's file branch with no pending request and closed the whole
+  channel with `4410 unexpected_frame` — taking the chat, the terminal
+  session tier and every file route down while the agent still reported
+  running. Both predicates now accept `null` as success; a genuinely refused
+  send keeps its pending answer for a one-second grace (the frame may have
+  flushed), a stale host file frame is consumed and logged as
+  `file_frame_stale` (type only) instead of closing the channel, and the
+  close line names the offending frame type.
+
 - fix(offerings): record the intended agent id before the agent insert
   (#457) — `POST /api/agents/from-offering` writes the fenced
   `intended_agent_id` first and creates the row with that id, so a process
