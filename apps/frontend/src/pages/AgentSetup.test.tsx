@@ -143,6 +143,13 @@ describe('AgentSetup', () => {
     expect(screen.getByText('The agent is ready to start.')).toBeInTheDocument();
   });
 
+  it('offers no network action for a plain agent with nothing missing (#456)', async () => {
+    stubApi(setupHandlers({ setup: { ready: true, missing: [] } }));
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    expect(await screen.findByText('The agent is ready to start.')).toBeInTheDocument();
+    expect(screen.queryByTestId('setup-open-network-requests')).toBeNull();
+  });
+
   it('adds a credential through the existing route with the connection id as its read-only name', async () => {
     const base = stubApi(
       setupHandlers({

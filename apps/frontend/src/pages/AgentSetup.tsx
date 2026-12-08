@@ -75,7 +75,7 @@ function missingCopy(item: AgentSetupMissingItem): string {
     case 'provider':
       return `The shared providers could not be attached (${(item.providers ?? []).join(', ')}). Re-save the agent to retry.`;
     case 'network-opening':
-      return `The agent needs ${item.host ?? item.name}, but the administrator's network policy does not allow it yet. The gateway turns the agent's first attempt into a network request you can approve in Network requests; a host the policy blocks needs an administrator to change the policy.`;
+      return `The agent needs ${item.host ?? item.name}, but the administrator's network policy does not allow it yet. The gateway turns the agent's first attempt into a network request you can approve in the agent's Configuration tab (Network access requests); a host the policy blocks needs an administrator to change the policy.`;
     case 'hosts':
       return "The agent's allowed hosts could not be saved. Retry the provisioning request.";
     case 'start':
