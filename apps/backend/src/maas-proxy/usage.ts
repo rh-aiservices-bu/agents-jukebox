@@ -305,11 +305,14 @@ export class UsageAggregator {
     });
   }
 
-  /** Drains the aggregate; a second call is empty. */
-  takeBatch(batchId: string): { batchId: string; counts: UsageIngestCount[] } {
+  /** Drains the aggregate; a second call is empty. Batch ids belong to the
+   *  flusher, which splits the drained counts into POST-sized chunks
+   *  (`splitUsageBatch`) so one chunk can never exceed the console's body
+   *  limit. */
+  takeBatch(): UsageIngestCount[] {
     const counts = [...this.entries.values()];
     this.entries.clear();
-    return { batchId, counts };
+    return counts;
   }
 
   /** Keys dropped by the bound since the last call (count-only evidence). */

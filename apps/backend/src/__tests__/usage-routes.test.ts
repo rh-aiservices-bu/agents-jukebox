@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
+import { USAGE_MAX_TURNS } from '../usage/validation.js';
 import { TEST_ADMIN, TEST_USER, testAuthDeps, withSession } from './helpers/auth.js';
 import { createMemoryUsageStore, type MemoryUsageStore } from './helpers/usage.js';
 
@@ -362,6 +363,21 @@ describe('POST /internal/usage/maas (#388)', () => {
     expect(first.json()).toEqual({ accepted: 1 });
     expect(second.statusCode).toBe(200);
     expect(second.json()).toEqual({ accepted: 0 });
+  });
+
+  it('clamps an int32-overflowing turns to the rollup column bound', async () => {
+    const ctx = await setup();
+    const body = ingestBody({ counts: [countRow({ turns: 2 ** 40 })] });
+    const res = await ingest(ctx, body, { authorization: `Bearer ${INGEST_SECRET}` });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ accepted: 1 });
+    expect(ctx.store.calls).toEqual([
+      {
+        kind: 'ingest',
+        batchId: body.batchId,
+        counts: [countRow({ turns: USAGE_MAX_TURNS })],
+      },
+    ]);
   });
 
   it.each([

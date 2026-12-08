@@ -48,11 +48,21 @@ function toRow(row: UsageRowDb): UsageRow {
   };
 }
 
+/** The largest exactly representable safe integer — the documented bound for
+ *  every count this module writes. The rollup's counters are `bigint`
+ *  columns, but a hostile event can carry a finite value like 1e21; letting
+ *  it through would fail the insert and roll back the event that carried it.
+ *  Clamping keeps the operation total: no count can make it throw. */
+const USAGE_MAX_COUNT = Number.MAX_SAFE_INTEGER;
+
 /** A wire count never makes the event that carried it fail: fractional or
  *  negative values are truncated/clamped (the shared validator accepts any
- *  number), a missing value is 0. */
+ *  finite number), an oversized one is clamped to `USAGE_MAX_COUNT`, a missing
+ *  value is 0. */
 function tokenCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(Math.max(0, Math.trunc(value)), USAGE_MAX_COUNT)
+    : 0;
 }
 
 /** The primary feed: one upsert, attribution read from the JOIN (never from
@@ -67,7 +77,7 @@ export async function recordSessionUsage(
   const total =
     typeof draft.payload.totalTokens === 'number' && Number.isFinite(draft.payload.totalTokens)
       ? tokenCount(draft.payload.totalTokens)
-      : input + output;
+      : Math.min(input + output, USAGE_MAX_COUNT);
   // The model key is bounded exactly like the proxy feed (the shared
   // `USAGE_MODEL_MAX_LENGTH`, empty -> `unknown`): a model id is not content,
   // and an arbitrarily long one from a hostile harness must not widen the

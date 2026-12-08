@@ -2626,7 +2626,16 @@ exemption; the proxy's counts/status-only flush line is the trail).
 Request JSON `UsageIngestRequest`: `{ batchId, counts }` — `batchId` a UUID
 (the retry-idempotency key), `counts` at most 256 entries of
 `{ day, model, inputTokens, outputTokens, totalTokens, turns }` (ids and
-non-negative integer sizes only; model 1..200 chars).
+non-negative integer sizes only; model 1..200 chars). The proxy sends one
+aggregate as one or more batches: every POST body is at most 65,536 bytes of
+UTF-8 JSON (`USAGE_INGEST_MAX_BATCH_BYTES`, half this route's 128 KiB parser
+limit) and each chunk carries its own `batchId`, so the 256-entry cap is the
+second bound rather than the only one — a single oversized body can never
+413 and be retried forever. The three token counters are safe non-negative
+integers (at most `Number.MAX_SAFE_INTEGER`, the same maximum the session
+feed's store clamps to); `turns` is additionally clamped to the PostgreSQL
+`integer` maximum (2,147,483,647), so no wire counter can fail the batch's
+insert.
 
 Success: 200 `{ accepted }` — the number of counts applied; `0` means the
 batch id was already delivered (an idempotent success, nothing

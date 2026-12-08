@@ -58,6 +58,14 @@ function isSafeCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** PostgreSQL `integer`'s maximum — the rollup's `turns` column. A larger
+ *  wire value is clamped (the never-fail choice for a column bound: a 400
+ *  would make the proxy retry the same batch forever), while a
+ *  fractional/negative/unsafe value is still a shape violation. The three
+ *  token counters need no clamp here: `isSafeCount` already bounds them at
+ *  `Number.MAX_SAFE_INTEGER`, the same maximum the store clamps to. */
+export const USAGE_MAX_TURNS = 2_147_483_647;
+
 /** from/to required, strict YYYY-MM-DD, real calendar dates, from <= to,
  *  inclusive span <= USAGE_MAX_RANGE_DAYS. 400 invalid_date_range. */
 export function parseUsageRange(query: unknown): Validated<{ from: string; to: string }> {
@@ -100,7 +108,9 @@ export function parseAdminUsageQuery(query: unknown): Validated<{
  *  UUID batchId; counts array 0..USAGE_INGEST_MAX_COUNTS; each entry a plain
  *  object with exactly day/model/inputTokens/outputTokens/totalTokens/turns;
  *  day a real YYYY-MM-DD; model 1..USAGE_MODEL_MAX_LENGTH chars; the four
- *  counters safe non-negative integers. 400 invalid_usage_ingest_body. */
+ *  counters safe non-negative integers (bounded by Number.MAX_SAFE_INTEGER),
+ *  `turns` additionally clamped to the PostgreSQL integer maximum
+ *  (USAGE_MAX_TURNS). 400 invalid_usage_ingest_body. */
 export function parseUsageIngestBody(body: unknown): Validated<UsageIngestRequest> {
   if (
     !isPlainObject(body) ||
@@ -129,7 +139,14 @@ export function parseUsageIngestBody(body: unknown): Validated<UsageIngestReques
     ) {
       return fail('invalid_usage_ingest_body', INGEST_MESSAGE);
     }
-    counts.push({ day: entry.day, model, inputTokens, outputTokens, totalTokens, turns });
+    counts.push({
+      day: entry.day,
+      model,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      turns: Math.min(turns, USAGE_MAX_TURNS),
+    });
   }
   return ok({ batchId: body.batchId, counts });
 }

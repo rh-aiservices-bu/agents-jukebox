@@ -836,8 +836,10 @@ list).
   `agent_id`, `owner_sub`, `harness`) comes from a `sessions JOIN agents`
   read, never from the event payload; the payload contributes only the token
   counts and the model id (`unknown` when absent). Fractional/negative wire
-  values are truncated/clamped in TypeScript so a malformed count can never
-  roll back the event that carried it.
+  values are truncated and every count is clamped to the bigint-safe maximum
+  (`Number.MAX_SAFE_INTEGER`) in TypeScript, so a malformed or hostile count
+  (a finite `1e21`, say) can never fail the insert and roll back the event
+  that carried it; `turns` is the literal 1 (one event = one turn).
 - **Secondary feed (MaaS proxy).** The translating proxy sniffs the upstream
   body it already relays (messages path: non-streaming JSON and SSE, a
   passive read that never alters the bytes; responses path: the translator's
@@ -845,9 +847,13 @@ list).
   2xx turns, and keeps a bounded in-memory aggregate keyed UTC day + model.
   Every 15 s and on shutdown it POSTs `{ batchId, counts }` to the console's
   internal `POST /internal/usage/maas`, authenticated by the mounted file
-  secret. The batch id is the retry key: a failed flush is retried unchanged
-  and a duplicate id commits nothing (`{ accepted: 0 }`), so a lost HTTP
-  response cannot double-count. Completion is model-level and
+  secret. A drained aggregate is split into POST-sized chunks first — at most
+  65,536 bytes of UTF-8 JSON each (`USAGE_INGEST_MAX_BATCH_BYTES`, half the
+  console's 128 KiB parser limit) and each with its own batch id — so a batch
+  can never exceed the body limit and be retried forever; the 256-count cap
+  stays the second bound. The batch id is the retry key: a failed flush is
+  retried unchanged and a duplicate id commits nothing (`{ accepted: 0 }`),
+  so a lost HTTP response cannot double-count. Completion is model-level and
   **unattributed** (D1: `agent_key = ''`, no agent/owner/harness) — per-agent
   proxy attribution needs a per-agent proxy URL and is a follow-up.
 - **History after deletion.** `agent_id` is `ON DELETE SET NULL`;
@@ -860,8 +866,10 @@ list).
   model or day over at most 366 inclusive days, and includes the
   unattributed proxy rows only for the model and day groupings where they
   are meaningful. The Administration page's *Usage* panel renders the
-  admin read (both themes), with a totals line, a client-side CSV export and
-  an "unattributed (MaaS proxy)" hint.
+  admin read (both themes), with a totals line, a compact proportional bar
+  chart beside the row list (decorative, `aria-hidden`; the list is the
+  accessible rendering), a client-side CSV export and an "unattributed
+  (MaaS proxy)" hint.
 - **Audit.** The internal ingest is the fourth ADR-015 exemption class (a
   system caller, no user actor, counts only, idempotent): no `audit` line,
   and the proxy's counts/status-only flush line is the trail.

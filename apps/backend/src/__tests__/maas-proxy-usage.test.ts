@@ -6,6 +6,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
+  USAGE_INGEST_MAX_COUNTS,
   USAGE_MODEL_MAX_LENGTH,
   type UsageCounts,
   type UsageIngestCount,
@@ -20,7 +21,12 @@ import {
   USAGE_SSE_MAX_LINE_BYTES,
   UsageAggregator,
 } from '../maas-proxy/usage.js';
-import { createUsageIngest, retrySkipTicks } from '../maas-proxy/usage-ingest.js';
+import {
+  createUsageIngest,
+  retrySkipTicks,
+  USAGE_INGEST_MAX_BATCH_BYTES,
+} from '../maas-proxy/usage-ingest.js';
+import { parseUsageIngestBody } from '../usage/validation.js';
 
 function sniff(contentType: string, chunks: readonly Buffer[]): UsageCounts | undefined {
   const sniffer = createUsageSniffer(contentType);
@@ -165,9 +171,7 @@ describe('UsageAggregator', () => {
     aggregator.add(counts('gemma'), Date.parse('2026-03-05T23:59:00.000Z'));
     aggregator.add(counts('gemma'), Date.parse('2026-03-05T10:00:00.000Z'));
     aggregator.add(counts('gemma'), Date.parse('2026-03-06T00:00:00.000Z'));
-    const batch = aggregator.takeBatch('b1');
-    expect(batch.batchId).toBe('b1');
-    expect(batch.counts).toEqual([
+    expect(aggregator.takeBatch()).toEqual([
       {
         day: '2026-03-05',
         model: 'gemma',
@@ -197,8 +201,7 @@ describe('UsageAggregator', () => {
       { model: 'x'.repeat(300), inputTokens: 1, outputTokens: 1, totalTokens: 2 },
       Date.parse('2026-03-05T00:00:00.000Z'),
     );
-    const batch = aggregator.takeBatch('b1');
-    expect(batch.counts).toEqual([
+    expect(aggregator.takeBatch()).toEqual([
       {
         day: '2026-03-05',
         model: 'unknown',
@@ -221,15 +224,15 @@ describe('UsageAggregator', () => {
   it('drains on takeBatch and drops the oldest key past the bound', () => {
     const aggregator = new UsageAggregator();
     aggregator.add(counts('first'), Date.parse('2026-03-05T00:00:00.000Z'));
-    expect(aggregator.takeBatch('b1').counts).toHaveLength(1);
-    expect(aggregator.takeBatch('b2').counts).toEqual([]);
+    expect(aggregator.takeBatch()).toHaveLength(1);
+    expect(aggregator.takeBatch()).toEqual([]);
 
     for (let index = 0; index < USAGE_AGGREGATE_MAX_KEYS + 1; index += 1) {
       aggregator.add(counts(`m${index}`), Date.parse('2026-03-05T00:00:00.000Z'));
     }
-    const batch = aggregator.takeBatch('b3');
-    expect(batch.counts).toHaveLength(USAGE_AGGREGATE_MAX_KEYS);
-    expect(batch.counts.some((count) => count.model === 'm0')).toBe(false);
+    const batch = aggregator.takeBatch();
+    expect(batch).toHaveLength(USAGE_AGGREGATE_MAX_KEYS);
+    expect(batch.some((count) => count.model === 'm0')).toBe(false);
     expect(aggregator.takeDropped()).toBe(1);
     expect(aggregator.takeDropped()).toBe(0);
   });
@@ -250,24 +253,21 @@ class CountingAggregator extends UsageAggregator {
     super();
   }
 
-  override takeBatch(batchId: string): { batchId: string; counts: UsageIngestCount[] } {
+  override takeBatch(): UsageIngestCount[] {
     this.taken += 1;
     if (this.taken > this.limit) {
-      return { batchId, counts: [] };
+      return [];
     }
-    return {
-      batchId,
-      counts: [
-        {
-          day: '2026-03-05',
-          model: `m${this.taken}`,
-          inputTokens: 1,
-          outputTokens: 0,
-          totalTokens: 1,
-          turns: 1,
-        },
-      ],
-    };
+    return [
+      {
+        day: '2026-03-05',
+        model: `m${this.taken}`,
+        inputTokens: 1,
+        outputTokens: 0,
+        totalTokens: 1,
+        turns: 1,
+      },
+    ];
   }
 }
 
@@ -361,5 +361,61 @@ describe('usage flusher queue and backoff (#388)', () => {
     // batch id is never accepted.
     expect(accepted[0]?.batchId).toBe(failed[8]?.batchId);
     expect(accepted.some((call) => call.batchId === failed[0]?.batchId)).toBe(false);
+  });
+
+  it('splits a drained aggregate into POST bodies under the console body limit', async () => {
+    const aggregator = new UsageAggregator();
+    const at = Date.parse('2026-03-05T00:00:00.000Z');
+    const models: string[] = [];
+    for (let index = 0; index < USAGE_INGEST_MAX_COUNTS; index += 1) {
+      // 200 UTF-16 units of 3-byte characters: the measured worst-case model
+      // shape, which the 256-count cap alone cannot bound in bytes (a single
+      // batch serializes to ~176 KB, past the console's 128 KiB limit).
+      const model = `${String(index).padStart(3, '0')}${'€'.repeat(197)}`;
+      models.push(model);
+      aggregator.add({ model, inputTokens: 1, outputTokens: 1, totalTokens: 2 }, at);
+    }
+    const expected: UsageIngestCount[] = models.map((model) => ({
+      day: '2026-03-05',
+      model,
+      inputTokens: 1,
+      outputTokens: 1,
+      totalTokens: 2,
+      turns: 1,
+    }));
+
+    const bodies: Array<{ batchId: string; counts: UsageIngestCount[] }> = [];
+    const ingest = createUsageIngest({
+      aggregator,
+      url: USAGE_URL,
+      secret: 'ingest-secret',
+      intervalMs: 60_000,
+      fetchImpl: async (_url, init) => {
+        const raw = String(init.body);
+        // Every REAL POST body fits the budget and the console's parser.
+        expect(Buffer.byteLength(raw, 'utf8')).toBeLessThanOrEqual(USAGE_INGEST_MAX_BATCH_BYTES);
+        const parsed = parseUsageIngestBody(JSON.parse(raw));
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+          bodies.push(parsed.value);
+        }
+        return new Response('{"accepted":1}', { status: 200 });
+      },
+      log: SILENT_LOG,
+    });
+
+    // Never started: stop() still performs the one final flush.
+    await ingest.stop();
+
+    expect(bodies.length).toBeGreaterThan(1);
+    expect(
+      bodies.every(
+        (body) => body.counts.length > 0 && body.counts.length <= USAGE_INGEST_MAX_COUNTS,
+      ),
+    ).toBe(true);
+    // Each chunk carries its own retry id …
+    expect(new Set(bodies.map((body) => body.batchId)).size).toBe(bodies.length);
+    // … and the union of the chunks is the whole drained aggregate, in order.
+    expect(bodies.flatMap((body) => body.counts)).toEqual(expected);
   });
 });

@@ -40,6 +40,7 @@ import {
 import { useEffect, useState } from 'react';
 import { getAdminUsage } from '../lib/adminApi';
 import { ApiError } from '../lib/api';
+import './UsageSection.css';
 
 const GROUP_LABELS: Record<UsageGroupBy, string> = {
   user: 'User',
@@ -91,14 +92,69 @@ function downloadCsv(data: UsageResponse): void {
   URL.revokeObjectURL(url);
 }
 
+/** The rollup row tuple is unique per grouping: (day, key, model, source).
+ *  No index in the React key. */
+function usageRowKey(row: UsageRow): string {
+  return `${row.day ?? ''}\u0000${row.key}\u0000${row.model ?? ''}\u0000${row.source}`;
+}
+
+/** The (from, to, groupBy) a response belongs to. Rows whose key is not the
+ *  current controls' are never shown: a filter change must not leave the
+ *  previous range's numbers (or its CSV) under the new labels while the new
+ *  fetch is in flight. */
+function usageQueryKey(from: string, to: string, groupBy: UsageGroupBy): string {
+  return `${from}\u0000${to}\u0000${groupBy}`;
+}
+
+const TOKEN_FORMAT = new Intl.NumberFormat('en-US');
+
+/** The Spec's "simple chart": one compact horizontal bar per current row,
+ *  scaled to the largest total, with the row label and its formatted total.
+ *  Decorative by design (aria-hidden) — the list below is the accessible
+ *  rendering of the same rows. */
+function UsageBars({ rows }: { rows: readonly UsageRow[] }) {
+  const largest = rows.reduce((max, row) => Math.max(max, row.totalTokens), 0);
+  return (
+    <div className="aj-usage-chart" data-testid="usage-chart" aria-hidden="true">
+      {rows.map((row) => {
+        const width = largest === 0 ? 0 : Math.round((row.totalTokens / largest) * 100);
+        const label = row.model ?? row.key;
+        return (
+          <div className="aj-usage-chart-row" key={usageRowKey(row)}>
+            <span className="aj-usage-chart-label" title={label}>
+              {label}
+            </span>
+            <span className="aj-usage-chart-track">
+              <span
+                className="aj-usage-chart-bar"
+                data-testid="usage-chart-bar"
+                style={{ width: `${width}%` }}
+              />
+            </span>
+            <span className="aj-usage-chart-total">{TOKEN_FORMAT.format(row.totalTokens)}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function UsageSection() {
   const initial = defaultUsageRange();
   const [from, setFrom] = useState(initial.from);
   const [to, setTo] = useState(initial.to);
   const [groupBy, setGroupBy] = useState<UsageGroupBy>('day');
-  const [data, setData] = useState<UsageResponse | undefined>(undefined);
+  // #388 — a response is tagged with the query it answers, and rows render
+  // only while that key matches the current controls: a filter change shows
+  // the loading state (and a disabled CSV) instead of the previous range's
+  // numbers for the duration of the new request.
+  const [loaded, setLoaded] = useState<{ query: string; response: UsageResponse } | undefined>(
+    undefined,
+  );
   const [loadError, setLoadError] = useState<string | undefined>(undefined);
   const [reloadKey, setReloadKey] = useState(0);
+
+  const query = usageQueryKey(from, to, groupBy);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadKey is a deliberate re-fetch trigger, not read in the body.
   useEffect(() => {
@@ -108,13 +164,13 @@ export function UsageSection() {
       try {
         const next = await getAdminUsage({ from, to, groupBy });
         if (!cancelled) {
-          setData(next);
+          setLoaded({ query, response: next });
         }
       } catch (err) {
         if (!cancelled) {
           // No stale rows behind an error: the numbers shown must be the
           // ones the server just returned, never a previous range's.
-          setData(undefined);
+          setLoaded(undefined);
           setLoadError(err instanceof ApiError ? err.message : 'The usage could not be loaded.');
         }
       }
@@ -123,8 +179,9 @@ export function UsageSection() {
     return () => {
       cancelled = true;
     };
-  }, [from, to, groupBy, reloadKey]);
+  }, [query, reloadKey]);
 
+  const data = loaded !== undefined && loaded.query === query ? loaded.response : undefined;
   const hasProxyRows = data?.rows.some((row) => row.source === 'maas-proxy') ?? false;
 
   return (
@@ -215,40 +272,40 @@ export function UsageSection() {
             {data.rows.length === 0 ? (
               <Content component={ContentVariants.small}>No usage in this range.</Content>
             ) : (
-              <DataList aria-label="Usage">
-                {data.rows.map((row, index) => {
-                  const keyId = `usage-${index}-key`;
-                  // The rollup row tuple is unique per grouping: (day, key,
-                  // model, source). No index in the React key.
-                  const rowKey = `${row.day ?? ''}\u0000${row.key}\u0000${row.model ?? ''}\u0000${row.source}`;
-                  return (
-                    <DataListItem key={rowKey} aria-labelledby={keyId}>
-                      <DataListItemRow>
-                        <DataListItemCells
-                          dataListCells={[
-                            <DataListCell key="key" id={keyId}>
-                              <Content component={ContentVariants.small}>{row.day ?? ''}</Content>
-                              {row.key}
-                              {row.model !== undefined && (
-                                <Content component={ContentVariants.small}>
-                                  model: {row.model}
-                                </Content>
-                              )}
-                            </DataListCell>,
-                            <DataListCell key="source">
-                              {row.source === 'maas-proxy' ? 'MaaS proxy' : 'Session'}
-                            </DataListCell>,
-                            <DataListCell key="input">Input {row.inputTokens}</DataListCell>,
-                            <DataListCell key="output">Output {row.outputTokens}</DataListCell>,
-                            <DataListCell key="total">Total {row.totalTokens}</DataListCell>,
-                            <DataListCell key="turns">Turns {row.turns}</DataListCell>,
-                          ]}
-                        />
-                      </DataListItemRow>
-                    </DataListItem>
-                  );
-                })}
-              </DataList>
+              <>
+                <UsageBars rows={data.rows} />
+                <DataList aria-label="Usage">
+                  {data.rows.map((row, index) => {
+                    const keyId = `usage-${index}-key`;
+                    return (
+                      <DataListItem key={usageRowKey(row)} aria-labelledby={keyId}>
+                        <DataListItemRow>
+                          <DataListItemCells
+                            dataListCells={[
+                              <DataListCell key="key" id={keyId}>
+                                <Content component={ContentVariants.small}>{row.day ?? ''}</Content>
+                                {row.key}
+                                {row.model !== undefined && (
+                                  <Content component={ContentVariants.small}>
+                                    model: {row.model}
+                                  </Content>
+                                )}
+                              </DataListCell>,
+                              <DataListCell key="source">
+                                {row.source === 'maas-proxy' ? 'MaaS proxy' : 'Session'}
+                              </DataListCell>,
+                              <DataListCell key="input">Input {row.inputTokens}</DataListCell>,
+                              <DataListCell key="output">Output {row.outputTokens}</DataListCell>,
+                              <DataListCell key="total">Total {row.totalTokens}</DataListCell>,
+                              <DataListCell key="turns">Turns {row.turns}</DataListCell>,
+                            ]}
+                          />
+                        </DataListItemRow>
+                      </DataListItem>
+                    );
+                  })}
+                </DataList>
+              </>
             )}
           </>
         )}

@@ -4,7 +4,7 @@
 // rows), and the CSV export is client-side.
 
 import { adminUsagePath, defaultUsageRange, type UsageRow } from '@agents-jukebox/shared';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { NotificationProvider } from '../contexts/NotificationContext';
@@ -137,6 +137,72 @@ describe('UsageSection (#388)', () => {
     renderSection();
     expect(await screen.findByText('No usage in this range.')).toBeInTheDocument();
     expect(screen.queryByText('MaaS proxy (unattributed)')).not.toBeInTheDocument();
+  });
+
+  it('renders one proportional, a11y-hidden bar per row beside the accessible list', async () => {
+    const rows: UsageRow[] = [
+      makeUsageRow({ key: 'agent-a', model: undefined, totalTokens: 1_000 }),
+      makeUsageRow({ key: 'agent-b', model: undefined, totalTokens: 250 }),
+    ];
+    stubApi(
+      authenticatedApi(ME_ADMIN, {
+        [`GET ${adminUsagePath({ ...RANGE, groupBy: 'day' })}`]: {
+          status: 200,
+          body: makeUsageResponse({ rows }),
+        },
+      }),
+    );
+    renderSection();
+    const csv = await screen.findByRole('button', { name: 'Download CSV' });
+    await vi.waitFor(() => expect(csv).toBeEnabled());
+
+    const chart = screen.getByTestId('usage-chart');
+    expect(chart).toHaveAttribute('aria-hidden', 'true');
+    const bars = within(chart).getAllByTestId('usage-chart-bar');
+    expect(bars.map((bar) => (bar as HTMLElement).style.width)).toEqual(['100%', '25%']);
+    expect(within(chart).getByText('agent-a')).toBeInTheDocument();
+    expect(within(chart).getByText('1,000')).toBeInTheDocument();
+    expect(within(chart).getByText('250')).toBeInTheDocument();
+    // The list below is the accessible rendering of the same two rows.
+    expect(screen.getByRole('list', { name: 'Usage' })).toBeInTheDocument();
+    expect(screen.getAllByText('agent-a')).toHaveLength(2);
+  });
+
+  it('clears the previous rows and disables CSV while a filter change is in flight', async () => {
+    const nextRange = { ...RANGE, from: '2026-02-20' };
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reply = (body: unknown) => ({ ok: true, status: 200, json: async () => body });
+    const mock = vi.fn(async (input: unknown) => {
+      const path = String(input);
+      if (path === adminUsagePath({ ...RANGE, groupBy: 'day' })) {
+        return reply(makeUsageResponse());
+      }
+      if (path === adminUsagePath({ ...nextRange, groupBy: 'day' })) {
+        await gate;
+        return reply(makeUsageResponse({ from: nextRange.from }));
+      }
+      throw new Error(`unexpected request: ${path}`);
+    });
+    vi.stubGlobal('fetch', mock);
+
+    renderSection();
+    await screen.findByText('agent-1');
+    expect(screen.getByRole('button', { name: 'Download CSV' })).toBeEnabled();
+
+    fireEvent.change(screen.getByLabelText('From date'), { target: { value: nextRange.from } });
+
+    // The new range's request is in flight: the previous rows are gone, the
+    // spinner replaces them and CSV cannot export the old range.
+    expect(await screen.findByLabelText('Loading usage')).toBeInTheDocument();
+    expect(screen.queryByText('agent-1')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download CSV' })).toBeDisabled();
+
+    release?.();
+    expect(await screen.findByText('agent-1')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download CSV' })).toBeEnabled();
   });
 
   it('neutralizes spreadsheet formula prefixes in the exported cells', () => {

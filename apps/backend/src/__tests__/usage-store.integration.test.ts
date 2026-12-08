@@ -216,6 +216,32 @@ describeWithDatabase('#388 usage metering store (integration)', () => {
     });
   });
 
+  it('clamps a hostile 1e21 count and leaves the event that carried it committed', async () => {
+    await withSchema(async (s) => {
+      const { pool, sessionId } = await base(s);
+      const draft = usageDraft(sessionId, {
+        payload: { inputTokens: 1e21, outputTokens: 1.9, totalTokens: 1e21, model: 'hostile' },
+      });
+      // The shared event validator accepts any finite number, so the store's
+      // clamp — not validation — is what prevents a bigint insert failure.
+      await appendSessionEvent(pool, draft);
+
+      const events = await pool.query<{ n: number }>(
+        'SELECT count(*)::int AS n FROM session_events WHERE host_event_id = $1',
+        [draft.hostEventId],
+      );
+      expect(events.rows[0]?.n).toBe(1);
+      const [row] = await rows(pool);
+      expect(row).toMatchObject({
+        model: 'hostile',
+        input_tokens: String(Number.MAX_SAFE_INTEGER),
+        output_tokens: '1',
+        total_tokens: String(Number.MAX_SAFE_INTEGER),
+        turns: 1,
+      });
+    });
+  });
+
   it('replaying the same host_event_id changes nothing (event and counters)', async () => {
     await withSchema(async (s) => {
       const { pool, sessionId } = await base(s);
