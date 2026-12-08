@@ -115,6 +115,11 @@ export async function insertAgentCredential(
     ) {
       throw new AgentCredentialConnectionTakenError(input.connectionId);
     }
+    // #444 — the cross-replica env-var backstop (migration 043). The route's
+    // lock-based guard is per pod; the database refuses the second writer.
+    if (isConstraintViolation(err, '23505', 'agent_credentials_agent_env_var_unique')) {
+      throw new AgentCredentialEnvVarTakenError(input.envVar);
+    }
     throw err;
   }
   const row = result.rows[0];
@@ -122,6 +127,16 @@ export async function insertAgentCredential(
     throw new Error('agent credential insert returned no row');
   }
   return toAgentCredential(row);
+}
+
+/** #444 — the env var is already taken on this agent (the unique index,
+ *  the cross-pod backstop for the route's pre-insert guard). Carries the
+ *  variable NAME only (non-secret). */
+export class AgentCredentialEnvVarTakenError extends Error {
+  constructor(envVar: string) {
+    super(`an agent credential already uses ${envVar}`);
+    this.name = 'AgentCredentialEnvVarTakenError';
+  }
 }
 
 // Thrown by insertAgentCredentialWithinLimit when the agent already has

@@ -15,11 +15,12 @@
 // this read executes after the commit — a socket can never register
 // "behind" a revocation that already ran.
 //
-// Registry state is in memory per pod: `/term` tickets are shared now (#101,
-// `term_tickets`), but this registry and the per-agent/per-user socket caps
-// are still per pod — the console runs one replica (overview.md § Console
-// authentication). There is no timer — the two checkpoints cover every
-// access-relevant event a single replica can observe.
+// Registry state is in memory per pod: `/term` tickets are shared (#101,
+// `term_tickets`) and a revocation reaches every pod (#271,
+// `access:<agentId>`), while the per-agent/per-user socket caps stay per pod
+// (deployment.md § Console topology). On one replica the two checkpoints
+// cover every access-relevant event; with more than one, app.ts polls
+// `attached()` agents so a lost notice cannot leave a revoked socket open.
 import { TERM_CLOSE_REVOKED } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
 import type { WebSocket } from 'ws';
@@ -62,6 +63,12 @@ export interface TermRevocation {
    *  and closes (4403) the ones that no longer pass. Resolves with the
    *  number closed; never throws (fail-open, one warn record). */
   redecide(agentId: string): Promise<number>;
+  /** #271 — the agents with at least one connection registered ON THIS POD.
+   *  The multi-replica safety net re-decides them periodically, so a lost
+   *  `access:<agentId>` notice still closes a revoked socket within the
+   *  poll bound (a single replica needs no timer: the two checkpoints see
+   *  every access-relevant event). Empty in a DB-free app. */
+  attached(): string[];
 }
 
 interface WatchedEntry {
@@ -169,6 +176,9 @@ export function createTermRevocation(deps: {
       addEntry(agentId, principal, 'stream', connection);
     },
 
+    attached() {
+      return [...sockets.keys()];
+    },
     async redecide(agentId) {
       const set = sockets.get(agentId);
       if (set === undefined || set.size === 0) return 0;

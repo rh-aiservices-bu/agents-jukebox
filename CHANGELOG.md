@@ -10,6 +10,24 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(scale): the console runs with more than one replica (#271, M28 28.2;
+  migrations 042 and 043) — the last per-pod facts are shared: session events
+  travel `LISTEN`/`NOTIFY` on `jukebox_session_events` (the id and seq only;
+  each other pod loads the row and the stream's backlog repairs a lost
+  notice); a prompt accepted on one pod announces `drain:<agentId>` so the pod
+  holding the channel runs its ordered outbox walk; a direct frame (permission
+  answer, save-point request, skill confirmation) is written to
+  `channel_frames` and drained in id order by the holding pod (one-hour TTL);
+  a revocation announces `access:<agentId>` and every pod re-decides its own
+  sockets and streams; and the configuration/delete/credential/approval locks
+  are PostgreSQL session advisory locks instead of per-process chains. #444's
+  cross-replica backstop lands as `UNIQUE (agent_id, env_var)` on
+  `agent_credentials` (the duplicate maps to the same typed 400). Remaining
+  per-pod facts, documented in `deployment.md` § Console topology: the socket
+  cap totals double with two replicas, a file transfer must start on the pod
+  holding the channel, and the boot-time session-tier clear runs per pod. The
+  chart's `replicaCount` still defaults to `1`.
+
 - feat(offerings): a shared-provider registration carries logical binding
   names (#454, migration 041) — `shared_provider_bindings` maps each
   `bindingRef` to a registered provider instance (one name per registration
