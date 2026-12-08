@@ -53,7 +53,7 @@ Sandbox egress); `/api/ready` 200; OpenShell 0.1.11.
 | 6 | first task once | one chat, one user message; reconnect adds none | | |
 | 7 | setup page | each missing kind closes; both themes | | |
 | 8 | reference client | delegated token provisions; key printed, token not | | |
-| 9 | old-way agent | skills-free agent unchanged | | |
+| 9 | old-way agent | skills-free agent unchanged | 0.9.0 re-run (2026-12-08, console `dev-91f3273@sha256:438fb015…`): old-way `ocbox` agent (`1.19.3-37@sha256:9340b337…`, no recorded skills) started, channel open, chat round trip, zero `install_skills` frames, `GET /files/list` 200, save-points 409 `memory_unsupported` | PASS |
 
 ### 0. Build and deploy
 
