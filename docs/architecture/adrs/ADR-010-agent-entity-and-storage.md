@@ -12,6 +12,8 @@ ADR-003 · live-verified in M8 (plan item 8.4, 2026-10-23)
 · amended 2026-11-30 (#256): the console's PVC writes are admission-guarded
   (a chart-shipped ValidatingAdmissionPolicy), not RBAC-scoped
 · amended 2026-12-06 (#417): the offering release on the agent row (ADR-017)
+· amended 2026-12-07 (#401): the private volume need not be shared; the
+  access mode and binding mode are settings (single-attach default)
 
 ## Context
 
@@ -613,3 +615,52 @@ else:
 
 ADR-017 § 3 is the decision record; `agent-runtime.test.ts` is the
 old-way byte-identical evidence.
+
+## Amendment (2026-12-07, #401 — the private volume need not be shared)
+
+The per-agent PVC no longer has to be `ReadWriteMany` on an
+Immediately-binding class. An agent's home is mounted by its own pod only,
+so the single-attach shape is the normal case (owner decision 2026-12-03:
+nothing new may require shared storage or a snapshot class):
+
+- **Two settings, validated at boot.** `AGENT_VOLUME_ACCESS_MODE`
+  (`ReadWriteOnce` default, `ReadWriteMany` allowed; chart
+  `agentVolumes.accessMode`) and `AGENT_VOLUME_BINDING_MODE`
+  (`Immediate` default, `WaitForFirstConsumer`; chart
+  `agentVolumes.bindingMode`). The console's namespaced Role cannot read
+  the cluster-scoped `StorageClass`, so the binding mode is a setting, not
+  a discovery. The dev instance keeps its old pairing explicitly
+  (`ReadWriteMany` + `Immediate` on CephFS); new deployments default to
+  single-attach.
+- **The binding wait moves with the class.** An Immediate class keeps the
+  create-time wait for `Bound` (the `POST /api/agents` 502
+  `volume_provision_failed` and the row rollback unchanged). A
+  `WaitForFirstConsumer` claim stays `Pending` until a pod schedules, so
+  `provision` creates it without waiting and the first start's sandbox
+  create (`awaitBound`) waits for `Bound` after the sandbox exists; a
+  timeout fails the step with the same `volume_provision_failed` on the
+  row (`last_error` → the wire `errorCode`; the projection reaches `error`
+  at the attempt bound, never an indefinite `starting`) and leaves the
+  sandbox in place. Recovery is NON-DESTRUCTIVE by the owner's 2026-12-07
+  decision: the pinned gateway's `DeleteSandbox` admits by sandbox NAME
+  only (no id precondition), so an automatic rollback could delete a
+  sandbox that replaced this one's name during the bind wait. The sandbox
+  is left in place: Stop only halts its workload and Start reuses it (its
+  composition marker stays fail-closed), so a Recreate replaces it — or the
+  agent Delete discards it. A current-generation `starting` sandbox
+  re-enters the
+  start step on the next reconcile, so the claim re-check runs again after
+  a crash between the create and the bind wait.
+- **No two pods on one volume.** On single-attach storage a replacement
+  pod cannot mount a claim the old pod still holds. The console cannot
+  read Pods (`#224`); the gateway's sandbox-create precondition — the
+  previous workload Pod is not controlled by the created Sandbox UID — is
+  the signal, and the create retries on it inside
+  `agentRuntime.deleteTimeoutMs` with a fresh requestId, then answers the
+  existing 409 `agent_busy`. The reconciler lease prices both new waits.
+- **Unchanged.** Existing `ReadWriteMany` claims, their agents and the
+  shared-volume registry (#92) are untouched; a shared volume still needs a
+  class that supports `ReadWriteMany`. No schema change. The live rows
+  (create/stop/start/recreate/delete on the dev cluster's default
+  `WaitForFirstConsumer` RBD class, and a pre-change agent still starting)
+  are owner-run and recorded on #401.

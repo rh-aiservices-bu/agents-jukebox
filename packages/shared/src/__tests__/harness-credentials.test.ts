@@ -16,6 +16,8 @@ describe('platformEnvConflicts (#342)', () => {
     expect(platformEnvConflicts('ANTHROPIC_AUTH_TOKEN')).toEqual(['ccbox']);
     expect(platformEnvConflicts('OPENCODE_API_KEY')).toEqual(['ocbox']);
     expect(platformEnvConflicts('AIAND_API_KEY')).toEqual(['ompbox']);
+    // #378 — qcbox and hmbox both present the same MaaS key as OpenAI's.
+    expect(platformEnvConflicts('OPENAI_API_KEY')).toEqual(['qcbox', 'hmbox']);
   });
 
   it('includes a harness-consumed name, not just the platform table', () => {

@@ -20,6 +20,7 @@ import {
   SESSION_CHANNEL_UNAVAILABLE,
 } from '../agents/runtime.js';
 import type { AgentStore } from '../agents/store.js';
+import { loadAgentVolumeConfig } from '../agents/volumes.js';
 import { loadDatabaseConfig, type TransactionalDb } from '../db/connection.js';
 import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
@@ -27,6 +28,7 @@ import {
   type ClaimedRuntime,
   type ClaimIntent,
   deriveReconcileLeaseTtlMs,
+  podReapRetryCreateRpcCalls,
   RECONCILE_LEASE_TTL_MS,
   RECONCILE_STEP_BOUNDS_FALLBACK,
   RECONCILE_STEP_CREATE_RPC_CALLS,
@@ -277,7 +279,10 @@ function makeHarness(opts?: {
 
   const db = { query: async () => ({ rows: [] }) } as unknown as TransactionalDb;
 
-  const runtimeStore: Pick<AgentRuntimeStore, 'isSeeded' | 'seed' | 'markSeeded' | 'discard'> = {
+  const runtimeStore: Pick<
+    AgentRuntimeStore,
+    'isSeeded' | 'seed' | 'markSeeded' | 'discard' | 'markStopIntent'
+  > = {
     isSeeded: vi.fn(async () => seedState.marked),
     markSeeded: vi.fn(async () => {
       seedState.marked = true;
@@ -313,6 +318,22 @@ function makeHarness(opts?: {
     discard: vi.fn(async (agentId) => {
       rows.delete(agentId);
       return undefined;
+    }),
+    // #462 — the DB-free fixture's guard: the intent tuple is the whole
+    // contract here; the prompt/turn evidence is PostgreSQL-only.
+    markStopIntent: vi.fn(async (agentId, _holder, expect) => {
+      const row = rows.get(agentId);
+      if (row === undefined) {
+        return { outcome: 'lost' as const };
+      }
+      if (
+        row.desired !== expect.desiredState ||
+        row.generation !== expect.generation ||
+        row.intentVersion !== expect.intentVersion
+      ) {
+        return { outcome: 'intent_moved' as const };
+      }
+      return { outcome: 'marked' as const };
     }),
   };
 
@@ -421,6 +442,7 @@ function makeHarness(opts?: {
           chatComposed: row.chatComposed,
           channelState: row.channelState,
           intentVersion: row.intentVersion,
+          stopIntentPending: false,
         });
       }
       control.afterClaim?.();
@@ -692,9 +714,9 @@ describe('selectAction (the decision table)', () => {
     ).toBe('recreate');
   });
 
-  it('desired running: transitional observations are pending (never a second start)', () => {
+  it('desired running: starting re-enters start (the claim recheck); stopping is pending', () => {
     expect(selectAction({ ...base, desiredState: 'running', observedState: 'starting' })).toBe(
-      'pending',
+      'start',
     );
     expect(selectAction({ ...base, desiredState: 'running', observedState: 'stopping' })).toBe(
       'pending',
@@ -1474,22 +1496,28 @@ describe('reconciler loop (unit)', () => {
         80_000 +
         RECONCILE_STEP_CREATE_RPC_CALLS * 30_000 +
         (100 + RECONCILE_STEP_READ_RPC_CALLS) * 15_000 +
+        // #401 — the pod-reap create retries and the claim's Bound wait.
+        podReapRetryCreateRpcCalls(80_000) * 30_000 +
+        60_000 +
+        1_000 +
+        10_000 +
         RECONCILE_STEP_SHARED_ENV_READ_MS +
         RECONCILE_STEP_DB_STATEMENTS * (10_000 + 30_000) +
         RECONCILE_STEP_DB_CHECKOUTS * 10_000 +
         RECONCILE_STEP_SLACK_MS,
     );
-    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(2_950_000);
+    expect(RECONCILE_STEP_ENVELOPE_MS).toBe(3_561_000);
     // The next whole minute strictly above it: a supported step cannot
     // outlive this lease without any renewal, and the crash window is it.
-    expect(RECONCILE_LEASE_TTL_MS).toBe(3_000_000);
+    expect(RECONCILE_LEASE_TTL_MS).toBe(3_600_000);
     expect(RECONCILE_LEASE_TTL_MS).toBeGreaterThan(RECONCILE_STEP_ENVELOPE_MS);
-    // The derivation scales with the deployment's configured create bound.
+    // The derivation scales with the deployment's configured create bound —
+    // both the fixed create chain and the #401 pod-reap retries use it.
     const raisedCreate = deriveReconcileLeaseTtlMs({
       ...RECONCILE_STEP_BOUNDS_FALLBACK,
       rpcCreateTimeoutMs: 240_000,
     });
-    expect(raisedCreate).toBe(4_440_000); // 7 × 240 000 replaces 7 × 30 000
+    expect(raisedCreate).toBe(8_820_000); // 7 + 18 create RPCs at 240 000
     expect(raisedCreate).toBeGreaterThan(RECONCILE_LEASE_TTL_MS);
   });
 
@@ -1545,6 +1573,7 @@ describe('reconciler loop (unit)', () => {
           deleteTimeoutMs: 45_000,
           rpcTimeoutMs: 15_000,
           rpcCreateTimeoutMs: 30_000,
+          bindTimeoutMs: 60_000,
           dbStatementTimeoutMs: 10_000,
           dbQueryTimeoutMs: 30_000,
           dbConnectTimeoutMs: 10_000,
@@ -1560,6 +1589,7 @@ describe('reconciler loop (unit)', () => {
           deleteTimeoutMs: 1_000,
           rpcTimeoutMs: 1_000,
           rpcCreateTimeoutMs: 1_000,
+          bindTimeoutMs: 60_000,
           dbStatementTimeoutMs: 120_000,
           dbQueryTimeoutMs: 120_000,
           dbConnectTimeoutMs: 10_000,
@@ -1571,6 +1601,7 @@ describe('reconciler loop (unit)', () => {
           deleteTimeoutMs: 80_000,
           rpcTimeoutMs: 240_000,
           rpcCreateTimeoutMs: 240_000,
+          bindTimeoutMs: 240_000,
           dbStatementTimeoutMs: 120_000,
           dbQueryTimeoutMs: 120_000,
           dbConnectTimeoutMs: 60_000,
@@ -1604,20 +1635,32 @@ describe('reconciler loop (unit)', () => {
       base + (RECONCILE_STEP_READ_RPC_CALLS + 100) * (240_000 - 15_000),
     );
     expect(reconcileStepEnvelopeMs({ ...defaults, rpcCreateTimeoutMs: 240_000 })).toBe(
-      base + RECONCILE_STEP_CREATE_RPC_CALLS * (240_000 - 30_000),
+      base +
+        (RECONCILE_STEP_CREATE_RPC_CALLS + podReapRetryCreateRpcCalls(45_000)) * (240_000 - 30_000),
     );
-    // The wait leg rounds up to the SDK's whole seconds.
+    // #401 — the bind wait is its own priced deadline.
+    expect(reconcileStepEnvelopeMs({ ...defaults, bindTimeoutMs: 240_000 })).toBe(
+      base + (240_000 - 60_000),
+    );
+    // The wait leg rounds up to the SDK's whole seconds; #401's pod-reap
+    // retries also scale with the delete deadline.
     expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 80_000 })).toBe(
-      base + (80_000 + 80_000) - (45_000 + 45_000),
+      base +
+        (80_000 + 80_000) -
+        (45_000 + 45_000) +
+        (podReapRetryCreateRpcCalls(80_000) - podReapRetryCreateRpcCalls(45_000)) * 30_000,
     );
     expect(reconcileStepEnvelopeMs({ ...defaults, deleteTimeoutMs: 45_500 })).toBe(
-      base + (45_500 + 46_000) - (45_000 + 45_000),
+      base +
+        (45_500 + 46_000) -
+        (45_000 + 45_000) +
+        (podReapRetryCreateRpcCalls(45_500) - podReapRetryCreateRpcCalls(45_000)) * 30_000,
     );
-    // The acceptance counterexample: 4 905 000 ms envelope → 4 920 000 ms,
+    // The acceptance counterexample: 4 980 000 ms envelope → 5 040 000 ms,
     // far above the superseded three-minute window.
     const counterexample = rows[2]?.bounds as ReconcileStepBounds;
-    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_905_000);
-    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(4_920_000);
+    expect(reconcileStepEnvelopeMs(counterexample)).toBe(4_980_000);
+    expect(deriveReconcileLeaseTtlMs(counterexample)).toBe(5_040_000);
   });
 
   it('the compiled fallback prices the loaders’ compiled defaults and delete maximum', () => {
@@ -1630,11 +1673,13 @@ describe('reconciler loop (unit)', () => {
       deleteTimeoutMs: runtime.deleteTimeoutMs,
       rpcTimeoutMs: 15_000, // GATEWAY_RPC_TIMEOUT_MS compiled default
       rpcCreateTimeoutMs: 30_000, // GATEWAY_RPC_CREATE_TIMEOUT_MS compiled default
+      bindTimeoutMs: loadAgentVolumeConfig({}).bindTimeoutMs,
       dbStatementTimeoutMs: db.statementTimeoutMs,
       dbQueryTimeoutMs: db.queryTimeoutMs,
       dbConnectTimeoutMs: db.connectTimeoutMs,
     });
     expect(loadAgentRuntimeConfig({}).deleteTimeoutMs).toBe(45_000);
+    expect(loadAgentVolumeConfig({}).bindTimeoutMs).toBe(60_000);
   });
 
   it('a URL statement_timeout/query_timeout cannot raise the derived lease', () => {
@@ -1857,11 +1902,15 @@ describe('reconciler loop (unit)', () => {
     });
 
     // The replacement is starting at the generation the step applied: the
-    // next tick is pending, never a second delete-and-create of it.
+    // next tick re-enters the start step for the claim recheck (#401), never
+    // a second delete-and-create of it.
     harness.setPhase(A, 'starting');
     harness.due(A);
     await harness.loop.tickOnce();
-    expect(harness.stepCalls).toHaveLength(1);
+    expect(harness.stepCalls).toEqual([
+      { op: 'recreate', agentId: A },
+      { op: 'start', agentId: A },
+    ]);
     expect(harness.rows.get(A)?.applied).toBe(2);
   });
 
@@ -1882,17 +1931,27 @@ describe('reconciler loop (unit)', () => {
     expect(harness.projectionOf(A)).toBe('running');
   });
 
-  it('desired running / observed starting -> pending, no start, ~2 s next attempt', async () => {
+  it('desired running / observed starting -> one start (the claim recheck), never a silent pending', async () => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, { desired: 'running', observed: 'starting' });
     harness.setPhase(A, 'starting');
     await harness.loop.tickOnce();
-    expect(harness.stepCalls).toEqual([]);
+    expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
+    expect(harness.rows.get(A)?.observed).toBe('starting');
+  });
+
+  it('a starting sandbox whose claim does not bind is the recorded volume_provision_failed', async () => {
+    const harness = makeHarness({
+      agentIds: [A],
+      stepError: new AgentRuntimeError('volume_provision_failed'),
+    });
+    addRow(harness, A, { desired: 'running', observed: 'starting' });
+    harness.setPhase(A, 'starting');
+    await harness.loop.tickOnce();
+    expect(harness.stepCalls).toEqual([{ op: 'start', agentId: A }]);
     const finish = harness.finishCalls.at(-1);
-    expect(finish?.outcome.attempts).toBe('keep');
-    const delta = (finish?.outcome.nextAttemptAt.getTime() ?? 0) - Date.now();
-    expect(delta).toBeGreaterThanOrEqual(RECONCILE_PENDING_INTERVAL_MS - 250);
-    expect(delta).toBeLessThanOrEqual(RECONCILE_PENDING_INTERVAL_MS + 250);
+    expect(finish?.outcome.attempts).toBe('increment');
+    expect(finish?.outcome.lastError).toBe('volume_provision_failed');
   });
 
   it('desired stopped / observed running -> one stop; observed stopping -> pending, no stop', async () => {

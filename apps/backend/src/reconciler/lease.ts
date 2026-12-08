@@ -27,6 +27,17 @@
 //                                 admission RPC plus the `waitDeleted` leg
 //                                 (the SDK takes whole seconds, so the wait
 //                                 is the ceil);
+//   volume bind wait (#401)       `AGENT_VOLUME_BIND_TIMEOUT_MS` once — the
+//                                 create/start step waits for the agent
+//                                 claim to bind after its sandbox exists —
+//                                 plus one `KUBERNETES_TIMEOUT_MS` GET and
+//                                 the poll interval's last sleep;
+//   pod-reap create retries        `POD_REAP_RETRY_MS`-spaced
+//   (#401)                        `createAgentSandbox` calls while the driver
+//                                 reports the previous workload Pod still
+//                                 holds the volume, bounded by the delete
+//                                 deadline; each call is priced with the
+//                                 facade's bump-once retry (2 create RPCs);
 //   shared-env read               `KUBERNETES_TIMEOUT_MS` for the ConfigMap
 //                                 GET `createSandbox` awaits (a wall-clock
 //                                 deadline over the whole call);
@@ -86,9 +97,10 @@
 // dispatched.
 import type { AgentStatus } from '@agents-jukebox/shared';
 
+import { BIND_POLL_MS } from '../agents/volumes.js';
 import type { Queryable, TransactionalDb } from '../db/connection.js';
 import type { LifecycleDesiredState } from '../db/stores/agent-runtime-store.js';
-import { PROFILE_LIST_MAX_PAGES } from '../gateway/bounds.js';
+import { POD_REAP_RETRY_MS, PROFILE_LIST_MAX_PAGES } from '../gateway/bounds.js';
 import { KUBERNETES_TIMEOUT_MS } from '../kube/request.js';
 
 /** The deployment bounds the step envelope is priced from; production
@@ -106,6 +118,11 @@ export interface ReconcileStepBounds {
    *  per-call deadline; the loader accepts any positive value, so the TTL
    *  scales with a raised one at boot. */
   rpcCreateTimeoutMs: number;
+  /** #401 — `AGENT_VOLUME_BIND_TIMEOUT_MS`: how long one create/start step
+   *  may wait for the agent claim to reach Bound after its sandbox exists.
+   *  Priced with one Kubernetes GET deadline and the poll interval's last
+   *  sleep (the loop's deadline check follows a GET). */
+  bindTimeoutMs: number;
   /** `DATABASE_STATEMENT_TIMEOUT_MS`: the server-side per-statement timer
    *  (it also bounds a statement's lock wait). */
   dbStatementTimeoutMs: number;
@@ -159,6 +176,14 @@ export const RECONCILE_STEP_SHARED_ENV_READ_MS = KUBERNETES_TIMEOUT_MS;
  *  the TTL derivation never silently absorbs a new call. */
 export const RECONCILE_STEP_SLACK_MS = 60_000;
 
+/** #401 — the create RPCs the pod-reap wait can add: one retry per
+ *  `POD_REAP_RETRY_MS` inside the delete deadline (plus the attempt that
+ *  finds the deadline passed), each one `createAgentSandbox` facade call with
+ *  up to two create RPCs (the facade's bump-once retry). */
+export function podReapRetryCreateRpcCalls(deleteTimeoutMs: number): number {
+  return (Math.ceil(deleteTimeoutMs / POD_REAP_RETRY_MS) + 1) * 2;
+}
+
 /** The supported worst-case step in milliseconds — the complete sum of the
  *  deadlines enumerated in the module comment:
  *
@@ -168,6 +193,11 @@ export const RECONCILE_STEP_SLACK_MS = 60_000;
  *  + (6 + PROFILE_LIST_MAX_PAGES) ×
  *      rpcTimeoutMs                        reads/deletes + the profile list,
  *                                          one per-page deadline per page
+ *  + (ceil(deleteTimeoutMs /
+ *          POD_REAP_RETRY_MS) + 1) × 2 ×
+ *      rpcCreateTimeoutMs                  the pod-reap create retries (#401)
+ *  + bindTimeoutMs + BIND_POLL_MS +
+ *      KUBERNETES_TIMEOUT_MS               the claim's Bound wait (#401)
  *  + RECONCILE_STEP_SHARED_ENV_READ_MS     the awaited ConfigMap GET
  *  + 19 × (dbStatementTimeoutMs +
  *          dbQueryTimeoutMs)               every awaited statement, both
@@ -185,6 +215,10 @@ export function reconcileStepEnvelopeMs(bounds: ReconcileStepBounds): number {
     deleteWaitMs +
     RECONCILE_STEP_CREATE_RPC_CALLS * bounds.rpcCreateTimeoutMs +
     (RECONCILE_STEP_READ_RPC_CALLS + PROFILE_LIST_MAX_PAGES) * bounds.rpcTimeoutMs +
+    podReapRetryCreateRpcCalls(bounds.deleteTimeoutMs) * bounds.rpcCreateTimeoutMs +
+    bounds.bindTimeoutMs +
+    BIND_POLL_MS +
+    KUBERNETES_TIMEOUT_MS +
     RECONCILE_STEP_SHARED_ENV_READ_MS +
     RECONCILE_STEP_DB_STATEMENTS * (bounds.dbStatementTimeoutMs + bounds.dbQueryTimeoutMs) +
     RECONCILE_STEP_DB_CHECKOUTS * bounds.dbConnectTimeoutMs +
@@ -204,16 +238,18 @@ export function deriveReconcileLeaseTtlMs(bounds: ReconcileStepBounds): number {
 export const RECONCILE_STEP_DELETE_TIMEOUT_MAX_MS = 80_000;
 
 /** The compiled fallback (production passes the deployment's derived TTL):
- *  the delete maximum above, the compiled RPC defaults (15 s/30 s) and the
- *  compiled database defaults (10 s statement / 30 s query / 10 s connect,
- *  db/connection.ts). A loop built without the deployment values is therefore
- *  safe for the compiled configuration; any raised knob is safe only through
- *  the production wiring (index.ts), which is where the loader value enters
- *  the sum. 2 950 000 ms → a 3 000 000 ms (50 min) TTL. */
+ *  the delete maximum above, the compiled RPC defaults (15 s/30 s), the
+ *  agent-volume bind default (60 s, `volumes.ts`) and the compiled database
+ *  defaults (10 s statement / 30 s query / 10 s connect, db/connection.ts). A
+ *  loop built without the deployment values is therefore safe for the
+ *  compiled configuration; any raised knob is safe only through the
+ *  production wiring (index.ts), which is where the loader value enters the
+ *  sum. 3 561 000 ms → a 3 600 000 ms (60 min) TTL. */
 export const RECONCILE_STEP_BOUNDS_FALLBACK: ReconcileStepBounds = {
   deleteTimeoutMs: RECONCILE_STEP_DELETE_TIMEOUT_MAX_MS,
   rpcTimeoutMs: 15_000,
   rpcCreateTimeoutMs: 30_000,
+  bindTimeoutMs: 60_000,
   dbStatementTimeoutMs: 10_000,
   dbQueryTimeoutMs: 30_000,
   dbConnectTimeoutMs: 10_000,
@@ -238,6 +274,14 @@ export interface ClaimedRuntime {
   /** The intent marker at claim time (migration 028): bumped by every intent
    *  write, never by the claim, a renewal or the composition write. */
   intentVersion: number;
+  /** #462 — a stop-intent token was present when this claim took the row
+   *  (a crashed holder's dispatch, or one that outlived a heartbeat error).
+   *  The claim KEEPS it: the accept's projection must stay `stopping` until
+   *  this claim's finish clears it, so a prompt committed during the
+   *  observation cannot be flushed into the old host. A converged+connected
+   *  supervision pass clears it and drains; every branch that leaves the
+   *  token in place preserves the hint for the next claim. */
+  stopIntentPending: boolean;
 }
 
 interface ClaimRow {
@@ -251,6 +295,7 @@ interface ClaimRow {
   intent_version: string;
   desired_state: string;
   generation: number;
+  prior_stop_intent: string | null;
 }
 
 /** Claims up to `limit` due rows: `next_attempt_at` due, no live lease.
@@ -263,7 +308,7 @@ export async function claimDueAgents(
   const ttlMs = opts.leaseTtlMs ?? RECONCILE_LEASE_TTL_MS;
   const result = await db.query<ClaimRow>(
     `WITH candidate AS (
-       SELECT ar.agent_id
+       SELECT ar.agent_id, ar.stop_intent AS prior_stop_intent
          FROM agent_runtime ar
         WHERE ar.next_attempt_at IS NOT NULL
           AND ar.next_attempt_at <= now()
@@ -276,13 +321,18 @@ export async function claimDueAgents(
         SET lease_holder = $2,
             lease_expires_at = now() + ($3::int * interval '1 second'),
             next_attempt_at = now() + ($3::int * interval '1 second'),
+            -- #462 — the token is NOT cleared here: a stale one means a stop
+            -- may have been dispatched, and the accept must keep queueing
+            -- until this claim's finish (which clears it) or the next claim
+            -- re-decides. Dropping it at the claim would reopen the old host
+            -- to a flush during the observation window.
             updated_at = now()
        FROM candidate c
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
                ar.last_error, ar.chat_composed, ar.channel_state, ar.intent_version,
-               a.desired_state, a.generation`,
+               a.desired_state, a.generation, c.prior_stop_intent`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -298,6 +348,7 @@ export async function claimDueAgents(
     // pg returns bigint as a string (precision guard); the marker is a small
     // counter, so Number() is exact.
     intentVersion: Number(row.intent_version),
+    stopIntentPending: row.prior_stop_intent !== null,
   }));
 }
 
@@ -437,6 +488,12 @@ export async function finishClaim(
      *  that composed it (#373). `null` clears it; a string writes it. The
      *  durable composition (`chat_composed`) is never part of an outcome. */
     channelState: string | null | undefined;
+    /** #462 — keep a stop-intent token this claim did not resolve (a stale
+     *  holder's, or one whose observation failed): the accept keeps queueing
+     *  and the next claim sees the hint again. Default false = clear it, the
+     *  normal end of this claim's own stop or of a decision that supersedes
+     *  it. */
+    keepStopIntent?: boolean;
   },
 ): Promise<boolean> {
   const client = await db.connect();
@@ -486,6 +543,10 @@ export async function finishClaim(
                 last_error = $6,
                 next_attempt_at = $7,
                 channel_state = CASE WHEN $9::boolean THEN $8::text ELSE channel_state END,
+                -- #462 — the claim's own stop marker ends with it, unless the
+                -- finish could not resolve the row (an observation failure
+                -- keeps the hint for the next claim).
+                stop_intent = CASE WHEN $10::boolean THEN stop_intent ELSE NULL END,
                 updated_at = now()
           WHERE agent_id = $1 AND lease_holder = $2`,
         [
@@ -505,6 +566,7 @@ export async function finishClaim(
           intentUnchanged ? outcome.nextAttemptAt : row.next_attempt_at,
           outcome.channelState ?? null,
           writeChannelState,
+          outcome.keepStopIntent === true,
         ],
       );
       await client.query('COMMIT');

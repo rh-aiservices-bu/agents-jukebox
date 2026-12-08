@@ -108,6 +108,12 @@ function createFakeRegistry(order: string[]): {
         sent.push({ agentId, frame });
         return true;
       },
+      sendAsync(agentId, frame) {
+        if (!live.has(agentId)) return Promise.resolve(false);
+        order.push(`send:${frame.type}`);
+        sent.push({ agentId, frame });
+        return Promise.resolve(true);
+      },
       markReady() {
         return false;
       },
@@ -117,6 +123,7 @@ function createFakeRegistry(order: string[]): {
       requestDrain() {
         return false;
       },
+      markStopHeld() {},
     },
   };
 }
@@ -170,6 +177,10 @@ async function createPermissionFixture(opts?: {
       frameRate: 100,
       permissionTimeoutS: timeoutS,
       sessionResumeSupported: async () => false,
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
       bus,

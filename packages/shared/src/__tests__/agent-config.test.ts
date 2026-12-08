@@ -94,6 +94,7 @@ describe('reserved env names (#85)', () => {
     'HOME',
     'PATH',
     'USER',
+    'HERMES_HOME',
     'TMUX',
     'TMUX_PANE',
     'TMUX_TMPDIR',
@@ -103,6 +104,11 @@ describe('reserved env names (#85)', () => {
     'AIAND_BASE_URL',
   ])('reserves %s', (name) => {
     expect(isReservedAgentEnvName(name)).toBe(true);
+  });
+
+  it('#378 reserves HERMES_HOME so Hermes state cannot leave the agent volume', () => {
+    expect(AGENT_ENV_RESERVED_NAMES).toContain('HERMES_HOME');
+    expect(isReservedAgentEnvName('HERMES_HOME')).toBe(true);
   });
 
   it('reserves by prefix (TMUX_*, JUKEBOX_*)', () => {

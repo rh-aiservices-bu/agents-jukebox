@@ -1,0 +1,116 @@
+# images/hmbox/Containerfile — Hermes harness image (#378, M27).
+#
+# Built FROM the Jukebox harness base (#397) and adds only the Hermes Agent
+# wheel (ACP extra), its Python 3.12 venv, the first-start wrapper, its
+# state dir and the session host. What the image must provide is
+# docs/architecture/harness-image-contract.md, checked by
+# images/contract-check.sh (stage `harness`).
+#
+# Build context is the repository root; all three build args are required:
+#   docker build -f images/hmbox/Containerfile \
+#     --build-arg BASE_IMAGE=<base tag@sha256:digest> \
+#     --build-arg HARNESS_VERSION=$(cat images/hmbox/version) \
+#     --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin) .
+#
+# Integrity: PyPI serves the wheel and its simple-index hashes; pip verifies
+# each downloaded wheel against that hash and `--only-binary=:all:` refuses
+# every sdist, so no compiler runs at build or runtime. The top-level
+# version is pinned; transitive Python dependencies resolve at build time,
+# so the image digest — not the version string — is the reproducibility pin
+# (the npm images' SRI + digest posture). No registry credential is used.
+ARG BASE_IMAGE
+ARG SESSION_HOST_IMAGE
+FROM ${SESSION_HOST_IMAGE} AS session-host
+FROM ${BASE_IMAGE}
+ARG HARNESS_VERSION
+ARG SESSION_HOST_IMAGE
+RUN test -n "$HARNESS_VERSION" && test -n "$SESSION_HOST_IMAGE"
+
+LABEL org.opencontainers.image.title="agents-jukebox hmbox" \
+      org.opencontainers.image.version="${HARNESS_VERSION}" \
+      org.opencontainers.image.source="https://github.com/rh-aiservices-bu/agents-jukebox"
+
+# Hermes requires Python >=3.11,<3.14. Stream 10's python3 is 3.12; the
+# --copies venv makes /proc/<pid>/exe the image-owned interpreter path the
+# provider profile names (a symlink venv would resolve to /usr/bin/python3.12).
+RUN set -e; \
+    test "$(/usr/bin/python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "3.12"; \
+    /usr/bin/python3 -m venv --copies /usr/local/lib/hermes/venv; \
+    test -f /usr/local/lib/hermes/venv/bin/python3.12; \
+    test ! -L /usr/local/lib/hermes/venv/bin/python3.12; \
+    /usr/local/lib/hermes/venv/bin/pip install --no-cache-dir --only-binary=:all: \
+      "hermes-agent[acp]==${HARNESS_VERSION}"; \
+    ln -sfn /usr/local/lib/hermes/venv/bin/hermes /usr/local/bin/hermes; \
+    ln -sfn /usr/local/lib/hermes/venv/bin/hermes-acp /usr/local/bin/hermes-acp; \
+    chmod -R a+rX /usr/local/lib/hermes; \
+    mkdir -p /tmp/build-home/.hermes; \
+    out=$(HOME=/tmp/build-home HERMES_HOME=/tmp/build-home/.hermes \
+      timeout 120 /usr/local/bin/hermes --version 2>&1); \
+    printf '%s\n' "$out"; \
+    case "$out" in *"$HARNESS_VERSION"*) ;; \
+      *) echo "hermes version mismatch" >&2; exit 1 ;; esac; \
+    HOME=/tmp/build-home HERMES_HOME=/tmp/build-home/.hermes \
+      /usr/local/bin/hermes acp --check; \
+    rm -rf /tmp/build-home
+
+# The first-start template and the two fixed scripts. The template holds
+# ${OPENAI_*} references only; no credential value is ever baked or written.
+COPY images/hmbox/config.template.yaml /usr/local/lib/hermes/config.template.yaml
+COPY images/hmbox/hmbox-init /usr/local/bin/hmbox-init
+COPY images/hmbox/hmbox-session /usr/local/bin/hmbox-session
+RUN set -e; \
+    chmod 0644 /usr/local/lib/hermes/config.template.yaml; \
+    chmod 0755 /usr/local/bin/hmbox-init /usr/local/bin/hmbox-session; \
+    test -x /usr/local/bin/hmbox-session
+
+# Contract entry 3: the HARNESS_STATE_DIRS row. The leaf is under the agent
+# volume mount at runtime; this image copy exists so the contract check
+# (which runs without the volume) is exact. hmbox-init recreates it inside
+# the volume before the harness starts, and Hermes secures it 0700.
+RUN set -e; \
+    mkdir -p /sandbox/home/.hermes; \
+    chmod 0777 /sandbox/home/.hermes; \
+    printf '%s\n' /sandbox/home/.hermes > /etc/codebox/sandbox-state-dirs; \
+    chmod 0644 /etc/codebox/sandbox-state-dirs
+
+# Session host (contract entry 15; ocbox and hmbox are the carriers). Same
+# digest-pinned #352 OCI image and checksum as ocbox; libatomic is required
+# by the Node SEA and absent from the Stream 10 base.
+# #381 — `git` backs the memory repository (turn commits, revert, tag, push).
+RUN dnf -y --setopt=install_weak_deps=False install libatomic git \
+    && dnf clean all && rm -rf /var/cache/dnf
+RUN git --version >/dev/null
+COPY --from=session-host /jukebox-session-host /usr/local/bin/jukebox-session-host
+COPY --from=session-host /jukebox-session-host.sha256 /etc/codebox/session-host.sha256
+RUN set -e; \
+    cd /usr/local/bin; \
+    sha256sum -c /etc/codebox/session-host.sha256; \
+    chmod 0755 /usr/local/bin/jukebox-session-host; \
+    chmod 0644 /etc/codebox/session-host.sha256; \
+    if ldd /usr/local/bin/jukebox-session-host | grep -q 'not found'; then \
+      ldd /usr/local/bin/jukebox-session-host >&2; \
+      echo "session host has unresolved shared libraries" >&2; \
+      exit 1; \
+    fi
+
+# Data-analysis venv (#382, M27 27.5): the data-analysis example offering
+# runs pandas/matplotlib/openpyxl through /usr/local/bin/data-python. Exact
+# versions, wheels only; the image digest is the reproducibility pin and
+# images/hmbox/software.lock.yaml is the inventory. Not a harness CLI — do
+# not add it to HARNESS_BINARIES or the MaaS profiles.
+RUN set -e; \
+    /usr/bin/python3 -m venv --copies /usr/local/lib/data-analysis/venv; \
+    /usr/local/lib/data-analysis/venv/bin/pip install --no-cache-dir --only-binary=:all: \
+      "pandas==3.1.2" "numpy==2.5.5" "matplotlib==3.11.2" "openpyxl==3.1.5"; \
+    /usr/local/lib/data-analysis/venv/bin/python3 -c \
+      'import pandas, numpy, matplotlib, openpyxl, sys; print(sys.version.split()[0], pandas.__version__, numpy.__version__, matplotlib.__version__, openpyxl.__version__)'; \
+    ln -sfn /usr/local/lib/data-analysis/venv/bin/python3 /usr/local/bin/data-python; \
+    test -x /usr/local/bin/data-python; \
+    chmod -R a+rX /usr/local/lib/data-analysis
+
+# The harness key the contract check and the session host expect.
+ENV HERMES_HOME=/sandbox/home/.hermes \
+    JUKEBOX_HARNESS=hmbox
+
+# No USER, WORKDIR or CMD: OpenShell runs the container as an arbitrary
+# non-root uid and the console starts the CLI in the mounted /sandbox/home.

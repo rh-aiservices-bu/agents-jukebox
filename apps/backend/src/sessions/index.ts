@@ -2,6 +2,8 @@
 // channel stores and the session API store slice once (the
 // `bindAgentStore` pattern) and exposes the channel registration, the
 // in-process bus, the service and the API/stream routes.
+import { AGENT_ID_PATTERN } from '@agents-jukebox/shared';
+
 import type { TransactionalDb } from '../db/connection.js';
 import {
   type ChannelKeyRow,
@@ -45,6 +47,7 @@ import {
 } from '../db/stores/skill-install-store.js';
 import type {
   FirstTaskStore,
+  SessionChannelDeps,
   SessionEventStore,
   SessionOutboxStore,
   SessionStore,
@@ -124,6 +127,58 @@ export function bindSessionApiStores(db: TransactionalDb): SessionApiStores {
   };
 }
 
+/** #462 — the ordered outbox walk's stop gate, bound once. It takes the agents
+ *  row `FOR NO KEY UPDATE` (the accept's lock) and re-checks the durable stop
+ *  token inside the same transaction; `markStopIntent` takes `FOR UPDATE` on
+ *  that row, so a marker can never be written between the token read and a
+ *  send. The callback only writes frames (the outbox page is read BEFORE the
+ *  lock), so the guard is the sole pool checkout while its transaction is
+ *  open — a small pool cannot deadlock on its own walk. Sends are synchronous
+ *  buffered writes, not awaited I/O.
+ */
+export function bindSessionDrainGuard(db: TransactionalDb): SessionChannelDeps['drainGuard'] {
+  return async (agentId, run) => {
+    if (!AGENT_ID_PATTERN.test(agentId)) {
+      return 'absent';
+    }
+    const client = await db.connect();
+    let destroy = false;
+    try {
+      await client.query('BEGIN');
+      try {
+        const locked = await client.query('SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE', [
+          agentId,
+        ]);
+        if ((locked.rowCount ?? 0) === 0) {
+          await client.query('ROLLBACK');
+          return 'absent';
+        }
+        const pending = await client.query<{ pending: boolean }>(
+          `SELECT (stop_intent IS NOT NULL OR observed_state = 'stopping') AS pending
+             FROM agent_runtime WHERE agent_id = $1`,
+          [agentId],
+        );
+        if (pending.rows[0]?.pending === true) {
+          await client.query('ROLLBACK');
+          return 'stopped';
+        }
+        await run();
+        await client.query('COMMIT');
+        return 'ran';
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          destroy = true;
+        }
+        throw err;
+      }
+    } finally {
+      client.release(destroy ? true : undefined);
+    }
+  };
+}
+
 /** #356 — the permission store slice, bound once (the `bindSessionStores`
  *  pattern) and shared by the decision route and the timeout sweeper. */
 export function bindSessionPermissionStore(db: TransactionalDb): SessionPermissionStore {
@@ -172,6 +227,42 @@ export {
   type EnsureChannelCredentialDeps,
   ensureChannelCredential,
 } from './channel-credential.js';
+export {
+  contentDisposition,
+  createFileTransfers,
+  type DownloadHandle,
+  FILE_LENGTH_REQUIRED,
+  FILE_LIMITS_DEFAULT,
+  FILE_NOT_FOUND,
+  FILE_TOO_LARGE,
+  FILE_TRANSFER_BUSY,
+  FILE_TRANSFER_FAILED,
+  FILE_TRANSFER_TIMEOUT,
+  FILE_TRANSFER_WAIT_MS,
+  FILES_UNSUPPORTED,
+  type FileFailureCode,
+  type FileHostResult,
+  type FileLimits,
+  type FileTransfers,
+  fileFailureResponse,
+  INVALID_DIR,
+  INVALID_FILE_PATH,
+  parseDownloadPath,
+  parseUploadPath,
+  SESSION_FILES_MAX_BYTES_DEFAULT,
+  SESSION_FILES_MAX_PER_REQUEST_DEFAULT,
+  SESSION_FILES_RATE_PER_MINUTE_DEFAULT,
+  type StartResult,
+  TOO_MANY_FILES,
+  type UploadHandle,
+  uploadedFileNote,
+} from './files.js';
+export {
+  createMemoryBroker,
+  type MemoryBroker,
+  type MemoryBrokerCode,
+  type MemoryResult,
+} from './memory.js';
 export {
   createPermissionDecision,
   createPermissionSweeper,

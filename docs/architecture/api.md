@@ -7,6 +7,14 @@ Every route below requires the browser session cookie described in
 routes listed there and the delegated-bearer routes below. A denied request
 answers 401 `unauthenticated` before any handler runs.
 
+**Public configuration (#380).** `GET /api/auth/info` is one of the public
+routes and answers `{ mode: 'oauth', oauthLoginUrl: '/api/auth/login',
+recordStoreUrl? }`. `recordStoreUrl` is the operator's non-secret Record
+Store address (chart `console.recordStoreUrl`, env `RECORD_STORE_URL`);
+it is absent (no key) when unset, and the SPA links `New agent` to it only
+after re-checking it is an absolute `http(s)` URL. It carries no per-user
+state or credential.
+
 **Delegated bearer (#364, M25).** When the console is configured with both
 `AUTH_DELEGATED_AUDIENCE` and `AUTH_DELEGATED_CLIENTS` (chart
 `console.auth.delegatedAudience` / `.delegatedClients`), a trusted client
@@ -125,8 +133,12 @@ role are unreachable.
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
 `PUT /api/agents/:id/config`, `POST /api/agents/:id/credentials`,
-`DELETE /api/agents/:id/credentials/:credId` and
-`DELETE /api/agents/:id/sessions/:sid` (#362). The session DELETE is
+`DELETE /api/agents/:id/credentials/:credId`,
+`DELETE /api/agents/:id/sessions/:sid` (#362) and
+`GET /api/agents/:id/user-lookup` (#135). The username lookup is a read,
+but it is scoped like a management action: it exists only for the sharing
+form, a shared principal gets `403 agent_owner_required` and a stranger
+the usual `404 agent_not_found`; a non-owner administrator is allowed. The session DELETE is
 owner-only: a shared principal gets `403 agent_owner_required` and a
 non-owner administrator `403 admin_metadata_only` (D1); an administrator
 who owns the agent is the owner. Shared principals may
@@ -172,6 +184,24 @@ Who: any session. Returns the agents the caller may see as the
 `error` (e.g. `session_channel_unavailable`, the session-host supervision
 bound). A fixed lowercase code only — a stored value that is not one is
 dropped (`null`), so no content ever rides the wire.
+`ownerName?` (#135) is the owner's `users.username` — the Keycloak
+`preferred_username` snapshot at their last login — resolved in ONE batch
+for the listed agents' owner subs (subs the caller already reads). It is
+absent when the owner has no `users` row (never signed in) or the names
+read failed, and the UI falls back to `ownerSub`. Never an email, and no
+name is resolved for a sub that is not in the response.
+
+Issue #380 adds three list-only fields the home view reads, all computed
+from the same row and never from the UI: `primaryInterface`
+(`chat|terminal|web`) is
+the agent's recorded offering primary interface, else the harness catalog
+declaration; absent when it cannot be computed (the SPA then falls back to
+the agent page). `appPath` is set only when the primary is `web` and the
+harness declares an exposure (the `/apps/<id>/` proxy path the card opens in
+a new tab); otherwise absent. The recorded offering labels ride the existing
+release object as `offering.name`/`offering.role` (migration `037`): absent
+for a pre-037 agent, with the SPA falling back to the harness key and the
+agent description — never an error and never a backfill.
 An admin sees every agent (`listAllAgents`), role `owner` on their own
 agents and `admin` on the rest; anyone else sees their own and
 shared-with agents (`listVisibleAgents`), role `owner` or `shared`.
@@ -264,9 +294,15 @@ already owns `max_agents_per_user` agents — #94: the DB `quotas` singleton,
 seeded from the deploy-time `AGENT_MAX_PER_USER`, which stays the
 seed/fallback; `0 = no cap`; admins are exempt); 409 `agent_name_taken`; 401
 `unauthenticated` ("session user is unknown; sign in again" — a stale
-session after a DB rebuild); 502 `volume_provision_failed` (the agent
-volume could not be created or did not reach `Bound`; the agent row is
-rolled back — #79); 507 `storage_quota_exceeded` (the namespace
+session after a DB rebuild); 502 `volume_provision_failed` (an
+Immediate-binding class: the agent volume could not be created or did not
+reach `Bound` before the create answered; the agent row is rolled back
+(`#79`). With `WaitForFirstConsumer` the claim is created unbound, the
+create answers, and the first start waits for `Bound`, failing the step
+with the same code on the row and leaving the sandbox for a Recreate
+(the pinned gateway deletes by name only; non-destructive recovery,
+`#401`); 507
+`storage_quota_exceeded` (the namespace
 storage `ResourceQuota` is full; the agent row is rolled back — #139);
 500.
 
@@ -277,7 +313,9 @@ allow-list; the owner is the token's `sub`). Creates an agent from a
 Record Store v0.2 offering — the document is the base form. A client's
 integration guide — both request forms, the idempotency key, the setup
 status, the delegated token exchange and the reference client — is
-[`provisioning-guide.md`](provisioning-guide.md).
+[`provisioning-guide.md`](provisioning-guide.md). A complete worked file from
+this repository is
+[`examples/offerings/data-analysis/agent.yaml`](../../examples/offerings/data-analysis/agent.yaml).
 
 ```json
 {
@@ -296,7 +334,8 @@ status, the delegated token exchange and the reference client — is
 blueprint's alias, never both) maps the offering's input
 properties to values and is validated against the declared schema with
 defaults applied.
-`firstTask` is stored once in `first_tasks` (migration `031`) and delivered
+`firstTask` is stored once in `first_tasks` (migration `033-first-tasks.sql`,
+with `034`/`035` adding content deletion and the originating session) and delivered
 after the agent's skills are confirmed AND its full setup status reports no
 missing entry (#369 r2): one transaction creates the session (title = the
 agent name), appends the owner's user `message` event, enqueues the
@@ -375,8 +414,11 @@ from an approved registry with a digest pin, interface supported, the
 baseline checked against the platform policy, every required organization
 binding resolvable); create the agent row with the recorded release
 (identity, source — `{source: 'unverified', sha256}` for a supplied
-document — image pin, runtime, policy baseline, skill revisions and the
-connection declarations); provision its PVC; attach the offering's shared
+document — image pin, runtime, policy baseline, skill revisions, the
+connection declarations and the offering's display name/role —
+`offering_name`/`offering_role`, migration `037-agent-offering-labels.sql`,
+issue #380; a pre-037 row carries neither and is never backfilled); provision
+its PVC; attach the offering's shared
 providers through the #342 attachment guard (the same guard as the
 shared-providers PUT, inside the taken-env-vars check); write the
 offering's `allowedHosts` under the admin ceiling (a ceiling-refused host is
@@ -458,7 +500,11 @@ and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
 `hosts`, `value` — the value never echoes); an unattached or unregistered
 organization binding shows its provider/binding copy with no form. Other
 missing kinds (a provider attach failure, a host write, a network opening, a
-typed start error) stay a separate issue list. When `ready`, "Start and
+typed start error) stay a separate issue list; a `network-opening` entry
+carries an *Open network requests* action to the agent's Configuration tab
+(the gateway's denial request appears there after the agent's first attempt —
+the console cannot create one, #456, and a policy-blocked host needs an
+administrator). When `ready`, "Start and
 open chat" posts the start route (a 409 shows the route's own cap copy) and
 navigates to the agent page, whose Chat tab is the default for a declared
 harness; "Finish later" leaves the agent stopped and returns to the agent
@@ -469,21 +515,55 @@ page. An unauthenticated visit goes through login and returns to the page.
 Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })`.
 
 Success: 200 `AgentDetail`. The detail may also carry `presence`
-(M12 #201, the same three-state contract as the list above) and `errorCode`
+(M12 #201, the same three-state contract as the list above), `errorCode`
 (#373, the durable fixed code word behind a projected `error`, as on the
-list). The
+list) and `appPath` (#113/#380 — the `/apps/<id>/` proxy path when the
+agent's harness declares an exposure, `null` otherwise; the list sets it
+only for a `web` primary). The
 `shares` list is returned in full
 (every principal's `sub` or full group path and `grantedBy`) to every
 role that can read it, owner and admin and shared alike — a shared
 principal sees who else the agent is shared with, not just their own
-grant. Accepted for now (collaborators already share the volume,
-credentials and live session; subs and group paths are opaque or
-already Keycloak-visible); a future consumer that resolves subs to
-display names should only resolve subs already present in a share
-list the caller can read, so this does not turn into a lookup of
-arbitrary users by UUID.
+grant. #135 adds display names under the same rule: `ownerName?` and
+`shares[].principalName?` are resolved from `users.username` in ONE batch
+for the subs already present in this response (the owner and the USER
+share principals) — never a per-UUID endpoint, never a sub outside the
+response, never `grantedBy`, never an email. A group share keeps its full
+Keycloak path as the only display form (`principalName` is never set for
+a group); a user with no `users` row has no `principalName` and the UI
+falls back to the sub. A failed names read omits every name and keeps the
+200. The same decoration rides the `PUT /api/agents/:id/shares` 200
+response (the sharing tab replaces its state from it).
 
 Errors: 401; 404 `agent_not_found`; 500.
+
+### `GET /api/agents/:id/user-lookup` (#135)
+
+Who: owner or admin (`loadAgentForUser(req, id, { requireOwner: true })`).
+Shared principals get `403 agent_owner_required`, strangers the same
+`404 agent_not_found` as a missing agent, unauthenticated requests 401 —
+all decided BEFORE the query is read.
+
+Query: `?username=<value>` — one string, trimmed, bounded to 1–255
+characters after the trim, no control characters. Missing, repeated or
+non-string is `400 invalid_username`. The match is EXACT and
+case-sensitive against `users.username` (the Keycloak
+`preferred_username` snapshot; `WHERE username = $1 LIMIT 2`). There is
+deliberately **no listing, no prefix or substring search, no wildcard, no
+email or groups in the body, and no per-UUID name endpoint** — this is a
+principal resolution for the sharing form, not a user directory.
+
+Success: 200 `{ sub, username }` — the stored (canonical) username is
+echoed so the UI can show what matched. Every answer carries
+`cache-control: no-store`.
+
+Errors: `400 invalid_username`; `404 user_not_found` for BOTH zero rows
+and more than one row (byte-identical body: the never-signed-in case is
+the 0-row case, and the two causes stay indistinguishable; the SPA's copy
+names both); `503 user_lookup_unavailable` when the users directory is
+not wired; `429 rate_limited` (10 requests / 60 s per caller sub, admins
+included); the agent matrix above; `500`. A read: it writes no audit line
+(the audit contract covers committed unsafe mutations only).
 
 ### `GET /api/agents/:id/effective-policy` (#86)
 
@@ -966,6 +1046,181 @@ is disconnected so it can resume from `Last-Event-ID`. The console restart
 mid-turn was not exercised in the M23 gate; the reconnect and resume path is
 unit-tested.
 
+### Files API (#379)
+
+The Files surface for the chat: three chat-transfer routes under
+`/api/agents/:id/files` (the archive export/import pair lives in
+[§ Save points, memory remote and archives](#save-points-memory-remote-and-archives-381)).
+Bulk content never rides an HTTP request body end to end — it travels over the
+agent's session channel (`sessions/files.ts`, S18's dial-out verdict), and the
+console only streams between `req.raw`/`reply.raw` and the channel. Uploads
+land in the agent home's `uploads/`; the agent's products are read from
+`outputs/`.
+
+| Method and path | Query | Body | Success |
+|---|---|---|---|
+| `GET /api/agents/:id/files/list` | `dir=uploads\|outputs` | — | `200 { dir, entries: [{ name, bytes, modifiedAt }], truncated, limits: { maxFileBytes, maxPerRequest } }` |
+| `GET /api/agents/:id/files` | `path=<home-relative>` | — | `200` octet-stream with `Content-Disposition: attachment` and `Content-Length` |
+| `POST /api/agents/:id/files` | `path=<uploads-relative>`, `sessionId`, `count` | raw `application/octet-stream`, `Content-Length` required | `201 { path, bytes, sha256, notified }` |
+
+**Access matrix.** Identical to the session content routes: the owner, a
+shared user and a shared group member are served; a non-owner administrator
+gets `403 admin_metadata_only`; a stranger gets the gate's `404
+agent_not_found`; an unauthenticated call is `401 unauthenticated`. The upload
+additionally needs an active session of that agent (`404 session_not_found`
+for a malformed/foreign/unknown id, `409 session_ended` for an ended or
+content-expired row) and a live channel that advertised the `files` feature
+(`409 agent_not_running` with no channel, `409 files_unsupported` for a
+pre-#379 host).
+
+**Validation and limits.** `path` must be a safe relative path: non-empty,
+≤ 1024 UTF-8 bytes, ≤ 16 segments, no `..`/empty segment, no backslash or
+control character, no segment starting with `.jukebox`. An upload path is
+`uploads/`-relative and validated as the whole composed path, so it can never
+name `outputs/`; a download path is home-relative. `count` is the number of
+files in the user's upload action (default 1): above `SESSION_FILES_MAX_PER_REQUEST`
+(default 20) → `413 too_many_files` before the body is read (the panel refuses
+the same selection first). Missing/non-integer `Content-Length` → `411
+file_length_required`; over `SESSION_FILES_MAX_BYTES` (default 100 MiB) → `413
+file_too_large` before consuming the body, and a body that crosses the cap
+mid-flight is aborted with the same answer. The POST carries the per-route
+rate limit (`SESSION_FILES_RATE_PER_MINUTE`, default 60 per 60 s) → `429
+rate_limited`; the download is an unlimited GET like every other read. The
+deployment's effective values are read back from `GET /files/list`, so the
+panel never hardcodes them.
+
+**Listing bounds.** One `file_list_result` frame must fit under the channel's
+256 KiB frame cap (the console closes a channel that exceeds it, taking the
+chat with it), so the host cuts the name-sorted listing by a serialized-byte
+budget (`SESSION_FILE_LIST_MAX_BYTES`, 128 KiB) before `SESSION_FILE_LIST_MAX_ENTRIES`
+(1000). A cut listing answers `truncated: true`; the route preserves the flag
+and the panel says how many files it is showing. The cut is deterministic: the
+same directory yields the same sorted prefix.
+
+**Transfer protocol.** An upload sends `file_put_begin { transferId, sessionId,
+path, bytes, limits: { maxBytes } }`, then sequential `file_chunk` frames
+(each at most 128 KiB of raw bytes, base64), then `file_put_end { sha256 }`.
+The session host stages into `.jukebox-upload-<id>.part` in the target
+directory, verifies the SHA-256 the console computed over the streamed bytes,
+`fsync`s, and renames over the target (atomic, same directory, never follows a
+link). A short write is retried until every byte landed, never counted as
+success. A digest mismatch or an aborted/interrupted transfer discards the
+temporary file; no partial file ever becomes visible. A download is the mirror
+image: `file_get` → `file_result` (size) → `file_chunk` frames → `file_end`;
+the console acks each dequeued chunk so the host keeps at most four unacked
+chunks (backpressure), and a stalled transfer is aborted after 120 s. One
+transfer at a time per agent: a competing start answers `409
+file_transfer_busy`. The panel uploads its selection sequentially.
+
+**Confinement and content.** The session host is where the file system is: it
+resolves the agent home once, requires every managed directory to be a real
+directory (never a symlink) whose real path stays under the home, follows a
+download path's symlinks and refuses anything resolving outside the home, and
+refuses a symlinked upload target. Containment is anchored to DESCRIPTORS, not
+pathname snapshots: the harness can swap a path between the check and the use,
+so the opened descriptor's target (`/proc/self/fd/<fd>`) must be inside the
+home, and an upload's temp, rename and cleanup resolve through the verified
+parent directory descriptor. The console applies the same normaliser
+before sending. Uploaded content is untrusted: the console never parses,
+executes, previews or logs it, and never injects it into the conversation —
+the agent receives a fixed notification message naming the path. Every
+download is `Content-Type: application/octet-stream` with `Content-Disposition:
+attachment` (an ASCII fallback plus RFC 5987 `filename*`),
+`Cache-Control: no-store` and `X-Content-Type-Options: nosniff` (the raw
+hijacked reply never passes through the global `onSend` headers), so an
+agent-authored HTML file is never rendered on
+the console origin (ADR-012's accepted limitation is not widened).
+
+**Audit.** Exactly one `file.upload` line per committed upload: `agentId`,
+`sessionId`, `bytes` and the declared `count` — never the path, the file name,
+the digest or the content (invariant 9). No audit line on any refusal and none
+on the two GETs.
+
+### Save points, memory remote and archives (#381)
+
+The hmbox agent's memory directory (`$HERMES_HOME`, `/sandbox/home/.hermes`)
+is one git repository inside the agent volume. The console lists its commits
+("save points"), reverts to one without rewriting history, tags one, exports
+or imports it as a tar and optionally pushes it to a plain git remote. All
+work happens in the session host; the backend only carries frames
+(`sessions/memory.ts`) and one row of remote metadata. No storage snapshot,
+`VolumeSnapshotClass` or ReadWriteMany volume is involved.
+
+| Method and path | Query / body | Access | Success |
+|---|---|---|---|
+| `GET /api/agents/:id/save-points` | — | owner, shared, admin (metadata) | `200 { savePoints: [{ id, time, sessionId, turn, filesChanged, tags }], memory: { ready, lastErrorCode } }` |
+| `POST /api/agents/:id/save-points/:commit/revert` | — | owner only | `200 { commit, savePoint? }` (the new revert commit) |
+| `POST /api/agents/:id/save-points/:commit/tag` | `{ name }` | owner only | `200 { commit, tag }` |
+| `GET /api/agents/:id/memory-remote` | — | owner, shared | `200 MemoryRemote` |
+| `PUT /api/agents/:id/memory-remote` | `{ url, credentialName? }` | owner only | `200 MemoryRemote`; `url: null` clears |
+| `POST /api/agents/:id/memory-remote/push` | — | owner only | `200 { pushed: true }` (a failure returns its mapped code and records `lastErrorCode`) |
+| `GET /api/agents/:id/files/export` | `dir=<home-relative>` | owner, shared | `200 application/x-tar` streamed with `Content-Length`, `no-store`, `nosniff` |
+| `POST /api/agents/:id/files/import` | `dir=<home-relative>`; raw tar body (`application/x-tar` recommended, any raw body is streamed), `Content-Length` required | owner only | `201 { dir, bytes, entries, sha256 }` |
+
+**Access.** `commit` must match `^[0-9a-f]{7,40}$` (`400 invalid_commit`
+before any frame) and a tag must match `SAVE_POINT_TAG_PATTERN` plus the
+host's `git check-ref-format` (`400 invalid_tag`). A non-owner administrator
+may read the save-point list only (it is metadata) and answers `403
+admin_metadata_only` on every write, the remote and archives; a shared
+principal may list and export and answers `403 agent_owner_required` on a
+write. A stranger gets the agent gate's `404 agent_not_found`; an
+unauthenticated call is `401`. `dir` is a safe home-relative directory
+(≤ 8 segments, no `.`/`..`/absolute, no `.jukebox*`, no harness-internal
+names) → `400 invalid_dir`. With no live channel → `409 agent_not_running`;
+a host that did not advertise `memory`/`files` → `409 memory_unsupported` /
+`files_unsupported`. Remote failures map to `409` (`no_remote`,
+`credential_unavailable`, `busy`), `400`/`404` for the save-point codes, and
+`502` for an `io` failure.
+
+**Behaviour.** The host commits after a turn only when `git status` is
+non-empty: the subject is `turn <sessionId> <n>` and it never carries content.
+It stages `memories/`, `SOUL.md` and only real marker-less directories under
+`skills/` (a managed offering skill carries `.jukebox-skill.json` and is not
+versioned). Revert is `git restore` plus one new commit — history is never
+rewritten and an identical tree is a no-op. A push hands the named credential to the git child over an inherited pipe
+(fd 3) that a private credential helper reads to answer git's credential
+prompt; the value is never in the child's environment, argv, a log line or a
+file. Git presents it as HTTP basic auth with an `x-access-token` username
+(the point of the helper is that no header, environment value or config file
+may carry it). The value is relayed from the credential-create handler's in-memory relay,
+never stored, logged or audited, and a push after a backend restart answers
+`credential_unavailable` until the owner saves it again (`https`/`http` URLs
+only — an ssh URL with a credential is refused the same way). The host asks
+for that value with the credential NAME and the exact remote URL it is about
+to push; the console answers only when the configured remote's name and URL
+both match, so a remote the owner changed meanwhile never lends an older URL
+a newer credential (a mismatch returns no value and the push reports
+`credential_unavailable`).
+
+**Archives.** One directory under the home travels as a ustar stream over
+the #379 file channel (`file_export` → `file_export_begin` → chunks →
+`file_end`; import mirrors it with `file_import_begin` and
+`file_import_result`). The reader accepts regular files and directories only:
+a symlink, hardlink, device, FIFO, GNU longname or PAX header is `400
+invalid_file_path`; an absolute or `..` name is refused the same way. The total
+tar bytes are capped by `sessions.filesMaxBytes` in both directions and the
+entry count/depth by code constants (10,000 / 8). An export's `dir` is walked
+from the requested components through verified descriptors (`O_DIRECTORY |
+O_NOFOLLOW`): a symlinked or non-directory component is refused
+(`invalid_path`) instead of selecting another subtree, even one inside the
+home. Import parses into a fresh
+temp directory inside the target, re-walks it for link entries and merges it
+through the verified target descriptor; a refused entry leaves the target
+untouched and writes nothing outside it. A failure after entries were already
+replaced still rolls every operation back in reverse; if one of those
+originals cannot be restored and verified (its anchored parent is gone, or the
+backup is not the inode the apply recorded), the host never deletes that
+backup: it stays in a `.jukebox-upload-backup-<id>` directory inside the
+target and the import answers `500 import_rollback_incomplete`, so the target
+is inspected rather than trusted.
+
+**Audit.** Exactly one line per accepted write: `save_point.revert`
+(`agentId`, a 12-char commit, `outcome`), `save_point.tag` (`agentId`, commit,
+`tag`), `memory.remote.set` (`agentId`, `haveUrl`, `haveCredential`,
+`outcome`), `memory.remote.push` (`agentId`, booleans, `outcome`),
+`file.export` (`agentId`, `bytes`) and `file.import` (`agentId`, `bytes`, `entries`). The remote
+URL, a credential name+value pair and any file content never reach a line.
+
 ### `GET /api/agents/:id/approved-rules` (#193)
 
 Who: owner, admin or shared (`loadAgentForUser(req, id, { requireOwner:
@@ -1117,8 +1372,8 @@ merges at the gateway, S11 Q4; a revoke recomposes and applies, #193),
 while an `env` change is create-time only and credential changes are NOT
 live (#87 still bumps via `bumpAgentConfigVersion`). `env` keys must match
 `^[A-Z_][A-Z0-9_]*$` (≤ 128 chars), must not be reserved
-(`HOME`/`PATH`/`USER`, `TMUX*`, `JUKEBOX_*`, the derived inference
-keys), and values must be strings of at most 4096 characters without
+(`HOME`/`PATH`/`USER`/`HERMES_HOME`, `TMUX*`, `JUKEBOX_*`, the derived
+inference keys), and values must be strings of at most 4096 characters without
 control characters and must not start with `openshell:`; a schema-level
 guard rejects credential-shaped names and values. A `*.domain` host is
 rejected (`400 invalid_host` — wildcard hosts are not supported; list
@@ -1353,6 +1608,14 @@ write signals the loop and the SPA's 500 ms poll renders the transition.
 The Chat tab also uses this route to wake a stopped agent when it is
 opened (#375, the 2026-12-03 Decided bullet): one call per open, the same
 cap and audit; creating a session or loading the list does not wake.
+
+With `agentVolumes.bindingMode: WaitForFirstConsumer` the reconciler's
+create step waits for the claim to bind once the sandbox exists (ADR-010
+amendment, #401); a timeout records `last_error = volume_provision_failed`
+(the wire `errorCode`) and leaves the sandbox for a Recreate (the
+pinned gateway deletes by name only; non-destructive recovery), and the
+projection reaches `error` at the attempt bound — never an indefinite
+`starting`.
 
 Request body: none (empty JSON object).
 
@@ -1953,7 +2216,11 @@ value is that harness's new-agent volume size, #94/#190),
 `enabled`, `exposedPort`/`serviceName` (nullable, reserved for #113),
 `interfaces` (the declared interfaces: `terminal`, `chat`, `web`; default
 `['terminal']`), `sessionCommand` (the session host's argv; empty = the row
-declares no chat), `sessionResume` (the harness session can be resumed) and
+declares no chat), `sessionResume` (the harness session can be resumed),
+`memoryDir` (#381 — the home-relative directory that is the agent's
+git-backed memory repository, e.g. `.hermes`; `null` = the harness has none.
+It is catalog seed data from migration `038`, converged from the compiled
+default, and the admin write routes do not change it) and
 `createdAt`/`updatedAt` (ISO). The admin-only `profileTemplate` and
 `updatedBy` are NOT on this read (the create modal never needs them); the
 admin list below carries both.
@@ -1976,7 +2243,8 @@ Errors: 401; 403 `forbidden`; 500.
 ### `POST /api/admin/harnesses` (#90)
 
 Who: administrator. Request JSON `CreateHarnessRequest`: `key` (one of the
-fixed five — the catalog curates them and never adds a sixth), `image`
+fixed `HARNESS_NAMES` keys — the catalog curates them and never adds a key
+outside the union), `image`
 (required; the full `name:tag@sha256:<digest>` pin, invariant 5), `cpu`
 (required; whole cores or millicores, e.g. `2` / `500m`), `memory`
 (required; a `Mi`/`Gi`/`Ti` size) and the optional `displayName` (≤ 63

@@ -10,15 +10,25 @@ import { createChannelRegistry } from '../sessions/registry.js';
 interface FakeSocket {
   readyState: number;
   sent: string[];
-  send(data: string): void;
+  failNext: boolean;
+  send(data: string, callback?: (err?: Error | null) => void): void;
 }
 
 function fakeSocket(readyState = 1): FakeSocket {
   return {
     readyState,
     sent: [],
-    send(data: string) {
+    failNext: false,
+    send(data: string, callback?: (err?: Error | null) => void) {
+      if (this.failNext) {
+        this.failNext = false;
+        callback?.(new Error('write failed'));
+        return;
+      }
       this.sent.push(data);
+      // Node's `socket.write` callback passes `null` on success (ws forwards
+      // it verbatim) — #488: `undefined` masked the production failure.
+      callback?.(null);
     },
   };
 }
@@ -177,5 +187,36 @@ describe('channel registry (#373)', () => {
     expect(registry.takeQueued('agent-a', asSocket(second))).toBe(true);
     expect(registry.markReady('agent-a', asSocket(first))).toBe(false);
     expect(registry.markReady('agent-a', asSocket(second))).toBe(true);
+  });
+});
+
+describe('channel registry — sendAsync (#379)', () => {
+  it('resolves true on a flushed frame, false on a write error or a closing socket, and never waits on the replay gate', async () => {
+    const registry = createChannelRegistry();
+    const socket = fakeSocket();
+    registry.register('agent-a', asSocket(socket));
+    const frame: SessionFrame = {
+      type: 'file_get',
+      transferId: 'file-1',
+      path: 'outputs/result.txt',
+      limits: { maxBytes: 1024 },
+    };
+
+    // Replay-pending: a command is refused, a file frame is not.
+    expect(
+      registry.send('agent-a', {
+        type: 'command',
+        id: 'cmd-1',
+        command: { kind: 'cancel', sessionId: 'session-1' },
+      }),
+    ).toBe(false);
+    await expect(registry.sendAsync('agent-a', frame)).resolves.toBe(true);
+    expect(socket.sent).toHaveLength(1);
+
+    socket.failNext = true;
+    await expect(registry.sendAsync('agent-a', frame)).resolves.toBe(false);
+
+    socket.readyState = 3; // CLOSED
+    await expect(registry.sendAsync('agent-a', frame)).resolves.toBe(false);
   });
 });

@@ -37,6 +37,8 @@ interface HarnessRow {
   interfaces: string[];
   session_command: string[];
   session_resume: boolean;
+  // #381 — home-relative memory directory (migration 038); null = none.
+  memory_dir: string | null;
   updated_by: string | null;
   created_at: Date;
   updated_at: Date;
@@ -64,6 +66,8 @@ export interface CreateHarnessRowInput {
   interfaces?: HarnessInterface[];
   sessionCommand?: string[];
   sessionResume?: boolean;
+  // #381 — home-relative memory directory; absent/null = none.
+  memoryDir?: string | null;
   // #194 — the creating administrator's Keycloak sub (the routes stamp it);
   // optional because `parseCreateHarnessBody` returns this type and the
   // parser must not invent provenance.
@@ -88,6 +92,7 @@ export interface UpdateHarnessRowInput {
   interfaces?: HarnessInterface[];
   sessionCommand?: string[];
   sessionResume?: boolean;
+  memoryDir?: string | null;
   updatedBy?: string | null;
 }
 
@@ -118,6 +123,7 @@ const UPDATE_COLUMNS: Record<keyof UpdateHarnessRowInput, string> = {
   interfaces: 'interfaces',
   sessionCommand: 'session_command',
   sessionResume: 'session_resume',
+  memoryDir: 'memory_dir',
   updatedBy: 'updated_by',
 };
 
@@ -147,6 +153,7 @@ function toHarnessCatalogEntry(row: HarnessRow): HarnessCatalogEntry {
     interfaces: row.interfaces as HarnessInterface[],
     sessionCommand: row.session_command,
     sessionResume: row.session_resume,
+    memoryDir: row.memory_dir,
     updatedBy: row.updated_by,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -182,9 +189,9 @@ export async function insertHarness(
     result = await db.query<HarnessRow>(
       `INSERT INTO harnesses (key, display_name, image, tag, digest, default_command, cpu, memory,
          volume_size, enabled, profile_template, exposed_port, service_name, updated_by,
-         interfaces, session_command, session_resume)
+         interfaces, session_command, session_resume, memory_dir)
        VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12, $13, $14,
-         $15::text[], $16::text[], $17)
+         $15::text[], $16::text[], $17, $18)
        RETURNING *`,
       [
         input.key,
@@ -204,6 +211,7 @@ export async function insertHarness(
         input.interfaces ?? ['terminal'],
         input.sessionCommand ?? [],
         input.sessionResume ?? false,
+        input.memoryDir ?? null,
       ],
     );
   } catch (err) {
@@ -312,8 +320,8 @@ export async function seedHarnessCatalog(
     const pin = parseImagePin(entry.image);
     await db.query(
       `INSERT INTO harnesses (key, image, tag, digest, cpu, memory,
-         interfaces, session_command, session_resume)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8::text[], $9)
+         interfaces, session_command, session_resume, memory_dir)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8::text[], $9, $10)
        ON CONFLICT (key) DO NOTHING`,
       [
         key,
@@ -325,6 +333,7 @@ export async function seedHarnessCatalog(
         entry.interfaces,
         entry.sessionCommand,
         entry.sessionResume,
+        entry.memoryDir,
       ],
     );
   }

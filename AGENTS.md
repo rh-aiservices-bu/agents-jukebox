@@ -1,7 +1,7 @@
 # AGENTS.md — agents-jukebox
 
 OpenShift-native portal where users log in, create and share AI agents
-(ccbox harness images running as OpenShell sandboxes) and work with them
+(Jukebox harness images running as OpenShell sandboxes) and work with them
 in the browser. Lean index: knowledge lives in the docs — read what the
 task needs, don't guess.
 
@@ -44,10 +44,10 @@ task needs, don't guess.
 5. One catalog entry per harness key, always digest-pinned
    (`<registry>/<repo>:<tag>@sha256:<digest>`); never bundle harnesses
    into one image. Two keys may share an image; the registry is an
-   administrator's choice. All five shipped defaults are built in this
+   administrator's choice. All six shipped defaults are built in this
    repository (`images/<key>`, published to
-   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox also
-   carries the session host (#357). A catalog image change is
+   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox and hmbox
+   also carry the session host (#357, #378). A catalog image change is
    security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected
@@ -123,3 +123,11 @@ task needs, don't guess.
   shared test database, live-cluster lock, message bus, merge claim. The
   CPU-lock line is restated in every subagent brief. Never merge to `dev`
   without the owner.
+- **The coding orchestra:** a milestone can instead run across sandboxes —
+  a pilot and implementer seats. Read
+  [`docs/development/coding-orchestra.md`](docs/development/coding-orchestra.md);
+  the permission delta is in `.omp/RULES.md` § The coding orchestra
+  (implementers push and open their pull request without asking, the
+  pilot merges into `milestone/*` and deploys to the development
+  namespace; `dev`/`main`, the stable namespace and Helm uninstall stay
+  with the owner).

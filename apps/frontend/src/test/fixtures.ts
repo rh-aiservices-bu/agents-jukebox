@@ -138,6 +138,39 @@ export function makeAgent(over: Partial<AgentDetail> = {}): AgentDetail {
   };
 }
 
+// #380 — an agent created from an offering with the recorded display labels
+// (migration 037) and a chat primary interface.
+export function makeOfferingAgent(over: Partial<AgentDetail> = {}): AgentDetail {
+  return makeAgent({
+    name: 'Paul',
+    description: 'Coding Assistant',
+    harness: 'ocbox',
+    offering: {
+      id: 'paul',
+      version: '1.3.1',
+      source: { source: 'unverified', sha256: 'a'.repeat(64) },
+      image: `quay.io/example/ocbox:1@sha256:${'b'.repeat(64)}`,
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      skillRevisions: [],
+      runtime: {
+        cpu: '1',
+        memory: '2Gi',
+        volumeSize: '5Gi',
+        interface: { primary: 'chat', supported: ['chat', 'terminal'] },
+      },
+      policyBaseline: {
+        version: 1,
+        filesystem: { readOnly: ['/bin'], readWrite: ['/sandbox'] },
+        landlock: { compatibility: 'hard_requirement' },
+        networkPolicies: {},
+      },
+      name: 'Paul',
+      role: 'Coding Assistant',
+    },
+    ...over,
+  });
+}
+
 // #90 — one harness catalog row for the Administration/create-modal tests:
 // the enabled ccbox entry with the seeded pin and resources.
 export function makeHarnessEntry(over: Partial<HarnessCatalogEntry> = {}): HarnessCatalogEntry {
@@ -312,6 +345,7 @@ export function makeAuthValue(overrides: Partial<AuthContextValue> = {}): AuthCo
     login: vi.fn(),
     logout: vi.fn(async () => {}),
     clearNotice: vi.fn(),
+    recordStoreUrl: undefined,
     ...overrides,
   };
 }

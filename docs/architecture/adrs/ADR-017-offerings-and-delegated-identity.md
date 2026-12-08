@@ -270,8 +270,8 @@ document. Evidence: `__tests__/offering-validate.test.ts`,
 1. **One claim-first ledger with a fenced attempt.** `provision_requests`
    (`027-provision-requests.sql`) is keyed by `(owner_sub, idempotency_key)`
    and carries the canonical request hash, a per-attempt `holder` fencing
-   token, the `intended_agent_id` recorded when the agent row is created
-   and the published `agent_id`. Insert-first is the whole cross-request
+   token, the `intended_agent_id` recorded **before** the agent row is
+   inserted (two-phase intent, #457) and the published `agent_id`. Insert-first is the whole cross-request
    gate: `executeProvision` inserts the claim with a fresh attempt token,
    and a loser reads the winner's row instead of ever running the create
    path (`offerings/provision.ts`). Every later ledger mutation is a
@@ -345,9 +345,9 @@ document. Evidence: `__tests__/offering-validate.test.ts`,
 The retry/fencing edges this section names are implemented as above; the
 remaining gaps — the `shared_providers` logical `binding_ref` (#454),
 the credential→connection link (#455), an actionable ceiling-refused
-opening (#456), the crash window between the agent insert and the ledger
-intent write (#457) and the residual retry/fencing corners (#458) — are
-**tracked, not waived**. Evidence: `__tests__/provision-routes.test.ts`
+opening (#456) and the residual retry/fencing corners (#458) — are
+**tracked, not waived**; the crash window between the agent insert and
+the ledger intent write is closed (#457: the intent is written first). Evidence: `__tests__/provision-routes.test.ts`
 (replay, conflict, concurrent winner, in-progress, lease takeover,
 resume, name-taken, cap, deleted-agent, partial-failure and
 holder-loss cases), `packages/shared/src/offerings.ts`

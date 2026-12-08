@@ -175,6 +175,28 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   snapshotted before Stop, so no general rule is inferred from it.
 - The gateway's provider-refresh worker logs `watched_count=0` on this
   install (static-credential providers only); harmless.
+- **The 0.1.11 refresh surface is CLI *and* SDK (#399, 2026-12-07).** The
+  x86_64 musl CLI tarball from the `v0.1.11` release
+  (`sha256:2e967c253b3dcd1a2e8a46d1fba87204e47959c3afa4bea5bd53d48e57481c00`)
+  reports strategies `oauth2-refresh-token`, `oauth2-client-credentials`,
+  `google-service-account-jwt`, `aws-sts-assume-role` and
+  `github-app-installation`; `provider update` exists with `--credential`,
+  `--credential-expires-at`, `--from-oidc-token` and a `--wait` that reports
+  when **new processes** see the change. `@ai-openshell/sdk@0.1.11` also
+  declares `configureProviderRefresh`, `getProviderRefreshStatus`,
+  `inlineProviderRefreshSecrets`, `deleteProviderRefresh` and
+  `ProviderCredentialRefreshStrategy.GITHUB_APP_INSTALLATION = 7`, with a
+  status carrying `next_refresh_time`, `recovery_action` and `failure_code` —
+  so the console can configure and monitor refresh without the CLI. The CLI
+  itself has no non-interactive login for an OIDC gateway (`gateway login`
+  opens a browser; no token env), so configuring it live needs the owner.
+  Live on `aj-dev` 2026-12-07: the console's service credential (mTLS +
+  `agents-jukebox-gateway` client credentials) listed nine providers through
+  the SDK (five MaaS, `github`, three `aj-channel-*`) and
+  `getProviderRefreshStatus` answered "no refresh metadata" for every
+  credential — every provider is static, the read-side form of
+  `watched_count=0`. The configure write is unverified; whether a process
+  started before a renewal keeps working is also unverified.
 - **The OpenShell chart is namespace-portable** (0.1.3, re-checked on
   0.1.5): its certgen hook
   creates `openshell-server-tls`/`openshell-client-tls` in the release
@@ -401,6 +423,42 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   has to live in whatever writes the values file or in a validator that
   sees the raw scalar.
 
+### Storage classes and volume binding (#401, 2026-12-07, aj-dev)
+
+Read from the live dev cluster (`oc get sc`), the classes an installation
+can choose:
+
+| Class | Default | `volumeBindingMode` | Shape |
+|---|---|---|---|
+| `ocs-external-storagecluster-ceph-rbd` | **yes** | `WaitForFirstConsumer` | RBD, single-attach (RWO) |
+| `ocs-external-storagecluster-ceph-rbd-immediate` | no | `Immediate` | RBD, single-attach |
+| `ocs-external-storagecluster-cephfs` | no | `Immediate` | CephFS, shared (RWX) |
+
+- **The cluster-default class is single-attach and `WaitForFirstConsumer`.**
+  A PVC that omits `storageClassName` stays `Pending` until a Pod schedules
+  — it never binds on its own. The console's namespaced Role cannot read
+  the cluster-scoped `StorageClass`, so `agentVolumes.bindingMode` is a
+  setting: `Immediate` keeps the create-time `Bound` wait,
+  `WaitForFirstConsumer` moves it to the first start after the sandbox
+  exists (#401). Pairing a `WaitForFirstConsumer` class with the `Immediate`
+  setting makes every create burn the bind timeout and answer 502.
+- **The development instance's explicit CephFS class is Immediate/RWX**
+  (`agentVolumes.storageClass: ocs-external-storagecluster-cephfs`,
+  `accessMode: ReadWriteMany`, `bindingMode: Immediate`); it is a deliberate
+  opt-in, not the platform default. An RWO request on a class whose PVs
+  advertise only RWX does not bind.
+- **`deleteAndWait` proves the Sandbox name is gone, not the workload Pod.**
+  On single-attach storage the old Pod can hold the claim after `deleteAndWait`
+  returns; the gateway's sandbox-create then refuses with "workload Pod …
+  is not controlled by the created Sandbox UID". That refusal is the
+  precise pod-reap signal (the console cannot read Pods, #224): retry the
+  create with a fresh requestId inside `agentRuntime.deleteTimeoutMs`, then
+  report the existing 409 `agent_busy` (#401).
+- A claim whose Pod cannot schedule for a volume reason stays `Pending`;
+  the console reports it as the named `volume_provision_failed` on the row
+  (the wire `errorCode`) once the bind wait times out — never an indefinite
+  silent `starting`.
+
 ## ccbox images
 
 - `/home/coder` ships `0700 coder:1000`; OpenShell execs as an arbitrary
@@ -411,13 +469,14 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   `~/.local/bin/claude` symlink) and omp natives extract to
   `/usr/local/lib/omp/natives` (`PI_NATIVES_DIR`), both readable by any
   uid. The ccbox images were the recipe until #398; the four coding
-  harnesses are now built in this repository and ocbox still comes from
-  the owner's image until #357.
+  harnesses and ocbox are now built in this repository (#357), and Hermes
+  followed as the sixth (#378).
 - Per-harness firewall allowlists exist in ccbox
   (`firewall-domains-<harness>.txt`); they are the natural egress
   baseline per harness.
-- All five harnesses read a repo-root `AGENTS.md` natively (Claude Code
-  since v2.1.277, Qwen, OpenCode, Codex, omp).
+- All five coding harnesses read a repo-root `AGENTS.md` natively (Claude
+  Code since v2.1.277, Qwen, OpenCode, Codex, omp); Hermes (hmbox, #378)
+  was not probed for it, so do not claim it either way.
 - Each image now ships `/etc/codebox/sandbox-state-dirs`, a manifest of
   its exact per-harness state paths under `/sandbox`, pre-created at
   0777 and matching `HARNESS_STATE_DIRS` exactly (#68) — see the S2
@@ -642,6 +701,45 @@ retired (see [`overall-plan.md`](overall-plan.md)). Spike records in
   Its pin is
   `quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284`
   (`DEFAULT_HARNESS_CATALOG.ompbox`).
+
+### hmbox — Hermes Agent (0.19.0, #378, 2026-12-07)
+
+- `hermes-agent[acp]==0.19.0` installs wheel-only in a Python 3.12
+  `--copies` venv at `/usr/local/lib/hermes`; `hermes --version` contains
+  `0.19.0` and `hermes acp --check` is an **import check only**, not a
+  wiring gate — the live row must exercise `session/new` + `session/prompt`.
+- `HERMES_HOME=/sandbox/home/.hermes` (inside the agent volume);
+  `$HERMES_HOME/config.yaml` is authoritative on the ACP path (spike S24):
+  `OPENAI_BASE_URL` env alone is ignored and `OPENAI_MODEL` is never read.
+  The image's `hmbox-init` writes a references-only template
+  (`${OPENAI_BASE_URL}`, `${OPENAI_MODEL}`, `${OPENAI_API_KEY}`)
+  idempotently, so no credential value is ever on disk.
+- The ACP entry point starts no messaging gateway and no cron scheduler
+  (`acp_adapter/entry.py` imports only the ACP adapter; S24's process
+  probe saw no listener and no long-lived child).
+- Approval options are mapped by **id**, not kind: Hermes's
+  `allow_session` carries kind `allow_always`, and its `allow_always` is a
+  permanent grant the console never offers or selects.
+- `session/load` returns `{}` for an unknown id instead of an error; the
+  host's `isLoadResultValid` hook turns that into a fresh session with
+  `continuesFrom`, never a false `resumed`.
+- The image digest is the harness-images run's `Pinned ref`, pinned in
+  `DEFAULT_HARNESS_CATALOG.hmbox.image`; the session host is the shared
+  `images/ocbox/session-host.pin` rebuilt from the branch that adds the
+  Hermes adapter.
+- Pinned in the M27 tree (2026-12-07, verified in `config.ts`,
+  `software.lock.yaml` and the pin): hmbox
+  `0.19.0-32@sha256:301dfb77f5b615d51b1a440712bd841187ecb2d05b734e40e3de7b945ecfb55a`
+  (harness-images run 47862366111) on base
+  `base:stream10-32@sha256:ed7c00e00ba153be9f0534fe55c4edac2745d953fc8dfa10123a08c06fd41832`;
+  the shared session host
+  `session-host:0.1.0-26@sha256:e39e1f6f0677bb74330e157c05bcbc9c1407f4adce048c59dae81c2fbbcb09a5`
+  and ocbox rebuilt from it
+  `1.19.3-31@sha256:1161b54811c0c89befbb5d1174a5787c68e9b13f9b3f96b8a156f4bf88d6628d`.
+  The example offering pins the same hmbox digest and both skills to commit
+  `9105fd927e0ef868981cb0b444a13555c9461c31` (the commit that introduced
+  `examples/offerings/data-analysis/skills/`, reachable on the integration
+  branch).
 
 ### cxbox and the MaaS proxy profile (#398, 2026-12-04)
 
@@ -2447,3 +2545,29 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   the host starts a new harness session and marks it with `continuesFrom`,
   which is the chat's restart boundary. A live multi-turn resume proof is
   the gate's, not this section's.
+- **The cold-start ledger (S23, 2026-12-08, `aj-dev`, gateway 0.1.11).** With
+  the image cached, a start reaches the console's `running` in 13.9 s
+  (ocbox first start) / 7.1 s (wake) and 13.4 s / 7.4 s (hmbox); the pod's
+  OpenShell bootstrap is the bulk of it (9.0-9.2 s `Scheduled` → agent
+  container `Started`, volume attach ≤0.8 s). The session host boots in
+  **0.26-0.50 s** after the exec, but the reconciler's 20 s channel grace
+  puts `running → session channel open` at **21.1-21.8 s** in every row —
+  61-75 % of the measured path. A chat session's ACP initialise was 7.03 s
+  and the first answer 3.33 s after the message. Catalog pins are 321-471 MiB
+  compressed (ocbox 445, hmbox 464). Evidence:
+  `docs/project/spikes/S23-cold-start-latency.md`.
+- **A `ws` send callback reports success as `null`, not `undefined`.** Node's
+  `socket.write` callback and ws's forwarded send callback pass `null` on a
+  flushed write; a `resolve(err === undefined)` predicate therefore reads
+  every successful frame as a failure. The channel registry and the session
+  host both did that, so every file send on a healthy channel resolved false:
+  the routes answered `502 file_transfer_failed` while the frame had been
+  delivered, and the delivered answer then found no pending request and
+  closed the channel `4410 unexpected_frame` (#488, 2026-12-08). A test
+  double that calls `cb()` (no argument) masks the class; call `cb(null)`.
+- **A digest pinned to a moving tag can be garbage collected.** The CentOS
+  Stream 10 index pinned in `images/base/Containerfile` (`abf577fc…`) was
+  removed when the `stream10` tag moved on 2026-12-08: an authenticated
+  manifest fetch answered 404 and every `harness-images` build failed at the
+  base job. Re-pin to the tag's current index and verify its amd64 member
+  (`fa5985a9…` / `c6855b54…` on that date) before a rebuild.

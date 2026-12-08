@@ -37,8 +37,8 @@ oc -n "$NS" get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' | bas
 ```
 
 The `openshell` CLI always registers the **public**
-`agents-jukebox-console` client (`--oidc-client-id agents-jukebox-console`
-below), so the device poll needs no client secret in either flag state.
+`agents-jukebox-console<SUFFIX>` client (`--oidc-client-id` below), so the
+device poll needs no client secret in either flag state.
 The opt-in confidential console mode
 (`CONSOLE_CLIENT_CONFIDENTIAL=true`; see the *Confidential console
 client* section of [`README.md`](README.md)) puts the **console** on the
@@ -50,11 +50,15 @@ Then register the gateway under that same explicit name, so the `mtls/`
 directory is predictable (the S1 spike used `--name k8s-s1-oidc`):
 
 ```bash
+# CLIENT_ID_SUFFIX is the instance's client-id suffix: empty for the
+# development instance, -stable for the stable one (#400). Registering the
+# bare ids on a suffix instance asks for the development gateway's audience
+# and the suffixed gateway rejects the token.
 OPENSHELL_NO_BROWSER=1 openshell gateway add https://127.0.0.1:18080 \
   --name <name> \
   --oidc-issuer "$KEYCLOAK_URL/realms/$REALM" \
-  --oidc-client-id agents-jukebox-console \
-  --oidc-audience agents-jukebox-gateway
+  --oidc-client-id "agents-jukebox-console${CLIENT_ID_SUFFIX:-}" \
+  --oidc-audience "agents-jukebox-gateway${CLIENT_ID_SUFFIX:-}"
 ```
 
 Follow the device-code prompt (open the URL it prints, in a browser,
@@ -102,9 +106,9 @@ rotating providers: editing profile YAML alone does not update the
 gateway catalog, and a provider whose placement/catalog entry changed
 may need delete + re-create (0.1.8+).
 
-## 4. MaaS providers (five inference profiles)
+## 4. MaaS providers (six inference profiles)
 
-All five inference profiles take the same MaaS API key, each under its
+All six inference profiles take the same MaaS API key, each under its
 own provider id and credential env var name:
 
 ```bash
@@ -116,6 +120,7 @@ for p in \
   m8-ocbox-opencode-maas:OPENCODE_API_KEY \
   m8-qcbox-qwen-maas:OPENAI_API_KEY \
   m8-ompbox-omp-maas:AIAND_API_KEY \
+  m8-hmbox-hermes-maas:OPENAI_API_KEY \
 ; do
   id=${p%%:*}
   key=${p#*:}
@@ -181,7 +186,7 @@ which the proxy forwards verbatim.
 
 ## 4b. After a credential env var rename (upgrading a pre-#70 install)
 
-Issue #70 renamed two of the five profiles' credential env vars to match what
+Issue #70 renamed two of the six inference profiles' credential env vars to match what
 the CLI actually reads natively: `m8-ccbox-claude-maas` moved from
 `MAAS_API_KEY` to `ANTHROPIC_AUTH_TOKEN`, and `m8-qcbox-qwen-maas` from
 `QWEN_API_KEY` to `OPENAI_API_KEY`. The other three are unchanged.
@@ -240,7 +245,7 @@ delete + create, if the CLI build lacks `update`).
 
 Nothing else to re-run on the `install.sh` side — `profiles` and
 `verify` already ran as part of `all` and don't depend on providers
-existing. With the gateway added and all six providers
+existing. With the gateway added and all seven providers
 created, you're ready for the manual acceptance pass in the main
 `README.md` (sign in through the console, create a sandbox from each
 harness).

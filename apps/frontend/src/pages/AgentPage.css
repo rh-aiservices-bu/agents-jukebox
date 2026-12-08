@@ -8,3 +8,61 @@
   height: 60vh;
   min-height: 20rem;
 }
+
+/* The Chat tab fills the remaining viewport: the tabs bar stays its natural
+ * height, the panel body is the flex remainder, and the chat inside is 100%.
+ * PF exposes no utility for this chain. No colors. */
+.aj-agent-tabs-section {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.aj-agent-tabs-section > .pf-v6-c-page__main-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.aj-agent-tabs-section .pf-v6-c-page__main-body > .pf-v6-c-tabs {
+  flex: 0 0 auto;
+}
+
+.aj-agent-tabs-section .pf-v6-c-page__main-body > .pf-v6-c-tab-content {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.aj-agent-tabs-section .pf-v6-c-tab-content__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Compact agent header: the title and status chips share one row, and the
+ * description + owner collapse into one muted line. */
+.aj-agent-header .pf-v6-c-breadcrumb {
+  margin-block-end: var(--pf-t--global--spacer--sm);
+}
+
+.aj-agent-heading {
+  min-width: 0;
+}
+
+.aj-agent-title {
+  margin: 0;
+}
+
+.aj-agent-meta {
+  max-width: 64rem;
+  margin-block-start: var(--pf-t--global--spacer--xs);
+  overflow: hidden;
+  color: var(--pf-t--global--text--color--subtle);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

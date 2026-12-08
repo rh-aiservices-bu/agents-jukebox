@@ -1,0 +1,33 @@
+{
+  "attribution": "Repo-local (2026-12-07); no herdr manifest exists for Hermes Agent 0.19.0. Status strings read from the pinned wheel's hermes_cli/tui_dist/entry.js (spike S24).",
+  "version": "2026.12.07.1",
+  "notes": "Manifest fallback for the Hermes TUI (a bundled Ink app). No OSC 7501 evidence; rules are bottom-line heuristics. A miss falls through to the collector's normal ageing, never to a fabricated state.",
+  "rules": [
+    {
+      "id": "thinking_working",
+      "state": "working",
+      "priority": 900,
+      "region": "bottom_lines",
+      "bottomLines": 12,
+      "match": {
+        "anyOf": [{ "contains": ["thinking"] }, { "contains": ["ctrl+c to interrupt"] }]
+      }
+    },
+    {
+      "id": "approval_blocked",
+      "state": "blocked",
+      "priority": 950,
+      "region": "bottom_lines",
+      "bottomLines": 12,
+      "match": { "contains": ["quick pick · esc/ctrl+c deny"] }
+    },
+    {
+      "id": "idle_status",
+      "state": "idle",
+      "priority": 200,
+      "region": "bottom_lines",
+      "bottomLines": 12,
+      "match": { "anyOf": [{ "contains": ["ready"] }, { "contains": ["idle"] }] }
+    }
+  ]
+}

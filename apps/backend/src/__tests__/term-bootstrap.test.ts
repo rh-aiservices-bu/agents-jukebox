@@ -26,6 +26,7 @@ const HARNESS_CLI_TABLE: Record<Harness, string> = {
   qcbox: 'qwen',
   cxbox: 'codex',
   ompbox: 'omp',
+  hmbox: 'hermes',
 };
 
 // #70 D4 — the literal per-CLI shim, written out here (not derived from
@@ -53,6 +54,9 @@ const SHIM_TABLE: Record<string, string> = {
     'command omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" "$@"; ' +
     'else command omp --allow-home "$@"; fi; }; ' +
     'export -f omp; ',
+  hermes:
+    'hermes() { hmbox-init >/dev/null 2>&1 || :; ' +
+    'env HERMES_HOME="$HOME/.hermes" hermes "$@"; }; export -f hermes; ',
 };
 
 // #201 — the tap path the wrapper installs, mirrored from
@@ -410,10 +414,11 @@ describe('harnessWrapperScript', () => {
 });
 
 describe('harnessCliShim', () => {
-  it('returns the literal shim for codex, omp and qwen', () => {
+  it('returns the literal shim for codex, omp, qwen and hermes', () => {
     expect(harnessCliShim('codex')).toBe(SHIM_TABLE.codex);
     expect(harnessCliShim('omp')).toBe(SHIM_TABLE.omp);
     expect(harnessCliShim('qwen')).toBe(SHIM_TABLE.qwen);
+    expect(harnessCliShim('hermes')).toBe(SHIM_TABLE.hermes);
   });
 
   it('returns an empty string for a CLI with no shim', () => {
@@ -438,6 +443,14 @@ describe('harnessNewWindowCommand', () => {
     expect(() => harnessNewWindowCommand('')).toThrow();
   });
 
+  it('hermes: the new-window command runs hmbox-init before the CLI (#378)', () => {
+    const command = harnessNewWindowCommand('hermes');
+    expect(command).not.toBe('');
+    expect(command).toContain('hmbox-init');
+    expect(command).toContain('HERMES_HOME="$HOME/.hermes"');
+    expect(command).toContain('export -f hermes;');
+  });
+
   it('returns the empty string for a prototype-chain word (#198 r1)', () => {
     for (const word of PROTOTYPE_WORDS) {
       expect(harnessNewWindowCommand(word)).toBe('');
@@ -457,11 +470,14 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
 
   async function makeStubBin(): Promise<string> {
     dir = await mkdtemp(join(tmpdir(), 'shim-bin-'));
-    for (const name of ['codex', 'omp', 'qwen']) {
+    for (const name of ['codex', 'omp', 'qwen', 'hermes']) {
       const path = join(dir, name);
       await writeFile(path, '#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n');
       await chmod(path, 0o755);
     }
+    const init = join(dir, 'hmbox-init');
+    await writeFile(init, '#!/bin/sh\ntouch "$HOME/hmbox-init-ran"\n');
+    await chmod(init, 0o755);
     return dir;
   }
 
@@ -578,6 +594,38 @@ describe('CLI shim behaviour (real bash, stub executables)', () => {
     expect(lines).toContain(`model=${hostile}`);
     const { existsSync } = await import('node:fs');
     expect(existsSync(join(bin, 'pwned'))).toBe(false);
+  });
+
+  it('hermes: the shim runs hmbox-init first and passes argv unchanged (#378)', async () => {
+    const bin = await makeStubBin();
+    const result = runShim(bin, 'hermes', 'a "b c"', {});
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a', 'b c']);
+    expect(existsSync(join(bin, 'hmbox-init-ran'))).toBe(true);
+  });
+
+  it('hermes: a failing hmbox-init never blocks the terminal (#378)', async () => {
+    const bin = await makeStubBin();
+    await writeFile(join(bin, 'hmbox-init'), '#!/bin/sh\nexit 1\n');
+    await chmod(join(bin, 'hmbox-init'), 0o755);
+    const result = runShim(bin, 'hermes', 'a', {});
+    expect(result.status).toBe(0);
+    expect(result.stdout.split('\n').filter(Boolean)).toEqual(['a']);
+  });
+
+  it('hermes: the CLI runs with HERMES_HOME forced to $HOME/.hermes, overriding an inherited value (#378)', async () => {
+    const bin = await makeStubBin();
+    // This stub reports the state dir its environment names, then argv.
+    await writeFile(
+      join(bin, 'hermes'),
+      '#!/bin/sh\nprintf "HERMES_HOME=%s\\n" "$HERMES_HOME"\nfor a in "$@"; do printf "%s\\n" "$a"; done\n',
+    );
+    await chmod(join(bin, 'hermes'), 0o755);
+    const result = runShim(bin, 'hermes', 'a "b c"', { HERMES_HOME: '/tmp/off-volume' });
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n').filter(Boolean);
+    expect(lines[0]).toBe(`HERMES_HOME=${bin}/.hermes`);
+    expect(lines.slice(1)).toEqual(['a', 'b c']);
   });
 
   it('export -f survives exec bash -c, so a re-run after exec still sees the function', async () => {

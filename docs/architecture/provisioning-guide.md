@@ -127,6 +127,11 @@ A worked document (the same one the reference client's test sends):
 }
 ```
 
+A real, in-repository document to try is
+[`examples/offerings/data-analysis/agent.yaml`](../../examples/offerings/data-analysis/agent.yaml);
+its [README](../../examples/offerings/data-analysis/README.md) has the console
+step and the live preconditions.
+
 ## Validation rules and the errors they answer
 
 The console validates the document before any write. The rules are
@@ -211,7 +216,12 @@ The POST response carries the agent and `setup: { ready, missing }`
   organization binding with no registered provider.
 - `network-opening` — a host the admin ceiling refused. It does **not** keep
   `ready` false: the agent starts and the gateway's denial/advisor flow turns
-  the need into a network request. The console never grants a refused host.
+  the need into a network request. The console never grants a refused host
+  and cannot create a gateway draft chunk itself (the SDK has no such RPC),
+  so the setup page names the host, explains that the request appears after
+  the agent's first attempt, and links to the agent's Network requests; a host
+  the administrator's policy blocks needs an administrator to change the
+  policy (approval cannot override the ceiling).
 - `hosts`, `start` — a host write or the auto-start failed; the entry carries
   the failure's `code`. Retrying the same key resumes it.
 

@@ -83,11 +83,18 @@ describeWithDatabase('harness catalog store (integration)', () => {
     }
   });
 
-  it('seedHarnessCatalog seeds exactly the five keys from DEFAULT_HARNESS_CATALOG', async () => {
+  it('seedHarnessCatalog seeds exactly the six keys from DEFAULT_HARNESS_CATALOG', async () => {
     await withSchema(async (pool) => {
       await seedHarnessCatalog(pool, DEFAULT_HARNESS_CATALOG);
       const rows = await listHarnesses(pool);
-      expect(rows.map((row) => row.key)).toEqual(['ccbox', 'cxbox', 'ocbox', 'ompbox', 'qcbox']);
+      expect(rows.map((row) => row.key)).toEqual([
+        'ccbox',
+        'cxbox',
+        'hmbox',
+        'ocbox',
+        'ompbox',
+        'qcbox',
+      ]);
       for (const row of rows) {
         const seeded = DEFAULT_HARNESS_CATALOG[row.key];
         expect(row.image).toBe(seeded.image);
@@ -106,7 +113,7 @@ describeWithDatabase('harness catalog store (integration)', () => {
         expect(row.updatedBy).toBeNull();
         expect(row.enabled).toBe(true);
       }
-      expect(await listEnabledHarnesses(pool)).toHaveLength(5);
+      expect(await listEnabledHarnesses(pool)).toHaveLength(6);
     });
   });
 
@@ -203,7 +210,7 @@ describeWithDatabase('harness catalog store (integration)', () => {
         cpu: '1',
         profileTemplate: { displayName: 'Qwen profile' },
       });
-      expect(await listEnabledHarnesses(pool)).toHaveLength(4);
+      expect(await listEnabledHarnesses(pool)).toHaveLength(5);
     });
   });
 

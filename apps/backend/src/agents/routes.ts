@@ -14,8 +14,10 @@ import type {
   AgentDetail,
   AgentListResponse,
   AgentPresence,
+  AgentPrimaryInterface,
   AgentRole,
   AgentSetupResponse,
+  AgentShare,
   AgentSharedProvidersResponse,
   AgentStatus,
   AgentSummary,
@@ -25,7 +27,12 @@ import type {
   SharedVolumeSummary,
   TermTicketResponse,
 } from '@agents-jukebox/shared';
-import { agentExposure, isChatCatalogDeclared, wireErrorCode } from '@agents-jukebox/shared';
+import {
+  agentExposure,
+  isChatCatalogDeclared,
+  isExposureDeclared,
+  wireErrorCode,
+} from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { HarnessStore, QuotasStore, SharedRegistryStore } from '../admin/index.js';
 import { appPath as appPathFor } from '../apps/prefix.js';
@@ -41,6 +48,7 @@ import {
   type LifecycleState,
   SharedProviderMissingError,
   SharedVolumeRegistryMissingError,
+  type UserDirectory,
 } from '../db/index.js';
 import type { GatewayClient } from '../gateway/client.js';
 import { composeEffectiveNetworkPolicy, NETWORK_POLICY_APPLY } from '../policy/network.js';
@@ -76,6 +84,8 @@ import {
   SHARED_VOLUME_NOT_REGISTERED,
   SHARED_VOLUME_PVC_MISSING,
   STORAGE_QUOTA_EXCEEDED,
+  USER_LOOKUP_UNAVAILABLE,
+  USER_NOT_FOUND,
 } from './access.js';
 import { AgentLockWaitTimeoutError, withAgentLock } from './agent-lock.js';
 import { blockingSetupEntries } from './agent-setup.js';
@@ -113,6 +123,7 @@ import {
   parseReplaceSharesBody,
   parseUpdateAgentBody,
   parseUpdateConfigBody,
+  parseUsernameLookupQuery,
 } from './validation.js';
 import {
   AgentVolumeError,
@@ -168,6 +179,11 @@ export interface AgentRouteDeps {
   // Absent = the pre-#90 behavior (every HARNESS_NAMES key is accepted) —
   // production always wires it (index.ts).
   harnessStore?: HarnessStore;
+  /** #135 — the users table (exact username lookup + batched display
+   *  names). Optional like the rest of the block so the ~40 DB-free
+   *  createApp call sites keep compiling; production always wires it
+   *  (index.ts). Absent = the lookup answers 503 and names are omitted. */
+  users?: UserDirectory;
   // #92 — the shared registries. Present = `POST /api/agents` resolves a shared
   // storageMode against the registry, the user volume list and the two per-agent
   // shared-provider routes serve, and the effective-policy/PUT-config composers
@@ -285,6 +301,13 @@ const RUNTIME_ERROR_BODY: Record<AgentRuntimeError['code'], ReturnType<typeof ag
   agent_runtime_failed: AGENT_RUNTIME_FAILED,
   agent_runtime_timeout: AGENT_RUNTIME_TIMEOUT,
   agent_env_invalid: AGENT_ENV_INVALID,
+  // #401 — recorded as the row's `last_error` by the reconciler when the
+  // agent claim does not bind after its sandbox exists; no route throws it
+  // (the projection answers `error`), the map stays exhaustive.
+  volume_provision_failed: agentError(
+    'volume_provision_failed',
+    'the agent volume could not be provisioned',
+  ),
   credential_rule_l4_only: CREDENTIAL_RULE_L4_ONLY,
   credential_env_var_conflict: CREDENTIAL_ENV_VAR_CONFLICT,
   skill_install_failed: AGENT_RUNTIME_FAILED,
@@ -371,12 +394,15 @@ function toAgentSummary(
   status: AgentStatus,
   extras?: LifecycleExtras,
   errorCode: string | null = null,
+  names?: ReadonlyMap<string, string>,
 ): AgentSummary {
+  const ownerName = names?.get(agent.ownerSub);
   return {
     ...agent,
     status,
     role,
     errorCode,
+    ...(ownerName === undefined ? {} : { ownerName }),
     ...(extras === undefined
       ? {}
       : {
@@ -388,6 +414,20 @@ function toAgentSummary(
   };
 }
 
+/** #135 — user share principals get their display name; a group keeps its
+ *  full path as the only display form (never expanded). */
+function sharesWithNames(
+  shares: readonly AgentShare[],
+  names: ReadonlyMap<string, string> | undefined,
+): AgentShare[] {
+  if (names === undefined) return [...shares];
+  return shares.map((share) => {
+    if (share.principalType !== 'user') return share; // groups: full path only
+    const principalName = names.get(share.principal);
+    return principalName === undefined ? share : { ...share, principalName };
+  });
+}
+
 function toAgentDetail(
   agent: Agent,
   role: AgentRole,
@@ -395,8 +435,86 @@ function toAgentDetail(
   status: AgentStatus,
   extras?: LifecycleExtras,
   errorCode: string | null = null,
+  names?: ReadonlyMap<string, string>,
 ): AgentDetail {
-  return { ...toAgentSummary(agent, role, status, extras, errorCode), shares };
+  return {
+    ...toAgentSummary(agent, role, status, extras, errorCode, names),
+    shares: sharesWithNames(shares, names),
+  };
+}
+
+/** #135 — every sub a detail response may name: the owner and the USER
+ *  share principals. Groups are deliberately absent (never expanded);
+ *  `grantedBy` is absent (no screen shows it). */
+function namedSubsOf(agent: Agent, shares: readonly AgentShare[]): string[] {
+  return [
+    agent.ownerSub,
+    ...shares.filter((s) => s.principalType === 'user').map((s) => s.principal),
+  ];
+}
+
+/** One batch read; a failure omits names and keeps the response (the
+ *  degraded-projection pattern — never fail a read because a name failed). */
+async function loadDisplayNames(
+  log: FastifyRequest['log'],
+  users: UserDirectory | undefined,
+  subs: readonly string[],
+): Promise<ReadonlyMap<string, string> | undefined> {
+  if (users === undefined) return undefined;
+  try {
+    return await users.namesForSubs(subs);
+  } catch (err) {
+    log.warn({ err }, 'display names: users read failed; omitting names');
+    return undefined;
+  }
+}
+
+/** #135 — the named form of every detail response. */
+async function namedDetail(
+  req: FastifyRequest,
+  users: UserDirectory | undefined,
+  agent: Agent,
+  role: AgentRole,
+  shares: AgentShare[],
+  status: AgentStatus,
+  extras?: LifecycleExtras,
+  errorCode: string | null = null,
+): Promise<AgentDetail> {
+  const names = await loadDisplayNames(req.log, users, namedSubsOf(agent, shares));
+  return toAgentDetail(agent, role, shares, status, extras, errorCode, names);
+}
+
+/** #380 — the surface the Agents home card's `Open` leads to. A recorded
+ *  offering's primary is the authority, but the card must promise only what
+ *  AgentPage will show: chat needs the harness row's session command, web
+ *  needs a structurally valid recorded pair. Otherwise `terminal` is honest.
+ *  A manual agent uses the catalog declaration (chat, else web, else
+ *  terminal); an unknown row omits the field (the SPA falls back to the
+ *  agent page). */
+function primaryInterfaceOf(
+  agent: Agent,
+  catalogRow: HarnessCatalogEntry | undefined,
+): AgentPrimaryInterface | undefined {
+  if (agent.offering !== undefined) {
+    const recorded = agent.offering.runtime.interface.primary;
+    if (recorded === 'chat') {
+      return catalogRow !== undefined && isChatCatalogDeclared(catalogRow) ? 'chat' : 'terminal';
+    }
+    if (recorded === 'web') {
+      return agentExposure(agent, catalogRow) !== undefined ? 'web' : 'terminal';
+    }
+    return recorded;
+  }
+  if (catalogRow === undefined) {
+    return undefined;
+  }
+  if (isChatCatalogDeclared(catalogRow)) {
+    return 'chat';
+  }
+  if (isExposureDeclared(catalogRow)) {
+    return 'web';
+  }
+  return 'terminal';
 }
 
 /** #372/#373/#374 — the durable projection, the idle-stop extras and the
@@ -492,6 +610,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     pendingNetworkRequestCounts,
     revocation,
     harnessStore,
+    users,
     quotas,
     sharedRegistry,
     listCredentialHosts,
@@ -676,7 +795,31 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       pendingNetworkRequestCounts === undefined
         ? undefined
         : await pendingNetworkRequestCounts.countsFor(agents);
+    // #135 — ONE batch for the whole list; owners of listed agents are subs
+    // the caller already reads, so naming them expands nothing new.
+    const names = await loadDisplayNames(
+      req.log,
+      users,
+      agents.map((a) => a.ownerSub),
+    );
     const otherRole: AgentRole = caller.admin ? 'admin' : 'shared';
+    // #380 — one catalog read per DISTINCT harness of the listed agents (never
+    // per agent; ≤ catalog size). A failed read omits `primaryInterface`/
+    // `appPath` everywhere and keeps the 200 (the degraded-projection pattern
+    // above). `getHarness` returns a disabled row too: an existing agent stays
+    // openable, and there is deliberately no enabled check here.
+    let catalogByHarness: Map<string, HarnessCatalogEntry> | undefined;
+    const harnessKeys = [...new Set(agents.map((a) => a.harness))];
+    if (harnessStore !== undefined && harnessKeys.length > 0) {
+      try {
+        const rows = await Promise.all(harnessKeys.map((h) => harnessStore.getHarness(h)));
+        catalogByHarness = new Map(
+          rows.flatMap((row) => (row === undefined ? [] : [[row.key, row] as const])),
+        );
+      } catch (err) {
+        req.log.warn({ err }, 'agent list: harness read failed; omitting primaryInterface');
+      }
+    }
     // #201 — one presence read for all listed agents, in ONE try/catch:
     // a failed read omits the field everywhere and keeps the 200 (the
     // degraded-projection pattern above). `presencePollMs` absent OR 0
@@ -704,6 +847,12 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     return reply.code(200).send({
       agents: agents.map((agent) => {
         const status = statusOfAgent(agent);
+        const catalogRow = catalogByHarness?.get(agent.harness);
+        const primaryInterface = primaryInterfaceOf(agent, catalogRow);
+        const appPath =
+          primaryInterface === 'web' && agentExposure(agent, catalogRow) !== undefined
+            ? appPathFor(agent.id)
+            : undefined;
         return {
           ...toAgentSummary(
             agent,
@@ -715,7 +864,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             // A degraded projection read above already shows `error`; with
             // no state the code is null.
             wireErrorCode(states?.get(agent.id)?.lastError),
+            names,
           ),
+          ...(primaryInterface !== undefined ? { primaryInterface } : {}),
+          ...(appPath !== undefined ? { appPath } : {}),
           ...(pendingCounts?.has(agent.id)
             ? { pendingNetworkRequests: pendingCounts.get(agent.id) }
             : {}),
@@ -936,7 +1088,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       // #80 D3: create answers `off` with no gateway call — the sandbox
       // is created lazily on the first start.
       auditWrite(req, AUDIT_EVENTS.agentCreate, { agentId: agent.id, harness: agent.harness });
-      return reply.code(201).send(toAgentDetail(agent, 'owner', [], 'off'));
+      return reply.code(201).send(await namedDetail(req, users, agent, 'owner', [], 'off'));
     },
   );
 
@@ -999,10 +1151,58 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       const detailAppPath =
         agentExposure(lookup.agent, catalogRow) !== undefined ? appPathFor(lookup.agent.id) : null;
       return reply.code(200).send({
-        ...toAgentDetail(lookup.agent, lookup.role, lookup.shares, status, lifecycle, errorCode),
+        ...(await namedDetail(
+          req,
+          users,
+          lookup.agent,
+          lookup.role,
+          lookup.shares,
+          status,
+          lifecycle,
+          errorCode,
+        )),
         appPath: detailAppPath,
         ...(presence !== undefined ? { presence } : {}),
       });
+    },
+  );
+
+  // 3b. Username lookup — owner / admin only (#135). Exact match, no listing:
+  // this must never become a user directory (issue scope + 2026-10-27
+  // decision). The agent lookup runs FIRST so a stranger's answer is the
+  // same 404 agent_not_found for every username and for a missing agent.
+  app.get<{ Params: { id: string } }>(
+    '/api/agents/:id/user-lookup',
+    {
+      errorHandler: agentRouteErrorHandler,
+      config: { rateLimit: { max: 10, timeWindow: 60_000 } },
+    },
+    async (req, reply) => {
+      const lookup = await loadAgentForUser(req, req.params.id, { requireOwner: true });
+      if (!lookup.ok) {
+        return reply.code(lookup.status).send(lookup.body);
+      }
+      // Every lookup answer is per-caller and transient: no shared cache may
+      // keep a mapping past a login or a remove/add.
+      reply.header('cache-control', 'no-store');
+      const v = parseUsernameLookupQuery(req.query);
+      if (!v.ok) {
+        return reply.code(400).send(v.body);
+      }
+      // Empty after trim is a non-match, not a malformed request (spec).
+      if (v.value === '') {
+        return reply.code(404).send(USER_NOT_FOUND);
+      }
+      if (users === undefined) {
+        return reply.code(503).send(USER_LOOKUP_UNAVAILABLE);
+      }
+      const matches = await users.findByUsername(v.value);
+      const [match] = matches;
+      if (match === undefined || matches.length !== 1) {
+        // 0 and >1 are indistinguishable on purpose (recorded assumption).
+        return reply.code(404).send(USER_NOT_FOUND);
+      }
+      return reply.code(200).send({ sub: match.sub, username: match.username });
     },
   );
 
@@ -1127,7 +1327,18 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         });
         return reply
           .code(200)
-          .send(toAgentDetail(agent, lookup.role, lookup.shares, status, lifecycle, errorCode));
+          .send(
+            await namedDetail(
+              req,
+              users,
+              agent,
+              lookup.role,
+              lookup.shares,
+              status,
+              lifecycle,
+              errorCode,
+            ),
+          );
       } catch (err) {
         if (err instanceof AgentNameTakenError) {
           return reply.code(409).send(AGENT_NAME_TAKEN);
@@ -1727,7 +1938,15 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           userShares: shares.filter((s) => s.principalType === 'user').length,
           groupShares: shares.filter((s) => s.principalType === 'group').length,
         });
-        return reply.code(200).send({ shares });
+        // #135 — the sharing tab's `onSaved` replaces `agent.shares` from
+        // this response; without names a tab switch would show subs until a
+        // reload. Same one-batch helper, user principals only.
+        const names = await loadDisplayNames(
+          req.log,
+          users,
+          shares.filter((s) => s.principalType === 'user').map((s) => s.principal),
+        );
+        return reply.code(200).send({ shares: sharesWithNames(shares, names) });
       } catch (err) {
         if (err instanceof AgentNotFoundError) {
           return reply.code(404).send(AGENT_NOT_FOUND);
@@ -1846,7 +2065,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return reply
         .code(200)
         .send(
-          toAgentDetail(
+          await namedDetail(
+            req,
+            users,
             detail.agent,
             lookup.role,
             detail.shares,
@@ -1895,7 +2116,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return reply
         .code(200)
         .send(
-          toAgentDetail(
+          await namedDetail(
+            req,
+            users,
             detail.agent,
             lookup.role,
             detail.shares,
@@ -2016,7 +2239,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
       return reply
         .code(200)
         .send(
-          toAgentDetail(
+          await namedDetail(
+            req,
+            users,
             result.agent,
             lookup.role,
             lookup.shares,

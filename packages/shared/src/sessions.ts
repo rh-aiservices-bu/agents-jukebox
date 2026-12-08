@@ -15,6 +15,21 @@
 // type-only import below is erased and mirrors `term.ts`'s type imports.
 
 import type { AgentStatus } from './agents.js';
+// #381 — values from the memory contract. `memory.ts` imports only a type
+// from the barrel (erased), so this is a one-way runtime edge, no cycle.
+import {
+  MEMORY_PUSH_ERROR_CODES,
+  type MemoryPushErrorCode,
+  parseArchiveDir,
+  parseMemoryRemoteUrl,
+  parseSavePointCommit,
+  parseSavePointTag,
+  SAVE_POINT_ERROR_CODES,
+  SAVE_POINT_LIST_MAX,
+  type SavePoint,
+  type SavePointErrorCode,
+  type SavePointMemoryStatus,
+} from './memory.js';
 
 export const SESSION_EVENT_TYPES = [
   'message',
@@ -46,6 +61,83 @@ export const SESSION_MESSAGE_MAX_BYTES = 32_768;
  *  a chunk is ~171 KiB of base64 and its frame stays well under the cap. */
 export const SKILL_INSTALL_CHUNK_BYTES = 131_072;
 
+/** #379 — raw bytes of one `file_chunk` frame (base64 inflates 4/3 → ~171 KiB,
+ *  well under the 256 KiB frame cap). */
+export const SESSION_FILE_CHUNK_BYTES = 131_072;
+/** #379 — unacked host→console chunks (download backpressure window). */
+export const SESSION_FILE_CHUNK_WINDOW = 4;
+/** #379 — compiled ceiling for a carried `limits.maxBytes` (host refusal,
+ *  never clamp). */
+export const SESSION_FILE_MAX_BYTES_CEILING = 536_870_912; // 512 MiB
+export const SESSION_FILE_PATH_MAX_BYTES = 1024;
+export const SESSION_FILE_COMPONENT_MAX_BYTES = 255;
+export const SESSION_FILE_PATH_MAX_DEPTH = 16;
+export const SESSION_FILE_LIST_MAX_ENTRIES = 1000;
+/** #379 — serialized-byte budget for one `file_list_result` frame. The frame
+ *  cap is 256 KiB and the envelope rides in the same frame; a listing is
+ *  truncated (never allowed to close the channel) before this budget. */
+export const SESSION_FILE_LIST_MAX_BYTES = 131_072;
+export const SESSION_FILE_UPLOADS_DIR = 'uploads';
+export const SESSION_FILE_OUTPUTS_DIR = 'outputs';
+export const SESSION_FILE_DIRS = [SESSION_FILE_UPLOADS_DIR, SESSION_FILE_OUTPUTS_DIR] as const;
+export type SessionFileDir = (typeof SESSION_FILE_DIRS)[number];
+/** #379 — hello capability: the host can carry the file frames below.
+ *  #381 — `memory` when a memory repository is configured. */
+export const SESSION_HOST_FEATURES = ['files', 'memory'] as const;
+export type SessionHostFeature = (typeof SESSION_HOST_FEATURES)[number];
+
+const UTF8 = new TextEncoder();
+
+/** C0 + DEL, per code unit (Biome's `noControlCharactersInRegex` bans the
+ *  regex form; the `harness-catalog.ts` precedent). Local on purpose: this
+ *  module stands alone (no sibling import). */
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** #379 — a safe, home-relative path: non-empty, <= 1024 UTF-8 bytes, <= 16
+ *  segments, no leading/trailing '/', no empty/'.'/'..' segment, no '\', no
+ *  C0/DEL control, every segment <= 255 UTF-8 bytes and not starting with
+ *  '.jukebox' (the host's reserved prefix). Returns the canonical spelling
+ *  (segments joined by '/') or undefined. Pure: the backend, the host and
+ *  both test suites call this one function, so the checks cannot drift. */
+export function normalizeAgentRelativePath(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) {
+    return undefined;
+  }
+  if (UTF8.encode(value).length > SESSION_FILE_PATH_MAX_BYTES) {
+    return undefined;
+  }
+  if (value.startsWith('/') || value.endsWith('/') || value.includes('\\')) {
+    return undefined;
+  }
+  if (hasControlChar(value)) {
+    return undefined;
+  }
+  const segments = value.split('/');
+  if (segments.length > SESSION_FILE_PATH_MAX_DEPTH) {
+    return undefined;
+  }
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      return undefined;
+    }
+    if (segment.startsWith('.jukebox')) {
+      return undefined;
+    }
+    if (UTF8.encode(segment).length > SESSION_FILE_COMPONENT_MAX_BYTES) {
+      return undefined;
+    }
+  }
+  return segments.join('/');
+}
+
 /** App-defined upgrade close codes, distinct from the TERM_CLOSE_* set. */
 export const SESSION_CLOSE_PROTOCOL = 4410;
 export const SESSION_CLOSE_FRAME_TOO_LARGE = 4411;
@@ -69,6 +161,12 @@ export interface SessionMessageEvent extends SessionEventBase {
     final: boolean;
     messageId?: string;
     author?: { sub: string; name: string };
+    /** Optional subclass for reasoning streams: `thinking` carries the
+     *  harness's reasoning text for a collapsible row, while an absent value
+     *  (or `text`) is ordinary conversation text. The field is additive so a
+     *  console that predates it still validates the event as normal agent
+     *  text. */
+    kind?: 'text' | 'thinking';
   };
 }
 
@@ -245,6 +343,7 @@ function isPayloadFor(type: SessionEventType, payload: Record<string, unknown>):
         (payload.role === 'user' || payload.role === 'agent') &&
         typeof payload.text === 'string' &&
         typeof payload.final === 'boolean' &&
+        (payload.kind === undefined || payload.kind === 'text' || payload.kind === 'thinking') &&
         isOptionalString(payload.messageId) &&
         (payload.author === undefined ||
           (isRecord(payload.author) &&
@@ -317,6 +416,9 @@ export interface SessionHelloFrame {
   type: 'hello';
   protocol: number;
   agentId: string;
+  /** #379 — additive capabilities the host can carry. Absent on a pre-#379
+   *  host, which answers every file route `409 files_unsupported`. */
+  features?: SessionHostFeature[];
 }
 
 export interface SessionEventFrame {
@@ -380,6 +482,247 @@ export interface SkillInstalledFrame {
   bound?: 'bytes' | 'files' | 'depth';
 }
 
+/** #379 — every terminal file-transfer failure. Codes only: a path, a name or
+ *  an `fs` message never travels on a frame. */
+export type FileTransferCode =
+  | 'busy'
+  | 'invalid_transfer'
+  | 'invalid_path'
+  | 'too_large'
+  | 'digest_mismatch'
+  | 'not_found'
+  | 'not_regular'
+  | 'io'
+  | 'aborted'
+  /** The import failed after replacing entries and at least one original
+   *  could not be restored and verified: its backup was left in place for
+   *  inspection. The target is not guaranteed to be what it was. */
+  | 'rollback_incomplete';
+
+const FILE_TRANSFER_CODES: readonly FileTransferCode[] = [
+  'busy',
+  'invalid_transfer',
+  'invalid_path',
+  'too_large',
+  'digest_mismatch',
+  'not_found',
+  'not_regular',
+  'io',
+  'aborted',
+  'rollback_incomplete',
+];
+
+/** Console → host. The path is home-relative and its first segment is
+ *  `uploads`; `bytes` is the exact body length (Content-Length required). */
+export interface FilePutBeginFrame {
+  type: 'file_put_begin';
+  transferId: string;
+  sessionId: string;
+  path: string;
+  bytes: number;
+  limits: { maxBytes: number };
+}
+export interface FileChunkFrame {
+  type: 'file_chunk';
+  transferId: string;
+  chunkIndex: number;
+  /** base64 of at most `SESSION_FILE_CHUNK_BYTES` raw bytes. */
+  data: string;
+}
+export interface FilePutEndFrame {
+  type: 'file_put_end';
+  transferId: string;
+  sha256: string;
+}
+export interface FileAbortFrame {
+  type: 'file_abort';
+  transferId: string;
+}
+export interface FileGetFrame {
+  type: 'file_get';
+  transferId: string;
+  path: string;
+  limits: { maxBytes: number };
+}
+export interface FileChunkAckFrame {
+  type: 'file_chunk_ack';
+  transferId: string;
+  chunkIndex: number;
+}
+/** The current step's answer: begin accepted / put committed (ok), or the
+ *  terminal failure. One frame type keeps the union small; the transfer
+ *  state machine knows which step it is waiting for. */
+export interface FileResultFrame {
+  type: 'file_result';
+  transferId: string;
+  ok: boolean;
+  code?: FileTransferCode;
+  bytes?: number;
+}
+/** Host → console: every chunk of a download has been sent and acked. */
+export interface FileEndFrame {
+  type: 'file_end';
+  transferId: string;
+}
+
+/** Console → host (agent-scoped, never an outbox command). */
+export interface FileListRequestFrame {
+  type: 'file_list';
+  requestId: string;
+  dir: SessionFileDir;
+}
+export interface FileListEntry {
+  name: string;
+  bytes: number;
+  modifiedAt: string;
+}
+export interface FileListResultFrame {
+  type: 'file_list_result';
+  requestId: string;
+  ok: boolean;
+  entries?: FileListEntry[];
+  /** The directory held more files than fit the frame budget: the list is
+   *  the sorted prefix, and the console tells the user it was cut. */
+  truncated?: boolean;
+  code?: FileTransferCode;
+}
+
+// --- #381 — archive export/import over the file channel ---------------------
+// One directory under the home travels as a tar stream. `file_export` opens
+// an outbound archive (`file_export_begin` announces size/entries, then the
+// existing `file_chunk`/`file_chunk_ack`/`file_end` flow carries it);
+// `file_import_begin` opens an inbound one (the existing `file_result` acks
+// the begin, `file_chunk`s carry the body, `file_put_end` finalises it and
+// `file_import_result` reports the committed archive). Every entry is a
+// regular file or a directory; links are refused, so an archive can never
+// place content outside the named directory.
+
+/** Console → host: export the directory `dir` as a tar stream. */
+export interface FileExportFrame {
+  type: 'file_export';
+  transferId: string;
+  dir: string;
+  limits: { maxBytes: number };
+}
+/** Host → console: the export's size and the accepted start. */
+export interface FileExportBeginFrame {
+  type: 'file_export_begin';
+  transferId: string;
+  ok: boolean;
+  bytes?: number;
+  entries?: number;
+  code?: FileTransferCode;
+}
+/** Console → host: import a tar body of `bytes` into `dir`. */
+export interface FileImportBeginFrame {
+  type: 'file_import_begin';
+  transferId: string;
+  dir: string;
+  bytes: number;
+  limits: { maxBytes: number };
+}
+/** Host → console: the import committed (`bytes`/`entries` verified) or the
+ *  terminal failure. Nothing was written on a failure. */
+export interface FileImportResultFrame {
+  type: 'file_import_result';
+  transferId: string;
+  ok: boolean;
+  bytes?: number;
+  entries?: number;
+  code?: FileTransferCode;
+}
+
+// --- #381 — save points and the memory remote -------------------------------
+// The console asks the host; every request carries a UUID `requestId`. None
+// of these frames ever carries file content; the only secret is a push
+// credential, which rides `memory_push`/`memory_credential_reply` and is
+// never logged (invariant 3).
+
+/** A save point as the host reports it (newest first, bounded). */
+export interface SessionSavePointListRequestFrame {
+  type: 'save_point_list';
+  requestId: string;
+}
+export interface SavePointListResultFrame {
+  type: 'save_point_list_result';
+  requestId: string;
+  ok: boolean;
+  savePoints?: SavePoint[];
+  memory?: SavePointMemoryStatus;
+  code?: SavePointErrorCode;
+}
+export interface SessionSavePointRevertFrame {
+  type: 'save_point_revert';
+  requestId: string;
+  commit: string;
+}
+export interface SessionSavePointTagFrame {
+  type: 'save_point_tag';
+  requestId: string;
+  commit: string;
+  name: string;
+}
+/** Revert and tag share one answer; `commit` is the new revert commit or the
+ *  tagged commit. */
+export interface SavePointOpResultFrame {
+  type: 'save_point_op_result';
+  requestId: string;
+  ok: boolean;
+  commit?: string;
+  savePoint?: SavePoint;
+  tag?: string;
+  code?: SavePointErrorCode;
+}
+/** Console → host: push HEAD to `url`. `credential` (when present) is the
+ *  single-use value the console relayed; the host puts it in the child's env
+ *  only. `credentialName` is metadata for the host's log code, never a value. */
+export interface MemoryPushFrame {
+  type: 'memory_push';
+  requestId: string;
+  url: string;
+  credentialName?: string;
+  credential?: string;
+}
+export interface MemoryPushResultFrame {
+  type: 'memory_push_result';
+  requestId: string;
+  ok: boolean;
+  code?: MemoryPushErrorCode;
+}
+/** Unsolicited setup state (never content): `ready` after a successful
+ *  `git status` or commit, `save_point_failed` with a fixed code after a
+ *  failed commit, `push_failed` with a push code after a failed per-turn
+ *  push (a setup problem, never a turn failure). */
+export interface MemoryStatusFrame {
+  type: 'memory_status';
+  state: 'ready' | 'save_point_failed' | 'push_failed';
+  code?: string;
+}
+/** Console → host: the per-agent remote the backend owns (`url: null`
+ *  clears it). The host keeps only this in memory; it is resent at hello and
+ *  after every PUT. A credential NAME rides it, never a value. */
+export interface MemoryRemoteSetFrame {
+  type: 'memory_remote_set';
+  url: string | null;
+  credentialName: string | null;
+}
+/** Host → console: the console resumes a push that found no in-memory value
+ *  by requesting the named credential over the authenticated channel. The
+ *  frame names the exact remote URL the host is about to push: the console
+ *  answers only when its configured remote matches both, so a remote the
+ *  owner changed meanwhile cannot lend its credential to an older URL. */
+export interface MemoryCredentialRequestFrame {
+  type: 'memory_credential_request';
+  requestId: string;
+  credentialName: string;
+  url: string;
+}
+export interface MemoryCredentialReplyFrame {
+  type: 'memory_credential_reply';
+  requestId: string;
+  credential?: string;
+}
+
 export type SessionFrame =
   | SessionHelloFrame
   | SessionEventFrame
@@ -387,7 +730,32 @@ export type SessionFrame =
   | SessionRevokedFrame
   | SessionCommandFrame
   | SessionCommandAckFrame
-  | SkillInstalledFrame;
+  | SkillInstalledFrame
+  | FilePutBeginFrame
+  | FileChunkFrame
+  | FilePutEndFrame
+  | FileAbortFrame
+  | FileGetFrame
+  | FileChunkAckFrame
+  | FileResultFrame
+  | FileEndFrame
+  | FileListRequestFrame
+  | FileListResultFrame
+  | FileExportFrame
+  | FileExportBeginFrame
+  | FileImportBeginFrame
+  | FileImportResultFrame
+  | SessionSavePointListRequestFrame
+  | SavePointListResultFrame
+  | SessionSavePointRevertFrame
+  | SessionSavePointTagFrame
+  | SavePointOpResultFrame
+  | MemoryPushFrame
+  | MemoryPushResultFrame
+  | MemoryStatusFrame
+  | MemoryRemoteSetFrame
+  | MemoryCredentialRequestFrame
+  | MemoryCredentialReplyFrame;
 
 export type SessionCommand =
   | {
@@ -437,6 +805,108 @@ export const SESSION_COMMAND_KINDS = [
   'install_skills',
 ] as const satisfies readonly SessionCommandKind[];
 
+const TRANSFER_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function isTransferId(value: unknown): value is string {
+  return typeof value === 'string' && TRANSFER_ID_PATTERN.test(value);
+}
+
+function isFileTransferCode(value: unknown): value is FileTransferCode {
+  return typeof value === 'string' && (FILE_TRANSFER_CODES as readonly string[]).includes(value);
+}
+
+/** Canonical base64: length % 4 === 0, the alphabet, at most two padding
+ *  characters; returns the decoded byte count or undefined. */
+function base64Bytes(value: unknown): number | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0) {
+    return undefined;
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    return undefined;
+  }
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  return (value.length / 4) * 3 - padding;
+}
+
+function isFileLimits(value: unknown): value is { maxBytes: number } {
+  return (
+    isRecord(value) &&
+    typeof value.maxBytes === 'number' &&
+    Number.isInteger(value.maxBytes) &&
+    value.maxBytes >= 1 &&
+    value.maxBytes <= SESSION_FILE_MAX_BYTES_CEILING
+  );
+}
+
+function isFileListEntry(value: unknown): value is FileListEntry {
+  return (
+    isRecord(value) &&
+    typeof value.name === 'string' &&
+    value.name.length > 0 &&
+    UTF8.encode(value.name).length <= SESSION_FILE_COMPONENT_MAX_BYTES &&
+    typeof value.bytes === 'number' &&
+    Number.isInteger(value.bytes) &&
+    value.bytes >= 0 &&
+    typeof value.modifiedAt === 'string'
+  );
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+// --- #381 — save-point frame validators -------------------------------------
+
+const REQUEST_ID_PATTERN = /^[0-9a-fA-F-]{8,128}$/;
+const CREDENTIAL_MAX_CHARS = 65_536;
+
+function isRequestId(value: unknown): value is string {
+  return typeof value === 'string' && REQUEST_ID_PATTERN.test(value);
+}
+
+function isOptionalCredential(value: unknown): value is string | undefined {
+  return (
+    value === undefined ||
+    (typeof value === 'string' && value.length > 0 && value.length <= CREDENTIAL_MAX_CHARS)
+  );
+}
+
+function isSavePoint(value: unknown): value is SavePoint {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    /^[0-9a-f]{7,40}$/.test(value.id) &&
+    typeof value.time === 'string' &&
+    value.time.length > 0 &&
+    value.time.length <= 40 &&
+    (value.sessionId === null || isNonEmptyString(value.sessionId)) &&
+    (value.turn === null || isPositiveInt(value.turn)) &&
+    isNonNegativeInt(value.filesChanged) &&
+    Array.isArray(value.tags) &&
+    value.tags.length <= 64 &&
+    value.tags.every((tag) => typeof tag === 'string' && tag.length <= 64)
+  );
+}
+
+function isSavePointMemoryStatus(value: unknown): value is SavePointMemoryStatus {
+  return (
+    isRecord(value) &&
+    typeof value.ready === 'boolean' &&
+    (value.lastErrorCode === null ||
+      (typeof value.lastErrorCode === 'string' && value.lastErrorCode.length <= 64))
+  );
+}
+
+function isSavePointErrorCode(value: unknown): value is SavePointErrorCode {
+  return typeof value === 'string' && (SAVE_POINT_ERROR_CODES as readonly string[]).includes(value);
+}
+
+function isMemoryPushErrorCode(value: unknown): value is MemoryPushErrorCode {
+  return (
+    typeof value === 'string' && (MEMORY_PUSH_ERROR_CODES as readonly string[]).includes(value)
+  );
+}
+
 export function isSessionFrame(value: unknown): value is SessionFrame {
   if (!isRecord(value)) {
     return false;
@@ -446,7 +916,14 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
       return (
         typeof value.protocol === 'number' &&
         Number.isInteger(value.protocol) &&
-        isNonEmptyString(value.agentId)
+        isNonEmptyString(value.agentId) &&
+        (value.features === undefined ||
+          (Array.isArray(value.features) &&
+            value.features.every(
+              (feature) =>
+                typeof feature === 'string' &&
+                (SESSION_HOST_FEATURES as readonly string[]).includes(feature),
+            )))
       );
     case 'event':
       return isSessionEventDraft(value.event);
@@ -485,6 +962,157 @@ export function isSessionFrame(value: unknown): value is SessionFrame {
           value.bound === 'files' ||
           value.bound === 'depth')
       );
+    case 'file_put_begin':
+      return (
+        isTransferId(value.transferId) &&
+        isNonEmptyString(value.sessionId) &&
+        normalizeAgentRelativePath(value.path) !== undefined &&
+        isNonNegativeInt(value.bytes) &&
+        isFileLimits(value.limits) &&
+        value.bytes <= value.limits.maxBytes
+      );
+    case 'file_get':
+      return (
+        isTransferId(value.transferId) &&
+        normalizeAgentRelativePath(value.path) !== undefined &&
+        isFileLimits(value.limits)
+      );
+    case 'file_chunk': {
+      const decoded = base64Bytes(value.data);
+      return (
+        isTransferId(value.transferId) &&
+        isNonNegativeInt(value.chunkIndex) &&
+        decoded !== undefined &&
+        decoded <= SESSION_FILE_CHUNK_BYTES
+      );
+    }
+    case 'file_put_end':
+      return (
+        isTransferId(value.transferId) &&
+        typeof value.sha256 === 'string' &&
+        /^[0-9a-f]{64}$/.test(value.sha256)
+      );
+    case 'file_abort':
+    case 'file_end':
+      return isTransferId(value.transferId);
+    case 'file_chunk_ack':
+      return isTransferId(value.transferId) && isNonNegativeInt(value.chunkIndex);
+    case 'file_result':
+      return (
+        isTransferId(value.transferId) &&
+        typeof value.ok === 'boolean' &&
+        (value.code === undefined || isFileTransferCode(value.code)) &&
+        (value.bytes === undefined || isNonNegativeInt(value.bytes))
+      );
+    case 'file_list':
+      return (
+        isNonEmptyString(value.requestId) &&
+        typeof value.dir === 'string' &&
+        (SESSION_FILE_DIRS as readonly string[]).includes(value.dir)
+      );
+    case 'file_list_result':
+      return (
+        isNonEmptyString(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.entries === undefined ||
+          (Array.isArray(value.entries) &&
+            value.entries.length <= SESSION_FILE_LIST_MAX_ENTRIES &&
+            value.entries.every(isFileListEntry))) &&
+        (value.truncated === undefined || typeof value.truncated === 'boolean') &&
+        (value.code === undefined || isFileTransferCode(value.code))
+      );
+    case 'file_export':
+      return (
+        isTransferId(value.transferId) &&
+        parseArchiveDir(value.dir) !== undefined &&
+        isFileLimits(value.limits)
+      );
+    case 'file_import_begin':
+      return (
+        isTransferId(value.transferId) &&
+        parseArchiveDir(value.dir) !== undefined &&
+        isNonNegativeInt(value.bytes) &&
+        isFileLimits(value.limits) &&
+        value.bytes <= value.limits.maxBytes
+      );
+    case 'file_export_begin':
+    case 'file_import_result':
+      return (
+        isTransferId(value.transferId) &&
+        typeof value.ok === 'boolean' &&
+        (value.bytes === undefined || isNonNegativeInt(value.bytes)) &&
+        (value.entries === undefined || isNonNegativeInt(value.entries)) &&
+        (value.code === undefined || isFileTransferCode(value.code))
+      );
+    case 'save_point_list':
+      return isRequestId(value.requestId);
+    case 'save_point_revert':
+      return isRequestId(value.requestId) && parseSavePointCommit(value.commit) !== undefined;
+    case 'save_point_tag':
+      return (
+        isRequestId(value.requestId) &&
+        parseSavePointCommit(value.commit) !== undefined &&
+        parseSavePointTag(value.name) !== undefined
+      );
+    case 'save_point_list_result':
+      return (
+        isRequestId(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.savePoints === undefined ||
+          (Array.isArray(value.savePoints) &&
+            value.savePoints.length <= SAVE_POINT_LIST_MAX &&
+            value.savePoints.every(isSavePoint))) &&
+        (value.memory === undefined || isSavePointMemoryStatus(value.memory)) &&
+        (value.code === undefined || isSavePointErrorCode(value.code))
+      );
+    case 'save_point_op_result':
+      return (
+        isRequestId(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.commit === undefined ||
+          (typeof value.commit === 'string' && /^[0-9a-f]{7,40}$/.test(value.commit))) &&
+        (value.savePoint === undefined || isSavePoint(value.savePoint)) &&
+        (value.tag === undefined ||
+          (typeof value.tag === 'string' && value.tag.length > 0 && value.tag.length <= 64)) &&
+        (value.code === undefined || isSavePointErrorCode(value.code))
+      );
+    case 'memory_push':
+      return (
+        isRequestId(value.requestId) &&
+        parseMemoryRemoteUrl(value.url) !== undefined &&
+        (value.credentialName === undefined ||
+          (isNonEmptyString(value.credentialName) && value.credentialName.length <= 128)) &&
+        isOptionalCredential(value.credential)
+      );
+    case 'memory_push_result':
+      return (
+        isRequestId(value.requestId) &&
+        typeof value.ok === 'boolean' &&
+        (value.code === undefined || isMemoryPushErrorCode(value.code))
+      );
+    case 'memory_status':
+      return (
+        (value.state === 'ready' ||
+          value.state === 'save_point_failed' ||
+          value.state === 'push_failed') &&
+        (value.code === undefined ||
+          (typeof value.code === 'string' && value.code.length > 0 && value.code.length <= 64))
+      );
+    case 'memory_remote_set':
+      return (
+        (value.url === null || parseMemoryRemoteUrl(value.url) !== undefined) &&
+        (value.credentialName === null ||
+          (isNonEmptyString(value.credentialName) && value.credentialName.length <= 128))
+      );
+    case 'memory_credential_request':
+      return (
+        isRequestId(value.requestId) &&
+        isNonEmptyString(value.credentialName) &&
+        value.credentialName.length <= 128 &&
+        parseMemoryRemoteUrl(value.url) !== undefined
+      );
+    case 'memory_credential_reply':
+      return isRequestId(value.requestId) && isOptionalCredential(value.credential);
     default:
       return false;
   }
@@ -572,12 +1200,15 @@ export const SESSION_HOST_PATH = '/usr/local/bin/jukebox-session-host';
 /** The channel provider's binary allow-list — NOT `HARNESS_BINARIES`. */
 export const SESSION_CHANNEL_BINARIES = [SESSION_HOST_PATH] as const;
 
-/** Composed non-secret env (#354). No `JUKEBOX_SESSION_HOST`. */
+/** Composed non-secret env (#354). No `JUKEBOX_SESSION_HOST`.
+ *  `harnessKey` (#378) lets one session host binary select its ACP adapter;
+ *  an old console that never sets it leaves the host on its ocbox default. */
 export const SESSION_ENV_NAMES = {
   channelUrl: 'JUKEBOX_CHANNEL_URL',
   agentId: 'JUKEBOX_AGENT_ID',
   sessionCommand: 'JUKEBOX_SESSION_COMMAND', // JSON argv array
   permissionTimeout: 'JUKEBOX_PERMISSION_TIMEOUT_S', // mirrors the deploy setting
+  harnessKey: 'JUKEBOX_HARNESS',
 } as const;
 
 /** The provider-injected placeholder key; never set by the composer. */
@@ -666,6 +1297,44 @@ export const agentSessionCancelPath = (agentId: string, sessionId: string) =>
   `${agentSessionPath(agentId, sessionId)}/cancel`;
 export const agentSessionPermissionPath = (agentId: string, sessionId: string, requestId: string) =>
   `${agentSessionPath(agentId, sessionId)}/permissions/${enc(requestId)}`;
+
+// #379 — the Files API. Uploads and downloads travel over the session channel;
+// these paths are only the HTTP face.
+export const agentFilesPath = (agentId: string) => `/api/agents/${enc(agentId)}/files`;
+/** `path` is home-relative for downloads. */
+export const agentFileDownloadPath = (agentId: string, path: string) =>
+  `${agentFilesPath(agentId)}?path=${enc(path)}`;
+export const agentFileListPath = (agentId: string, dir: SessionFileDir) =>
+  `${agentFilesPath(agentId)}/list?dir=${enc(dir)}`;
+/** `path` is uploads-relative for uploads. */
+export const agentFileUploadPath = (
+  agentId: string,
+  input: { path: string; sessionId: string; count?: number },
+) => {
+  const q = new URLSearchParams({ path: input.path, sessionId: input.sessionId });
+  if (input.count !== undefined) {
+    q.set('count', String(input.count));
+  }
+  return `${agentFilesPath(agentId)}?${q.toString()}`;
+};
+
+export interface FileLimitsInfo {
+  maxFileBytes: number;
+  maxPerRequest: number;
+}
+export interface FileListResponse {
+  dir: SessionFileDir;
+  entries: FileListEntry[];
+  /** The host's frame budget cut the listing: `entries` is the sorted prefix. */
+  truncated: boolean;
+  limits: FileLimitsInfo;
+}
+export interface FileUploadResponse {
+  path: string;
+  bytes: number;
+  sha256: string;
+  notified: boolean;
+}
 
 export interface SessionSummary {
   id: string;

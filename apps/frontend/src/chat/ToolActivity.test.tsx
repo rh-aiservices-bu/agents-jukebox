@@ -3,12 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { ToolActivity } from './ToolActivity';
 
 describe('ToolActivity', () => {
-  it('is collapsed by default and keeps the summary out of the DOM', () => {
+  it('is collapsed by default with the summary in the compact row', () => {
     render(<ToolActivity name="bash" state="updated" summary="exit code 0" />);
     const toggle = screen.getByRole('button', { name: 'Tool call: bash' });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(toggle.tagName).toBe('BUTTON');
-    expect(screen.queryByText('exit code 0')).toBeNull();
+    expect(toggle).toHaveTextContent('exit code 0');
+    expect(screen.getByText('Running')).toBeInTheDocument();
   });
 
   it('expands on activation and shows the state copy plus the plain summary', () => {
@@ -31,7 +32,6 @@ describe('ToolActivity', () => {
       'aria-expanded',
       'true',
     );
-    expect(screen.getByText('Finished')).toBeInTheDocument();
     expect(screen.getByText('Done').closest('.pf-v6-c-label')).toHaveClass('pf-m-green');
   });
 

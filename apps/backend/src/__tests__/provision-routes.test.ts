@@ -8,6 +8,7 @@ import { Writable } from 'node:stream';
 import { agentSandboxName, type Offering } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 import { AgentVolumeError } from '../agents/volumes.js';
 import { createApp } from '../app.js';
@@ -46,6 +47,14 @@ const DOCUMENT = readFileSync(
   new URL('./fixtures/offerings/coding-assistant/agent.yaml', import.meta.url),
   'utf8',
 );
+
+// #382 — the shipped in-repository example, validated and provisioned as the
+// user's file would be (no fetch, no cluster).
+const DATA_ANALYSIS_DOCUMENT = readFileSync(
+  new URL('../../../../examples/offerings/data-analysis/agent.yaml', import.meta.url),
+  'utf8',
+);
+const DATA_ANALYSIS_OFFERING = parse(DATA_ANALYSIS_DOCUMENT) as Offering;
 
 function memoryRequests(): ProvisionRequestStore {
   const rows = new Map<
@@ -396,6 +405,14 @@ describe('#367 provisioning and setup', () => {
     const created = await ctx.store.getAgentWithShares(payload.agent.id);
     expect(created?.agent.offering?.image).toContain('@sha256:');
     expect(created?.agent.offering?.source).toMatchObject({ source: 'unverified' });
+    // #380 — the home card's recorded labels; the response projection stays
+    // identity-only (asserted above).
+    expect(created?.agent.offering).toMatchObject({
+      id: 'paul',
+      version: '1.3.1',
+      name: 'Paul',
+      role: 'Coding Assistant',
+    });
     expect(ctx.registry.agentSharedProviders.get(payload.agent.id)?.sort()).toEqual([
       'org-gitlab',
       'org-model-default',
@@ -408,6 +425,68 @@ describe('#367 provisioning and setup', () => {
     expect(audits[0]).toContain('"outcome":"provisioned"');
     // No document content or task input reaches the log.
     expect(ctx.log.join('\n')).not.toContain('repositoryUrl');
+  });
+
+  it('creates the data-analysis example offering from its file', async () => {
+    const confirmations = new Map(
+      DATA_ANALYSIS_OFFERING.contents.skills.map(
+        (skill) => [skill.id, skill.source.revision] as const,
+      ),
+    );
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: memoryRequests(),
+      firstTasks: new Map<string, { text: string; createdBy: string }>(),
+      skillInstalls: {
+        async listConfirmed() {
+          return confirmations;
+        },
+      },
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: {
+          offering: { document: DATA_ANALYSIS_DOCUMENT },
+          name: 'data-analysis-demo',
+          idempotencyKey: 'example-382-0001',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as {
+        agent: { id: string; offering: { id: string; version: string } };
+        setup: unknown;
+      };
+      expect(payload.agent.offering).toEqual({ id: 'data-analysis', version: '1.0.0' });
+      expect(payload.setup).toEqual({ ready: true, missing: [] });
+      const created = await ctx.store.getAgentWithShares(payload.agent.id);
+      expect(created?.agent.harness).toBe('hmbox');
+      expect(created?.agent.offering?.image).toBe(DATA_ANALYSIS_OFFERING.runtime.image);
+      expect(created?.agent.offering?.name).toBe('Data Analysis');
+      expect(created?.agent.offering?.role).toBe('Data Analysis Assistant');
+      expect(created?.agent.offering?.skillRevisions).toEqual(
+        DATA_ANALYSIS_OFFERING.contents.skills.map((skill) => ({
+          id: skill.id,
+          version: skill.version,
+          repository: skill.source.repository,
+          revision: skill.source.revision,
+          directory: skill.source.directory,
+        })),
+      );
+      expect(created?.agent.offering?.policyBaseline).toEqual(
+        DATA_ANALYSIS_OFFERING.openshell.policy,
+      );
+      expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(1);
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
   });
 
   it('stores the first task once, never in a log or audit line, and a replay does not duplicate it', async () => {
@@ -2276,6 +2355,10 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2330,8 +2413,11 @@ describe('#367 provisioning and setup', () => {
     await ctx.registry.replaceAgentSharedProviders(agent.id, ['org-model-default', 'org-gitlab']);
     const runtime = createFakeAgentRuntime({ statusOf: 'running', startStatus: 'running' });
     const registry = createChannelRegistry();
+    const memory = createMemorySessions();
     // A connected, skill-confirmed host (a sentinel socket: the registry only
-    // reads `readyState`/`send` and `send` records the frames).
+    // reads `readyState`/`send` and `send` records the frames). The drain
+    // handler is the channel's own ordered outbox walk (#374 r10): the
+    // readiness retry delivers through `requestDrain`, never a direct send.
     const sentinel = () => {
       const frames: Array<{ type: string; id?: string; command?: { kind: string } }> = [];
       const socket = {
@@ -2339,7 +2425,12 @@ describe('#367 provisioning and setup', () => {
         send: (data: string) => frames.push(JSON.parse(data)),
         close: () => undefined,
       } as unknown as import('ws').WebSocket;
-      registry.register(agent.id, socket);
+      const onDrainRequest = () => {
+        for (const row of memory.listUndelivered(agent.id)) {
+          registry.send(agent.id, { type: 'command', id: row.id, command: row.payload });
+        }
+      };
+      registry.register(agent.id, socket, onDrainRequest);
       // #375 — a command frame waits for the hello drain; a live host that
       // already drained is the state the readiness retry sees.
       registry.markReady(agent.id, socket);
@@ -2347,7 +2438,6 @@ describe('#367 provisioning and setup', () => {
       return { socket, frames };
     };
     const { frames } = sentinel();
-    const memory = createMemorySessions();
     await memory.firstTasks.record(agent.id, 'Deliver on readiness', OWNER.sub);
     const app = await createApp({
       auth: await testAuthDeps(),
@@ -2378,6 +2468,10 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2503,6 +2597,10 @@ describe('#367 provisioning and setup', () => {
       sessions: {
         ...memory,
         sessionResumeSupported: async () => true,
+        drainGuard: async (_agentId, run) => {
+          await run();
+          return 'ran' as const;
+        },
         frameRate: 100,
         permissionTimeoutS: 300,
         upsertSession: async () => undefined,
@@ -2755,6 +2853,105 @@ describe('#367 provisioning and setup', () => {
       ready: false,
       missing: [{ kind: 'connection', name: 'github' }],
     });
+  });
+
+  it('a crash between the intent write and the agent insert resumes on the intended id (#457)', async () => {
+    const ledger = memoryRequests();
+    // The first insert attempt simulates a process exit: it proves the
+    // ledger already names the id at that moment, then creates nothing.
+    let intendedAtInsert: string | null = null;
+    let crashed = false;
+    const store = {
+      ...ctx.store,
+      async createAgent(input: Parameters<MemoryAgentStore['createAgent']>[0]) {
+        intendedAtInsert = (await ledger.get(OWNER.sub, 'idem-key-0457'))?.intendedAgentId ?? null;
+        if (!crashed) {
+          crashed = true;
+          throw new Error('simulated process exit before the insert');
+        }
+        return ctx.store.createAgent(input);
+      },
+    };
+    const app = await buildApp({
+      store: store as MemoryAgentStore,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests: ledger,
+      networkGlobalAllow: ['*'],
+      lines: [],
+    });
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0457'),
+      });
+      expect(first.statusCode).toBe(500);
+      expect(intendedAtInsert).not.toBeNull();
+      const row = await ledger.get(OWNER.sub, 'idem-key-0457');
+      expect(row?.intendedAgentId).toBe(intendedAtInsert);
+      expect(row?.state).toBe('failed');
+      // The durable id from BEFORE the retry: the resumed attempt must reuse
+      // it, not mint and record a fresh one (which would also satisfy the
+      // wrapper's read below).
+      const recordedId = row?.intendedAgentId;
+      expect(recordedId).not.toBeNull();
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+
+      const retry = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0457'),
+      });
+      // This attempt performed the insert, so the route answers 201 (created).
+      expect(retry.statusCode).toBe(201);
+      const agents = await ctx.store.listOwnedAgents(OWNER.sub);
+      expect(agents).toHaveLength(1);
+      expect(agents[0]?.id).toBe(recordedId);
+      expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(1);
+      // The resumed attempt completed the provisioning: it started the agent
+      // once (the spec's "resumes and completes" row).
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a lost intent fence aborts before creating anything (#457)', async () => {
+    const ledger = memoryRequests();
+    const requests = {
+      ...ledger,
+      async recordIntendedAgent() {
+        return false;
+      },
+    };
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry: ctx.registry,
+      requests,
+      networkGlobalAllow: ['*'],
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0458'),
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json()).toMatchObject({ error: { code: 'provisioning_in_progress' } });
+      expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
+      expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(0);
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
   });
 });
 

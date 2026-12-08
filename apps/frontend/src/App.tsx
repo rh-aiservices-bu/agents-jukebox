@@ -62,6 +62,7 @@ import { AgentSetup } from './pages/AgentSetup';
 import { Login } from './pages/Login';
 import { NotFound } from './pages/NotFound';
 import { DEFAULT_ROUTE, LOGIN_ROUTE, routes } from './routes';
+import './App.css';
 
 /** #369 — the OAuth callback lands on `/`; restore the page a link pointed
  *  at before the login round trip. Read once (StrictMode re-renders see the
@@ -248,7 +249,7 @@ function Shell({ theme, onThemeChange }: { theme: Theme; onThemeChange: (theme: 
             </DrawerPanelContent>
           }
         >
-          <DrawerContentBody>
+          <DrawerContentBody className="aj-app-content">
             <Outlet />
           </DrawerContentBody>
         </DrawerContent>

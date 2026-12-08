@@ -12,6 +12,9 @@
  */
 import {
   AGENTS_LIST_MAX,
+  agentFileDownloadPath,
+  agentFileListPath,
+  agentFileUploadPath,
   agentSessionCancelPath,
   agentSessionEventsPath,
   agentSessionMessagesPath,
@@ -19,17 +22,27 @@ import {
   agentSessionPermissionPath,
   agentSessionStreamPath,
   agentSessionsPath,
+  type FileListResponse,
+  type FileUploadResponse,
   type PermissionDecisionRequest,
   type PermissionOption,
   type SessionAcceptedResponse,
   type SessionActionResponse,
   type SessionEventsResponse,
+  type SessionFileDir,
   type SessionListResponse,
   type SessionMessageRequest,
   type SessionSummary,
 } from '@agents-jukebox/shared';
 import { AGENT_GONE_MESSAGE, UNEXPECTED_ERROR_MESSAGE } from './agentApi';
-import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
+import {
+  ApiError,
+  AUTH_UNAUTHORIZED_EVENT,
+  apiFetch,
+  apiJson,
+  errorFromJson,
+  jsonRequest,
+} from './api';
 
 // The server's GET cap for both collections and stored events
 // (`AGENTS_LIST_MAX`); a backlog page shorter than this is the last one.
@@ -122,6 +135,75 @@ export function sessionStreamUrl(agentId: string, sessionId: string, afterSeq?: 
   return agentSessionStreamPath(agentId, sessionId, afterSeq);
 }
 
+// #379 — the Files API. Lists are small JSON; an upload is one raw-body POST
+// through the app's ONLY `XMLHttpRequest` (progress events), and a download is
+// a same-origin anchor so the browser streams the body to disk.
+export function listFiles(agentId: string, dir: SessionFileDir): Promise<FileListResponse> {
+  return apiJson<FileListResponse>(agentFileListPath(agentId, dir));
+}
+
+/** Same-origin URL for an `<a download>`; `path` is home-relative. */
+export function downloadFileUrl(agentId: string, path: string): string {
+  return agentFileDownloadPath(agentId, path);
+}
+
+export function uploadFile(input: {
+  agentId: string;
+  /** uploads-relative */
+  path: string;
+  sessionId: string;
+  count: number;
+  file: Blob;
+  onProgress?: (loaded: number, total: number) => void;
+}): Promise<FileUploadResponse> {
+  // Executor form (the frontend's ES2022 lib predates `Promise.withResolvers`);
+  // an XHR's event callbacks are the resolver owners.
+  return new Promise<FileUploadResponse>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(
+      'POST',
+      agentFileUploadPath(input.agentId, {
+        path: input.path,
+        sessionId: input.sessionId,
+        count: input.count,
+      }),
+    );
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        input.onProgress?.(event.loaded, event.total);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as FileUploadResponse);
+        } catch {
+          reject(
+            new ApiError(xhr.status, 'invalid_response', 'The server answered an unreadable body.'),
+          );
+        }
+        return;
+      }
+      if (xhr.status === 401) {
+        window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT));
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        body = undefined;
+      }
+      reject(errorFromJson(xhr.status, body));
+    };
+    xhr.onerror = () =>
+      reject(new ApiError(0, 'network_error', 'The server could not be reached.'));
+    xhr.onabort = () => reject(new ApiError(0, 'network_error', 'The upload was cancelled.'));
+    xhr.send(input.file);
+  });
+}
+
 // Fixed copy for the mapped codes. Exported for the tests; the copy never
 // carries a submitted value (invariant 3).
 export const AGENT_NOT_RUNNING_MESSAGE =
@@ -142,6 +224,18 @@ export const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Reload the pag
 export const INVALID_DECISION_MESSAGE = 'That answer is not one this approval request offered.';
 export const PERMISSION_GONE_MESSAGE = 'This approval request no longer exists.';
 export const PERMISSION_DECIDED_MESSAGE = 'This approval request was already answered.';
+
+// #379 — the Files copy (fixed strings, no submitted value). Exported for the
+// panel's pre-checks and the tests.
+export const INVALID_FILE_MESSAGE = 'That file is not available.';
+export const FILE_TOO_LARGE_MESSAGE = 'That file is larger than this deployment allows.';
+export const TOO_MANY_FILES_MESSAGE = 'Too many files in one upload. Choose fewer files.';
+export const FILE_TRANSFER_BUSY_MESSAGE =
+  'Another file is being transferred. Wait for it to finish.';
+export const FILE_TRANSFER_FAILED_MESSAGE = 'The file transfer failed. Try again.';
+export const FILE_TRANSFER_TIMEOUT_MESSAGE = 'The agent did not answer in time. Try again.';
+export const FILES_UNSUPPORTED_MESSAGE =
+  "This agent's image cannot transfer files. Recreate the agent with the current image.";
 
 // #375 — the waking state's failure copy (fixed strings, no submitted value).
 export const WAKE_TIMEOUT_MESSAGE =
@@ -193,6 +287,23 @@ export function mapSessionError(err: unknown): string {
       return PERMISSION_GONE_MESSAGE;
     case 'permission_already_decided':
       return PERMISSION_DECIDED_MESSAGE;
+    case 'invalid_file_path':
+    case 'file_not_found':
+      return INVALID_FILE_MESSAGE;
+    case 'file_too_large':
+      return FILE_TOO_LARGE_MESSAGE;
+    case 'too_many_files':
+      return TOO_MANY_FILES_MESSAGE;
+    case 'file_transfer_busy':
+      return FILE_TRANSFER_BUSY_MESSAGE;
+    case 'file_transfer_failed':
+      return FILE_TRANSFER_FAILED_MESSAGE;
+    case 'file_transfer_timeout':
+      return FILE_TRANSFER_TIMEOUT_MESSAGE;
+    case 'files_unsupported':
+      return FILES_UNSUPPORTED_MESSAGE;
+    case 'file_length_required':
+      return INVALID_REQUEST_MESSAGE;
     // #94/#375 — the max-running cap: the backend's fixed copy names the
     // limit and the remedy (stop an agent); never re-derive it client-side.
     case 'running_limit_reached':

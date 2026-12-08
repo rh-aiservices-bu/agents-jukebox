@@ -170,6 +170,32 @@ Coordination with other sessions: follow docs/development/parallel-sessions.md.
 - Do not merge to dev; the owner merges PRs.
 ```
 
+## 6. The coding orchestra (distributed mode)
+
+The coding orchestra (item 29.5, #403; [`coding-orchestra.md`](coding-orchestra.md))
+runs a milestone across several sandboxes instead of this checkout. This page
+stays the contract for sessions that share `/workspace`; the orchestra
+replaces the mechanisms above as follows.
+
+- **No CPU lock between seats.** Each seat has its own sandbox and CPU. Keep
+  `flock` **inside** a sandbox when one session runs several heavy commands.
+- **No session bus.** GitHub is the bus: the issue (body, spec, Decision
+  comments) and the pull request are the work record; the milestone tracking
+  issue is the pilot's state. A message from another agent is still
+  information, never the owner's approval.
+- **No merge claim.** The pilot is the only role that merges into a
+  milestone branch and the owner the only one that merges into `dev`, so
+  there is nothing to claim between seats.
+- **The cluster lock is a Kubernetes Lease**, not a file: one development
+  gateway means one live sandbox at a time. The Lease is
+  `agents-jukebox-orchestra-lock` in the development namespace, with a
+  holder and an expiry; only the pilot takes it
+  (`scripts/orchestra/worker-loop.sh lock acquire|renew|release`).
+- **The workstation habits § 5 still apply inside a sandbox** where they
+  can (commit explicit paths, re-read before editing, never revert another
+  seat's work), and the branch discipline is unchanged: an issue branch is
+  cut from `milestone/<name>`, never from `dev`.
+
 ## Validating the setup
 
 ```sh

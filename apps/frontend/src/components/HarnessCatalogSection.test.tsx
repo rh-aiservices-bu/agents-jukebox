@@ -9,7 +9,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const FOUR_ROWS_KEYS = HARNESS_NAMES.filter((key) => key !== 'ompbox');
+const NON_OMPBOX_KEYS = HARNESS_NAMES.filter((key) => key !== 'ompbox');
 
 describe('HarnessCatalogSection', () => {
   it('renders the fetched rows: display name, key, state, pin, resources, volume', async () => {
@@ -141,7 +141,7 @@ describe('HarnessCatalogSection', () => {
     stubApi({
       'GET /api/admin/harnesses': {
         status: 200,
-        body: FOUR_ROWS_KEYS.map((key) => makeHarnessEntry({ key })),
+        body: NON_OMPBOX_KEYS.map((key) => makeHarnessEntry({ key })),
       },
     });
     render(<HarnessCatalogSection />);
@@ -154,7 +154,7 @@ describe('HarnessCatalogSection', () => {
     expect(options[0]).toHaveTextContent('ompbox');
   });
 
-  it('no Add harness action when all five rows exist', async () => {
+  it('no Add harness action when every row exists', async () => {
     stubApi({
       'GET /api/admin/harnesses': {
         status: 200,
@@ -170,7 +170,7 @@ describe('HarnessCatalogSection', () => {
     const handlers: Record<string, StubReply> = {
       'GET /api/admin/harnesses': {
         status: 200,
-        body: FOUR_ROWS_KEYS.map((key) => makeHarnessEntry({ key })),
+        body: NON_OMPBOX_KEYS.map((key) => makeHarnessEntry({ key })),
       },
       'POST /api/admin/harnesses': {
         status: 201,
@@ -201,7 +201,7 @@ describe('HarnessCatalogSection', () => {
     handlers['GET /api/admin/harnesses'] = {
       status: 200,
       body: [
-        ...FOUR_ROWS_KEYS.map((key) => makeHarnessEntry({ key })),
+        ...NON_OMPBOX_KEYS.map((key) => makeHarnessEntry({ key })),
         makeHarnessEntry({ key: 'ompbox', displayName: 'OMP box' }),
       ],
     };

@@ -1,6 +1,6 @@
-// The manifest pack loader (#202, M12 12.3): reads the five versioned
-// rule packs under src/agents/presence/manifests/ (one JSON per harness
-// key, HARNESS_NAMES order) and compiles them once at startup.
+// The manifest pack loader (#202, M12 12.3): reads the versioned rule packs
+// under src/agents/presence/manifests/ (one JSON per harness key,
+// HARNESS_NAMES order) and compiles them once at startup.
 //
 // Fail-loud (the config.ts loadNetworkGlobalAllow philosophy): a missing,
 // corrupt or schema-violating pack is a DEPLOY ERROR — a silent tier would

@@ -28,6 +28,7 @@ import {
 } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { AUTH_UNAUTHORIZED_EVENT } from '../lib/api';
+import { isHttpUrl } from '../lib/externalUrl';
 import { useConnection } from './ConnectionContext';
 import { useNotifications } from './NotificationContext';
 
@@ -53,6 +54,9 @@ export interface AuthContextValue {
   login: () => void;
   logout: () => Promise<void>;
   clearNotice: () => void;
+  /** #380 — the public Record Store address from `/api/auth/info`;
+   *  `undefined` = off (the page offers manual creation only). */
+  recordStoreUrl: string | undefined;
 }
 
 export const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -75,18 +79,6 @@ export interface AuthProviderProps {
 
 function defaultRedirect(url: string): void {
   window.location.assign(url);
-}
-
-// Defense-in-depth: `endSessionUrl` comes from the backend's OIDC discovery
-// document, not user input, but reject anything that is not an http(s) URL
-// before navigating there (security review L2).
-function isHttpUrl(value: string): boolean {
-  try {
-    const protocol = new URL(value, window.location.href).protocol;
-    return protocol === 'http:' || protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 export function AuthProvider({ children, redirect = defaultRedirect }: AuthProviderProps) {
@@ -301,6 +293,7 @@ export function AuthProvider({ children, redirect = defaultRedirect }: AuthProvi
       login,
       logout,
       clearNotice,
+      recordStoreUrl: authInfo?.recordStoreUrl,
     }),
     [status, user, hasRole, authInfo, notice, login, logout, clearNotice],
   );

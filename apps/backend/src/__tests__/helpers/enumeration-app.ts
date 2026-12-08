@@ -205,6 +205,10 @@ export async function createEnumerationApp(deps?: {
       permissions: sessions.permissions,
       permissionTimeoutS: 300,
       sessionResumeSupported: async () => false,
+      drainGuard: async (_agentId, run) => {
+        await run();
+        return 'ran' as const;
+      },
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
     },
@@ -259,4 +263,8 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   '/api/agents/:id/sessions/:sid',
   // #356 — the permission decision route.
   '/api/agents/:id/sessions/:sid/permissions/:requestId',
+  // #379 — the Files routes (list + download share the agent gate; the
+  // upload's one unsafe route is in ROUTE_EVENTS).
+  '/api/agents/:id/files',
+  '/api/agents/:id/files/list',
 ];

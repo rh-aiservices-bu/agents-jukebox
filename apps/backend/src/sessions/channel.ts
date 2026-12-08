@@ -29,6 +29,7 @@ import {
   type Agent,
   CONSOLE_CHANNEL_PATH_PREFIX,
   checkSessionEventDraft,
+  isSessionFrame,
   type OfferingSkillRevision,
   SESSION_CLOSE_FOREIGN,
   SESSION_CLOSE_FRAME_TOO_LARGE,
@@ -65,7 +66,9 @@ import {
   type UpgradeRoute,
 } from '../upgrade.js';
 import type { ChannelKeyStore } from './channel-credential.js';
+import type { FileTransfers } from './files.js';
 import { deliverGatedFirstTask } from './first-task.js';
+import type { MemoryBroker } from './memory.js';
 import { permissionRequestInput } from './permissions.js';
 import { type ChannelRegistry, createChannelRegistry } from './registry.js';
 
@@ -210,6 +213,14 @@ export interface SessionChannelDeps {
   /** #369 r2 — the full setup readiness (the `GET /setup` computation). The
    *  task is delivered only when it is true; absent = fail closed. */
   isSetupReady?: (agentId: string) => Promise<boolean>;
+  /** #462 — runs the ordered walk under the agents row `FOR NO KEY UPDATE`
+   *  lock and re-checks the stop token INSIDE it. The stop-intent write takes
+   *  `FOR UPDATE` on the same row, so a marker can never land between the
+   *  token read and a send: the walk either runs with no stop in flight, or
+   *  it does not run at all. `stopped` = a dispatch is in flight (the walk
+   *  did not run); `absent` = the agent row is gone. Required (compile-time
+   *  wiring); DB-free tests pass a stub that just runs the walk. */
+  drainGuard: (agentId: string, run: () => Promise<void>) => Promise<'ran' | 'stopped' | 'absent'>;
   /** The console-side fetcher; absent means every declared skill fails the
    *  start (`skill_install_failed`), never a prompt without its skills. */
   skills?: SkillDelivery;
@@ -217,6 +228,21 @@ export interface SessionChannelDeps {
   skillInstallTimeoutMs?: number;
   /** #368 — the recorded start failure #367's setup status surfaces. */
   setOfferingStartError?: (agentId: string, error: string | null) => Promise<unknown>;
+  /** #379 — the file transfer broker: the hello's `features` marks the agent
+   *  file-capable and inbound file frames are dispatched to it. */
+  files?: FileTransfers;
+  /** #381 — the save-point broker: the hello's `memory` feature and the
+   *  result frames are dispatched to it. */
+  memory?: MemoryBroker;
+  /** #381 — the remote row at hello, so a restarted host knows to push after
+   *  every commit (URL + credential NAME only). `undefined` = no remote
+   *  configured; the channel then sends no frame at all. */
+  memoryRemoteConfig?: (
+    agentId: string,
+  ) => Promise<{ url: string; credentialName: string | null } | undefined>;
+  /** #381 — the push-time credential lookup (the in-memory relay); the value
+   *  rides one reply frame and is never logged or stored. */
+  memoryCredential?: (agentId: string, credentialName: string) => string | undefined;
 }
 
 // #361 — one presence chain per agent: the session-tier write and the close
@@ -242,6 +268,9 @@ function enqueuePresence(agentId: string, run: () => Promise<void>): Promise<voi
 interface ChannelState {
   hello: boolean;
   closeReason: string;
+  /** #488 — the last inbound frame type, for the close line (a type is
+   *  metadata, never content). Diagnoses a `4410 unexpected_frame`. */
+  frameType: string | null;
   events: number;
   commands: number;
 }
@@ -420,7 +449,13 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
 
   function attach(ws: WebSocket, lookup: ChannelLookup): void {
     const { agentId } = lookup;
-    const state: ChannelState = { hello: false, closeReason: 'peer', events: 0, commands: 0 };
+    const state: ChannelState = {
+      hello: false,
+      closeReason: 'peer',
+      frameType: null,
+      events: 0,
+      commands: 0,
+    };
     let tokens = frameRate * 2;
     let lastRefill = Date.now();
     // #368 r7 — install chunk ACKs are admitted against their OWN budget: the
@@ -503,30 +538,63 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       if (!registry.isCurrent(agentId, ws) || !registry.canExecute(agentId)) {
         return;
       }
+      // #462 — each page's SEND runs under the agents row lock with the
+      // durable stop token re-checked inside (`drainGuard`). A marker write
+      // waits for that lock, so it can never slip between the token read and
+      // a send; its own prompt guard then sees the delivered row and aborts.
+      // The callback does no database work (the page was read before the
+      // lock), so the guard itself is the only pool checkout while held. A
+      // socket whose send is refused stays replay-pending and the registry
+      // records `stopHeld`, so the claim's post-finish drain (or the
+      // replacement host's hello) starts the walk again.
       const sent = new Set<string>();
-      for (;;) {
-        for (const sessionId of await deps.outboxStore.listPendingSessions(agentId)) {
-          let after: number | undefined;
-          for (;;) {
-            const pending = await deps.outboxStore.listUndelivered(
-              agentId,
-              sessionId,
-              OUTBOX_FLUSH_LIMIT,
-              after,
-            );
-            for (const row of pending) {
-              if (sent.has(row.id)) {
-                continue;
+      const walk = async (): Promise<'ran' | 'stopped' | 'absent'> => {
+        for (;;) {
+          for (const sessionId of await deps.outboxStore.listPendingSessions(agentId)) {
+            let after: number | undefined;
+            for (;;) {
+              const pending = await deps.outboxStore.listUndelivered(
+                agentId,
+                sessionId,
+                OUTBOX_FLUSH_LIMIT,
+                after,
+              );
+              const rows = pending.filter((row) => !sent.has(row.id));
+              if (rows.length > 0) {
+                const outcome = await deps.drainGuard(agentId, async () => {
+                  for (const row of rows) {
+                    sent.add(row.id);
+                    send(ws, { type: 'command', id: row.id, command: row.payload });
+                    state.commands += 1;
+                  }
+                });
+                if (outcome !== 'ran') {
+                  return outcome;
+                }
               }
-              sent.add(row.id);
-              send(ws, { type: 'command', id: row.id, command: row.payload });
-              state.commands += 1;
+              if (pending.length < OUTBOX_FLUSH_LIMIT) {
+                break;
+              }
+              after = pending.at(-1)?.acceptSeq;
             }
-            if (pending.length < OUTBOX_FLUSH_LIMIT) {
-              break;
-            }
-            after = pending.at(-1)?.acceptSeq;
           }
+          if (!registry.takeQueued(agentId, ws)) {
+            break;
+          }
+        }
+        return 'ran';
+      };
+      for (;;) {
+        const outcome = await walk();
+        if (outcome !== 'ran') {
+          registry.markStopHeld(agentId, ws);
+          // A drain request can race the walk (the stop's finish clears the
+          // token, then asks for the walk): consume it and retry once the
+          // token is clear; otherwise the request itself starts it.
+          if (!registry.takeQueued(agentId, ws)) {
+            return;
+          }
+          continue;
         }
         if (!registry.takeQueued(agentId, ws)) {
           break;
@@ -830,7 +898,11 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       });
     };
 
-    const onHello = async (frame: { protocol: number; agentId: string }): Promise<void> => {
+    const onHello = async (frame: {
+      protocol: number;
+      agentId: string;
+      features: string[] | undefined;
+    }): Promise<void> => {
       if (state.hello) {
         close(SESSION_CLOSE_PROTOCOL, 'duplicate_hello');
         return;
@@ -864,7 +936,37 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       }
       const previous = registry.register(agentId, ws, requestDrain);
       if (previous !== undefined) {
+        // #379 — a replaced channel's transfers cannot be answered; fail them
+        // before the successor's capability is recorded.
+        deps.files?.abortAgent(agentId);
+        deps.memory?.abortAgent(agentId);
         closeWith(previous, SESSION_CLOSE_REPLACED, 'replaced');
+      }
+      deps.files?.setSupported(agentId, frame.features?.includes('files') === true);
+      deps.memory?.setSupported(agentId, frame.features?.includes('memory') === true);
+      if (frame.features?.includes('memory') === true && deps.memoryRemoteConfig !== undefined) {
+        // The host keeps no copy across restarts: hand it the current remote
+        // (URL + credential NAME only) so the per-turn push works from the
+        // first commit. Only a CONFIGURED remote is sent: a host built
+        // before this frame's validator (the 0.1.0-23 pin, from 512ba1929)
+        // closes the channel on any `memory_remote_set`, so an agent with no
+        // remote must get no frame at all. "Cleared" is the row's absence —
+        // migration 039 clears by DELETE and `url` is NOT NULL — so a cleared
+        // agent is the same no-row case: send nothing (a live host already got
+        // its null reset from the PUT route).
+        void deps
+          .memoryRemoteConfig(agentId)
+          .then((remote) => {
+            if (remote === undefined || remote.url.length === 0) {
+              return;
+            }
+            send(ws, {
+              type: 'memory_remote_set',
+              url: remote.url,
+              credentialName: remote.credentialName,
+            });
+          })
+          .catch(() => undefined);
       }
       deps.log.info({ agentId }, 'session channel open');
       try {
@@ -1049,6 +1151,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         return;
       }
       const frame = parsed as Record<string, unknown>;
+      state.frameType = typeof frame.type === 'string' ? frame.type : null;
       if (
         frame.type === 'command_ack' &&
         typeof frame.id === 'string' &&
@@ -1059,6 +1162,17 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         // Refund the token this ACK consumed: install bookkeeping has its own
         // bound (chunks actually sent) and never borrows from the general
         // limiter the prompts/events depend on.
+        tokens = Math.min(frameRate * 2, tokens + 1);
+      }
+      // #379 — the same refund for bulk file frames, ONLY while a matching
+      // transfer is active: a 100 MB download must not trip 4412, while every
+      // non-transfer frame still spends a token normally (A12, the #368
+      // install-ACK pattern).
+      if (
+        (frame.type === 'file_chunk' || frame.type === 'file_chunk_ack') &&
+        typeof frame.transferId === 'string' &&
+        deps.files?.ownsTransfer(agentId, frame.transferId) === true
+      ) {
         tokens = Math.min(frameRate * 2, tokens + 1);
       }
       switch (frame.type) {
@@ -1072,7 +1186,19 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
             close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
             return;
           }
-          await onHello({ protocol: frame.protocol, agentId: frame.agentId });
+          if (
+            frame.features !== undefined &&
+            (!Array.isArray(frame.features) ||
+              frame.features.some((feature) => typeof feature !== 'string'))
+          ) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_hello');
+            return;
+          }
+          await onHello({
+            protocol: frame.protocol,
+            agentId: frame.agentId,
+            features: frame.features as string[] | undefined,
+          });
           return;
         }
         case 'event': {
@@ -1146,6 +1272,82 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           });
           return;
         }
+        case 'memory_credential_request': {
+          // #381 — the host asks for the relayed value at push time. The
+          // value rides only this reply frame; no log line carries it.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame) || frame.type !== 'memory_credential_request') {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          // #381 r3 — the reply is scoped to the agent's configured remote:
+          // only the exact credential NAME that remote row carries (and only
+          // while the row has a URL) may be answered. The host also names the
+          // exact URL it is about to push: a row the owner changed meanwhile
+          // (same name, new URL) must never lend its credential to the older
+          // URL, so both must match. Any other case is refused with no value,
+          // and the relay is never consulted for it.
+          const remote = await deps
+            .memoryRemoteConfig?.(agentId)
+            .catch(() => undefined as { url: string; credentialName: string | null } | undefined);
+          const credential =
+            remote !== undefined &&
+            remote.url.length > 0 &&
+            remote.credentialName !== null &&
+            remote.credentialName === frame.credentialName &&
+            remote.url === frame.url
+              ? deps.memoryCredential?.(agentId, frame.credentialName)
+              : undefined;
+          send(ws, {
+            type: 'memory_credential_reply',
+            requestId: frame.requestId,
+            ...(typeof credential === 'string' && credential.length > 0 ? { credential } : {}),
+          });
+          return;
+        }
+        case 'save_point_list_result':
+        case 'save_point_op_result':
+        case 'memory_push_result':
+        case 'memory_status': {
+          // #381 — host → console results answer an active request; a host
+          // never sends them unsolicited.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame)) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.memory?.handleFrame(agentId, frame) !== true) {
+            close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+          }
+          return;
+        }
+        case 'file_result':
+        case 'file_chunk':
+        case 'file_end':
+        case 'file_list_result':
+        case 'file_export_begin':
+        case 'file_import_result': {
+          // #379 — host → console file frames answer an active transfer; a
+          // host never sends them unsolicited.
+          if (!state.hello) {
+            close(SESSION_CLOSE_PROTOCOL, 'hello_required');
+            return;
+          }
+          if (!isSessionFrame(frame)) {
+            close(SESSION_CLOSE_PROTOCOL, 'invalid_frame');
+            return;
+          }
+          if (deps.files?.handleFrame(agentId, frame) !== true) {
+            close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
+          }
+          return;
+        }
         default:
           close(SESSION_CLOSE_PROTOCOL, 'unexpected_frame');
       }
@@ -1198,6 +1400,9 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       // queue (prior errors swallowed) so an in-flight status write always
       // lands before the clear — otherwise it could resurrect the tier.
       if (registry.remove(agentId, ws)) {
+        // #379 — the channel is gone: fail its transfer and clear support.
+        deps.files?.abortAgent(agentId);
+        deps.memory?.abortAgent(agentId);
         void enqueuePresence(agentId, async () => {
           // A successor may have registered before this clear's turn: its
           // tier is live, so the predecessor must not clear it.
@@ -1219,6 +1424,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           agentId,
           closeCode: code,
           reason: state.closeReason,
+          frameType: state.frameType,
           events: state.events,
           commands: state.commands,
         },

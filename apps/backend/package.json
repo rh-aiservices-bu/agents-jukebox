@@ -1,12 +1,12 @@
 {
   "name": "@agents-jukebox/backend",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "mkdir -p ../../logs && tsx watch src/index.ts 2>&1 | tee ../../logs/backend.log",
     "build": "tsc --build && rm -rf dist/db/migrations && mkdir -p dist/db && cp -R src/db/migrations dist/db/ && mkdir -p dist/agents/presence && cp -R src/agents/presence/manifests dist/agents/presence/ && mkdir -p dist/offerings && cp -R src/offerings/schemas dist/offerings/",
-    "test": "vitest run",
+    "test": "vitest run --exclude '**/*.integration.test.ts' && vitest run '.integration.test' --no-file-parallelism",
     "typecheck": "tsc --build",
     "clean": "rm -rf dist"
   },
@@ -15,7 +15,7 @@
     "@ai-openshell/sdk": "^0.1.11",
     "@fastify/cookie": "11.1.2",
     "@fastify/jwt": "10.2.2",
-    "@fastify/rate-limit": "11.2.2",
+    "@fastify/rate-limit": "11.3.0",
     "@fastify/static": "11.0.0",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",

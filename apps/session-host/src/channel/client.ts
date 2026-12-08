@@ -7,9 +7,11 @@ import {
   isSessionFrame,
   SESSION_CLOSE_PROTOCOL,
   SESSION_FRAME_MAX_BYTES,
+  SESSION_HOST_FEATURES,
   SESSION_PROTOCOL_VERSION,
   type SessionFrame,
   type SessionHelloFrame,
+  type SessionHostFeature,
 } from '@agents-jukebox/shared';
 import WebSocket from 'ws';
 
@@ -30,6 +32,8 @@ export interface ChannelOptions {
   token?: string;
   log: Logger;
   handlers: ChannelHandlers;
+  /** #381 — advertised capabilities; default is the full compile-time set. */
+  features?: readonly SessionHostFeature[];
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   backoffBaseMs?: number;
@@ -76,6 +80,28 @@ export class ChannelClient {
     }
   }
 
+  /** Send one frame and resolve when the socket flushed it (file-chunk
+   *  backpressure). false when no OPEN socket accepted it or it closed
+   *  mid-write. */
+  sendAsync(frame: SessionFrame): Promise<boolean> {
+    const socket = this.socket;
+    if (socket === undefined || socket.readyState !== OPEN) {
+      return Promise.resolve(false);
+    }
+    const payload = JSON.stringify(frame);
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    try {
+      // #488 — Node's write callback reports success as `null`; ws forwards
+      // it verbatim, so `=== undefined` read every flushed chunk as a failure.
+      socket.send(payload, (err?: Error | null) => {
+        resolve(err == null && this.socket === socket);
+      });
+    } catch {
+      resolve(false);
+    }
+    return promise;
+  }
+
   stop(): void {
     this.stopped = true;
     this.clearTimers();
@@ -106,6 +132,7 @@ export class ChannelClient {
         type: 'hello',
         protocol: SESSION_PROTOCOL_VERSION,
         agentId: this.options.agentId,
+        features: [...(this.options.features ?? SESSION_HOST_FEATURES)],
       };
       socket.send(JSON.stringify(hello));
       this.startHeartbeat(socket);

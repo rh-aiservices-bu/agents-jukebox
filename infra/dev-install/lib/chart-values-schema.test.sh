@@ -238,4 +238,16 @@ fi
 expect_rejected "an approved registry with a tag" approvedRegistries 'pattern' \
   "the registry pattern" --set-json 'offerings.approvedRegistries=["quay.io/repo:latest"]'
 
+# 25-27. #401 — the agent-volume access and binding modes are enums: an
+#        unknown spelling fails the render (the backend loader would refuse it
+#        at boot), and the shipped single-attach defaults render the env.
+expect_rejected "agentVolumes.accessMode unknown" accessMode 'must be one of' \
+  "the allowed access modes" --set agentVolumes.accessMode=ReadWrite
+expect_rejected "agentVolumes.bindingMode unknown" bindingMode 'must be one of' \
+  "the allowed binding modes" --set agentVolumes.bindingMode=FirstConsumer
+if expect_renders "the shipped agent-volume defaults"; then
+  expect_env "the shipped agent-volume defaults" AGENT_VOLUME_ACCESS_MODE ReadWriteOnce
+  expect_env "the shipped agent-volume defaults" AGENT_VOLUME_BINDING_MODE Immediate
+fi
+
 exit "$fail"

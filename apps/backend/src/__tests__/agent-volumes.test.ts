@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  type AgentVolumeConfig,
   AgentVolumeError,
   agentVolumeName,
   composeAgentPvc,
@@ -24,9 +25,14 @@ function makeFakeRequest(
   return { request, calls };
 }
 
-function config(overrides?: Partial<ReturnType<typeof loadAgentVolumeConfig>>) {
+function config(overrides?: Partial<AgentVolumeConfig>) {
   return {
     storageClass: 'ocs-external-storagecluster-cephfs',
+    // The #79 fixture keeps the historical RWX/Immediate pairing so every
+    // existing expectation stays a byte-identical manifest; #401's own tests
+    // override these.
+    accessMode: 'ReadWriteMany' as const,
+    bindingMode: 'Immediate' as const,
     size: '10Gi',
     bindTimeoutMs: 5000,
     namespace: 'openshell',
@@ -52,6 +58,7 @@ describe('composeAgentPvc', () => {
         agentId: AGENT_ID,
         workspace: 'default',
         storageClass: 'ocs-external-storagecluster-cephfs',
+        accessMode: 'ReadWriteMany',
         size: '10Gi',
       }),
     ).toEqual({
@@ -73,11 +80,25 @@ describe('composeAgentPvc', () => {
     });
   });
 
+  it('#401 — accessMode is the one the deployment configured', () => {
+    const pvc = composeAgentPvc({
+      agentId: AGENT_ID,
+      workspace: 'default',
+      storageClass: '',
+      accessMode: 'ReadWriteOnce',
+      size: '10Gi',
+    });
+    // The composer's own output: a structural read, not external input.
+    const spec = pvc.spec as { accessModes: string[] };
+    expect(spec.accessModes).toEqual(['ReadWriteOnce']);
+  });
+
   it('omits storageClassName when storageClass is empty (cluster default)', () => {
     const pvc = composeAgentPvc({
       agentId: AGENT_ID,
       workspace: 'default',
       storageClass: '',
+      accessMode: 'ReadWriteMany',
       size: '10Gi',
     });
     expect('storageClassName' in (pvc.spec as Record<string, unknown>)).toBe(false);
@@ -88,6 +109,10 @@ describe('loadAgentVolumeConfig', () => {
   it('defaults — no env set', () => {
     expect(loadAgentVolumeConfig({})).toEqual({
       storageClass: '',
+      // #401 — single-attach storage is the normal case, and #79's
+      // create-time Bound wait is kept as the default behaviour.
+      accessMode: 'ReadWriteOnce',
+      bindingMode: 'Immediate',
       size: '10Gi',
       bindTimeoutMs: 60_000,
       namespace: undefined,
@@ -98,11 +123,29 @@ describe('loadAgentVolumeConfig', () => {
     expect(
       loadAgentVolumeConfig({
         AGENT_VOLUME_STORAGE_CLASS: 'custom-class',
+        AGENT_VOLUME_ACCESS_MODE: 'ReadWriteMany',
+        AGENT_VOLUME_BINDING_MODE: 'WaitForFirstConsumer',
         AGENT_VOLUME_SIZE: '20Gi',
         AGENT_VOLUME_BIND_TIMEOUT_MS: '1000',
         AGENT_VOLUME_NAMESPACE: 'ns',
       }),
-    ).toEqual({ storageClass: 'custom-class', size: '20Gi', bindTimeoutMs: 1000, namespace: 'ns' });
+    ).toEqual({
+      storageClass: 'custom-class',
+      accessMode: 'ReadWriteMany',
+      bindingMode: 'WaitForFirstConsumer',
+      size: '20Gi',
+      bindTimeoutMs: 1000,
+      namespace: 'ns',
+    });
+  });
+
+  it('#401 — an unknown access mode or binding mode fails at boot', () => {
+    expect(() => loadAgentVolumeConfig({ AGENT_VOLUME_ACCESS_MODE: 'ReadWrite' })).toThrow(
+      /AGENT_VOLUME_ACCESS_MODE/,
+    );
+    expect(() => loadAgentVolumeConfig({ AGENT_VOLUME_BINDING_MODE: 'Immediate ' })).toThrow(
+      /AGENT_VOLUME_BINDING_MODE/,
+    );
   });
 
   it('throws on a malformed size', () => {
@@ -152,6 +195,7 @@ describe('createAgentVolumes.provision', () => {
         agentId: AGENT_ID,
         workspace: 'default',
         storageClass: 'ocs-external-storagecluster-cephfs',
+        accessMode: 'ReadWriteMany',
         size: '10Gi',
       }),
     );
@@ -159,6 +203,105 @@ describe('createAgentVolumes.provision', () => {
     expect(calls[1]?.path).toBe(
       `/api/v1/namespaces/openshell/persistentvolumeclaims/${volumeName}`,
     );
+  });
+
+  // #401 — a WaitForFirstConsumer claim binds only once its first pod
+  // schedules, so provision must NOT wait: it creates the claim and the wait
+  // moves to awaitBound, which the runtime calls after the sandbox exists.
+  it('WaitForFirstConsumer — provision creates the claim and does not wait (#401)', async () => {
+    const { request, calls } = makeFakeRequest((req) => {
+      if (req.method === 'POST') return { status: 201, body: '' };
+      return { status: 200, body: JSON.stringify({ status: { phase: 'Pending' } }) };
+    });
+    const volumes = createAgentVolumes({
+      config: config({ bindingMode: 'WaitForFirstConsumer', accessMode: 'ReadWriteOnce' }),
+      workspace: 'default',
+      request,
+      // Left unbound forever: a wait here would loop to the deadline.
+      sleep: async () => {},
+    });
+
+    await expect(
+      volumes.provision({ agentId: AGENT_ID, volumeName: agentVolumeName(AGENT_ID) }),
+    ).resolves.toBeUndefined();
+    // One POST, no Bound GET — the claim is created and the route answers.
+    expect(calls.map((c) => c.method)).toEqual(['POST']);
+    expect(calls[0]?.body).toEqual(
+      composeAgentPvc({
+        agentId: AGENT_ID,
+        workspace: 'default',
+        storageClass: 'ocs-external-storagecluster-cephfs',
+        accessMode: 'ReadWriteOnce',
+        size: '10Gi',
+      }),
+    );
+  });
+
+  it('awaitBound — resolves once the claim the sandbox just bound reports Bound (#401)', async () => {
+    let getCount = 0;
+    const { request, calls } = makeFakeRequest((req) => {
+      expect(req.method).toBe('GET');
+      getCount += 1;
+      return {
+        status: 200,
+        body: JSON.stringify({ status: { phase: getCount === 1 ? 'Pending' : 'Bound' } }),
+      };
+    });
+    const volumes = createAgentVolumes({
+      config: config({ bindingMode: 'WaitForFirstConsumer' }),
+      workspace: 'default',
+      request,
+      sleep: async () => {},
+    });
+
+    await expect(volumes.awaitBound(agentVolumeName(AGENT_ID))).resolves.toBeUndefined();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.path).toBe(
+      `/api/v1/namespaces/openshell/persistentvolumeclaims/${agentVolumeName(AGENT_ID)}`,
+    );
+  });
+
+  it('awaitBound — a claim that never binds is the named bind_timeout (#401)', async () => {
+    const { request } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({ status: { phase: 'Pending' } }),
+    }));
+    let t = 0;
+    const volumes = createAgentVolumes({
+      config: config({ bindingMode: 'WaitForFirstConsumer', bindTimeoutMs: 10 }),
+      workspace: 'default',
+      request,
+      sleep: async () => {
+        t += 20;
+      },
+      now: () => t,
+    });
+
+    await expect(volumes.awaitBound(agentVolumeName(AGENT_ID))).rejects.toMatchObject({
+      code: 'bind_timeout',
+    });
+  });
+
+  it('awaitBound — an Immediate claim that is already Bound costs one GET (#401)', async () => {
+    const { request, calls } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({ status: { phase: 'Bound' } }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(volumes.awaitBound(agentVolumeName(AGENT_ID))).resolves.toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('awaitBound — refuses a name that is not agent-<uuid> without a request (#401)', async () => {
+    const { request, calls } = makeFakeRequest(() => ({
+      status: 200,
+      body: JSON.stringify({ status: { phase: 'Bound' } }),
+    }));
+    const volumes = createAgentVolumes({ config: config(), workspace: 'default', request });
+
+    await expect(volumes.awaitBound('someone-elses-pvc')).rejects.toThrow(/agent-<uuid>/);
+    expect(calls).toHaveLength(0);
   });
 
   // #94 — the per-harness `volume_size` override from the harnesses catalog
@@ -188,6 +331,7 @@ describe('createAgentVolumes.provision', () => {
         agentId: AGENT_ID,
         workspace: 'default',
         storageClass: 'ocs-external-storagecluster-cephfs',
+        accessMode: 'ReadWriteMany',
         size: '25Gi',
       }),
     );

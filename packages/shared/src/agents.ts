@@ -57,6 +57,12 @@ export interface AgentPresence {
 // valid Kubernetes name and lets callers reject malformed ids before SQL.
 export const AGENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** #135 — a Keycloak user `sub` (canonical UUID). Case-insensitive shape
+ *  check only: the UI uses it to decide "this is a sub, add it directly"
+ *  vs "this is a username, look it up". The server never shape-checks a
+ *  sub; the workspace stores subs verbatim. */
+export const USER_SUB_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export interface Agent {
   id: string;
   name: string;
@@ -159,6 +165,11 @@ export interface AgentShare {
   principal: string; // a user `sub` or a full Keycloak group path (/devs)
   grantedBy: string; // sub of the owner or admin who granted it
   createdAt: string; // ISO
+  /** #135 — `users.username` for a user principal whose row exists. Never
+   *  set for a group (the full path is the display form) and never for a
+   *  user with no row. Decorated on read projections and on the shares PUT;
+   *  the store never writes it. */
+  principalName?: string;
 }
 
 // Agent API (#78). Role of the caller on one agent; precedence owner > admin
@@ -195,9 +206,22 @@ export function isFullGroupPath(value: string): boolean {
 // The default `limit` IS this cap; larger values clamp to it.
 export const AGENTS_LIST_MAX = 500;
 
+/** #380 — the surface `Open` leads to on the Agents home card. */
+export type AgentPrimaryInterface = 'chat' | 'terminal' | 'web';
+
 export interface AgentSummary extends Agent {
   status: AgentStatus;
   role: AgentRole;
+  /** #135 — the owner's `users.username` (the Keycloak preferred_username
+   *  snapshot at last login). Present only when the caller may read this
+   *  agent (which every listed agent satisfies) and the owner's users row
+   *  exists; absent = never signed in / name read failed, and the UI falls
+   *  back to `ownerSub`. Never an email. */
+  ownerName?: string;
+  /** #380 — the surface `Open` leads to, computed by the LIST route from the
+   *  recorded offering primary or the harness catalog declaration. Absent =
+   *  not computed/degraded; the SPA falls back to the agent page. */
+  primaryInterface?: AgentPrimaryInterface;
   // #373 — the durable failure code behind the projected `error` (the
   // `agent_runtime.last_error` word, e.g. `session_channel_unavailable`), so
   // the UI can show the actionable remedy instead of a bare "Error". A fixed
@@ -224,8 +248,9 @@ export interface AgentSummary extends Agent {
   // #113 — the console proxy path of the agent's exposed web UI
   // (`/apps/<id>/`). Optional: absent = not computed. The DETAIL route
   // sets it (`null` = this agent's harness declares no exposure); the
-  // list route and the lifecycle responses deliberately omit it — the rule
-  // lives server-side (`isExposureDeclared`), the SPA never derives it.
+  // LIST route sets it only when `primaryInterface === 'web'` (#380); the
+  // lifecycle responses still omit it — the rule lives server-side
+  // (`isExposureDeclared`), the SPA never derives it.
   appPath?: string | null;
 }
 
@@ -323,6 +348,21 @@ export interface ReplaceSharesRequest {
 
 export interface ReplaceSharesResponse {
   shares: AgentShare[];
+}
+
+/** #135 — `GET /api/agents/:id/user-lookup?username=` (owner/admin). */
+export interface UserLookupResponse {
+  sub: string;
+  username: string; // the stored preferred_username, echoed
+}
+export const USER_NOT_FOUND_CODE = 'user_not_found';
+export const USER_LOOKUP_UNAVAILABLE_CODE = 'user_lookup_unavailable';
+
+/** #135 — the one path literal, shared by the route, the SPA client and
+ *  the docs. The username is a query value (never a path segment) so an
+ *  arbitrary username cannot create a second route shape. */
+export function agentUserLookupPath(agentId: string, username: string): string {
+  return `/api/agents/${encodeURIComponent(agentId)}/user-lookup?username=${encodeURIComponent(username)}`;
 }
 
 // Credential relay wire shapes (#87, ADR-012): the SPA's read surface for

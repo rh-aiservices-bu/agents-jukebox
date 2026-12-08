@@ -47,17 +47,30 @@ step_check() {
     oc -n "$KEYCLOAK_NAMESPACE" get secret keycloak-initial-admin >/dev/null 2>&1 ||
       failures+=("secret keycloak-initial-admin not found in namespace $KEYCLOAK_NAMESPACE")
 
-    oc get storageclass "$STORAGE_CLASS_RWX" >/dev/null 2>&1 ||
-      failures+=("storage class not found: $STORAGE_CLASS_RWX")
     oc get storageclass "$STORAGE_CLASS_RWO" >/dev/null 2>&1 ||
       failures+=("storage class not found: $STORAGE_CLASS_RWO")
 
-    # #79: the per-agent PVCs wait for Bound before POST /api/agents
-    # answers — a WaitForFirstConsumer class never binds without a pod.
-    local rwx_binding_mode
-    rwx_binding_mode=$(oc get storageclass "$STORAGE_CLASS_RWX" -o jsonpath='{.volumeBindingMode}' 2>/dev/null) || true
-    if [ -n "$rwx_binding_mode" ] && [ "$rwx_binding_mode" != "Immediate" ]; then
-      failures+=("storage class $STORAGE_CLASS_RWX must use volumeBindingMode Immediate (agent volumes wait for Bound)")
+    # #401 — validate the class the agent volumes will actually use. Empty
+    # AGENT_VOLUME_STORAGE_CLASS means the cluster's default class; the
+    # binding-mode check only applies when the backend will wait for Bound at
+    # create time (Immediate). A WaitForFirstConsumer class is fine — the
+    # wait moves to the first start.
+    local agent_class="${AGENT_VOLUME_STORAGE_CLASS:-}" agent_binding_mode=""
+    if [ -n "$agent_class" ]; then
+      oc get storageclass "$agent_class" >/dev/null 2>&1 ||
+        failures+=("storage class not found: $agent_class (AGENT_VOLUME_STORAGE_CLASS)")
+      agent_binding_mode=$(oc get storageclass "$agent_class" -o jsonpath='{.volumeBindingMode}' 2>/dev/null) || true
+    else
+      agent_class=$(oc get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | head -n1) || true
+      [ -n "$agent_class" ] ||
+        failures+=("no default storage class and AGENT_VOLUME_STORAGE_CLASS is empty — set AGENT_VOLUME_STORAGE_CLASS")
+      if [ -n "$agent_class" ]; then
+        agent_binding_mode=$(oc get storageclass "$agent_class" -o jsonpath='{.volumeBindingMode}' 2>/dev/null) || true
+      fi
+    fi
+    if [ "$AGENT_VOLUME_BINDING_MODE" = "Immediate" ] && [ -n "$agent_binding_mode" ] &&
+      [ "$agent_binding_mode" != "Immediate" ]; then
+      failures+=("agent volume class $agent_class must use volumeBindingMode Immediate (AGENT_VOLUME_BINDING_MODE=Immediate), or set AGENT_VOLUME_BINDING_MODE=WaitForFirstConsumer")
     fi
 
     local node pressure allocatable bytes
@@ -277,7 +290,7 @@ gatewayConfig:
     enable_gateway_service_routing: true
   openshell.gateway.oidc:
     issuer: "${issuer}"
-    audience: agents-jukebox-gateway
+    audience: $(client_id_gateway)
     roles_claim: ""
     admin_role: ""
     user_role: ""
@@ -397,9 +410,9 @@ _console_client_secret_values() {
 # public client, byte-identical to the pre-#285 render.
 _console_auth_client_id() {
   if console_client_confidential; then
-    printf '%s' 'agents-jukebox-console-web'
+    client_id_console_web
   else
-    printf '%s' 'agents-jukebox-console'
+    client_id_console
   fi
 }
 
@@ -444,8 +457,8 @@ console:
     gatewayUrl: "https://openshell.${NS}.svc.cluster.local:8080"
     oidc:
       issuer: "${issuer}"
-      clientId: agents-jukebox-gateway
-      audience: agents-jukebox-gateway
+      clientId: $(client_id_gateway)
+      audience: $(client_id_gateway)
       secretName: agents-jukebox-oidc
       secretKey: client-secret
   podSecurityContext:
@@ -455,7 +468,9 @@ console:
     clientId: $(_console_auth_client_id)
     publicUrl: "${PUBLIC_URL}"$(_console_client_secret_values)
 agentVolumes:
-  storageClass: "${STORAGE_CLASS_RWX}"
+  storageClass: "${AGENT_VOLUME_STORAGE_CLASS}"
+  accessMode: "${AGENT_VOLUME_ACCESS_MODE}"
+  bindingMode: "${AGENT_VOLUME_BINDING_MODE}"
 agentLimits:
   maxPerUser: ${AGENT_MAX_PER_USER}
   maxKeptVolumesPerUser: ${AGENT_MAX_KEPT_VOLUMES_PER_USER}
@@ -577,7 +592,7 @@ step_verify() {
   log "note: skipping /api/info check — apps/backend has no such route (only the unauthenticated /api/auth/info)"
 
   if ! ops_status; then
-    failures+=("ops status: not 6/6 profiles in sync")
+    failures+=("ops status: not 7/7 profiles in sync")
   fi
 
   # #255/#285/#300 — the confidential console mode is only assertable with

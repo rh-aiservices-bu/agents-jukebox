@@ -22,16 +22,26 @@ import {
   Button,
   Content,
   ContentVariants,
+  Drawer,
+  DrawerActions,
+  DrawerCloseButton,
+  DrawerContent,
+  DrawerContentBody,
+  DrawerHead,
+  DrawerPanelBody,
+  DrawerPanelContent,
   EmptyState,
   EmptyStateActions,
   EmptyStateBody,
   EmptyStateFooter,
   Flex,
-  FlexItem,
   Label,
   Skeleton,
   Title,
 } from '@patternfly/react-core';
+import BarsIcon from '@patternfly/react-icons/dist/esm/icons/bars-icon';
+import FolderIcon from '@patternfly/react-icons/dist/esm/icons/folder-icon';
+import InfoCircleIcon from '@patternfly/react-icons/dist/esm/icons/info-circle-icon';
 import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
 import { mapLifecycleError, startAgent, UNEXPECTED_ERROR_MESSAGE } from '../lib/agentApi';
@@ -49,8 +59,10 @@ import {
 } from '../lib/sessionApi';
 import './chat.css';
 import { Composer } from './Composer';
+import { FilesPanel } from './FilesPanel';
 import { MessageList } from './MessageList';
 import { SessionList } from './SessionList';
+import { useIsNarrow } from './useIsNarrow';
 import {
   type SessionStreamFactory,
   type SessionStreamState,
@@ -112,6 +124,29 @@ function WakeError({
         </Button>
       }
     />
+  );
+}
+
+/** #361 — the decided note at the chat/terminal switch, rendered as a slim
+ *  hint instead of a full-width alert. The copy is the recorded wording. */
+function ChatHint(): ReactElement {
+  return (
+    <div className="aj-chat-hint">
+      <InfoCircleIcon aria-hidden="true" />
+      <span>
+        Chat and Terminal are separate processes of this agent; they share files and settings, not
+        the conversation in progress.
+      </span>
+    </div>
+  );
+}
+
+function SessionsTrigger({ onClick }: { onClick?: () => void }): ReactElement | null {
+  if (onClick === undefined) {
+    return null;
+  }
+  return (
+    <Button variant="plain" aria-label="Open sessions" icon={<BarsIcon />} onClick={onClick} />
   );
 }
 
@@ -232,6 +267,10 @@ function newestFirst(sessions: readonly SessionSummary[]): SessionSummary[] {
 interface ConversationViewProps {
   agentId: string;
   sessionId: string;
+  /** The selected session's title; the header uses it instead of "Conversation". */
+  sessionTitle?: string;
+  /** Narrow layouts open the session drawer from the header. */
+  onOpenSessions?: () => void;
   /** #375 — the page's live projected status (the starting alert). */
   agentStatus: AgentStatus;
   /** #375 — the page's one wake attempt; rendered here while a conversation
@@ -259,6 +298,8 @@ interface ConversationViewProps {
 function ConversationView({
   agentId,
   sessionId,
+  sessionTitle,
+  onOpenSessions,
   agentStatus,
   wake,
   retrying,
@@ -272,8 +313,15 @@ function ConversationView({
 }: ConversationViewProps): ReactElement {
   const stream = useSessionStream({ agentId, sessionId, factory: streamFactory });
   const view = useMemo(() => foldSessionEvents(stream.events), [stream.events]);
+  // #379 — the Files panel refetches when a stored `file` event arrives (an
+  // upload or an agent-produced output), so it never polls.
+  const fileEventCount = useMemo(
+    () => stream.events.filter((event) => event.type === 'file').length,
+    [stream.events],
+  );
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [endedLocally, setEndedLocally] = useState(false);
@@ -364,33 +412,46 @@ function ConversationView({
   const showError = stream.state === 'error';
   const showClosed = stream.state === 'closed';
 
+  const title = sessionTitle === undefined || sessionTitle === '' ? 'Conversation' : sessionTitle;
+
   return (
     <div className="aj-chat">
-      <Flex
-        spaceItems={{ default: 'spaceItemsSm' }}
-        alignItems={{ default: 'alignItemsCenter' }}
-        className="pf-v6-u-mb-md"
-      >
-        <FlexItem>
-          <Title headingLevel="h2" size="lg">
-            Conversation
+      <div className="aj-chat-header">
+        <Flex
+          className="aj-chat-header-main"
+          spaceItems={{ default: 'spaceItemsSm' }}
+          alignItems={{ default: 'alignItemsCenter' }}
+        >
+          <SessionsTrigger onClick={onOpenSessions} />
+          <Title headingLevel="h2" size="md" className="aj-chat-session-title">
+            {title}
           </Title>
-        </FlexItem>
-        {agentPresentation !== undefined ? (
-          <FlexItem>
+          {agentPresentation !== undefined ? (
             <Label color={agentPresentation.color}>{agentPresentation.text}</Label>
-          </FlexItem>
-        ) : null}
-        {stream.state !== 'live' ? (
-          <FlexItem>
+          ) : null}
+          {stream.state !== 'live' ? (
             <Label color={STREAM_STATE_PRESENTATION[stream.state].color}>
               {STREAM_STATE_PRESENTATION[stream.state].text}
             </Label>
-          </FlexItem>
-        ) : null}
-      </Flex>
+          ) : null}
+        </Flex>
+        <Button
+          variant="secondary"
+          size="sm"
+          icon={<FolderIcon />}
+          aria-expanded={filesOpen}
+          onClick={() => setFilesOpen((open) => !open)}
+        >
+          Files
+        </Button>
+      </div>
+      <ChatHint />
+      {/* #375 — the page's wake state stays visible in every stream state: a
+          mount-time failure must show before the backlog loads, and the
+          message wake must not depend on the transport. */}
+      <WakeBanner wake={wake} agentStatus={agentStatus} retrying={retrying} onRetry={onRetry} />
       {showConnecting ? (
-        <div role="status" aria-label="Connecting to the session">
+        <div className="aj-chat-state" role="status" aria-label="Connecting to the session">
           <Skeleton height="1em" screenreaderText="Loading the conversation" />
           <Skeleton height="1em" />
           <Skeleton height="1em" />
@@ -414,36 +475,65 @@ function ConversationView({
           </EmptyStateFooter>
         </EmptyState>
       ) : null}
-      {/* #375 — the page's wake state stays visible in every stream state: a
-          mount-time failure must show before the backlog loads, and the
-          message wake must not depend on the transport. */}
-      <WakeBanner wake={wake} agentStatus={agentStatus} retrying={retrying} onRetry={onRetry} />
       {showConnecting || showError || showClosed ? null : (
-        <>
-          <MessageList
-            items={view.items}
-            turnRunning={view.turnRunning}
-            agentId={agentId}
-            sessionId={sessionId}
-            onPermissionConflict={stream.reconnect}
-          />
-          <Flex direction={{ default: 'column' }} className="pf-v6-u-mt-md">
-            {actionError !== null ? <Alert variant="danger" isInline title={actionError} /> : null}
-            {view.sessionEnded || ended === true || endedLocally ? (
-              <Alert variant="info" isInline title="This session has ended." />
-            ) : null}
-            <Composer
-              value={draft}
-              onChange={setDraft}
-              onSend={send}
-              onCancel={() => void cancel()}
-              disabled={composerDisabled}
-              sending={sending}
-              turnRunning={view.turnRunning}
-              cancelling={cancelling}
-            />
-          </Flex>
-        </>
+        <Drawer
+          className="aj-chat-files-drawer"
+          isExpanded={filesOpen}
+          position="right"
+          onExpand={() => setFilesOpen(true)}
+        >
+          <DrawerContent
+            panelContent={
+              <DrawerPanelContent widths={{ default: 'width_50', lg: 'width_33' }}>
+                <DrawerHead>
+                  <Title headingLevel="h2" size="md">
+                    Files
+                  </Title>
+                  <DrawerActions>
+                    <DrawerCloseButton onClick={() => setFilesOpen(false)} />
+                  </DrawerActions>
+                </DrawerHead>
+                <DrawerPanelBody>
+                  <FilesPanel
+                    agentId={agentId}
+                    sessionId={sessionId}
+                    isExpanded={filesOpen}
+                    disabled={composerDisabled}
+                    refreshKey={fileEventCount}
+                  />
+                </DrawerPanelBody>
+              </DrawerPanelContent>
+            }
+          >
+            <DrawerContentBody className="aj-chat-body">
+              <MessageList
+                items={view.items}
+                turnRunning={view.turnRunning && view.agentState !== 'blocked'}
+                agentId={agentId}
+                sessionId={sessionId}
+                onPermissionConflict={stream.reconnect}
+              />
+              <Flex direction={{ default: 'column' }} className="aj-chat-composer-wrap">
+                {actionError !== null ? (
+                  <Alert variant="danger" isInline title={actionError} />
+                ) : null}
+                {view.sessionEnded || ended === true || endedLocally ? (
+                  <Alert variant="info" isInline title="This session has ended." />
+                ) : null}
+                <Composer
+                  value={draft}
+                  onChange={setDraft}
+                  onSend={send}
+                  onCancel={() => void cancel()}
+                  disabled={composerDisabled}
+                  sending={sending}
+                  turnRunning={view.turnRunning}
+                  cancelling={cancelling}
+                />
+              </Flex>
+            </DrawerContentBody>
+          </DrawerContent>
+        </Drawer>
       )}
     </div>
   );
@@ -466,6 +556,8 @@ export function Chat({
   streamFactory,
   canDelete = false,
 }: ChatProps): ReactElement {
+  const narrow = useIsNarrow();
+  const [sessionsOpen, setSessionsOpen] = useState(false);
   const [created, setCreated] = useState<CreatedSession | undefined>(undefined);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -658,6 +750,12 @@ export function Chat({
     } catch (err) {
       if (agentIdRef.current !== forAgent) return;
       const targetSessionId = activeSessionIdRef.current;
+      // #461 — the conversation may have been deleted while this wake was in
+      // flight: a banner for a row no view can observe would defer forever.
+      if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+        setWake(null);
+        return;
+      }
       const baselineSeq = latestSeqRef.current;
       setWake({
         phase: 'error',
@@ -747,10 +845,22 @@ export function Chat({
 
   const retryWake = async (): Promise<void> => {
     const forAgent = agentId;
+    // #461 — a Retry whose target conversation was deleted owns no view: drop
+    // the attempt instead of starting an agent for a ghost, and never let the
+    // late completion below restore it.
+    const targetSessionId = wake?.sessionId;
+    if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+      setWake(null);
+      return;
+    }
     setRetrying(true);
     try {
       await startAgent(forAgent);
       if (agentIdRef.current !== forAgent) return;
+      if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+        setWake(null);
+        return;
+      }
       const timeoutMs = wake?.timeoutMs ?? lastWakeTimeoutRef.current;
       if (timeoutMs === undefined) {
         setWake(null);
@@ -770,6 +880,10 @@ export function Chat({
       }
     } catch (err) {
       if (agentIdRef.current !== forAgent) return;
+      if (targetSessionId !== undefined && deletedIdsRef.current.has(targetSessionId)) {
+        setWake(null);
+        return;
+      }
       const baselineSeq = wakeBaseline();
       const timeoutMs = wake?.timeoutMs;
       setWake({
@@ -790,6 +904,10 @@ export function Chat({
   // the server's copy and the wait the 409 carries, so its Retry is bounded
   // exactly like a 202's — including when the gateway stays down.
   const settleMessage = (outcome: MessageSettled): void => {
+    // #461 — the DELETE may have committed while the send was in flight: the
+    // prompt is stored, but no view can ever observe this conversation's
+    // answer, so a waking banner (or a ghost Retry) must not be restored.
+    if (deletedIdsRef.current.has(outcome.sessionId)) return;
     if (!titledRef.current.has(outcome.sessionId)) {
       titledRef.current.add(outcome.sessionId);
       setListVersion((version) => version + 1);
@@ -1192,62 +1310,120 @@ export function Chat({
     }
   };
 
-  return (
-    <div className="aj-chat-layout">
-      <SessionList
-        sessions={sessions}
-        selectedId={activeSessionId}
-        loading={listLoading}
-        error={listError}
-        actionError={deleteError ?? undefined}
-        creating={creating}
-        deletingId={deletingId}
-        canDelete={canDelete}
-        onSelect={select}
-        onCreate={() => void create()}
-        onRetry={() => setListVersion((version) => version + 1)}
-        onDelete={(id) => void removeSession(id)}
-      />
-      <div className="aj-chat-main">
-        {activeSessionId === undefined ? (
-          <div className="aj-chat">
-            <Title headingLevel="h2">Chat</Title>
-            <EmptyState titleText="Start a conversation" headingLevel="h3">
-              <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
-              <EmptyStateFooter>
-                <EmptyStateActions>
-                  <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
-                    Start session
-                  </Button>
-                </EmptyStateActions>
-              </EmptyStateFooter>
-            </EmptyState>
-            <WakeBanner
-              wake={wake}
-              agentStatus={agentStatus}
-              retrying={retrying}
-              onRetry={() => void retryWake()}
-            />
-            {createError !== null ? <Alert variant="danger" isInline title={createError} /> : null}
-          </div>
-        ) : (
-          <ConversationView
-            key={activeSessionId}
-            agentId={agentId}
-            sessionId={activeSessionId}
-            agentStatus={agentStatus}
+  const main = (
+    <div className="aj-chat-main">
+      {activeSessionId === undefined ? (
+        <div className="aj-chat aj-chat-empty">
+          {narrow ? (
+            <div className="aj-chat-header">
+              <SessionsTrigger onClick={() => setSessionsOpen(true)} />
+              <Title headingLevel="h2" size="md">
+                Chat
+              </Title>
+            </div>
+          ) : null}
+          <ChatHint />
+          <EmptyState titleText="Start a conversation" headingLevel="h3">
+            <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
+            <EmptyStateFooter>
+              <EmptyStateActions>
+                <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
+                  Start session
+                </Button>
+              </EmptyStateActions>
+            </EmptyStateFooter>
+          </EmptyState>
+          <WakeBanner
             wake={wake}
+            agentStatus={agentStatus}
             retrying={retrying}
             onRetry={() => void retryWake()}
-            onWakeCleared={clearWake}
-            onLatestSeq={noteLatestSeq}
-            onUnobserved={noteUnobserved}
-            onMessageSettled={settleMessage}
-            streamFactory={streamFactory}
-            ended={activeEnded}
           />
-        )}
-      </div>
+          {createError !== null ? <Alert variant="danger" isInline title={createError} /> : null}
+        </div>
+      ) : (
+        <ConversationView
+          key={activeSessionId}
+          agentId={agentId}
+          sessionId={activeSessionId}
+          sessionTitle={activeSummary?.title}
+          onOpenSessions={narrow ? () => setSessionsOpen(true) : undefined}
+          agentStatus={agentStatus}
+          wake={wake}
+          retrying={retrying}
+          onRetry={() => void retryWake()}
+          onWakeCleared={clearWake}
+          onLatestSeq={noteLatestSeq}
+          onUnobserved={noteUnobserved}
+          onMessageSettled={settleMessage}
+          streamFactory={streamFactory}
+          ended={activeEnded}
+        />
+      )}
+    </div>
+  );
+
+  return (
+    <div className={`aj-chat-layout${narrow ? ' aj-chat-layout-narrow' : ''}`}>
+      {!narrow && (
+        <SessionList
+          sessions={sessions}
+          selectedId={activeSessionId}
+          loading={listLoading}
+          error={listError}
+          actionError={deleteError ?? undefined}
+          creating={creating}
+          deletingId={deletingId}
+          canDelete={canDelete}
+          onSelect={select}
+          onCreate={() => void create()}
+          onRetry={() => setListVersion((version) => version + 1)}
+          onDelete={(id) => void removeSession(id)}
+        />
+      )}
+      {narrow ? (
+        <Drawer
+          className="aj-session-drawer"
+          isExpanded={sessionsOpen}
+          position="left"
+          onExpand={() => setSessionsOpen(true)}
+        >
+          <DrawerContent
+            panelContent={
+              <DrawerPanelContent widths={{ default: 'width_33', lg: 'width_25' }}>
+                <DrawerPanelBody>
+                  <SessionList
+                    variant="drawer"
+                    sessions={sessions}
+                    selectedId={activeSessionId}
+                    loading={listLoading}
+                    error={listError}
+                    actionError={deleteError ?? undefined}
+                    creating={creating}
+                    deletingId={deletingId}
+                    canDelete={canDelete}
+                    onClose={() => setSessionsOpen(false)}
+                    onSelect={(id) => {
+                      setSessionsOpen(false);
+                      select(id);
+                    }}
+                    onCreate={() => {
+                      setSessionsOpen(false);
+                      void create();
+                    }}
+                    onRetry={() => setListVersion((version) => version + 1)}
+                    onDelete={(id) => void removeSession(id)}
+                  />
+                </DrawerPanelBody>
+              </DrawerPanelContent>
+            }
+          >
+            <DrawerContentBody className="aj-session-drawer-body">{main}</DrawerContentBody>
+          </DrawerContent>
+        </Drawer>
+      ) : (
+        main
+      )}
     </div>
   );
 }

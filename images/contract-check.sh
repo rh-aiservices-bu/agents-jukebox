@@ -79,6 +79,7 @@ ocbox|opencode|/sandbox/.config/opencode,/sandbox/.local/share/opencode,/sandbox
 qcbox|qwen|/sandbox/.qwen|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/qwen,/usr/local/lib/node_modules/@qwen-code/**,/usr/bin/node-24,/usr/local/bin/node
 cxbox|codex|/sandbox/.codex|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/codex,/usr/local/lib/node_modules/@openai/codex/**
 ompbox|omp|/sandbox/.omp|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/omp
+hmbox|hermes|/sandbox/home/.hermes|/usr/bin/curl,/usr/local/bin/curl,/usr/local/bin/hermes,/usr/local/lib/hermes/**,/usr/local/lib/hermes/venv/bin/python3.12
 # END HARNESS TABLE
 CONTRACT_TABLE
 
@@ -96,7 +97,7 @@ usage: contract-check.sh base|harness|browser
            JUKEBOX_HARNESS=<key>
 
 The harness key must be one of the rows in the HARNESS TABLE in this
-script (ccbox, ocbox, qcbox, cxbox, ompbox).
+script (ccbox, ocbox, qcbox, cxbox, ompbox, hmbox).
 USAGE
 }
 
@@ -338,6 +339,9 @@ check_harness() {
     printf '%s resolves to %q, expected %s\n' "$ROW_CLI" "$build" "$cli_path"
     rc=1
   fi
+  # `hermes --version` writes $HERMES_HOME/.update_check; HOME is the probe
+  # home, and the leaf mirrors what hmbox-init creates in the volume.
+  mkdir -p "$TMP_HOME/.hermes"
   out=$(HOME="$TMP_HOME" DISABLE_AUTOUPDATER=1 OPENCODE_DISABLE_AUTOUPDATE=1 \
     PI_CONFIG_FILES="$OMP_CONFIG" timeout 120 "$cli_path" --version 2>&1)
   probe_rc=$?
@@ -844,8 +848,8 @@ check_browser_smoke() {
   return "$rc"
 }
 
-# 15. ocbox only (#357): the session host is the SEA copied from the
-#     digest-pinned #352 image, root-owned 0755, and its installed bytes
+# 15. ocbox and hmbox (#357, #378): the session host is the SEA copied from
+#     the digest-pinned #352 image, root-owned 0755, and its installed bytes
 #     match the published checksum. The size and hash are the evidence.
 check_session_host() {
   local rc=0 expected actual bytes mode
@@ -908,7 +912,7 @@ run_harness_stage() {
   if [ "$ROW_CLI" = omp ]; then
     run_check grammars check_grammars
   fi
-  if [ "$ROW_CLI" = opencode ]; then
+  if [ "$ROW_CLI" = opencode ] || [ "$ROW_CLI" = hermes ]; then
     run_check session_host check_session_host
   fi
   run_check browser_absent check_browser_absent

@@ -1,4 +1,4 @@
-import type { Agent, AgentSetupResponse, Harness } from '@agents-jukebox/shared';
+import type { Agent, AgentSetupResponse, Harness, MemoryRemote } from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -51,7 +51,14 @@ import {
 import { registerCredentialRoutes } from './credentials/index.js';
 import type { CredentialStore } from './credentials/store.js';
 import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/store.js';
-import { checkDbReady } from './db/index.js';
+import { getCredentialValue } from './credentials/value-relay.js';
+import { checkDbReady, type UserDirectory } from './db/index.js';
+import {
+  clearMemoryRemote,
+  getMemoryRemote,
+  recordPushOutcome,
+  setMemoryRemote,
+} from './db/stores/memory-remote-store.js';
 import type { GatewayClient } from './gateway/client.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
@@ -64,8 +71,14 @@ import { registerSecurityHeaders } from './security-headers.js';
 import {
   type ChannelRegistry,
   createChannelRegistry,
+  createFileTransfers,
+  createMemoryBroker,
   createSessionBus,
   createSessionStreams,
+  FILE_LIMITS_DEFAULT,
+  type FileLimits,
+  type FileTransfers,
+  type MemoryBroker,
   registerSessionChannelRoutes,
   registerSessionRoutes,
   type SessionApiStores,
@@ -119,6 +132,9 @@ export interface CreateAppOptions {
     // refuses a harness the admin disabled and the credential relay reads a
     // harness profile template. Production always wires it (index.ts).
     harnessStore?: HarnessStore;
+    /** #135 — users-table reader (lookup + display names). Optional like the
+     *  rest of the block; production always wires it (index.ts). */
+    users?: UserDirectory;
     // #368 r3 — the offering-skill confirmations for the start route's
     // `starting` verdict. Optional like the rest of the block: absent = an
     // agent with recorded skills never reports `running` after a start.
@@ -245,9 +261,38 @@ export interface CreateAppOptions {
      *  (one read per hello). Required: production always wires it, and a
      *  forgotten wiring must be a compile error, not a silent no-resume. */
     sessionResumeSupported: (agent: Agent) => Promise<boolean>;
+    /** #462 — the ordered outbox walk's stop gate (agents row lock + the
+     *  durable token, re-checked inside). Required (compile-time wiring);
+     *  DB-free tests pass a stub that just runs the walk. */
+    drainGuard: (
+      agentId: string,
+      run: () => Promise<void>,
+    ) => Promise<'ran' | 'stopped' | 'absent'>;
     /** #375 — the deploy-time wake wait in seconds; absent = the compiled
      *  300 (optional so the DB-free session blocks stay unchanged). */
     wakeTimeoutS?: number;
+    /** #379 — the deployed file-transfer limits; absent = the compiled
+     *  `FILE_LIMITS_DEFAULT` (100 MiB / 20 / 60). */
+    fileLimits?: FileLimits;
+    /** #379 — test seam: a pre-bound broker (the `registry` precedent). A
+     *  DB-free app builds its own; production passes neither. */
+    files?: FileTransfers;
+    /** #381 — test seam: a pre-bound save-point broker (the `files`
+     *  precedent). Absent = app.ts builds one from the registry. */
+    memory?: MemoryBroker;
+    /** #381 — test seam: the memory remote row store; absent = the DB-backed
+     *  store when a pool exists, otherwise the routes refuse (`no_remote`). */
+    memoryRemote?: {
+      get(agentId: string): Promise<MemoryRemote | undefined>;
+      set(
+        agentId: string,
+        input: { url: string; credentialName: string | null },
+      ): Promise<MemoryRemote>;
+      clear(agentId: string): Promise<void>;
+      record(agentId: string, outcome: { at: Date; errorCode: string | null }): Promise<void>;
+    };
+    /** #381 — test seam: the credential-value relay lookup. */
+    credentialValue?: (agentId: string, name: string) => string | undefined;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -495,6 +540,44 @@ export async function registerRoutes(
     sessionsOptions === undefined
       ? undefined
       : (sessionsOptions.registry ?? createChannelRegistry());
+  // #379 — the one process-wide file broker (single replica, ADR-016 D7): the
+  // channel marks an agent file-capable at hello, the three routes start
+  // transfers, and inbound file frames land back here.
+  const fileTransfers: FileTransfers | undefined =
+    channelRegistry === undefined
+      ? undefined
+      : (sessionsOptions?.files ??
+        createFileTransfers({
+          send: (agentId, frame) => channelRegistry.sendAsync(agentId, frame),
+          limits: sessionsOptions?.fileLimits ?? FILE_LIMITS_DEFAULT,
+          log: (fields, message) => app.log.warn(fields, message),
+        }));
+  // #381 — the save-point broker: routes ask the agent's host over the same
+  // channel; result frames are routed back here by the channel handler below.
+  const memoryBroker: MemoryBroker | undefined =
+    channelRegistry === undefined
+      ? undefined
+      : (sessionsOptions?.memory ??
+        createMemoryBroker({
+          send: (agentId, frame) => channelRegistry.send(agentId, frame),
+          log: (fields, message) => app.log.warn(fields, message),
+        }));
+  // #381 — one binding of the remote row store and the push credential relay:
+  // the routes and the channel (hello config + push-time value) read the same
+  // instances, never a second copy.
+  const memoryRemoteStore =
+    options?.sessions?.memoryRemote ??
+    (options?.db === undefined
+      ? undefined
+      : {
+          get: (agentId: string) => getMemoryRemote(options.db as Pool, agentId),
+          set: (agentId: string, input: { url: string; credentialName: string | null }) =>
+            setMemoryRemote(options.db as Pool, agentId, input),
+          clear: (agentId: string) => clearMemoryRemote(options.db as Pool, agentId),
+          record: (agentId: string, outcome: { at: Date; errorCode: string | null }) =>
+            recordPushOutcome(options.db as Pool, agentId, outcome),
+        });
+  const credentialValue = options?.sessions?.credentialValue ?? getCredentialValue;
   const sessionStreams: SessionStreams | undefined =
     options?.agents !== undefined && sessionApi !== undefined && sessionBus !== undefined
       ? createSessionStreams({
@@ -604,6 +687,19 @@ export async function registerRoutes(
       upgradeRoutes,
       log: app.log,
       registry: channelRegistry,
+      ...(fileTransfers === undefined ? {} : { files: fileTransfers }),
+      ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
+      ...(memoryRemoteStore === undefined
+        ? {}
+        : {
+            memoryRemoteConfig: async (agentId: string) => {
+              const row = await memoryRemoteStore.get(agentId);
+              return row === undefined || row.url === null
+                ? undefined
+                : { url: row.url, credentialName: row.credentialName };
+            },
+          }),
+      ...(credentialValue === undefined ? {} : { memoryCredential: credentialValue }),
       // #368 — skill delivery is part of provisioning; an app without it
       // keeps today's behavior (and fails closed only when an agent actually
       // declares skills).
@@ -697,6 +793,7 @@ export async function registerRoutes(
       pendingNetworkRequestCounts,
       revocation,
       harnessStore,
+      users: options.agents.users,
       quotas,
       // #368 r3 — confirmation-only start status.
       ...(options.agents.skillInstalls === undefined
@@ -837,7 +934,8 @@ export async function registerRoutes(
       options.sessions?.api !== undefined &&
       sessionStreams !== undefined &&
       sessionBus !== undefined &&
-      channelRegistry !== undefined
+      channelRegistry !== undefined &&
+      fileTransfers !== undefined
     ) {
       sessionService = registerSessionRoutes(app, {
         loadAgentForUser,
@@ -866,6 +964,10 @@ export async function registerRoutes(
         channels: channelRegistry,
         streams: sessionStreams,
         permissions: options.sessions.permissions,
+        files: fileTransfers,
+        ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
+        ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
+        ...(credentialValue === undefined ? {} : { credentialValue }),
         ...(options.sessions.firstTasks === undefined
           ? {}
           : { firstTasks: options.sessions.firstTasks }),

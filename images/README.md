@@ -2,10 +2,10 @@
 
 The images the console runs its agents in are built here and published to
 `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` (#397, M32). All
-five harnesses build here: the four coding harnesses as of #398 and ocbox
-with #357 (terminal parity plus the session-host layer). #415
-publishes the ompbox browser variant. What an image must provide, and the
-console code that relies on it, is the
+six harnesses build here: the four coding harnesses as of #398, ocbox with
+the terminal-parity and session-host layer of #357, and Hermes with the
+general-purpose harness of #378. #415 publishes the ompbox browser variant.
+What an image must provide, and the console code that relies on it, is the
 [harness image contract](../docs/architecture/harness-image-contract.md);
 the executable form is [`contract-check.sh`](contract-check.sh).
 
@@ -22,8 +22,8 @@ images/
   base/Containerfile   shared CentOS Stream 10 base — published as .../base
   contract-check.sh    stage-aware contract check, copied into every image
   README.md            this file
-  <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox
-                       and ompbox today (#398, #357)
+  <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox,
+                       ompbox and hmbox today (#398, #357, #378)
   <key>/version        the pinned harness version (tag input default)
   ompbox/prebake-grammars.mjs
                        omp tree-sitter grammar pre-bake, deleted by its
@@ -45,10 +45,11 @@ images/
 | qcbox | `qwen` | 0.25.3 | npm registry SRI — `@qwen-code/qwen-code@<version>` | `/sandbox/.qwen` |
 | cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>` | `/sandbox/.codex` |
 | ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
+| hmbox | `hermes` | 0.19.0 | PyPI wheel `hermes-agent[acp]` (pip index hash + `--only-binary=:all:` in a Python 3.12 `--copies` venv); the session host is copied from the same digest-pinned pin as ocbox and checksum-verified (#378); a data-analysis venv at `/usr/local/bin/data-python` carries pandas 3.1.2, NumPy 2.5.5, Matplotlib 3.11.2 and openpyxl 3.1.5 (inventory `images/hmbox/software.lock.yaml`, #382) | `/sandbox/home/.hermes` (under the agent volume) |
 
-The ocbox image is the only one that also carries the session host
-(`/usr/local/bin/jukebox-session-host`): `COPY --from` the digest-pinned #352
-OCI image recorded in `images/ocbox/session-host.pin`, with the
+ocbox and hmbox carry the same digest-pinned session host
+(`/usr/local/bin/jukebox-session-host`): `COPY --from` the #352 OCI image
+recorded in `images/ocbox/session-host.pin` (the shared pin), with the
 published SHA-256 verified in the build. It is deliberately absent from
 `HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
 the only allow-list.
@@ -78,6 +79,9 @@ docker build -f images/<key>/Containerfile \
   --build-arg BASE_IMAGE=agents-jukebox-base \
   --build-arg HARNESS_VERSION=$(cat images/<key>/version) \
   -t agents-jukebox-<key> .
+
+# ocbox and hmbox additionally require the shared session-host pin:
+#   --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin)
 
 # browser variant: the plain image above is the base, by digest in CI
 docker build -f images/browser/Containerfile \
@@ -137,7 +141,8 @@ The workflow `.github/workflows/harness-images.yml` is one workflow with a
 `ompbox-browser`; `auto` builds every key in `fixed` that has a
 directory) and an optional `version` override (defaults to
 `images/<key>/version`). The
-base always builds. The matrix builds ccbox, ocbox, qcbox and cxbox;
+base always builds. The matrix builds ccbox, ocbox, qcbox, cxbox and
+hmbox;
 ompbox has its own job because its pushed digest is the browser variant's
 `BASE_IMAGE`, and any ompbox build (`auto`, `all`, `ompbox` or
 `ompbox-browser`) builds the pair: the plain image, then its
@@ -219,7 +224,9 @@ A harness image is one directory plus its workflow entry:
    CLI's `--version` contains `HARNESS_VERSION`, and
    `ENV JUKEBOX_HARNESS=<key>`;
 3. pre-create each `HARNESS_STATE_DIRS` path at 0777 and write the exact
-   paths to `/etc/codebox/sandbox-state-dirs` (the contract entry 3);
+   paths to `/etc/codebox/sandbox-state-dirs` (the contract entry 3).
+   hmbox's path is the volume's `~/.hermes`; the image leaf exists for the
+   contract check and the wrapper creates the runtime copy in the volume;
 4. add the key to `.github/workflows/harness-images.yml`: the dispatch
    `options`, the `fixed` matrix list, the `all` required-file list and
    selection, the per-key case arm, and the unknown-input message;

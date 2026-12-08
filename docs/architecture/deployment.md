@@ -32,12 +32,12 @@ One namespace `$NS` holds:
   Values live under `console.*`; a stale `backend.*`/`frontend.*` overlay
   fails the render.
 
-Harness images: the five catalog rows start from `DEFAULT_HARNESS_CATALOG`
-(`apps/backend/src/config.ts`). All five harnesses are built and
+Harness images: the six catalog rows start from `DEFAULT_HARNESS_CATALOG`
+(`apps/backend/src/config.ts`). All six harnesses are built and
 published by `.github/workflows/harness-images.yml` from `images/<key>/`
 to `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>` only after the
-contract check passes; ocbox additionally carries the session host from #352's
-digest-pinned image. The console consumes them through the full
+contract check passes; ocbox and hmbox additionally carry the session host
+from #352's digest-pinned image. The console consumes them through the full
 `tag@sha256:<digest>` pin, and a deploy does not re-seed catalog rows (the
 seed is `ON CONFLICT DO NOTHING`), so an existing install switches a row
 through `PUT /api/admin/harnesses/:key`. See
@@ -406,7 +406,7 @@ Requirements and consequences:
   or converged with
   `node apps/backend/dist/ops/cli.js credential-profiles`. The platform
   providers `m8-ccbox-claude-maas` and `m8-cxbox-codex-maas`
-  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-five-inference-profiles))
+  ([`infra/dev-install/providers.md` § 4](../../infra/dev-install/providers.md#4-maas-providers-six-inference-profiles))
   remain the operator-created routes; neither path is live-verified yet
   (#295).
 - Read the route host back with
@@ -519,7 +519,7 @@ OLM/package-server is listed for completeness):
 | --- | --- | --- |
 | cert-manager operator | `v1.20.1` | Installed on the dev cluster; not required by either chart's defaults (the console Route is edge TLS with the router certificate; the gateway's certgen hook issues its mTLS Secrets) |
 | Red Hat Build of Keycloak operator | `v26.4.16-opr.1` | The Keycloak IdP (namespace `keycloak`) — configuration companion: the [Keycloak configuration guide](keycloak-configuration.md) |
-| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | The RWX CephFS storage class the per-agent volumes require (see [Storage classes](#storage-classes)) |
+| OpenShift Data Foundation operator suite | `v4.20.19-rhodf` | Optional since #401: agent homes run on ordinary single-attach storage; the shared CephFS class is only needed for administrator-registered shared volumes (see [Storage classes](#storage-classes)) |
 | OpenShift OLM/package-server | cluster built-in | Operator lifecycle for the above |
 
 ## Not OLM operators
@@ -561,17 +561,38 @@ breach node etiquette (see S9 §1).
 
 ## Storage classes
 
-| Class | Provisioner | Required for |
-| --- | --- | --- |
-| `ocs-external-storagecluster-cephfs` | ODF (CephFS) | The per-agent volumes (`agentVolumes.storageClass`, #79) need an RWX class that binds **Immediately**: the backend waits for `Bound` before answering `POST /api/agents`, and a `WaitForFirstConsumer` class never binds without a pod attached (`infra/dev-install` fails its `check` step if the configured RWX class is not `Immediate`) |
+Agent home volumes are only ever mounted by their own pod, so they need no
+shared storage (#401, 29.3). Two class shapes work:
 
-### `agentVolumes.*` (#79)
+| Class type | `volumeBindingMode` | What it gives |
+| --- | --- | --- |
+| Single-attach block (`ReadWriteOnce`) | `WaitForFirstConsumer` or `Immediate` | The normal case: one pod per agent home. `WaitForFirstConsumer` binds the claim when the first pod schedules — `POST /api/agents` creates the claim without waiting and the first start waits, after the sandbox exists, for `agentVolumes.bindTimeoutMs` (a claim that never binds is the named `volume_provision_failed` step failure; the pod scheduling is what binds it). `Immediate` keeps #79's create-time Bound wait. |
+| Shared filesystem (`ReadWriteMany`, e.g. `ocs-external-storagecluster-cephfs`) | must be `Immediate` for the create-time wait | Needed only by administrator-registered **shared volumes** (`/sandbox/shared/<name>`), which several agents mount at once. Agent home volumes keep working on it. |
+
+The class and its binding mode are deployment settings because the
+console's namespaced Role cannot read the cluster-scoped `StorageClass`
+object (owner decision 2026-12-03: a Helm setting, no ClusterRole):
+`agentVolumes.storageClass` plus `agentVolumes.bindingMode`, and
+`agentVolumes.accessMode` for the claim's mode. The backend validates both
+at boot. The dev cluster's default class
+(`ocs-external-storagecluster-ceph-rbd`) is single-attach and
+`WaitForFirstConsumer`, so a default-class install sets
+`storageClass: ""`, `accessMode: ReadWriteOnce`,
+`bindingMode: WaitForFirstConsumer`. Every path that replaces a pod waits
+for the old one first: recreate deletes the sandbox and waits for it to be
+gone, a create retries (bounded by `agentRuntime.deleteTimeoutMs`) while the
+gateway reports the previous workload Pod still holds the volume, and the
+reconciler never starts a sandbox the stop step has not observed gone.
+
+### `agentVolumes.*` (#79, #401)
 
 | Value | Env var | Default | Notes |
 | --- | --- | --- | --- |
-| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` | Must be an RWX class with `volumeBindingMode: Immediate` (above). The backend code default is `''` (omit `storageClassName`, i.e. the cluster's own default class) — a footgun on a cluster whose default class is `WaitForFirstConsumer`; the chart and dev-install both always set this explicitly. |
+| `agentVolumes.storageClass` | `AGENT_VOLUME_STORAGE_CLASS` | `ocs-external-storagecluster-cephfs` in the chart; `''` in the backend (omit `storageClassName`, i.e. the cluster's own default class) | The class for per-agent claims. Must match `agentVolumes.bindingMode`: an `Immediate` class with `bindingMode: Immediate`, a `WaitForFirstConsumer` class with `bindingMode: WaitForFirstConsumer`. dev-install writes it (`AGENT_VOLUME_STORAGE_CLASS`, defaulting to the legacy `STORAGE_CLASS_RWX` when a params file still sets it). |
+| `agentVolumes.accessMode` | `AGENT_VOLUME_ACCESS_MODE` | `ReadWriteOnce` | The claim's access mode (#401): one pod mounts an agent's home, so single-attach is the default. `ReadWriteMany` stays reachable for an installation on a shared class; existing claims keep the mode they were created with. The backend fails at boot on any other value. |
+| `agentVolumes.bindingMode` | `AGENT_VOLUME_BINDING_MODE` | `Immediate` | The configured class's `volumeBindingMode` (#401; the console cannot read StorageClass). `Immediate`: `POST /api/agents` waits for Bound and rolls back with `502 volume_provision_failed`. `WaitForFirstConsumer`: the create answers with the claim Pending and the first start waits for Bound after the sandbox exists, recording the named `volume_provision_failed` on a timeout and leaving the sandbox for a Recreate (the pinned gateway deletes by name only). The backend fails at boot on any other value. |
 | `agentVolumes.size` | `AGENT_VOLUME_SIZE` | `10Gi` | The fallback size for an agent volume: a harness catalog row's `volume_size` (Administration → Harness catalog, #94) overrides it for that harness's new agents and kept volumes, exactly as a saved DB quota row overrides its env seed — except that an agent created from an offering uses its recorded release's `volumeSize` first (#366), on both the create and the start-time re-provision. A running or kept volume keeps the size it was created with. |
-| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long `POST /api/agents` waits for the PVC to reach `Bound` before rolling back and answering `502 volume_provision_failed`. The Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded. The chart fails the render when `route.timeoutSeconds × 1000` is below this value — the guard prices the bind leg only, so the create/GET/rollback margin stays manual (`values.yaml`, `route.timeoutSeconds`). |
+| `agentVolumes.bindTimeoutMs` | `AGENT_VOLUME_BIND_TIMEOUT_MS` | `60000` | How long a bind wait runs: `POST /api/agents` for an `Immediate` class (which rolls back and answers `502 volume_provision_failed`), or the first start for `WaitForFirstConsumer` (after the sandbox exists). For the Immediate case the Route's `route.timeoutSeconds` (`haproxy.router.openshift.io/timeout`) must exceed this plus margin, or a slow bind can return a client-visible timeout for a create that actually succeeded; the chart fails the render when `route.timeoutSeconds × 1000` is below this value. The reconciler's lease envelope prices the WaitForFirstConsumer wait, so the Route timeout does not cover it. |
 
 There is also an `AGENT_VOLUME_NAMESPACE` env var with no chart value: it
 must equal the gateway's sandbox namespace (both the RBAC Role and the
@@ -686,6 +707,30 @@ cutoff is re-checked inside that transaction (a message accepted after the
 candidate selection keeps the content), and one session's failure is
 counted, its id excluded for the rest of the tick (retried next tick), never
 an aborted tick.
+
+### `sessions.filesMaxBytes`, `sessions.filesMaxPerRequest`, `sessions.filesRatePerMinute` (#379)
+
+| Value | Env var | Default | Notes |
+| --- | --- | --- | --- |
+| `sessions.filesMaxBytes` | `SESSION_FILES_MAX_BYTES` | `104857600` | Per-file upload/download cap (100 MiB). An upload whose declared `Content-Length` exceeds it answers `413 file_too_large` before the body is read, and a stream crossing it is aborted the same way; a download above it answers `413`. Integer `1..536870912` (the shared `SESSION_FILE_MAX_BYTES_CEILING` the host refuses above — never clamped); the backend fails loud at boot (`positiveIntEnv` + the ceiling) and `values.schema.json` rejects the range before render. Nil-safe: a release predating the key renders nothing and the compiled default applies. |
+| `sessions.filesMaxPerRequest` | `SESSION_FILES_MAX_PER_REQUEST` | `20` | The declared `count` cap of one upload request (`413 too_many_files`); the panel refuses a larger selection before sending. Integer `1..100`; the backend loader fails loud outside it and the schema rejects it. Nil-safe like every session key. |
+| `sessions.filesRatePerMinute` | `SESSION_FILES_RATE_PER_MINUTE` | `60` | Per-user `POST /api/agents/:id/files` rate in a 60 s bucket (`429 rate_limited`); the per-request `count` cap plus this rate bound the cross-request volume of the one-file-per-request raw-body form. Integer `1..600`; the backend loader fails loud outside it and the schema rejects it. Nil-safe. |
+
+The download route is an unlimited GET like every other read (it streams from
+the channel, holds no console memory for the body, and the per-transfer
+window is the flow control), and the panel reads the effective limits back
+from `GET /files/list` rather than hardcoding them.
+
+The archive export/import routes (#381) reuse the same `sessions.filesMaxBytes`
+cap in both directions (the `Content-Length` of an import is checked before
+the body is read; an export above the cap is refused before the first chunk).
+The entry count (10,000) and archive directory depth (8) are code constants
+(`SESSION_ARCHIVE_MAX_ENTRIES`, `SESSION_ARCHIVE_DIR_MAX_DEPTH`) — no chart
+key. Save points require `git` in the image: the hmbox Containerfile installs
+it, and the memory directory is a plain directory on the existing agent
+volume (no new storage class or snapshot resource). The directory is the
+catalog row's `memoryDir` (`038-harness-memory-dir.sql`; `.hermes` on hmbox,
+`null` elsewhere), seeded from the compiled default.
 
 ### Offerings (#365, M25)
 
@@ -1038,7 +1083,11 @@ Each step below names the `install.sh` step that performs it
 order, top to bottom, with a provider-credentials reminder printed at
 the end). Every step converges: re-running it with nothing changed
 prints `unchanged` and makes no API call that would show up as a new
-Helm revision or a Keycloak write.
+Helm revision or a Keycloak write. A Helm step prints `unchanged` only
+when the release's **deployed** revision carries the same values and
+chart; a failed latest revision always re-runs the converge, so a retry
+can never report success while the release still runs the previous image
+(#323, `lib/helm-converge.test.sh`).
 
 ### 0. Preflight — `check`
 
@@ -1519,7 +1568,7 @@ end, as a reminder.
 
 ### 11. Provider profiles — `profiles`
 
-Converges the six platform provider profiles
+Converges the seven platform provider profiles
 (`infra/openshell/profiles/*.yaml`, MaaS host substituted from
 `MAAS_HOST`) against the gateway, through the console pod's own ops CLI
 — the recipe never talks to the gateway's SDK directly, since only the
@@ -1531,6 +1580,83 @@ console pod holds the service credential (invariant 4). See
 Automated checks; the browser login and the checks
 [§ Fresh-namespace walk-through](#fresh-namespace-walk-through) lists
 stay manual.
+
+## Two instances on one cluster (#400, M29 29.2)
+
+The coding orchestra lives in a **stable instance**: a second, independent
+deployment on the same cluster, in its own namespace, with its own
+OpenShell gateway, PostgreSQL, Route and Keycloak clients. Work on the
+development instance (a console redeploy, a gateway chart upgrade, a broken
+namespace) must never reach it, and the stable instance runs a released tag
+with digest-pinned images, never a branch build.
+
+**Owned by each instance** (its namespace): the console release
+(`agents-jukebox`) and its Deployment/Route/Secrets, the OpenShell gateway
+release (`openshell`) and its StatefulSet/Service, PostgreSQL and its PVC,
+the console and session Secrets, the storage `ResourceQuota`, the
+provider-profile settings, and the three OIDC clients it reconciles in the
+shared realm:
+
+| Client | Purpose |
+|---|---|
+| `agents-jukebox-console<SUFFIX>` | public console client + openshell CLI device grant |
+| `agents-jukebox-console-web<SUFFIX>` | confidential console client (flag on) |
+| `agents-jukebox-gateway<SUFFIX>` | gateway resource-server client (audience + secret) |
+
+`CLIENT_ID_SUFFIX` (params file) is empty for the development instance and
+must be a distinct lowercase label starting with a dash (e.g. `-stable`)
+for a second instance. **One instance per suffix:** two namespaces that
+pick the same suffix share all three clients (the recipe cannot detect a
+reused suffix), and changing or clearing a suffix leaves the old clients
+and their service accounts in the realm — the recipe never deletes a
+client; remove them through the Keycloak admin API when retiring an
+instance. `realm` appends it to those three ids and to the
+gateway-audience mapper's `included.client.audience`, so the two instances
+never reconcile each other's clients or redirect URIs; `console`,
+`oidc-secret` and the gateway values derive the same ids. The shared
+`agents-jukebox-api*` clients, the client scopes, the groups
+(`agents-jukebox-admins`/`-users`) and the users stay common.
+
+**Shared, and owner-owned:** the cluster and its nodes, the storage class,
+the Keycloak instance and realm, the RHOAI MaaS endpoint, the Agent Sandbox
+controller and its CRD (`agent-sandbox-system`), and therefore the
+cluster-wide sandbox controller upgrade. Four
+cluster-scoped objects are created per instance, all namespace-suffixed so
+two instances do not collide: the console chart's
+`ValidatingAdmissionPolicy` and its `Binding` (the console PVC guard,
+`<release>-<namespace>-console-pvc-guard…`) and the gateway chart's
+`ClusterRole`/`ClusterRoleBinding` (`…-node-reader-<namespace>`; the chart
+is pinned, its names were read from the pinned templates, not rendered
+here). They are cluster-wide and stay with the owner. Do **not** run `install.sh controller` for the stable
+instance: it is already installed and is not per-instance.
+
+The console Route omits `spec.host`: the router assigns
+`https://agents-jukebox-<namespace>.<apps-domain>`, which is exactly the
+recipe's derived `PUBLIC_URL` and what the OIDC redirect URIs and the check
+use. Do not set a custom `PUBLIC_URL` host — the Route would not serve it.
+**Install (owner-run).** Copy `infra/dev-install/params.stable.env.example`
+to `logs/dev-install/<NS>.env`, fill the values, and pin `CONSOLE_DIGEST`
+to the release tag's console image digest. `stable-commands.sh -p <file>`
+prints the ordered `install.sh` invocations (it refuses without a suffix
+and a digest; it intentionally omits `controller`), and
+`check-stable.sh -p <file>` runs the recipe's `verify` against the
+instance — console health/ready, the login redirect to the realm, the
+gateway's OIDC log line, the six provider profiles, and the three
+suffixed clients — then prints the live rows only a human can run.
+
+**Storage.** Until #401 (29.3) lands, the stable instance still needs the
+current shared (RWX) class for agent volumes; it requires no snapshots.
+**Isolation caveat.** The two instances share the controller, the Keycloak
+realm and the cluster; a cluster-wide controller/CRD upgrade or a realm
+change is owner-run and affects both — announce it. Everything
+namespace-scoped (console/gateway release, database, Route, clients,
+secrets, quota) is independent.
+
+**Live rows** (owner; a row without quoted output is owed, not passed):
+open the Route, sign in via SSO and confirm `/api/auth/me`; create an
+agent and run the egress preflight in the stable instance;
+redeploy the development console while a stable agent runs (it must keep
+running); confirm each gateway lists only its own sandbox's agents.
 
 ## Upgrading from a 0.3.x install
 
@@ -1731,7 +1857,7 @@ that enforces the OpenShell sandbox policies.
 
 ## Re-seeding profiles after an image bump
 
-The six platform provider profiles are baked at install time and do not
+The seven platform provider profiles are baked at install time and do not
 pick up a later profile YAML edit on their own. Re-converge an
 already-deployed console to the repo's current desired state with the
 backend's own ops CLI (`apps/backend/src/ops/`, #118), run inside the
@@ -1978,6 +2104,7 @@ Values (all under `console.auth.*` unless noted):
 | `console.auth.delegatedAudience` | `AUTH_DELEGATED_AUDIENCE` (#364): the ONE audience a delegated bearer token must carry, e.g. `agents-jukebox-api`. Empty = the bearer path is off. Must be set together with `delegatedClients`: the chart fails the render on a lone key and the backend refuses to start |
 | `console.auth.delegatedClients` | `AUTH_DELEGATED_CLIENTS` (#364): comma-separated `azp` allow-list of clients allowed to call the reviewed bearer route list on a user's behalf, e.g. `record-store-artie`. Empty = off; each approved client is a deliberate configuration change (`keycloak-configuration.md` § Delegated API clients) |
 | `console.logLevel` | Backend pino log level (`LOG_LEVEL`), default `info`; cookie/authorization headers are redacted at every level. Keep it at `info` or lower: the structured `audit` trail (`overview.md` § Audit logging, ADR-015) is emitted at `info`, so a higher level silently disables it |
+| `console.recordStoreUrl` | `RECORD_STORE_URL` (#380): the public Record Store address the Agents page links `New agent` to. Empty = off (manual creation only). Absolute `https` (`http` only on loopback), no credentials/query/fragment; the backend validates it and refuses to start on an invalid value (`values.schema.json` still accepts the string — the backend is the validator). Served publicly by `GET /api/auth/info`; never a secret |
 
 **Public vs confidential client.** Public is the default: no Secret,
 Keycloak *Client authentication* off, the backend sends `client_id` in
@@ -2228,7 +2355,7 @@ its § Manual acceptance. `install.sh verify` covers the automated checks
 (pods Ready, Route admitted, gateway OIDC log line, `/api/health` 200,
 `/api/ready` 200 (readiness: the DB answers, #182), `/api/auth/me` 401,
 `/api/auth/login` 302 to the realm, profiles
-6/6). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
+7/7). With `CONSOLE_CLIENT_CONFIDENTIAL=true` it also asserts, secret-free,
 that `agents-jukebox-console-web` is confidential (`publicClient=false`),
 that Secret `agents-jukebox-console-client` has its `client-secret` key and
 holds the web client's **current** Keycloak secret — compared byte-for-byte

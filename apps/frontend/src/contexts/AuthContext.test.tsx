@@ -15,6 +15,7 @@ function AuthProbe() {
       <output data-testid="notice">{auth.notice ?? ''}</output>
       <output data-testid="username">{auth.user?.username ?? ''}</output>
       <output data-testid="isAdmin">{String(auth.isAdmin)}</output>
+      <output data-testid="recordStoreUrl">{auth.recordStoreUrl ?? ''}</output>
       <output data-testid="notification-count">{notifications.length}</output>
       <button type="button" onClick={auth.login}>
         Login
@@ -46,6 +47,35 @@ describe('AuthProvider', () => {
     stubApi(authenticatedApi(ME_ADMIN));
     renderWithProviders(<AuthProbe />);
     await waitFor(() => expect(screen.getByTestId('isAdmin')).toHaveTextContent(/^true$/));
+  });
+
+  // #380 — the public Record Store address rides `/api/auth/info`.
+  it('exposes recordStoreUrl from /api/auth/info', async () => {
+    stubApi(
+      authenticatedApi(ME_USER, {
+        'GET /api/auth/info': {
+          status: 200,
+          body: {
+            mode: 'oauth',
+            oauthLoginUrl: '/api/auth/login',
+            recordStoreUrl: 'https://record-store.example.com',
+          },
+        },
+      }),
+    );
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId('recordStoreUrl')).toHaveTextContent(
+        'https://record-store.example.com',
+      ),
+    );
+  });
+
+  it('recordStoreUrl is undefined when the info body omits it', async () => {
+    stubApi(authenticatedApi());
+    renderWithProviders(<AuthProbe />);
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(/^authenticated$/));
+    expect(screen.getByTestId('recordStoreUrl')).toHaveTextContent(/^$/);
   });
 
   it('becomes unauthenticated for a 401 /me with no notice', async () => {

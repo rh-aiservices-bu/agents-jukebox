@@ -79,7 +79,7 @@ export function adminRouteErrorHandlerFor(
 /** The harness catalog's handler (the #90 message is unchanged). */
 export const adminRouteErrorHandler = adminRouteErrorHandlerFor('admin harness');
 
-/** A path key outside the fixed five can never exist in the table (the POST
+/** A path key outside the fixed key set can never exist in the table (the POST
  *  route refuses it), so it answers the same 404 as a deleted row. */
 function harnessKeyOrUndefined(key: string): Harness | undefined {
   return HARNESS_NAMES.includes(key as Harness) ? (key as Harness) : undefined;

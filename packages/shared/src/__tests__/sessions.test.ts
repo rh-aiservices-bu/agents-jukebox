@@ -100,6 +100,21 @@ describe('session event union (#351)', () => {
     expect(new Set(samples.map((sample) => sample.type)).size).toBe(7);
   });
 
+  it('accepts an optional thinking kind and rejects an unknown one', () => {
+    const thinking = event({
+      type: 'message',
+      payload: { role: 'agent', text: 'weighing the options', final: false, kind: 'thinking' },
+    });
+    expect(checkSessionEvent(thinking).ok).toBe(true);
+
+    expect(
+      checkSessionEvent({
+        ...thinking,
+        payload: { ...thinking.payload, kind: 'reasoning' },
+      }),
+    ).toEqual({ ok: false, reason: 'invalid_shape' });
+  });
+
   it('a decided permission without decidedByName still validates (events stored before the fix)', () => {
     const stored = event({
       type: 'permission',
@@ -262,6 +277,7 @@ describe('channel constants and the endpoint predicate (#351)', () => {
       agentId: 'JUKEBOX_AGENT_ID',
       sessionCommand: 'JUKEBOX_SESSION_COMMAND',
       permissionTimeout: 'JUKEBOX_PERMISSION_TIMEOUT_S',
+      harnessKey: 'JUKEBOX_HARNESS',
     });
   });
 

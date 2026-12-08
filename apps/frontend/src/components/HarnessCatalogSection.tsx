@@ -5,7 +5,7 @@
  * catalog is a handful of rows — the `AgentCard`/`pages/Agents.tsx` pattern).
  * Owns its own data so an edit does not reload the page. A titled section
  * card wraps the body (#199); the create mode re-creates one of the fixed
- * five keys that a delete removed.
+ * keys that a delete removed.
  */
 import {
   HARNESS_NAMES,
@@ -91,8 +91,8 @@ export function HarnessCatalogSection() {
     setReloadKey((k) => k + 1);
   };
 
-  // The key set is the fixed five: only a key with no row is offered for
-  // re-creation, never a free-text or sixth key.
+  // The key set is fixed (`HARNESS_NAMES`): only a key with no row is offered for
+  // re-creation, never a free-text or unknown key.
   const missingKeys =
     entries === undefined
       ? []
@@ -145,10 +145,10 @@ export function HarnessCatalogSection() {
         ) : entries.length === 0 ? (
           <EmptyState titleText="No harnesses in the catalog" headingLevel="h4">
             <EmptyStateBody>
-              No harness rows are in the catalog. The five rows are seeded from the compiled
-              defaults when the console starts, so a missing row means it was deleted after startup
-              (or the boot seed did not run) — never a migration failure. A console restart
-              re-creates missing keys from the compiled defaults; Add harness re-creates one now.
+              No harness rows are in the catalog. The six rows are seeded from the compiled defaults
+              when the console starts, so a missing row means it was deleted after startup (or the
+              boot seed did not run) — never a migration failure. A console restart re-creates
+              missing keys from the compiled defaults; Add harness re-creates one now.
             </EmptyStateBody>
             <EmptyStateFooter>
               <EmptyStateActions>

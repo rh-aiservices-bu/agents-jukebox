@@ -853,16 +853,16 @@ describeWithDatabase('session stores (integration, #351)', () => {
       await runMigrations(pool, { dir, log: () => {} });
       await upsertUser(pool, { sub: 'alice', username: 'alice', groups: [] });
       const agentId = randomUUID();
-      await createAgent(pool, {
-        id: agentId,
-        name: `agent-${agentId.slice(0, 8)}`,
-        description: '',
-        ownerSub: 'alice',
-        harness: 'ccbox',
-        storageMode: 'private',
-        volumeName: `agent-${agentId}`,
-        sharedVolumeName: null,
-      });
+      // The schema here is deliberately pre-030 AND pre-037: insert the agent
+      // through the columns that exist (createAgent writes the post-037
+      // offering labels too, which this old schema does not have).
+      await pool.query(
+        `INSERT INTO agents
+           (id, name, description, owner_sub, harness, storage_mode, volume_name,
+            shared_volume_name)
+         VALUES ($1, $2, '', 'alice', 'ccbox', 'private', $3, NULL)`,
+        [agentId, `agent-${agentId.slice(0, 8)}`, `agent-${agentId}`],
+      );
       const session = await createSession(pool, {
         id: randomUUID(),
         agentId,

@@ -40,7 +40,7 @@ export const GROUP_PATH_INVALID =
 export const SHARES_FULL = `An agent can be shared with at most ${AGENT_SHARES_MAX} users and groups.`;
 
 export function principalRequired(type: PrincipalType): string {
-  return type === 'user' ? 'Enter a user sub.' : 'Enter a group path.';
+  return type === 'user' ? 'Enter a username or Keycloak sub.' : 'Enter a group path.';
 }
 
 export function principalDuplicate(type: PrincipalType): string {

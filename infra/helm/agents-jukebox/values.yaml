@@ -3,6 +3,10 @@ replicaCount: 1
 # Renamed from `backend:` in #72 (single image); a values overlay
 # still using `backend:` or `frontend:` fails the render.
 console:
+  # #334 — platform provider per harness (LAUNCH_PROVIDER_<HARNESS>); an
+  # empty string detaches it so an attached shared provider can own the
+  # harness's inference env var. Default: the compiled-in table.
+  launchProviders: {}
   image:
     # Built from the repo-root `Dockerfile` (build context = repo root; see
     # CONTRIBUTING § Versioning) — the one image serving API, websocket and
@@ -119,6 +123,10 @@ console:
   # Backend pino log level; redaction of cookie/authorization headers is
   # unconditional regardless of level (src/logging.ts).
   logLevel: info
+  # #380 — the Record Store address the SPA links "New agent" to. Non-secret,
+  # empty = no link (manual creation only). Absolute https:// (http only on
+  # loopback); the backend refuses to start on an invalid value.
+  recordStoreUrl: ""
 # Shared NON-SECRET env (ADR-006 channel 1): the console reads this
 # ConfigMap via its own ServiceAccount and composes the entries into
 # every new agent sandbox's inline create spec at the moment the
@@ -199,14 +207,24 @@ maasProxy:
   requestTimeoutMs: 120000
   maxInflight: 32
   resources: {}
-# Per-agent volumes (#79, ADR-010 as amended): one RWX PVC `agent-<id>`
-# per agent, created by the backend. The class must bind Immediately —
-# the backend waits for Bound before answering POST /api/agents, and a
-# WaitForFirstConsumer class never binds without a pod.
-# `route.timeoutSeconds` must outlast this: the chart fails the render
-# when it does not (#140).
+# Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
+# per agent, created by the backend. `accessMode` is the claim's access
+# mode — ReadWriteOnce, the single-attach default, because an agent's home
+# is only ever mounted by its own pod; ReadWriteMany only on a shared class.
+# `bindingMode` names the configured class's `volumeBindingMode`: Immediate
+# keeps the create-time Bound wait, WaitForFirstConsumer moves it to the
+# first start, after the sandbox exists. The console's namespaced Role
+# cannot read the cluster-scoped StorageClass, so both are settings.
+# `route.timeoutSeconds` must outlast the Immediate create's bind wait: the
+# chart fails the render when it does not (#140). The shipped `storageClass`
+# is the dev cluster's shared (CephFS) class and `bindingMode` its Immediate
+# mode — an example for that cluster, not a recommendation: the pair MUST
+# match the chosen class, and infra/dev-install always writes all three from
+# the params file (the stable example is RWO + WaitForFirstConsumer).
 agentVolumes:
   storageClass: ocs-external-storagecluster-cephfs
+  accessMode: ReadWriteOnce
+  bindingMode: Immediate
   size: 10Gi
   bindTimeoutMs: 60000
 
@@ -357,6 +375,15 @@ sessions:
   # time. Nil-safe chart key; the backend fails loud outside 0-3650 and the
   # schema rejects it.
   retentionDays: 90
+  # #379 — file transfer limits (SESSION_FILES_*): 100 MiB per file and 20
+  # files per upload request by default, both deploy-time settings. The
+  # per-user POST /files rate bounds the cross-request volume (429). The
+  # host enforces the per-file ceiling (512 MiB) too, never clamps. Nil-safe:
+  # a release predating the keys renders nothing and the compiled defaults
+  # apply; the backend fails loud outside each bound.
+  filesMaxBytes: 104857600
+  filesMaxPerRequest: 20
+  filesRatePerMinute: 60
 
 # Offerings (M25 item 25.2, #365). The approved Record Store source
 # repositories and the trusted discovery location are PLATFORM configuration:

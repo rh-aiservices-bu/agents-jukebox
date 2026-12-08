@@ -269,6 +269,32 @@ export function parseOwnerFilter(query: unknown): Validated<string | undefined> 
   return ok(raw);
 }
 
+// #135 — the lookup query. Missing / repeated / non-string is a client bug
+// (400 invalid_username); the value is trimmed (paste-friendly) and bounded.
+// An EMPTY value is returned as ok('') on purpose: the route answers the
+// same 404 user_not_found as a non-match (spec: "an empty string returns
+// nothing"), so emptiness is not a distinguishable error.
+export function parseUsernameLookupQuery(query: unknown): Validated<string> {
+  if (!isPlainObject(query) || query.username === undefined) {
+    return fail('invalid_username', 'username must be a single string');
+  }
+  const raw = query.username;
+  if (typeof raw !== 'string') {
+    return fail('invalid_username', 'username must be a single string');
+  }
+  const value = raw.trim();
+  if (value.length > AGENT_PRINCIPAL_MAX_LENGTH) {
+    return fail(
+      'invalid_username',
+      `username must be at most ${AGENT_PRINCIPAL_MAX_LENGTH} characters`,
+    );
+  }
+  if (hasControlChar(value)) {
+    return fail('invalid_username', 'username must not contain control characters');
+  }
+  return ok(value);
+}
+
 // #85: `PUT /api/agents/:id/config`. First failure wins; all codes are 400
 // (the route forwards `v.body`). On success the hosts are canonicalized —
 // normalized, de-duplicated and sorted ascending — so a reordered resend

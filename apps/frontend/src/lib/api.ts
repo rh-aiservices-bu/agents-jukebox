@@ -45,40 +45,46 @@ export class ApiError extends Error {
 
 // Reads the backend's `{ error: { code, message } }` pair into an
 // `ApiError`; a non-JSON or malformed body falls back to a fixed
-// per-status message.
-async function toApiError(res: Response): Promise<ApiError> {
-  try {
-    const body = (await res.json()) as {
-      error?: { code?: string; message?: string } | string;
-      requirements?: unknown;
-      /** #375 — additive on the cap refusal only. */
-      wakeTimeoutMs?: unknown;
-    };
-    const error =
-      body.error !== undefined && typeof body.error === 'object' && body.error !== null
-        ? body.error
-        : undefined;
+// per-status message. Exported (#379): the XHR upload path parses its own
+// `responseText`, and the app keeps ONE body mapping.
+export function errorFromJson(status: number, body: unknown): ApiError {
+  if (typeof body === 'object' && body !== null && 'error' in body) {
+    const error = body.error;
     if (
-      error !== undefined &&
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      'message' in error &&
       typeof error.code === 'string' &&
       typeof error.message === 'string'
     ) {
-      const requirements = Array.isArray(body.requirements)
-        ? body.requirements.filter((rule): rule is string => typeof rule === 'string')
-        : [];
-      const wait = body.wakeTimeoutMs;
+      const requirements =
+        'requirements' in body && Array.isArray(body.requirements)
+          ? body.requirements.filter((rule): rule is string => typeof rule === 'string')
+          : [];
+      /** #375 — additive on the cap refusal only. */
+      const wait = 'wakeTimeoutMs' in body ? body.wakeTimeoutMs : undefined;
       return new ApiError(
-        res.status,
+        status,
         error.code,
         error.message,
         requirements,
         typeof wait === 'number' && Number.isFinite(wait) && wait > 0 ? wait : undefined,
       );
     }
-  } catch {
-    // non-JSON or missing body — fall through to the fixed message
   }
-  return new ApiError(res.status, `http_${res.status}`, `The server answered HTTP ${res.status}.`);
+  return new ApiError(status, `http_${status}`, `The server answered HTTP ${status}.`);
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    // non-JSON or missing body — the fixed per-status message
+    body = undefined;
+  }
+  return errorFromJson(res.status, body);
 }
 
 export async function apiFetch(path: string, init?: RequestInit): Promise<Response> {

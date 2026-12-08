@@ -81,7 +81,7 @@ export function readSandboxState(
 
 /** Per-agent decision cache bound (insertion-order eviction). */
 const DECISION_CACHE_MAX = 500;
-/** Per-harness catalog cache bound (the fixed five keys + headroom). */
+/** Per-harness catalog cache bound (the fixed six keys + headroom). */
 const CATALOG_CACHE_MAX = 16;
 
 interface DecisionEntry {

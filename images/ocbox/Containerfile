@@ -20,9 +20,9 @@
 # HARNESS_VERSION fails the build.
 #
 # The session host (D-G) is copied from the digest-pinned #352 OCI image;
-# the pin is images/ocbox/session-host.pin and the build verifies its
-# published SHA-256. It is not a HARNESS_BINARIES entry (the MaaS profile);
-# #353's channel profile allow-lists it.
+# the pin is images/ocbox/session-host.pin (shared by ocbox and hmbox) and
+# the build verifies its published SHA-256. It is not a HARNESS_BINARIES
+# entry (the MaaS profile); #353's channel profile allow-lists it.
 ARG BASE_IMAGE
 ARG SESSION_HOST_IMAGE
 # BuildKit cannot expand a variable in COPY --from; define the pinned

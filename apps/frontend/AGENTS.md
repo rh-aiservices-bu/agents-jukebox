@@ -92,10 +92,16 @@
   mint-time 404 keeps the generic not-shared copy (#225). In production
   the backend serves the built SPA (single image).
 
-- Chat: `chat/` (`Chat`, `MessageList`, `Message`, `ToolActivity`,
-  `Composer`, `useSessionStream`, `ApprovalPrompt`) is the #359 chat view,
-  mounted only through the temporary `/agents/:id/chat` route until #361
-  adds the AgentPage Chat tab. `ApprovalPrompt` (#360) renders a pending
+- Chat: `chat/` (`Chat`, `MessageList`, `Message`, `Thinking`,
+  `ToolActivity`, `Composer`, `SessionList`, `FilesPanel`, `useSessionStream`,
+  `useIsNarrow`, `ApprovalPrompt`) is the AgentPage Chat tab (#359/#361).
+  The surface fills the remaining viewport: a two-pane rail/transcript layout
+  (the rail becomes a left `Drawer` at `60rem`, the Files panel is a header
+  `Drawer`), a transcript capped at `48rem`, and a pinned composer. Message
+  rows are role-aware (agent full-width, user right bubble); `kind:
+  'thinking'` message events fold into the same compact, collapsed
+  `ExpandableSection` shape as tool calls; keep the hidden polite live region
+  to final agent text only. `ApprovalPrompt` (#360) renders a pending
   permission request with one button per offered option (never a fourth or
   a remember control) and waits for the stream's `decided` event instead of
   rendering optimistically (409 = already answered, timeout = expired);

@@ -374,3 +374,20 @@ weakens nothing above.
 
 ADR-017 § 1 is the decision record; `auth-gate.test.ts` is the matrix and
 Negative-row evidence.
+
+## Amendment 2026-12-07 (#135) — usernames are a lookup key, not an identity key
+
+`users.username` (the Keycloak `preferred_username` snapshot written at each
+successful login) backs an **exact-match, case-sensitive** username→`sub`
+lookup for the sharing form (`GET /api/agents/:id/user-lookup`, owner or
+administrator of the agent only, 10 requests/min per caller sub). There is
+no listing, prefix, substring or wildcard search and no `/api/users`
+collection: zero or multiple matches answer ONE identical `404
+user_not_found`, and an empty value is a non-match. Display names are
+expanded on agent reads (`ownerName` on summaries, `principalName` on user
+shares) only for subs already present in an owner field or share list the
+caller can read, in one batch per response; a group share is never expanded
+(its full Keycloak path is the display form), `grantedBy` is not expanded,
+and a failed names read degrades to name-less, never to an error.
+`username` stays non-unique and `sub` stays the only identity key; raw-sub
+sharing remains unchanged.
