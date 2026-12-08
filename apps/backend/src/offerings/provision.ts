@@ -567,16 +567,45 @@ function releaseFor(resolved: ResolvedOffering): AgentOfferingRelease {
   };
 }
 
+/** The resumed request's own agent, if the intended id names one that still
+ *  matches this request (#457): adoption is by id, never by name. */
+async function adoptableSurvivor(
+  deps: ProvisionDeps,
+  intendedAgentId: string,
+  name: string,
+  offering: Offering,
+): Promise<Agent | undefined> {
+  const found = await deps.store.getAgentWithShares(intendedAgentId);
+  return found !== undefined &&
+    found.agent.name === name &&
+    found.agent.offering?.id === offering.metadata.id &&
+    found.agent.offering?.version === offering.release.version
+    ? found.agent
+    : undefined;
+}
+
 async function createAgentRow(
   deps: ProvisionDeps,
   ownerSub: string,
   name: string,
   offering: Offering,
   release: AgentOfferingRelease,
+  options: {
+    /** The id to use on the first attempt (#457): the resumed row's intended
+     *  id, or a fresh one already recorded by the caller. */
+    initialId: string;
+    /** The fenced intent re-record for a sandbox-name retry (#457): a new id
+     *  must reach the ledger before its insert, never after it. Throws
+     *  `ProvisionInProgressError` when this attempt lost the row. */
+    recordRetryId(agentId: string): Promise<void>;
+  },
 ): Promise<{ agent: Agent; created: boolean }> {
-  let id = randomUUID();
+  let id = options.initialId;
   let volumeName = agentVolumeName(id);
   for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) {
+      await options.recordRetryId(id);
+    }
     const input = {
       id,
       name,
@@ -1109,50 +1138,62 @@ export async function executeProvision(
       throw err;
     }
 
+    // #457 — two-phase intent: the id this request will use is recorded on
+    // the ledger BEFORE any agent row is inserted, so a process exit between
+    // the writes leaves no orphan and the same key resumes on the same
+    // intended id. A failed or lost-fence intent write aborts before
+    // anything is created.
+    const recordedIntent = resumedExistingRow ? intendedAgentId : null;
+    const initialId = recordedIntent ?? randomUUID();
+    const recordIntent = async (agentId: string): Promise<void> => {
+      const recorded = await deps.requests.recordIntendedAgent(
+        ownerSub,
+        request.idempotencyKey,
+        agentId,
+        attempt,
+      );
+      if (!recorded) {
+        throw new ProvisionInProgressError();
+      }
+    };
+    // The first intent write runs OUTSIDE the create catch: a transient
+    // ledger failure must leave the row `pending` for a lease takeover, never
+    // mark it `failed`. A resumed row already names its id, so it is not
+    // re-recorded.
+    if (recordedIntent === null) {
+      await recordIntent(initialId);
+    }
     // A cross-request name collision is the create route's 409, never an
-    // adoption: adoption is allowed only on a row this SAME attempt resumed.
+    // adoption: adoption is allowed only on a row this SAME attempt resumed
+    // and only for the id that row already recorded.
+    const survivor =
+      recordedIntent === null
+        ? undefined
+        : await adoptableSurvivor(deps, recordedIntent, request.name, resolved.offering);
     let agent: Agent;
     let created: boolean;
-    if (resumedExistingRow && intendedAgentId !== null) {
-      const found = await deps.store.getAgentWithShares(intendedAgentId);
-      const survivor =
-        found !== undefined &&
-        found.agent.name === request.name &&
-        found.agent.offering?.id === resolved.offering.metadata.id &&
-        found.agent.offering?.version === resolved.offering.release.version
-          ? found.agent
-          : undefined;
-      if (survivor !== undefined) {
-        agent = survivor;
-        created = false;
-      } else {
-        const row = await createAgentRow(
-          deps,
-          ownerSub,
-          request.name,
-          resolved.offering,
-          releaseFor(resolved),
-        );
-        agent = row.agent;
-        created = row.created;
-        await deps.requests
-          .recordIntendedAgent(ownerSub, request.idempotencyKey, agent.id, attempt)
-          .catch(() => false);
-      }
+    if (survivor !== undefined) {
+      agent = survivor;
+      created = false;
     } else {
       try {
+        // A resumed row's id is already durable and no fenced CAS refreshes
+        // it here, so verify the holder across the survivor lookup before the
+        // insert: a takeover in that window must not let this attempt create
+        // an agent its fenced rollback can no longer delete.
+        if (recordedIntent !== null) {
+          await guard();
+        }
         const row = await createAgentRow(
           deps,
           ownerSub,
           request.name,
           resolved.offering,
           releaseFor(resolved),
+          { initialId, recordRetryId: recordIntent },
         );
         agent = row.agent;
         created = row.created;
-        await deps.requests
-          .recordIntendedAgent(ownerSub, request.idempotencyKey, agent.id, attempt)
-          .catch(() => false);
       } catch (err) {
         await deps.requests
           .markFailed(ownerSub, request.idempotencyKey, attempt)

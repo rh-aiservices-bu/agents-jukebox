@@ -47,7 +47,7 @@ evidence in the Observed column.
 
 | Row | Probe | Expected | Observed (verbatim) | Verdict |
 | --- | --- | --- | --- | --- |
-| 0 | image + deploy | `/api/health`, `/api/ready` 200; the console pod image is the digest built from the final milestone ref; `GET /api/harnesses` returns six rows with hmbox `0.19.0-34@sha256:e531cad6…` and ocbox `1.19.3-33@sha256:bd952cb6…`; the live `harnesses` rows were saved, not just seeded | | OWED (M27 gate) |
+| 0 | image + deploy | `/api/health`, `/api/ready` 200; the console pod image is the digest built from the final milestone ref; `GET /api/harnesses` returns six rows with hmbox `0.19.0-38@sha256:de70c3c2…` and ocbox `1.19.3-37@sha256:9340b337…`; the live `harnesses` rows were saved, not just seeded | | OWED (M27 gate) |
 | 1 | egress preflight | the session host reports `CONNECTED`; a `POLICY_LOCAL` probe opens no external connection | | OWED (M27 gate) |
 | 2 | non-developer create | a test user with no admin role creates the data-analysis agent from `examples/offerings/data-analysis/agent.yaml` through **Create from file**; no harness, model or key is asked; the card shows the recorded offering name/role; setup reports no missing entry after `org-model-default` is attached | | OWED (M27 gate) |
 | 3 | chat + tool + approval | the first message is answered through MaaS; a tool runs; an approval is handled inline and offers exactly allow once / allow for this session / deny (never a permanent allow); the answer and the fold are correct | | OWED (M27 gate) |

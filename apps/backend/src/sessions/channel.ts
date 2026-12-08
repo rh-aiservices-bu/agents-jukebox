@@ -268,6 +268,9 @@ function enqueuePresence(agentId: string, run: () => Promise<void>): Promise<voi
 interface ChannelState {
   hello: boolean;
   closeReason: string;
+  /** #488 — the last inbound frame type, for the close line (a type is
+   *  metadata, never content). Diagnoses a `4410 unexpected_frame`. */
+  frameType: string | null;
   events: number;
   commands: number;
 }
@@ -446,7 +449,13 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
 
   function attach(ws: WebSocket, lookup: ChannelLookup): void {
     const { agentId } = lookup;
-    const state: ChannelState = { hello: false, closeReason: 'peer', events: 0, commands: 0 };
+    const state: ChannelState = {
+      hello: false,
+      closeReason: 'peer',
+      frameType: null,
+      events: 0,
+      commands: 0,
+    };
     let tokens = frameRate * 2;
     let lastRefill = Date.now();
     // #368 r7 — install chunk ACKs are admitted against their OWN budget: the
@@ -1142,6 +1151,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
         return;
       }
       const frame = parsed as Record<string, unknown>;
+      state.frameType = typeof frame.type === 'string' ? frame.type : null;
       if (
         frame.type === 'command_ack' &&
         typeof frame.id === 'string' &&
@@ -1414,6 +1424,7 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
           agentId,
           closeCode: code,
           reason: state.closeReason,
+          frameType: state.frameType,
           events: state.events,
           commands: state.commands,
         },

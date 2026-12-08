@@ -10,6 +10,22 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(offerings): a ceiling-refused network opening is actionable on the
+  setup page (#456) — the `network-opening` entry names the host, explains
+  that the gateway turns the agent's first attempt into a network request,
+  and offers *Open network requests* to the agent's Configuration tab. The
+  console still cannot create a gateway draft chunk (the SDK has no create
+  RPC; `ApproveDraftChunkRequest` carries no rule payload), and a host the
+  administrator's policy blocks needs an administrator — approval never
+  overrides the ceiling.
+- docs(spike): S23 cold-start latency measured on `aj-dev` (#496, M35) —
+  warm/wake timelines for ocbox and hmbox (start → running 7.1–13.9 s, the
+  reconciler's 20 s channel grace 61–75 % of running → channel, host boot
+  0.26–0.50 s, ACP initialise 7.0 s, first answer 3.3 s), per-candidate
+  adopt/reject/needs-upstream verdicts, a wake → chat-ready budget (p50 8 s,
+  worst 12 s with the adopted changes) and follow-ups #505–#510. Cold-image
+  rows are OWED (no uncached pin; no eviction path).
+
 - feat(orchestra): the seats' model-profile contract and the implementer's
   model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
   standard launch profile, `worker/omp-1…3` the free one; the loop starts
@@ -87,6 +103,37 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   holder is re-checked before clearing a recorded failure, and both setup
   surfaces have a sentinel test proving no credential value or placeholder
   is emitted.
+
+- fix(session): file transfers no longer report a flushed frame as failed
+  (#488) — the channel registry and the session host resolved a `ws` write
+  callback with `err === undefined`, but Node reports success as `null`; on a
+  healthy channel every `file_list`/`file_put_begin`/`file_chunk` send
+  therefore resolved false. The routes answered `502 file_transfer_failed`
+  while the host had in fact received the frame, and the host's answer then
+  hit the console's file branch with no pending request and closed the whole
+  channel with `4410 unexpected_frame` — taking the chat, the terminal
+  session tier and every file route down while the agent still reported
+  running. Both predicates now accept `null` as success; a genuinely refused
+  send keeps its pending answer for a one-second grace (the frame may have
+  flushed), a stale host file frame is consumed and logged as
+  `file_frame_stale` (type only) instead of closing the channel, and the
+  close line names the offending frame type.
+
+- fix(images): rebuild `ocbox` and `hmbox` on the current CentOS Stream 10
+  base (#488) — the 2026-12-01 base digest was garbage collected when the
+  `stream10` tag moved on 2026-12-08 (an authenticated manifest fetch
+  answers 404) and every harness-images build failed at the base job. The
+  base is re-pinned to `fa5985a9…` (amd64 member `c6855b54…`), the session
+  host to `0.1.0-28` (the #488 null-success predicate), and the catalog plus
+  the data-analysis offering to `ocbox 1.19.3-37@sha256:9340b337…` and
+  `hmbox 0.19.0-38@sha256:de70c3c2…`.
+
+- fix(offerings): record the intended agent id before the agent insert
+  (#457) — `POST /api/agents/from-offering` writes the fenced
+  `intended_agent_id` first and creates the row with that id, so a process
+  exit between the two writes leaves no orphan and the same idempotency key
+  resumes on the same agent instead of answering `409 agent_name_taken` for
+  its own row.
 
 - fix(ci): the backend database integration suites run serially (#487) —
   they share one CI postgres; the migration advisory lock and the
