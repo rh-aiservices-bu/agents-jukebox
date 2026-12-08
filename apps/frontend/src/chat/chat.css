@@ -37,8 +37,20 @@
 .aj-session-nav-drawer {
   flex: 1 1 auto;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 0;
   border: 0;
+  /* #445 — the drawer is narrower than a session title; a long nowrap title
+   * must clip inside the row, never widen the panel or run under the kebab. */
+  overflow-x: hidden;
+}
+
+/* #445 — the drawer panel is a flex item: without this its intrinsic content
+ * width can exceed the 25 % width and the list scrolls horizontally. */
+.aj-session-drawer .pf-v6-c-drawer__panel {
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 .aj-session-head {
@@ -54,6 +66,7 @@
   min-height: 0;
   margin: 0;
   padding: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   list-style: none;
 }
@@ -63,6 +76,8 @@
   align-items: center;
   gap: var(--pf-t--global--spacer--xs);
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   border-radius: var(--pf-t--global--border--radius--medium);
 }
 
@@ -73,20 +88,36 @@
 
 .aj-session-link {
   display: flex;
-  flex: 1 1 auto;
+  /* #445 — basis 0 (not `auto` + width: 100 %) so a long title cannot grow the
+   * button past the row; the title and meta clip inside it. */
+  flex: 1 1 0;
   flex-direction: column;
   align-items: flex-start;
   justify-content: center;
   gap: 2px;
-  width: 100%;
+  width: auto;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm);
   text-align: start;
+}
+
+/* #445 — PatternFly's Button text wrapper keeps `min-width: auto`, so its
+ * layout box grew to the title's max-content width and the clipping happened
+ * only at the link: clamp the wrapper too so the title's own ellipsis shows. */
+.aj-session-row .pf-v6-c-button__text {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .aj-session-title {
   display: block;
   width: 100%;
+  max-width: 100%;
   min-width: 0;
   overflow: hidden;
   color: var(--pf-t--global--text--color--regular);
@@ -102,6 +133,8 @@
   align-items: center;
   gap: var(--pf-t--global--spacer--xs);
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   color: var(--pf-t--global--text--color--subtle);
   font-size: 0.6875rem;
   line-height: 1.2;
