@@ -20,6 +20,7 @@ import {
   HARNESS_STATE_DIRS,
   parseImagePin,
   SESSION_ENV_NAMES,
+  SESSION_HOST_MAIN_PATH,
 } from '@agents-jukebox/shared';
 import { SdkError } from '@ai-openshell/sdk';
 import { describe, expect, it, type Mock, vi } from 'vitest';
@@ -38,6 +39,7 @@ import {
   projectAgentStatus,
   RECONCILE_MAX_ATTEMPTS,
   resolveAgentRuntime,
+  SESSION_HOST_MAIN_SCRIPT,
 } from '../agents/runtime.js';
 import { AgentVolumeError } from '../agents/volumes.js';
 import type { HarnessRuntimeConfig } from '../config.js';
@@ -48,6 +50,7 @@ import {
   type LifecycleState,
   type MarkConfigAppliedResult,
   type PolicyOverrideRow,
+  type SessionHostStart,
 } from '../db/index.js';
 import { composeAgentDriverConfig } from '../driver-config.js';
 import {
@@ -620,8 +623,10 @@ describe('composeAgentCreateRequest', () => {
   });
 
   // #354 — on: the channel provider is appended once (deduped) and the
-  // session command never becomes the sandbox command.
-  it('on: appends the channel provider exactly once and keeps command []', () => {
+  // session command never becomes the sandbox command. #505 — a chat
+  // composition with the image start sets the canonical main process to the
+  // frozen wrapper literal (never the harness argv).
+  it('on: appends the channel provider once and composes the image-start command', () => {
     const req = composeAgentCreateRequest({
       agent: makeAgent({ harness: 'ocbox' }),
       workspace: 'default',
@@ -637,8 +642,37 @@ describe('composeAgentCreateRequest', () => {
         permissionTimeoutS: 300,
         providerName: `aj-channel-${AGENT_ID}`,
       },
+      hostStart: 'image',
     });
     expect(req.spec.providers).toEqual(['m8-ocbox-opencode-maas', `aj-channel-${AGENT_ID}`]);
+    expect(req.spec.command).toEqual(['/bin/sh', '-c', SESSION_HOST_MAIN_SCRIPT]);
+    expect(SESSION_HOST_MAIN_SCRIPT).toContain(SESSION_HOST_MAIN_PATH);
+    expect(SESSION_HOST_MAIN_SCRIPT).toContain('sleep');
+    // Only the frozen constant is interpolated: no agent id, no harness argv.
+    expect(SESSION_HOST_MAIN_SCRIPT).not.toContain(AGENT_ID);
+    expect(SESSION_HOST_MAIN_SCRIPT).not.toContain('opencode');
+  });
+
+  // #505 — the pre-#505 composition ('exec' or an absent hostStart) keeps
+  // `command: []` byte-identical, even with the session composed.
+  it('on: an exec composition keeps command [] byte-identical', () => {
+    const req = composeAgentCreateRequest({
+      agent: makeAgent({ harness: 'ocbox' }),
+      workspace: 'default',
+      runtime: harnessCatalogFixture().ocbox,
+      environment: {},
+      providers: [],
+      networkPolicy: [],
+      requestId: 'req-1',
+      session: {
+        agentId: AGENT_ID,
+        channelUrl: `wss://console.test/agent-channel/${AGENT_ID}`,
+        sessionCommand: ['opencode', 'acp'],
+        permissionTimeoutS: 300,
+        providerName: `aj-channel-${AGENT_ID}`,
+      },
+      hostStart: 'exec',
+    });
     expect(req.spec.command).toEqual([]);
   });
 });
@@ -962,6 +996,9 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
   writes: Array<{ agentId: string; desired: 'running' | 'stopped'; actor: LifecycleActor }>;
   /** #375 — every `ensureRunning` call with its write decision. */
   wakes: Array<{ agentId: string; wrote: boolean }>;
+  /** #505 — the recorded canonical-main-process composition per agent;
+   *  absent = the pre-#505 default ('exec'). */
+  hostStarts: Map<string, SessionHostStart>;
 } {
   const states = opts?.states ?? new Map<string, LifecycleState>();
   const writes: Array<{
@@ -970,6 +1007,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
     actor: LifecycleActor;
   }> = [];
   const wakes: Array<{ agentId: string; wrote: boolean }> = [];
+  const hostStarts = new Map<string, SessionHostStart>();
   const baseline = (agentId: string): LifecycleState => ({
     agentId,
     desiredState: 'stopped',
@@ -1084,6 +1122,7 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
       if (current !== undefined) {
         states.set(agentId, { ...current, chatComposed: false, channelState: null });
       }
+      hostStarts.set(agentId, 'exec');
     },
     async setComposition(agentId, composition) {
       const current = states.get(agentId);
@@ -1094,12 +1133,13 @@ function makeRuntimeStore(opts?: { states?: Map<string, LifecycleState> }): {
           channelState: composition.channelState,
         });
       }
+      hostStarts.set(agentId, composition.hostStart);
     },
     async seed() {
       return 0;
     },
   };
-  return { store, states, writes, wakes };
+  return { store, states, writes, wakes, hostStarts };
 }
 
 function makeRuntimeDeps(opts?: {
@@ -1985,6 +2025,7 @@ describe('session composition record and error code (#373)', () => {
     // grace before the first ensure).
     expect(chat.states.get(AGENT_ID)?.chatComposed).toBe(true);
     expect(chat.states.get(AGENT_ID)?.channelState).toBeNull();
+    expect(chat.hostStarts.get(AGENT_ID)).toBe('image');
 
     const terminal = makeRuntimeStore();
     terminal.states.set(AGENT_ID, lifecycleRow());
@@ -1996,6 +2037,7 @@ describe('session composition record and error code (#373)', () => {
     await expect(terminalDeps.runtime.start(makeAgent())).resolves.toBe('starting');
     expect(terminal.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(terminal.states.get(AGENT_ID)?.channelState).toBe('none');
+    expect(terminal.hostStarts.get(AGENT_ID)).toBe('exec');
   });
 
   it('a create the gateway did not accept (already_exists) records no composition', async () => {
@@ -2025,6 +2067,8 @@ describe('session composition record and error code (#373)', () => {
     // The existing sandbox may not have our composition: never claim one.
     expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+    // The pre-create marker also left the pre-#505 exec path.
+    expect(fake.hostStarts.get(AGENT_ID)).toBe('exec');
   });
 
   it('a replayed create followed by a colliding retry never claims the old composition', async () => {
@@ -2061,10 +2105,12 @@ describe('session composition record and error code (#373)', () => {
     const state = fake.states.get(AGENT_ID);
     expect(state?.chatComposed).toBe(false);
     expect(state?.channelState).toBeNull();
+    expect(fake.hostStarts.get(AGENT_ID)).toBe('exec');
     expect(
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: state?.chatComposed ?? true,
+        hostStart: 'exec',
         channelState: state?.channelState ?? null,
       }),
     ).toBe('unsupervised');
@@ -2101,6 +2147,7 @@ describe('session composition record and error code (#373)', () => {
     const state = fake.states.get(AGENT_ID);
     expect(state?.chatComposed).toBe(false);
     expect(state?.channelState).toBeNull();
+    expect(fake.hostStarts.get(AGENT_ID)).toBe('exec');
     expect(markConfigApplied).not.toHaveBeenCalled();
   });
 
@@ -2129,11 +2176,14 @@ describe('session composition record and error code (#373)', () => {
       },
     });
 
-    // The original sandbox is created with Chat declared.
+    // The original sandbox is created with Chat declared: the image start
+    // is composed in the same create spec.
     await expect(runtime.start(makeAgent({ harness: 'ocbox' }))).resolves.toBe('starting');
     expect(created).toHaveLength(1);
     expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(true);
     expect(fake.states.get(AGENT_ID)?.channelState).toBeNull();
+    expect(fake.hostStarts.get(AGENT_ID)).toBe('image');
+    expect(created[0]?.spec.command).toEqual(['/bin/sh', '-c', SESSION_HOST_MAIN_SCRIPT]);
     expect(Object.hasOwn(created[0]?.spec.environment ?? {}, SESSION_ENV_NAMES.channelUrl)).toBe(
       true,
     );
@@ -2154,6 +2204,8 @@ describe('session composition record and error code (#373)', () => {
     expect(created).toHaveLength(2);
     expect(fake.states.get(AGENT_ID)?.chatComposed).toBe(false);
     expect(fake.states.get(AGENT_ID)?.channelState).toBe('none');
+    expect(fake.hostStarts.get(AGENT_ID)).toBe('exec');
+    expect(created[1]?.spec.command).toEqual([]);
     expect(Object.hasOwn(created[1]?.spec.environment ?? {}, SESSION_ENV_NAMES.channelUrl)).toBe(
       false,
     );
@@ -2199,10 +2251,12 @@ describe('session composition record and error code (#373)', () => {
     // record cannot restore it, so supervision classifies the replacement as
     // terminal-only/unknown and never execs.
     expect(state?.chatComposed).toBe(false);
+    expect(fake.hostStarts.get(AGENT_ID)).toBe('exec');
     expect(
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: state?.chatComposed ?? true,
+        hostStart: 'exec',
         channelState: state?.channelState ?? null,
       }),
     ).toBe('unsupervised');

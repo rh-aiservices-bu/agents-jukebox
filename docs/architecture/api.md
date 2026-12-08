@@ -218,6 +218,17 @@ Who: any session. Returns the agents the caller may see as the
 `error` (e.g. `session_channel_unavailable`, the session-host supervision
 bound). A fixed lowercase code only — a stored value that is not one is
 dropped (`null`), so no content ever rides the wire.
+`channelState?` (#508) projects the reconciler's resettable chat-channel
+phase from the same read, beside `errorCode`: `null`/absent = no phase
+recorded (an absence just began — the 20 s grace — or the read degraded);
+`connecting` = the grace elapsed / an ensure is due; `connected` = a live
+channel was recorded; `disconnected` = an ensure ran and a recheck is due;
+`unavailable` = the supervision bound (the projection is `error` then);
+`none` = not a chat composition. It is allow-listed on read like
+`errorCode` — a stored value outside those five words drops to `null`. The
+SPA derives the Chat tab's starting / connecting / ready phase from it plus
+`status` (#508, S23), so a `running` agent whose channel is not up yet shows
+"connecting" instead of offering its start control.
 `ownerName?` (#135) is the owner's `users.username` — the Keycloak
 `preferred_username` snapshot at their last login — resolved in ONE batch
 for the listed agents' owner subs (subs the caller already reads). It is
@@ -555,7 +566,9 @@ Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })
 Success: 200 `AgentDetail`. The detail may also carry `presence`
 (M12 #201, the same three-state contract as the list above), `errorCode`
 (#373, the durable fixed code word behind a projected `error`, as on the
-list) and `appPath` (#113/#380 — the `/apps/<id>/` proxy path when the
+list), `channelState` (#508, the resettable chat-channel phase, the same
+five-word allow-listed contract as the list) and `appPath` (#113/#380 — the
+`/apps/<id>/` proxy path when the
 agent's harness declares an exposure, `null` otherwise; the list sets it
 only for a `web` primary). The
 `shares` list is returned in full
@@ -2941,14 +2954,18 @@ phase in the same upsert); a connected channel resets it. The composition
 is a durable create/recreate record (`agent_runtime.chat_composed`) and is
 never reset by an intent, so a Start on an existing chat sandbox keeps
 supervision armed; the resettable phase (`channel_state`) decides only the
-schedule, and every absence on a composed sandbox spends a 20 s grace
-before its first ensure. A row without a recorded chat composition — a
+schedule. A fresh absence on an image-started sandbox (`host_start =
+'image'`, migration 044: the create composed the harness image's canonical
+main process that starts the host with the sandbox) spends a 5 s settle,
+and every other absence — a dropped channel, or a pre-#505 `'exec'`
+sandbox — spends a 20 s grace before its first ensure (which is the
+fallback). A row without a recorded chat composition — a
 restore, a refused create, or a seeded legacy row whose catalog declaration
 is missing, disabled or terminal-only — never execs, and
 terminal-only agents are not supervised.
 
-Freshness: the reconciler observes due rows every ~3 s poll and re-observes
-converged/transitional rows every ~5 s / ~2 s, so a listed status is at most
+Freshness: the reconciler observes due rows every ~1 s poll and re-observes
+converged/transitional rows every ~5 s / ~1 s, so a listed status is at most
 roughly one poll + batch latency old; lifecycle mutations write the intent
 immediately and signal the loop (0 ms wait, ADR-018). A failed projection
 read degrades the list to `error` per agent (200); an enforced read (the

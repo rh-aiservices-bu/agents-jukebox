@@ -87,6 +87,13 @@ RUN set -e; \
 COPY images/ocbox/aj-hold /usr/local/bin/aj-hold
 RUN chmod 0755 /usr/local/bin/aj-hold
 
+# Contract entry 16 (#505): the canonical main-process wrapper a chat
+# sandbox's create spec runs in the image (ADR-016 §7). It starts the same
+# tmux host as the reconciler's ensure literal, then holds the sandbox; the
+# contract check gates it beside the session host.
+COPY images/session-host-main /usr/local/bin/jukebox-session-host-main
+RUN chmod 0755 /usr/local/bin/jukebox-session-host-main
+
 # Contract entry 3: the four state dirs at 0777 and the exact manifest
 # lines. The paths equal HARNESS_STATE_DIRS.ocbox in packages/shared; the
 # drift test pins the contract table against it.

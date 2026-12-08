@@ -174,6 +174,57 @@ describe('Chat', () => {
     await waitFor(() => expect(chatLocation()).toBe(`/agents/${AGENT_ID}?session=${SESSION_ID}`));
   });
 
+  // #508 (M37) — the chat tab's readiness phase. The start control is only
+  // offered once the agent's chat channel is connected (S23: the 20 s grace
+  // used to show it the whole time).
+  it('starting: a starting agent shows the placeholder, never the start control', () => {
+    stubApi(handlers());
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="starting" />);
+
+    expect(screen.getByRole('status', { name: 'Starting the agent' })).toBeInTheDocument();
+    expect(screen.getByText('Waiting for the agent to start…')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start session' })).toBeNull();
+    expect(screen.queryByText('Start a conversation')).toBeNull();
+  });
+
+  it('connecting: a running agent whose channel is not connected shows connecting', () => {
+    stubApi(handlers());
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="running" channelState="connecting" />);
+
+    expect(screen.getByRole('status', { name: 'Connecting to the agent' })).toBeInTheDocument();
+    expect(screen.getByText('Connecting to the agent…')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start session' })).toBeNull();
+  });
+
+  it('connecting: an unrecorded phase (null, the grace just began) is connecting too', () => {
+    stubApi(handlers());
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="running" channelState={null} />);
+
+    expect(screen.getByRole('status', { name: 'Connecting to the agent' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start session' })).toBeNull();
+  });
+
+  it('ready: a connected channel offers the start control again', () => {
+    stubApi(handlers());
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="running" channelState="connected" />);
+
+    expect(screen.getByText('Start a conversation')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Connecting to the agent' })).toBeNull();
+  });
+
+  it('a non-chat composition or the supervision bound keeps the start control', () => {
+    stubApi(handlers());
+    const { unmount } = renderChat(
+      <Chat agentId={AGENT_ID} agentStatus="running" channelState="none" />,
+    );
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeInTheDocument();
+    unmount();
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="running" channelState="unavailable" />);
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Connecting to the agent' })).toBeNull();
+  });
+
   it('renders the Files toggle in a live conversation and issues no file request while collapsed', async () => {
     const mock = stubApi(handlers());
     const streams = fakeStreams();

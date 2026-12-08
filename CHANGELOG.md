@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(console): a connecting chat state between `running` and channel-ready
+  (#508, M37) — the agent reads now carry the reconciler's resettable
+  `channelState` (the five-word allow-list, `null` = an absence just began,
+  projected on the list and the detail beside `errorCode`; no new endpoint,
+  no client poll). The Chat tab derives starting / connecting / ready from
+  `status` plus `channelState` and shows a `role="status"` skeleton in place
+  of its start control until the channel is connected, so the S23 cold-start
+  grace (~20 s) is visible instead of an offer to start.
+
 - feat(channels): a Telegram notifications channel for an agent's owner
   (#390, M28 28.5; migration 045, ADR-019) — the owner mints a one-time
   code on the agent page and sends it to the bot in a direct message; the
@@ -67,6 +76,46 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   form for a connection.
 
 ### Changed
+
+- feat(session-host): the host warms one ACP session at the channel hello
+  and the console's first session adopts it (#506, M37) — S23 measured
+  7.033 s from the session row to `lifecycle started` on ocbox (harness
+  spawn + ACP `initialize` + `session/new`), so the host now opens one empty
+  ACP session when its hello goes out and the first `session_new` binds the
+  ordinary `started` event to it instead of paying a second round trip.
+  The session host is re-pinned to `0.1.0-30` and the harness images are
+  rebuilt so the warm code reaches ocbox and hmbox. One
+  attempt per host incarnation (a reconnect never retries), one synchronous
+  claim (a second concurrent open gets its own session), and a failed
+  warm-up is a code-only `acp_warm_failed` log: the console sees nothing and
+  its open retries the normal path, so a broken harness start never blocks
+  the channel. `install_skills` discards an unclaimed warm-up so a
+  first-generation skills agent still starts its harness after its files
+  land. No console, protocol, migration or chart change: an old console and
+  an old image see today's behaviour exactly.
+
+- feat(reconciler): a chat agent's session host starts with its sandbox
+  instead of after a 20 s wait (#505, M37; migration 044) — the create spec
+  of a chat-composed sandbox now carries the harness image's canonical main
+  process (`/usr/local/bin/jukebox-session-host-main`, contract entry 16 in
+  ocbox and hmbox), so a start or wake opens the channel within about a
+  second of the container instead of spending the reconciler's grace plus
+  an exec (S23 measured ≈20.5 s of the cold path). The console records what
+  it composed in the new durable `agent_runtime.host_start` fact: an
+  image-started fresh composition spends a 5 s settle and then one
+  idempotent ensure as the fallback, while a dropped channel and every
+  pre-#505 sandbox keep the 20 s grace unchanged. An image without the
+  wrapper holds the sandbox and takes the existing exec path, so nothing
+  breaks before the catalog pins move; sandboxes created before this change
+  pick the image start up on their next recreate.
+- change(reconciler): the transitional re-observation runs at 1 s instead of
+  the tick-bounded 2 s/3 s pair (#507, M37) — the tick cadence and the
+  pending interval are both 1 s (the pending interval is a deps seam now,
+  like the other loop constants), so a sandbox's `running` is observed within
+  ~1 s of ready instead of S23's measured 0–3 s. The claim still gates on
+  `next_attempt_at` and the wake signal still coalesces, so the shorter
+  cadence adds claim queries only; each due row is observed once, leases stay
+  per agent, and no gateway watch is added (SDK 0.1.11 has none).
 
 ### Fixed
 

@@ -51,6 +51,11 @@
   re-executed.
 - `session/load` replay is suppressed: exactly one `lifecycle resumed`, no
   replayed message/tool events.
+- The ACP warm session (#506) is in-memory only, one per host incarnation:
+  created at the first channel hello, claimed once by the first `session_new`,
+  never journaled or emitted, and discarded by `install_skills`, a harness
+  exit or `stop()`. A failed warm-up is a code-only `acp_warm_failed` log —
+  the first console open retries the normal `session/new`.
 - ACP `agent_thought_chunk` is a `message` event with the additive
   `kind: 'thinking'` payload field; it has its own buffer key (so a thought
   and the following answer never merge) and the same 250 ms/payload-bound

@@ -172,6 +172,8 @@ export interface StartHostOptions {
   /** #381 r3 — the home-relative memory directory (defaults to `.hermes` for
    *  an hmbox host); tests pass it explicitly for an adapter-neutral host. */
   memoryDir?: string;
+  /** #506 — a broken harness argv (spawn failure) for the warm-up bounds. */
+  sessionCommand?: string[];
 }
 
 export async function startHost(

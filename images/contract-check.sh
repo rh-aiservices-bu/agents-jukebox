@@ -56,6 +56,10 @@ PLAYWRIGHT_VERSION=1.65.2
 # entry (the MaaS profile); only the channel profile allow-lists it.
 SESSION_HOST=/usr/local/bin/jukebox-session-host
 SESSION_HOST_SUM=/etc/codebox/session-host.sha256
+# Session-host main wrapper (#505, contract entry 16): the canonical main
+# process a chat-composed sandbox's create spec runs; equals
+# SESSION_HOST_MAIN_PATH in packages/shared/src/sessions.ts.
+SESSION_HOST_MAIN=/usr/local/bin/jukebox-session-host-main
 
 fails=0
 ROW_CLI=''
@@ -894,6 +898,38 @@ check_session_host() {
   return "$rc"
 }
 
+# 16. ocbox and hmbox (#505): the canonical-main-process wrapper is present
+#     at the shared constant's path, root-owned 0755, a parseable POSIX shell
+#     script, and names the session host it starts. A chat sandbox's create
+#     spec runs it in the image (ADR-016 §7).
+check_session_host_main() {
+  local rc=0 mode bytes
+  if [ ! -x "$SESSION_HOST_MAIN" ]; then
+    printf '%s missing or not executable\n' "$SESSION_HOST_MAIN"
+    return 1
+  fi
+  if [ "$(stat -c '%u' "$SESSION_HOST_MAIN")" != 0 ]; then
+    printf '%s is not root-owned\n' "$SESSION_HOST_MAIN"
+    rc=1
+  fi
+  mode=$(stat -c '%a' "$SESSION_HOST_MAIN")
+  if [ "$mode" != 755 ]; then
+    printf '%s mode is %s, expected 755\n' "$SESSION_HOST_MAIN" "$mode"
+    rc=1
+  fi
+  if ! sh -n "$SESSION_HOST_MAIN" 2>/dev/null; then
+    printf '%s is not a parseable POSIX shell script\n' "$SESSION_HOST_MAIN"
+    rc=1
+  fi
+  if ! grep -qF -- "$SESSION_HOST" "$SESSION_HOST_MAIN"; then
+    printf '%s does not name %s\n' "$SESSION_HOST_MAIN" "$SESSION_HOST"
+    rc=1
+  fi
+  bytes=$(stat -c '%s' "$SESSION_HOST_MAIN" 2>/dev/null || echo 0)
+  printf 'session host main wrapper %s bytes\n' "$bytes"
+  return "$rc"
+}
+
 run_base_stage() {
   run_check nonroot check_nonroot
   run_check home check_home
@@ -914,6 +950,7 @@ run_harness_stage() {
   fi
   if [ "$ROW_CLI" = opencode ] || [ "$ROW_CLI" = hermes ]; then
     run_check session_host check_session_host
+    run_check session_host_main check_session_host_main
   fi
   run_check browser_absent check_browser_absent
 }

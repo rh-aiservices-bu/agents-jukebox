@@ -21,6 +21,8 @@ alone changes no catalog entry.
 images/
   base/Containerfile   shared CentOS Stream 10 base — published as .../base
   contract-check.sh    stage-aware contract check, copied into every image
+  session-host-main    canonical main-process wrapper for chat sandboxes
+                       (#505, contract entry 16), copied into ocbox and hmbox
   README.md            this file
   <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox,
                        ompbox and hmbox today (#398, #357, #378)
@@ -53,6 +55,17 @@ recorded in `images/ocbox/session-host.pin` (the shared pin), with the
 published SHA-256 verified in the build. It is deliberately absent from
 `HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
 the only allow-list.
+
+Both images also install `images/session-host-main` as
+`/usr/local/bin/jukebox-session-host-main` (contract entry 16, #505): the
+canonical main process a chat-composed sandbox's create spec runs
+(`SandboxSpec.command`). It starts the same tmux host as the reconciler's
+ensure literal, so a later supervision ensure is a no-op, and then holds
+the sandbox for its lifetime — a broken start surfaces through the
+reconciler's `session_channel_unavailable` bound, never a completed
+sandbox. An older image without the wrapper still works: the console's
+guard composes a `sh -c` that holds the sandbox and the exec path starts
+the host.
 
 ocbox also installs `aj-hold` (`/usr/local/bin/aj-hold`, #374): the
 agent-side idle hold command, which writes `$HOME/.jukebox/idle-hold` (one

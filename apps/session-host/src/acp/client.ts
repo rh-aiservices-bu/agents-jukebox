@@ -92,14 +92,13 @@ export class AcpClient {
       // EPIPE after the child exits is expected; the exit handler reports it.
     });
     child.on('exit', (code, signal) => {
-      this.child = undefined;
-      for (const [, request] of this.pending) {
-        request.reject(new Error('acp_exited'));
-      }
-      this.pending.clear();
-      if (!this.stopped) {
-        this.notifyExit({ code, signal });
-      }
+      this.childGone({ code, signal });
+    });
+    // #506 — a spawn failure (ENOENT/EACCES) is an 'error', never an 'exit';
+    // the boot-time warm start makes that path routine, so an unhandled
+    // EventEmitter error must not take the host and its channel down.
+    child.on('error', () => {
+      this.childGone({ code: null, signal: null });
     });
   }
 
@@ -245,6 +244,17 @@ export class AcpClient {
     this.child = undefined;
     this.options.handlers.onProtocolError(code);
     this.notifyExit({ code: null, signal: 'SIGTERM' });
+  }
+
+  private childGone(info: { code: number | null; signal: NodeJS.Signals | null }): void {
+    this.child = undefined;
+    for (const [, request] of this.pending) {
+      request.reject(new Error('acp_exited'));
+    }
+    this.pending.clear();
+    if (!this.stopped) {
+      this.notifyExit(info);
+    }
   }
 
   private notifyExit(info: { code: number | null; signal: NodeJS.Signals | null }): void {
