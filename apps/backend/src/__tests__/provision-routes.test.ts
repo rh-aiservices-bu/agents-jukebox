@@ -2912,6 +2912,9 @@ describe('#367 provisioning and setup', () => {
       expect(agents).toHaveLength(1);
       expect(agents[0]?.id).toBe(recordedId);
       expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(1);
+      // The resumed attempt completed the provisioning: it started the agent
+      // once (the spec's "resumes and completes" row).
+      expect(ctx.runtime.calls.filter((call) => call.op === 'requestStart')).toHaveLength(1);
     } finally {
       await app.close();
     }

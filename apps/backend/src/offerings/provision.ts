@@ -1152,6 +1152,13 @@ export async function executeProvision(
       created = false;
     } else {
       try {
+        // A resumed row's id is already durable and no fenced CAS refreshes
+        // it here, so verify the holder across the survivor lookup before the
+        // insert: a takeover in that window must not let this attempt create
+        // an agent its fenced rollback can no longer delete.
+        if (recordedIntent !== null) {
+          await guard();
+        }
         const row = await createAgentRow(
           deps,
           ownerSub,
