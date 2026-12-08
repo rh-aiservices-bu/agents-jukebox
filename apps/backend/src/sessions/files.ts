@@ -212,7 +212,8 @@ export function createFileTransfers(deps: {
 
   /** #488 — the send reported failure but the frame may have been flushed:
    *  keep the pending step and shorten its wait to the grace. A reply that
-   *  arrives first settles it through the normal path. */
+   *  arrives first settles it through the normal path; the grace expires into
+   *  `failTransfer`, which settles the same step with `io`. */
   function refusePending(agentId: string, transfer: Transfer): void {
     const pending = transfer.pending;
     if (pending === undefined) {
@@ -220,7 +221,6 @@ export function createFileTransfers(deps: {
     }
     clearTimeout(pending.timer);
     const timer = setTimeout(() => {
-      transfer.pending = undefined;
       failTransfer(agentId, transfer, 'io');
     }, FILE_SEND_REFUSED_GRACE_MS);
     timer.unref?.();

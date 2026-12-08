@@ -830,6 +830,21 @@ describe('#379 Files transfer', () => {
       await upload.app.close();
     }
   });
+
+  // #488 — the grace must settle the pending answer, never leave the route
+  // waiting on a timer that was cleared and never resolved.
+  it('a refused send with no answer fails within the grace (#488)', async () => {
+    const fixture = await createFixture({ refuseFirst: true });
+    try {
+      fixture.setScript(() => []);
+      const startedAt = Date.now();
+      const listed = await fixture.files.list(fixture.agentId, 'uploads');
+      expect(listed).toEqual({ ok: false, code: 'io' });
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+    } finally {
+      await fixture.app.close();
+    }
+  });
 });
 
 describe('#379 Files privacy (invariant 9)', () => {
