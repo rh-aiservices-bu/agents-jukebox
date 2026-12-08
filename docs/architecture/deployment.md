@@ -1339,6 +1339,31 @@ Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
 with the auxv panic means #295 is still live: stop, do not record the
 leg as passed.
 
+### DNS resolution and the console Route (#423, decided 2026-12-08)
+
+The supervisor's resolver maps **every hostname** to a synthetic
+`198.18.0.x` address; DNS is not policy-filtered. Inside a live 0.9.0
+hmbox sandbox on 0.1.11 (2026-12-08):
+
+```text
+getent hosts <console Route>  -> 198.18.0.2 <console Route>
+getent hosts example.com      -> 198.18.0.5 example.com
+curl https://<console Route>/api/health -> curl (7), Could not connect
+curl https://example.com                -> curl (7), Could not connect
+```
+
+The denial is the transparent proxy's **host + resolved binary** check,
+not name resolution: a host is reachable only through a rule that names
+both. The console Route has one platform rule, composed for the
+session-host binary only (endpoint exclusivity, ADR-016 §3), so a browser
+process in a sandbox is denied — and adding it would let any page reach
+`/agent-channel/**` with the channel bearer substituted (the provider's
+substitution is endpoint-scoped, not binary-scoped: S18). Not widened.
+Browser rows that load the console URL run on the workstation browser
+(the `test-ui` seat); the sandbox-local `data:` browser smoke stays the
+sandbox check. Reopen #423 if upstream adds path/binary-scoped
+substitution isolation for the channel endpoint.
+
 ### Gateway admission limit (#145)
 
 The console authenticates to the gateway as ONE service principal

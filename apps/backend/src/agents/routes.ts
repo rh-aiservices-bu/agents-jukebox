@@ -31,6 +31,7 @@ import {
   agentExposure,
   isChatCatalogDeclared,
   isExposureDeclared,
+  memoryRemotePushEndpoint,
   wireErrorCode,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -197,6 +198,10 @@ export interface AgentRouteDeps {
   // Production always wires it (app.ts derives it through
   // `deriveCredentialHosts`).
   listCredentialHosts?: (agentId: string) => Promise<readonly string[]>;
+  // #514 — the stored save-point remote (its push host/port). Optional like
+  // `listCredentialHosts`: present = the effective-policy report explains
+  // the push rule's provenance; absent = pre-#514.
+  memoryRemote?: { get(agentId: string): Promise<{ url: string | null } | undefined> };
   // #342 (M30 30.3) — the agent's relayed credentials (name + env-var NAME
   // only): the shared-provider attachment guard refuses a candidate whose
   // variable an existing credential already uses. Optional like
@@ -614,6 +619,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     quotas,
     sharedRegistry,
     listCredentialHosts,
+    memoryRemote,
     listCredentialEnvVars,
     platformProviders,
     providerEnvVars,
@@ -656,6 +662,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     networkGlobalAllow,
     networkCeiling,
     sharedRegistry,
+    // #514 — every live apply keeps the push endpoint (a config PUT replaces
+    // the whole policy).
+    ...(memoryRemote === undefined ? {} : { memoryRemote }),
     // #354 — the platform rule and the console-host drop must match the
     // create compose at every live-apply site.
     getHarness: harnessStore === undefined ? undefined : (h) => harnessStore.getHarness(h),
@@ -1251,6 +1260,16 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           // the sharedHosts read.
           credentialHosts:
             listCredentialHosts === undefined ? [] : await listCredentialHosts(lookup.agent.id),
+          // #514 — the push endpoint named by the stored save-point remote,
+          // with source 'memory-remote' provenance and its own binaries.
+          pushHosts: await (async (): Promise<Array<{ host: string; port: number }>> => {
+            const remote = await memoryRemote?.get(lookup.agent.id);
+            const endpoint =
+              remote?.url === null || remote?.url === undefined
+                ? undefined
+                : memoryRemotePushEndpoint(remote.url);
+            return endpoint === undefined ? [] : [endpoint];
+          })(),
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
           // #354 — platform console-channel rule for a chat-declared

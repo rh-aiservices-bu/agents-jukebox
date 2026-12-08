@@ -76,6 +76,12 @@ import {
   upsertSession,
   verifyConnection,
 } from './db/index.js';
+import {
+  clearMemoryRemote,
+  getMemoryRemote,
+  recordPushOutcome,
+  setMemoryRemote,
+} from './db/stores/memory-remote-store.js';
 import { createGatewayClient } from './gateway/client.js';
 import { relayEndpointPath } from './launch/inference-env.js';
 import { buildLoggerOptions, resolveLogLevel } from './logging.js';
@@ -257,6 +263,17 @@ async function run(): Promise<void> {
   // runtime's intent methods; the reconciler claims/seeds through the same
   // bound store.
   const agentRuntimeStore = bindAgentRuntimeStore(db);
+  // #514 — the ONE memory-remote store: the runtime/recompose compose the
+  // push endpoint from it, `createApp` receives the same instance for the
+  // routes and the channel's hello config.
+  const memoryRemoteStore = {
+    get: (agentId: string) => getMemoryRemote(db, agentId),
+    set: (agentId: string, input: { url: string; credentialName: string | null }) =>
+      setMemoryRemote(db, agentId, input),
+    clear: (agentId: string) => clearMemoryRemote(db, agentId),
+    record: (agentId: string, outcome: { at: Date; errorCode: string | null }) =>
+      recordPushOutcome(db, agentId, outcome),
+  };
   // #372 — the reconciler's wake signal, same late-binding shape as
   // `runtimeWarn`: the runtime is built before the loop exists.
   let reconcilerSignal = (): void => {};
@@ -294,6 +311,8 @@ async function run(): Promise<void> {
     // #372 — the intent writes and the runtime row; the reconciler shares
     // the same bound store.
     runtimeStore: agentRuntimeStore,
+    // #514 — the push endpoint the create policy must admit.
+    memoryRemote: { get: (agentId: string) => memoryRemoteStore.get(agentId) },
     // #372 — the loop's wake signal (repointed after the loop is built).
     notify: () => reconcilerSignal(),
     // #148 — dereference the late-bound sink per call, never a captured
@@ -348,6 +367,8 @@ async function run(): Promise<void> {
     networkGlobalAllow: config.networkGlobalAllow,
     networkCeiling,
     sharedRegistry: sharedRegistryStore,
+    // #514 — the push endpoint rides every live apply.
+    memoryRemote: { get: (agentId: string) => memoryRemoteStore.get(agentId) },
     // #354 — the platform rule / console-host drop match the create compose.
     getHarness: (harness) => harnessStore.getHarness(harness),
     sessionChannel: { publicOrigin: authConfig.publicOrigin },
@@ -368,6 +389,11 @@ async function run(): Promise<void> {
   const credentialSharedEnv = await readSharedEnv(config, undefined, { requireConfigMap: true });
   const credentialEndpointPathFor = (harness: Harness): string =>
     relayEndpointPath(harness, credentialSharedEnv);
+  // #514 — the memory-remote live apply, late-bound exactly like
+  // `runtimeWarn`: the app (and its logger) exists only after `createApp`.
+  // The PUT route calls through this closure, so a remote set on a RUNNING
+  // agent gets its push rule without a recreate.
+  let applyMemoryRemotePolicy = async (_agentId: string): Promise<void> => {};
   const app = await createApp({
     term: { gateway, config, attachments: termAttachments },
     agents: {
@@ -538,6 +564,9 @@ async function run(): Promise<void> {
     sessions: {
       ...sessionStores,
       api: sessionApiStores,
+      // #514 — the shared row store + the late-bound live apply below.
+      memoryRemote: memoryRemoteStore,
+      applyMemoryRemotePolicy: (agentId: string) => applyMemoryRemotePolicy(agentId),
       // #271 — the app builds the cross-pod bus, the cluster registry and
       // the LISTEN connections over this pool, and hands them back through
       // `wire` for the reconciler and the sweeper below.
@@ -600,6 +629,16 @@ async function run(): Promise<void> {
   // #148 — the app exists now, so the runtime's warnings go through the pino
   // logger and its #87 credential scrubber for the rest of the process.
   runtimeWarn = (message) => app.log.warn(message);
+  applyMemoryRemotePolicy = async (agentId) => {
+    const outcome = await policyPushRecompose.andApply(
+      app.log,
+      '#514 memory remote push policy',
+      agentId,
+    );
+    if (outcome.kind === 'apply-failed') {
+      throw outcome.error;
+    }
+  };
   // #372 — the reconciler: one loop, leases in PostgreSQL. `start()`
   // schedules the first tick; until the durable seed marker is set, each tick
   // sweeps the gateway and seeds every agent that lacks a runtime row before

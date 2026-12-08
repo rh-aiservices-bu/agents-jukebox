@@ -103,6 +103,8 @@ const SOURCE_LABELS: Record<EffectiveNetworkHost['sources'][number], string> = {
   credential: 'a relayed credential',
   approved: 'approved',
   advisor: 'policy advisor',
+  // #514 — the owner's save-point remote (the push rule's host).
+  'memory-remote': 'save-point push remote',
   // #354 — the console's own session-channel endpoint (not removable).
   platform: 'platform (console channel)',
 };
