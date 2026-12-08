@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(offerings): a ceiling-refused network opening is actionable on the
+  setup page (#456) — the `network-opening` entry names the host, explains
+  that the gateway turns the agent's first attempt into a network request,
+  and offers *Open network requests* to the agent's Configuration tab. The
+  console still cannot create a gateway draft chunk (the SDK has no create
+  RPC; `ApproveDraftChunkRequest` carries no rule payload), and a host the
+  administrator's policy blocks needs an administrator — approval never
+  overrides the ceiling.
+
 - feat(orchestra): the seats' model-profile contract and the implementer's
   model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
   standard launch profile, `worker/omp-1…3` the free one; the loop starts
