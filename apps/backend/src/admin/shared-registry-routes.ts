@@ -29,7 +29,7 @@ import type { FastifyInstance } from 'fastify';
 import { callerFromRequest, SHARED_VOLUME_PVC_MISSING } from '../agents/access.js';
 import { type AgentVolumes, ATTACHABLE_WORKSPACE_LABEL_KEY } from '../agents/volumes.js';
 import { AUDIT_EVENTS, auditWrite } from '../audit.js';
-import { SharedRegistryConflictError } from '../db/index.js';
+import { SharedBindingTakenError, SharedRegistryConflictError } from '../db/index.js';
 import type { GatewayClient, ProfileLive, ProviderProfileCategory } from '../gateway/client.js';
 import { PROFILE_CATEGORY_MAP } from '../ops/profiles.js';
 import { adminRouteErrorHandlerFor } from './routes.js';
@@ -148,6 +148,13 @@ const SHARED_PROVIDER_EXISTS = {
   error: {
     code: 'shared_provider_exists',
     message: 'a shared provider with this name or display name already exists',
+  },
+} as const;
+// #454 — a logical binding name is unique across the registry.
+const SHARED_PROVIDER_BINDING_TAKEN = {
+  error: {
+    code: 'binding_ref_taken',
+    message: 'a registration already answers this logical binding name',
   },
 } as const;
 const SHARED_PROVIDER_NOT_FOUND = {
@@ -320,6 +327,9 @@ export function registerSharedRegistryRoutes(
       } catch (err) {
         if (err instanceof SharedRegistryConflictError) {
           return reply.code(409).send(SHARED_PROVIDER_EXISTS);
+        }
+        if (err instanceof SharedBindingTakenError) {
+          return reply.code(409).send(SHARED_PROVIDER_BINDING_TAKEN);
         }
         throw err;
       }

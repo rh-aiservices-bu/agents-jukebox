@@ -16,7 +16,11 @@ import type {
 import { platformEnvConflicts } from '@agents-jukebox/shared';
 import type { SharedRegistryStore } from '../../admin/store.js';
 import type { CreateSharedProviderRowInput, CreateSharedVolumeRowInput } from '../../db/index.js';
-import { SharedProviderMissingError, SharedRegistryConflictError } from '../../db/index.js';
+import {
+  SharedBindingTakenError,
+  SharedProviderMissingError,
+  SharedRegistryConflictError,
+} from '../../db/index.js';
 
 export interface MemorySharedRegistryStore extends SharedRegistryStore {
   /** The per-agent attachment sets (agent id → provider names). */
@@ -45,6 +49,7 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
       hosts: row.hosts,
       envVar: row.envVar,
       platformEnvConflicts: platformEnvConflicts(row.envVar),
+      bindingRefs: [...row.bindingRefs],
     };
   }
 
@@ -63,6 +68,13 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
         .map((name) => providers.get(name) as SharedProvider);
     },
 
+    // #454 — a registration answers its logical binding names too.
+    async getSharedProvidersByBindingRefs(bindingRefs) {
+      return [...providers.values()]
+        .filter((row) => row.bindingRefs.some((ref) => bindingRefs.includes(ref)))
+        .sort((a, b) => a.providerName.localeCompare(b.providerName));
+    },
+
     async insertSharedProvider(input: CreateSharedProviderRowInput) {
       const byKey = [...providers.values()].some((row) => row.providerName === input.providerName);
       const byDisplay = [...providers.values()].some(
@@ -70,6 +82,13 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
       );
       if (byKey || byDisplay) {
         throw new SharedRegistryConflictError();
+      }
+      const bindingRefs = [...new Set(input.bindingRefs ?? [])];
+      const takenRef = [...providers.values()].some((row) =>
+        row.bindingRefs.some((ref) => bindingRefs.includes(ref)),
+      );
+      if (takenRef) {
+        throw new SharedBindingTakenError();
       }
       const row: SharedProvider = {
         providerName: input.providerName,
@@ -82,6 +101,7 @@ export function createMemorySharedRegistryStore(): MemorySharedRegistryStore {
         platformEnvConflicts: platformEnvConflicts(input.envVar),
         createdBy: input.createdBy,
         createdAt: nextTimestamp(),
+        bindingRefs,
       };
       providers.set(row.providerName, row);
       return { ...row, hosts: [...row.hosts] };

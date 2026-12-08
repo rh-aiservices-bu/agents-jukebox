@@ -364,11 +364,14 @@ holder-loss cases), `packages/shared/src/offerings.ts`
    document names a provider instance, a host or a value.
 2. **An administrator maps it by registering the shared provider.** The
    console resolves `bindingRef` against the registered shared providers
-   store by **name** — `getSharedProvidersByNames([bindingRef])`
-   (`agents/provision-routes.ts` `resolveBinding`) — so in M25 the logical
-   binding *is* the registered provider name
-   (`shared_providers.provider_name`); no separate mapping column ships in
-   this milestone (#454 tracks a stored logical `binding_ref`).
+   store: the logical binding names first
+   (`getSharedProvidersByBindingRefs`, migration 041's
+   `shared_provider_bindings`), then `provider_name` as the fallback for a
+   registration made before 041 (#454, amendment 2026-12-08). One
+   registration may answer several logical names; a name is unique across
+   the registry; no backfill invents one. The M25 behaviour — the logical
+   binding *is* the registered provider name — remains the fallback, not
+   the only mapping.
 3. **Unresolved is a 422, never a guess.** A required organization
    connection whose binding resolves to no registered provider is refused
    with the contract's own code, as the code emits it today: when nothing

@@ -36,6 +36,7 @@ const providerRow = {
   env_var: 'ANTHROPIC_AUTH_TOKEN',
   created_by: 'admin-sub',
   created_at: new Date('2026-01-01T00:00:00.000Z'),
+  binding_refs: ['org-model-default'],
 };
 
 const volumeRow = {
@@ -51,7 +52,8 @@ describe('listSharedProviders', () => {
     const fake = fakeDb();
     await listSharedProviders(fake);
     const { text, params } = lastCall(fake);
-    expect(text).toBe('SELECT * FROM shared_providers ORDER BY display_name LIMIT $1');
+    expect(text).toContain('FROM shared_providers sp');
+    expect(text).toContain('ORDER BY sp.display_name LIMIT $1');
     expect(params).toEqual([SHARED_REGISTRY_LIST_MAX]);
   });
 
@@ -69,6 +71,7 @@ describe('listSharedProviders', () => {
         platformEnvConflicts: ['ccbox'],
         createdBy: 'admin-sub',
         createdAt: '2026-01-01T00:00:00.000Z',
+        bindingRefs: ['org-model-default'],
       },
     ]);
   });

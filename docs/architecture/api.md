@@ -481,8 +481,10 @@ and only the channel's confirmation clears the typed error. A same-key
 provision retry uses the same guarded clear: it never removes a typed skill
 failure and keeps answering not-ready until the confirmation row exists. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
-shared provider that is attached to the agent (a missing registration is
-`kind: 'shared-provider'`); a user connection is satisfied when a relayed
+shared provider that is attached to the agent — the logical `bindingRefs`
+match first, `providerName` second only for a registration with no binding
+names (a pre-041 row; a missing registration is `kind: 'shared-provider'`).
+A user connection is satisfied when a relayed
 credential's `connectionId` equals the connection id (#455, migration 040),
 or — for a pre-040 row with no link — when the credential's name equals the
 connection id (the M25 convention, still used by the reference client).

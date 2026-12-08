@@ -356,8 +356,17 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     if (sharedRegistry === undefined) {
       return undefined;
     }
+    // #454 — the logical binding name first, then the M25 provider-name
+    // fallback for a registration that predates migration 041. A row that
+    // carries explicit binding names is addressed only by those (#454
+    // acceptance): falling back to its instance name could attach a
+    // registration the offering did not name.
+    const bound = await sharedRegistry.getSharedProvidersByBindingRefs([bindingRef]);
+    if (bound[0] !== undefined) {
+      return bound[0].providerName;
+    }
     const rows = await sharedRegistry.getSharedProvidersByNames([bindingRef]);
-    return rows[0]?.providerName;
+    return rows.find((row) => row.bindingRefs.length === 0)?.providerName;
   }
 
   /** #455 — the agent's relayed credentials as the setup computation needs
