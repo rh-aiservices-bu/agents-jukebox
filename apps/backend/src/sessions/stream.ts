@@ -93,6 +93,10 @@ interface StreamEntry {
   backlogDone: boolean;
   buffered: SessionEvent[];
   bufferedBytes: number;
+  /** #271 — a seq gap found on a live event is being filled from the
+   *  backlog; live events buffer meanwhile so the fill's older seqs are not
+   *  deduped away by a newer one arriving first. */
+  fillingGap: boolean;
   queue: string[];
   pendingBytes: number;
   pumping: boolean;
@@ -252,6 +256,46 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
     enqueue(entry, `id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`);
   }
 
+  /** #271 — a cross-pod notice can be lost (a LISTEN reconnect); a live
+   *  event whose seq skips ahead means one or more earlier events are
+   *  missing. Read them from the store before emitting the new one, so the
+   *  stream's own cursor never runs past an event it never sent. */
+  async function fillGap(entry: StreamEntry, sessionId: string): Promise<void> {
+    if (entry.closed || entry.fillingGap) return;
+    entry.fillingGap = true;
+    entry.backlogDone = false;
+    let cursor = entry.lastSeq;
+    let failed = false;
+    try {
+      for (;;) {
+        if (entry.closed) return;
+        const page = await deps.listEvents(sessionId, cursor, backlogPageSize);
+        if (entry.closed) return;
+        for (const event of page) emit(entry, event);
+        if (page.length < backlogPageSize) break;
+        const last = page[page.length - 1];
+        if (last === undefined) break;
+        cursor = last.seq;
+      }
+    } catch (err) {
+      failed = true;
+      deps.log.warn(
+        { sessionId, code: (err as NodeJS.ErrnoException).code ?? null },
+        'session stream gap fill failed',
+      );
+    } finally {
+      entry.fillingGap = false;
+      entry.backlogDone = true;
+      entry.buffered.sort((a, b) => a.seq - b.seq);
+      const buffered = entry.buffered.splice(0);
+      entry.bufferedBytes = 0;
+      for (const event of buffered) emit(entry, event);
+    }
+    // A failed fill leaves the gap; the next live event retries it (the
+    // client's Last-Event-ID resume is the backstop if the stream ends).
+    void failed;
+  }
+
   function resetHeartbeat(entry: StreamEntry): void {
     clearTimeout(entry.timer);
     const timer = setTimeout(() => {
@@ -291,6 +335,7 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
         backlogDone: false,
         buffered: [],
         bufferedBytes: 0,
+        fillingGap: false,
         queue: [],
         pendingBytes: 0,
         pumping: false,
@@ -359,6 +404,13 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       entry.unsubscribe = deps.bus.subscribe(sessionId, (event) => {
         if (entry.closed) return;
         if (!entry.backlogDone) {
+          bufferLive(entry, event);
+          return;
+        }
+        // #271 — a skipped seq means a lost cross-pod notice: fill it from
+        // the store before this event, never past it.
+        if (event.seq > entry.lastSeq + 1) {
+          void fillGap(entry, sessionId);
           bufferLive(entry, event);
           return;
         }

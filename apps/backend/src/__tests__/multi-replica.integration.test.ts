@@ -354,8 +354,16 @@ describeWithDatabase('#271 cross-pod delivery', () => {
       log,
     });
     try {
-      const first = { type: 'memory_remote_set', url: null, credentialName: null } as SessionFrame;
-      const second = { type: 'memory_remote_set', url: null, credentialName: null } as SessionFrame;
+      const first = {
+        type: 'memory_remote_set',
+        url: 'https://first.example.test/repo.git',
+        credentialName: null,
+      } as SessionFrame;
+      const second = {
+        type: 'memory_remote_set',
+        url: 'https://second.example.test/repo.git',
+        credentialName: null,
+      } as SessionFrame;
       await enqueueChannelFrame(pool, { agentId, frame: first });
       await enqueueChannelFrame(pool, { agentId, frame: second });
       await relay.drain(agentId);

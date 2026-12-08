@@ -118,18 +118,20 @@ const ADVISORY_POLL_MS = 40;
 // the pod's other queries (the in-process chain had no such cost).
 const ADVISORY_WAITERS_MAX = 4;
 let advisoryWaiters = 0;
-const advisoryQueue: Array<() => void> = [];
+const advisoryQueue: Array<(transfer?: boolean) => void> = [];
 
 /** A slot guards one pool connection while the advisory lock is acquired.
  *  The caller's waitMs bounds the slot wait too; a caller that gives up is
  *  removed from the queue, never run later. */
 function acquireAdvisorySlot(waitMs: number): Promise<() => void> {
+  // A slot is TRANSFERRED to the next waiter (the count stays); only a slot
+  // with no successor leaves the counter. `transfer=true` marks the handoff.
   const release = (): void => {
     const next = advisoryQueue.shift();
     if (next === undefined) {
       advisoryWaiters -= 1;
     } else {
-      next();
+      next(true);
     }
   };
   if (advisoryWaiters < ADVISORY_WAITERS_MAX) {
@@ -146,17 +148,17 @@ function acquireAdvisorySlot(waitMs: number): Promise<() => void> {
       reject(new AgentLockWaitTimeoutError(waitMs));
     }, waitMs);
     timer.unref();
-    const grant = (): void => {
+    const grant = (transfer = false): void => {
       if (settled) {
         // The slot was granted after the caller gave up: hand it on.
         const next = advisoryQueue.shift();
         if (next === undefined) advisoryWaiters -= 1;
-        else next();
+        else next(true);
         return;
       }
       settled = true;
       clearTimeout(timer);
-      advisoryWaiters += 1;
+      if (!transfer) advisoryWaiters += 1;
       resolve(release);
     };
     advisoryQueue.push(grant);

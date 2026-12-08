@@ -425,6 +425,28 @@ describe('#355 session stream', () => {
     }
   });
 
+  it('fills a skipped live seq from the backlog (#271 — a lost cross-pod notice)', async () => {
+    const f = await createStreamFixture();
+    try {
+      const session = await createSession(f.memory, f.agentA.id);
+      // The stream resumes after 4 (no backlog). Event 5 is then stored
+      // WITHOUT its notice (the lost cross-pod notice) and a live event 6
+      // arrives: the stream must read 5 from the backlog before it sends 6,
+      // never skip it.
+      await seedEvents(f.memory, f.agentA.id, session.id, ['one', 'two', 'three', 'four']);
+      const conn = await openSse(streamUrl(f.base, f.agentA.id, session.id), f.cookieFor(OWNER));
+      await conn.waitFor((frames) => frameIds(frames).length === 4);
+      expect(frameIds(conn.frames)).toEqual([1, 2, 3, 4]);
+      await seedEvents(f.memory, f.agentA.id, session.id, ['five']);
+      f.bus.publish(session.id, liveEvent(session.id, 6, 'six'));
+      await conn.waitFor((frames) => frameIds(frames).includes(6));
+      expect(frameIds(conn.frames)).toEqual([1, 2, 3, 4, 5, 6]);
+      conn.close();
+    } finally {
+      await f.close();
+    }
+  });
+
   it('subscribes before the backlog: a racing duplicate and a new event arrive exactly once, in order', async () => {
     const f = await createStreamFixture();
     try {

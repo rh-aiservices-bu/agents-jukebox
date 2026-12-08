@@ -126,6 +126,13 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
     });
     next.on('end', () => {
       if (client === next) client = undefined;
+      // A server-closed connection is dead: destroy its pool slot so the
+      // pool does not keep counting a client it will never hand out.
+      try {
+        next.release(true);
+      } catch {
+        // Already released/destroyed; nothing to do.
+      }
       if (closed) return;
       deps.log.warn('cross-pod listener connection ended; reconnecting');
       scheduleReconnect();

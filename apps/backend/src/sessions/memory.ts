@@ -186,6 +186,13 @@ export function createMemoryBroker(deps: {
     status: (agentId) => statuses.get(agentId) ?? { ready: false, lastErrorCode: null },
     setRemote: (agentId, remote) => {
       if (!supported.has(agentId)) {
+        // #271 — support is learned from the host's `memory_status`, which
+        // this pod only sees for a channel it holds. A remote change for a
+        // channel elsewhere is committed anyway: the host reads it at its
+        // next hello, so answer success rather than a wrong-pod failure.
+        if (deps.localChannel !== undefined && !deps.localChannel(agentId)) {
+          return true;
+        }
         return false;
       }
       return deps.send(agentId, {
