@@ -2592,3 +2592,34 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   #514 composes one rule for the memory remote's own host/port with
   `MEMORY_PUSH_BINARIES` (source `memory-remote`), at create/recreate and on
   `PUT /memory-remote` (live apply); the admin ceiling still applies.
+
+## Telegram Bot API (S24, 2026-12-08)
+
+- **The Bot API host is reachable from the dev container and answers
+  `401 Unauthorized` for a bad token.** `curl
+  https://api.telegram.org/bot123456:invalid/getMe` answered HTTP 401
+  with `{"ok":false,"error_code":401,"description":"Unauthorized"}`
+  (2026-12-08): DNS, TLS and the error shape a channel probe depends on.
+- **Long polling and webhooks are mutually exclusive; updates live at
+  most 24 h.** The API reference (fetched 2026-12-08) states: "There are
+  two mutually exclusive ways of receiving updates for your bot - the
+  getUpdates method on one hand and webhooks on the other"; `getUpdates`
+  "will not work if an outgoing webhook is set up"; the offset must be
+  recalculated after each response; and undelivered updates "will not be
+  kept longer than 24 hours".
+- **Inline `callback_data` is 1-64 bytes and a callback query carries
+  the pressing user.** The `InlineKeyboardButton` field is "1-64 bytes";
+  `CallbackQuery.from` is typed `User` / "Sender". A 32-byte base64url
+  opaque nonce is 43 characters, so it fits without extra fields.
+- **A bot cannot start a conversation.** "Bots can't start conversations
+  with users. A user must either add them to a group or send them a
+  message first" (`core.telegram.org/bots`, fetched 2026-12-08) — a link
+  flow must have the user message the bot first.
+- **Deep-link `start` payloads allow `A-Z, a-z, 0-9, _ and -`, up to 64
+  characters** (`core.telegram.org/bots/features`, fetched 2026-12-08);
+  the same page shows `https://t.me/<bot>?start=<param>` arriving as
+  `/start <param>`.
+- **Bulk sends are throttled at about 30 users/second.** The Bot FAQ
+  (fetched 2026-12-08): "The API will not allow bulk notifications to
+  more than ~30 users per second – if you go over that, you'll start
+  getting 429 errors."
