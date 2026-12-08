@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionEventDraft } from '@agents-jukebox/shared';
@@ -1772,6 +1772,318 @@ describe('SessionHost — memory status across a reconnect (#381 r3)', () => {
       await harness.console.waitForConnection(2);
       await waitUntil(() => statuses().length > before);
       expect(statuses().at(-1)).toMatchObject({ type: 'memory_status', state: 'ready' });
+    } finally {
+      await harness.stop();
+    }
+  });
+});
+
+/** #506 — the fake harness's per-process start log (one line per spawn). */
+function acpStarts(harness: TestHarness): number {
+  try {
+    return readFileSync(join(harness.home, 'acp-init.log'), 'utf8')
+      .split('\n')
+      .filter((line) => line.length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+describe('#506 warm ACP session', () => {
+  it('opens exactly one ACP session at hello and the first console open adopts it', async () => {
+    const harness = await startHost('full');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_ready'));
+      expect(harness.console.eventFrames()).toHaveLength(0);
+      expect(existsSync(join(harness.home, JOURNAL_DIR, `journal-${AGENT_ID}.ndjson`))).toBe(false);
+
+      const harnessSessionId = await createSession(harness);
+      expect(harnessSessionId).toBe('ses_fake_1');
+      const started = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.sessionId === SESSION &&
+            event.type === 'lifecycle' &&
+            payload<{ state: string }>(event).state === 'started',
+        );
+      expect(started).toHaveLength(1);
+      const adopted = harness.logs.lines.filter((line) => line.code === 'acp_warm_adopted');
+      expect(adopted).toHaveLength(1);
+      expect(adopted[0]?.sessionId).toBe(SESSION);
+      expect(harness.logs.lines.filter((line) => line.code === 'acp_warm_ready')).toHaveLength(1);
+      expect(acpStarts(harness)).toBe(1);
+      expect(harness.logs.lines.some((line) => line.code === 'acp_unknown_session')).toBe(false);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('adopts an in-flight warm-up instead of issuing a second session/new', async () => {
+    const harness = await startHost('slow-new');
+    try {
+      // Sent back to back, as the console's first turn does: no wait for the
+      // `started` lifecycle between them.
+      harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId: SESSION });
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'prompt',
+        sessionId: SESSION,
+        text: 'first',
+      });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'started',
+      );
+      expect(payload<{ harnessSessionId: string }>(started).harnessSessionId).toBe('ses_fake_1');
+      const messages = await waitForMessages(harness, SESSION, 1);
+      expect(payload<{ text: string }>(eventAt(messages, 0)).text).toBe('ok');
+      expect(acpStarts(harness)).toBe(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('two concurrent first opens claim one warm session between them', async () => {
+    const harness = await startHost('slow-new');
+    try {
+      harness.console.sendCommand(nextCommandId(), { kind: 'session_new', sessionId: SESSION });
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'session_new',
+        sessionId: SESSION_TWO,
+      });
+      await waitUntil(
+        () =>
+          harness.console
+            .eventFrames()
+            .filter(
+              (event) =>
+                event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+            ).length === 2,
+      );
+      const ids = harness.console
+        .eventFrames()
+        .filter(
+          (event) =>
+            event.type === 'lifecycle' && payload<{ state: string }>(event).state === 'started',
+        )
+        .map((event) => payload<{ harnessSessionId: string }>(event).harnessSessionId)
+        .sort();
+      expect(ids).toEqual(['ses_fake_1', 'ses_fake_2']);
+      for (const sessionId of [SESSION, SESSION_TWO]) {
+        expect(
+          harness.console
+            .eventFrames()
+            .filter(
+              (event) =>
+                event.sessionId === sessionId &&
+                event.type === 'lifecycle' &&
+                payload<{ state: string }>(event).state === 'started',
+            ),
+        ).toHaveLength(1);
+      }
+      expect(harness.logs.lines.filter((line) => line.code === 'acp_warm_adopted')).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a reconnect does not warm again', async () => {
+    const harness = await startHost('full');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_ready'));
+      harness.console.closeAll();
+      await harness.console.waitForConnection(2);
+      const harnessSessionId = await createSession(harness);
+      expect(harnessSessionId).toBe('ses_fake_1');
+      expect(harness.logs.lines.filter((line) => line.code === 'acp_warm_ready')).toHaveLength(1);
+      expect(acpStarts(harness)).toBe(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a failed warm-up does not block the channel and the first open retries', async () => {
+    const harness = await startHost('new-fail-once');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_failed'));
+      expect(harness.console.eventFrames()).toHaveLength(0);
+
+      const id = nextCommandId();
+      harness.console.sendCommand(id, { kind: 'session_new', sessionId: SESSION });
+      const started = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'started',
+      );
+      // The warm-up failed; the console's own session/new is the retry.
+      expect(payload<{ harnessSessionId: string }>(started).harnessSessionId).toBe('ses_fake_2');
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.type === 'status' &&
+              payload<{ detail?: string }>(event).detail === 'session_new_failed',
+          ),
+      ).toBe(false);
+      expect(harness.logs.lines.some((line) => line.code === 'acp_warm_adopted')).toBe(false);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a boot-time initialize failure is retried by the first open', async () => {
+    const harness = await startHost('init-fail-once');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_failed'));
+      expect(
+        harness.logs.lines.filter((line) => line.code === 'acp_initialize_failed'),
+      ).toHaveLength(1);
+
+      const harnessSessionId = await createSession(harness);
+      expect(harnessSessionId).toMatch(/^ses_fake_/);
+      expect(
+        harness.console
+          .eventFrames()
+          .some(
+            (event) =>
+              event.sessionId === SESSION &&
+              event.type === 'status' &&
+              payload<{ state: string }>(event).state === 'error',
+          ),
+      ).toBe(false);
+      expect(acpStarts(harness)).toBe(2);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a warm session whose harness exits is never adopted', async () => {
+    const harness = await startHost('exit-after-new');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_ready'));
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_exited'));
+
+      const harnessSessionId = await createSession(harness);
+      expect(harnessSessionId).toMatch(/^ses_fake_/);
+      expect(harness.logs.lines.some((line) => line.code === 'acp_warm_adopted')).toBe(false);
+      expect(harness.console.connectionCount).toBe(1);
+      expect(acpStarts(harness)).toBe(2);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('skill delivery discards an unclaimed warm-up and the first session starts a fresh harness', async () => {
+    const harness = await startHost('full');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_ready'));
+      harness.console.sendCommand(nextCommandId(), {
+        kind: 'install_skills',
+        installId: 'install-1',
+        skillId: 'demo',
+        revision: 'b60085d2d3c5455499b1a3462e0bac480f6479b6',
+        chunkIndex: 0,
+        chunks: 1,
+        done: true,
+        entry: {
+          path: 'SKILL.md',
+          mode: 0o644,
+          bytesBase64: Buffer.from('---\nname: demo\n').toString('base64'),
+        },
+      });
+      await harness.console.waitFor(
+        (frame) => frame.type === 'skill_installed' && frame.installId === 'install-1' && frame.ok,
+      );
+      expect(harness.logs.lines.some((line) => line.code === 'acp_warm_cancelled')).toBe(true);
+      expect(harness.logs.lines.some((line) => line.code === 'acp_warm_adopted')).toBe(false);
+
+      const harnessSessionId = await createSession(harness);
+      expect(harnessSessionId).toMatch(/^ses_fake_/);
+      expect(acpStarts(harness)).toBe(2);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a resume loads the stored session and leaves the warm for the next fresh session', async () => {
+    const harness = await startHost('history');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_ready'));
+      const loadId = nextCommandId();
+      harness.console.sendCommand(loadId, {
+        kind: 'session_load',
+        sessionId: SESSION,
+        harnessSessionId: 'ses_old',
+      });
+      const resumed = await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'lifecycle' &&
+          payload<{ state: string }>(event).state === 'resumed',
+      );
+      expect(payload<{ harnessSessionId: string }>(resumed).harnessSessionId).toBe('ses_old');
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === loadId);
+      await delay(100);
+      expect(
+        harness.console.eventFrames().filter((event) => event.sessionId === SESSION),
+      ).toHaveLength(1);
+
+      // The resume left the warm untouched: the next fresh session adopts it.
+      expect(await createSession(harness, SESSION_TWO)).toBe('ses_fake_1');
+      expect(harness.logs.lines.filter((line) => line.code === 'acp_warm_adopted')).toHaveLength(1);
+      expect(
+        harness.console.eventFrames().filter((event) => event.sessionId === SESSION),
+      ).toHaveLength(1);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('an update for the unclaimed warm session is dropped silently', async () => {
+    const harness = await startHost('warm-update');
+    try {
+      await waitUntil(() => harness.logs.lines.some((line) => line.code === 'acp_warm_ready'));
+      await delay(100);
+      expect(harness.logs.lines.some((line) => line.code === 'acp_unknown_session')).toBe(false);
+      expect(harness.console.eventFrames()).toHaveLength(0);
+      expect(await createSession(harness)).toBe('ses_fake_1');
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it('a spawn failure at hello leaves the host connected', async () => {
+    const harness = await startHost('full', {
+      sessionCommand: ['/nonexistent/jukebox-harness'],
+    });
+    try {
+      // The spawn error is surfaced as an exit (§5.2), so onAcpExit clears the
+      // slot first: the warm's own catch then sees a dead slot and logs
+      // nothing more. The failure's evidence is the exit plus the initialize
+      // log, never an event.
+      await waitUntil(
+        () =>
+          harness.logs.lines.some((line) => line.code === 'acp_exited') &&
+          harness.logs.lines.some((line) => line.code === 'acp_initialize_failed'),
+      );
+      expect(harness.console.eventFrames()).toHaveLength(0);
+      expect(harness.console.connectionCount).toBe(1);
+
+      const id = nextCommandId();
+      harness.console.sendCommand(id, { kind: 'session_new', sessionId: SESSION });
+      await harness.console.waitForEvent(
+        (event) =>
+          event.sessionId === SESSION &&
+          event.type === 'status' &&
+          payload<{ detail?: string }>(event).detail === 'acp_initialize_failed',
+      );
+      await harness.console.waitFor((frame) => frame.type === 'command_ack' && frame.id === id);
+      expect(harness.console.connectionCount).toBe(1);
     } finally {
       await harness.stop();
     }

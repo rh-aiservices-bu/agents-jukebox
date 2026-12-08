@@ -133,7 +133,12 @@ normal agent text); a failed prompt or harness exit finalizes the held tail
 first and a chunk after the turn ended is dropped; the console assigns
 the per-session `seq`, stores every event in the session tables and relays
 it over an authenticated SSE stream. The host reconnects and replays after a
-provider or policy attach cuts the channel (ADR-016). The hmbox adapter maps
+provider or policy attach cuts the channel (ADR-016). At the channel hello the
+host warms one empty ACP session and the console's first session adopts it, so
+the first "Start session" no longer pays the harness spawn and ACP
+`initialize` (S23 measured 7.03 s; #506); skill delivery discards an unclaimed
+warm-up so a first-generation harness still starts after its files are on
+disk. The hmbox adapter maps
 approval options by **id**, not kind — Hermes's `allow_session` carries the
 kind `allow_always` and its real `allow_always` is a permanent grant — and
 offers only allow once, allow for this session and deny; a permanent allow is

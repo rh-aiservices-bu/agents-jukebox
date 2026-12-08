@@ -62,6 +62,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- feat(session-host): the host warms one ACP session at the channel hello
+  and the console's first session adopts it (#506, M37) — S23 measured
+  7.033 s from the session row to `lifecycle started` on ocbox (harness
+  spawn + ACP `initialize` + `session/new`), so the host now opens one empty
+  ACP session when its hello goes out and the first `session_new` binds the
+  ordinary `started` event to it instead of paying a second round trip. One
+  attempt per host incarnation (a reconnect never retries), one synchronous
+  claim (a second concurrent open gets its own session), and a failed
+  warm-up is a code-only `acp_warm_failed` log: the console sees nothing and
+  its open retries the normal path, so a broken harness start never blocks
+  the channel. `install_skills` discards an unclaimed warm-up so a
+  first-generation skills agent still starts its harness after its files
+  land. No console, protocol, migration or chart change: an old console and
+  an old image see today's behaviour exactly.
+
 - feat(reconciler): a chat agent's session host starts with its sandbox
   instead of after a 20 s wait (#505, M37; migration 044) — the create spec
   of a chat-composed sandbox now carries the harness image's canonical main
