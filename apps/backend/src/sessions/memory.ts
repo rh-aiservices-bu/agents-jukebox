@@ -185,10 +185,12 @@ export function createMemoryBroker(deps: {
     abortAgent,
     status: (agentId) => statuses.get(agentId) ?? { ready: false, lastErrorCode: null },
     setRemote: (agentId, remote) => {
-      // #271 — the host applies `memory_remote_set` whether or not this pod
-      // saw its `memory_status` (support is learned per pod), and the frame
-      // carries no value, so it always travels: locally on the channel, or
-      // relayed to the pod holding it.
+      // #271 — a live host gets the frame only from the pod holding its
+      // channel, and only when it declared `memory` (a host built before
+      // #381 closes the channel on any `memory_remote_set`, channel.ts). On
+      // another pod the row is committed and the host reads it at its next
+      // hello; the frame is never relayed.
+      if (!supported.has(agentId)) return false;
       return deps.send(agentId, {
         type: 'memory_remote_set',
         url: remote?.url ?? null,

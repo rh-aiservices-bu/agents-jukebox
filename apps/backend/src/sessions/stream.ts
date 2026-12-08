@@ -267,38 +267,53 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
     if (entry.closed || entry.fillingGap) return;
     entry.fillingGap = true;
     entry.backlogDone = false;
-    let cursor = entry.lastSeq;
-    let failed = false;
     try {
-      for (;;) {
-        if (entry.closed) return;
-        const page = await deps.listEvents(sessionId, cursor, backlogPageSize);
-        if (entry.closed) return;
-        for (const event of page) emit(entry, event);
-        if (page.length < backlogPageSize) break;
-        const last = page[page.length - 1];
-        if (last === undefined) break;
-        cursor = last.seq;
+      // Up to four passes: a second gap can open while a page is being read
+      // (a live event buffered past another lost notice). Each pass re-reads
+      // from the cursor; the final flush refuses to send past any gap.
+      for (let pass = 0; pass < 4; pass += 1) {
+        let cursor = entry.lastSeq;
+        try {
+          for (;;) {
+            if (entry.closed) return;
+            const page = await deps.listEvents(sessionId, cursor, backlogPageSize);
+            if (entry.closed) return;
+            for (const event of page) emit(entry, event);
+            if (page.length < backlogPageSize) break;
+            const last = page[page.length - 1];
+            if (last === undefined) break;
+            cursor = last.seq;
+          }
+        } catch (err) {
+          deps.log.warn(
+            { sessionId, code: (err as NodeJS.ErrnoException).code ?? null },
+            'session stream gap fill failed',
+          );
+          destroy(entry);
+          return;
+        }
+        entry.buffered.sort((a, b) => a.seq - b.seq);
+        const oldest = entry.buffered[0];
+        if (oldest !== undefined && oldest.seq > entry.lastSeq + 1) {
+          continue;
+        }
+        break;
       }
-    } catch (err) {
-      failed = true;
-      deps.log.warn(
-        { sessionId, code: (err as NodeJS.ErrnoException).code ?? null },
-        'session stream gap fill failed',
-      );
+      entry.buffered.sort((a, b) => a.seq - b.seq);
+      const buffered = entry.buffered.splice(0);
+      entry.bufferedBytes = 0;
+      for (const event of buffered) {
+        if (entry.closed) return;
+        if (event.seq > entry.lastSeq + 1) {
+          // Never send a newer event past a gap: the client resumes.
+          destroy(entry);
+          return;
+        }
+        emit(entry, event);
+      }
     } finally {
       entry.fillingGap = false;
       entry.backlogDone = true;
-      if (failed) {
-        // Never send a newer event past a gap: end the stream and let the
-        // client resume from its Last-Event-ID (the documented contract).
-        destroy(entry);
-      } else {
-        entry.buffered.sort((a, b) => a.seq - b.seq);
-        const buffered = entry.buffered.splice(0);
-        entry.bufferedBytes = 0;
-        for (const event of buffered) emit(entry, event);
-      }
     }
   }
 
@@ -309,7 +324,7 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       if (entry.closed) return;
       // #271 — the last event's notice can be the one lost: compare the
       // store's highest seq with the cursor on every heartbeat and repair.
-      if (deps.maxSeq !== undefined && !entry.fillingGap) {
+      if (deps.maxSeq !== undefined && !entry.fillingGap && entry.backlogDone) {
         const sessionId = entry.sessionId;
         void deps
           .maxSeq(sessionId)

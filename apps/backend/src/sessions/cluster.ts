@@ -29,11 +29,13 @@ import type { ChannelRegistry } from './registry.js';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The frames the relay may carry cross-pod: one-way, no credential, no
- *  reply expectation. Everything else stays local — a request/reply op
- *  (`memory_push`/`memory_remote_set` replies, `file_list`) needs the waiter
- *  and the channel on the same pod, and `memory_push` can carry the relayed
- *  credential VALUE, which must never reach a table (invariant 3). */
-const RELAYABLE_FRAME_TYPES = new Set(['revoked', 'memory_remote_set']);
+ *  reply expectation, and safe for every host generation. Only `revoked` so
+ *  far. Everything else stays local — a request/reply op (`file_list`) needs
+ *  the waiter and the channel on the same pod, `memory_push` can carry the
+ *  relayed credential VALUE (never persisted, invariant 3), and
+ *  `memory_remote_set` closes a host built before #381 (channel.ts), so it
+ *  is sent only by the pod that saw the host declare `memory`. */
+const RELAYABLE_FRAME_TYPES = new Set(['revoked']);
 
 export type ChannelNotice = { kind: 'drain'; agentId: string } | { kind: 'frame'; agentId: string };
 

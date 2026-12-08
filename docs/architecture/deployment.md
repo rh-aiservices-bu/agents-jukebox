@@ -112,11 +112,10 @@ shared:
   need;
 - **session channel delivery** — the channel lives on one pod; another
   pod's `requestDrain` announces `drain:<agentId>` on `jukebox_channel`,
-  the holding pod runs its ordered outbox walk, and the two one-way frames
-  that may be addressed to a channel elsewhere (`revoked`,
-  `memory_remote_set`; never one carrying a credential) are written to
-  `channel_frames` (migration `042`) and drained by the holding pod in id
-  order. A permission decision is an outbox row: the deciding pod announces
+  the holding pod runs its ordered outbox walk, and the one one-way frame
+  safe for every host generation (`revoked`; never one carrying a
+  credential) is written to `channel_frames` (migration `042`) and drained
+  by the holding pod in id order. A permission decision is an outbox row: the deciding pod announces
   the agent and the holding pod's walk delivers it. A lost notice is repaired by the 30 s poll;
 - **session events** — `jukebox_session_events` carries the session id, its
   seq and a pod id (the pod id stops the publisher re-reading its own
@@ -134,7 +133,10 @@ effective total (2× the chart's value); the **file-transfer** chunk path
 local-pod only — the host's reply frame lands on the pod holding the
 channel, where that pod's broker has the waiter, so both must start on the
 channel pod and another pod answers their typed refusal (a file 502, a
-memory operation `io`) instead of a hang or a partial stream; the
+memory operation `io`) instead of a hang or a partial stream — a memory
+**remote** change is saved on any pod but reaches a live host only from the
+channel pod (another pod's host reads it at its next hello; the frame is
+never relayed, because a host built before #381 closes on it); the
 **reconciler's #373 live-channel proof** (`has`/`connectedSince`) is per pod
 — the lease holder may not hold the agent's channel, so a redundant exec is
 possible in that window (the DB presence tier the idle rules read is the

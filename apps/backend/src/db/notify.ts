@@ -79,17 +79,23 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
   let closed = false;
   let client: PoolClient | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let reconnectScheduled = false;
+  let destroyCurrent: (() => void) | undefined;
   let markReady: () => void = () => {};
   const readyDone = new Promise<void>((resolve) => {
     markReady = resolve;
   });
 
   function scheduleReconnect(): void {
-    if (closed) return;
+    // One pending reconnect per listener set: the 'end' handler and the
+    // subscribe-failure catch can both fire for one connection.
+    if (closed || reconnectScheduled) return;
+    reconnectScheduled = true;
     const delay = retryMs;
     retryMs = Math.min(retryMs * 2, 30_000);
     timer = setTimeout(() => {
       timer = undefined;
+      reconnectScheduled = false;
       void connect();
     }, delay);
     timer.unref();
@@ -120,6 +126,7 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
         // Already destroyed.
       }
     };
+    destroyCurrent = destroy;
     next.on('notification', (message) => {
       const handler = deps.handlers[message.channel as NotifyChannel];
       if (handler === undefined || message.payload === undefined) return;
@@ -154,6 +161,7 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       deps.log.warn('cross-pod listener could not subscribe; retrying');
       destroy();
       if (client === next) client = undefined;
+      destroyCurrent = undefined;
       scheduleReconnect();
     }
   }
@@ -169,6 +177,9 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       if (timer !== undefined) clearTimeout(timer);
       const current = client;
       client = undefined;
+      // The one teardown path: the same guard the 'end' handler uses.
+      if (destroyCurrent !== undefined) destroyCurrent();
+      destroyCurrent = undefined;
       current?.release(true);
     },
   };
