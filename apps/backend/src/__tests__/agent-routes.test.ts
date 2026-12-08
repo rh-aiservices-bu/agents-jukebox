@@ -3770,6 +3770,104 @@ describe('GET /api/agents status projection (#80/#372)', () => {
       await app.close();
     }
   });
+
+  it('#508: the list projects the chat channel phase — allow-listed, unknown drops to null', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA, agentB } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([
+      { agent: agentA, status: 'running' },
+      { agent: agentB, status: 'running' },
+    ]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      channelState: 'connecting',
+    });
+    // A stored value outside the five words must never ride the wire.
+    states.set(agentB.id, {
+      ...lifecycleStateFor(agentB, 'running'),
+      channelState: 'gateway said: boom at /tmp/secret',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(app, ADMIN)({ method: 'GET', url: '/api/agents' });
+      expect(res.statusCode).toBe(200);
+      const body = res.json().agents as Array<{
+        id: string;
+        status: string;
+        channelState: unknown;
+      }>;
+      const connecting = body.find((a) => a.id === agentA.id);
+      expect(connecting?.status).toBe('running');
+      expect(connecting?.channelState).toBe('connecting');
+      expect(body.find((a) => a.id === agentB.id)?.channelState).toBeNull();
+      expect(JSON.stringify(body)).not.toContain('boom');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('#508: the detail projects the chat channel phase beside errorCode', async () => {
+    const store = createMemoryAgentStore();
+    const { agentA } = await seedAgentFixture(store);
+    const states = agentLifecycleStates([{ agent: agentA, status: 'running' }]);
+    states.set(agentA.id, {
+      ...lifecycleStateFor(agentA, 'running'),
+      channelState: 'connected',
+    });
+    const runtime = createFakeAgentRuntime({ lifecycleStates: states });
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: { store, volumes: createFakeAgentVolumes(), limits: NO_AGENT_LIMIT, runtime },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().status).toBe('running');
+      expect(res.json().channelState).toBe('connected');
+
+      // The 20 s grace: the DB's NULL (an absence just began) answers null.
+      states.set(agentA.id, {
+        ...lifecycleStateFor(agentA, 'running'),
+        channelState: null,
+      });
+      const grace = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(grace.json().channelState).toBeNull();
+
+      // The same route drops a legacy/text value to null.
+      states.set(agentA.id, {
+        ...lifecycleStateFor(agentA, 'running'),
+        channelState: 'not a phase word',
+      });
+      const textRes = await withSession(
+        app,
+        OWNER,
+      )({
+        method: 'GET',
+        url: `/api/agents/${agentA.id}`,
+      });
+      expect(textRes.statusCode).toBe(200);
+      expect(textRes.json().channelState).toBeNull();
+      expect(JSON.stringify(textRes.json())).not.toContain('not a phase word');
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('DELETE /api/agents/:id runtime removal ordering (#80, D10)', () => {

@@ -525,6 +525,11 @@ export function AgentPage() {
   // the list cap the detail's own read stands in).
   const status = liveStatus ?? agent.status;
   const errorCode = (storeSummary !== undefined ? storeSummary.errorCode : agent.errorCode) ?? null;
+  // #508 — the chat channel phase follows the same source as its status; a
+  // present summary's own `null` (an absence just began) is meaningful and
+  // must not be replaced by the detail's stale value.
+  const channelState =
+    (storeSummary !== undefined ? storeSummary.channelState : agent.channelState) ?? null;
   const canManage = agent.role === 'owner' || agent.role === 'admin';
   // #380 acceptance — the one selection, derived here instead of applied by a
   // later effect: PF 6 mounts and retains the first active tab, so any commit
@@ -740,6 +745,7 @@ export function AgentPage() {
                 <Chat
                   agentId={agent.id}
                   agentStatus={status}
+                  channelState={channelState}
                   wakeOnOpen={agent.role !== 'admin'}
                   canDelete={agent.role === 'owner'}
                 />

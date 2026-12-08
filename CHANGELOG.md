@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(console): a connecting chat state between `running` and channel-ready
+  (#508, M37) — the agent reads now carry the reconciler's resettable
+  `channelState` (the five-word allow-list, `null` = an absence just began,
+  projected on the list and the detail beside `errorCode`; no new endpoint,
+  no client poll). The Chat tab derives starting / connecting / ready from
+  `status` plus `channelState` and shows a `role="status"` skeleton in place
+  of its start control until the channel is connected, so the S23 cold-start
+  grace (~20 s) is visible instead of an offer to start.
+
 - feat(scale): the console runs with more than one replica (#271, M28 28.2;
   migrations 042 and 043) — the last per-pod facts are shared: session events
   travel `LISTEN`/`NOTIFY` on `jukebox_session_events` (the ids and the pod

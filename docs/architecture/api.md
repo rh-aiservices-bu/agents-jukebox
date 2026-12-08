@@ -184,6 +184,17 @@ Who: any session. Returns the agents the caller may see as the
 `error` (e.g. `session_channel_unavailable`, the session-host supervision
 bound). A fixed lowercase code only — a stored value that is not one is
 dropped (`null`), so no content ever rides the wire.
+`channelState?` (#508) projects the reconciler's resettable chat-channel
+phase from the same read, beside `errorCode`: `null`/absent = no phase
+recorded (an absence just began — the 20 s grace — or the read degraded);
+`connecting` = the grace elapsed / an ensure is due; `connected` = a live
+channel was recorded; `disconnected` = an ensure ran and a recheck is due;
+`unavailable` = the supervision bound (the projection is `error` then);
+`none` = not a chat composition. It is allow-listed on read like
+`errorCode` — a stored value outside those five words drops to `null`. The
+SPA derives the Chat tab's starting / connecting / ready phase from it plus
+`status` (#508, S23), so a `running` agent whose channel is not up yet shows
+"connecting" instead of offering its start control.
 `ownerName?` (#135) is the owner's `users.username` — the Keycloak
 `preferred_username` snapshot at their last login — resolved in ONE batch
 for the listed agents' owner subs (subs the caller already reads). It is
@@ -521,7 +532,9 @@ Who: owner, admin or shared. `loadAgentForUser(req, id, { requireOwner: false })
 Success: 200 `AgentDetail`. The detail may also carry `presence`
 (M12 #201, the same three-state contract as the list above), `errorCode`
 (#373, the durable fixed code word behind a projected `error`, as on the
-list) and `appPath` (#113/#380 — the `/apps/<id>/` proxy path when the
+list), `channelState` (#508, the resettable chat-channel phase, the same
+five-word allow-listed contract as the list) and `appPath` (#113/#380 — the
+`/apps/<id>/` proxy path when the
 agent's harness declares an exposure, `null` otherwise; the list sets it
 only for a `web` primary). The
 `shares` list is returned in full
