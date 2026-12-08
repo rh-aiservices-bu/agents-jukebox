@@ -2917,8 +2917,8 @@ restore, a refused create, or a seeded legacy row whose catalog declaration
 is missing, disabled or terminal-only — never execs, and
 terminal-only agents are not supervised.
 
-Freshness: the reconciler observes due rows every ~3 s poll and re-observes
-converged/transitional rows every ~5 s / ~2 s, so a listed status is at most
+Freshness: the reconciler observes due rows every ~1 s poll and re-observes
+converged/transitional rows every ~5 s / ~1 s, so a listed status is at most
 roughly one poll + batch latency old; lifecycle mutations write the intent
 immediately and signal the loop (0 ms wait, ADR-018). A failed projection
 read degrades the list to `error` per agent (200); an enforced read (the

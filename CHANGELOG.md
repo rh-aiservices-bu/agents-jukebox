@@ -67,6 +67,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   wrapper holds the sandbox and takes the existing exec path, so nothing
   breaks before the catalog pins move; sandboxes created before this change
   pick the image start up on their next recreate.
+- change(reconciler): the transitional re-observation runs at 1 s instead of
+  the tick-bounded 2 s/3 s pair (#507, M37) — the tick cadence and the
+  pending interval are both 1 s (the pending interval is a deps seam now,
+  like the other loop constants), so a sandbox's `running` is observed within
+  ~1 s of ready instead of S23's measured 0–3 s. The claim still gates on
+  `next_attempt_at` and the wake signal still coalesces, so the shorter
+  cadence adds claim queries only; each due row is observed once, leases stay
+  per agent, and no gateway watch is added (SDK 0.1.11 has none).
+
 
 ### Fixed
 

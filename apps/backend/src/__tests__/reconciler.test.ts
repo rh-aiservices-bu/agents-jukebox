@@ -51,6 +51,7 @@ import {
   RECONCILE_OBSERVE_INTERVAL_MS,
   RECONCILE_OBSERVE_RETRY_MS,
   RECONCILE_PENDING_INTERVAL_MS,
+  RECONCILE_POLL_MS,
   RECONCILE_STEP_BACKOFF_MS,
   type ReconcileLogger,
   type ReconcileLoop,
@@ -194,6 +195,7 @@ interface Harness {
     channelRecheckMs?: number;
     imageHostSettleMs?: number;
     idleIntervalMs?: number;
+    pendingIntervalMs?: number;
   }): ReconcileLoop;
   setPhase(agentId: string, phase: SandboxSummary['phase'] | 'absent'): void;
   projectionOf(agentId: string): AgentStatus;
@@ -539,6 +541,7 @@ function makeHarness(opts?: {
     channelRecheckMs?: number;
     imageHostSettleMs?: number;
     idleIntervalMs?: number;
+    pendingIntervalMs?: number;
   }): ReconcileLoop =>
     createReconcileLoop({
       db,
@@ -580,6 +583,9 @@ function makeHarness(opts?: {
         : {}),
       ...(loopOpts?.imageHostSettleMs !== undefined
         ? { imageHostSettleMs: loopOpts.imageHostSettleMs }
+        : {}),
+      ...(loopOpts?.pendingIntervalMs !== undefined
+        ? { pendingIntervalMs: loopOpts.pendingIntervalMs }
         : {}),
     });
   const loop = buildLoop();
@@ -2276,6 +2282,84 @@ describe('reconciler loop (unit)', () => {
     expect(
       harness.logs.some((line) => line.includes('reconciler: started (holder test-holder')),
     ).toBe(true);
+  });
+});
+
+// #507 — the transition cadence: a 1 s tick with a 1 s transitional
+// re-observe (a 2 s pending interval under a 3 s tick was tick-bounded), and
+// the wake-on-intent path it already had: a burst of signals coalesces into
+// ONE follow-up tick and the claim gate keeps one observation per due row.
+describe('transition cadence (#507)', () => {
+  const A = 'a0000000-0000-4000-8000-000000000001';
+
+  /** A transitional observation: `ready` is not what the row wants yet, so
+   *  the claim re-arms it at the pending interval without a step. */
+  const pendingHarness = (opts?: { pendingIntervalMs?: number }) => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'running', observed: 'off' });
+    harness.setPhase(A, 'stopping');
+    return { harness, loop: harness.newLoop(opts) };
+  };
+
+  it('the compiled cadence is 1 s and the pending interval is a seam', async () => {
+    expect(RECONCILE_POLL_MS).toBe(1_000);
+    expect(RECONCILE_PENDING_INTERVAL_MS).toBe(1_000);
+
+    const compiled = pendingHarness();
+    const before = Date.now();
+    await compiled.loop.tickOnce();
+    expect(compiled.harness.observeCalls).toEqual([A]);
+    expect(compiled.harness.stepCalls).toEqual([]);
+    // The default re-arms 1 s out (the recorded due time, not the constant).
+    const compiledDue = (compiled.harness.rows.get(A)?.nextAt ?? 0) - before;
+    expect(compiledDue).toBeGreaterThanOrEqual(1_000);
+    expect(compiledDue).toBeLessThanOrEqual(1_250);
+
+    const overridden = pendingHarness({ pendingIntervalMs: 250 });
+    const overriddenBefore = Date.now();
+    await overridden.loop.tickOnce();
+    const overriddenDue = (overridden.harness.rows.get(A)?.nextAt ?? 0) - overriddenBefore;
+    expect(overriddenDue).toBeGreaterThanOrEqual(250);
+    expect(overriddenDue).toBeLessThanOrEqual(500);
+  });
+
+  it('a burst of wakes coalesces into one follow-up tick and observes each due row once', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeHarness({ agentIds: [A] });
+      addRow(harness, A, { desired: 'running', observed: 'off' });
+      harness.setPhase(A, 'absent');
+      harness.control.stepGate = deferred();
+      harness.loop.start();
+      // The first tick runs to the gated start step: one claim, one observe.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.stats.claims).toBe(1);
+      expect(harness.observeCalls).toEqual([A]);
+      expect(harness.stepCalls).toHaveLength(1);
+
+      // Five route intents land while the tick is busy: `wake` is one flag,
+      // so no tick and no claim is started per signal.
+      for (let i = 0; i < 5; i += 1) {
+        harness.loop.signal();
+      }
+      expect(harness.stats.claims).toBe(1);
+
+      // The step settles: exactly ONE coalesced follow-up claim runs, and the
+      // row is parked 1 s out, so it is NOT observed a second time.
+      harness.control.stepGate.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.stats.claims).toBe(2);
+      expect(harness.observeCalls).toEqual([A]);
+      expect(harness.stepCalls).toHaveLength(1);
+
+      // Once the pending interval elapses, exactly one more claim observes it.
+      await vi.advanceTimersByTimeAsync(RECONCILE_PENDING_INTERVAL_MS);
+      expect(harness.stats.claims).toBe(3);
+      expect(harness.observeCalls).toEqual([A, A]);
+      harness.loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
