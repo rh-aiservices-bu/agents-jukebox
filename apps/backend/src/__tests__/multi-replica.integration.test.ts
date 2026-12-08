@@ -193,15 +193,16 @@ describeWithDatabase('#271 cross-pod delivery', () => {
     const clusterA = createClusterRegistry(registryA, relayA, createNotifier(pool, log));
     try {
       await listeners.ready;
+      // A relayable one-way frame (the allowlist: no credential, no reply).
       const frame = {
-        type: 'permission_response',
-        requestId: randomUUID(),
-        decision: 'allow_once',
+        type: 'revoked',
+        sessionId: randomUUID(),
+        reason: 'session_deleted',
       } as unknown as SessionFrame;
       // `send` on a pod without the channel accepts (commits) the frame.
       expect(clusterA.send(agentId, frame)).toBe(true);
       await settle(() => (sent.length > 0 ? sent : undefined));
-      expect(sent[0]).toMatchObject({ type: 'permission_response', decision: 'allow_once' });
+      expect(sent[0]).toMatchObject({ type: 'revoked', reason: 'session_deleted' });
       // Drained: the holding pod deleted exactly what it sent.
       await settleAsync(async () => {
         const rows = await listChannelFrames(pool, agentId);
