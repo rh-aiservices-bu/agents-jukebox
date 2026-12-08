@@ -116,6 +116,11 @@ export interface BackendConfig {
   credentialMaxPerAgent: number; // CREDENTIAL_MAX_PER_AGENT, default 20, 0 = off
   termMaxSocketsPerAgent: number; // TERM_MAX_SOCKETS_PER_AGENT, default 3
   termMaxSocketsPerUser: number; // TERM_MAX_SOCKETS_PER_USER, default 8
+  // #388 — the internal usage ingest's bearer, read ONCE at boot from
+  // USAGE_INGEST_SECRET_PATH's content (a mounted-Secret file PATH in
+  // chart/env; the value never appears in either — invariant 3/6). Absent =
+  // the ingest route answers 404 and the proxy starts no flusher.
+  usageIngestSecret?: string;
   // #113 — the proxied-app surface's bounds. Optional with the compiled-in
   // defaults below as the production values (the `statusMapCacheMs`
   // precedent), so the many literal test `BackendConfig` objects stay
@@ -391,6 +396,32 @@ function readPemFile(env: Record<string, string | undefined>, name: string): Buf
     throw new Error(`${name} file ${path} is empty`);
   }
   return Buffer.from(content);
+}
+
+/** #388 — a secret file's CONTENT (trimmed), read once at boot. The KEY and
+ *  PATH may appear in an error; the content never does (invariant 3). An
+ *  absent/empty env value = undefined (the ingest stays off). Deliberately
+ *  local: `db/connection.ts`'s `readSecretFileAt` imports this module, a
+ *  cycle. */
+function readSecretTextFile(
+  env: Record<string, string | undefined>,
+  name: string,
+): string | undefined {
+  const path = env[name];
+  if (path === undefined || path.trim().length === 0) {
+    return undefined;
+  }
+  let content: string;
+  try {
+    content = readFileSync(path, 'utf8');
+  } catch (err) {
+    throw new Error(`${name} file ${path} is not readable: ${(err as Error).message}`);
+  }
+  const trimmed = content.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${name} file ${path} is empty`);
+  }
+  return trimmed;
 }
 
 /** #86 — the admin ceiling for agent egress, `AGENT_NETWORK_GLOBAL_ALLOW`
@@ -972,6 +1003,7 @@ export function loadConfig(env: Record<string, string | undefined>): BackendConf
     credentialMaxPerAgent,
     termMaxSocketsPerAgent,
     termMaxSocketsPerUser,
+    usageIngestSecret: readSecretTextFile(env, 'USAGE_INGEST_SECRET_PATH'),
     appProxy,
     offerings: loadOfferingsConfig(env),
   };

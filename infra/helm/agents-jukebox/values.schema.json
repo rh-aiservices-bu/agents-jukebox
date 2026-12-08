@@ -362,6 +362,31 @@
         }
       }
     },
+    "usage": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Usage metering (#388, M28 28.3): the MaaS proxy's counts hand-off to the console (`POST /internal/usage/maas`). The Secret is mounted by name only, never as a value (invariant 6); an empty `ingestSecret.secretName` (the default) is OFF: the console route answers 404 and the proxy starts no flusher.",
+      "properties": {
+        "ingestSecret": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "secretName": {
+              "type": "string",
+              "description": "Existing Secret in the release namespace holding the ingest bearer. Empty = the hand-off is off. Mounted read-only into both the console and (when enabled) the proxy."
+            },
+            "secretKey": {
+              "type": "string",
+              "description": "Key inside `secretName` holding the ingest bearer. Required whenever `secretName` is set (the render fails otherwise); the env carries only the mounted file PATH."
+            }
+          }
+        },
+        "mountPath": {
+          "type": "string",
+          "description": "Directory both pods mount the existing Secret at (default `/etc/agents-jukebox-usage`); the env carries `<mountPath>/<secretKey>` only."
+        }
+      }
+    },
     "console": {
       "type": ["object", "null"],
       "additionalProperties": true,

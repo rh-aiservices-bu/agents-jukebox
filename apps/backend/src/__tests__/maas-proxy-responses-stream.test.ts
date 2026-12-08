@@ -3,6 +3,7 @@
 // assert parsed frames: codex reads the data JSON only, but the event name
 // and every field it parses must be exact.
 
+import type { UsageCounts } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -472,6 +473,58 @@ describe('ChatToResponsesTranslator', () => {
     expect(parseFrames(translator.finish().frames).at(-1)?.data).not.toHaveProperty(
       'response.usage',
     );
+  });
+
+  it('reports usage exactly once per turn through onUsage (first frame wins)', () => {
+    const reported: UsageCounts[] = [];
+    const translator = makeTranslator({ onUsage: (usage) => reported.push(usage) });
+    translator.created();
+    translator.push(textChunk('x'));
+    translator.push(
+      chatChunk({
+        model: 'gemma',
+        choices: [],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }),
+    );
+    translator.push(
+      chatChunk({
+        model: 'gemma',
+        choices: [],
+        usage: { prompt_tokens: 10, completion_tokens: 7, total_tokens: 17 },
+      }),
+    );
+    const finished = translator.finish();
+    expect(reported).toEqual([
+      { model: 'gemma', inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    ]);
+    // The emitted response keeps today's last-seen usage object.
+    expect(parseFrames(finished.frames).at(-1)?.data).toMatchObject({
+      response: { usage: { input_tokens: 10, output_tokens: 7, total_tokens: 17 } },
+    });
+  });
+
+  it('bounds onUsage counts to safe integers the ingest route accepts', () => {
+    const reported: UsageCounts[] = [];
+    const translator = makeTranslator({ onUsage: (usage) => reported.push(usage) });
+    translator.created();
+    translator.push(textChunk('x'));
+    translator.push(
+      chatChunk({
+        model: 'gemma',
+        choices: [],
+        usage: { prompt_tokens: 1e21, completion_tokens: 1e21 },
+      }),
+    );
+    translator.finish();
+    expect(reported).toEqual([
+      {
+        model: 'gemma',
+        inputTokens: Number.MAX_SAFE_INTEGER,
+        outputTokens: Number.MAX_SAFE_INTEGER,
+        totalTokens: Number.MAX_SAFE_INTEGER,
+      },
+    ]);
   });
 
   it('parses CRLF frames', () => {

@@ -9,6 +9,14 @@
        token, no SPA. Rendered only when `maasProxy.enabled=true`: the
        default object set stays byte-identical (CONTRIBUTING § Quality
        gate). */}}
+{{- /* #388 — the usage ingest hand-off: both env keys only when the operator
+       set the existing Secret; the same name-only mount as the console. */}}
+{{- $usage := .Values.usage | default dict }}
+{{- $usageSecret := $usage.ingestSecret | default dict }}
+{{- $usageMount := $usage.mountPath | default "/etc/agents-jukebox-usage" }}
+{{- if and $usageSecret.secretName (not $usageSecret.secretKey) }}
+{{- fail "usage.ingestSecret.secretName is set but usage.ingestSecret.secretKey is empty: the console and proxy mount exactly that key" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -81,6 +89,21 @@ spec:
             - name: SHUTDOWN_GRACE_MS
               value: {{ $shutdown.graceMs | int | quote }}
             {{- end }}
+            {{- if $usageSecret.secretName }}
+            # #388 — the counts hand-off: the console Service's internal
+            # ingest and the same mounted-secret file PATH (the value never
+            # enters the env; invariant 3/6).
+            - name: USAGE_INGEST_URL
+              value: {{ printf "http://%s-console:%v/internal/usage/maas" (include "agents-jukebox.fullname" .) .Values.console.port | quote }}
+            - name: USAGE_INGEST_SECRET_PATH
+              value: {{ printf "%s/%s" $usageMount $usageSecret.secretKey | quote }}
+            {{- end }}
+          {{- if $usageSecret.secretName }}
+          volumeMounts:
+            - name: usage-ingest
+              mountPath: {{ $usageMount | quote }}
+              readOnly: true
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.maasProxy.port }}
@@ -99,4 +122,14 @@ spec:
             periodSeconds: 20
           resources:
             {{- toYaml .Values.maasProxy.resources | nindent 12 }}
+      {{- if $usageSecret.secretName }}
+      volumes:
+        - name: usage-ingest
+          secret:
+            secretName: {{ $usageSecret.secretName | quote }}
+            defaultMode: 0400
+            items:
+              - key: {{ $usageSecret.secretKey | quote }}
+                path: {{ $usageSecret.secretKey | quote }}
+      {{- end }}
 {{- end }}

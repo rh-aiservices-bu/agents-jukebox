@@ -20,6 +20,15 @@
 {{- if and (not $ca.name) $ca.key (ne $ca.key "ca.crt") }}
 {{- fail "postgresql.caSecret.key is set but postgresql.caSecret.name is empty: set the Secret name, or clear the key — the CA stays off while the name is empty (ca.crt is the default/off state)" }}
 {{- end }}
+{{- /* #388 — the usage ingest Secret: an existing Secret mounted by name only
+       (invariant 6). A name without a key would mount nothing useful while
+       the console env pointed at a missing file, so it fails the render. */}}
+{{- $usage := .Values.usage | default dict }}
+{{- $usageSecret := $usage.ingestSecret | default dict }}
+{{- $usageMount := $usage.mountPath | default "/etc/agents-jukebox-usage" }}
+{{- if and $usageSecret.secretName (not $usageSecret.secretKey) }}
+{{- fail "usage.ingestSecret.secretName is set but usage.ingestSecret.secretKey is empty: the console and proxy mount exactly that key" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -377,6 +386,12 @@ spec:
               value: {{ .Values.console.auth.sessionHours | quote }}
             - name: AUTH_SESSION_SECRET_PATH
               value: {{ .Values.console.auth.mountPath }}/session-secret
+            {{- if $usageSecret.secretName }}
+            # #388 — the usage ingest bearer: the mounted file PATH only
+            # (invariant 3/6; the Secret is mounted below).
+            - name: USAGE_INGEST_SECRET_PATH
+              value: {{ printf "%s/%s" $usageMount $usageSecret.secretKey | quote }}
+            {{- end }}
             {{- if .Values.console.auth.clientSecret.secretName }}
             - name: AUTH_CLIENT_SECRET_PATH
               value: {{ .Values.console.auth.mountPath }}/client-secret
@@ -505,6 +520,12 @@ spec:
               mountPath: {{ $sourceToken.mountPath | quote }}
               readOnly: true
             {{- end }}
+            {{- if $usageSecret.secretName }}
+            # #388 — the usage ingest Secret, name-only mount (invariant 6).
+            - name: usage-ingest
+              mountPath: {{ $usageMount | quote }}
+              readOnly: true
+            {{- end }}
             {{- if $ca.name }}
             - name: postgresql-ca
               mountPath: /etc/agents-jukebox-postgresql-ca
@@ -587,6 +608,17 @@ spec:
             items:
               - key: {{ $sourceToken.secretKey | quote }}
                 path: {{ $sourceToken.secretKey | quote }}
+        {{- end }}
+        {{- if $usageSecret.secretName }}
+        # #388 — the usage ingest Secret, by name only; `items` projects
+        # exactly the configured key (the offering-token pattern).
+        - name: usage-ingest
+          secret:
+            secretName: {{ $usageSecret.secretName | quote }}
+            defaultMode: 0400
+            items:
+              - key: {{ $usageSecret.secretKey | quote }}
+                path: {{ $usageSecret.secretKey | quote }}
         {{- end }}
         {{- if $ca.name }}
         # #107 — the operator's private CA Secret, by name only (no material

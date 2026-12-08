@@ -112,3 +112,6 @@ export * from './shared-registry.js';
 export * from './telegram.js';
 // Terminal bridge protocol constants (#81).
 export * from './term.js';
+// Usage metering wire types, bounds and path builders (#388, M28 28.3). See
+// usage.ts for the counts-only rule (invariant 9) and the own/admin row shapes.
+export * from './usage.js';

@@ -234,6 +234,17 @@ channels:
     feedIntervalSeconds: 3     # 1..60
     notificationsRetentionDays: 7  # 1..365; the feed's purge bound
     resources: {}
+# Usage metering (#388, M28 28.3) — the MaaS proxy's counts hand-off to the
+# console (POST /internal/usage/maas, authenticated by a mounted file secret;
+# counts only, never a body, bearer or upstream text). `ingestSecret.secretName`
+# empty (the default) = the hand-off is OFF: the console route answers 404 and
+# the proxy starts no flusher. The Secret is an existing one in the release
+# namespace, mounted by name only (invariant 6 — no value in the chart).
+usage:
+  ingestSecret:
+    secretName: ""
+    secretKey: ingest-secret # e.g. oc create secret generic agents-jukebox-usage --from-literal=ingest-secret="$(openssl rand -base64 48)"
+  mountPath: /etc/agents-jukebox-usage
 # Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
 # per agent, created by the backend. `accessMode` is the claim's access
 # mode — ReadWriteOnce, the single-attach default, because an agent's home

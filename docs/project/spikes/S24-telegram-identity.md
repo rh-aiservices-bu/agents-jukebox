@@ -189,9 +189,12 @@ POST /api/channels/telegram/link-codes
   to the claim's id and to `req.user.sub` (A2: a different console user's
   confirm changed no row). A second claim of the same code is refused
   (A1).
-- **Storage.** A new migration (next free number; the migrations end at
-  `apps/backend/src/db/migrations/043-agent-credential-env-var-unique.sql`,
-  and the spike's scout records 044 as claimed by #388) adds four
+- **Storage.** A new migration (next free number; at spike time the
+  migrations ended at
+  `apps/backend/src/db/migrations/043-agent-credential-env-var-unique.sql`
+  and 044 was expected to be metering — since then #505 took
+  `044-agent-runtime-host-start.sql` and #388 took `045-agent-usage.sql`, so
+  the Telegram tables are `046`) adds four
   additive, `IF NOT EXISTS` tables in the migration style of
   `023-session-permission-requests.sql`:
   - `channel_link_codes(id uuid pk, provider, user_sub → users(sub)
