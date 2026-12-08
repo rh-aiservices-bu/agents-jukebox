@@ -1,13 +1,37 @@
 // #230 (M19-b) — the proxy's env loader: every fail-loud message names the
 // KEY (and its accepted window), never the value (invariant 3 — a value can
 // be a credential pasted into the wrong key), and the bounds are the
-// documented ones (values.yaml `maasProxy.*`).
+// documented ones (values.yaml `maasProxy.*`). #388 adds the usage-ingest
+// pair: both set or both unset, a URL check and a mounted-secret file read.
 
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { loadMaasProxyConfig } from '../maas-proxy/config.js';
 
 const UPSTREAM = 'https://maas.example.invalid/v1';
+
+const tempRoots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(tempRoots.map((root) => rm(root, { recursive: true, force: true })));
+  tempRoots.length = 0;
+});
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'maas-usage-'));
+  tempRoots.push(dir);
+  return dir;
+}
+
+async function secretFile(content: string): Promise<string> {
+  const path = join(await makeTempDir(), 'ingest-secret');
+  await writeFile(path, content);
+  return path;
+}
 
 function loudMessage(env: Record<string, string | undefined>): string {
   try {
@@ -195,5 +219,78 @@ describe('loadMaasProxyConfig', () => {
         MAAS_PROXY_REQUEST_TIMEOUT_MS: '',
       }),
     ).toStrictEqual(loadMaasProxyConfig({ UPSTREAM_BASE_URL: UPSTREAM }));
+  });
+
+  it('#388 reads the usage pair, the secret file content and the compiled interval', async () => {
+    const path = await secretFile('  usage-secret-value\n');
+    const base = {
+      UPSTREAM_BASE_URL: UPSTREAM,
+      USAGE_INGEST_URL: 'http://console.test/internal/usage/maas',
+      USAGE_INGEST_SECRET_PATH: path,
+    };
+    expect(loadMaasProxyConfig(base).usageIngest).toEqual({
+      url: 'http://console.test/internal/usage/maas',
+      secret: 'usage-secret-value',
+      flushIntervalMs: 15_000,
+    });
+    expect(
+      loadMaasProxyConfig({ ...base, USAGE_FLUSH_INTERVAL_MS: '1000' }).usageIngest
+        ?.flushIntervalMs,
+    ).toBe(1000);
+  });
+
+  it('#388 fails loud on a lone usage setting, a bad URL or interval, naming keys only', async () => {
+    expect(
+      loudMessage({ UPSTREAM_BASE_URL: UPSTREAM, USAGE_INGEST_URL: 'http://console.test/x' }),
+    ).toContain('USAGE_INGEST_URL');
+    expect(
+      loudMessage({
+        UPSTREAM_BASE_URL: UPSTREAM,
+        USAGE_INGEST_SECRET_PATH: await secretFile('usage-secret-value'),
+      }),
+    ).toContain('USAGE_INGEST_SECRET_PATH');
+
+    const path = await secretFile('usage-secret-value');
+    const badUrl = loudMessage({
+      UPSTREAM_BASE_URL: UPSTREAM,
+      USAGE_INGEST_URL: 'ftp://console.test/x',
+      USAGE_INGEST_SECRET_PATH: path,
+    });
+    expect(badUrl).toContain('USAGE_INGEST_URL');
+    expect(badUrl).not.toContain('usage-secret-value');
+
+    const badQuery = loudMessage({
+      UPSTREAM_BASE_URL: UPSTREAM,
+      USAGE_INGEST_URL: 'http://console.test/x?y=1',
+      USAGE_INGEST_SECRET_PATH: path,
+    });
+    expect(badQuery).toContain('USAGE_INGEST_URL');
+
+    expect(
+      loudMessage({
+        UPSTREAM_BASE_URL: UPSTREAM,
+        USAGE_INGEST_URL: 'http://console.test/x',
+        USAGE_INGEST_SECRET_PATH: path,
+        USAGE_FLUSH_INTERVAL_MS: '999',
+      }),
+    ).toBe('USAGE_FLUSH_INTERVAL_MS is not an integer between 1000 and 600000');
+  });
+
+  it('#388 fails loud on an unreadable or empty secret file, never echoing its content path value', async () => {
+    const dir = await makeTempDir();
+    const missing = loudMessage({
+      UPSTREAM_BASE_URL: UPSTREAM,
+      USAGE_INGEST_URL: 'http://console.test/x',
+      USAGE_INGEST_SECRET_PATH: join(dir, 'missing'),
+    });
+    expect(missing).toContain('USAGE_INGEST_SECRET_PATH');
+
+    const emptyPath = await secretFile('   \n');
+    const empty = loudMessage({
+      UPSTREAM_BASE_URL: UPSTREAM,
+      USAGE_INGEST_URL: 'http://console.test/x',
+      USAGE_INGEST_SECRET_PATH: emptyPath,
+    });
+    expect(empty).toContain('USAGE_INGEST_SECRET_PATH');
   });
 });

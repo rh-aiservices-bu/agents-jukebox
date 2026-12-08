@@ -116,6 +116,7 @@ import {
 import { readSharedEnv } from './shared-env.js';
 import { createShutdownHandler, loadShutdownConfig } from './shutdown.js';
 import { createTermAttachments } from './term/attachments.js';
+import { bindUsageStore } from './usage/index.js';
 
 async function run(): Promise<void> {
   const config = loadConfig(process.env);
@@ -193,6 +194,8 @@ async function run(): Promise<void> {
   // #94 — the quotas singleton: shared by the agent caps, the quota routes
   // and the admin write.
   const quotasStore = bindQuotasStore(db);
+  // #388 — the usage rollup: the two read routes and the internal ingest.
+  const usageStore = bindUsageStore(db);
   // #87 — the credential relay: built once, passed to both the routes block
   // and the runtime's `listCredentialProviders`.
   const credentialStore = bindCredentialStore(db);
@@ -607,6 +610,13 @@ async function run(): Promise<void> {
         maxPerAgent: config.sessionMaxStreamsPerAgent ?? SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
         maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
       },
+    },
+    // #388 — the two read routes and the internal MaaS-proxy ingest. The
+    // ingest secret is the boot-read file CONTENT (never logged); absent =
+    // the route answers 404 and the proxy's flusher never starts.
+    usage: {
+      store: usageStore,
+      ...(config.usageIngestSecret === undefined ? {} : { ingestSecret: config.usageIngestSecret }),
     },
     staticDir: config.staticDir,
     db,

@@ -29,6 +29,10 @@
 
 import { randomUUID } from 'node:crypto';
 
+import type { UsageCounts } from '@agents-jukebox/shared';
+
+import { normalizeModel, tokenCount } from './usage.js';
+
 export interface StreamLimits {
   /** Total assistant text bytes accumulated before the turn is failed. */
   maxTextBytes: number;
@@ -70,6 +74,9 @@ export interface TranslatorDeps {
   /** Unix-ms clock for `created_at`; default `Date.now`. */
   now?: () => number;
   model?: string;
+  /** #388 — counts-only metering callback, called ONCE per turn (the first
+   *  usage frame wins; counts + a model id only). */
+  onUsage?: (usage: UsageCounts) => void;
 }
 
 export interface PushResult {
@@ -142,6 +149,7 @@ export class ChatToResponsesTranslator {
   private readonly idFactory: () => string;
   private readonly now: () => number;
   private readonly model: string;
+  private readonly onUsage: ((usage: UsageCounts) => void) | undefined;
   private readonly decoder = new TextDecoder();
 
   private seq = 0;
@@ -151,6 +159,8 @@ export class ChatToResponsesTranslator {
   private terminalEmitted = false;
   /** `finish()` has run; a second call returns nothing. */
   private finished = false;
+  /** #388 — the metering callback fired once per turn. */
+  private usageReported = false;
 
   private lineBuffer = '';
   private dataLines: string[] = [];
@@ -178,6 +188,7 @@ export class ChatToResponsesTranslator {
     this.idFactory = deps.idFactory ?? (() => randomUUID().replaceAll('-', ''));
     this.now = deps.now ?? (() => Date.now());
     this.model = deps.model ?? '';
+    this.onUsage = deps.onUsage;
   }
 
   /** The `response.created` frame — once, right after the upstream headers. */
@@ -421,6 +432,8 @@ export class ChatToResponsesTranslator {
     }
     if (isPlainRecord(parsed.usage)) {
       this.usage = parsed.usage;
+      // #388 — one metering callback per turn (the first usage frame wins).
+      this.reportUsage(parsed);
     }
     const choices = parsed.choices;
     if (!Array.isArray(choices)) {
@@ -668,10 +681,10 @@ export class ChatToResponsesTranslator {
     if (usage === undefined) {
       return undefined;
     }
-    // Non-finite/missing counts become 0: codex requires i64 fields when a
-    // usage object is present at all.
-    const tokenCount = (value: unknown): number =>
-      typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    // Non-finite/missing counts become 0 and every count is a non-negative
+    // safe integer (`tokenCount`): codex requires i64 fields when a usage
+    // object is present at all, and the metering callback needs the same
+    // bound as the ingest route's parser.
     const promptTokens = tokenCount(usage.prompt_tokens);
     const completionTokens = tokenCount(usage.completion_tokens);
     const details = isPlainRecord(usage.prompt_tokens_details) ? usage.prompt_tokens_details : {};
@@ -683,7 +696,7 @@ export class ChatToResponsesTranslator {
       total_tokens:
         typeof usage.total_tokens === 'number'
           ? tokenCount(usage.total_tokens)
-          : promptTokens + completionTokens,
+          : Math.min(promptTokens + completionTokens, Number.MAX_SAFE_INTEGER),
     };
   }
 
@@ -695,5 +708,27 @@ export class ChatToResponsesTranslator {
       droppedItems: this.skippedFrames + this.droppedToolCalls,
       upstreamDone: this.upstreamDone,
     };
+  }
+
+  /** #388 — the turn's counts, reported ONCE (first usage frame wins; chat
+   *  `stream_options.include_usage` sends exactly one). Counts and a model id
+   *  only (invariant 9); the `response.completed` usage object is unchanged. */
+  private reportUsage(parsed: JsonRecord): void {
+    if (this.usageReported || this.onUsage === undefined || !isPlainRecord(this.usage)) {
+      return;
+    }
+    this.usageReported = true;
+    const input = tokenCount(this.usage.prompt_tokens);
+    const output = tokenCount(this.usage.completion_tokens);
+    const totalTokens =
+      typeof this.usage.total_tokens === 'number'
+        ? tokenCount(this.usage.total_tokens)
+        : Math.min(input + output, Number.MAX_SAFE_INTEGER);
+    this.onUsage({
+      model: normalizeModel(parsed.model),
+      inputTokens: input,
+      outputTokens: output,
+      totalTokens,
+    });
   }
 }

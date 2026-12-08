@@ -672,3 +672,31 @@ describe('#365 offerings settings', () => {
     ).rejects.toThrow('duplicates');
   });
 });
+
+describe('USAGE_INGEST_SECRET_PATH (#388)', () => {
+  it('reads the trimmed file content into usageIngestSecret', async () => {
+    const dir = await makeTempDir('usage-');
+    const path = join(dir, 'ingest-secret');
+    await writeFile(path, '  usage-secret-value\n');
+    expect((await loadWith({ USAGE_INGEST_SECRET_PATH: path })).usageIngestSecret).toBe(
+      'usage-secret-value',
+    );
+  });
+
+  it('is absent when unset or empty', async () => {
+    expect((await loadWith({})).usageIngestSecret).toBeUndefined();
+    expect((await loadWith({ USAGE_INGEST_SECRET_PATH: '' })).usageIngestSecret).toBeUndefined();
+  });
+
+  it('an unreadable or empty file fails loud naming the key', async () => {
+    const dir = await makeTempDir('usage-');
+    await expect(loadWith({ USAGE_INGEST_SECRET_PATH: join(dir, 'missing') })).rejects.toThrow(
+      'USAGE_INGEST_SECRET_PATH',
+    );
+    const empty = join(dir, 'empty');
+    await writeFile(empty, '   \n');
+    await expect(loadWith({ USAGE_INGEST_SECRET_PATH: empty })).rejects.toThrow(
+      'USAGE_INGEST_SECRET_PATH',
+    );
+  });
+});

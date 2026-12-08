@@ -14,6 +14,7 @@ import {
   adminSharedProvidersPath,
   adminSharedVolumePath,
   adminSharedVolumesPath,
+  adminUsagePath,
   type CreateHarnessRequest,
   type CreateSharedProviderRequest,
   type CreateSharedVolumeRequest,
@@ -26,6 +27,8 @@ import {
   type SharedVolumeWithUsage,
   type UpdateGlobalNetworkPolicyRequest,
   type UpdateHarnessRequest,
+  type UsageGroupBy,
+  type UsageResponse,
 } from '@agents-jukebox/shared';
 import { ApiError, apiFetch, apiJson, jsonRequest } from './api';
 
@@ -210,4 +213,17 @@ export function createSharedVolume(req: CreateSharedVolumeRequest): Promise<Shar
 
 export async function deleteSharedVolume(pvcName: string): Promise<void> {
   await apiFetch(adminSharedVolumePath(pvcName), { method: 'DELETE' });
+}
+
+// #388 — the Administration Usage section's one read (admin only; the
+// backend enforces `requireAdmin`). Wire types and the path come only from
+// shared; every call goes through `apiJson` (a mid-session 401 still ends the
+// SPA session). No own-usage client: the UI never calls that route.
+/** GET /api/admin/usage — the Administration Usage section (admin only). */
+export function getAdminUsage(query: {
+  from: string;
+  to: string;
+  groupBy: UsageGroupBy;
+}): Promise<UsageResponse> {
+  return apiJson<UsageResponse>(adminUsagePath(query));
 }

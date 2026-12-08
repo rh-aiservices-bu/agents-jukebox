@@ -30,6 +30,7 @@ import { createFakePolicyPush } from './policy-push.js';
 import { createMemoryQuotasStore } from './quotas.js';
 import { createMemorySessions } from './sessions.js';
 import { createMemorySharedRegistryStore } from './shared-registry.js';
+import { createMemoryUsageStore } from './usage.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -88,6 +89,13 @@ export async function createEnumerationApp(deps?: {
   const sessions = createMemorySessions();
   return createApp({
     auth,
+    // #388 — the two read routes and the internal ingest register so the
+    // audit inventory is total (`POST /internal/usage/maas` is the named
+    // exemption).
+    usage: {
+      store: createMemoryUsageStore(),
+      ingestSecret: 'test-usage-ingest-secret',
+    },
     term: { gateway, config },
     agents: {
       store: agentsStore,
@@ -267,4 +275,8 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   // upload's one unsafe route is in ROUTE_EVENTS).
   '/api/agents/:id/files',
   '/api/agents/:id/files/list',
+  // #388 — the usage reads (any session / administrator; the internal ingest
+  // is outside /api and has its own bearer).
+  '/api/usage',
+  '/api/admin/usage',
 ];

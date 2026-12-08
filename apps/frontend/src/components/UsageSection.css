@@ -1,0 +1,47 @@
+/* #388 — the Usage panel's compact bar list (the tracker Spec's "simple
+ * chart"). PatternFly tokens only: no hardcoded colours, and both themes are
+ * the same token remap. The bars are decorative and aria-hidden; the list
+ * below the chart is the accessible rendering of the same rows. Only the
+ * grid geometry and the bar's width need a rule — the width itself is the
+ * one per-row inline value the component computes. */
+.aj-usage-chart {
+  display: grid;
+  gap: var(--pf-t--global--spacer--xs);
+  margin-block: var(--pf-t--global--spacer--sm) var(--pf-t--global--spacer--md);
+}
+
+.aj-usage-chart-row {
+  display: grid;
+  grid-template-columns: minmax(6rem, 12rem) 1fr auto;
+  gap: var(--pf-t--global--spacer--sm);
+  align-items: center;
+}
+
+.aj-usage-chart-label {
+  overflow: hidden;
+  font-size: var(--pf-t--global--font--size--sm);
+  color: var(--pf-t--global--text--color--regular);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aj-usage-chart-track {
+  display: block;
+  height: var(--pf-t--global--spacer--sm);
+  overflow: hidden;
+  background: var(--pf-t--global--background--color--secondary--default);
+  border-radius: var(--pf-t--global--border--radius--small);
+}
+
+.aj-usage-chart-bar {
+  display: block;
+  height: 100%;
+  background: var(--pf-t--global--color--brand--default);
+  border-radius: var(--pf-t--global--border--radius--small);
+}
+
+.aj-usage-chart-total {
+  font-size: var(--pf-t--global--font--size--sm);
+  color: var(--pf-t--global--text--color--subtle);
+  font-variant-numeric: tabular-nums;
+}

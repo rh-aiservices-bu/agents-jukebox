@@ -48,6 +48,7 @@ import { randomUUID } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
+import type { UsageCounts } from '@agents-jukebox/shared';
 import type { FastifyInstance, FastifyReply, FastifyRequest, FastifyServerOptions } from 'fastify';
 import Fastify, { LogController } from 'fastify';
 
@@ -61,6 +62,8 @@ import {
 import { ChatToResponsesTranslator, type StreamLimits } from './responses-stream.js';
 import type { HoistResult } from './transform.js';
 import { hoistInlineSystemEntries, MalformedMessagesBodyError } from './transform.js';
+import { createUsageSniffer, UsageAggregator, type UsageSniffer } from './usage.js';
+import { createUsageIngest, type UsageIngest } from './usage-ingest.js';
 
 export { RESPONSES_PATH };
 
@@ -205,6 +208,9 @@ function isMediaType(value: string | string[] | null | undefined, expected: stri
 export interface MaasProxyAppOptions {
   config: MaasProxyConfig;
   fetchImpl?: FetchLike; // default: the runtime's global fetch
+  /** #388 — the usage flusher's POST seam (tests capture it); default the
+   *  runtime's global fetch. */
+  usageFetchImpl?: FetchLike;
   logger?: FastifyServerOptions['logger']; // default false (tests silent)
   /** Responses-path upstream-inactivity bound; test-only (default
    *  `STREAM_IDLE_TIMEOUT_MS`). Not env config. */
@@ -240,6 +246,28 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
   // arrive within it anyway). Both are plain server properties read by the
   // checker on every tick.
   app.server.headersTimeout = config.requestTimeoutMs;
+
+  // #388 — the counts-only metering hand-off: OFF unless both the ingest URL
+  // and the file secret are configured (D2). The aggregate is bounded in
+  // memory; the flusher is the proxy's only new outbound call and logs
+  // counts/status numbers only. `onClose` performs the final flush.
+  let usageAggregator: UsageAggregator | undefined;
+  let usageIngest: UsageIngest | undefined;
+  if (config.usageIngest !== undefined) {
+    usageAggregator = new UsageAggregator();
+    usageIngest = createUsageIngest({
+      aggregator: usageAggregator,
+      url: config.usageIngest.url,
+      secret: config.usageIngest.secret,
+      intervalMs: config.usageIngest.flushIntervalMs,
+      ...(options.usageFetchImpl === undefined ? {} : { fetchImpl: options.usageFetchImpl }),
+      log: app.log,
+    });
+    usageIngest.start();
+    app.addHook('onClose', async () => {
+      await usageIngest?.stop();
+    });
+  }
 
   // One slot per request that passed the route's bearer gate (review A).
   // The record flag is the single release guard: whichever settlement point
@@ -296,7 +324,8 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
     upstream: Response,
     reply: FastifyReply,
     record: RequestRecord,
-  ): Promise<void> => {
+    sniffer?: UsageSniffer,
+  ): Promise<UsageCounts | undefined> => {
     const responseHeaders = forwardableResponseHeaders(upstream);
     reply.hijack();
     reply.raw.writeHead(upstream.status, responseHeaders);
@@ -305,6 +334,8 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
     const counter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         record.responseBytes += chunk.length;
+        // #388 — the sniffer only reads; the chunk passes through unchanged.
+        sniffer?.push(chunk);
         callback(null, chunk);
       },
     });
@@ -322,6 +353,9 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
     } catch {
       reply.raw.destroy();
     }
+    // After the relay ended (or aborted): the counts the body carried, if
+    // any. A sniffer-over-cap body yields whatever was observed, or none.
+    return sniffer?.finish();
   };
 
   /** The #230 messages body (unchanged): hoist inline `role:"system"` entries
@@ -399,7 +433,17 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
 
     record.upstreamStatus = upstream.status;
     reply.statusCode = upstream.status;
-    await relayUpstreamBlock(upstream, reply, record);
+    // #388 — only a 2xx body is a billed turn; the sniffer is chosen from the
+    // upstream content-type and reads the relayed chunks without altering
+    // them.
+    const sniffer =
+      usageAggregator === undefined || upstream.status < 200 || upstream.status >= 300
+        ? undefined
+        : createUsageSniffer(upstream.headers.get('content-type'));
+    const counts = await relayUpstreamBlock(upstream, reply, record, sniffer);
+    if (usageAggregator !== undefined && counts !== undefined) {
+      usageAggregator.add(counts);
+    }
     return undefined;
   };
 
@@ -492,6 +536,11 @@ export async function createMaasProxyApp(options: MaasProxyAppOptions): Promise<
       responseId: `resp_${randomUUID().replaceAll('-', '')}`,
       customTools: new Set(translated.stats.customTools),
       limits: options.streamLimits,
+      // #388 — reuse the translator's already-captured usage (never a second
+      // parse): the callback fires once per turn.
+      ...(usageAggregator === undefined
+        ? {}
+        : { onUsage: (usage: UsageCounts) => usageAggregator?.add(usage) }),
     });
 
     // Reuse the allowlist (id headers gated), then override the two headers
