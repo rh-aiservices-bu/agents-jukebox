@@ -34,6 +34,7 @@ import { createSessionBus } from '../sessions/bus.js';
 import {
   type ChannelKeyStore,
   type ChannelLog,
+  createFileTransfers,
   type DeliveredFirstTask,
   type FileTransfers,
   type FirstTaskStore,
@@ -2596,6 +2597,69 @@ describe('session channel — file frames (#379)', () => {
       expect(await closed).toBe(SESSION_CLOSE_RATE_LIMIT);
     } finally {
       unmatched.close();
+    }
+  });
+
+  // #488 — the defect: a host file result with no pending request (a late
+  // answer after the route timed out or the send was refused) closed the
+  // channel with 4410. The real broker must consume it; the chat, the
+  // terminals and every file route stay live.
+  it('consumes a host file result with no pending request instead of closing 4410 (#488)', async () => {
+    const brokerLogs: string[] = [];
+    const files = createFileTransfers({
+      send: async () => true,
+      limits: { maxBytes: 1024, maxPerRequest: 20, ratePerMinute: 60 },
+      log: (fields, message) => {
+        brokerLogs.push(`${message} ${fields.code} ${fields.frameType ?? ''}`);
+      },
+    });
+    fixture = await createFixture({ files });
+    const agentId = fixture.agentA.agent.id;
+    const session = sessionRow(agentId, 's0000000-0000-4000-8000-0000000000f4', 0);
+    fixture.sessions.set(session.id, session);
+    const socket = await open(fixture.url(agentId), { secret: SECRET });
+    let closed: number | undefined;
+    socket.on('close', (code) => {
+      closed = code;
+    });
+    try {
+      socket.send(helloWithFeatures(agentId));
+      // The resume ack proves the channel is up before the stale frames.
+      expect(await nextMessage(socket)).toMatchObject({ type: 'ack', sessionId: session.id });
+      socket.send(
+        JSON.stringify({
+          type: 'file_list_result',
+          requestId: randomUUID(),
+          ok: true,
+          entries: [],
+        }),
+      );
+      socket.send(
+        JSON.stringify({ type: 'file_result', transferId: randomUUID(), ok: false, code: 'io' }),
+      );
+      socket.send(JSON.stringify({ type: 'file_end', transferId: randomUUID() }));
+      // A normal event still flows, which it cannot after a 4410 close.
+      socket.send(
+        JSON.stringify({
+          type: 'event',
+          event: {
+            sessionId: session.id,
+            hostEventId: 'host-488',
+            at: '2026-12-08T00:00:00.000Z',
+            type: 'status',
+            payload: { state: 'idle' },
+          },
+        }),
+      );
+      expect(await nextMessage(socket)).toMatchObject({
+        type: 'ack',
+        sessionId: session.id,
+        hostEventId: 'host-488',
+      });
+      expect(closed).toBeUndefined();
+      expect(brokerLogs.filter((line) => line.includes('file_frame_stale'))).toHaveLength(3);
+    } finally {
+      socket.close();
     }
   });
 });

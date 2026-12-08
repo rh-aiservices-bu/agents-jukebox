@@ -156,6 +156,8 @@ export function createFileTransfers(deps: {
   send: (agentId: string, frame: SessionFrame) => Promise<boolean>;
   limits: FileLimits;
   waitMs?: number;
+  /** #488 — codes only for the diagnosis of a stale frame or a refused send. */
+  log?: (fields: { agentId: string; code: string; frameType?: string }, message: string) => void;
 }): FileTransfers {
   const supported = new Set<string>();
   const transfers = new Map<string, Transfer>();
@@ -519,6 +521,12 @@ export function createFileTransfers(deps: {
         });
         void deps.send(agentId, { type: 'file_list', requestId, dir }).then((sent) => {
           if (!sent) {
+            // #488 — the frame never left the console (no live channel accepted
+            // it). Diagnose the refused send; the waiter is dropped below.
+            deps.log?.(
+              { agentId, code: 'file_list_send_refused', frameType: 'file_list' },
+              'file list send refused',
+            );
             lists.delete(requestId);
             clearTimeout(timer);
             resolve({ ok: false, code: 'io' });
@@ -530,7 +538,15 @@ export function createFileTransfers(deps: {
       if (frame.type === 'file_list_result') {
         const wait = lists.get(frame.requestId);
         if (wait === undefined || wait.agentId !== agentId) {
-          return false;
+          // #488 — a result whose waiter is gone (the route timed out, the
+          // channel was replaced, or the send was refused) is stale: consume
+          // it. Never a channel close: one late frame must not tear down the
+          // chat, the terminals and every file route with it.
+          deps.log?.(
+            { agentId, code: 'file_frame_stale', frameType: frame.type },
+            'file result with no pending request',
+          );
+          return true;
         }
         lists.delete(frame.requestId);
         if (frame.ok) {
@@ -545,7 +561,13 @@ export function createFileTransfers(deps: {
       }
       const transfer = transfers.get(agentId);
       if (transfer === undefined) {
-        return false;
+        // #488 — a chunk/result for a transfer this broker no longer owns
+        // (aborted, timed out, replaced channel) is stale: consume it.
+        deps.log?.(
+          { agentId, code: 'file_frame_stale', frameType: frame.type },
+          'file frame with no transfer',
+        );
+        return true;
       }
       if (
         frame.type === 'file_result' ||

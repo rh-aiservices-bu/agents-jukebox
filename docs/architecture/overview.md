@@ -973,7 +973,13 @@ amendment; realm setup in
   'uploaded'`) into its session; inbound `file_chunk` frames are refunded from
   the token bucket ONLY while a matching transfer is active, so a 100 MB
   download cannot trip 4412. File frames are transient: never an outbox
-  command, never persisted.
+  command, never persisted. A host file result the console has no pending
+  request for (a late answer after the route timed out, or a transfer the
+  previous console incarnation no longer owned) is **consumed**, logged as
+  `file_frame_stale` (type only) and never closes the channel: one stale
+  frame must not take the chat, the terminal session tier and every file
+  route down with it (#488). The close line names the last inbound frame
+  type, so a genuine `4410 unexpected_frame` is diagnosable.
 - **Proxied app** — `/apps/:agentId/*` (#113) is outside `/api` and the
   gate's path test, so the encapsulated plugin owns its authorization:
   `authenticate` per request (a document navigation answers 302 to login),

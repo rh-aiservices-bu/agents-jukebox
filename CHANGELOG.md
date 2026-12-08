@@ -79,6 +79,16 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(session): a stale host file frame no longer closes the session channel
+  (#488) — a `file_list_result`/`file_result`/`file_chunk` the console has no
+  pending request for (a late answer after the route timed out or its send
+  was refused, or a transfer the previous console incarnation no longer
+  owned) closed the whole channel with `4410 unexpected_frame`. The file
+  broker now consumes such a frame and logs `file_frame_stale` (type only);
+  the close line names the offending frame type. One late frame no longer
+  tears down the chat, the terminal session tier and every file route while
+  the agent still reports running.
+
 - fix(ci): the backend database integration suites run serially (#487) —
   they share one CI postgres; the migration advisory lock and the
   schema-wide `information_schema` counts raced under parallel test files,
