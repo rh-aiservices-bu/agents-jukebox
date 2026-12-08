@@ -11,6 +11,7 @@
 
 import {
   type SessionUsageEvent,
+  saturatingAdd,
   USAGE_MAX_COUNT,
   USAGE_MAX_TURNS,
   USAGE_MODEL_MAX_LENGTH,
@@ -91,7 +92,7 @@ export async function recordSessionUsage(
   const total =
     typeof draft.payload.totalTokens === 'number' && Number.isFinite(draft.payload.totalTokens)
       ? tokenCount(draft.payload.totalTokens)
-      : Math.min(input + output, USAGE_MAX_COUNT);
+      : saturatingAdd(input, output);
   // The model key is bounded exactly like the proxy feed (the shared
   // `USAGE_MODEL_MAX_LENGTH`, empty -> `unknown`): a model id is not content,
   // and an arbitrarily long one from a hostile harness must not widen the

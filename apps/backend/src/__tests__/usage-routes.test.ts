@@ -6,7 +6,12 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 
-import { USAGE_GROUP_BYS, USAGE_MAX_TURNS, type UsageRow } from '@agents-jukebox/shared';
+import {
+  USAGE_GROUP_BYS,
+  USAGE_MAX_COUNT,
+  USAGE_MAX_TURNS,
+  type UsageRow,
+} from '@agents-jukebox/shared';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -169,6 +174,44 @@ describe('GET /api/usage (#388)', () => {
     ]);
   });
 
+  it('saturates the totals at the shared count bound, never a rounded sum', async () => {
+    const ctx = await setup();
+    ctx.store.ownRowsByOwner.set(TEST_USER.sub, [
+      sessionRow({
+        key: 'agent-1',
+        inputTokens: USAGE_MAX_COUNT,
+        outputTokens: USAGE_MAX_COUNT,
+        totalTokens: USAGE_MAX_COUNT,
+        turns: USAGE_MAX_COUNT,
+      }),
+      sessionRow({
+        key: 'agent-2',
+        inputTokens: 2,
+        outputTokens: 2,
+        totalTokens: 2,
+        turns: 2,
+      }),
+    ]);
+    const res = await withSession(
+      ctx.app,
+      TEST_USER,
+    )({
+      method: 'GET',
+      url: `/api/usage?${RANGE}`,
+    });
+    expect(res.statusCode).toBe(200);
+    // MAX_SAFE_INTEGER + 2 is 2^53 + 1, above the bound: a plain `+` rounds
+    // it. Landing exactly on the bound is what proves the response totals
+    // use the store's saturating addition.
+    const body = res.json() as { totals: Record<string, number> };
+    expect(body.totals).toEqual({
+      inputTokens: USAGE_MAX_COUNT,
+      outputTokens: USAGE_MAX_COUNT,
+      totalTokens: USAGE_MAX_COUNT,
+      turns: USAGE_MAX_COUNT,
+    });
+  });
+
   it("never returns another user's rows", async () => {
     const ctx = await setup();
     ctx.store.ownRowsByOwner.set(OTHER_USER.sub, [sessionRow({ key: 'other-agent' })]);
@@ -188,6 +231,7 @@ describe('GET /api/usage (#388)', () => {
     ['missing to', `from=2026-03-01`],
     ['malformed', 'from=2026-2-3&to=2026-03-07'],
     ['impossible', 'from=2026-02-30&to=2026-03-07'],
+    ['year zero', 'from=0000-01-01&to=0000-01-02'],
     ['reversed', 'from=2026-03-08&to=2026-03-07'],
     ['367-day span', 'from=2025-01-01&to=2026-01-02'],
     ['repeated param', 'from=2026-03-01&from=2026-03-02&to=2026-03-07'],
@@ -214,6 +258,21 @@ describe('GET /api/usage (#388)', () => {
       url: '/api/usage?from=2025-01-01&to=2026-01-01',
     });
     expect(res.statusCode).toBe(200);
+  });
+
+  it("accepts the domain's upper extreme (9999-12-31)", async () => {
+    const ctx = await setup();
+    const res = await withSession(
+      ctx.app,
+      TEST_USER,
+    )({
+      method: 'GET',
+      url: '/api/usage?from=9999-12-31&to=9999-12-31',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(ctx.store.calls).toEqual([
+      { kind: 'own', ownerSub: TEST_USER.sub, from: '9999-12-31', to: '9999-12-31' },
+    ]);
   });
 });
 
@@ -278,6 +337,45 @@ describe('GET /api/admin/usage (#388)', () => {
       expect(body.totals).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15, turns: 1 });
     }
     expect(ctx.store.calls.map((call) => call.groupBy)).toEqual([...USAGE_GROUP_BYS]);
+  });
+
+  it('saturates the admin totals at the shared count bound', async () => {
+    const ctx = await setup();
+    ctx.store.adminRows.model = [
+      sessionRow({
+        key: 'model-a',
+        day: undefined,
+        model: undefined,
+        inputTokens: USAGE_MAX_COUNT,
+        outputTokens: USAGE_MAX_COUNT,
+        totalTokens: USAGE_MAX_COUNT,
+        turns: USAGE_MAX_COUNT,
+      }),
+      sessionRow({
+        key: 'model-b',
+        day: undefined,
+        model: undefined,
+        inputTokens: 2,
+        outputTokens: 2,
+        totalTokens: 2,
+        turns: 2,
+      }),
+    ];
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'GET',
+      url: `/api/admin/usage?${RANGE}&groupBy=model`,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { totals: Record<string, number> };
+    expect(body.totals).toEqual({
+      inputTokens: USAGE_MAX_COUNT,
+      outputTokens: USAGE_MAX_COUNT,
+      totalTokens: USAGE_MAX_COUNT,
+      turns: USAGE_MAX_COUNT,
+    });
   });
 
   it("defaults groupBy to 'day'", async () => {

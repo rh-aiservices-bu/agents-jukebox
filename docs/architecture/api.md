@@ -2580,13 +2580,15 @@ the rollup a stored `usage` session event writes inside its own transaction
 from the session sub, never from the request; proxy rows are unattributed
 (`owner_sub IS NULL`) and never appear here.
 
-Query: `from` and `to` required, strict `YYYY-MM-DD`, real calendar dates,
-`from <= to`, at most 366 inclusive days.
+Query: `from` and `to` required, strict `YYYY-MM-DD`, real calendar dates
+inside PostgreSQL's `date` domain (`0001-01-01` … `9999-12-31`; a year-zero
+day would fail the query), `from <= to`, at most 366 inclusive days.
 
 Success: 200 `UsageResponse` (`packages/shared/src/usage.ts`):
 `{ from, to, groupBy: 'agent', rows, totals }`; each row is
 `{ day, key (the agent id), source: 'session', model, inputTokens,
-outputTokens, totalTokens, turns }`, and `totals` sums the rows.
+outputTokens, totalTokens, turns }`, and `totals` sums the rows with the
+same saturating addition the store uses (`USAGE_MAX_COUNT`).
 
 Errors: 401; 400 `invalid_date_range` (a constant sentence; the input is
 never echoed); 500 (a failed read is fail-loud: an unknown usage number

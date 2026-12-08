@@ -38,6 +38,16 @@ export const USAGE_MAX_COUNT = Number.MAX_SAFE_INTEGER;
  *  a wire value here, so the column bound is never exceeded. */
 export const USAGE_MAX_TURNS = 2_147_483_647;
 
+/** The one saturating addition for accumulated counts: any sum at or above
+ *  the bound lands exactly on `USAGE_MAX_COUNT`, the largest exactly
+ *  representable count. Both the store's write-side accumulation and the read
+ *  routes' response `totals` use it, so no addition can produce a rounded
+ *  value above the bound (a plain `+` of the two maxima yields 2^53 + 1,
+ *  which a JavaScript number rounds). */
+export function saturatingAdd(left: number, right: number): number {
+  return Math.min(left + right, USAGE_MAX_COUNT);
+}
+
 /** One response's observed counts — the proxy's metering input and the
  *  responses-path translator's callback payload. */
 export interface UsageCounts {

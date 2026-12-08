@@ -302,13 +302,17 @@ describeWithDatabase('#388 usage metering store (integration)', () => {
     await withSchema(async (s) => {
       const pool = await migratedPool(s);
       const alice = await seedAgent(pool, 'alice');
+      // Every placeholder carries its own cast: one value reaching both a
+      // `text` and a `uuid` context must be two positions, never one `$n`
+      // whose type PostgreSQL would have to infer twice.
       const insert = (model: string, inputTokens: string, turns: number): Promise<unknown> =>
         pool.query(
           `INSERT INTO agent_usage_daily
              (day, source, agent_key, agent_id, owner_sub, harness, model,
               input_tokens, output_tokens, total_tokens, turns)
-           VALUES ('2026-03-05', 'session', $1, $1, 'alice', 'ccbox', $2, $3, 0, $3, $4)`,
-          [alice.agentId, model, inputTokens, turns],
+           VALUES ('2026-03-05', 'session', $1::text, $2::uuid, 'alice', 'ccbox',
+                   $3::text, $4::bigint, 0, $4::bigint, $5::integer)`,
+          [alice.agentId, alice.agentId, model, inputTokens, turns],
         );
       // Two rows each within the integer column bound whose grouped sum
       // (4e9) is not: the read must sum and return bigint, never narrow to int.

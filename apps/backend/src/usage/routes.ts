@@ -8,6 +8,7 @@
 // here reads or logs a body except the ingest's counts, and the ingest is the
 // named ADR-015 exemption (no audit line).
 import {
+  saturatingAdd,
   USAGE_INGEST_PATH,
   type UsageResponse,
   type UsageRow,
@@ -29,13 +30,16 @@ export interface UsageRouteDeps {
 
 const usageRouteErrorHandler = routeErrorHandlerFor('usage', INVALID_BODY);
 
+/** The response totals use the store's saturating addition (`saturatingAdd`),
+ *  never a plain `+`: the rows are already converted to at most
+ *  `USAGE_MAX_COUNT`, but their sum can exceed it, and 2^53 + 1 would round. */
 function sumUsageRows(rows: readonly UsageRow[]): UsageTotals {
   const totals: UsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0, turns: 0 };
   for (const row of rows) {
-    totals.inputTokens += row.inputTokens;
-    totals.outputTokens += row.outputTokens;
-    totals.totalTokens += row.totalTokens;
-    totals.turns += row.turns;
+    totals.inputTokens = saturatingAdd(totals.inputTokens, row.inputTokens);
+    totals.outputTokens = saturatingAdd(totals.outputTokens, row.outputTokens);
+    totals.totalTokens = saturatingAdd(totals.totalTokens, row.totalTokens);
+    totals.turns = saturatingAdd(totals.turns, row.turns);
   }
   return totals;
 }

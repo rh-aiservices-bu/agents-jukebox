@@ -45,14 +45,25 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: readonly string[]): 
   return Object.keys(obj).every((key) => allowed.includes(key));
 }
 
-/** Strict `YYYY-MM-DD` and a real calendar date (`2026-02-30` normalizes to
- *  March, so the round-trip check refuses it). */
+// PostgreSQL's `date` has no year zero: `'0000-01-01'::date` is out of range,
+// so a year-zero day would turn the read into a 500 instead of a 400. With
+// the strict four-digit pattern the domain's minimum is `0001-01-01`; the
+// maximum (`9999-12-31`) needs no extra check, the pattern caps the year.
+const MIN_DAY_MS = Date.parse('0001-01-01T00:00:00.000Z');
+
+/** Strict `YYYY-MM-DD`, a real calendar date (`2026-02-30` normalizes to
+ *  March, so the round-trip check refuses it) and inside PostgreSQL's `date`
+ *  domain (year 0000 is refused). */
 function isRealDay(value: unknown): value is string {
   if (typeof value !== 'string' || !DATE_PATTERN.test(value)) {
     return false;
   }
   const parsed = Date.parse(`${value}T00:00:00.000Z`);
-  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
+  return (
+    Number.isFinite(parsed) &&
+    parsed >= MIN_DAY_MS &&
+    new Date(parsed).toISOString().slice(0, 10) === value
+  );
 }
 
 /** A wire count is non-negative and exactly representable, so the three
