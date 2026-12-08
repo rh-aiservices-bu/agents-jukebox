@@ -123,8 +123,14 @@ describeWithDatabase('shared registry store (integration)', () => {
         displayName: 'Legacy shared',
       });
       expect(legacy.bindingRefs).toEqual([]);
+      expect(await getSharedProvidersByNames(pool, ['legacy-instance'])).toHaveLength(1);
 
-      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      // Migration 041 is re-runnable: the runner skips recorded versions, so
+      // submit the raw SQL a second time on the migrated schema.
+      const noop = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(noop.applied).toEqual([]);
+      const sql = readFileSync(join(MIGRATIONS_DIR, '041-shared-provider-bindings.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
     });
   });
 

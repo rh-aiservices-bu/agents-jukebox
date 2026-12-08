@@ -2638,7 +2638,7 @@ provider instance name — the registry key; ≤ 255 characters),
 `hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
 normalized and deduped), `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128) and the
 optional `bindingRefs` (#454, migration 041: 1..8 logical binding names,
-each 1–255 characters, deduped). The logical binding names are what an
+each trimmed, 1–255 characters, deduped). The logical binding names are what an
 offering's `bindingRef` resolves against — exact match first, then
 `providerName` as the fallback for a row registered before migration 041.
 A logical name is unique across the registry: a second registration

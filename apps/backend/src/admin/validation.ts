@@ -925,13 +925,16 @@ export function parseCreateSharedProviderBody(
     }
     bindingRefs = [];
     for (const member of body.bindingRefs) {
-      if (!isBoundedText(member, SHARED_REGISTRY_TEXT_MAX_LENGTH)) {
+      // Normalize before the bounds check: a whitespace-only member would
+      // otherwise pass the raw-length test and persist as an empty key
+      // (#454 acceptance).
+      const ref = typeof member === 'string' ? member.trim() : member;
+      if (!isBoundedText(ref, SHARED_REGISTRY_TEXT_MAX_LENGTH)) {
         return fail(
           'invalid_shared_provider',
           'bindingRefs entries must be 1-255 characters without control characters',
         );
       }
-      const ref = member.trim();
       if (!bindingRefs.includes(ref)) {
         bindingRefs.push(ref);
       }

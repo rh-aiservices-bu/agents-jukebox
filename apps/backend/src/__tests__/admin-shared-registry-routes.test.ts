@@ -607,7 +607,12 @@ describe('POST /api/admin/shared-providers', () => {
   });
 
   it('refuses malformed bindingRefs (empty, too many, non-string) (#454)', async () => {
-    for (const bindingRefs of [[], ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'], ['ok', 7]]) {
+    for (const bindingRefs of [
+      [],
+      ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'],
+      ['ok', 7],
+      ['   '],
+    ]) {
       const res = await withSession(
         ctx.app,
         TEST_ADMIN,
@@ -621,6 +626,20 @@ describe('POST /api/admin/shared-providers', () => {
         'invalid_shared_provider',
       );
     }
+  });
+
+  it('trims bindingRefs and stores each logical name once (#454)', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/shared-providers',
+      payload: { ...VALID_PROVIDER_BODY, bindingRefs: ['  logical-a  ', 'logical-a'] },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json() as { bindingRefs: string[] };
+    expect(body.bindingRefs).toEqual(['logical-a']);
   });
 
   // #342 — a variable in no harness's platform/consumed table warns about

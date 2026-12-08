@@ -1046,7 +1046,8 @@ export async function registerRoutes(
                 if (sharedRegistryStore === undefined) {
                   return undefined;
                 }
-                // #454 — logical binding name first, provider name fallback.
+                // #454 — logical binding name first, then the provider-name
+                // fallback only for a registration with no explicit bindings.
                 const bound = await sharedRegistryStore.getSharedProvidersByBindingRefs([
                   bindingRef,
                 ]);
@@ -1054,7 +1055,7 @@ export async function registerRoutes(
                   return bound[0].providerName;
                 }
                 const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
-                return providers[0]?.providerName;
+                return providers.find((row) => row.bindingRefs.length === 0)?.providerName;
               },
               attachedProviderNames:
                 sharedRegistryStore === undefined
