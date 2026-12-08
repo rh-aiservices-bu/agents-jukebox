@@ -610,6 +610,46 @@ runs, the work is done from the owner's workstation as before.
 - 29.3 must land before the orchestra moves to a cluster without shared
   storage.
 
+### Order of the open milestones (2026-12-08)
+
+The phase plan above gives the original track order. With 0.9.0 released,
+the open milestones follow this order; `status.md` holds the live state.
+
+```mermaid
+flowchart LR
+  S((now)) --> M34["M34 — close 0.9.x<br/>fix #514 · decide #423"]
+  S --> W1["M37 wave 1<br/>#510 → #505 · #507 · #508"]
+  S -.-> M29["M29 — owner-run completion<br/>#389 · #400 · #402 · #405"]
+  W1 --> W2["M37 wave 2<br/>#506 · #509"]
+  W2 --> M28["M28 — remaining<br/>28.1 (after #505/#506) · 28.3 · 28.5"]
+  M29 -. "before an orchestra-run M28" .-> M28
+  M28 --> R["28.6 — 0.10.0"]
+  M36["M36 — S24 spike"] -. "parallel, no gate" .-> R
+  M38["M38 — upstream tracker"] -. "no execution slot" .-> R
+```
+
+Hard edges, not preferences:
+
+- **#510 before any cluster-heavy milestone.** It frees the 12 CPU
+  requests the past-due agents held; without it every live gate fights
+  the node.
+- **#505 and #506 before M28 28.1.** #505 moves the session-host start
+  into the image entrypoint and #506 defines the hello/ACP warm-up;
+  building the four new adapters first would make them rebase onto both.
+- **#509 after #505, ideally after 28.1.** The pre-pull DaemonSet should
+  render every catalog pin, including the four new harness images.
+- **M29 is owner-run and conditional.** Its gate is the 24-hour five-agent
+  run; it must close before the orchestra executes M28, but it does not
+  block manual M28 work.
+- **M36 is unsequenced.** Run it when the cluster and owner have capacity
+  (ideally after #510); it has no release and does not gate 0.10.0.
+- **M38 is not a step.** It stays open as the upstream tracker for
+  OpenShell #6212 and closes on a passing re-test.
+- **M28 is smaller than its issue count.** 28.2 (multi-replica, #271) is
+  merged on `dev` (PR #521); the remaining work is 28.1, 28.3, 28.5, then
+  28.6. 0.10.0 is the only release in this set; M34, M37 and M36 carry
+  none.
+
 ## Cross-repository work
 
 | Repository | Work | Needed by |
