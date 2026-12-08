@@ -2545,3 +2545,14 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   the host starts a new harness session and marks it with `continuesFrom`,
   which is the chat's restart boundary. A live multi-turn resume proof is
   the gate's, not this section's.
+- **The cold-start ledger (S23, 2026-12-08, `aj-dev`, gateway 0.1.11).** With
+  the image cached, a start reaches the console's `running` in 13.9 s
+  (ocbox first start) / 7.1 s (wake) and 13.4 s / 7.4 s (hmbox); the pod's
+  OpenShell bootstrap is the bulk of it (9.0-9.2 s `Scheduled` → agent
+  container `Started`, volume attach ≤0.8 s). The session host boots in
+  **0.26-0.50 s** after the exec, but the reconciler's 20 s channel grace
+  puts `running → session channel open` at **21.1-21.8 s** in every row —
+  61-75 % of the measured path. A chat session's ACP initialise was 7.03 s
+  and the first answer 3.33 s after the message. Catalog pins are 321-471 MiB
+  compressed (ocbox 445, hmbox 464). Evidence:
+  `docs/project/spikes/S23-cold-start-latency.md`.
