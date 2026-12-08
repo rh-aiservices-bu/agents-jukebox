@@ -624,7 +624,7 @@ flowchart LR
   W2 --> M28["M28 — remaining<br/>28.1 (after #505/#506) · 28.3 · 28.5"]
   M29 -. "before an orchestra-run M28" .-> M28
   M28 --> R["28.6 — 0.10.0"]
-  M36["M36 — S24 spike"] -. "parallel, no gate" .-> R
+  M36["M36 — S25 spike"] -. "parallel, no gate" .-> R
   M38["M38 — upstream tracker"] -. "no execution slot" .-> R
 ```
 
@@ -642,7 +642,11 @@ Hard edges, not preferences:
   run; it must close before the orchestra executes M28, but it does not
   block manual M28 work.
 - **M36 is unsequenced.** Run it when the cluster and owner have capacity
-  (ideally after #510); it has no release and does not gate 0.10.0.
+  (ideally after #510); it has no release and does not gate 0.10.0. Its
+  spike is **S25** (console-next, #522); **S24** is the 28.5 Telegram spike
+  (#390). The 2026-12-08 review fixed that numbering; `#522`'s title and the
+  milestone title carry S25, and #390's body keeps its stale S23 with a
+  correcting comment.
 - **M38 is not a step.** It stays open as the upstream tracker for
   OpenShell #6212 and closes on a passing re-test.
 - **M28 is smaller than its issue count.** 28.2 (multi-replica, #271) is
