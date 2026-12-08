@@ -596,6 +596,37 @@ describe('memory-remote push host (#514)', () => {
     expect(result.network.rules.find((entry) => entry.host === 'git.example.com')).toBeUndefined();
   });
 
+  // Security review 2026-12-08 — the #354 console-host exclusivity must hold
+  // for this source too: the platform entry is allowed:true and never
+  // ceiling-filtered, so a naive §4c gate would admit git's helper to the
+  // channel endpoint.
+  it('failure: a push endpoint naming the console host is dropped and the platform rule keeps only the session-host binary', () => {
+    const drops: Array<{ host: string; port: number; reason: string }> = [];
+    const result = base({
+      pushHosts: [{ host: 'console.test', port: 443 }],
+      sessionChannel: { publicOrigin: 'https://console.test', chatDeclared: true },
+      onDroppedRule: (drop) => drops.push(drop),
+    });
+    const platform = result.network.rules.find((entry) => entry.host === 'console.test');
+    expect(platform?.binaries).toEqual(['/usr/local/bin/jukebox-session-host']);
+    expect(drops.some((drop) => drop.reason === 'console-host')).toBe(true);
+    // The push source never appears on the platform host.
+    const host = result.network.hosts.find((entry) => entry.host === 'console.test');
+    expect(host?.sources).toEqual(['platform']);
+  });
+
+  it('failure: an unrepresentable push host is dropped (reported), never thrown — a stored row cannot brick a create', () => {
+    const drops: Array<{ host: string; port: number; reason: string }> = [];
+    for (const host of ['10.0.0.5', '*.example.com']) {
+      const result = base({
+        pushHosts: [{ host, port: 443 }],
+        onDroppedRule: (drop) => drops.push(drop),
+      });
+      expect(result.network.rules.find((entry) => entry.host === host)).toBeUndefined();
+    }
+    expect(drops.map((drop) => drop.reason)).toEqual(['invalid-host', 'wildcard']);
+  });
+
   it('parser: http(s) only, default and explicit ports, ssh/scp compose no endpoint', () => {
     expect(memoryRemotePushEndpoint('https://github.com/o/r.git')).toEqual({
       host: 'github.com',

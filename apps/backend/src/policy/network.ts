@@ -244,13 +244,41 @@ export function composeEffectiveNetworkPolicy(input: {
   // #514 — the push endpoints. Provenance is its own source so the report
   // explains why git's helper is allowed to this host; the rule binary list
   // comes from the push set below, not the harness table.
+  //
+  // Security review (2026-12-08): this loop must enforce the #354 console-host
+  // exclusivity ITSELF. `collect()` drops the console host from `collected`,
+  // but a later §4c gate would still see the chat-declared `platform` entry
+  // (`allowed: true`, never ceiling-filtered) and compose the push binaries
+  // for it — admitting an arbitrary HTTP client to the channel endpoint.
+  // Skip (and report) the console host before `collect`. A stored remote is
+  // user data: an unrepresentable host is dropped and reported exactly like a
+  // bad approved row (#171), never thrown — a stored row must not brick every
+  // later create/recompose.
   const pushEndpoints: Array<{ host: string; port: number }> = [];
   for (const endpoint of input.pushHosts ?? []) {
-    collect(endpoint.host, 'memory-remote');
-    const normalized = normalizeAgentHost(endpoint.host);
-    if (normalized !== undefined && !normalized.startsWith('*.')) {
-      pushEndpoints.push({ host: normalized, port: endpoint.port });
+    if (
+      input.sessionChannel !== undefined &&
+      isConsoleChannelHost(endpoint.host, input.sessionChannel.publicOrigin)
+    ) {
+      const normalized = normalizeAgentHost(endpoint.host);
+      input.onDroppedRule?.({
+        host: normalized ?? endpoint.host,
+        port: endpoint.port,
+        reason: 'console-host',
+      });
+      continue;
     }
+    const normalized = normalizeAgentHost(endpoint.host);
+    if (normalized === undefined || normalized.startsWith('*.')) {
+      input.onDroppedRule?.({
+        host: endpoint.host,
+        port: endpoint.port,
+        reason: normalized === undefined ? 'invalid-host' : 'wildcard',
+      });
+      continue;
+    }
+    collect(normalized, 'memory-remote');
+    pushEndpoints.push({ host: normalized, port: endpoint.port });
   }
   for (const rule of input.approvedRules) {
     // #171: a stored approved row that cannot be represented is dropped

@@ -1203,7 +1203,11 @@ name and `/usr/bin/git` — the supervisor matches the resolved real path, so
 git's separate transport process is the binary to name) and nothing else; the
 rule's provenance is `memory-remote` in the effective-policy report. The
 admin ceiling still decides: a remote host outside it is reported
-`blockedByAdmin` and composes no rule (the push then fails `network`). The
+`blockedByAdmin` and composes no rule (the push then fails `network`). A
+remote naming the console's own host, or a host that cannot be represented,
+is dropped and reported like a bad approved row — never thrown, so a stored
+row cannot brick the next create; endpoint exclusivity holds for this source
+too. The
 rule is composed at create/recreate and live-applied when `PUT /memory-remote`
 changes the remote, so a running agent does not need a recreate. An
 `ssh`/scp remote composes no rule: the relayed value is HTTP basic auth only.
