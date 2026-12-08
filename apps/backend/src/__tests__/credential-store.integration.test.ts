@@ -6,6 +6,8 @@
 // "no column named value" (invariant 3: never at rest). Skips without
 // TEST_DATABASE_URL; CI's postgres job is the evidence.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
@@ -135,8 +137,12 @@ describeWithDatabase('agent credential store (integration)', () => {
       expect(rows.find((row) => row.name === 'github-link')?.connectionId).toBe('github');
       expect(rows.find((row) => row.name === 'unlinked-a')?.connectionId).toBeUndefined();
       expect(rows.find((row) => row.name === 'unlinked-b')?.connectionId).toBeUndefined();
-      // Migration 040 is re-runnable.
-      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      // Migration 040 is re-runnable: the runner records versions and skips
+      // them, so submit the raw SQL a second time on the migrated schema.
+      const noop = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(noop.applied).toEqual([]);
+      const sql = readFileSync(join(MIGRATIONS_DIR, '040-agent-credential-connection.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
     });
   });
 

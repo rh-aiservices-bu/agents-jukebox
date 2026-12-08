@@ -68,7 +68,10 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
   const isReplace = mode.kind === 'replace';
   const existing = isReplace ? mode.credential : undefined;
   const fixedName = mode.kind === 'add' ? mode.fixedName : undefined;
-  const linkedConnectionId = mode.kind === 'add' ? mode.connectionId : undefined;
+  // #455 — rotation must keep the link: replace mode re-creates the row from
+  // the existing credential's fields, and a dropped connectionId would reopen
+  // the setup entry it satisfied.
+  const linkedConnectionId = mode.kind === 'add' ? mode.connectionId : existing?.connectionId;
   const nameLocked = isReplace || fixedName !== undefined;
   const [name, setName] = useState(existing?.name ?? fixedName ?? '');
   const [envVar, setEnvVar] = useState(existing?.envVar ?? '');
