@@ -12,6 +12,12 @@
 {{- printf "%s-maas-proxy" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- /* #390 — the bot's object name (the maasProxy truncation rule: a
+       63-char release name + suffix must stay a DNS label). */}}
+{{- define "agents-jukebox.telegramBot.fullname" -}}
+{{- printf "%s-telegram-bot" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- /* #256 — the console PVC write boundary's object name. Both kinds are
        cluster-scoped, so the release namespace is part of the name: two
        releases in two namespaces must not collide. metadata.name is a DNS
