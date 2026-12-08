@@ -461,6 +461,30 @@ describe('POST happy path', () => {
     expect(text).not.toContain(SENTINEL_VALUE);
   });
 
+  it('a connectionId naming no declared user connection is refused with no value in the body or logs (#455)', async () => {
+    const logs = captureStream();
+    const linked = await setup({ logger: true, logStream: logs.stream });
+    try {
+      const res = await withSession(
+        linked.app,
+        OWNER,
+      )({
+        method: 'POST',
+        url: credUrl(linked.agentA),
+        payload: { ...VALID_BODY, connectionId: 'github' },
+      });
+      expect(res.statusCode).toBe(400);
+      expectErrorBody(res.json(), 'invalid_connection_link');
+      expect(JSON.stringify(res.json())).not.toContain(SENTINEL_VALUE);
+      expect(JSON.stringify(res.json())).not.toContain('"value"');
+      expect(logs.text()).not.toContain(SENTINEL_VALUE);
+      expect(await linked.credStore.list(linked.agentA.id)).toEqual([]);
+      expect(linked.gateway.imports).toEqual([]);
+    } finally {
+      await linked.app.close();
+    }
+  });
+
   it('#302 — a proxy-enabled deployment composes the derived path on the imported profile', async () => {
     const proxied = await setup({
       endpointPathFor: (harness) => (harness === 'ccbox' ? '/maas/v1/**' : '/v1/**'),
