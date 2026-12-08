@@ -251,6 +251,27 @@ the value is a plain id — a CR/LF-bearing value is dropped on both paths)
 reach the client, the body is streamed so SSE survives, and an upstream 3xx
 is refused with the proxy's own 502 (no `Location`, no redirect following).
 
+### Usage metering hand-off (#388)
+
+`usage.ingestSecret.secretName` + `.secretKey` (an existing Secret in the
+release namespace) and `usage.mountPath` mount that Secret, by name only,
+into both the console and (with `maasProxy.enabled`) the proxy; the env
+carries the file PATH only — `USAGE_INGEST_SECRET_PATH` for both, and
+`USAGE_INGEST_URL=http://<release>-console:<port>/internal/usage/maas` for
+the proxy. With `secretName` empty (the default) both env vars are absent:
+the console's ingest route answers a constant 404 and the proxy starts no
+flusher. When set, the proxy meters only 2xx turns, aggregates per UTC
+day/model in memory (bounded: 256 keys, dropping the oldest with a
+count-only log) and flushes every 15 s (`USAGE_FLUSH_INTERVAL_MS`, the
+compiled default — not a chart key) and on shutdown; a failed flush retries
+the SAME batch id, so a lost HTTP response counts once. A crash loses at
+most the unflushed window. Create the Secret once, e.g.:
+
+```sh
+oc create secret generic agents-jukebox-usage \
+  --from-literal=ingest-secret="$(openssl rand -base64 48)"
+```
+
 ### Responses path (#125)
 
 `POST /maas/v1/responses` translates one **Responses** request into one

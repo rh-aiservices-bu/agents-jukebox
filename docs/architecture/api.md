@@ -69,10 +69,15 @@ audited unsafe route writes exactly one structured `audit` line after its
 commit — on its success path, or on a committed-then-502 path
 (`network.revoke`; the config PUT's failed live apply; the recreate's failed
 create after the generation bump). A post-commit failure that pre-empts the
-line is a bug (#275), not a sanctioned exception. The vocabulary is 25
-events plus the two documented exemptions (logout, term-ticket mint); a
-refusal that committed nothing emits nothing; see
-[`overview.md`](overview.md#audit-logging).
+line is a bug (#275), not a sanctioned exception. The vocabulary is the
+`AUDIT_EVENTS` table plus the named exemptions (logout, term-ticket mint,
+the internal usage ingest below); a refusal that committed nothing emits
+nothing; see [`overview.md`](overview.md#audit-logging).
+
+The one system-to-system unsafe route outside the actor model is the
+internal usage ingest (`POST /internal/usage/maas`): no user actor, counts
+only, no content; it is a named exemption in
+`apps/backend/src/__tests__/audit-coverage.test.ts` (ADR-015).
 
 Every non-2xx response has the body `{ "error": { "code": "...",
 "message": "..." } }`. Agent ids are lowercase UUIDs
@@ -2566,6 +2571,69 @@ Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
 `invalid_max_kept_volumes_per_user` / `invalid_idle_stop_minutes` /
 `invalid_idle_stop_terminal_minutes` / `invalid_max_keep_running_minutes`;
 500.
+
+### `GET /api/usage` (#388)
+
+Who: any session (the global gate only). The caller's own metering rows —
+the rollup a stored `usage` session event writes inside its own transaction
+(migration `044`) — grouped by UTC day, agent and model. `owner_sub` comes
+from the session sub, never from the request; proxy rows are unattributed
+(`owner_sub IS NULL`) and never appear here.
+
+Query: `from` and `to` required, strict `YYYY-MM-DD`, real calendar dates,
+`from <= to`, at most 366 inclusive days.
+
+Success: 200 `UsageResponse` (`packages/shared/src/usage.ts`):
+`{ from, to, groupBy: 'agent', rows, totals }`; each row is
+`{ day, key (the agent id), source: 'session', model, inputTokens,
+outputTokens, totalTokens, turns }`, and `totals` sums the rows.
+
+Errors: 401; 400 `invalid_date_range` (a constant sentence; the input is
+never echoed); 500 (a failed read is fail-loud: an unknown usage number
+would be misleading).
+
+### `GET /api/admin/usage` (#388)
+
+Who: administrator (`preHandler: app.requireAdmin`; 403 `forbidden` before
+any validation, identical for every caller). The same rollup aggregated
+over a range.
+
+Query: `from`/`to` as above; `groupBy` one of `user`, `agent`, `harness`,
+`model`, `day` (absent = `day`). The unattributed `maas-proxy` rows are
+included for `model` and `day` (where they are meaningful) and excluded
+from `user`/`agent`/`harness` (they carry no such key). `agent` rows are
+keyed by the agent id, retained after the agent is deleted. The own route's
+`UsageRow` shape cannot carry a second grouping key, so the admin `day`
+rows carry `day` and the model grouping carries `model` as `key`.
+
+Success: 200 `UsageResponse` with the requested `groupBy`; summed token
+counts and turns.
+
+Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
+`invalid_date_range` / `invalid_group_by`; 500.
+
+### `POST /internal/usage/maas` (#388)
+
+The MaaS proxy's internal ingest — deliberately OUTSIDE `/api`: no session
+cookie applies and there is no user actor. Authentication is a bearer
+compared timing-safely against the content of `USAGE_INGEST_SECRET_PATH`
+(a mounted file; the env carries only the PATH). Unconfigured (no secret)
+answers a constant 404 `not_found`; a missing/wrong bearer answers 401
+`unauthenticated` before the body is parsed. The route reads no request or
+response text, logs no body and writes **no audit line** (the named ADR-015
+exemption; the proxy's counts/status-only flush line is the trail).
+
+Request JSON `UsageIngestRequest`: `{ batchId, counts }` — `batchId` a UUID
+(the retry-idempotency key), `counts` at most 256 entries of
+`{ day, model, inputTokens, outputTokens, totalTokens, turns }` (ids and
+non-negative integer sizes only; model 1..200 chars).
+
+Success: 200 `{ accepted }` — the number of counts applied; `0` means the
+batch id was already delivered (an idempotent success, nothing
+double-counted). Old batch ids are pruned after 7 days.
+
+Errors: 404 `not_found` (unconfigured); 401 `unauthenticated`; 400
+`invalid_usage_ingest_body`; 500.
 
 ### `GET /api/admin/kept-volumes` (#143)
 

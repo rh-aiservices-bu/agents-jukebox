@@ -10,6 +10,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(usage): admin usage metering (#388, M28 28.3; migration 044) — one
+  `agent_usage_daily` rollup is fed by two counts-only feeds: a stored
+  `usage` session event upserts it inside the event's own transaction
+  (exactly-once on replay; attribution snapshotted from the agent and kept
+  after deletion), and the MaaS translating proxy sniffs its already-relayed
+  2xx responses (messages JSON/SSE, the responses translator's captured
+  usage) into a bounded day/model aggregate flushed every 15 s and on
+  shutdown to a new internal `POST /internal/usage/maas` (bearer file
+  secret, idempotent on the batch id). New `GET /api/usage` (the caller's
+  rows) and `GET /api/admin/usage` (administrator: user/agent/harness/
+  model/day over at most 366 days) plus an Administration *Usage* panel
+  with a client-side CSV export. Counts only — no prompt, answer, tool or
+  file content; proxy counts are unattributed (D1); budgets/limits are out
+  of scope. The internal ingest is a named ADR-015 audit exemption.
+
 - feat(scale): the console runs with more than one replica (#271, M28 28.2;
   migrations 042 and 043) — the last per-pod facts are shared: session events
   travel `LISTEN`/`NOTIFY` on `jukebox_session_events` (the ids and the pod
