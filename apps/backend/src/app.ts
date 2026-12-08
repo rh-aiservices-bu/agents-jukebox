@@ -638,13 +638,14 @@ export async function registerRoutes(
                 if (registry === undefined) {
                   return undefined;
                 }
-                // #454 — logical binding name first, provider name fallback.
+                // #454 — logical binding name first, then the provider-name
+                // fallback only for a registration with no explicit bindings.
                 const bound = await registry.getSharedProvidersByBindingRefs([bindingRef]);
                 if (bound[0] !== undefined) {
                   return bound[0].providerName;
                 }
                 const rows = await registry.getSharedProvidersByNames([bindingRef]);
-                return rows[0]?.providerName;
+                return rows.find((row) => row.bindingRefs.length === 0)?.providerName;
               },
               attachedProviderNames: async (agentId) => {
                 const registry = agentsBlock.sharedRegistry;

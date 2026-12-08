@@ -10762,6 +10762,62 @@ describe('manual start setup gate (#369)', () => {
     }
   });
 
+  // #454 — the manual start gate uses the same resolver as provisioning: a
+  // registration with explicit bindings is not matched by its instance name,
+  // so the offering's `org-gitlab` requirement stays an unresolved binding.
+  it('manual start treats a binding-enabled registration as unresolved by its instance name (#454)', async () => {
+    const store = createMemoryAgentStore();
+    const offering = {
+      connections: [
+        {
+          id: 'gitlab',
+          kind: 'tool',
+          source: 'organization',
+          required: true,
+          bindingRef: 'org-gitlab',
+          description: 'GitLab token',
+        },
+      ],
+    } as unknown as AgentOfferingRelease;
+    const { agentA } = await seedAgentFixture(store, offering);
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'org-gitlab',
+      displayName: 'GitLab (bound)',
+      harness: null,
+      hosts: [],
+      envVar: 'ORG_GITLAB_TOKEN',
+      createdBy: 'admin',
+      bindingRefs: ['gitlab-token'],
+    });
+    const runtime = createFakeAgentRuntime();
+    const app = await createApp({
+      auth: await testAuthDeps(),
+      agents: {
+        store,
+        volumes: createFakeAgentVolumes(),
+        limits: NO_AGENT_LIMIT,
+        runtime,
+        sharedRegistry: registry,
+      },
+    });
+    try {
+      const res = await withSession(
+        app,
+        OWNER,
+      )({ method: 'POST', url: `/api/agents/${agentA.id}/start` });
+      expect(res.statusCode).toBe(409);
+      const body = res.json() as { error: { code: string }; missing: unknown[] };
+      expect(body.error.code).toBe('setup_incomplete');
+      expect(body.missing).toEqual([
+        { kind: 'shared-provider', name: 'org-gitlab', bindingRef: 'org-gitlab' },
+      ]);
+      expect(runtime.calls.filter((call) => call.op === 'start')).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
   // #369 r2 — a recoverable typed start failure is exactly what a retry
   // fixes, so it never blocks the manual start.
   it('manual start is allowed when the only setup entry is a typed start error', async () => {
