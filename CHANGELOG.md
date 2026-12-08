@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- docs(spike): S23 cold-start latency measured on `aj-dev` (#496, M35) —
+  warm/wake timelines for ocbox and hmbox (start → running 7.1–13.9 s, the
+  reconciler's 20 s channel grace 61–75 % of running → channel, host boot
+  0.26–0.50 s, ACP initialise 7.0 s, first answer 3.3 s), per-candidate
+  adopt/reject/needs-upstream verdicts, a wake → chat-ready budget (p50 8 s,
+  worst 12 s with the adopted changes) and follow-ups #505–#510. Cold-image
+  rows are OWED (no uncached pin; no eviction path).
+
 - feat(orchestra): the seats' model-profile contract and the implementer's
   model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
   standard launch profile, `worker/omp-1…3` the free one; the loop starts
