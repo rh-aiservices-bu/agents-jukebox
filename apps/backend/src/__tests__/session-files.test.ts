@@ -67,6 +67,9 @@ async function createFixture(opts?: {
   waitMs?: number;
   live?: boolean;
   supported?: boolean;
+  /** #488 — the FIRST ws write callback reports an error after the frame
+   *  flushed (the answer still arrives); later sends succeed. */
+  refuseFirst?: boolean;
 }): Promise<Fixture> {
   const limits: FileLimits = {
     maxBytes: 1024 * 1024,
@@ -130,6 +133,7 @@ async function createFixture(opts?: {
     }
   };
   const sent: Array<{ agentId: string; frame: SessionFrame }> = [];
+  let firstRefused = false;
   let files!: FileTransfers;
   const send = async (agentId: string, frame: SessionFrame): Promise<boolean> => {
     sent.push({ agentId, frame });
@@ -148,6 +152,10 @@ async function createFixture(opts?: {
           files.handleFrame(agentId, answer);
         }
       });
+    }
+    if (opts?.refuseFirst === true && !firstRefused) {
+      firstRefused = true;
+      return false;
     }
     return true;
   };
@@ -786,6 +794,40 @@ describe('#379 Files transfer', () => {
       expectError(timedOut.json(), 'file_transfer_timeout');
     } finally {
       await fixture.app.close();
+    }
+  });
+
+  // #488 — a ws write callback can report failure while the frame still
+  // flushed; the host's answer must settle the route (the old code dropped
+  // the waiter and answered 502, and the answer then closed the channel).
+  it('a refused first send still settles the list and the upload begin (#488)', async () => {
+    const listing = await createFixture({ refuseFirst: true });
+    try {
+      listing.setListEntries([{ name: 'a.txt', bytes: 3, modifiedAt: '2026-12-07T00:00:00.000Z' }]);
+      const listed = await as(
+        listing,
+        OWNER,
+      )({
+        method: 'GET',
+        url: listUrl(listing.agentId),
+      });
+      expect(listed.statusCode).toBe(200);
+      expect(listed.json()).toMatchObject({ entries: [{ name: 'a.txt' }] });
+    } finally {
+      await listing.app.close();
+    }
+
+    const upload = await createFixture({ refuseFirst: true });
+    try {
+      const body = Buffer.from('abc');
+      const uploaded = await as(
+        upload,
+        OWNER,
+      )(uploadRequest(upload, body, { path: 'a.txt', count: 1 }));
+      expect(uploaded.statusCode).toBe(201);
+      expect(uploaded.json()).toMatchObject({ path: 'a.txt', bytes: 3 });
+    } finally {
+      await upload.app.close();
     }
   });
 });

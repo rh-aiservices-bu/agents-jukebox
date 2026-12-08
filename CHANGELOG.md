@@ -79,15 +79,20 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
-- fix(session): a stale host file frame no longer closes the session channel
-  (#488) — a `file_list_result`/`file_result`/`file_chunk` the console has no
-  pending request for (a late answer after the route timed out or its send
-  was refused, or a transfer the previous console incarnation no longer
-  owned) closed the whole channel with `4410 unexpected_frame`. The file
-  broker now consumes such a frame and logs `file_frame_stale` (type only);
-  the close line names the offending frame type. One late frame no longer
-  tears down the chat, the terminal session tier and every file route while
-  the agent still reports running.
+- fix(session): file transfers no longer report a flushed frame as failed
+  (#488) — the channel registry and the session host resolved a `ws` write
+  callback with `err === undefined`, but Node reports success as `null`; on a
+  healthy channel every `file_list`/`file_put_begin`/`file_chunk` send
+  therefore resolved false. The routes answered `502 file_transfer_failed`
+  while the host had in fact received the frame, and the host's answer then
+  hit the console's file branch with no pending request and closed the whole
+  channel with `4410 unexpected_frame` — taking the chat, the terminal
+  session tier and every file route down while the agent still reported
+  running. Both predicates now accept `null` as success; a genuinely refused
+  send keeps its pending answer for a one-second grace (the frame may have
+  flushed), a stale host file frame is consumed and logged as
+  `file_frame_stale` (type only) instead of closing the channel, and the
+  close line names the offending frame type.
 
 - fix(ci): the backend database integration suites run serially (#487) —
   they share one CI postgres; the migration advisory lock and the

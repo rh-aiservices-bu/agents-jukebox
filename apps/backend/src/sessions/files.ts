@@ -41,6 +41,13 @@ export {
 /** How long a begin/list/end answer may take before the transfer fails. */
 export const FILE_TRANSFER_WAIT_MS = 30_000;
 
+/** #488 — a `ws` write callback can report an error AFTER the frame left the
+ *  console (the egress proxy resets the connection on flush). The host's
+ *  answer is the truth: a refused send shortens the wait to this grace
+ *  instead of discarding the pending state, so an answer that still arrives
+ *  settles the route, while a truly dead channel fails within a second. */
+export const FILE_SEND_REFUSED_GRACE_MS = 1_000;
+
 export interface FileLimits {
   maxBytes: number;
   maxPerRequest: number;
@@ -138,7 +145,8 @@ type Transfer = UploadTransfer | DownloadTransfer;
 interface ListWait {
   agentId: string;
   settle: (result: StartResult<FileListPage>) => void;
-  timer: NodeJS.Timeout;
+  /** #488 — replaced by the shorter refused-send grace while it stays live. */
+  timer?: NodeJS.Timeout;
 }
 
 /** A protocol/transport failure raised into the upload route. */
@@ -200,6 +208,23 @@ export function createFileTransfers(deps: {
     transfer.pending = undefined;
     clearTimeout(pending.timer);
     pending.resolve(result);
+  }
+
+  /** #488 — the send reported failure but the frame may have been flushed:
+   *  keep the pending step and shorten its wait to the grace. A reply that
+   *  arrives first settles it through the normal path. */
+  function refusePending(agentId: string, transfer: Transfer): void {
+    const pending = transfer.pending;
+    if (pending === undefined) {
+      return;
+    }
+    clearTimeout(pending.timer);
+    const timer = setTimeout(() => {
+      transfer.pending = undefined;
+      failTransfer(agentId, transfer, 'io');
+    }, FILE_SEND_REFUSED_GRACE_MS);
+    timer.unref?.();
+    transfer.pending = { resolve: pending.resolve, timer };
   }
 
   /** Drop the transfer, wake a waiting consumer and tell the host to stop. */
@@ -315,16 +340,16 @@ export function createFileTransfers(deps: {
         if (transfers.get(agentId) !== transfer) {
           return { ok: false, code: 'io' };
         }
+        const step = waitStep(agentId, transfer);
         const sent = await deps.send(agentId, {
           type: 'file_put_end',
           transferId: transfer.transferId,
           sha256,
         });
         if (!sent) {
-          failTransfer(agentId, transfer, 'io');
-          return { ok: false, code: 'io' };
+          refusePending(agentId, transfer);
         }
-        const result = await waitStep(agentId, transfer);
+        const result = await step;
         if (transfers.get(agentId) === transfer) {
           transfers.delete(agentId);
         }
@@ -368,12 +393,15 @@ export function createFileTransfers(deps: {
       timer: undefined,
     };
     transfers.set(agentId, transfer);
+    // #488 — register the pending step BEFORE the frame leaves the console: a
+    // reply can arrive before the send promise resolves, and a refused send
+    // must not discard the one answer the host still owes.
+    const step = waitStep(agentId, transfer);
     const sent = await deps.send(agentId, spec.frame(transfer.transferId));
     if (!sent) {
-      transfers.delete(agentId);
-      return { ok: false, code: 'io' };
+      refusePending(agentId, transfer);
     }
-    const result = await waitStep(agentId, transfer);
+    const result = await step;
     if (!result.ok) {
       if (transfers.get(agentId) === transfer) {
         transfers.delete(agentId);
@@ -422,6 +450,7 @@ export function createFileTransfers(deps: {
         pending: undefined,
       };
       transfers.set(agentId, transfer);
+      const step = waitStep(agentId, transfer);
       const sent = await deps.send(agentId, {
         type: 'file_put_begin',
         transferId: transfer.transferId,
@@ -431,10 +460,9 @@ export function createFileTransfers(deps: {
         limits: { maxBytes: deps.limits.maxBytes },
       });
       if (!sent) {
-        transfers.delete(agentId);
-        return { ok: false, code: 'io' };
+        refusePending(agentId, transfer);
       }
-      const result = await waitStep(agentId, transfer);
+      const result = await step;
       if (!result.ok) {
         if (transfers.get(agentId) === transfer) {
           transfers.delete(agentId);
@@ -479,6 +507,7 @@ export function createFileTransfers(deps: {
         pending: undefined,
       };
       transfers.set(agentId, transfer);
+      const step = waitStep(agentId, transfer);
       const sent = await deps.send(agentId, {
         type: 'file_import_begin',
         transferId: transfer.transferId,
@@ -487,10 +516,9 @@ export function createFileTransfers(deps: {
         limits: { maxBytes: deps.limits.maxBytes },
       });
       if (!sent) {
-        transfers.delete(agentId);
-        return { ok: false, code: 'io' };
+        refusePending(agentId, transfer);
       }
-      const result = await waitStep(agentId, transfer);
+      const result = await step;
       if (!result.ok) {
         if (transfers.get(agentId) === transfer) {
           transfers.delete(agentId);
@@ -506,30 +534,35 @@ export function createFileTransfers(deps: {
       const requestId = randomUUID();
       // Executor form (backend ES2022 lib; the `agent-lock.ts` precedent).
       return await new Promise<StartResult<FileListPage>>((resolve) => {
-        const timer = setTimeout(() => {
+        const wait: ListWait = {
+          agentId,
+          settle: () => {},
+        };
+        wait.settle = (result) => {
+          clearTimeout(wait.timer);
+          resolve(result);
+        };
+        wait.timer = setTimeout(() => {
           lists.delete(requestId);
           resolve({ ok: false, code: 'timeout' });
         }, waitMs);
-        timer.unref?.();
-        lists.set(requestId, {
-          agentId,
-          timer,
-          settle: (result) => {
-            clearTimeout(timer);
-            resolve(result);
-          },
-        });
+        wait.timer.unref?.();
+        // #488 — the waiter is registered BEFORE the frame leaves the console:
+        // the host can answer before the send promise resolves, and a refused
+        // send (the proxy resets on flush) must not discard that answer.
+        lists.set(requestId, wait);
         void deps.send(agentId, { type: 'file_list', requestId, dir }).then((sent) => {
           if (!sent) {
-            // #488 — the frame never left the console (no live channel accepted
-            // it). Diagnose the refused send; the waiter is dropped below.
             deps.log?.(
               { agentId, code: 'file_list_send_refused', frameType: 'file_list' },
               'file list send refused',
             );
-            lists.delete(requestId);
-            clearTimeout(timer);
-            resolve({ ok: false, code: 'io' });
+            clearTimeout(wait.timer);
+            wait.timer = setTimeout(() => {
+              lists.delete(requestId);
+              resolve({ ok: false, code: 'io' });
+            }, FILE_SEND_REFUSED_GRACE_MS);
+            wait.timer.unref?.();
           }
         });
       });

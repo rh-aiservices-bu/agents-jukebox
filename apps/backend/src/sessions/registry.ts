@@ -174,7 +174,11 @@ export function createChannelRegistry(): ChannelRegistry {
       // predates it; the `agent-lock.ts` precedent).
       return new Promise<boolean>((resolve) => {
         try {
-          entry.socket.send(payload, (err?: Error) => resolve(err === undefined));
+          // #488 — Node's `socket.write` callback reports success as `null`,
+          // not `undefined`; ws forwards it verbatim. `err === undefined` made
+          // every successful file send resolve false (the route answered 502
+          // while the frame had in fact been delivered).
+          entry.socket.send(payload, (err?: Error | null) => resolve(err == null));
         } catch {
           resolve(false);
         }
