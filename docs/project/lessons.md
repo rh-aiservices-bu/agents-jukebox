@@ -2571,3 +2571,55 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   manifest fetch answered 404 and every `harness-images` build failed at the
   base job. Re-pin to the tag's current index and verify its amd64 member
   (`fa5985a9…` / `c6855b54…` on that date) before a rebuild.
+- **Sandbox DNS maps every name; the proxy denies by host + binary, not by
+  name.** On 0.1.11 a sandbox resolves the console Route to `198.18.0.2`
+  and `example.com` to `198.18.0.5` (`getent hosts`), yet `curl` to either is
+  `Could not connect` — the host is reachable only through a rule admitting
+  the calling binary. A browser row inside a sandbox therefore cannot load
+  the console (its platform rule names the session-host binary only), and
+  widening that rule for a browser would expose `/agent-channel/**` with the
+  channel bearer substituted (substitution is endpoint-scoped, S18). Browser
+  rows run on the workstation browser; #423 records the decision
+  (2026-12-08).
+- **A `git push https://…` connects as `git-remote-http`, not `git`.** git
+  runs its transport helper as a separate process
+  (`GIT_TRACE`: `run_command: git-remote-https …`), and the supervisor
+  matches the **resolved real path** — live OCSF on `aj-dev` (0.9.0,
+  2026-12-08): `DENIED /usr/libexec/git-core/git-remote-http(...) ->
+  github.com:443 [reason:transparent_tcp_policy_denied]` while `curl` to the
+  same host was allowed. A composed rule that lists only the harness's
+  binaries therefore denies a save-point push even though `curl` works.
+  #514 composes one rule for the memory remote's own host/port with
+  `MEMORY_PUSH_BINARIES` (source `memory-remote`), at create/recreate and on
+  `PUT /memory-remote` (live apply); the admin ceiling still applies.
+
+## Telegram Bot API (S24, 2026-12-08)
+
+- **The Bot API host is reachable from the dev container and answers
+  `401 Unauthorized` for a bad token.** `curl
+  https://api.telegram.org/bot123456:invalid/getMe` answered HTTP 401
+  with `{"ok":false,"error_code":401,"description":"Unauthorized"}`
+  (2026-12-08): DNS, TLS and the error shape a channel probe depends on.
+- **Long polling and webhooks are mutually exclusive; updates live at
+  most 24 h.** The API reference (fetched 2026-12-08) states: "There are
+  two mutually exclusive ways of receiving updates for your bot - the
+  getUpdates method on one hand and webhooks on the other"; `getUpdates`
+  "will not work if an outgoing webhook is set up"; the offset must be
+  recalculated after each response; and undelivered updates "will not be
+  kept longer than 24 hours".
+- **Inline `callback_data` is 1-64 bytes and a callback query carries
+  the pressing user.** The `InlineKeyboardButton` field is "1-64 bytes";
+  `CallbackQuery.from` is typed `User` / "Sender". A 32-byte base64url
+  opaque nonce is 43 characters, so it fits without extra fields.
+- **A bot cannot start a conversation.** "Bots can't start conversations
+  with users. A user must either add them to a group or send them a
+  message first" (`core.telegram.org/bots`, fetched 2026-12-08) — a link
+  flow must have the user message the bot first.
+- **Deep-link `start` payloads allow `A-Z, a-z, 0-9, _ and -`, up to 64
+  characters** (`core.telegram.org/bots/features`, fetched 2026-12-08);
+  the same page shows `https://t.me/<bot>?start=<param>` arriving as
+  `/start <param>`.
+- **Bulk sends are throttled at about 30 users/second.** The Bot FAQ
+  (fetched 2026-12-08): "The API will not allow bulk notifications to
+  more than ~30 users per second – if you go over that, you'll start
+  getting 429 errors."

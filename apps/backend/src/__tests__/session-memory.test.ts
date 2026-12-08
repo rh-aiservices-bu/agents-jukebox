@@ -48,6 +48,8 @@ interface Fixture {
   memoryBroker: MemoryBroker;
   remote: Map<string, MemoryRemote>;
   credentials: Map<string, string>;
+  /** #514 — every agent id the PUT asked to live-apply (order kept). */
+  applied: string[];
   logs: { text(): string; lines(): Array<Record<string, unknown>> };
   live: Set<string>;
 }
@@ -56,6 +58,8 @@ async function createFixture(opts?: {
   live?: boolean;
   supported?: boolean;
   bootStatus?: boolean;
+  /** #514 — make the memory-remote live apply throw (the PUT must not fail). */
+  applyThrows?: boolean;
 }): Promise<Fixture> {
   const store = createMemoryAgentStore();
   const { agentA } = await seedAgentFixture(store);
@@ -74,6 +78,7 @@ async function createFixture(opts?: {
   const sent: Array<{ agentId: string; frame: SessionFrame }> = [];
   const remote = new Map<string, MemoryRemote>();
   const credentials = new Map<string, string>();
+  const applied: string[] = [];
   const received = new Map<string, number>();
   const limits: FileLimits = { maxBytes: 1024 * 1024, maxPerRequest: 20, ratePerMinute: 60 };
 
@@ -265,6 +270,14 @@ async function createFixture(opts?: {
         },
       },
       credentialValue: (agentId, name) => credentials.get(`${agentId}\u0000${name}`),
+      // #514 — the remote PUT asks for the live policy apply (the route must
+      // never fail the durable write when the apply throws).
+      applyMemoryRemotePolicy: async (agentId) => {
+        if (opts?.applyThrows === true) {
+          throw new Error('gateway unavailable');
+        }
+        applied.push(agentId);
+      },
       streamLimits: { maxPerAgent: 3, maxPerUser: 8 },
       drainGuard: async (_agentId, run) => {
         await run();
@@ -282,6 +295,7 @@ async function createFixture(opts?: {
     memoryBroker,
     remote,
     credentials,
+    applied,
     logs: {
       text: () => chunks.join(''),
       lines: () =>
@@ -536,6 +550,61 @@ describe('#381 memory remote', () => {
       expect(fixture.remote.has(fixture.agentId)).toBe(false);
     } finally {
       await fixture.app.close();
+    }
+  });
+
+  // #514 — the remote PUT recomposes and live-applies the push endpoint so a
+  // RUNNING agent gets the git-helper rule without a recreate; a failed apply
+  // never fails the durable write.
+  it('PUT asks for the live push-policy apply (set and clear); an apply failure still answers 200', async () => {
+    const fixture = await createFixture();
+    try {
+      const set = await as(
+        fixture,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: remoteUrl(fixture.agentId),
+        headers: { 'content-type': 'application/json' },
+        payload: { url: 'https://github.com/owner/memory.git' },
+      });
+      expect(set.statusCode).toBe(200);
+      const clear = await as(
+        fixture,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: remoteUrl(fixture.agentId),
+        headers: { 'content-type': 'application/json' },
+        payload: { url: null },
+      });
+      expect(clear.statusCode).toBe(200);
+      expect(fixture.applied).toEqual([fixture.agentId, fixture.agentId]);
+    } finally {
+      await fixture.app.close();
+    }
+
+    const failing = await createFixture({ applyThrows: true });
+    try {
+      const set = await as(
+        failing,
+        OWNER,
+      )({
+        method: 'PUT',
+        url: remoteUrl(failing.agentId),
+        headers: { 'content-type': 'application/json' },
+        payload: { url: 'https://github.com/owner/memory.git' },
+      });
+      expect(set.statusCode).toBe(200);
+      expect(set.json()).toMatchObject({ url: 'https://github.com/owner/memory.git' });
+      const warn = failing.logs
+        .lines()
+        .find((line) => String(line.msg ?? '').includes('live policy apply failed'));
+      expect(warn).toBeDefined();
+      // The cause never rides the log line (only the agent id + fixed text).
+      expect(failing.logs.text()).not.toContain('gateway unavailable');
+    } finally {
+      await failing.app.close();
     }
   });
 

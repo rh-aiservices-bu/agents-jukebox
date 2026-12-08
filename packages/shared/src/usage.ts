@@ -4,7 +4,7 @@
 // only (invariant 9): no prompt, answer, tool or file content ever appears
 // in these shapes; the proxy and the console share them so the two feeds
 // cannot drift. The SQL lives in `apps/backend/src/db/stores/usage-store.ts`
-// (migration `044-agent-usage.sql`); the routes are documented in
+// (migration `045-agent-usage.sql`); the routes are documented in
 // `docs/architecture/api.md` (#388).
 
 export const USAGE_SOURCES = ['session', 'maas-proxy'] as const;

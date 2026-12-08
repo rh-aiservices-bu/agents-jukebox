@@ -4,11 +4,32 @@ One-page answer to "where are we now?". Rewritten constantly; disposable.
 History lives in git and `CHANGELOG.md`; durable facts in
 [`lessons.md`](lessons.md).
 
-Updated: 2026-12-08 (**0.9.0 is released — the stable step: M27 Everyone,
-M29 Coding orchestra, and the #488 session-channel repair with rebuilt
-images**). M35 — the offerings residuals and the cold-start spike —
-delivered after the release (below). `main` carries tag **`v0.9.0`** (the release merge of `dev` `3858ff56f`);
-`dev` = `3858ff56f`.
+Updated: 2026-12-08 late (**0.9.0 is released; M34 is closed and M37 wave 1
+is landing**). `main` carries tag **`v0.9.0`** (the release merge of `dev`
+`3858ff56f`); `dev` = `22e358077` (M37 wave 1: #507 merged; #508 in PR).
+`aj-dev` runs the dev console image `dev-11d2def1d@sha256:75c072e6…`.
+
+## Now — M34 closed, M37 wave 1
+
+- **M34 — closed** (milestone 38, 7/7). #514 fixed the save-point push
+  egress: git's HTTPS helper (`git-remote-http`, matched by its resolved real
+  path) was missing from the composed rule, so the push was denied; one rule
+  for the remote's own host/port now carries `MEMORY_PUSH_BINARIES` (source
+  `memory-remote`, admin-ceiling gated, live-applied on `PUT /memory-remote`).
+  Live proof: OCSF `ALLOWED /usr/libexec/git-core/git-remote-http ->
+  github.com:443` and GitHub answers authentication (bogus token). **M27 gate
+  row 6 stays PARTIAL:** the write sub-check is OWED on a real PAT; do not
+  read it as a full PASS. #423 decided not-planned: sandbox DNS maps every
+  name but the proxy denies by host+binary, and the console Route's platform
+  rule stays session-host-only (widening it would expose the channel bearer
+  under endpoint-scoped substitution); browser rows run on the workstation.
+- **M37 — cold start and idle sweep**, wave 1: #510 (idle sweep stopped the
+  six past-due agents live after the microsecond/JS-millisecond guard fix),
+  #507 (1 s reconciler tick and transitional interval) merged; #505 (host
+  started by the sandbox's own canonical process + `host_start` marker,
+  migration 044) in review; #508 (a connecting chat state) in PR. #506 (ACP
+  warm-up) and #509 (pre-pull DaemonSet, owner-run) remain, then the S23
+  gate.
 
 ## 0.9.0 — the stable step
 

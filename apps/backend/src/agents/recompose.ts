@@ -25,6 +25,7 @@ import {
   type Harness,
   type HarnessCatalogEntry,
   isChatCatalogDeclared,
+  memoryRemotePushEndpoint,
   type NetworkPolicyRule,
 } from '@agents-jukebox/shared';
 import type { FastifyBaseLogger } from 'fastify';
@@ -50,6 +51,11 @@ export interface RecomposeDeps {
   // absent = pre-#354 composition (byte-identical).
   getHarness?: (harness: Harness) => Promise<HarnessCatalogEntry | undefined>;
   sessionChannel?: { publicOrigin: string };
+  // #514 — the stored save-point remote: the live apply must keep the push
+  // endpoint's rule when the owner sets a remote on a running agent (and
+  // when any other recompose runs afterwards, since the apply replaces the
+  // whole policy). Optional = pre-#514 composition.
+  memoryRemote?: { get(agentId: string): Promise<{ url: string | null } | undefined> };
   // The route's resolved bound (routes.ts `lockWaitMs`): the same value the
   // route-layer spans use, so `andApply` waits exactly as long.
   lockWaitMs: number;
@@ -120,6 +126,12 @@ export function createRecompose(deps: RecomposeDeps): Recompose {
     // read propagates like the ceiling read (the caller's sanitized 502).
     const harnessRow =
       deps.getHarness === undefined ? undefined : await deps.getHarness(agent.harness);
+    const remote =
+      deps.memoryRemote === undefined ? undefined : await deps.memoryRemote.get(agent.id);
+    const pushEndpoint =
+      remote?.url === null || remote?.url === undefined
+        ? undefined
+        : memoryRemotePushEndpoint(remote.url);
     return composeEffectiveNetworkPolicy({
       harness: agent.harness,
       agentHosts: opts?.allowedHosts ?? (await deps.store.getConfig(agent.id)).allowedHosts,
@@ -135,6 +147,9 @@ export function createRecompose(deps: RecomposeDeps): Recompose {
           : (await deps.sharedRegistry.listAttachedSharedProviders(agent.id)).flatMap(
               (provider) => provider.hosts,
             ),
+      // #514 — the push endpoint rides every live apply (the apply replaces
+      // the whole policy, so dropping it would break the next push).
+      ...(pushEndpoint === undefined ? {} : { pushHosts: [pushEndpoint] }),
       globalAllow: ceiling.globalAllow,
       globalBlock: ceiling.globalBlock,
       // #354 — platform rule + console-host drop, matching the create

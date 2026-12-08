@@ -6,7 +6,13 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
-import { bindAgentRuntimeStore, createAgent, enqueueOutbox, upsertUser } from '../db/index.js';
+import {
+  bindAgentRuntimeStore,
+  bindIdleStore,
+  createAgent,
+  enqueueOutbox,
+  upsertUser,
+} from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { claimDueAgents, finishClaim } from '../reconciler/lease.js';
 import {
@@ -257,6 +263,49 @@ describeWithDatabase('agent runtime store — guarded idle stop (#374)', () => {
       expect(row?.idle_stop_at).toBeNull();
       expect(row?.attempts).toBe(0);
       expect(new Date(row?.next_attempt_at as string).getTime()).toBeLessThanOrEqual(Date.now());
+    } finally {
+      await s.drop();
+    }
+  });
+
+  // #510 — the live 0.9.0 defect: agent_status/agent_runtime timestamps carry
+  // microseconds, the sweep's evidence is a JS Date (milliseconds), and the
+  // guard compared the raw column against that truncated value. A row whose
+  // value IS the stamp therefore read as "moved" on every sweep and the stop
+  // silently rolled back (six agents stayed running hours past `idle_stop_at`).
+  it('commits when the evidence timestamps carry sub-millisecond precision (#510)', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      await runningQuiet(pool, agentId);
+      // One microsecond stamp shared by last_activity_at and running_since,
+      // so the sweep's idleSince is exactly its millisecond truncation.
+      await pool.query(
+        `UPDATE agent_status
+            SET last_activity_at = date_trunc('second', now()) - interval '60 seconds'
+                                 + interval '288078 microseconds'
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      await pool.query(
+        `UPDATE agent_runtime
+            SET running_since = (SELECT last_activity_at FROM agent_status WHERE agent_id = $1)
+          WHERE agent_id = $1`,
+        [agentId],
+      );
+      const candidate = (await bindIdleStore(pool).listIdleCandidates(8)).find(
+        (entry) => entry.agentId === agentId,
+      );
+      expect(candidate?.lastActivityAt?.getMilliseconds()).toBe(288);
+      const idleSince = candidate?.lastActivityAt;
+      expect(idleSince).toBeDefined();
+      const store = bindAgentRuntimeStore(pool);
+      const result = await store.setDesiredState(agentId, 'stopped', SYSTEM, {
+        ...GUARD,
+        idleSince: idleSince as Date,
+      });
+      expect(result?.committed).toBe(true);
+      expect(result?.stopReason).toBe('idle');
+      expect(await desiredState(pool, agentId)).toBe('stopped');
     } finally {
       await s.drop();
     }
@@ -993,6 +1042,59 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
       const wake = await store.ensureRunning(agentId, ACTOR, { attemptBound: 8 });
       expect(wake?.wrote).toBe(false);
       expect(wake?.stopClaimed).toBe(true);
+    } finally {
+      await s.drop();
+    }
+  });
+});
+
+describeWithDatabase('agent runtime store — composition facts (#505)', () => {
+  it('setComposition writes host_start with chat_composed; the pre-create marker resets it', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.setDesiredState(agentId, 'running', ACTOR);
+      await store.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'image',
+        channelState: null,
+      });
+      let row = await runtimeRow(pool, agentId);
+      expect(row?.chat_composed).toBe(true);
+      expect(row?.host_start).toBe('image');
+      expect(row?.channel_state).toBeNull();
+
+      // The fail-closed pre-create marker returns the row to the pre-#505
+      // exec path in the same statement as the composition drop.
+      await store.markCompositionUnknown(agentId);
+      row = await runtimeRow(pool, agentId);
+      expect(row?.chat_composed).toBe(false);
+      expect(row?.host_start).toBe('exec');
+      expect(row?.channel_state).toBeNull();
+
+      // An explicit exec composition (a terminal-only create) is recorded
+      // as such, never left to the default.
+      await store.setComposition(agentId, {
+        chatComposed: false,
+        hostStart: 'exec',
+        channelState: 'none',
+      });
+      row = await runtimeRow(pool, agentId);
+      expect(row?.host_start).toBe('exec');
+      expect(row?.channel_state).toBe('none');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('the upgrade seed leaves the fail-closed exec default', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.seed([
+        { agentId, observedState: 'running', desiredState: 'running', chatComposed: true },
+      ]);
+      expect((await runtimeRow(pool, agentId))?.host_start).toBe('exec');
     } finally {
       await s.drop();
     }

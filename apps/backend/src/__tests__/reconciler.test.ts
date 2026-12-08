@@ -22,7 +22,7 @@ import {
 import type { AgentStore } from '../agents/store.js';
 import { loadAgentVolumeConfig } from '../agents/volumes.js';
 import { loadDatabaseConfig, type TransactionalDb } from '../db/connection.js';
-import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
+import type { AgentRuntimeStore, SessionHostStart } from '../db/stores/agent-runtime-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import {
   type ClaimedRuntime,
@@ -47,9 +47,11 @@ import {
   RECONCILE_CHANNEL_GRACE_MS,
   RECONCILE_CHANNEL_RECHECK_MS,
   RECONCILE_EXHAUSTED_RETRY_MS,
+  RECONCILE_IMAGE_HOST_SETTLE_MS,
   RECONCILE_OBSERVE_INTERVAL_MS,
   RECONCILE_OBSERVE_RETRY_MS,
   RECONCILE_PENDING_INTERVAL_MS,
+  RECONCILE_POLL_MS,
   RECONCILE_STEP_BACKOFF_MS,
   type ReconcileLogger,
   type ReconcileLoop,
@@ -120,6 +122,8 @@ interface Row {
   lastError: string | null;
   /** #373 — the durable composition; only the create/recreate write sets it. */
   chatComposed: boolean;
+  /** #505 — the durable canonical-main-process fact beside it. */
+  hostStart: SessionHostStart;
   channelState: string | null;
   /** The migration-028 intent marker: only intent writes bump it. */
   intentVersion: number;
@@ -175,16 +179,23 @@ interface Harness {
   };
   due(agentId: string): void;
   setDesiredState(agentId: string, desired: 'running' | 'stopped'): void;
-  /** The create/recreate composition write: both the durable marker and the
+  /** The create/recreate composition write: both the durable markers and the
    *  phase it starts from. */
-  setComposition(agentId: string, chatComposed: boolean, channelState: string | null): void;
+  setComposition(
+    agentId: string,
+    chatComposed: boolean,
+    channelState: string | null,
+    hostStart?: SessionHostStart,
+  ): void;
   setChannel(agentId: string, connected: boolean): void;
   bumpGeneration(agentId: string): void;
   addAgent(agent: Agent): void;
   newLoop(opts?: {
     channelGraceMs?: number;
     channelRecheckMs?: number;
+    imageHostSettleMs?: number;
     idleIntervalMs?: number;
+    pendingIntervalMs?: number;
   }): ReconcileLoop;
   setPhase(agentId: string, phase: SandboxSummary['phase'] | 'absent'): void;
   projectionOf(agentId: string): AgentStatus;
@@ -305,6 +316,8 @@ function makeHarness(opts?: {
           attempts: 0,
           lastError: null,
           chatComposed: seedRow.chatComposed,
+          // The seed writes neither composition column (#505: the default).
+          hostStart: 'exec',
           channelState: null,
           intentVersion: 0,
           nextAt: Date.now() - 1,
@@ -440,6 +453,7 @@ function makeHarness(opts?: {
           attempts: row.attempts,
           lastError: row.lastError,
           chatComposed: row.chatComposed,
+          hostStart: row.hostStart,
           channelState: row.channelState,
           intentVersion: row.intentVersion,
           stopIntentPending: false,
@@ -525,7 +539,9 @@ function makeHarness(opts?: {
   const buildLoop = (loopOpts?: {
     channelGraceMs?: number;
     channelRecheckMs?: number;
+    imageHostSettleMs?: number;
     idleIntervalMs?: number;
+    pendingIntervalMs?: number;
   }): ReconcileLoop =>
     createReconcileLoop({
       db,
@@ -564,6 +580,12 @@ function makeHarness(opts?: {
         : {}),
       ...(loopOpts?.channelRecheckMs !== undefined
         ? { channelRecheckMs: loopOpts.channelRecheckMs }
+        : {}),
+      ...(loopOpts?.imageHostSettleMs !== undefined
+        ? { imageHostSettleMs: loopOpts.imageHostSettleMs }
+        : {}),
+      ...(loopOpts?.pendingIntervalMs !== undefined
+        ? { pendingIntervalMs: loopOpts.pendingIntervalMs }
         : {}),
     });
   const loop = buildLoop();
@@ -629,10 +651,11 @@ function makeHarness(opts?: {
         row.nextAt = Date.now() - 1;
       }
     },
-    setComposition(agentId, chatComposed, channelState) {
+    setComposition(agentId, chatComposed, channelState, hostStart = 'exec') {
       const row = rows.get(agentId);
       if (row !== undefined) {
         row.chatComposed = chatComposed;
+        row.hostStart = hostStart;
         row.channelState = channelState;
       }
     },
@@ -681,6 +704,7 @@ function addRow(
     attempts: 0,
     lastError: null,
     chatComposed: false,
+    hostStart: 'exec',
     channelState: null,
     intentVersion: 0,
     nextAt: Date.now() - 1,
@@ -778,7 +802,12 @@ describe('selectSessionHostAction (the supervision table)', () => {
         'weird',
       ]) {
         expect(
-          selectSessionHostAction({ channelConnected: true, chatComposed, channelState }),
+          selectSessionHostAction({
+            channelConnected: true,
+            chatComposed,
+            hostStart: 'exec',
+            channelState,
+          }),
         ).toBe('converged');
       }
     }
@@ -798,7 +827,12 @@ describe('selectSessionHostAction (the supervision table)', () => {
       'weird',
     ]) {
       expect(
-        selectSessionHostAction({ channelConnected: false, chatComposed: false, channelState }),
+        selectSessionHostAction({
+          channelConnected: false,
+          chatComposed: false,
+          hostStart: 'exec',
+          channelState,
+        }),
       ).toBe('unsupervised');
     }
   });
@@ -808,7 +842,12 @@ describe('selectSessionHostAction (the supervision table)', () => {
     // an unknown value mean the absence just began: one grace, no exec yet.
     for (const channelState of [null, 'connected', 'weird']) {
       expect(
-        selectSessionHostAction({ channelConnected: false, chatComposed: true, channelState }),
+        selectSessionHostAction({
+          channelConnected: false,
+          chatComposed: true,
+          hostStart: 'exec',
+          channelState,
+        }),
       ).toBe('grace');
     }
     // `connecting` is only readable once due, i.e. after the grace; a
@@ -817,6 +856,7 @@ describe('selectSessionHostAction (the supervision table)', () => {
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'connecting',
       }),
     ).toBe('ensure');
@@ -824,6 +864,7 @@ describe('selectSessionHostAction (the supervision table)', () => {
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'disconnected',
       }),
     ).toBe('ensure');
@@ -831,9 +872,40 @@ describe('selectSessionHostAction (the supervision table)', () => {
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'unavailable',
       }),
     ).toBe('exhausted');
+  });
+
+  it('#505: an image-started fresh absence settles; everything else is unchanged', () => {
+    const image = (channelState: string | null) =>
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        hostStart: 'image',
+        channelState,
+      });
+    // Only an exact NULL phase takes the short settle (a fresh composition or
+    // an intent reset)...
+    expect(image(null)).toBe('settle');
+    // ...a DROPPED channel keeps the 20 s grace (the #505 constraint)...
+    expect(image('connected')).toBe('grace');
+    // ...an unknown phase word stays conservative...
+    expect(image('weird')).toBe('grace');
+    // ...and the rest of the table is hostStart-independent.
+    expect(image('connecting')).toBe('ensure');
+    expect(image('disconnected')).toBe('ensure');
+    expect(image('unavailable')).toBe('exhausted');
+    // An exec composition keeps the pre-#505 grace on a fresh absence.
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      }),
+    ).toBe('grace');
   });
 });
 
@@ -844,12 +916,17 @@ describe('session host supervision (#373)', () => {
    *  the resettable supervision phase (NULL = an absence just began,
    *  `connecting` = grace elapsed / ensure due, `connected` = a prior live
    *  channel that dropped). */
-  const runningHarness = (phase: string | null = 'connecting', chatComposed = true) => {
+  const runningHarness = (
+    phase: string | null = 'connecting',
+    chatComposed = true,
+    hostStart: SessionHostStart = 'exec',
+  ) => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, {
       desired: 'running',
       observed: 'running',
       chatComposed,
+      hostStart,
       channelState: phase,
     });
     harness.setPhase(A, 'ready');
@@ -1268,6 +1345,71 @@ describe('session host supervision (#373)', () => {
     // The step does not clobber the phase; the create inside the real step
     // writes the new composition.
     expect(recreating.rows.get(A)?.channelState).toBe('connected');
+  });
+
+  // #505 — the image start: a fresh composition on an image-started sandbox
+  // spends the short settle (no exec), and one fallback ensure runs at its
+  // due time only. A dropped channel and an exec composition keep the 20 s
+  // grace (the constraint).
+  it('#505: an image-started fresh composition settles 5 s, then one fallback ensure', async () => {
+    const harness = runningHarness(null, true, 'image');
+    // The seam carries the compiled 5 s (the production default).
+    const loop = harness.newLoop({ imageHostSettleMs: RECONCILE_IMAGE_HOST_SETTLE_MS });
+    await loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.lastError).toBeNull();
+    dueIn(harness.rows.get(A), RECONCILE_IMAGE_HOST_SETTLE_MS);
+
+    // Not due before the settle elapses: an observe-only tick.
+    await loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+
+    // Settle elapsed with no hello: exactly one ensure — the fallback — and
+    // the ordinary recheck phase.
+    harness.due(A);
+    await loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_RECHECK_MS);
+  });
+
+  it('#505: a connect inside the image settle prevents the ensure entirely', async () => {
+    const harness = runningHarness(null, true, 'image');
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_IMAGE_HOST_SETTLE_MS);
+
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+  });
+
+  it('#505: a DROPPED channel keeps the 20 s grace on an image-started sandbox', async () => {
+    const harness = runningHarness('connected', true, 'image');
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+  });
+
+  it('#505: an exec composition keeps the 20 s grace on a fresh absence', async () => {
+    const harness = runningHarness(null, true, 'exec');
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
   });
 
   it('the projection: attempts 8 is error; the same code alone is not', () => {
@@ -2140,6 +2282,84 @@ describe('reconciler loop (unit)', () => {
     expect(
       harness.logs.some((line) => line.includes('reconciler: started (holder test-holder')),
     ).toBe(true);
+  });
+});
+
+// #507 — the transition cadence: a 1 s tick with a 1 s transitional
+// re-observe (a 2 s pending interval under a 3 s tick was tick-bounded), and
+// the wake-on-intent path it already had: a burst of signals coalesces into
+// ONE follow-up tick and the claim gate keeps one observation per due row.
+describe('transition cadence (#507)', () => {
+  const A = 'a0000000-0000-4000-8000-000000000001';
+
+  /** A transitional observation: `ready` is not what the row wants yet, so
+   *  the claim re-arms it at the pending interval without a step. */
+  const pendingHarness = (opts?: { pendingIntervalMs?: number }) => {
+    const harness = makeHarness({ agentIds: [A] });
+    addRow(harness, A, { desired: 'running', observed: 'off' });
+    harness.setPhase(A, 'stopping');
+    return { harness, loop: harness.newLoop(opts) };
+  };
+
+  it('the compiled cadence is 1 s and the pending interval is a seam', async () => {
+    expect(RECONCILE_POLL_MS).toBe(1_000);
+    expect(RECONCILE_PENDING_INTERVAL_MS).toBe(1_000);
+
+    const compiled = pendingHarness();
+    const before = Date.now();
+    await compiled.loop.tickOnce();
+    expect(compiled.harness.observeCalls).toEqual([A]);
+    expect(compiled.harness.stepCalls).toEqual([]);
+    // The default re-arms 1 s out (the recorded due time, not the constant).
+    const compiledDue = (compiled.harness.rows.get(A)?.nextAt ?? 0) - before;
+    expect(compiledDue).toBeGreaterThanOrEqual(1_000);
+    expect(compiledDue).toBeLessThanOrEqual(1_250);
+
+    const overridden = pendingHarness({ pendingIntervalMs: 250 });
+    const overriddenBefore = Date.now();
+    await overridden.loop.tickOnce();
+    const overriddenDue = (overridden.harness.rows.get(A)?.nextAt ?? 0) - overriddenBefore;
+    expect(overriddenDue).toBeGreaterThanOrEqual(250);
+    expect(overriddenDue).toBeLessThanOrEqual(500);
+  });
+
+  it('a burst of wakes coalesces into one follow-up tick and observes each due row once', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = makeHarness({ agentIds: [A] });
+      addRow(harness, A, { desired: 'running', observed: 'off' });
+      harness.setPhase(A, 'absent');
+      harness.control.stepGate = deferred();
+      harness.loop.start();
+      // The first tick runs to the gated start step: one claim, one observe.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.stats.claims).toBe(1);
+      expect(harness.observeCalls).toEqual([A]);
+      expect(harness.stepCalls).toHaveLength(1);
+
+      // Five route intents land while the tick is busy: `wake` is one flag,
+      // so no tick and no claim is started per signal.
+      for (let i = 0; i < 5; i += 1) {
+        harness.loop.signal();
+      }
+      expect(harness.stats.claims).toBe(1);
+
+      // The step settles: exactly ONE coalesced follow-up claim runs, and the
+      // row is parked 1 s out, so it is NOT observed a second time.
+      harness.control.stepGate.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(harness.stats.claims).toBe(2);
+      expect(harness.observeCalls).toEqual([A]);
+      expect(harness.stepCalls).toHaveLength(1);
+
+      // Once the pending interval elapses, exactly one more claim observes it.
+      await vi.advanceTimersByTimeAsync(RECONCILE_PENDING_INTERVAL_MS);
+      expect(harness.stats.claims).toBe(3);
+      expect(harness.observeCalls).toEqual([A, A]);
+      harness.loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

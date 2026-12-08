@@ -26,6 +26,7 @@ export {
   type LifecycleActor,
   type LifecycleDesiredState,
   type LifecycleState,
+  type SessionHostStart,
 } from './agent-runtime-store.js';
 export {
   type AgentStatusRow,

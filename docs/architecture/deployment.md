@@ -920,8 +920,9 @@ The declarative lifecycle has **no chart value**: the loop's cadence and
 bounds are compiled constants (`reconciler/loop.ts`, `lease.ts`) with test
 seams, and the projection and lease live in `agent_runtime` (the intent is
 `agents.desired_state`; migration `026`, with `028`'s
-`chat_composed`/`intent_version`, `029`'s idle fields and `031`'s
-`running_since`). One loop runs per console replica,
+`chat_composed`/`intent_version`, `029`'s idle fields, `031`'s
+`running_since` and `044`'s `host_start`). One loop runs per console
+replica,
 and every replica is safe on the lifecycle path: a due row is claimed with
 `FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
 holder-checked. Configuration writes, revocation and session delivery are
@@ -931,8 +932,8 @@ per pod (the effective total doubles with two replicas). The chart's
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| poll | `3 s` | cadence, not a latency bound: the next tick starts 3 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately |
-| re-observe | `5 s` / `2 s` | converged / transitional rows |
+| poll | `1 s` | cadence, not a latency bound: the next tick starts 1 s after the previous one finishes (a busy tick awaits its workers first); a route's intent signals the loop immediately. #507 — 1 s makes the transitional re-observe below real (a 2 s interval under a 3 s tick was tick-bounded), and adds claim queries only: the claim gates on `next_attempt_at`, so each due row is still observed once per due interval |
+| re-observe | `5 s` / `1 s` | converged / transitional rows |
 | observation retry | `10 s` | a failed gateway read burns no attempt |
 | step bound | `8` | attempts 1–7 back off 2 s → 128 s; the 8th parks the row one hour and projects `error` |
 | lease TTL | derived | the next whole minute strictly above the full supported step envelope; 2 940 000 ms (49 min) at the shipped 45 s delete default, 3 000 000 ms (50 min) only at the compiled fallback bounds |
@@ -1362,6 +1363,31 @@ denies the allowed host (verified 2026-12-04: `example.com:443`
 Pass = `CONNECTED` and no `panicked` line. Any `Input/output error`
 with the auxv panic means #295 is still live: stop, do not record the
 leg as passed.
+
+### DNS resolution and the console Route (#423, decided 2026-12-08)
+
+The supervisor's resolver maps **every hostname** to a synthetic
+`198.18.0.x` address; DNS is not policy-filtered. Inside a live 0.9.0
+hmbox sandbox on 0.1.11 (2026-12-08):
+
+```text
+getent hosts <console Route>  -> 198.18.0.2 <console Route>
+getent hosts example.com      -> 198.18.0.5 example.com
+curl https://<console Route>/api/health -> curl (7), Could not connect
+curl https://example.com                -> curl (7), Could not connect
+```
+
+The denial is the transparent proxy's **host + resolved binary** check,
+not name resolution: a host is reachable only through a rule that names
+both. The console Route has one platform rule, composed for the
+session-host binary only (endpoint exclusivity, ADR-016 §3), so a browser
+process in a sandbox is denied — and adding it would let any page reach
+`/agent-channel/**` with the channel bearer substituted (the provider's
+substitution is endpoint-scoped, not binary-scoped: S18). Not widened.
+Browser rows that load the console URL run on the workstation browser
+(the `test-ui` seat); the sandbox-local `data:` browser smoke stays the
+sandbox check. Reopen #423 if upstream adds path/binary-scoped
+substitution isolation for the channel endpoint.
 
 ### Gateway admission limit (#145)
 

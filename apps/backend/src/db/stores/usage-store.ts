@@ -1,4 +1,4 @@
-// Usage metering SQL (#388, M28 item 28.3; migration `044-agent-usage.sql`
+// Usage metering SQL (#388, M28 item 28.3; migration `045-agent-usage.sql`
 // owns the DDL). Counts only (invariant 9): every function below reads and
 // writes token counts, turn counts, a UTC day, a model id and the
 // attribution SNAPSHOT (agent id/key, owner sub, harness), never a prompt,

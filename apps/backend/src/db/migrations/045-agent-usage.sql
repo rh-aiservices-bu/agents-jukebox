@@ -1,4 +1,4 @@
--- 044: usage metering (#388, M28 item 28.3). One rollup row per UTC day,
+-- 045: usage metering (#388, M28 item 28.3). One rollup row per UTC day,
 -- source, agent key and model. A session row snapshots the agent's owner and
 -- harness at write time and keeps them after the agent is deleted (agent_id
 -- goes NULL); a MaaS-proxy row is by construction unattributed (agent_key '',

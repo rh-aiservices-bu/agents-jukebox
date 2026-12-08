@@ -1,4 +1,4 @@
-// #388 — DB integration for the usage rollup (migration 044) and its store,
+// #388 — DB integration for the usage rollup (migration 045) and its store,
 // against real PostgreSQL when TEST_DATABASE_URL is set; skips in-container
 // (the PR's `postgres:16` CI job is the evidence). Starts from a bare
 // `createTestSchema()` + `runMigrations` (never an already-migrated schema,
@@ -133,17 +133,17 @@ const FROM = '2026-03-01';
 const TO = '2026-03-07';
 
 describeWithDatabase('#388 usage metering store (integration)', () => {
-  it('migration 044 applies from a bare schema, re-runs are a no-op, the SQL is idempotent', async () => {
+  it('migration 045 applies from a bare schema, re-runs are a no-op, the SQL is idempotent', async () => {
     const s = await createTestSchema();
     try {
       const pool = s.createPool();
       const first = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
-      expect(first.applied).toContain('044-agent-usage.sql');
+      expect(first.applied).toContain('045-agent-usage.sql');
 
       const second = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
       expect(second.applied).toEqual([]);
 
-      const sql = readFileSync(join(MIGRATIONS_DIR, '044-agent-usage.sql'), 'utf8');
+      const sql = readFileSync(join(MIGRATIONS_DIR, '045-agent-usage.sql'), 'utf8');
       await expect(pool.query(sql)).resolves.toBeDefined();
     } finally {
       await s.drop();

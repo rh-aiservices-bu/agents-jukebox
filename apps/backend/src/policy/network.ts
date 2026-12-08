@@ -41,6 +41,7 @@ import {
   type Harness,
   harnessNetworkBaseline,
   isConsoleChannelHost,
+  MEMORY_PUSH_BINARIES,
   type NetworkHostSource,
   type NetworkPolicyRule,
   normalizeAgentHost,
@@ -156,6 +157,14 @@ export function composeEffectiveNetworkPolicy(input: {
   // 443 at the policy layer. Omitted = `[]` (byte-identical to
   // pre-#177).
   credentialHosts?: readonly string[];
+  // #514 — the save-point remote's push endpoints (host + port), read from
+  // the owner's stored remote. Admitted like every other source (admin
+  // ceiling, deny precedence, console-host drop) and composed as ONE rule per
+  // endpoint with MEMORY_PUSH_BINARIES (git's HTTPS helper), never the
+  // harness binaries: the push is a git action, not an inference call. The
+  // rule names only the host/port the owner's remote names — no baseline is
+  // widened. Omitted = byte-identical to pre-#514.
+  pushHosts?: readonly { host: string; port: number }[];
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
   // #171 — receives every dropped `approved` row: the RAW host (the only
   // representation that exists for an unnormalizable one), its port as
@@ -190,7 +199,7 @@ export function composeEffectiveNetworkPolicy(input: {
       : consoleChannelHostname(input.sessionChannel.publicOrigin);
 
   // 1. Collect baseline → agent → shared-provider → credential →
-  //    approved, normalizing each. A
+  //    memory-remote → approved, normalizing each. A
   //    `undefined` normalization or a `*.` result throws (fail-loud; a
   //    sanitized 5xx class, never silent).
   const collected: Array<{ host: string; source: NetworkHostSource; rule?: ApprovedNetworkRule }> =
@@ -231,6 +240,45 @@ export function composeEffectiveNetworkPolicy(input: {
   }
   for (const host of input.credentialHosts ?? []) {
     collect(host, 'credential');
+  }
+  // #514 — the push endpoints. Provenance is its own source so the report
+  // explains why git's helper is allowed to this host; the rule binary list
+  // comes from the push set below, not the harness table.
+  //
+  // Security review (2026-12-08): this loop must enforce the #354 console-host
+  // exclusivity ITSELF. `collect()` drops the console host from `collected`,
+  // but a later §4c gate would still see the chat-declared `platform` entry
+  // (`allowed: true`, never ceiling-filtered) and compose the push binaries
+  // for it — admitting an arbitrary HTTP client to the channel endpoint.
+  // Skip (and report) the console host before `collect`. A stored remote is
+  // user data: an unrepresentable host is dropped and reported exactly like a
+  // bad approved row (#171), never thrown — a stored row must not brick every
+  // later create/recompose.
+  const pushEndpoints: Array<{ host: string; port: number }> = [];
+  for (const endpoint of input.pushHosts ?? []) {
+    if (
+      input.sessionChannel !== undefined &&
+      isConsoleChannelHost(endpoint.host, input.sessionChannel.publicOrigin)
+    ) {
+      const normalized = normalizeAgentHost(endpoint.host);
+      input.onDroppedRule?.({
+        host: normalized ?? endpoint.host,
+        port: endpoint.port,
+        reason: 'console-host',
+      });
+      continue;
+    }
+    const normalized = normalizeAgentHost(endpoint.host);
+    if (normalized === undefined || normalized.startsWith('*.')) {
+      input.onDroppedRule?.({
+        host: endpoint.host,
+        port: endpoint.port,
+        reason: normalized === undefined ? 'invalid-host' : 'wildcard',
+      });
+      continue;
+    }
+    collect(normalized, 'memory-remote');
+    pushEndpoints.push({ host: normalized, port: endpoint.port });
   }
   for (const rule of input.approvedRules) {
     // #171: a stored approved row that cannot be represented is dropped
@@ -386,6 +434,31 @@ export function composeEffectiveNetworkPolicy(input: {
       rules.push(composed);
     }
   }
+  // 4c. #514 — the save-point push rule(s): one per admitted remote endpoint,
+  // merged by (host, port) with any rule already present (a baseline host
+  // such as github.com keeps the harness binaries and gains git's HTTPS
+  // helper). A ceiling-blocked host stays a `blockedByAdmin` report entry and
+  // composes nothing.
+  for (const endpoint of pushEndpoints) {
+    if (byHost.get(endpoint.host)?.allowed !== true) {
+      continue;
+    }
+    const key = `${endpoint.host}\u0000${endpoint.port}`;
+    const existing = byKey.get(key);
+    if (existing !== undefined) {
+      (existing.binaries as string[]) = Array.from(
+        new Set([...existing.binaries, ...MEMORY_PUSH_BINARIES]),
+      ).sort();
+      continue;
+    }
+    const composed: NetworkPolicyRule = {
+      host: endpoint.host,
+      port: endpoint.port,
+      binaries: [...MEMORY_PUSH_BINARIES].sort(),
+    };
+    byKey.set(key, composed);
+    rules.push(composed);
+  }
   if (rules.length > MAX_RULES) {
     throw new Error(`composed network policy exceeds ${MAX_RULES} rules (${rules.length})`);
   }
@@ -434,6 +507,8 @@ export function withinRuleBudget(input: {
   // #354 — a chat-declared harness's platform rule is counted too (passed
   // straight through to the composer by the spread below).
   sessionChannel?: SessionChannelPolicyInput;
+  // #514 — the push rule is counted too (the create composer emits it).
+  pushHosts?: readonly { host: string; port: number }[];
 }): boolean {
   try {
     const composed = composeEffectiveNetworkPolicy({ ...input, globalAllow: ['*'] });
