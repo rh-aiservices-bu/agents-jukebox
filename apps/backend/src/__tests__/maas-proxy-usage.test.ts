@@ -18,6 +18,7 @@ import {
   createUsageSniffer,
   USAGE_AGGREGATE_MAX_KEYS,
   USAGE_JSON_MAX_BYTES,
+  USAGE_MAX_COUNT,
   USAGE_SSE_MAX_LINE_BYTES,
   UsageAggregator,
 } from '../maas-proxy/usage.js';
@@ -417,5 +418,77 @@ describe('usage flusher queue and backoff (#388)', () => {
     expect(new Set(bodies.map((body) => body.batchId)).size).toBe(bodies.length);
     // … and the union of the chunks is the whole drained aggregate, in order.
     expect(bodies.flatMap((body) => body.counts)).toEqual(expected);
+  });
+
+  it('clamps a finite 1e21 upstream count to a chunk the console parser accepts', async () => {
+    const at = Date.parse('2026-03-05T00:00:00.000Z');
+    const huge = 1e21;
+    const expectedCounts: UsageCounts = {
+      model: 'gemma',
+      inputTokens: USAGE_MAX_COUNT,
+      outputTokens: USAGE_MAX_COUNT,
+      totalTokens: USAGE_MAX_COUNT,
+    };
+    // JSON (no total_tokens: the input+output fallback must clamp) and SSE
+    // (a reported total must clamp). Unclamped, every counter serializes as
+    // `1e+21`, which the console's `isSafeCount` rejects with a 400.
+    const jsonCounts = sniff('application/json', [
+      json({ model: 'gemma', usage: { prompt_tokens: huge, completion_tokens: huge } }),
+    ]);
+    const sseCounts = sniff('text/event-stream', [
+      Buffer.from(
+        sse({
+          model: 'gemma',
+          choices: [],
+          usage: { prompt_tokens: huge, completion_tokens: huge, total_tokens: huge },
+        }),
+        'utf8',
+      ),
+    ]);
+    expect(jsonCounts).toEqual(expectedCounts);
+    expect(sseCounts).toEqual(expectedCounts);
+
+    // Two adds on one day+model, each already at the bound: the sum clamps too.
+    const aggregator = new UsageAggregator();
+    for (const counts of [jsonCounts, sseCounts]) {
+      if (counts !== undefined) {
+        aggregator.add(counts, at);
+      }
+    }
+
+    const bodies: UsageIngestCount[] = [];
+    const ingest = createUsageIngest({
+      aggregator,
+      url: USAGE_URL,
+      secret: 'ingest-secret',
+      intervalMs: 60_000,
+      fetchImpl: async (_url, init) => {
+        const raw = String(init.body);
+        // The pathology this fixes: `1e+21` in the body is a 400 and the
+        // chunk would retry unchanged forever.
+        expect(raw).not.toContain('e+');
+        const parsed = parseUsageIngestBody(JSON.parse(raw));
+        expect(parsed.ok).toBe(true);
+        if (parsed.ok) {
+          bodies.push(...parsed.value.counts);
+        }
+        return new Response('{"accepted":1}', { status: 200 });
+      },
+      log: SILENT_LOG,
+    });
+    // Never started: stop() still performs the one final flush.
+    await ingest.stop();
+
+    expect(bodies).toEqual([
+      {
+        day: '2026-03-05',
+        model: 'gemma',
+        inputTokens: USAGE_MAX_COUNT,
+        outputTokens: USAGE_MAX_COUNT,
+        totalTokens: USAGE_MAX_COUNT,
+        turns: 2,
+      },
+    ]);
+    expect(bodies.every((count) => Number.isSafeInteger(count.totalTokens))).toBe(true);
   });
 });

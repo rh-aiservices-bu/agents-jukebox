@@ -31,7 +31,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { UsageCounts } from '@agents-jukebox/shared';
 
-import { normalizeModel } from './usage.js';
+import { normalizeModel, tokenCount } from './usage.js';
 
 export interface StreamLimits {
   /** Total assistant text bytes accumulated before the turn is failed. */
@@ -118,13 +118,6 @@ interface ToolEntry {
 /** A non-null, non-array object — the shape every parsed frame can have. */
 function isPlainRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Non-finite/missing token counts become 0: codex requires i64 fields when
- *  a usage object is present at all (#388 shares this with the metering
- *  callback — the same zero-fill, one implementation). */
-function tokenCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
 /** One SSE frame: the `event:` name mirrors the data JSON's `type`, and the
@@ -688,8 +681,10 @@ export class ChatToResponsesTranslator {
     if (usage === undefined) {
       return undefined;
     }
-    // Non-finite/missing counts become 0: codex requires i64 fields when a
-    // usage object is present at all.
+    // Non-finite/missing counts become 0 and every count is a non-negative
+    // safe integer (`tokenCount`): codex requires i64 fields when a usage
+    // object is present at all, and the metering callback needs the same
+    // bound as the ingest route's parser.
     const promptTokens = tokenCount(usage.prompt_tokens);
     const completionTokens = tokenCount(usage.completion_tokens);
     const details = isPlainRecord(usage.prompt_tokens_details) ? usage.prompt_tokens_details : {};
@@ -701,7 +696,7 @@ export class ChatToResponsesTranslator {
       total_tokens:
         typeof usage.total_tokens === 'number'
           ? tokenCount(usage.total_tokens)
-          : promptTokens + completionTokens,
+          : Math.min(promptTokens + completionTokens, Number.MAX_SAFE_INTEGER),
     };
   }
 
@@ -728,7 +723,7 @@ export class ChatToResponsesTranslator {
     const totalTokens =
       typeof this.usage.total_tokens === 'number'
         ? tokenCount(this.usage.total_tokens)
-        : input + output;
+        : Math.min(input + output, Number.MAX_SAFE_INTEGER);
     this.onUsage({
       model: normalizeModel(parsed.model),
       inputTokens: input,

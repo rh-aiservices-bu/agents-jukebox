@@ -31,10 +31,26 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A wire count never breaks metering: non-finite/negative/fractional values
- *  become a non-negative integer. */
-function tokenCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+/** The largest count either ingest feed accepts (`isSafeCount` in the
+ *  console's `usage/validation.ts` and the session store's clamp). */
+export const USAGE_MAX_COUNT = Number.MAX_SAFE_INTEGER;
+
+/** A wire count never breaks metering: non-finite/absent values become 0,
+ *  negative/fractional values truncate to a non-negative integer, and an
+ *  oversized one (a hostile finite `1e21`, which would serialize as `1e+21`)
+ *  clamps to `USAGE_MAX_COUNT`. One rule, shared by the messages sniffer,
+ *  the responses translator's `onUsage` producer and `UsageAggregator.add`:
+ *  a count the console parser rejects must never leave the proxy, because the
+ *  ingest chunk would then 400 and be retried forever. */
+export function tokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(Math.max(0, Math.trunc(value)), USAGE_MAX_COUNT)
+    : 0;
+}
+
+/** A fallback total is a sum of two bounded counts and gets the same bound. */
+function sumTokenCounts(left: number, right: number): number {
+  return Math.min(left + right, USAGE_MAX_COUNT);
 }
 
 /** The one model-id convention, shared by the sniffer, the aggregate and the
@@ -78,7 +94,7 @@ function countsFrom(counters: ObservedCounters, model: string): UsageCounts {
     model,
     inputTokens: counters.input,
     outputTokens: counters.output,
-    totalTokens: counters.reportedTotal ?? counters.input + counters.output,
+    totalTokens: counters.reportedTotal ?? sumTokenCounts(counters.input, counters.output),
   };
 }
 
@@ -249,7 +265,7 @@ function createSseSniffer(): UsageSniffer {
             model: model ?? 'unknown',
             inputTokens: input,
             outputTokens: output,
-            totalTokens: hasTotal ? total : input + output,
+            totalTokens: hasTotal ? total : sumTokenCounts(input, output),
           }
         : undefined;
     },
@@ -282,9 +298,11 @@ export class UsageAggregator {
     const total = tokenCount(counts.totalTokens);
     const existing = this.entries.get(key);
     if (existing !== undefined) {
-      existing.inputTokens += input;
-      existing.outputTokens += output;
-      existing.totalTokens += total;
+      // A sum of two bounded counts can pass the bound; clamp it so a drained
+      // aggregate is as ingestable as one response's counts.
+      existing.inputTokens = sumTokenCounts(existing.inputTokens, input);
+      existing.outputTokens = sumTokenCounts(existing.outputTokens, output);
+      existing.totalTokens = sumTokenCounts(existing.totalTokens, total);
       existing.turns += 1;
       return;
     }

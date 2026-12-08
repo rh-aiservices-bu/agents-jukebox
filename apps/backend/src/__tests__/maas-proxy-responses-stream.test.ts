@@ -504,6 +504,29 @@ describe('ChatToResponsesTranslator', () => {
     });
   });
 
+  it('bounds onUsage counts to safe integers the ingest route accepts', () => {
+    const reported: UsageCounts[] = [];
+    const translator = makeTranslator({ onUsage: (usage) => reported.push(usage) });
+    translator.created();
+    translator.push(textChunk('x'));
+    translator.push(
+      chatChunk({
+        model: 'gemma',
+        choices: [],
+        usage: { prompt_tokens: 1e21, completion_tokens: 1e21 },
+      }),
+    );
+    translator.finish();
+    expect(reported).toEqual([
+      {
+        model: 'gemma',
+        inputTokens: Number.MAX_SAFE_INTEGER,
+        outputTokens: Number.MAX_SAFE_INTEGER,
+        totalTokens: Number.MAX_SAFE_INTEGER,
+      },
+    ]);
+  });
+
   it('parses CRLF frames', () => {
     const translator = makeTranslator();
     translator.created();

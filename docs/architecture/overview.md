@@ -851,7 +851,10 @@ list).
   65,536 bytes of UTF-8 JSON each (`USAGE_INGEST_MAX_BATCH_BYTES`, half the
   console's 128 KiB parser limit) and each with its own batch id — so a batch
   can never exceed the body limit and be retried forever; the 256-count cap
-  stays the second bound. The batch id is the retry key: a failed flush is
+  stays the second bound. Every count is clamped to `Number.MAX_SAFE_INTEGER`
+  at the sniffer, the responses callback and the aggregate (a sum included),
+  so a hostile finite `1e21` cannot serialize as `1e+21` and be rejected by
+  the parser with a 400; the batch id is the retry key: a failed flush is
   retried unchanged and a duplicate id commits nothing (`{ accepted: 0 }`),
   so a lost HTTP response cannot double-count. Completion is model-level and
   **unattributed** (D1: `agent_key = ''`, no agent/owner/harness) — per-agent
