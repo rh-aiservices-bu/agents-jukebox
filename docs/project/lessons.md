@@ -2556,3 +2556,18 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   and the first answer 3.33 s after the message. Catalog pins are 321-471 MiB
   compressed (ocbox 445, hmbox 464). Evidence:
   `docs/project/spikes/S23-cold-start-latency.md`.
+- **A `ws` send callback reports success as `null`, not `undefined`.** Node's
+  `socket.write` callback and ws's forwarded send callback pass `null` on a
+  flushed write; a `resolve(err === undefined)` predicate therefore reads
+  every successful frame as a failure. The channel registry and the session
+  host both did that, so every file send on a healthy channel resolved false:
+  the routes answered `502 file_transfer_failed` while the frame had been
+  delivered, and the delivered answer then found no pending request and
+  closed the channel `4410 unexpected_frame` (#488, 2026-12-08). A test
+  double that calls `cb()` (no argument) masks the class; call `cb(null)`.
+- **A digest pinned to a moving tag can be garbage collected.** The CentOS
+  Stream 10 index pinned in `images/base/Containerfile` (`abf577fc…`) was
+  removed when the `stream10` tag moved on 2026-12-08: an authenticated
+  manifest fetch answered 404 and every `harness-images` build failed at the
+  base job. Re-pin to the tag's current index and verify its amd64 member
+  (`fa5985a9…` / `c6855b54…` on that date) before a rebuild.
