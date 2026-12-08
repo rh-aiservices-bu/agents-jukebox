@@ -12,6 +12,8 @@ import type {
   SharedProvider,
   SharedVolumeSummary,
   SharedVolumeWithUsage,
+  UsageResponse,
+  UsageRow,
 } from '@agents-jukebox/shared';
 import {
   AGENT_ID_PATTERN,
@@ -82,6 +84,45 @@ export function makeQuotasUsage(over: Partial<QuotasUsage> = {}): QuotasUsage {
     ownedAgents: 0,
     runningAgents: 0,
     keptVolumes: 0,
+    ...over,
+  };
+}
+
+// #388 — one usage rollup row for the Administration Usage tests: a session
+// row with deterministic token numbers (the section groups by day by default).
+export function makeUsageRow(over: Partial<UsageRow> = {}): UsageRow {
+  return {
+    day: '2026-03-05',
+    key: 'agent-1',
+    source: 'session',
+    model: 'model-a',
+    inputTokens: 10,
+    outputTokens: 5,
+    totalTokens: 15,
+    turns: 1,
+    ...over,
+  };
+}
+
+// #388 — one `GET /api/admin/usage` body: the default range, one session row
+// and totals computed from the rows (overridable).
+export function makeUsageResponse(over: Partial<UsageResponse> = {}): UsageResponse {
+  const rows = over.rows ?? [makeUsageRow()];
+  const totals = rows.reduce(
+    (sum, row) => ({
+      inputTokens: sum.inputTokens + row.inputTokens,
+      outputTokens: sum.outputTokens + row.outputTokens,
+      totalTokens: sum.totalTokens + row.totalTokens,
+      turns: sum.turns + row.turns,
+    }),
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, turns: 0 },
+  );
+  return {
+    from: '2026-03-01',
+    to: '2026-03-07',
+    groupBy: 'day',
+    rows,
+    totals,
     ...over,
   };
 }
