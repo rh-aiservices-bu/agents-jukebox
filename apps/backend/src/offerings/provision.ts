@@ -592,18 +592,20 @@ async function createAgentRow(
   release: AgentOfferingRelease,
   options: {
     /** The id to use on the first attempt (#457): the resumed row's intended
-     *  id, or a fresh one. */
+     *  id, or a fresh one already recorded by the caller. */
     initialId: string;
-    /** The fenced two-phase intent write (#457), recorded BEFORE every insert
-     *  attempt: a crash can then never leave an agent no ledger row names.
-     *  Throws `ProvisionInProgressError` when this attempt lost the row. */
-    recordIntent(agentId: string): Promise<void>;
+    /** The fenced intent re-record for a sandbox-name retry (#457): a new id
+     *  must reach the ledger before its insert, never after it. Throws
+     *  `ProvisionInProgressError` when this attempt lost the row. */
+    recordRetryId(agentId: string): Promise<void>;
   },
 ): Promise<{ agent: Agent; created: boolean }> {
   let id = options.initialId;
   let volumeName = agentVolumeName(id);
   for (let attempt = 0; ; attempt += 1) {
-    await options.recordIntent(id);
+    if (attempt > 0) {
+      await options.recordRetryId(id);
+    }
     const input = {
       id,
       name,
@@ -1129,6 +1131,13 @@ export async function executeProvision(
         throw new ProvisionInProgressError();
       }
     };
+    // The first intent write runs OUTSIDE the create catch: a transient
+    // ledger failure must leave the row `pending` for a lease takeover, never
+    // mark it `failed`. A resumed row already names its id, so it is not
+    // re-recorded.
+    if (recordedIntent === null) {
+      await recordIntent(initialId);
+    }
     // A cross-request name collision is the create route's 409, never an
     // adoption: adoption is allowed only on a row this SAME attempt resumed
     // and only for the id that row already recorded.
@@ -1149,7 +1158,7 @@ export async function executeProvision(
           request.name,
           resolved.offering,
           releaseFor(resolved),
-          { initialId, recordIntent },
+          { initialId, recordRetryId: recordIntent },
         );
         agent = row.agent;
         created = row.created;

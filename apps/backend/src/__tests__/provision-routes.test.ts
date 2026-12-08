@@ -2893,6 +2893,11 @@ describe('#367 provisioning and setup', () => {
       const row = await ledger.get(OWNER.sub, 'idem-key-0457');
       expect(row?.intendedAgentId).toBe(intendedAtInsert);
       expect(row?.state).toBe('failed');
+      // The durable id from BEFORE the retry: the resumed attempt must reuse
+      // it, not mint and record a fresh one (which would also satisfy the
+      // wrapper's read below).
+      const recordedId = row?.intendedAgentId;
+      expect(recordedId).not.toBeNull();
       expect(await ctx.store.listOwnedAgents(OWNER.sub)).toHaveLength(0);
 
       const retry = await app.inject({
@@ -2905,7 +2910,7 @@ describe('#367 provisioning and setup', () => {
       expect(retry.statusCode).toBe(201);
       const agents = await ctx.store.listOwnedAgents(OWNER.sub);
       expect(agents).toHaveLength(1);
-      expect(agents[0]?.id).toBe(intendedAtInsert);
+      expect(agents[0]?.id).toBe(recordedId);
       expect(ctx.volumes.calls.filter((call) => call.op === 'provision')).toHaveLength(1);
     } finally {
       await app.close();
