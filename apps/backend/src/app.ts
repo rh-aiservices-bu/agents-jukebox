@@ -1401,6 +1401,8 @@ export async function registerRoutes(
           (options.auth === undefined
             ? undefined
             : { publicOrigin: options.auth.config.publicOrigin }),
+        // #514 — the stored remote's push rule in the report (parity).
+        ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
       });
     }
     // #92 — the shared provider/volume registry routes (the same decorator,

@@ -662,6 +662,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
     networkGlobalAllow,
     networkCeiling,
     sharedRegistry,
+    // #514 — every live apply keeps the push endpoint (a config PUT replaces
+    // the whole policy).
+    ...(memoryRemote === undefined ? {} : { memoryRemote }),
     // #354 — the platform rule and the console-host drop must match the
     // create compose at every live-apply site.
     getHarness: harnessStore === undefined ? undefined : (h) => harnessStore.getHarness(h),

@@ -199,7 +199,7 @@ export function composeEffectiveNetworkPolicy(input: {
       : consoleChannelHostname(input.sessionChannel.publicOrigin);
 
   // 1. Collect baseline → agent → shared-provider → credential →
-  //    approved, normalizing each. A
+  //    memory-remote → approved, normalizing each. A
   //    `undefined` normalization or a `*.` result throws (fail-loud; a
   //    sanitized 5xx class, never silent).
   const collected: Array<{ host: string; source: NetworkHostSource; rule?: ApprovedNetworkRule }> =
@@ -507,6 +507,8 @@ export function withinRuleBudget(input: {
   // #354 — a chat-declared harness's platform rule is counted too (passed
   // straight through to the composer by the spread below).
   sessionChannel?: SessionChannelPolicyInput;
+  // #514 — the push rule is counted too (the create composer emits it).
+  pushHosts?: readonly { host: string; port: number }[];
 }): boolean {
   try {
     const composed = composeEffectiveNetworkPolicy({ ...input, globalAllow: ['*'] });

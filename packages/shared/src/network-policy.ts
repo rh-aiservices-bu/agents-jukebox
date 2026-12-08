@@ -40,7 +40,7 @@ export interface ApprovedNetworkRule {
 
 export interface EffectiveNetworkHost {
   host: string;
-  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → credential → approved/advisor → platform (platform is always last, allowed: true, blockedByAdmin: false)
+  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → credential → memory-remote → approved/advisor → platform (platform is always last, allowed: true, blockedByAdmin: false)
   allowed: boolean; // false = excluded from rules; true = admitted by the ceiling (a 'credential'-only host is admitted but composes no rule)
   blockedByAdmin: boolean; // true iff the ceiling is the cause
 }
