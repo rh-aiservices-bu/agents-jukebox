@@ -79,6 +79,13 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(offerings): record the intended agent id before the agent insert
+  (#457) — `POST /api/agents/from-offering` writes the fenced
+  `intended_agent_id` first and creates the row with that id, so a process
+  exit between the two writes leaves no orphan and the same idempotency key
+  resumes on the same agent instead of answering `409 agent_name_taken` for
+  its own row.
+
 - fix(ci): the backend database integration suites run serially (#487) —
   they share one CI postgres; the migration advisory lock and the
   schema-wide `information_schema` counts raced under parallel test files,
