@@ -23,7 +23,11 @@
 // /apps/:agentId/*`): the console forwards a body it never parses to
 // agent-controlled code, names no console state without interpreting that
 // body, and the gateway's own per-endpoint / per-request lines are the
-// trail — ADR-015 § Amendment (2026-11-30, transport exemption).
+// trail — ADR-015 § Amendment (2026-11-30, transport exemption). The FOURTH
+// exemption is #388's internal usage ingest (`POST /internal/usage/maas`): a
+// system-to-system caller outside `/api` with no user actor and no content —
+// counts and ids only, idempotent on the batch id — and the proxy's own
+// `maas-proxy usage flush` line (counts/status) is the trail.
 // `__tests__/audit-coverage.test.ts` is the arbiter that every unsafe route
 // on the console app instance maps to exactly one event or an exemption.
 import type { FastifyBaseLogger, FastifyRequest } from 'fastify';

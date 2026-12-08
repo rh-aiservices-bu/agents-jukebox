@@ -1,11 +1,11 @@
 // #194 (M17) — the route↔event coverage contract. The enumeration app
 // (`helpers/enumeration-app.ts`) wires every route module, so
 // `app.authRouteTable` is the full inventory; `ROUTE_EVENTS` maps each
-// auditable unsafe route to exactly one `AUDIT_EVENTS` member and the two
-// exemptions are named. Adding an unsafe route without an event (or leaving
-// a ghost row for a removed route) fails here — the test, not prose, is the
-// enforcement. Test-local on purpose: the production vocabulary stays the
-// only table in `audit.ts`.
+// auditable unsafe route to exactly one `AUDIT_EVENTS` member and the three
+// route exemptions plus #113's transport class are named. Adding an unsafe
+// route without an event (or leaving a ghost row for a removed route) fails
+// here — the test, not prose, is the enforcement. Test-local on purpose: the
+// production vocabulary stays the only table in `audit.ts`.
 import { Writable } from 'node:stream';
 import type { FastifyRequest } from 'fastify';
 import Fastify from 'fastify';
@@ -30,6 +30,10 @@ const APPS_TRANSPORT_ROUTES = [
 const EXEMPT = new Set([
   'POST /api/auth/logout',
   'POST /api/agents/:id/term/ticket',
+  // #388 — the console's internal metering ingest (ADR-015 exemption): a
+  // system-to-system caller with no user actor; the body is counts/ids only
+  // and the proxy's flush line (counts/status) is the trail.
+  'POST /internal/usage/maas',
   ...APPS_TRANSPORT_ROUTES,
 ]);
 // #381 — a content-reading GET may audit without appearing in this UNSAFE-only
@@ -158,8 +162,9 @@ describe('#194 audit coverage', () => {
     expect(new Set(Object.values(ROUTE_EVENTS)).size).toBe(Object.keys(ROUTE_EVENTS).length);
   });
 
-  it('38 mapped + 6 exempt = 44 unsafe routes', async () => {
-    // 44 = 38 audited + 2 exemptions + #113's four-row transport class
+  it('38 mapped + 7 exempt = 45 unsafe routes', async () => {
+    // 45 = 38 audited + 3 exemptions (logout, term ticket, #388 ingest)
+    //      + #113's four-row transport class
     // (ADR-015 § Amendment 2026-11-30): a silently deleted row fails even if
     // a route also disappeared. Each lane added its rows:
     // `POST /api/agents/from-offering` (#367, M25),
@@ -167,9 +172,9 @@ describe('#194 audit coverage', () => {
     // `POST /api/agents/:id/files` (#379, M27) and #381's five save-point /
     // archive writes.
     const routes = await unsafeRoutes();
-    expect(routes).toHaveLength(44);
+    expect(routes).toHaveLength(45);
     expect(Object.keys(ROUTE_EVENTS)).toHaveLength(38);
-    expect(EXEMPT.size).toBe(6);
+    expect(EXEMPT.size).toBe(7);
     // The eight unsafe write routes the pre-#194 fixture never wired: the
     // fixture shrinking must fail even if a table row also vanished.
     const present = new Set(routes.map(routeKey));
@@ -183,6 +188,7 @@ describe('#194 audit coverage', () => {
       'POST /api/admin/shared-volumes',
       'DELETE /api/admin/shared-volumes/:pvcName',
       'PUT /api/agents/:id/shared-providers',
+      'POST /internal/usage/maas',
     ]) {
       expect(present.has(key), key).toBe(true);
     }
