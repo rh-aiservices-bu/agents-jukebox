@@ -157,7 +157,7 @@ POST /api/channels/telegram/link-codes
 - **Proof of the Jukebox identity** is the console session that mints
   the code and again the console session that confirms the claim. The
   account gate is the existing cookie path
-  (`apps/backend/src/auth/plugin.ts:27-36,336-341`); the mint and confirm
+  (`apps/backend/src/auth/plugin.ts:27-36,331-345`); the mint and confirm
   routes take `req.user.sub` from it, never from the body.
 - **Proof of the Telegram identity** is the bot's authenticated
   `getUpdates` stream: the update carries the sending account's numeric
@@ -234,7 +234,7 @@ POST /api/channels/telegram/link-codes
   `channel.link_claim`), `GET /api/channels/telegram/service/link-status`,
   `GET /api/channels/telegram/service/feed` (Q2). A claim owned by
   someone else answers the family's one `404 claim_not_found`, never
-  "exists but not yours" (ADR-011: `apps/backend/src/agents/access.ts:78-83`).
+  "exists but not yours" (ADR-011: `apps/backend/src/agents/access.ts:76-77`).
   Every new unsafe route needs its `ROUTE_EVENTS` row in
   `apps/backend/src/__tests__/audit-coverage.test.ts:36-70`; the new
   events are added to `apps/backend/src/audit.ts:40-85` and carry ids and
@@ -267,7 +267,7 @@ POST /api/channels/telegram/link-codes
   event kind, the offered option names and the request expiry only, so
   content cannot leak through a forgotten `SELECT *`: the columns do not
   exist. The feed selects the projection joined to
-  `session_permission_requests` (`023-session-permission-requests.sql:20-33`)
+  `session_permission_requests` (`023-session-permission-requests.sql:23-39`)
   and drops a permission notification whose row is no longer
   `requested`, so a console-decided ask is never sent as pending.
 - **Prototype C** built the `session_events`-shaped rows with
@@ -352,17 +352,18 @@ POST /api/channels/telegram/link-codes
   copied screenshot or a copied `callback_data` does not change the
   presser id; a different linked account fails check 3, and an
   unlinked account fails check 2. The bot answers the callback
-  ephemerally ("this approval belongs to another account") and never
-  reveals the ask; Telegram's `answerCallbackQuery` is the documented
-  way to close the press. Checks 2-4 are backend checks; the bot is
+  with `answerCallbackQuery` (a toast: "this approval belongs to
+  another account") and never reveals the ask; `answerCallbackQuery` is
+  the documented way to close a press. Checks 2-4 are backend checks; the bot is
   never the authorization authority (invariant 8).
 - **What stops a replay:** the nonce's single use (check 4) plus the
   request row's conditional update. A replayed HTTP call with the same
   nonce fails at the consume; a replayed Telegram update carrying the
   same callback fails the same way; a stale press after the sweeper
-  expired the request is `404 permission_request_not_found`
-  (`apps/backend/src/db/migrations/023-session-permission-requests.sql:20-33`,
-  `apps/backend/src/sessions/permissions.ts:230-260`). After a
+  expired the request finds the sweeper's `expired` state and answers
+  `409 permission_already_decided` (`apps/backend/src/db/stores/session-permission-store.ts:118-141`,
+  `apps/backend/src/db/migrations/023-session-permission-requests.sql:23-39`,
+  `apps/backend/src/sessions/permissions.ts:230`). After a
   successful decision the bot calls `editMessageReplyMarkup` to remove
   the buttons for everyone in the chat.
 - **Full-mode inbound duplication** is bounded by a receipt table
