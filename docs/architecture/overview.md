@@ -908,8 +908,9 @@ amendment; realm setup in
   residual A): every upgrade carrying a ticket is one indexed `DELETE`
   outside the gate and the rate limits; the bound is the 2 s socket answer
   plus the pool's `statement_timeout`/`query_timeout`. Tickets are shared;
-  `replicaCount: 1` stays because of `#179`'s locks, the per-pod
-  revocation registry and the per-pod socket caps.
+  the locks, revocation and session delivery are shared too (#271,
+  deployment.md § Console topology — the per-pod socket caps remain, and a
+  second replica doubles their total).
 - **Session channel (#353)** — `/agent-channel/<agentId>` is a second raw
   upgrade on the same single listener, outside Fastify's gate. The host's
   `Authorization: Bearer` value is hashed with SHA-256 and compared with
@@ -1124,9 +1125,10 @@ that agent or its own close (there is no timer), while the connect-time
 re-check still governs every new attach. Only an OPEN socket may write:
 frames a peer sends after the bridge's `4403` close frame are dropped
 before the PTY, so ignoring the close grants no extra shell access. The
-registry is in memory per pod: tickets are shared now (#101), but this
-registry and the per-agent/per-user socket caps are still per pod, so
-the console runs one replica.
+registry is in memory per pod: tickets are shared (#101) and a revocation
+now reaches every pod (#271, `access:<agentId>`), but the per-agent/
+per-user socket caps are still per pod, so two replicas double the
+effective cap (deployment.md § Console topology).
 
 The re-check uses the ticket's principal snapshot, so it is live exactly
 for DB-derived entitlements and not for session-derived ones: a removed

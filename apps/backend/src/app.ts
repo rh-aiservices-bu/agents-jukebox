@@ -1,4 +1,10 @@
-import type { Agent, AgentSetupResponse, Harness, MemoryRemote } from '@agents-jukebox/shared';
+import type {
+  Agent,
+  AgentSetupResponse,
+  Harness,
+  MemoryRemote,
+  SessionFrame,
+} from '@agents-jukebox/shared';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyServerOptions, LogController } from 'fastify';
 import type { Pool } from 'pg';
@@ -54,11 +60,25 @@ import { deriveCredentialEnvVars, deriveCredentialHosts } from './credentials/st
 import { getCredentialValue } from './credentials/value-relay.js';
 import { checkDbReady, type UserDirectory } from './db/index.js';
 import {
+  createNotifier,
+  createPgListeners,
+  NOTIFY_CHANNELS,
+  type PgListeners,
+} from './db/notify.js';
+import {
+  deleteChannelFrames,
+  enqueueChannelFrame,
+  listChannelFrameAgents,
+  listChannelFrames,
+  purgeChannelFrames,
+} from './db/stores/channel-frame-store.js';
+import {
   clearMemoryRemote,
   getMemoryRemote,
   recordPushOutcome,
   setMemoryRemote,
 } from './db/stores/memory-remote-store.js';
+import { getSessionEvent } from './db/stores/session-event-store.js';
 import type { GatewayClient } from './gateway/client.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
@@ -69,10 +89,21 @@ import {
 } from './policy/network-ceiling.js';
 import { registerSecurityHeaders } from './security-headers.js';
 import {
+  createClusterRegistry,
+  createClusterRevocation,
+  createFrameRelay,
+  encodeChannelNotice,
+  type FrameRelay,
+  parseAccessNotice,
+  parseChannelNotice,
+} from './sessions/cluster.js';
+import {
   type ChannelRegistry,
+  type CrossPodWire,
   createChannelRegistry,
   createFileTransfers,
   createMemoryBroker,
+  createPostgresSessionBus,
   createSessionBus,
   createSessionStreams,
   FILE_LIMITS_DEFAULT,
@@ -280,6 +311,11 @@ export interface CreateAppOptions {
     /** #381 — test seam: a pre-bound save-point broker (the `files`
      *  precedent). Absent = app.ts builds one from the registry. */
     memory?: MemoryBroker;
+    /** #271 — the multi-replica wiring: present = cross-pod LISTEN/NOTIFY
+     *  delivery is built over this pool (production passes its own; a test
+     *  passes a second pool on one database). Absent = the single-pod
+     *  in-process behaviour every DB-free test keeps. */
+    crossPod?: { pool: Pool; wire?: CrossPodWire };
     /** #381 — test seam: the memory remote row store; absent = the DB-backed
      *  store when a pool exists, otherwise the routes refuse (`no_remote`). */
     memoryRemote?: {
@@ -519,11 +555,22 @@ export async function registerRoutes(
   // this is the only place the registrations meet; only meaningful when the
   // agent API is wired (a term-only app has no agent API, so no socket can
   // attach), and #355 needs it without `/term`.
-  const revocation =
+  // #271 — the multi-replica seam: present only when the bootstrap passes
+  // its pool. Without it every object below is the single-pod instance.
+  const crossPod = options?.sessions?.crossPod;
+  const crossPodNotifier =
+    crossPod === undefined ? undefined : createNotifier(crossPod.pool, app.log);
+  const revocationInner =
     options?.agents !== undefined &&
     (options.term !== undefined || options.sessions?.api !== undefined)
       ? createTermRevocation({ store: options.agents.store, log: app.log })
       : undefined;
+  // The agent routes and the streams call `redecide`: the local pass first,
+  // then the other pods (their own sockets close on their own notice).
+  const revocation =
+    revocationInner === undefined || crossPodNotifier === undefined
+      ? revocationInner
+      : createClusterRevocation(revocationInner, crossPodNotifier);
   // #113 — the ONE upgrade table: term pushes `/term/`, the apps plugin
   // pushes `/apps/`; the listener closes over the array (`upgrade.ts`).
   const upgradeRoutes: UpgradeRoute[] = [];
@@ -534,12 +581,58 @@ export async function registerRoutes(
   // agent API can authorize callers; both test seams are optional.
   const sessionApi = options?.sessions?.api;
   const sessionsOptions = options?.sessions;
-  const sessionBus: SessionBus | undefined =
-    sessionApi === undefined ? undefined : (sessionsOptions?.bus ?? createSessionBus());
-  const channelRegistry: ChannelRegistry | undefined =
+  // #271 — with the multi-replica seam and no explicit bus, the cross-pod
+  // bus (LISTEN/NOTIFY over the same pool) replaces the in-process one.
+  // `wire` hands the built instances back to the bootstrap for the
+  // reconciler and the sweeper, which are wired after `createApp`.
+  let crossPodBusClose: (() => Promise<void>) | undefined;
+  let sessionBus: SessionBus | undefined;
+  if (sessionApi !== undefined) {
+    if (sessionsOptions?.bus !== undefined) {
+      sessionBus = sessionsOptions.bus;
+    } else if (crossPod !== undefined) {
+      const pgBus = createPostgresSessionBus({
+        pool: crossPod.pool,
+        reader: {
+          getEvent: (sessionId: string, seq: number) =>
+            getSessionEvent(crossPod.pool, sessionId, seq),
+        },
+        log: app.log,
+      });
+      sessionBus = pgBus;
+      crossPodBusClose = () => pgBus.close();
+    } else {
+      sessionBus = createSessionBus();
+    }
+    if (crossPod?.wire !== undefined) crossPod.wire.bus = sessionBus;
+  }
+  const registryInner: ChannelRegistry | undefined =
     sessionsOptions === undefined
       ? undefined
       : (sessionsOptions.registry ?? createChannelRegistry());
+  // #271 — a frame for a channel that is not on this pod goes to the relay;
+  // the LISTEN handlers below call `registryInner`, never the wrapper, so a
+  // notice cannot re-notify itself.
+  let crossPodRelay: FrameRelay | undefined;
+  let channelRegistry: ChannelRegistry | undefined = registryInner;
+  if (registryInner !== undefined && crossPod !== undefined && crossPodNotifier !== undefined) {
+    const frames = {
+      enqueue: (agentId: string, frame: SessionFrame) =>
+        enqueueChannelFrame(crossPod.pool, { agentId, frame }),
+      list: (agentId: string, limit?: number) => listChannelFrames(crossPod.pool, agentId, limit),
+      remove: (ids: readonly string[]) => deleteChannelFrames(crossPod.pool, ids),
+      agents: () => listChannelFrameAgents(crossPod.pool),
+      purge: (olderThanMs: number) => purgeChannelFrames(crossPod.pool, olderThanMs),
+    };
+    crossPodRelay = createFrameRelay({
+      registry: registryInner,
+      store: frames,
+      notify: crossPodNotifier,
+      log: app.log,
+    });
+    channelRegistry = createClusterRegistry(registryInner, crossPodRelay, crossPodNotifier);
+    if (crossPod.wire !== undefined) crossPod.wire.registry = channelRegistry;
+  }
   // #379 — the one process-wide file broker (single replica, ADR-016 D7): the
   // channel marks an agent file-capable at hello, the three routes start
   // transfers, and inbound file frames land back here.
@@ -596,6 +689,47 @@ export async function registerRoutes(
           log: app.log,
         })
       : undefined;
+
+  if (crossPodBusClose !== undefined) {
+    const closeBus = crossPodBusClose;
+    app.addHook('onClose', async () => {
+      await closeBus();
+    });
+  }
+  // #271 — the pod's LISTEN connection for the channel and access channels
+  // (the session-event channel lives inside the Postgres bus). A noticed
+  // drain/frame runs on the pod that holds the channel; a noticed access
+  // change re-decides this pod's sockets and streams.
+  let crossPodListeners: PgListeners | undefined;
+  if (
+    crossPod !== undefined &&
+    crossPodNotifier !== undefined &&
+    registryInner !== undefined &&
+    crossPodRelay !== undefined
+  ) {
+    const handlers: Parameters<typeof createPgListeners>[0]['handlers'] = {};
+    handlers[NOTIFY_CHANNELS.channel] = (payload) => {
+      const notice = parseChannelNotice(payload);
+      if (notice === undefined) return;
+      if (notice.kind === 'drain') registryInner.requestDrain(notice.agentId);
+      else void crossPodRelay?.drain(notice.agentId);
+    };
+    if (revocationInner !== undefined) {
+      handlers[NOTIFY_CHANNELS.access] = (payload) => {
+        const agentId = parseAccessNotice(payload);
+        if (agentId !== undefined) void revocationInner.redecide(agentId);
+      };
+    }
+    crossPodListeners = createPgListeners({ pool: crossPod.pool, handlers, log: app.log });
+    crossPodRelay.start();
+    app.addHook('onClose', async () => {
+      crossPodRelay?.stop();
+      await crossPodListeners?.close();
+    });
+  }
+  // The registry wrapper owns the notice format; this import keeps app.ts's
+  // own use of it explicit for the tests that assert the payload shape.
+  void encodeChannelNotice;
 
   if (options?.term) {
     registerTermRoutes(app, {

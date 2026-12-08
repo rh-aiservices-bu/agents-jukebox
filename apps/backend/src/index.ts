@@ -8,6 +8,7 @@ import {
 import { deriveDeleteBudgetMs } from './agents/delete-budget.js';
 import {
   bindAgentStore,
+  configureAgentLockPool,
   createAgentAccess,
   createAgentRuntime,
   createAgentVolumes,
@@ -96,6 +97,7 @@ import {
   bindSessionPermissionStore,
   bindSessionRetention,
   bindSessionStores,
+  type CrossPodWire,
   channelProviderName,
   createChannelRegistry,
   createPermissionSweeper,
@@ -123,6 +125,9 @@ async function run(): Promise<void> {
   const shutdownConfig = loadShutdownConfig(process.env);
   const dbConfig = loadDatabaseConfig(process.env);
   const db = createPool(dbConfig);
+  // #271 — configuration/delete writes serialize across replicas on a
+  // PostgreSQL advisory lock (the in-process chain stays the DB-free path).
+  configureAgentLockPool(db);
   // #367 — offering provisioning: one resolver (with the configured approved
   // sources) and the idempotency ledger the from-offering route binds.
   const offerings = createOfferings(config.offerings ?? DEFAULT_OFFERINGS_CONFIG);
@@ -196,8 +201,12 @@ async function run(): Promise<void> {
   // decision route, the sweeper and the channel all read: the in-process
   // event bus and the live-channel registry (built once, not per surface).
   const sessionPermissions = bindSessionPermissionStore(db);
+  // #271 — `sessionBus` stays the single-pod fallback; when `crossPod` is
+  // wired, app.ts replaces it with the Postgres bus and the cluster
+  // registry and reports both through this object (read after createApp).
   const sessionBus = createSessionBus();
   const channelRegistry = createChannelRegistry();
+  const crossPodWire: CrossPodWire = {};
   // #374 — the one in-process terminal-attachment registry: the term routes'
   // per-agent cap/bookkeeping and the idle sweep's evidence read.
   const termAttachments = createTermAttachments();
@@ -530,6 +539,10 @@ async function run(): Promise<void> {
       ...sessionStores,
       api: sessionApiStores,
       bus: sessionBus,
+      // #271 — the app builds the cross-pod bus, the cluster registry and
+      // the LISTEN connections over this pool, and hands them back through
+      // `wire` for the reconciler and the sweeper below.
+      crossPod: { pool: db, wire: crossPodWire },
       registry: channelRegistry,
       permissions: sessionPermissions,
       // #361 — the session presence tier: the channel writes it on a stored
@@ -603,7 +616,9 @@ async function run(): Promise<void> {
     runtime: agentRuntime,
     // #373 — the same registry the channel endpoint writes; supervision reads
     // a live channel as proof that no exec is needed (in-process read).
-    channels: channelRegistry,
+    // #271 — the cluster wrapper: its `requestDrain` also tells the pod that
+    // holds a channel elsewhere (the reconcile step may run on this pod).
+    channels: crossPodWire.registry ?? channelRegistry,
     // #374 — the idle rule's inputs and its ONE system-actor line (ADR-015
     // amendment): `auditSystem` writes `actor: 'system'` last, once per
     // committed guarded stop, never on a retry or an observation.
@@ -641,8 +656,8 @@ async function run(): Promise<void> {
   // line with option `expired` per expiry (the documented non-route emitter).
   const permissionSweeper = createPermissionSweeper({
     stores: sessionPermissions,
-    bus: sessionBus,
-    channels: channelRegistry,
+    bus: crossPodWire.bus ?? sessionBus,
+    channels: crossPodWire.registry ?? channelRegistry,
     timeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
     log: app.log,
     audit: (fields) => auditLog(app.log, AUDIT_EVENTS.sessionPermission, fields),

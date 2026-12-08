@@ -97,31 +97,47 @@ Mounted Secrets (file paths, invariant 3 — never a value):
 | `agents-jukebox-session` | `/etc/agents-jukebox-auth/session-secret` |
 | `agents-jukebox-console-client` (confidential mode only; the console **web** client's secret) | `/etc/agents-jukebox-auth/client-secret` |
 
-Single-replica: `replicaCount: 1` still stands, for three per-pod facts —
-not for the session or the tickets. The session is an HttpOnly signed
-cookie with no server-side state, so it was never a per-pod blocker.
-`/term` upgrade tickets are shared now (#101): PostgreSQL `term_tickets`
-(migration `016`) stores only `sha256(ticket)`, a mint on any pod is
-consumed on another by one atomic `DELETE … RETURNING`, and the 30 s TTL
-plus a purge of expired rows on every mint bounds the table — single use
-holds across replicas and under concurrency, so ticket statelessness is no
-longer a reason for one replica. What remains per pod: (1) `#179`'s
-per-agent config/delete locks and the credential/approval locks
-(`agents/agent-lock.ts`) — no DB-level lock guard is built for those;
-during a rollout the reconciler's DB lease (#372, ADR-018) is cross-pod
-but the config writes are not, so two pods can still race a config PUT;
-(2) the live-revocation registry
-(`term/revocation.ts`) — a share replacement closes only the sockets
-registered on the pod that served it; (3) the per-agent/per-user socket
-caps (`socketsByAgent`/`socketsBySub`, `term/term.ts`) — two pods double
-the effective cap. Lifecycle is **no longer** a per-pod fact: start/stop/
-recreate write the desired state and a PostgreSQL-leased reconciler
-converges the sandbox, so #271 still holds for the other three facts, not
-for lifecycle. The chart pins no pod update strategy, so
-Kubernetes' default RollingUpdate briefly runs old and new pods side by
-side during a rollout — inside that window the config locks, the
-registry and the caps are per pod. Scaling out (or a long-lived two-pod
-window) needs those three shared, not the ticket store.
+**Multi-replica (#271).** The chart's `replicaCount` defaults to `1`, but
+the console supports `2` replicas: the session is an HttpOnly signed cookie
+with no server-side state, `/term` tickets are shared (#101, PostgreSQL
+`term_tickets`), lifecycle is a PostgreSQL-leased reconciler (#372,
+ADR-018), and the three per-pod facts that used to forbid it are now
+shared:
+
+- **configuration/delete/credential/approval locks** (`#179`) — a
+  PostgreSQL session advisory lock on `hashtext(key)` once the bootstrap
+  calls `configureAgentLockPool` (the in-process FIFO chain stays the
+  DB-free test path). Two pods cannot both hold one agent's write lock;
+  cross-pod acquisition order is not FIFO, which the invariant does not
+  need;
+- **session channel delivery** — the channel lives on one pod; another
+  pod's `requestDrain` announces `drain:<agentId>` on `jukebox_channel`,
+  the holding pod runs its ordered outbox walk, and a direct frame
+  (permission answer, save-point request, skill confirmation) is written to
+  `channel_frames` (migration `042`) and drained by the holding pod in id
+  order. A lost notice is repaired by the 30 s poll;
+- **session events** — `jukebox_session_events` carries the session id and
+  seq; every other pod loads that row and delivers it to its local streams,
+  and a lost notice is repaired by the stream's backlog read;
+- **revocation** — a share replacement closes this pod's sockets and
+  streams, then announces `access:<agentId>`; every other pod re-decides
+  its own attachments within the same bound.
+
+Remaining per-pod facts, documented rather than hidden: the terminal and
+stream **caps** (`socketsByAgent`/`socketsBySub`, `term/term.ts`,
+`sessionMaxStreams*`) are per pod, so `replicaCount: 2` doubles the
+effective total (2× the chart's value); the **file-transfer** chunk path
+(`sendAsync`) is local-pod only — a file transfer must start on the pod
+that holds the agent's channel, and cross-pod it answers the files
+routes' typed refusal instead of a partial stream; the **boot-time session
+tier clear** runs once per pod and can transiently clear a tier another
+pod wrote until that agent's next status event; and the
+terminal-attachment registry stays in-process (the DB guard is the
+cross-replica safety — ADR-018's residual). The gateway's admission
+ceiling (#145) applies per service principal, shared by both pods.
+Kubernetes' default RollingUpdate runs old and new pods side by side
+during a rollout; that window is now safe for the four shared facts
+above.
 
 `repos-pvc`: the Phase 0–2 shared claim is no longer rendered (removed in
 M8 item 8.7, #83); an upgraded install keeps it orphaned until an
@@ -865,8 +881,10 @@ seams, and the projection and lease live in `agent_runtime` (the intent is
 `running_since`). One loop runs per console replica,
 and every replica is safe on the lifecycle path: a due row is claimed with
 `FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
-holder-checked. Configuration writes, the revocation registry and the socket
-caps are still per pod, so `replicaCount: 1` stays for those.
+holder-checked. Configuration writes, revocation and session delivery are
+shared across replicas (#271, § Console topology); the socket caps stay
+per pod (the effective total doubles with two replicas). The chart's
+`replicaCount` defaults to `1`.
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
@@ -966,9 +984,9 @@ saving that row are the owner's gate step, and neither is a chart value.
 
 A committed stop writes exactly one `agent.stop` line with `reason: 'idle'`
 and `actor: 'system'` (ADR-015 amendment). The terminal-attachment registry
-is in-process: the console runs one replica, so an attachment on another
-replica would be invisible (the DB guard is the only cross-replica safety) —
-a documented residual, ADR-018.
+is in-process: the attachment registry is in-process, so an attachment
+on another replica is invisible to the idle sweep (the DB guard is the only
+cross-replica safety) — a documented residual, ADR-018.
 
 ### Session channel bound (#353)
 
@@ -1801,11 +1819,10 @@ PVC is **retained on uninstall** (no `volumeClaimTemplates` cleanup) —
 delete it manually to fully tear down a release. The migration step
 alone is safe under multiple pods: the migration runner serialises on
 a Postgres advisory lock, so the first console pod to reach
-`runMigrations` wins and the rest no-op — this does not lift the
-`replicaCount: 1` requirement from [§ Console topology](#console-topology),
-which is about `#179`'s in-process locks, the per-pod revocation
-registry and the per-pod socket caps — not migrations; `/term` tickets are
-shared now (`#101`, `016`). The first console pod may restart a few times
+`runMigrations` wins and the rest no-op. `replicaCount: 2` is supported
+([§ Console topology](#console-topology)); the remaining per-pod facts are
+the socket caps and the local-pod file-transfer path, not migrations;
+`/term` tickets are shared (`#101`, `016`). The first console pod may restart a few times
 until PostgreSQL's readiness probe passes — this is expected, not a
 failure.
 
@@ -2162,11 +2179,10 @@ on them — unlike the PostgreSQL exactly-one-of guard above), but
 startup (`loadAuthConfig` requires both). The session is a stateless
 signed cookie (ADR-011 as amended by issue #74) — no server-side
 revocation, no refresh; expiry forces re-login. See
-[§ Console topology](#console-topology) for the single-replica
-constraint this depends on: the session stays a stateless signed cookie;
-the console still runs one replica for the three per-pod facts named
-there (#179's locks, the revocation registry, the socket caps) —
-`/term` tickets are shared now (#101).
+[§ Console topology](#console-topology): the session stays a
+stateless signed cookie; with `replicaCount: 2` the locks, revocation and
+session delivery are shared (#271), and the socket caps stay per pod —
+`/term` tickets are shared (#101).
 
 **Logout.** See
 [`keycloak-configuration.md` § Logout](keycloak-configuration.md#logout)

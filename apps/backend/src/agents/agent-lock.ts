@@ -1,16 +1,22 @@
-// #179 — the per-agent config/delete lock: an in-process keyed mutex.
+// #179 — the per-agent config/delete lock.
 //
-// Grounding: the console is ONE replica (docs/architecture/deployment.md
-// § Console topology, `replicaCount: 1`); every racing operation is a
-// closure in this same Node event loop, so a FIFO promise chain per key
-// orders them all. The chart pins no pod update strategy, so Kubernetes'
-// default RollingUpdate runs the old and new pods concurrently during a
-// rollout window — one replica at steady state, two during that window —
-// and a lock held on one pod does not serialize operations landing on
-// the other (the per-process mutexes are not shared across pods;
-// documented residual, not built here). Pinning `strategy: Recreate` in
-// the chart is the literal alternative if a rollout ever shows a cross-pod
-// race.
+// Two implementations behind one function:
+//
+// - The in-process FIFO promise chain below is the DB-free path (unit tests
+//   and any app without a pool). Its serialization covers this Node process
+//   only.
+// - #271 (28.2) — once the bootstrap calls `configureAgentLockPool`, the
+//   lock is a PostgreSQL session advisory lock keyed by `hashtext(key)`:
+//   every replica serializes on the same lock, so a RollingUpdate window or
+//   a two-replica deployment can no longer admit two writers for one agent.
+//   The wait is a bounded try/poll loop (the waitMs bound applies to
+//   acquisition only, never to the held fn — its gateway calls have their
+//   own deadlines), and a caller that times out never runs its fn. Cross-pod
+//   order is not FIFO (the DB grants a released lock to a poller), which is
+//   weaker than the in-process chain but sufficient for the invariant this
+//   lock protects: two writers for one agent never overlap.
+//   Cost: a waiter holds a pool connection while it polls; configuration
+//   writes are rare and the wait is bounded by `waitMs` (30 s default).
 //
 // #372 — lifecycle no longer takes this lock: the reconciler's PostgreSQL
 // lease (reconciler/lease.ts, ADR-018) serializes lifecycle across replicas.
@@ -39,6 +45,8 @@
 //   (fix round 1: the tail replaces the fn with the same rejection) —
 //   a 409 `agent_busy` refuses the queued operation outright; it never
 //   executes later.
+
+import type { Pool } from 'pg';
 
 export interface AgentLockConfig {
   lockWaitMs: number;
@@ -92,6 +100,58 @@ export function networkApprovalLockKey(agentId: string): string {
   return `network-approval:${agentId}`;
 }
 
+// #271 — the pool the advisory-lock path checks out from. Set once by the
+// bootstrap; unset keeps every caller on the in-process chain.
+let advisoryPool: Pick<Pool, 'connect'> | undefined;
+
+/** #271 — the production switch: after this call every `withAgentLock`
+ *  serializes across replicas on the database. Idempotent; tests call it
+ *  with a fake or not at all. */
+export function configureAgentLockPool(pool: Pick<Pool, 'connect'> | undefined): void {
+  advisoryPool = pool;
+}
+
+const ADVISORY_POLL_MS = 40;
+
+/** The cross-replica path: a session advisory lock on a checked-out
+ *  connection, acquired by polling until `waitMs` expires. The lock is
+ *  released on every exit (a destroyed connection releases it server-side
+ *  too). */
+async function withAdvisoryLock<T>(
+  pool: Pick<Pool, 'connect'>,
+  key: string,
+  waitMs: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let destroy = false;
+  try {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const result = await client.query<{ ok: boolean }>(
+        'SELECT pg_try_advisory_lock(hashtext($1)::bigint) AS ok',
+        [key],
+      );
+      if (result.rows[0]?.ok === true) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new AgentLockWaitTimeoutError(waitMs);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(ADVISORY_POLL_MS, remaining)));
+    }
+    try {
+      return await fn();
+    } finally {
+      try {
+        await client.query('SELECT pg_advisory_unlock(hashtext($1)::bigint)', [key]);
+      } catch {
+        // A broken connection ends the session and the lock with it.
+        destroy = true;
+      }
+    }
+  } finally {
+    client.release(destroy);
+  }
+}
+
 // Module-local chain registry: key → the tail promise of everything queued
 // for that key so far. An entry disappears once its tail settles (identity
 // guard below), so quiescent keys cost nothing.
@@ -134,6 +194,9 @@ export async function withAgentLock<T>(
   waitMs: number,
   fn: () => Promise<T>,
 ): Promise<T> {
+  if (advisoryPool !== undefined) {
+    return withAdvisoryLock(advisoryPool, key, waitMs, fn);
+  }
   // SYNCHRONOUS tail registration: every caller chains its slot behind
   // the registered tail in the same tick it calls withAgentLock — two
   // callers in one tick can never observe the same predecessor (the

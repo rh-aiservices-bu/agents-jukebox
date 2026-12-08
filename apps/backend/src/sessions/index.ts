@@ -204,7 +204,24 @@ export function bindSessionRetention(db: TransactionalDb): {
   };
 }
 
-export { createSessionBus, type SessionBus } from './bus.js';
+export {
+  createPostgresSessionBus,
+  createSessionBus,
+  type PostgresSessionBus,
+  type SessionBus,
+  type SessionEventReader,
+} from './bus.js';
+import type { ChannelRegistry } from './registry.js';
+import type { SessionBus } from './bus.js';
+
+/** #271 — the instances app.ts builds for the multi-replica seam, handed
+ *  back to the bootstrap: the reconciler, the permission sweeper and the
+ *  boot-time tier clear are wired after `createApp` and must use the same
+ *  cluster registry and bus the routes and the channel use. */
+export interface CrossPodWire {
+  registry?: ChannelRegistry;
+  bus?: SessionBus;
+}
 export {
   type ChannelLog,
   type DeliveredFirstTask,

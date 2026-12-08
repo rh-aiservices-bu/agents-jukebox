@@ -1,3 +1,8 @@
+# #271 — 1 is the default; 2 is supported (the session bus, channel relay,
+# revocation and configuration locks are cross-replica). The per-pod socket
+# caps double with two replicas, and a file transfer must start on the pod
+# holding the agent's channel (docs/architecture/deployment.md § Console
+# topology). `2` also scales the maas-proxy, which is stateless.
 replicaCount: 1
 
 # Renamed from `backend:` in #72 (single image); a values overlay

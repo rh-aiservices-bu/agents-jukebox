@@ -361,6 +361,23 @@ export async function listSessionEvents(
   return result.rows.map(toEvent);
 }
 
+/** #271 — one stored event by `(sessionId, seq)`, for the cross-pod
+ *  notification receiver (the notice names the row; the payload is never in
+ *  the notice). Undefined when the row is gone (retention) or belongs to
+ *  another schema. */
+export async function getSessionEvent(
+  db: Queryable,
+  sessionId: string,
+  seq: number,
+): Promise<SessionEvent | undefined> {
+  const result = await db.query<SessionEventDbRow>(
+    `SELECT ${EVENT_COLUMNS} FROM session_events WHERE session_id = $1 AND seq = $2`,
+    [sessionId, seq],
+  );
+  const row = result.rows[0];
+  return row === undefined ? undefined : toEvent(row);
+}
+
 export async function countSessionEvents(db: Queryable, sessionId: string): Promise<number> {
   const result = await db.query<{ n: number }>(
     'SELECT count(*)::int AS n FROM session_events WHERE session_id = $1',

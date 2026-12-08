@@ -507,6 +507,18 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               if (err instanceof Error && err.name === 'AgentCredentialConnectionTakenError') {
                 return reply.code(409).send(CREDENTIAL_CONNECTION_TAKEN);
               }
+              // #444 — the cross-replica unique index refused a duplicate env
+              // var; the same typed 400 as the pre-insert guard (never a 500).
+              if (err instanceof Error && err.name === 'AgentCredentialEnvVarTakenError') {
+                return reply
+                  .code(400)
+                  .send(
+                    agentError(
+                      'credential_env_var_conflict',
+                      `${fields.envVar} is already used by another credential on this agent; choose a different environment variable name`,
+                    ),
+                  );
+              }
               throw err;
             }
             // #191 — one composition for create, refresh and the list marker.
