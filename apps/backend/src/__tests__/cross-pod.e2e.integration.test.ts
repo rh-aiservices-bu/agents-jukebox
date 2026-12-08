@@ -24,6 +24,7 @@ import type { SessionClaims } from '../auth/session.js';
 import { createAgent, upsertUser } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { listUndeliveredOutbox, markOutboxDelivered } from '../db/stores/session-outbox-store.js';
+import type { CrossPodWire } from '../sessions/index.js';
 import {
   bindSessionApiStores,
   bindSessionDrainGuard,
@@ -46,7 +47,11 @@ import {
 
 const OWNER: SessionClaims = { sub: 'owner-sub', username: 'owner', groups: [] };
 
-async function buildPod(pool: Pool, registry: ChannelRegistry): Promise<FastifyInstance> {
+async function buildPod(
+  pool: Pool,
+  registry: ChannelRegistry,
+  wire: CrossPodWire = {},
+): Promise<FastifyInstance> {
   return createApp({
     auth: await testAuthDeps(),
     agents: {
@@ -66,7 +71,7 @@ async function buildPod(pool: Pool, registry: ChannelRegistry): Promise<FastifyI
       sessionResumeSupported: async () => false,
       drainGuard: bindSessionDrainGuard(pool),
       registry,
-      crossPod: { pool },
+      crossPod: { pool, wire },
     },
   });
 }
@@ -93,7 +98,7 @@ async function seed(pool: Pool): Promise<{ agent: Agent; sessionId: string }> {
   return { agent, sessionId };
 }
 
-async function settle<T>(check: () => T | undefined, timeoutMs = 5_000): Promise<T> {
+async function settle<T>(check: () => T | undefined, timeoutMs = 8_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = check();
@@ -147,7 +152,9 @@ describeWithDatabase('#271 two application instances', () => {
     schema = undefined;
   });
 
-  it('delivers a prompt posted on B through A, which holds the channel', async () => {
+  it('delivers a prompt posted on B through A, which holds the channel', {
+    timeout: 30_000,
+  }, async () => {
     schema = await createTestSchema();
     const poolA = schema.createPool(6);
     const poolB = schema.createPool(6);
@@ -184,9 +191,14 @@ describeWithDatabase('#271 two application instances', () => {
     registryA.register(agent.id, socket as unknown as import('ws').WebSocket, () => void walk());
     registryA.markReady(agent.id, socket as unknown as import('ws').WebSocket);
 
-    const appA = await buildPod(poolA, registryA);
+    const wireA: CrossPodWire = {};
+    const appA = await buildPod(poolA, registryA, wireA);
     const appB = await buildPod(poolB, createChannelRegistry());
     try {
+      // Both pods subscribed before the notice is published (production
+      // repairs a racily lost notice with the 30 s outbox poll).
+      await wireA.listenersReady;
+
       const asOwnerB = sessionHeaders(appB, OWNER);
       const res = await appB.inject({
         method: 'POST',
@@ -212,17 +224,21 @@ describeWithDatabase('#271 two application instances', () => {
     }
   });
 
-  it('an event stored through A reaches a stream opened on B', async () => {
+  it('an event stored through A reaches a stream opened on B', { timeout: 30_000 }, async () => {
     schema = await createTestSchema();
     const poolA = schema.createPool(6);
     const poolB = schema.createPool(6);
     await runMigrations(poolA, { dir: MIGRATIONS_DIR, log: () => {} });
     const { agent, sessionId } = await seed(poolA);
+    const wireB: CrossPodWire = {};
     const appA = await buildPod(poolA, createChannelRegistry());
-    const appB = await buildPod(poolB, createChannelRegistry());
+    const appB = await buildPod(poolB, createChannelRegistry(), wireB);
     await appA.listen({ port: 0, host: '127.0.0.1' });
     await appB.listen({ port: 0, host: '127.0.0.1' });
     try {
+      // The stream's pod must be subscribed before the event is published.
+      await wireB.listenersReady;
+
       const asOwnerB = sessionHeaders(appB, OWNER);
       const sse = await openSse(appB, agentSessionStreamPath(agent.id, sessionId), asOwnerB.cookie);
       await settle(() => (sse.ids.length === 0 ? true : undefined), 500).catch(() => undefined);

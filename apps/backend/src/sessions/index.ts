@@ -220,6 +220,9 @@ export {
 export interface CrossPodWire {
   registry?: ChannelRegistry;
   bus?: SessionBus;
+  /** Resolves when the pod's LISTEN connection is subscribed (a test seam;
+   *  a notice published before it is repaired by the backlog/polls). */
+  listenersReady?: Promise<void>;
 }
 export {
   type ChannelLog,

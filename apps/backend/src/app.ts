@@ -748,6 +748,7 @@ export async function registerRoutes(
       };
     }
     crossPodListeners = createPgListeners({ pool: crossPod.pool, handlers, log: app.log });
+    if (crossPod.wire !== undefined) crossPod.wire.listenersReady = crossPodListeners.ready;
     crossPodRelay.start();
     // #271 — the revocation safety net: a lost `access:<agentId>` notice (a
     // listener reconnect, a failed notify) must not leave a revoked socket
