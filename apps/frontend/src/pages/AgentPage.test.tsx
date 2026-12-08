@@ -220,6 +220,10 @@ describe('AgentPage', () => {
     const summary = {
       ...toSummary(running),
       status: 'running' as const,
+      // #508 — a running agent's chat is ready once the reconciler recorded a
+      // connected channel; without the phase the Chat tab honestly shows
+      // "connecting" and withholds its start control.
+      channelState: 'connected' as const,
       presence: makePresence({ state: 'working', kind: undefined, msg: undefined }),
     };
     stubApi(

@@ -12,6 +12,7 @@
  * untrusted and rendered as sanitised Markdown (`Message`).
  */
 import type {
+  AgentChannelState,
   AgentStatus,
   SessionAcceptedResponse,
   SessionStatusEvent,
@@ -59,6 +60,7 @@ import {
 } from '../lib/sessionApi';
 import './chat.css';
 import { Composer } from './Composer';
+import { type ChatPhase, chatPhaseOf } from './chatPhase';
 import { FilesPanel } from './FilesPanel';
 import { MessageList } from './MessageList';
 import { SessionList } from './SessionList';
@@ -219,6 +221,34 @@ function WakeBanner({
   return null;
 }
 
+// #508 — the chat tab's readiness placeholder. The empty chat offers its
+// start control only once the agent is `ready`; while it is starting or the
+// channel is still connecting it renders this `role="status"`/skeleton block
+// (the pattern the conversation's own connecting state uses) and no start
+// control (#S23: the 20 s grace was otherwise invisible). The visible copy
+// stays apart from the WakeBanner's "Starting the agent…": the banner is the
+// actionable wake surface (notice, deadline, Retry), this is the chat
+// placeholder.
+const CHAT_PHASE_PRESENTATION: Record<
+  Exclude<ChatPhase, 'ready'>,
+  { label: string; text: string }
+> = {
+  starting: { label: 'Starting the agent', text: 'Waiting for the agent to start…' },
+  connecting: { label: 'Connecting to the agent', text: 'Connecting to the agent…' },
+};
+
+function ChatPhaseNotice({ phase }: { phase: Exclude<ChatPhase, 'ready'> }): ReactElement {
+  const presentation = CHAT_PHASE_PRESENTATION[phase];
+  return (
+    <div className="aj-chat-state" role="status" aria-label={presentation.label}>
+      <Skeleton height="1em" screenreaderText="Loading the chat" />
+      <Skeleton height="1em" />
+      <Skeleton height="1em" />
+      <Content component={ContentVariants.p}>{presentation.text}</Content>
+    </div>
+  );
+}
+
 export interface ChatProps {
   agentId: string;
   /** Absent = no session yet: the empty state with the start control. */
@@ -227,6 +257,12 @@ export interface ChatProps {
    *  (mount-only tests and pre-#375 call sites); AgentPage always passes the
    *  live status. */
   agentStatus?: AgentStatus;
+  /** #508 — the live chat-channel phase (`AgentSummary.channelState`) from
+   *  the page's polled summary; with `agentStatus` it decides the
+   *  starting / connecting / ready phase (`chatPhaseOf`). Default
+   *  `'connected'` = inert (mount-only tests and pre-#508 call sites);
+   *  AgentPage always passes the live value. */
+  channelState?: AgentChannelState | null;
   /** #375 — wake on open (default true). AgentPage passes false for a
    *  metadata-only administrator, who never reads or writes this chat. */
   wakeOnOpen?: boolean;
@@ -552,11 +588,16 @@ export function Chat({
   agentId,
   sessionId,
   agentStatus = 'running',
+  channelState = 'connected',
   wakeOnOpen = true,
   streamFactory,
   canDelete = false,
 }: ChatProps): ReactElement {
   const narrow = useIsNarrow();
+  // #508 — the chat tab's readiness phase; `null` = not a readiness
+  // transition (off/error/stopping or a non-chat composition) and the
+  // existing empty state stands.
+  const phase = chatPhaseOf(agentStatus, channelState);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [created, setCreated] = useState<CreatedSession | undefined>(undefined);
   const [creating, setCreating] = useState(false);
@@ -1323,16 +1364,23 @@ export function Chat({
             </div>
           ) : null}
           <ChatHint />
-          <EmptyState titleText="Start a conversation" headingLevel="h3">
-            <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
-            <EmptyStateFooter>
-              <EmptyStateActions>
-                <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
-                  Start session
-                </Button>
-              </EmptyStateActions>
-            </EmptyStateFooter>
-          </EmptyState>
+          {/* #508 — while the agent is starting or its chat channel is not
+              connected, the chat placeholder stands in for the empty state's
+              start control (S23: the 20 s grace used to offer one). */}
+          {phase === 'starting' || phase === 'connecting' ? (
+            <ChatPhaseNotice phase={phase} />
+          ) : (
+            <EmptyState titleText="Start a conversation" headingLevel="h3">
+              <EmptyStateBody>Create a session to talk to this agent.</EmptyStateBody>
+              <EmptyStateFooter>
+                <EmptyStateActions>
+                  <Button variant="primary" isDisabled={creating} onClick={() => void create()}>
+                    Start session
+                  </Button>
+                </EmptyStateActions>
+              </EmptyStateFooter>
+            </EmptyState>
+          )}
           <WakeBanner
             wake={wake}
             agentStatus={agentStatus}

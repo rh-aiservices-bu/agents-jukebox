@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Agent,
+  AgentChannelState,
   AgentConfig,
   AgentDetail,
   AgentListResponse,
@@ -32,6 +33,7 @@ import {
   isChatCatalogDeclared,
   isExposureDeclared,
   memoryRemotePushEndpoint,
+  wireChannelState,
   wireErrorCode,
 } from '@agents-jukebox/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -528,7 +530,10 @@ function primaryInterfaceOf(
  *  warn — never a 5xx for a read that has an honest degraded answer (the
  *  `statusOfOrDegraded` shape). `errorCode` is the stored fixed code word
  *  behind a projected `error` (`wireErrorCode` drops anything that is not
- *  one), so the page can render the actionable remedy. */
+ *  one), so the page can render the actionable remedy. #508 — the resettable
+ *  chat-channel phase rides the same read (`wireChannelState`: the five-word
+ *  allow-list, else `null`), so the detail can show "connecting" before the
+ *  channel is up. */
 async function lifecycleOfOrDegraded(
   log: FastifyRequest['log'],
   runtime: Pick<AgentRuntime, 'lifecycleStateOf'>,
@@ -537,19 +542,21 @@ async function lifecycleOfOrDegraded(
   status: AgentStatus;
   state: LifecycleExtras | undefined;
   errorCode: string | null;
+  channelState: AgentChannelState | null;
 }> {
   try {
     const state = await runtime.lifecycleStateOf(agentId);
     return state === undefined
-      ? { status: 'error', state: undefined, errorCode: null }
+      ? { status: 'error', state: undefined, errorCode: null, channelState: null }
       : {
           status: projectAgentStatus(state),
           state,
           errorCode: wireErrorCode(state.lastError),
+          channelState: wireChannelState(state.channelState),
         };
   } catch (err) {
     log.warn({ agentId, err }, 'agent status: lifecycle read failed; reporting error');
-    return { status: 'error', state: undefined, errorCode: null };
+    return { status: 'error', state: undefined, errorCode: null, channelState: null };
   }
 }
 
@@ -875,6 +882,10 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
             wireErrorCode(states?.get(agent.id)?.lastError),
             names,
           ),
+          // #508 — the resettable chat-channel phase from the same
+          // `lifecycleStates` read (allow-listed; a degraded read has no
+          // state, so `null`). Never text.
+          channelState: wireChannelState(states?.get(agent.id)?.channelState),
           ...(primaryInterface !== undefined ? { primaryInterface } : {}),
           ...(appPath !== undefined ? { appPath } : {}),
           ...(pendingCounts?.has(agent.id)
@@ -1114,6 +1125,7 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
         status,
         state: lifecycle,
         errorCode,
+        channelState,
       } = await lifecycleOfOrDegraded(req.log, runtime, lookup.agent.id);
       // #201 — one presence read for the detail view; a failed read omits
       // the field and keeps the 200 (the list route's degradation
@@ -1170,6 +1182,9 @@ export function registerAgentRoutes(app: FastifyInstance, deps: AgentRouteDeps):
           lifecycle,
           errorCode,
         )),
+        // #508 — the resettable chat-channel phase from the same lifecycle
+        // read (allow-listed; absent/null = no phase recorded).
+        channelState,
         appPath: detailAppPath,
         ...(presence !== undefined ? { presence } : {}),
       });
