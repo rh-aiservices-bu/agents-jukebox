@@ -306,6 +306,69 @@ describeWithDatabase('#271 cross-pod delivery', () => {
     expect(events).toEqual(['first:start', 'first:end', 'second:start', 'second:end']);
   });
 
+  it('bounds the advisory-lock wait and never runs a timed-out fn', async () => {
+    schema = await createTestSchema();
+    const pool = schema.createPool(4);
+    await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+    configureAgentLockPool(pool);
+    // A real timer holds the lock: the point is the wall-clock deadline the
+    // production path uses, not a fake clock (the pool and the DB are real).
+    let ranSecond = false;
+    const held = withAgentLock('agent-id', 5_000, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await expect(
+      withAgentLock('agent-id', 50, async () => {
+        ranSecond = true;
+      }),
+    ).rejects.toMatchObject({ name: 'AgentLockWaitTimeoutError' });
+    expect(ranSecond).toBe(false);
+    await held;
+  });
+
+  it('drains relayed frames in id order', async () => {
+    schema = await createTestSchema();
+    const { agentId, pool } = await base(schema);
+    const registry = createChannelRegistry();
+    const sent: SessionFrame[] = [];
+    const socket = {
+      readyState: 1,
+      send: (payload: string) => sent.push(JSON.parse(payload) as SessionFrame),
+      on: () => {},
+      once: () => {},
+    };
+    registry.register(agentId, socket as unknown as import('ws').WebSocket);
+    registry.markReady(agentId, socket as unknown as import('ws').WebSocket);
+    const relay = createFrameRelay({
+      registry,
+      store: {
+        enqueue: (id, frame) => enqueueChannelFrame(pool, { agentId: id, frame }),
+        list: (id, limit) => listChannelFrames(pool, id, limit),
+        remove: (ids) => deleteChannelFrames(pool, ids),
+        agents: () => listChannelFrameAgents(pool),
+        purge: async () => 0,
+      },
+      notify: createNotifier(pool, log),
+      log,
+    });
+    try {
+      const first = { type: 'memory_remote_set', url: null, credentialName: null } as SessionFrame;
+      const second = { type: 'memory_remote_set', url: null, credentialName: null } as SessionFrame;
+      await enqueueChannelFrame(pool, { agentId, frame: first });
+      await enqueueChannelFrame(pool, { agentId, frame: second });
+      await relay.drain(agentId);
+      expect(sent.map((frame) => (frame as { type: string }).type)).toEqual([
+        'memory_remote_set',
+        'memory_remote_set',
+      ]);
+      expect(sent[0]).toEqual(first);
+      expect(sent[1]).toEqual(second);
+    } finally {
+      relay.stop();
+    }
+  });
+
   it('answers the typed env-var conflict when two pods insert the same env var (#444)', async () => {
     schema = await createTestSchema();
     const { agentId, pool } = await base(schema);

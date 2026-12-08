@@ -112,13 +112,16 @@ shared:
   need;
 - **session channel delivery** — the channel lives on one pod; another
   pod's `requestDrain` announces `drain:<agentId>` on `jukebox_channel`,
-  the holding pod runs its ordered outbox walk, and a direct frame
-  (permission answer, save-point request, skill confirmation) is written to
+  the holding pod runs its ordered outbox walk, and the two one-way frames
+  that may be addressed to a channel elsewhere (`revoked`,
+  `memory_remote_set`; never one carrying a credential) are written to
   `channel_frames` (migration `042`) and drained by the holding pod in id
-  order. A lost notice is repaired by the 30 s poll;
-- **session events** — `jukebox_session_events` carries the session id and
-  seq; every other pod loads that row and delivers it to its local streams,
-  and a lost notice is repaired by the stream's backlog read;
+  order. A permission decision is an outbox row: the deciding pod announces
+  the agent and the holding pod's walk delivers it. A lost notice is repaired by the 30 s poll;
+- **session events** — `jukebox_session_events` carries the session id, its
+  seq and a pod id (the pod id stops the publisher re-reading its own
+  write); every other pod loads that row and delivers it to its local
+  streams, and a lost notice is repaired by the stream's backlog read;
 - **revocation** — a share replacement closes this pod's sockets and
   streams, then announces `access:<agentId>`; every other pod re-decides
   its own attachments within the same bound.
@@ -127,13 +130,18 @@ Remaining per-pod facts, documented rather than hidden: the terminal and
 stream **caps** (`socketsByAgent`/`socketsBySub`, `term/term.ts`,
 `sessionMaxStreams*`) are per pod, so `replicaCount: 2` doubles the
 effective total (2× the chart's value); the **file-transfer** chunk path
-(`sendAsync`) is local-pod only — a file transfer must start on the pod
-that holds the agent's channel, and cross-pod it answers the files
-routes' typed refusal instead of a partial stream; the **boot-time session
-tier clear** runs once per pod and can transiently clear a tier another
-pod wrote until that agent's next status event; and the
-terminal-attachment registry stays in-process (the DB guard is the
-cross-replica safety — ADR-018's residual). The gateway's admission
+(`sendAsync`) and the **save-point / memory request-reply** path are
+local-pod only — the host's reply frame lands on the pod holding the
+channel, where that pod's broker has the waiter, so both must start on the
+channel pod and another pod answers their typed refusal (a file 502, a
+memory operation `io`) instead of a hang or a partial stream; the
+**reconciler's #373 live-channel proof** (`has`/`connectedSince`) is per pod
+— the lease holder may not hold the agent's channel, so a redundant exec is
+possible in that window (the DB presence tier the idle rules read is the
+cross-pod signal); the **boot-time session tier clear** runs once per pod and
+can transiently clear a tier another pod wrote until that agent's next
+status event; and the terminal-attachment registry stays in-process (the DB
+guard is the cross-replica safety — ADR-018's residual). The gateway's admission
 ceiling (#145) applies per service principal, shared by both pods.
 Kubernetes' default RollingUpdate runs old and new pods side by side
 during a rollout; that window is now safe for the four shared facts

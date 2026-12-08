@@ -90,7 +90,7 @@ interface PermissionLog {
   warn(obj: Record<string, unknown>, msg: string): void;
 }
 
-type ChannelSender = Pick<ChannelRegistry, 'has' | 'send'>;
+type ChannelSender = Pick<ChannelRegistry, 'has' | 'send' | 'requestDrain'>;
 
 function failure<S extends 400 | 404 | 409>(
   status: S,
@@ -153,7 +153,12 @@ function flushCommand(
   agentId: string,
   command: { id: string; payload: SessionCommand },
 ): void {
-  if (!channels.has(agentId)) return;
+  if (!channels.has(agentId)) {
+    // #271 — the channel may live on another pod: announce the committed
+    // row (the outbox is the source of truth) instead of dropping it.
+    channels.requestDrain(agentId);
+    return;
+  }
   try {
     channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
   } catch (err) {

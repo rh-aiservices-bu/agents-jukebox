@@ -92,7 +92,6 @@ import {
   createClusterRegistry,
   createClusterRevocation,
   createFrameRelay,
-  encodeChannelNotice,
   type FrameRelay,
   parseAccessNotice,
   parseChannelNotice,
@@ -654,6 +653,11 @@ export async function registerRoutes(
         createMemoryBroker({
           send: (agentId, frame) => channelRegistry.send(agentId, frame),
           log: (fields, message) => app.log.warn(fields, message),
+          // #271 — request/reply needs the channel on this pod (the result
+          // frame lands on the channel pod's broker).
+          ...(registryInner === undefined
+            ? {}
+            : { localChannel: (agentId: string) => registryInner.has(agentId) }),
         }));
   // #381 — one binding of the remote row store and the push credential relay:
   // the routes and the channel (hello config + push-time value) read the same
@@ -741,10 +745,6 @@ export async function registerRoutes(
       await crossPodListeners?.close();
     });
   }
-  // The registry wrapper owns the notice format; this import keeps app.ts's
-  // own use of it explicit for the tests that assert the payload shape.
-  void encodeChannelNotice;
-
   if (options?.term) {
     registerTermRoutes(app, {
       ...options.term,

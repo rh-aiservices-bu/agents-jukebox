@@ -28,6 +28,13 @@ import type { ChannelRegistry } from './registry.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** The frames the relay may carry cross-pod: one-way, no credential, no
+ *  reply expectation. Everything else stays local — a request/reply op
+ *  (`memory_push`/`memory_remote_set` replies, `file_list`) needs the waiter
+ *  and the channel on the same pod, and `memory_push` can carry the relayed
+ *  credential VALUE, which must never reach a table (invariant 3). */
+const RELAYABLE_FRAME_TYPES = new Set(['revoked', 'memory_remote_set']);
+
 export type ChannelNotice = { kind: 'drain'; agentId: string } | { kind: 'frame'; agentId: string };
 
 export function encodeChannelNotice(kind: 'drain' | 'frame', agentId: string): string {
@@ -175,6 +182,8 @@ export function createClusterRegistry(
     connectedSince: (agentId) => inner.connectedSince(agentId),
     send(agentId, frame) {
       if (inner.has(agentId)) return inner.send(agentId, frame);
+      // Never persist a frame that carries a credential value (invariant 3).
+      if (!RELAYABLE_FRAME_TYPES.has(frame.type)) return false;
       relay.enqueue(agentId, frame);
       return true;
     },
