@@ -45,6 +45,7 @@ import {
   listAgentSkillInstalls,
   recordAgentSkillInstall,
 } from '../db/stores/skill-install-store.js';
+import type { SessionBus } from './bus.js';
 import type {
   FirstTaskStore,
   SessionChannelDeps,
@@ -55,6 +56,7 @@ import type {
 } from './channel.js';
 import type { ChannelKeyStore } from './channel-credential.js';
 import type { SessionPermissionStore } from './permissions.js';
+import type { ChannelRegistry } from './registry.js';
 import type { RetentionLock, RetentionStores } from './retention.js';
 import type { SessionApiStores } from './service.js';
 
@@ -211,9 +213,6 @@ export {
   type SessionBus,
   type SessionEventReader,
 } from './bus.js';
-import type { ChannelRegistry } from './registry.js';
-import type { SessionBus } from './bus.js';
-
 /** #271 — the instances app.ts builds for the multi-replica seam, handed
  *  back to the bootstrap: the reconciler, the permission sweeper and the
  *  boot-time tier clear are wired after `createApp` and must use the same
