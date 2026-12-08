@@ -242,6 +242,25 @@
         }
       }
     },
+    "prepull": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "The opt-in catalog-pin pre-pull DaemonSet (#509). `enabled=false` (the default) renders no DaemonSet; with it on, every `images` entry is cached on every node.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Render one DaemonSet `<release>-prepull` that pulls every `prepull.images` pin on every node. The render fails naming this key's list when it is empty."
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^\\S+@sha256:[a-fA-F0-9]{64}$"
+          },
+          "description": "Full digest-pinned image refs (`<registry>/<repo>:<tag>@sha256:<64 hex>`) to cache on every node — normally the harness catalog pins from apps/backend/src/config.ts (DEFAULT_HARNESS_CATALOG), which docs/architecture/deployment.md § Pre-pulling the catalog pins names. An unpinned ref is rejected: the digest is the supply-chain guarantee (invariant 5)."
+        }
+      }
+    },
     "maasProxy": {
       "type": "object",
       "additionalProperties": true,

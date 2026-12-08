@@ -1,0 +1,67 @@
+{{- if .Values.prepull.enabled }}
+{{- /* #509 — OPT-IN catalog-pin pre-pull. One DaemonSet on every node; each
+       `prepull.images` pin is an initContainer whose ONLY job is to make the
+       kubelet pull it (`imagePullPolicy: IfNotPresent` + a no-op command the
+       image's shell exits immediately). The single hold container keeps the
+       pod Running on the first pin, so the pod introduces no image beyond the
+       pins themselves (a pod cannot have zero containers). No volumes, no
+       host namespaces, no privileges, no ServiceAccount token, and the
+       `operator: Exists` toleration covers a single-node cluster whose only
+       node is the control plane. Disabled by default: the default render's
+       object set stays byte-identical (CONTRIBUTING § Quality gate). To drop
+       a pin, or all of them, re-render: a changed list rolls the pods and the
+       kubelet pulls the new refs; disabling the feature removes the
+       DaemonSet. */}}
+{{- $images := .Values.prepull.images }}
+{{- if not $images }}
+{{- fail "prepull.images is empty: with prepull.enabled=true list the full digest-pinned catalog refs to cache on every node (docs/architecture/deployment.md § Pre-pulling the catalog pins)" }}
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "agents-jukebox.prepull.fullname" . }}
+  labels:
+    {{- include "agents-jukebox.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "prepull") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agents-jukebox.selectorLabels" (dict "Chart" .Chart "Release" .Release "Component" "prepull") | nindent 8 }}
+    spec:
+      # The pod only pulls images and holds: it never talks to the API server.
+      automountServiceAccountToken: false
+      # `sleep infinity` dies on SIGTERM, so there is nothing to drain.
+      terminationGracePeriodSeconds: 0
+      # Every node, including a control-plane node: the pre-pull is exactly as
+      # broad as the sandbox placement, and a single-node install must not be
+      # skipped.
+      tolerations:
+        - operator: Exists
+      initContainers:
+        {{- range $i, $image := $images }}
+        - name: prepull-{{ $i }}
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          # The image has to start once for the pull to happen; the harness base
+          # ships a POSIX shell (/bin/sh) next to the contract's /bin/bash.
+          command: ["/bin/sh", "-c", "true"]
+          # Restricted-v2, the console container's own context.
+          securityContext:
+            {{- toYaml $.Values.console.containerSecurityContext | nindent 12 }}
+        {{- end }}
+      containers:
+        - name: hold
+          image: {{ first $images | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c", "exec sleep infinity"]
+          securityContext:
+            {{- toYaml .Values.console.containerSecurityContext | nindent 12 }}
+          # One sleeping shell per node; the room goes to sandboxes.
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+{{- end }}

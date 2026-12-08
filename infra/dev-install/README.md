@@ -200,6 +200,24 @@ step 2). Setting the flag back to `false` and re-running `realm console`
 renders the public client id again and stops mounting the Secret; the
 Secret and Keycloak's stored web-client secret stay behind, unused.
 
+## Pre-pulling harness images (#509, opt-in)
+
+`install.sh` never writes `prepull.*`: caching the harness catalog pins on
+every node is an owner decision (node disk — ~2.5 GiB for the six shipped
+pins). The chart renders one DaemonSet when the release is installed with
+your own values overlay carrying the current digest-pinned pins. See
+[`docs/architecture/deployment.md` § Pre-pulling the catalog pins](../../docs/architecture/deployment.md#pre-pulling-the-catalog-pins-509)
+for the current pins, the command that re-reads them from
+`DEFAULT_HARNESS_CATALOG`, and the verify steps. The live cold-node row
+stays OWED without a fresh node.
+
+Note the recipe's own converge: `install.sh console` re-runs
+`helm upgrade --install --reset-values` from its generated values file, so it
+drops a manually applied `prepull` overlay (and with it the DaemonSet). Apply
+the overlay after the recipe's last console run — or turn it on in place with
+`helm upgrade --reuse-values -f prepull-values.yaml` — and expect a later
+`install.sh console` to remove it again.
+
 ## 4. Providers (user-only)
 
 Follow **[`providers.md`](providers.md)** yourself, in your own shell.

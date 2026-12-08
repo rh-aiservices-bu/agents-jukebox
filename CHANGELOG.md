@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(chart): an opt-in pre-pull of the harness catalog pins (#509, M37) —
+  `prepull.enabled=true` with `prepull.images` renders one DaemonSet
+  `<release>-prepull` that caches every listed digest-pinned ref on every node
+  (`imagePullPolicy: IfNotPresent`, one no-op initContainer per pin, and a
+  hold container on the first pin; no volumes, no host namespaces, no
+  privileges, no ServiceAccount token, all taints tolerated), so a pin change
+  or a fresh node no longer pays the pull inside a user's start. Off by
+  default, so the default render is unchanged; the six shipped pins and the
+  owner-run steps are in `docs/architecture/deployment.md` § Pre-pulling the
+  catalog pins, and the render fails on an empty list or an unpinned ref.
+
 - feat(usage): admin usage metering (#388, M28 28.3; migration 045) — one
   `agent_usage_daily` rollup is fed by two counts-only feeds: a stored
   `usage` session event upserts it inside the event's own transaction
@@ -24,6 +35,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   with a client-side CSV export. Counts only — no prompt, answer, tool or
   file content; proxy counts are unattributed (D1); budgets/limits are out
   of scope. The internal ingest is a named ADR-015 audit exemption.
+
 - feat(console): a connecting chat state between `running` and channel-ready
   (#508, M37) — the agent reads now carry the reconciler's resettable
   `channelState` (the five-word allow-list, `null` = an absence just began,
