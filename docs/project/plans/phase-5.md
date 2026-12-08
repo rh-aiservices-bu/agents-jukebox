@@ -46,8 +46,12 @@ owner to close it. Items 24.7, 24.8, 27.7, 29.8 and 30.1 to 30.3 are
 issues that existed before the phase and were scheduled into it on
 2026-12-03; like 28.2, their titles and bodies are unchanged and a spec
 comment places them in the plan. With them, every open issue of the
-repository belongs to a milestone, except #393: it only tracks an
-upstream OpenShell fix (see [Tracked, not scheduled](#tracked-not-scheduled)).
+repository belongs to a milestone. #393 only tracks an upstream OpenShell
+fix and sits in the tracker milestone M38 (created 2026-12-08; see
+[Tracked, not scheduled](#tracked-not-scheduled)).
+
+Milestones added after this plan was mirrored (M34–M36) are recorded on
+the tracker and in `status.md`; M37 and M38 are below.
 
 Read with:
 [`../../architecture/target-architecture.md`](../../architecture/target-architecture.md)
@@ -517,7 +521,41 @@ the first features that build on the session layer.
 | 28.5 | **First messaging channel: Telegram.** Spike S24 on identity and security, then a Telegram client of the session API limited to direct messages with the agent's owner, linked by a one-time code from the console. Two modes: notifications only (default, no conversation content) and full conversation (an administrator's choice). | Per the spike's verdict. | Live. |
 | 28.6 | **Documentation and stable step 0.10.0.** | The stable step is deployed and its scenario passes. | Docs gate; live. |
 
+### M37 — Cold start and idle sweep (S23 follow-ups)
+
+Added 2026-12-08 from spike S23 (#496). The warm cold path runs 21.1–21.8 s
+from `running` to the channel, of which the reconciler's 20 s post-grace
+exec is 20.5 s and the host boot is 0.26–0.50 s; start POST → channel is
+35.0–35.2 s (first start) and 28.8 s (wake), and the first ACP session
+costs 7.0 s. The six follow-ups are #505–#510.
+
+Order: #510 first (diagnose the idle sweep on a released image), then #505
+(start the host from the image; keep the grace for a dropped channel
+only), #506 (warm ACP at hello), #507 (1 s pending interval or
+wake-on-intent), #508 (a connecting state), #509 (pre-pull on pin change;
+owner-run Helm). #506 and #509 follow #505; #507 and #508 are independent.
+
+Gate: S23 rows A–D re-run on `aj-dev` after the egress preflight — wake →
+chat ready p50 ≤ 12 s, the first prompt loses ≈7 s of ACP init, the
+terminal unchanged on ocbox and hmbox; a live idle sweep stops a past-due
+agent. #509's live cold row stays OWED unless a fresh node is available.
+No release: it feeds the 0.10.0 step that M28 owns.
+
+### M38 — Upstream trackers (not scheduled)
+
+A tracker, not a delivery increment: no gate, no release, no milestone
+branch, and it never blocks another milestone. Issues whose only remaining
+work is an upstream fix or an external release live here. Member: #393
+(OpenShell 0.1.11 accepts an advisor proposal with no binary, so the
+approved rule matches no process; upstream
+ai-openshell/openshell#6212). Close an issue when the upstream fix lands
+and its re-test passes; close the milestone when empty.
+
 ### Tracked, not scheduled
+
+From 2026-12-08 these sit in **M38 — Upstream trackers (not scheduled)**,
+which carries no gate. The rule stays: never put an external release on a
+delivery milestone's gate.
 
 - **#393 — policy-advisor API proposals approve to an inert rule.** An
   OpenShell 0.1.11 limit, filed upstream (ai-openshell/openshell#6212)
