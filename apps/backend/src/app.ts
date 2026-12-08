@@ -649,13 +649,15 @@ export async function registerRoutes(
                       (row) => row.providerName,
                     );
               },
-              credentialNames: async (agentId) => {
+              credentials: async (agentId) => {
                 const credentialStore = agentsBlock.credentials?.store;
-                return credentialStore === undefined
-                  ? []
-                  : (await deriveCredentialEnvVars(credentialStore)(agentId)).map(
-                      (row) => row.name,
-                    );
+                if (credentialStore === undefined) {
+                  return [];
+                }
+                return (await credentialStore.list(agentId)).map((row) => ({
+                  name: row.name,
+                  ...(row.connectionId !== undefined ? { connectionId: row.connectionId } : {}),
+                }));
               },
               ...(agentsBlock.skillInstalls === undefined
                 ? {}
@@ -1050,7 +1052,10 @@ export async function registerRoutes(
                   : (await sharedRegistryStore.listAttachedSharedProviders(agentId)).map(
                       (provider) => provider.providerName,
                     ),
-              credentialNames: (await credentials.store.list(agentId)).map((entry) => entry.name),
+              credentials: (await credentials.store.list(agentId)).map((entry) => ({
+                name: entry.name,
+                ...(entry.connectionId !== undefined ? { connectionId: entry.connectionId } : {}),
+              })),
             });
             if (!setup.ready) {
               return;

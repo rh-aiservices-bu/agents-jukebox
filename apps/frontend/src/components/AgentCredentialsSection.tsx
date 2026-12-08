@@ -194,7 +194,12 @@ export function AgentCredentialsSection({
                   <DataListItemCells
                     dataListCells={[
                       <DataListCell key="name" id={nameId}>
-                        {cred.name} {cred.needsReEntry === true && <ProfileOutOfDateMarker />}
+                        {cred.name} {cred.needsReEntry === true && <ProfileOutOfDateMarker />}{' '}
+                        {cred.connectionId !== undefined && (
+                          <Label isCompact color="blue">
+                            {cred.connectionId}
+                          </Label>
+                        )}
                       </DataListCell>,
                       <DataListCell key="envVar">{cred.envVar}</DataListCell>,
                       <DataListCell key="hosts">

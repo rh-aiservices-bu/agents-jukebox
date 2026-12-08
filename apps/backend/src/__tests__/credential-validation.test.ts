@@ -4,6 +4,7 @@
 // (≠ #85's agent-env reserved list), exact-hosts-only, and the byte-exact
 // value. Every failure is a `Validated` left with the unified
 // `{ error: { code, message } }` body.
+import type { OfferingConnection } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 import type { CreateCredentialFields, Validated } from '../credentials/validation.js';
 import { parseCreateCredentialBody } from '../credentials/validation.js';
@@ -272,6 +273,62 @@ describe('parseCreateCredentialBody: invalid_body', () => {
     }
     expect(result.body.error.message).toBe(
       'request body must be a JSON object with name, envVar, hosts and value',
+    );
+  });
+});
+
+describe('parseCreateCredentialBody: #455 connection link', () => {
+  const connections: OfferingConnection[] = [
+    {
+      id: 'model',
+      kind: 'model',
+      source: 'organization',
+      bindingRef: 'org-model-default',
+      required: true,
+      description: 'Organization model',
+    },
+    {
+      id: 'github',
+      kind: 'tool',
+      source: 'user',
+      required: true,
+      description: 'GitHub token',
+    },
+  ];
+  const withConnections = (overrides: Record<string, unknown> = {}) =>
+    parseCreateCredentialBody(body(overrides), { connections });
+
+  it('accepts a link to a declared user connection', () => {
+    const result = withConnections({ name: 'my-github', connectionId: 'github' });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.value.connectionId).toBe('github');
+  });
+
+  it('an unknown connection id is refused', () => {
+    expectFail(
+      withConnections({ name: 'my-github', connectionId: 'gitlab' }),
+      'invalid_connection_link',
+    );
+  });
+
+  it('an organization connection cannot be satisfied by a credential', () => {
+    expectFail(
+      withConnections({ name: 'my-model', connectionId: 'model' }),
+      'invalid_connection_link',
+    );
+  });
+
+  it('a non-string connection id is refused', () => {
+    expectFail(withConnections({ name: 'my-github', connectionId: 42 }), 'invalid_connection_link');
+  });
+
+  it('with no declared connection the link is refused', () => {
+    expectFail(
+      parseCreateCredentialBody(body({ connectionId: 'github' })),
+      'invalid_connection_link',
     );
   });
 });

@@ -34,6 +34,7 @@ import {
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   normalizeAgentHost,
+  type OfferingConnection,
 } from '@agents-jukebox/shared';
 
 import { type AgentErrorBody, agentError } from '../agents/access.js';
@@ -45,6 +46,8 @@ export interface CreateCredentialFields {
   envVar: string;
   hosts: string[];
   value: string;
+  /** #455 — the explicit offering connection link, when supplied. */
+  connectionId?: string;
 }
 
 function fail<T>(code: string, message: string): Validated<T> {
@@ -106,23 +109,28 @@ const INVALID_VALUE_MESSAGE_PREFIX =
 export function parseCreateCredentialBody(
   body: unknown,
   options?: {
-    /** #369 r4 — the agent offering's declared connection ids: a name equal
-     *  to one of them follows the schema's id pattern (which may end in `-`)
-     *  instead of the user-name rules. */
-    connectionIds?: readonly string[];
+    /** #369 r4 / #455 — the agent offering's declared connections: a name
+     *  equal to one of their ids follows the schema's id pattern (which may
+     *  end in `-`) instead of the user-name rules, and `connectionId` may
+     *  only name a `source: user` connection. */
+    connections?: readonly OfferingConnection[];
   },
 ): Validated<CreateCredentialFields> {
-  if (!isPlainObject(body) || !hasOnlyKeys(body, ['name', 'envVar', 'hosts', 'value'])) {
+  if (
+    !isPlainObject(body) ||
+    !hasOnlyKeys(body, ['name', 'envVar', 'hosts', 'value', 'connectionId'])
+  ) {
     return fail(
       'invalid_body',
       'request body must be a JSON object with name, envVar, hosts and value',
     );
   }
-  const { name, envVar, hosts, value } = body;
+  const { name, envVar, hosts, value, connectionId } = body;
+  const declaredConnections = options?.connections ?? [];
   const connectionName =
     typeof name === 'string' &&
     isConnectionCredentialName(name) &&
-    (options?.connectionIds ?? []).includes(name);
+    declaredConnections.some((connection) => connection.id === name);
   if (
     typeof name !== 'string' ||
     name.length < 1 ||
@@ -169,7 +177,28 @@ export function parseCreateCredentialBody(
     // The message carries only the bounds, never the value or a prefix.
     return fail('invalid_value', INVALID_VALUE_MESSAGE_PREFIX);
   }
-  const fields: CreateCredentialFields = { name, envVar, hosts: dedupedHosts, value };
+  // #455 — the explicit link: only a declared USER connection can be
+  // satisfied by a relayed credential (an organization one is a provider).
+  if (connectionId !== undefined) {
+    const linked =
+      typeof connectionId === 'string' &&
+      declaredConnections.some(
+        (connection) => connection.id === connectionId && connection.source === 'user',
+      );
+    if (!linked) {
+      return fail(
+        'invalid_connection_link',
+        'connectionId must name a declared user connection of this agent',
+      );
+    }
+  }
+  const fields: CreateCredentialFields = {
+    name,
+    envVar,
+    hosts: dedupedHosts,
+    value,
+    ...(connectionId !== undefined ? { connectionId } : {}),
+  };
   return { ok: true, value: fields };
 }
 

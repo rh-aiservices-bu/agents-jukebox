@@ -45,6 +45,9 @@ export type CredentialModalMode =
       /** #369 — the setup page's connection id: the credential name is
        *  prefilled with it and read-only (the documented convention). */
       fixedName?: string;
+      /** #455 — the declared user connection this credential satisfies; the
+       *  setup computation then matches it by id, not by name. */
+      connectionId?: string;
     }
   | { kind: 'replace'; credential: AgentCredential };
 
@@ -65,6 +68,10 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
   const isReplace = mode.kind === 'replace';
   const existing = isReplace ? mode.credential : undefined;
   const fixedName = mode.kind === 'add' ? mode.fixedName : undefined;
+  // #455 — rotation must keep the link: replace mode re-creates the row from
+  // the existing credential's fields, and a dropped connectionId would reopen
+  // the setup entry it satisfied.
+  const linkedConnectionId = mode.kind === 'add' ? mode.connectionId : existing?.connectionId;
   const nameLocked = isReplace || fixedName !== undefined;
   const [name, setName] = useState(existing?.name ?? fixedName ?? '');
   const [envVar, setEnvVar] = useState(existing?.envVar ?? '');
@@ -120,7 +127,13 @@ export function CredentialModal({ agentId, mode, onClose, onSaved }: CredentialM
       setErrors(next);
       return;
     }
-    const body: CreateCredentialRequest = { name, envVar, hosts, value };
+    const body: CreateCredentialRequest = {
+      name,
+      envVar,
+      hosts,
+      value,
+      ...(linkedConnectionId !== undefined ? { connectionId: linkedConnectionId } : {}),
+    };
     setIsSubmitting(true);
     setRecreateFailed(false);
     setRecreateConflict(false);
