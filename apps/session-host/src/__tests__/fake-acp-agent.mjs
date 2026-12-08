@@ -3,12 +3,17 @@
 // dependencies: newline-delimited JSON-RPC 2.0 on stdio, one scenario per
 // invocation. It emits notifications and server→client requests so the real
 // AcpClient and adapter are exercised end to end.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+// #506 — one line per harness process, so a test can count real starts (the
+// AcpClient's cwd is the agent home, like prompts.log below).
+appendFileSync(join(process.cwd(), 'acp-init.log'), `${process.pid}\n`);
 
 const scenario = process.argv[2] ?? 'full';
 let requestId = 1000;
 let sessionCounter = 0;
+let initCounter = 0;
 let promptCount = 0;
 let pendingPrompt = null;
 const pendingReplies = new Map();
@@ -228,6 +233,18 @@ async function onPrompt(message) {
 
 async function handle(message) {
   if (message.method === 'initialize') {
+    initCounter += 1;
+    // #506 — the warm-up's initialize fails once. The retry is a new harness
+    // process, so the one-shot fact lives in the cwd (the host home), not in
+    // this process's memory.
+    if (
+      scenario === 'init-fail-once' &&
+      initCounter === 1 &&
+      !existsSync(join(process.cwd(), 'acp-init-failed.once'))
+    ) {
+      writeFileSync(join(process.cwd(), 'acp-init-failed.once'), '1');
+      return respondError(message.id, -32000, 'initialize failed');
+    }
     return respond(message.id, {
       protocolVersion: 1,
       agentCapabilities: { loadSession: true, promptCapabilities: {} },
@@ -236,13 +253,28 @@ async function handle(message) {
   }
   if (message.method === 'session/new') {
     sessionCounter += 1;
+    const sessionId = `ses_fake_${sessionCounter}`;
+    // #506 — warm-up bounds: one failed session/new, an exit after the reply,
+    // and an update for the (still unbound) warm id.
+    if (scenario === 'new-fail-once' && sessionCounter === 1) {
+      return respondError(message.id, -32000, 'session/new failed');
+    }
+    if (scenario === 'exit-after-new') {
+      respond(message.id, { sessionId });
+      setTimeout(() => process.exit(0), 50);
+      return undefined;
+    }
+    if (scenario === 'warm-update') {
+      respond(message.id, { sessionId });
+      setTimeout(() => chunk(sessionId, 'agent', 'warm-1', 'warm'), 10);
+      return undefined;
+    }
     // #450 — a slow harness: the first prompt must wait for this reply.
     if (scenario === 'slow-new') {
-      const sessionId = `ses_fake_${sessionCounter}`;
       await sleep(250);
       return respond(message.id, { sessionId });
     }
-    return respond(message.id, { sessionId: `ses_fake_${sessionCounter}` });
+    return respond(message.id, { sessionId });
   }
   if (message.method === 'session/load') {
     if (scenario === 'load-fail') {
