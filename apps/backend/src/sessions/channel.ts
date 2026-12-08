@@ -947,17 +947,18 @@ export function registerSessionChannelRoutes(deps: SessionChannelDeps): void {
       if (frame.features?.includes('memory') === true && deps.memoryRemoteConfig !== undefined) {
         // The host keeps no copy across restarts: hand it the current remote
         // (URL + credential NAME only) so the per-turn push works from the
-        // first commit. Only a CONFIGURED remote is sent: a host built
-        // before this frame's validator (the 0.1.0-23 pin, from 512ba1929)
-        // closes the channel on any `memory_remote_set`, so an agent with no
-        // remote must get no frame at all. "Cleared" is the row's absence —
-        // migration 039 clears by DELETE and `url` is NOT NULL — so a cleared
-        // agent is the same no-row case: send nothing (a live host already got
-        // its null reset from the PUT route).
+        // first commit. A memory-declaring host knows this frame (its
+        // validator ships with the memory support), and the null reset is
+        // ALWAYS sent when the row is absent: a clear on another pod deletes
+        // the row, the host process keeps its cached remote across a channel
+        // reconnect (#271), and only an explicit null makes it stop pushing.
+        // "Cleared" is the row's absence — migration 039 clears by DELETE and
+        // `url` is NOT NULL. A host WITHOUT the memory feature gets no frame.
         void deps
           .memoryRemoteConfig(agentId)
           .then((remote) => {
             if (remote === undefined || remote.url.length === 0) {
+              send(ws, { type: 'memory_remote_set', url: null, credentialName: null });
               return;
             }
             send(ws, {

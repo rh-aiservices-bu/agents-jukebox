@@ -2664,10 +2664,12 @@ describe('session channel — file frames (#379)', () => {
   });
 });
 
-// #381 (M27 acceptance) — the hello resync must stay silent when no remote is
-// configured: a host built before the frame's validator (the 0.1.0-23 pin,
-// from 512ba1929) closes the channel on any `memory_remote_set`, so a console
-// paired with such a carrier could otherwise never open a session.
+// #381 (M27 acceptance) / #271 — the hello resync sends the current remote to
+// a memory-declaring host, and a NULL reset when none is configured: a clear
+// on another replica deletes the row while the host process keeps its cached
+// remote across a channel reconnect, and only the null frame stops it. A host
+// WITHOUT the memory feature is never sent the frame (older carriers close on
+// it); `helloWithMemory` is the capability gate every case below exercises.
 describe('session channel — memory remote resync (#381)', () => {
   type Remote = { url: string; credentialName: string | null };
 
@@ -2696,13 +2698,13 @@ describe('session channel — memory remote resync (#381)', () => {
     await turn.promise;
   };
 
-  const silentCases: Array<{ label: string; value: Remote | undefined }> = [
+  const resetCases: Array<{ label: string; value: Remote | undefined }> = [
     // No row — also the "cleared" case: migration 039 clears by DELETE.
     { label: 'no remote row', value: undefined },
     { label: 'an empty URL', value: { url: '', credentialName: null } },
   ];
-  for (const { label, value } of silentCases) {
-    it(`${label} sends no memory_remote_set at hello`, async () => {
+  for (const { label, value } of resetCases) {
+    it(`${label} sends the NULL memory_remote_set at hello`, async () => {
       const remote = deferred<Remote | undefined>();
       let requested = false;
       fixture = await createFixture({
@@ -2724,9 +2726,11 @@ describe('session channel — memory remote resync (#381)', () => {
         const closed = nextClose(socket);
         socket.close();
         await closed;
-        expect(remoteFrames(messages)).toEqual([]);
+        expect(remoteFrames(messages)).toEqual([
+          { type: 'memory_remote_set', url: null, credentialName: null },
+        ]);
         // Nothing else is due either: no sessions and no skills to deliver.
-        expect(messages).toEqual([]);
+        expect(messages).toHaveLength(1);
       } finally {
         socket.close();
       }

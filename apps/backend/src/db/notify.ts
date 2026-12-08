@@ -175,12 +175,17 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       closed = true;
       markReady();
       if (timer !== undefined) clearTimeout(timer);
-      const current = client;
+      // The one teardown path: the same guard the 'end' handler uses. When a
+      // client was checked out, destroyCurrent owns the single release.
+      if (destroyCurrent !== undefined) {
+        destroyCurrent();
+        destroyCurrent = undefined;
+      } else {
+        const current = client;
+        client = undefined;
+        current?.release(true);
+      }
       client = undefined;
-      // The one teardown path: the same guard the 'end' handler uses.
-      if (destroyCurrent !== undefined) destroyCurrent();
-      destroyCurrent = undefined;
-      current?.release(true);
     },
   };
 }
