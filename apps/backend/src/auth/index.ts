@@ -6,7 +6,13 @@ export {
   type OidcClient,
   OidcError,
 } from './oidc.js';
-export { type AuthDeps, BEARER_API_ROUTES, PUBLIC_API_ROUTES, registerAuth } from './plugin.js';
+export {
+  type AuthDeps,
+  BEARER_API_ROUTES,
+  CHANNEL_SERVICE_ROUTES,
+  PUBLIC_API_ROUTES,
+  registerAuth,
+} from './plugin.js';
 export { registerAuthRoutes } from './routes.js';
 export {
   isAdmin,

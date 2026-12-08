@@ -5,6 +5,7 @@ import {
   bindQuotasStore,
   bindSharedRegistryStore,
 } from './admin/index.js';
+import { decideAgentAccess } from './agents/access.js';
 import { deriveDeleteBudgetMs } from './agents/delete-budget.js';
 import {
   bindAgentStore,
@@ -29,6 +30,7 @@ import {
   createTicketStore,
   loadAuthConfig,
 } from './auth/index.js';
+import { bindTelegramChannelStore, loadTelegramChannelConfig } from './channels/telegram/index.js';
 import {
   DEFAULT_HARNESS_CATALOG,
   loadConfig,
@@ -56,7 +58,9 @@ import {
   createPool,
   getAgent,
   getAgentStatus,
+  getAgentWithShares,
   getProvisionRequest,
+  getUser,
   holdsProvisionAttempt,
   insertProvisionRequestIfAbsent,
   listAgentSkillInstalls,
@@ -122,6 +126,9 @@ async function run(): Promise<void> {
   // Load the auth config BEFORE connecting the pool so a misconfigured
   // AUTH_* leg fails fast, before any network I/O.
   const authConfig = loadAuthConfig(process.env);
+  // #390 — fail-fast, before any network I/O: undefined = the channel is off
+  // and no channel route registers.
+  const telegramChannel = loadTelegramChannelConfig(process.env);
   const agentVolumeConfig = loadAgentVolumeConfig(process.env);
   const agentLimits = loadAgentLimits(process.env);
   const agentRuntimeConfig = loadAgentRuntimeConfig(process.env);
@@ -608,6 +615,34 @@ async function run(): Promise<void> {
         maxPerUser: config.sessionMaxStreamsPerUser ?? SESSION_MAX_STREAMS_PER_USER_DEFAULT,
       },
     },
+    // #390 — the Telegram notifications channel. Undefined (the default)
+    // registers nothing; the chart's `channels.telegram.enabled=false` keeps
+    // TELEGRAM_CHANNEL_MODE unset. The service claim re-decides the code's
+    // agent owner through the SAME `decideAgentAccess` table the cookie
+    // routes use, with `admin: false` and `requireOwner: true` (ADR-019).
+    ...(telegramChannel === undefined
+      ? {}
+      : {
+          channels: {
+            telegram: {
+              store: bindTelegramChannelStore(db, telegramChannel.notificationsRetentionDays),
+              consoleBaseUrl: authConfig.publicUrl,
+              authorizeAgentOwner: async (agentId: string, userSub: string) =>
+                decideAgentAccess(
+                  await getAgentWithShares(db, agentId),
+                  {
+                    sub: userSub,
+                    groups: (await getUser(db, userSub))?.groups ?? [],
+                    admin: false,
+                  },
+                  { requireOwner: true },
+                ),
+              ...(telegramChannel.botUsername === undefined
+                ? {}
+                : { botUsername: telegramChannel.botUsername }),
+            },
+          },
+        }),
     staticDir: config.staticDir,
     db,
     // #182 — the readiness DB leg's self-bound timeout. WITHOUT this line a

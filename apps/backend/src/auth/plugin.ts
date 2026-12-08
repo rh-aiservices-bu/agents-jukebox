@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 import fastifyCookie from '@fastify/cookie';
 import fastifyJwt from '@fastify/jwt';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -49,6 +51,17 @@ export const BEARER_API_ROUTES: Readonly<Record<string, true>> = {
   'POST /api/agents/:id/start': true,
 };
 
+/** #390 — the only routes the Telegram channel service credential may
+ *  reach, keyed `"METHOD <matched route pattern>"`. A reviewed code change
+ *  is the only way a route becomes reachable by the bot; anything else
+ *  answers 403 `route_not_delegable`. The principal is never an
+ *  administrator (`via` is set) and resolves the linked user itself. */
+export const CHANNEL_SERVICE_ROUTES: Readonly<Record<string, true>> = {
+  'POST /api/channels/telegram/service/link-claims': true,
+  'GET /api/channels/telegram/service/link-status': true,
+  'GET /api/channels/telegram/service/feed': true,
+};
+
 /** Parses `Authorization: Bearer …`. `present` distinguishes "no bearer
  *  scheme" (the cookie path is unchanged) from a bearer request whose token
  *  is empty (which fails verification and answers 401). */
@@ -61,6 +74,25 @@ function readBearerHeader(header: string | string[] | undefined): {
     return { present: false, token: '' };
   }
   const match = /^\s*Bearer(?:\s+(.*))?$/i.exec(value);
+  if (match === null) {
+    return { present: false, token: '' };
+  }
+  return { present: true, token: (match[1] ?? '').trim() };
+}
+
+/** Parses `Authorization: Jukebox-Channel …` (#390). Same contract as
+ *  `readBearerHeader`: `present` separates "no channel scheme" (the cookie
+ *  path is unchanged) from a channel request whose token is empty (which
+ *  fails verification and answers 401). */
+function readChannelHeader(header: string | string[] | undefined): {
+  present: boolean;
+  token: string;
+} {
+  const value = Array.isArray(header) ? header[0] : header;
+  if (typeof value !== 'string') {
+    return { present: false, token: '' };
+  }
+  const match = /^\s*Jukebox-Channel(?:\s+(.*))?$/i.exec(value);
   if (match === null) {
     return { present: false, token: '' };
   }
@@ -136,6 +168,15 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
   const { deps } = opts;
   const routeTable: Array<{ method: string; url: string }> = [];
   app.decorate('authRouteTable', routeTable);
+
+  // #390 — the channel service credential is compared by sha256 with
+  // `timingSafeEqual` (equal-size digests, no length oracle). Absent = the
+  // scheme is not recognized at all.
+  const configuredChannelToken = deps?.config.channelServiceToken;
+  const channelTokenHash =
+    configuredChannelToken === undefined || configuredChannelToken.length === 0
+      ? undefined
+      : createHash('sha256').update(configuredChannelToken, 'utf8').digest();
 
   // #364 round 2 — requests admitted by the delegated bearer path on an
   // allow-listed unsafe route, for the preValidation owner guard below.
@@ -247,6 +288,57 @@ async function gate(app: FastifyInstance, opts: { deps?: AuthDeps }): Promise<vo
       PUBLIC_API_ROUTES.has(routeUrl) &&
       rawPath === routeUrl &&
       decodedPath === routeUrl;
+
+    // #390 — the Telegram channel service principal. Load-bearing order
+    // (mirrors the bearer branch below): verify first (401), then the
+    // exact-match allow-list on the SAME raw/decoded/matched-route triple
+    // (403 `route_not_delegable`). The branch returns BEFORE the cookie path
+    // and the Origin rule (a bot has no ambient credential and no browser
+    // Origin), never upserts a user, and never marks the request
+    // `delegatedUnsafe` (the handlers' strict body parsers reject unknown
+    // keys). The principal is never an administrator: `via` is set, so
+    // `isAdmin` answers false.
+    const channel =
+      channelTokenHash === undefined
+        ? { present: false, token: '' }
+        : readChannelHeader(request.headers.authorization);
+    if (channel.present && deps !== undefined && !isPublic) {
+      const presented = createHash('sha256').update(channel.token, 'utf8').digest();
+      if (channelTokenHash === undefined || !timingSafeEqual(presented, channelTokenHash)) {
+        reply.code(401).send({ error: { code: 'unauthenticated', message: 'sign-in required' } });
+        return;
+      }
+      const reachable =
+        routeUrl !== undefined &&
+        rawPath === decodedPath &&
+        CHANNEL_SERVICE_ROUTES[`${request.method} ${routeUrl}`] === true;
+      if (!reachable) {
+        reply.code(403).send({
+          error: {
+            code: 'route_not_delegable',
+            message: 'this route is not available to this service credential',
+          },
+        });
+        return;
+      }
+      request.user = {
+        sub: 'service:telegram-channel',
+        username: 'telegram-channel',
+        groups: [],
+        exp: 0,
+        iat: 0,
+        via: 'telegram-channel',
+      };
+      const child = request.log.child({
+        actor: 'service:telegram-channel',
+        actorName: 'telegram-channel',
+        admin: false,
+        via: 'telegram-channel',
+      });
+      request.log = child;
+      reply.log = child;
+      return;
+    }
 
     // #364 — the delegated bearer path. On when both settings are
     // configured; a request carrying `Authorization: Bearer …` is then a

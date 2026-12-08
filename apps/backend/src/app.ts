@@ -48,6 +48,11 @@ import { appProxyPlugin } from './apps/routes.js';
 import type { AuthDeps } from './auth/index.js';
 import { registerAuth } from './auth/index.js';
 import {
+  registerTelegramChannelRoutes,
+  registerTelegramServiceRoutes,
+  type TelegramChannelDeps,
+} from './channels/telegram/index.js';
+import {
   type BackendConfig,
   DEFAULT_PROVIDERS,
   SESSION_MAX_STREAMS_PER_AGENT_DEFAULT,
@@ -344,6 +349,12 @@ export interface CreateAppOptions {
     ) => Promise<unknown>;
     clearSession: (agentId: string) => Promise<unknown>;
   };
+  // #390 — the Telegram notifications channel. Present = the eight channel
+  // routes register (five owner/cookie routes and three service routes);
+  // absent = they stay off (404), the default for every existing app. The
+  // service routes are reachable only through the auth gate's
+  // CHANNEL_SERVICE_ROUTES allow-list.
+  channels?: { telegram?: TelegramChannelDeps };
   staticDir?: string; // built SPA root (resolveStaticDir); absent = no static serving
   db?: Pool; // PostgreSQL pool (src/db); absent = DB-free app (tests). onClose ends it.
   // #182 — the /api/ready DB leg. Optional like every other block: absent =
@@ -920,6 +931,18 @@ export async function registerRoutes(
     // agent routes. #111: the counts instance is shared by both
     // registrations — the list reads what the decisions invalidate.
     const loadAgentForUser = createAgentAccess({ store, adminGroup });
+    // #390 — the Telegram channel routes: the five owner/cookie routes share
+    // this one `loadAgentForUser` (requireOwner: true at every route) and the
+    // three service routes register beside them; both register after the
+    // rate-limit plugin, so the per-route limiter keys on the gate's
+    // principal.
+    if (options.channels?.telegram !== undefined) {
+      registerTelegramChannelRoutes(app, {
+        ...options.channels.telegram,
+        loadAgentForUser,
+      });
+      registerTelegramServiceRoutes(app, options.channels.telegram);
+    }
     const networkGlobalAllow = options.agents.networkGlobalAllow ?? ['*'];
     // #91 — the live ceiling source shared by the effective-policy report,
     // the PUT live apply and the pending-review projection (the runtime gets

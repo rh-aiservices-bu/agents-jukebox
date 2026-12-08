@@ -22,7 +22,7 @@ import {
   createMemoryAgentStore,
   NO_AGENT_LIMIT,
 } from './agents.js';
-import { TEST_ADMIN_GROUP, type TestAuthDeps, testAuthDeps } from './auth.js';
+import { TEST_ADMIN_GROUP, TEST_PUBLIC_URL, type TestAuthDeps, testAuthDeps } from './auth.js';
 import { createFakeCredentialGateway, createMemoryCredentialStore } from './credentials.js';
 import { createFakeHarnessProfileRefresh, createMemoryHarnessStore } from './harnesses.js';
 import { createMemoryNetworkPolicyStore } from './network-policy.js';
@@ -30,6 +30,7 @@ import { createFakePolicyPush } from './policy-push.js';
 import { createMemoryQuotasStore } from './quotas.js';
 import { createMemorySessions } from './sessions.js';
 import { createMemorySharedRegistryStore } from './shared-registry.js';
+import { createMemoryTelegramChannelStore } from './telegram-channel.js';
 
 // The gate is global today, so these routes never reach a handler — the
 // stub below is never actually called. It exists so EVERY route module is
@@ -212,6 +213,20 @@ export async function createEnumerationApp(deps?: {
       upsertSession: async () => undefined,
       clearSession: async () => undefined,
     },
+    // #390 — the eight channel routes register so the route table is total;
+    // the gate answers before any handler in the 401 sweep.
+    channels: {
+      telegram: {
+        store: createMemoryTelegramChannelStore(),
+        consoleBaseUrl: TEST_PUBLIC_URL,
+        // The gate 401s before any handler; a stub keeps the wiring total.
+        authorizeAgentOwner: async () => ({
+          ok: false,
+          status: 404,
+          body: { error: { code: 'agent_not_found', message: 'agent not found' } },
+        }),
+      },
+    },
   });
 }
 
@@ -267,4 +282,14 @@ export const KNOWN_NON_PUBLIC_ROUTES = [
   // upload's one unsafe route is in ROUTE_EVENTS).
   '/api/agents/:id/files',
   '/api/agents/:id/files/list',
+  // #390 — the Telegram channel: five owner/cookie routes and three service
+  // routes (the latter are reachable only with the service credential).
+  '/api/agents/:id/channels/telegram',
+  '/api/agents/:id/channels/telegram/link-codes',
+  '/api/agents/:id/channels/telegram/claims/:claimId/confirm',
+  '/api/agents/:id/channels/telegram/claims/:claimId/deny',
+  '/api/agents/:id/channels/telegram/links/:linkId',
+  '/api/channels/telegram/service/link-claims',
+  '/api/channels/telegram/service/link-status',
+  '/api/channels/telegram/service/feed',
 ];
