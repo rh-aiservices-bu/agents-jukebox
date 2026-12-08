@@ -103,6 +103,17 @@
   text-align: start;
 }
 
+/* #445 — PatternFly's Button text wrapper keeps `min-width: auto`, so its
+ * layout box grew to the title's max-content width and the clipping happened
+ * only at the link: clamp the wrapper too so the title's own ellipsis shows. */
+.aj-session-row .pf-v6-c-button__text {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 .aj-session-title {
   display: block;
   width: 100%;
