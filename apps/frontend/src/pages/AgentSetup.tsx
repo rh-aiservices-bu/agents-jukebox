@@ -40,6 +40,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { CredentialModal } from '../components/CredentialModal';
 import { getAgent, getAgentSetup, mapLifecycleError, startAgent } from '../lib/agentApi';
+import { agentTabPath } from '../lib/agentTabs';
 import { ApiError } from '../lib/api';
 
 /** #369 r2 — a bounded refresh while the page reports a pending skill
@@ -74,7 +75,7 @@ function missingCopy(item: AgentSetupMissingItem): string {
     case 'provider':
       return `The shared providers could not be attached (${(item.providers ?? []).join(', ')}). Re-save the agent to retry.`;
     case 'network-opening':
-      return `The network host ${item.host ?? item.name} is not allowed by the administrator's policy. Request it from the agent's network page.`;
+      return `The agent needs ${item.host ?? item.name}, but the administrator's network policy does not allow it yet. The gateway turns the agent's first attempt into a network request you can approve in Network requests; a host the policy blocks needs an administrator to change the policy.`;
     case 'hosts':
       return "The agent's allowed hosts could not be saved. Retry the provisioning request.";
     case 'start':
@@ -348,6 +349,18 @@ export function AgentSetup() {
               {otherMissing.map((item) => (
                 <ListItem key={`${item.kind}:${item.name}`}>
                   <span>{missingCopy(item)}</span>
+                  {item.kind === 'network-opening' && (
+                    <div>
+                      <Button
+                        variant="link"
+                        isInline
+                        data-testid="setup-open-network-requests"
+                        onClick={() => navigate(agentTabPath(agent.id, 'configuration'))}
+                      >
+                        Open network requests
+                      </Button>
+                    </div>
+                  )}
                 </ListItem>
               ))}
             </List>

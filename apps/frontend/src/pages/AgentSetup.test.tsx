@@ -110,6 +110,28 @@ describe('AgentSetup', () => {
     expect(screen.getByLabelText('Name', { exact: false })).toHaveValue('gitlab');
   });
 
+  it('shows a ceiling-refused opening with an action to the network requests surface (#456)', async () => {
+    stubApi(
+      setupHandlers({
+        setup: {
+          ready: true,
+          missing: [{ kind: 'network-opening', name: 'api.example.com', host: 'api.example.com' }],
+        },
+      }),
+    );
+    renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
+    // The host is named and the gateway mechanism is explained, not a silent
+    // "not allowed".
+    expect(await screen.findByText(/api\.example\.com/)).toBeInTheDocument();
+    expect(screen.getByText(/network request you can approve/i)).toBeInTheDocument();
+    // The opening never blocks the start.
+    expect(screen.getByTestId('setup-start')).toBeEnabled();
+    fireEvent.click(screen.getByTestId('setup-open-network-requests'));
+    expect(screen.getByTestId('location')).toHaveTextContent(
+      `/agents/${AGENT_ID}?tab=configuration`,
+    );
+  });
+
   it('lists every required connection as Ready when the setup is complete', async () => {
     stubApi(setupHandlers({ setup: { ready: true, missing: [] } }));
     renderWithProviders(<App />, { route: `/agents/${AGENT_ID}/setup` });
