@@ -83,25 +83,33 @@ session-host binary only. Every other source naming that host is refused at
 write time (`400 console_host_reserved`) and dropped at compose time, so
 endpoint-scoped credential substitution can never be reached from user
 policy. The session host runs in its own tmux server
-(`jukebox-session-host`) and starts from the reconciler's supervision step
-(#373): the create/recreate step records what it composed in the durable
-`agent_runtime.chat_composed` marker (true for a chat-composed sandbox,
-false for a terminal-only or unknown one) beside the resettable supervision
-phase: the step first marks the row fail-closed before its gateway create
-and then records what it composed in the same statement as the accepted
-create's runtime status, so a replacement whose record did not commit can
+(`jukebox-session-host`) and starts with the sandbox from the harness image
+(#505, ADR-016 §7): a chat-composed create spec carries the fixed
+`SandboxSpec.command` wrapper (`/usr/local/bin/jukebox-session-host-main`,
+contract entry 16) that starts the same tmux host and then holds the
+sandbox, so the reconciler's exec is only the fallback. The create/recreate
+step records what it composed in the durable `agent_runtime.chat_composed`
+marker (true for a chat-composed sandbox, false for a terminal-only or
+unknown one) and, since #505, the durable `agent_runtime.host_start`
+(`'image'` = the image wrapper is the composed main process, `'exec'` = the
+pre-#505 empty command) beside the resettable supervision phase: the step
+first marks the row fail-closed before its gateway create and then records
+what it composed in the same statement as the accepted create's runtime
+status, so a replacement whose record did not commit can
 only under-claim chat — it never inherits the previous sandbox's `true` and
 is never exec'd. Supervision decides from that record — never from the live
 catalog row, so an admin enabling Chat later applies to the next
-create/recreate only. Every absence on a composed sandbox — a fresh
-create/recreate, a lifecycle intent, or a channel that dropped — first
-spends one 20 s grace (absorbing the host's own reconnect backoff), then
-one idempotent `has-session || new-session` literal is executed (the
-pre-exec check is re-sampled after the lease renewal, so a hello that lands
-during that await suppresses the exec; the same check compares the intent
-marker and phase, so a Start that commits during that renewal is requeued
-for its fresh grace instead of exec'ing) — a connected channel is proof and
-executes nothing, and the create/start/recreate paths never exec the host.
+create/recreate only. A fresh absence on an `'image'` sandbox — a
+fresh create/recreate or a lifecycle intent — spends a 5 s settle, then one
+idempotent `has-session || new-session` literal is executed as the
+fallback; every other absence — a channel that dropped (either value) or a
+pre-#505 `'exec'` sandbox — first spends one 20 s grace (absorbing the
+host's own reconnect backoff). The pre-exec check is re-sampled after the
+lease renewal, so a hello that lands during that await suppresses the exec;
+the same check compares the intent marker and phase, so a Start that
+commits during that renewal is requeued for its fresh absence window
+instead of exec'ing. A connected channel is proof and executes nothing, and the
+create/start/recreate paths never exec the host.
 Lifecycle intents reset the phase only, never the composition, so a Start
 on an existing chat sandbox whose host is gone resumes supervision instead
 of projecting `running` with no host. Ensures share the lifecycle 8-attempt
@@ -462,7 +470,7 @@ matters for anything that *does* have Unix write permission under it
 | Module | Role |
 |---|---|
 | `gateway/` | The only SDK **runtime connection** (client construction + RPCs); the `SdkError` class may be imported where a facade error is classified (no connection, ADR-008 item 3); facade where the caller supplies every stop/start `requestId` (#144, the `agent\n<workspace>\n<agentId>\n<generation>\n<op>` recipe stays), the chunk-decision ids remain deterministic, and the bump-once retry is unchanged (ADR-009); every facade call carries a per-call deadline (`GATEWAY_RPC_TIMEOUT_MS`/`_CREATE_TIMEOUT_MS`, #181 — connect `CallOptions.timeoutMs` → the wire `Grpc-Timeout`); an aborted mutating RPC classifies as 409 `agent_busy` (outcome uncertain, no auto-retry), an aborted read as the route's sanitized 5xx; the two interactive exec streams stay unbounded by design; DELETE scopes its own sandbox-removal uncertainty as 409 `lifecycle_outcome_unknown` (#224), and a create meeting a not-yet-reaped workload Pod from a previous sandbox classifies as 409 `agent_busy` (#224) |
-| `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; the lifecycle projection and its lease — `agent-runtime-store.ts` over `026-agent-runtime.sql`, with `028-agent-runtime-intent-version.sql` (`chat_composed`, `intent_version`), `029-idle-stop.sql` (`stop_reason`, `idle_stop_at` and the three quota defaults) and `031-idle-baseline.sql` (`running_since`), plus `idle-store.ts`'s candidate/evidence read and deadline write; sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack` and rejoins the replay in per-session acceptance order — `session_outbox.accept_seq` over `030-session-outbox-accept-seq.sql` (#375): the accepting event's `seq`, or the next number of the session's own `outbox_seq` counter for a command without an event, assigned under the session row lock the accepting transaction already holds, so the sequence is the commit order (the `202` follows it), the write adds no second lock, and the transaction-start `created_at` never decides delivery; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) and M33 — `skill-install-store.ts` over `032-agent-skill-installs.sql` (#368: one confirmation row per agent, generation and skill) and `first-task-store.ts` over `033-first-tasks.sql` (#369: the request's first task written once at provisioning and delivered exactly once from the channel's executable welcome after the skills confirm and the setup is ready — the user message plus `session_new`/`prompt`, dispatched on the live socket, never logged or audited, its text cleared by the originating session's content retention or owner delete under `034-first-tasks-content-deletion.sql`/`035-first-tasks-session.sql`, both taking the session row first) |
+| `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; the lifecycle projection and its lease — `agent-runtime-store.ts` over `026-agent-runtime.sql`, with `028-agent-runtime-intent-version.sql` (`chat_composed`, `intent_version`), `029-idle-stop.sql` (`stop_reason`, `idle_stop_at` and the three quota defaults), `031-idle-baseline.sql` (`running_since`) and `044-agent-runtime-host-start.sql` (`host_start`), plus `idle-store.ts`'s candidate/evidence read and deadline write; sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack` and rejoins the replay in per-session acceptance order — `session_outbox.accept_seq` over `030-session-outbox-accept-seq.sql` (#375): the accepting event's `seq`, or the next number of the session's own `outbox_seq` counter for a command without an event, assigned under the session row lock the accepting transaction already holds, so the sequence is the commit order (the `202` follows it), the write adds no second lock, and the transaction-start `created_at` never decides delivery; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) and M33 — `skill-install-store.ts` over `032-agent-skill-installs.sql` (#368: one confirmation row per agent, generation and skill) and `first-task-store.ts` over `033-first-tasks.sql` (#369: the request's first task written once at provisioning and delivered exactly once from the channel's executable welcome after the skills confirm and the setup is ready — the user message plus `session_new`/`prompt`, dispatched on the live socket, never logged or audited, its text cleared by the originating session's content retention or owner delete under `034-first-tasks-content-deletion.sql`/`035-first-tasks-session.sql`, both taking the session row first) |
 | `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
 | `audit.ts` | The audit seam (#194, ADR-015): the 32-event vocabulary, the reserved-key `auditWrite` emitter and `auditSystem` (#374's request-less system actor, written last as the literal `system`); the request actor is bound by the gate (§ Console authentication). |
@@ -1263,7 +1271,8 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
 - Harness images: the shipped defaults for all six harnesses are
   `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>:<version>-<run>@sha256:<digest>`,
   built in this repository (`images/<key>`, #398, #357, #378) on the shared
-  base (#397); ocbox and hmbox also carry the session host. All are seeded
+  base (#397); ocbox and hmbox also carry the session host and its
+  main-process wrapper (contract entry 16, #505). All are seeded
   from `config.ts` `DEFAULT_HARNESS_CATALOG` (#90) and run as an arbitrary
   uid (#68): per-harness state dirs pre-created 0777 under `/sandbox`
   (hmbox's under the mounted `/sandbox/home`; manifest

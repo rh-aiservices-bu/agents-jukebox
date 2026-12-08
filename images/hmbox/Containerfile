@@ -93,6 +93,13 @@ RUN set -e; \
       exit 1; \
     fi
 
+# Contract entry 16 (#505): the canonical main-process wrapper a chat
+# sandbox's create spec runs in the image (ADR-016 §7). It starts the same
+# tmux host as the reconciler's ensure literal, then holds the sandbox; the
+# contract check gates it beside the session host.
+COPY images/session-host-main /usr/local/bin/jukebox-session-host-main
+RUN chmod 0755 /usr/local/bin/jukebox-session-host-main
+
 # Data-analysis venv (#382, M27 27.5): the data-analysis example offering
 # runs pandas/matplotlib/openpyxl through /usr/local/bin/data-python. Exact
 # versions, wheels only; the image digest is the reproducibility pin and

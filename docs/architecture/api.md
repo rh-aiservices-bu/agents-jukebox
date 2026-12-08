@@ -2907,8 +2907,12 @@ phase in the same upsert); a connected channel resets it. The composition
 is a durable create/recreate record (`agent_runtime.chat_composed`) and is
 never reset by an intent, so a Start on an existing chat sandbox keeps
 supervision armed; the resettable phase (`channel_state`) decides only the
-schedule, and every absence on a composed sandbox spends a 20 s grace
-before its first ensure. A row without a recorded chat composition — a
+schedule. A fresh absence on an image-started sandbox (`host_start =
+'image'`, migration 044: the create composed the harness image's canonical
+main process that starts the host with the sandbox) spends a 5 s settle,
+and every other absence — a dropped channel, or a pre-#505 `'exec'`
+sandbox — spends a 20 s grace before its first ensure (which is the
+fallback). A row without a recorded chat composition — a
 restore, a refused create, or a seeded legacy row whose catalog declaration
 is missing, disabled or terminal-only — never execs, and
 terminal-only agents are not supervised.

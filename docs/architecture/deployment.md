@@ -896,8 +896,9 @@ The declarative lifecycle has **no chart value**: the loop's cadence and
 bounds are compiled constants (`reconciler/loop.ts`, `lease.ts`) with test
 seams, and the projection and lease live in `agent_runtime` (the intent is
 `agents.desired_state`; migration `026`, with `028`'s
-`chat_composed`/`intent_version`, `029`'s idle fields and `031`'s
-`running_since`). One loop runs per console replica,
+`chat_composed`/`intent_version`, `029`'s idle fields, `031`'s
+`running_since` and `044`'s `host_start`). One loop runs per console
+replica,
 and every replica is safe on the lifecycle path: a due row is claimed with
 `FOR UPDATE SKIP LOCKED` plus a time lease and every finish is
 holder-checked. Configuration writes, revocation and session delivery are

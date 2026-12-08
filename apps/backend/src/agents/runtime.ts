@@ -31,6 +31,7 @@ import {
   NAME_PATTERN,
   SESSION_CHANNEL_UNAVAILABLE_CODE,
   SESSION_ENV_NAMES,
+  SESSION_HOST_MAIN_PATH,
 } from '@agents-jukebox/shared';
 import type { AppExposure } from '../apps/exposure.js';
 import { type HarnessRuntimeConfig, SESSION_PERMISSION_TIMEOUT_S_DEFAULT } from '../config.js';
@@ -39,6 +40,7 @@ import type {
   AgentRuntimeStore,
   LifecycleActor,
   LifecycleState,
+  SessionHostStart,
 } from '../db/stores/agent-runtime-store.js';
 import {
   AGENT_HOME_MOUNT_PATH,
@@ -452,6 +454,12 @@ export function composeAgentCreateRequest(input: {
   // composed by `composeAgentEnvironment`; the token is the provider's env
   // var. `sessionCommand` never reaches `command`.
   session?: AgentSessionComposition;
+  // #505 — the canonical main process (`spec.command`): `'image'` composes
+  // the fixed image wrapper argv, so the session host starts with the
+  // sandbox (ADR-016 §7); `'exec'` or absent keeps `command: []`
+  // byte-identical to pre-#505, where the reconciler's post-grace exec is
+  // the only start.
+  hostStart?: SessionHostStart;
 }): AgentCreateRequest {
   const providers =
     input.session === undefined
@@ -491,7 +499,12 @@ export function composeAgentCreateRequest(input: {
         networkPolicies: composeNetworkPolicies(input.networkPolicy),
       },
       providers,
-      command: [],
+      // #505 — only the frozen module literal reaches `command` (the
+      // SESSION_HOST_START_SCRIPT discipline): no catalog, agent, user or
+      // env value is interpolated. The wrapper holds the sandbox when the
+      // image predates it, so an old image degrades to the exec path
+      // instead of failing provisioning.
+      command: input.hostStart === 'image' ? [...SESSION_HOST_MAIN_COMMAND] : [],
       tty: true,
       restartPolicy: AGENT_RESTART_POLICY,
     },
@@ -792,6 +805,24 @@ const SESSION_HOST_START_SCRIPT =
   'tmux -L jukebox-session-host has-session -t host 2>/dev/null || ' +
   'tmux -L jukebox-session-host new-session -d -s host -- /usr/local/bin/jukebox-session-host ' +
   '>>"$HOME/.jukebox/session-host/tmux.log" 2>&1';
+
+// #505 — the canonical main process of a chat-composed sandbox (ADR-016 §7):
+// the image wrapper starts the host exactly like the ensure literal above,
+// then holds the sandbox for its lifetime. ONE compile-time literal: the
+// only value interpolated is the frozen module constant
+// `SESSION_HOST_MAIN_PATH`, never a catalog/agent/user/env value. `/bin/sh`
+// is the POSIX shell every image has (entry 6 guarantees `/bin/bash`; the
+// Stream base's `/bin/sh` is bash). An image without the wrapper (older, or
+// swapped third-party) holds the sandbox with `sleep` instead of failing
+// provisioning: the reconciler's existing idempotent exec is the fallback.
+export const SESSION_HOST_MAIN_SCRIPT =
+  `if [ -x ${SESSION_HOST_MAIN_PATH} ]; then exec ${SESSION_HOST_MAIN_PATH}; ` +
+  'else exec sleep 2147483647; fi';
+export const SESSION_HOST_MAIN_COMMAND: readonly string[] = [
+  '/bin/sh',
+  '-c',
+  SESSION_HOST_MAIN_SCRIPT,
+];
 // #373 — bounds ONE supervision exec. It never gates an HTTP answer: the
 // loop's observation is the readiness signal, so there is no poll here.
 const SESSION_HOST_EXEC_TIMEOUT_MS = 5_000;
@@ -1416,6 +1447,12 @@ export function createAgentRuntime(deps: {
       sessionEnv !== undefined && channelProvider !== undefined
         ? { ...sessionEnv, providerName: channelProvider }
         : undefined;
+    // #505 — the canonical main process is composed only for a chat sandbox
+    // (a chat-declared harness with the channel wired): the image wrapper
+    // starts the host with the sandbox. Terminal-only sandboxes keep
+    // `command: []` and are byte-identical to pre-#505. The value rides the
+    // accepted composition record below (migration 044).
+    const hostStart: SessionHostStart = session !== undefined ? 'image' : 'exec';
     const req = composeAgentCreateRequest({
       agent,
       workspace: config.workspace,
@@ -1431,6 +1468,7 @@ export function createAgentRuntime(deps: {
       requestId,
       ...(serviceExposure !== undefined ? { serviceExposure } : {}),
       ...(session !== undefined ? { session } : {}),
+      hostStart,
     });
     // Recreate deletes the old sandbox then calls createSandbox(fresh) — the
     // generation was bumped by the route's intent write before the step — so
@@ -1550,25 +1588,30 @@ export function createAgentRuntime(deps: {
       // #373 — record what this create ACTUALLY composed, in the same
       // statement as the accepted create's runtime status (observed
       // `starting`): `chatComposed` true with a NULL phase when the chat
-      // channel env/provider was composed (an absence, so supervision spends
-      // its grace before the first ensure), false with `none` for a
-      // terminal-only sandbox. `chatComposed` is durable and the lifecycle
-      // intents never reset it, so a Start on this sandbox keeps supervision
-      // armed; the phase beside it is resettable. Supervision decides from
-      // this record, never the live catalog, so a later admin edit (enabling
-      // Chat) can never exec the host into a sandbox that was created
-      // without it — the edit applies to the next create/recreate. Only a
-      // create the gateway ACCEPTED for the sandbox that is observed to
-      // exist records a composition (`already_exists` and an id mismatch
-      // above leave the marker: the sandbox may be foreign). A failed record
-      // fails the step and leaves the fail-closed pre-create marker in place
-      // (unknown/not-chat): under-claiming the new sandbox is the only safe
-      // direction — the old composition was already replaced, so supervision
-      // can never exec into this replacement until a later accepted
-      // create/recreate records one.
+      // channel env/provider was composed (an absence, so supervision
+      // settles before the first ensure), false with `none` for a
+      // terminal-only sandbox. #505 — `hostStart` records whether that
+      // composition also set the canonical main process to the image
+      // wrapper ('image': the host starts with the sandbox, so supervision's
+      // fresh absence spends the short settle) or left it empty ('exec': the
+      // pre-#505 grace + exec path). Both are durable and the lifecycle
+      // intents never reset them, so a Start on this sandbox keeps
+      // supervision armed; the phase beside them is resettable. Supervision
+      // decides from this record, never the live catalog, so a later admin
+      // edit (enabling Chat) can never exec the host into a sandbox that was
+      // created without it — the edit applies to the next create/recreate.
+      // Only a create the gateway ACCEPTED for the sandbox that is observed
+      // to exist records a composition (`already_exists` and an id mismatch
+      // above leave the fail-closed pre-create marker: the sandbox may be
+      // foreign). A failed record fails the step and leaves that marker in
+      // place (unknown/not-chat/exec): under-claiming the new sandbox is the
+      // only safe direction — the old composition was already replaced, so
+      // supervision can never exec into this replacement until a later
+      // accepted create/recreate records one.
       try {
         await runtimeStore.setComposition(agent.id, {
           chatComposed: session !== undefined,
+          hostStart,
           channelState: session !== undefined ? null : 'none',
         });
       } catch (err) {

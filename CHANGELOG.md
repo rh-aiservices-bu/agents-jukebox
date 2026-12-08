@@ -53,6 +53,21 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Changed
 
+- feat(reconciler): a chat agent's session host starts with its sandbox
+  instead of after a 20 s wait (#505, M37; migration 044) — the create spec
+  of a chat-composed sandbox now carries the harness image's canonical main
+  process (`/usr/local/bin/jukebox-session-host-main`, contract entry 16 in
+  ocbox and hmbox), so a start or wake opens the channel within about a
+  second of the container instead of spending the reconciler's grace plus
+  an exec (S23 measured ≈20.5 s of the cold path). The console records what
+  it composed in the new durable `agent_runtime.host_start` fact: an
+  image-started fresh composition spends a 5 s settle and then one
+  idempotent ensure as the fallback, while a dropped channel and every
+  pre-#505 sandbox keep the 20 s grace unchanged. An image without the
+  wrapper holds the sandbox and takes the existing exec path, so nothing
+  breaks before the catalog pins move; sandboxes created before this change
+  pick the image start up on their next recreate.
+
 ### Fixed
 
 - fix(reconciler): the idle sweep stops a past-due agent again (#510) — the

@@ -1047,3 +1047,56 @@ describeWithDatabase('agent runtime store — stop-intent marker (#462)', () => 
     }
   });
 });
+
+describeWithDatabase('agent runtime store — composition facts (#505)', () => {
+  it('setComposition writes host_start with chat_composed; the pre-create marker resets it', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.setDesiredState(agentId, 'running', ACTOR);
+      await store.setComposition(agentId, {
+        chatComposed: true,
+        hostStart: 'image',
+        channelState: null,
+      });
+      let row = await runtimeRow(pool, agentId);
+      expect(row?.chat_composed).toBe(true);
+      expect(row?.host_start).toBe('image');
+      expect(row?.channel_state).toBeNull();
+
+      // The fail-closed pre-create marker returns the row to the pre-#505
+      // exec path in the same statement as the composition drop.
+      await store.markCompositionUnknown(agentId);
+      row = await runtimeRow(pool, agentId);
+      expect(row?.chat_composed).toBe(false);
+      expect(row?.host_start).toBe('exec');
+      expect(row?.channel_state).toBeNull();
+
+      // An explicit exec composition (a terminal-only create) is recorded
+      // as such, never left to the default.
+      await store.setComposition(agentId, {
+        chatComposed: false,
+        hostStart: 'exec',
+        channelState: 'none',
+      });
+      row = await runtimeRow(pool, agentId);
+      expect(row?.host_start).toBe('exec');
+      expect(row?.channel_state).toBe('none');
+    } finally {
+      await s.drop();
+    }
+  });
+
+  it('the upgrade seed leaves the fail-closed exec default', async () => {
+    const { s, pool, agentId } = await setup();
+    try {
+      const store = bindAgentRuntimeStore(pool);
+      await store.seed([
+        { agentId, observedState: 'running', desiredState: 'running', chatComposed: true },
+      ]);
+      expect((await runtimeRow(pool, agentId))?.host_start).toBe('exec');
+    } finally {
+      await s.drop();
+    }
+  });
+});

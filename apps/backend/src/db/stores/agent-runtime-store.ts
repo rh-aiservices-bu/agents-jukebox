@@ -12,7 +12,12 @@
 // step's two markers below, never by an intent, a claim or a finish — and,
 // for a legacy agent with no row yet, by the upgrade seed from the harness
 // catalog declaration at upgrade time), and `channel_state` is the
-// resettable supervision PHASE (grace/recheck/bound).
+// resettable supervision PHASE (grace/recheck/bound). #505 adds the second
+// durable composition fact beside `chat_composed`: `host_start` (`'image'` =
+// the composed canonical main process starts the host with the sandbox,
+// `'exec'` = the pre-#505 exec path; the same two writers, default
+// `'exec'`). It records what the CREATE composed, never what the image does
+// at runtime.
 // #374 adds the idle projection: `stop_reason` (reserved by migration 026;
 // `'idle'` only from the guarded system stop) and `idle_stop_at` (the
 // published warning deadline), with the owner switch on
@@ -44,6 +49,15 @@ import type { TransactionalDb } from '../connection.js';
 import { bumpAgentGeneration } from './agent-store.js';
 
 export type LifecycleDesiredState = 'running' | 'stopped';
+
+/** #505 — the durable composition FACT of the sandbox's canonical main
+ *  process: `'image'` = the create/recreate composed the image wrapper that
+ *  starts the session host with the sandbox, `'exec'` = the pre-#505
+ *  composition (grace + reconciler exec). Written only by `setComposition`
+ *  (the accepted record) and `markCompositionUnknown` (the fail-closed
+ *  pre-create marker, `'exec'`); every default — seed, restored row,
+ *  hand-inserted row — is `'exec'`. */
+export type SessionHostStart = 'image' | 'exec';
 
 /** #374/#375 reuse the system form for the audit line (ADR-015 system-actor
  *  amendment is #374's); #372 persists nothing from it. */
@@ -203,24 +217,37 @@ export interface AgentRuntimeStore {
   ): Promise<{ agent: Agent; state: LifecycleState } | undefined>;
   /** #373 — fail-closed pre-create marker, written immediately BEFORE the
    *  gateway create: `chat_composed = false` (unknown/not-chat) with a NULL
-   *  phase. A replacement must never inherit the previous sandbox's `true`
-   *  while its own request is not yet recorded — a crash or a failed record
-   *  between here and `setComposition` then leaves the row non-chat, so
-   *  supervision cannot exec a terminal-only replacement. Written by the
-   *  create step only; not an intent (no `intent_version` bump). */
+   *  phase and `host_start = 'exec'` (#505). A replacement must never inherit
+   *  the previous sandbox's `true` while its own request is not yet recorded
+   *  — a crash or a failed record between here and `setComposition` then
+   *  leaves the row non-chat and on the exec path, so supervision cannot
+   *  exec a terminal-only replacement and never assumes an image start it
+   *  did not compose. Written by the create step only; not an intent (no
+   *  `intent_version` bump). */
   markCompositionUnknown(agentId: string): Promise<void>;
   /** #373 — the accepted create/recreate record: the composition this step
    *  ACTUALLY composed, written in the SAME statement as the accepted
    *  create's runtime status (`observed_state = 'starting'`). `chatComposed`
    *  true with a NULL phase when the create composed the chat channel
-   *  environment (the absence begins, so supervision spends its grace),
-   *  false with `'none'` for a terminal-only sandbox. The lifecycle intents
-   *  reset the PHASE (`channel_state`) and deliberately never this column,
-   *  so a Start on an existing chat sandbox keeps its composition and
-   *  supervision resumes. Not an intent: it does not bump `intent_version`. */
+   *  environment (the absence begins, so supervision settles), false with
+   *  `'none'` for a terminal-only sandbox. #505 — `hostStart` records
+   *  whether that composition set the canonical main process to the image
+   *  wrapper (`'image'`: the host starts with the sandbox, so supervision's
+   *  first absence spends a short settle instead of the 20 s grace) or left
+   *  it empty (`'exec'`: the pre-#505 grace + exec path). It records what
+   *  the CREATE composed, not what the image does at runtime: the wrapper's
+   *  hold fallback for an older image is still `'image'`, and the exec
+   *  ensure is its fallback. The lifecycle intents reset the PHASE
+   *  (`channel_state`) and deliberately never these columns, so a Start on
+   *  an existing chat sandbox keeps its composition and supervision
+   *  resumes. Not an intent: it does not bump `intent_version`. */
   setComposition(
     agentId: string,
-    composition: { readonly chatComposed: boolean; readonly channelState: string | null },
+    composition: {
+      readonly chatComposed: boolean;
+      readonly hostStart: SessionHostStart;
+      readonly channelState: string | null;
+    },
   ): Promise<void>;
   discard(agentId: string): Promise<LifecycleState | undefined>;
   restore(state: LifecycleState): Promise<void>;
@@ -1003,7 +1030,8 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       }
       await db.query(
         `UPDATE agent_runtime
-            SET chat_composed = false, channel_state = NULL, updated_at = now()
+            SET chat_composed = false, host_start = 'exec', channel_state = NULL,
+                updated_at = now()
           WHERE agent_id = $1`,
         [agentId],
       );
@@ -1014,10 +1042,12 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
     // accepted create (`observed_state = 'starting'`). The two can therefore
     // never diverge — a row never shows the replacement's status with the
     // previous sandbox's composition. A chat composition begins with a NULL
-    // phase (an absence, so supervision spends its grace); a terminal-only
-    // one records `none`. The write is not an intent (no `intent_version`
-    // bump, so the finish's intent guard ignores it), and the create step
-    // holds the lease that fences every other writer.
+    // phase (an absence, so supervision settles); a terminal-only one
+    // records `none`. #505 — `host_start` records whether the composed
+    // canonical main process starts the host in the image (`'image'`) or the
+    // reconciler's exec does (`'exec'`). The write is not an intent (no
+    // `intent_version` bump, so the finish's intent guard ignores it), and
+    // the create step holds the lease that fences every other writer.
     async setComposition(agentId, composition) {
       if (!AGENT_ID_PATTERN.test(agentId)) {
         return;
@@ -1025,6 +1055,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
       await db.query(
         `UPDATE agent_runtime
             SET chat_composed = $2,
+                host_start = $4,
                 channel_state = $3,
                 observed_state = 'starting',
                 -- #374 fix r2 — the run's clock starts only at the observed
@@ -1033,7 +1064,7 @@ export function bindAgentRuntimeStore(db: TransactionalDb): AgentRuntimeStore {
                 running_since = NULL,
                 updated_at = now()
           WHERE agent_id = $1`,
-        [agentId, composition.chatComposed, composition.channelState],
+        [agentId, composition.chatComposed, composition.channelState, composition.hostStart],
       );
     },
 
