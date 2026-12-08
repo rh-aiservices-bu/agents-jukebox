@@ -687,3 +687,16 @@ observed phase: the gateway phase is authoritative, the token is cleared by
 that outcome, and only the next claim decides start/pending/recreate. A
 failure of the resolve keeps the token (r17's rule) and the next claim
 retries; no other step can run while the ambiguity exists.
+
+**Amendment 2026-12-08, #505 — the second durable composition fact.** The
+composition record beside `chat_composed` gains `host_start` (`'image'` =
+the create composed the image's canonical main process that starts the
+session host with the sandbox, `'exec'` = the pre-#505 empty command; the
+pre-create marker fails closed to `'exec'`). Like `chat_composed` it is
+written only by the create step's accepted record (`setComposition`, the
+same statement as the runtime status) and the fail-closed pre-create
+marker (`markCompositionUnknown`), never by an intent, a claim, a renewal,
+`finishClaim`, the upgrade seed, a discard or a restore; every default is
+`'exec'`. It is read at claim time only and selects the short image-start
+settle instead of the 20 s grace for a fresh absence; the grace stays the
+dropped channel's. It is not part of the projection or `readPreExecState`.

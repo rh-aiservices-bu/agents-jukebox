@@ -1,0 +1,14 @@
+#!/bin/sh
+# jukebox-session-host-main — canonical main process of a chat-composed
+# sandbox (#505, ADR-016 §7). Starts the host exactly like the #373
+# supervision literal so a later ensure is a no-op, then holds the main
+# process for the sandbox's lifetime (a host crash must not complete the
+# sandbox; the reconciler heals it). Fail-open by design: it never exits,
+# so a broken start is reported by the reconciler's ensure. Fixed literal:
+# no value interpolated.
+mkdir -p "$HOME/.jukebox/session-host" 2>/dev/null || true
+tmux -L jukebox-session-host has-session -t host 2>/dev/null || \
+  tmux -L jukebox-session-host new-session -d -s host -- \
+    /usr/local/bin/jukebox-session-host \
+    >>"$HOME/.jukebox/session-host/tmux.log" 2>&1 || true
+exec sleep 2147483647

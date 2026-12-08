@@ -99,7 +99,7 @@ import type { AgentStatus } from '@agents-jukebox/shared';
 
 import { BIND_POLL_MS } from '../agents/volumes.js';
 import type { Queryable, TransactionalDb } from '../db/connection.js';
-import type { LifecycleDesiredState } from '../db/stores/agent-runtime-store.js';
+import type { LifecycleDesiredState, SessionHostStart } from '../db/stores/agent-runtime-store.js';
 import { POD_REAP_RETRY_MS, PROFILE_LIST_MAX_PAGES } from '../gateway/bounds.js';
 import { KUBERNETES_TIMEOUT_MS } from '../kube/request.js';
 
@@ -269,6 +269,11 @@ export interface ClaimedRuntime {
   /** #373 — the durable composition the create/recreate recorded; the
    *  supervision gate. Never written by a claim, renewal, intent or finish. */
   chatComposed: boolean;
+  /** #505 — the durable canonical-main-process fact beside it: `'image'`
+   *  when the create composed the image start wrapper (the short settle),
+   *  `'exec'` for the pre-#505 grace + exec path. Mapped fail-closed from
+   *  the closed vocabulary; read at claim time only. */
+  hostStart: SessionHostStart;
   /** #373 — the resettable supervision phase. */
   channelState: string | null;
   /** The intent marker at claim time (migration 028): bumped by every intent
@@ -291,6 +296,7 @@ interface ClaimRow {
   attempts: number;
   last_error: string | null;
   chat_composed: boolean;
+  host_start: string;
   channel_state: string | null;
   intent_version: string;
   desired_state: string;
@@ -331,8 +337,8 @@ export async function claimDueAgents(
        JOIN agents a ON a.id = c.agent_id
       WHERE ar.agent_id = c.agent_id
      RETURNING ar.agent_id, ar.observed_state, ar.applied_generation, ar.attempts,
-               ar.last_error, ar.chat_composed, ar.channel_state, ar.intent_version,
-               a.desired_state, a.generation, c.prior_stop_intent`,
+               ar.last_error, ar.chat_composed, ar.host_start, ar.channel_state,
+               ar.intent_version, a.desired_state, a.generation, c.prior_stop_intent`,
     [limit, opts.holder, Math.ceil(ttlMs / 1000)],
   );
   return result.rows.map((row) => ({
@@ -344,6 +350,9 @@ export async function claimDueAgents(
     attempts: row.attempts,
     lastError: row.last_error,
     chatComposed: row.chat_composed,
+    // The closed vocabulary maps fail-closed: a hand-inserted or future
+    // value keeps the pre-#505 exec path.
+    hostStart: row.host_start === 'image' ? 'image' : 'exec',
     channelState: row.channel_state,
     // pg returns bigint as a string (precision guard); the marker is a small
     // counter, so Number() is exact.

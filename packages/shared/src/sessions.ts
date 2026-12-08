@@ -1197,6 +1197,10 @@ export function channelUrlFor(publicOrigin: string, agentId: string): string {
 
 /** The session-host executable baked into the ocbox image (#357). */
 export const SESSION_HOST_PATH = '/usr/local/bin/jukebox-session-host';
+/** #505 — the canonical-main-process wrapper baked into a chat harness image
+ *  (ocbox, hmbox): the create spec's `command` runs it so the host starts
+ *  with the sandbox instead of the reconciler's post-grace exec (ADR-016 §7). */
+export const SESSION_HOST_MAIN_PATH = '/usr/local/bin/jukebox-session-host-main';
 /** The channel provider's binary allow-list — NOT `HARNESS_BINARIES`. */
 export const SESSION_CHANNEL_BINARIES = [SESSION_HOST_PATH] as const;
 

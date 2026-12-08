@@ -22,7 +22,7 @@ import {
 import type { AgentStore } from '../agents/store.js';
 import { loadAgentVolumeConfig } from '../agents/volumes.js';
 import { loadDatabaseConfig, type TransactionalDb } from '../db/connection.js';
-import type { AgentRuntimeStore } from '../db/stores/agent-runtime-store.js';
+import type { AgentRuntimeStore, SessionHostStart } from '../db/stores/agent-runtime-store.js';
 import type { SandboxSummary } from '../gateway/client.js';
 import {
   type ClaimedRuntime,
@@ -47,6 +47,7 @@ import {
   RECONCILE_CHANNEL_GRACE_MS,
   RECONCILE_CHANNEL_RECHECK_MS,
   RECONCILE_EXHAUSTED_RETRY_MS,
+  RECONCILE_IMAGE_HOST_SETTLE_MS,
   RECONCILE_OBSERVE_INTERVAL_MS,
   RECONCILE_OBSERVE_RETRY_MS,
   RECONCILE_PENDING_INTERVAL_MS,
@@ -121,6 +122,8 @@ interface Row {
   lastError: string | null;
   /** #373 — the durable composition; only the create/recreate write sets it. */
   chatComposed: boolean;
+  /** #505 — the durable canonical-main-process fact beside it. */
+  hostStart: SessionHostStart;
   channelState: string | null;
   /** The migration-028 intent marker: only intent writes bump it. */
   intentVersion: number;
@@ -176,15 +179,21 @@ interface Harness {
   };
   due(agentId: string): void;
   setDesiredState(agentId: string, desired: 'running' | 'stopped'): void;
-  /** The create/recreate composition write: both the durable marker and the
+  /** The create/recreate composition write: both the durable markers and the
    *  phase it starts from. */
-  setComposition(agentId: string, chatComposed: boolean, channelState: string | null): void;
+  setComposition(
+    agentId: string,
+    chatComposed: boolean,
+    channelState: string | null,
+    hostStart?: SessionHostStart,
+  ): void;
   setChannel(agentId: string, connected: boolean): void;
   bumpGeneration(agentId: string): void;
   addAgent(agent: Agent): void;
   newLoop(opts?: {
     channelGraceMs?: number;
     channelRecheckMs?: number;
+    imageHostSettleMs?: number;
     idleIntervalMs?: number;
     pendingIntervalMs?: number;
   }): ReconcileLoop;
@@ -307,6 +316,8 @@ function makeHarness(opts?: {
           attempts: 0,
           lastError: null,
           chatComposed: seedRow.chatComposed,
+          // The seed writes neither composition column (#505: the default).
+          hostStart: 'exec',
           channelState: null,
           intentVersion: 0,
           nextAt: Date.now() - 1,
@@ -442,6 +453,7 @@ function makeHarness(opts?: {
           attempts: row.attempts,
           lastError: row.lastError,
           chatComposed: row.chatComposed,
+          hostStart: row.hostStart,
           channelState: row.channelState,
           intentVersion: row.intentVersion,
           stopIntentPending: false,
@@ -527,6 +539,7 @@ function makeHarness(opts?: {
   const buildLoop = (loopOpts?: {
     channelGraceMs?: number;
     channelRecheckMs?: number;
+    imageHostSettleMs?: number;
     idleIntervalMs?: number;
     pendingIntervalMs?: number;
   }): ReconcileLoop =>
@@ -567,6 +580,9 @@ function makeHarness(opts?: {
         : {}),
       ...(loopOpts?.channelRecheckMs !== undefined
         ? { channelRecheckMs: loopOpts.channelRecheckMs }
+        : {}),
+      ...(loopOpts?.imageHostSettleMs !== undefined
+        ? { imageHostSettleMs: loopOpts.imageHostSettleMs }
         : {}),
       ...(loopOpts?.pendingIntervalMs !== undefined
         ? { pendingIntervalMs: loopOpts.pendingIntervalMs }
@@ -635,10 +651,11 @@ function makeHarness(opts?: {
         row.nextAt = Date.now() - 1;
       }
     },
-    setComposition(agentId, chatComposed, channelState) {
+    setComposition(agentId, chatComposed, channelState, hostStart = 'exec') {
       const row = rows.get(agentId);
       if (row !== undefined) {
         row.chatComposed = chatComposed;
+        row.hostStart = hostStart;
         row.channelState = channelState;
       }
     },
@@ -687,6 +704,7 @@ function addRow(
     attempts: 0,
     lastError: null,
     chatComposed: false,
+    hostStart: 'exec',
     channelState: null,
     intentVersion: 0,
     nextAt: Date.now() - 1,
@@ -784,7 +802,12 @@ describe('selectSessionHostAction (the supervision table)', () => {
         'weird',
       ]) {
         expect(
-          selectSessionHostAction({ channelConnected: true, chatComposed, channelState }),
+          selectSessionHostAction({
+            channelConnected: true,
+            chatComposed,
+            hostStart: 'exec',
+            channelState,
+          }),
         ).toBe('converged');
       }
     }
@@ -804,7 +827,12 @@ describe('selectSessionHostAction (the supervision table)', () => {
       'weird',
     ]) {
       expect(
-        selectSessionHostAction({ channelConnected: false, chatComposed: false, channelState }),
+        selectSessionHostAction({
+          channelConnected: false,
+          chatComposed: false,
+          hostStart: 'exec',
+          channelState,
+        }),
       ).toBe('unsupervised');
     }
   });
@@ -814,7 +842,12 @@ describe('selectSessionHostAction (the supervision table)', () => {
     // an unknown value mean the absence just began: one grace, no exec yet.
     for (const channelState of [null, 'connected', 'weird']) {
       expect(
-        selectSessionHostAction({ channelConnected: false, chatComposed: true, channelState }),
+        selectSessionHostAction({
+          channelConnected: false,
+          chatComposed: true,
+          hostStart: 'exec',
+          channelState,
+        }),
       ).toBe('grace');
     }
     // `connecting` is only readable once due, i.e. after the grace; a
@@ -823,6 +856,7 @@ describe('selectSessionHostAction (the supervision table)', () => {
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'connecting',
       }),
     ).toBe('ensure');
@@ -830,6 +864,7 @@ describe('selectSessionHostAction (the supervision table)', () => {
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'disconnected',
       }),
     ).toBe('ensure');
@@ -837,9 +872,40 @@ describe('selectSessionHostAction (the supervision table)', () => {
       selectSessionHostAction({
         channelConnected: false,
         chatComposed: true,
+        hostStart: 'exec',
         channelState: 'unavailable',
       }),
     ).toBe('exhausted');
+  });
+
+  it('#505: an image-started fresh absence settles; everything else is unchanged', () => {
+    const image = (channelState: string | null) =>
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        hostStart: 'image',
+        channelState,
+      });
+    // Only an exact NULL phase takes the short settle (a fresh composition or
+    // an intent reset)...
+    expect(image(null)).toBe('settle');
+    // ...a DROPPED channel keeps the 20 s grace (the #505 constraint)...
+    expect(image('connected')).toBe('grace');
+    // ...an unknown phase word stays conservative...
+    expect(image('weird')).toBe('grace');
+    // ...and the rest of the table is hostStart-independent.
+    expect(image('connecting')).toBe('ensure');
+    expect(image('disconnected')).toBe('ensure');
+    expect(image('unavailable')).toBe('exhausted');
+    // An exec composition keeps the pre-#505 grace on a fresh absence.
+    expect(
+      selectSessionHostAction({
+        channelConnected: false,
+        chatComposed: true,
+        hostStart: 'exec',
+        channelState: null,
+      }),
+    ).toBe('grace');
   });
 });
 
@@ -850,12 +916,17 @@ describe('session host supervision (#373)', () => {
    *  the resettable supervision phase (NULL = an absence just began,
    *  `connecting` = grace elapsed / ensure due, `connected` = a prior live
    *  channel that dropped). */
-  const runningHarness = (phase: string | null = 'connecting', chatComposed = true) => {
+  const runningHarness = (
+    phase: string | null = 'connecting',
+    chatComposed = true,
+    hostStart: SessionHostStart = 'exec',
+  ) => {
     const harness = makeHarness({ agentIds: [A] });
     addRow(harness, A, {
       desired: 'running',
       observed: 'running',
       chatComposed,
+      hostStart,
       channelState: phase,
     });
     harness.setPhase(A, 'ready');
@@ -1274,6 +1345,71 @@ describe('session host supervision (#373)', () => {
     // The step does not clobber the phase; the create inside the real step
     // writes the new composition.
     expect(recreating.rows.get(A)?.channelState).toBe('connected');
+  });
+
+  // #505 — the image start: a fresh composition on an image-started sandbox
+  // spends the short settle (no exec), and one fallback ensure runs at its
+  // due time only. A dropped channel and an exec composition keep the 20 s
+  // grace (the constraint).
+  it('#505: an image-started fresh composition settles 5 s, then one fallback ensure', async () => {
+    const harness = runningHarness(null, true, 'image');
+    // The seam carries the compiled 5 s (the production default).
+    const loop = harness.newLoop({ imageHostSettleMs: RECONCILE_IMAGE_HOST_SETTLE_MS });
+    await loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+    expect(harness.rows.get(A)?.lastError).toBeNull();
+    dueIn(harness.rows.get(A), RECONCILE_IMAGE_HOST_SETTLE_MS);
+
+    // Not due before the settle elapses: an observe-only tick.
+    await loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+
+    // Settle elapsed with no hello: exactly one ensure — the fallback — and
+    // the ordinary recheck phase.
+    harness.due(A);
+    await loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([A]);
+    expect(harness.rows.get(A)?.channelState).toBe('disconnected');
+    expect(harness.rows.get(A)?.attempts).toBe(1);
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_RECHECK_MS);
+  });
+
+  it('#505: a connect inside the image settle prevents the ensure entirely', async () => {
+    const harness = runningHarness(null, true, 'image');
+    await harness.loop.tickOnce();
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_IMAGE_HOST_SETTLE_MS);
+
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+    expect(harness.rows.get(A)?.attempts).toBe(0);
+  });
+
+  it('#505: a DROPPED channel keeps the 20 s grace on an image-started sandbox', async () => {
+    const harness = runningHarness('connected', true, 'image');
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
+
+    harness.setChannel(A, true);
+    harness.due(A);
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connected');
+  });
+
+  it('#505: an exec composition keeps the 20 s grace on a fresh absence', async () => {
+    const harness = runningHarness(null, true, 'exec');
+    await harness.loop.tickOnce();
+    expect(harness.ensureCalls).toEqual([]);
+    expect(harness.rows.get(A)?.channelState).toBe('connecting');
+    dueIn(harness.rows.get(A), RECONCILE_CHANNEL_GRACE_MS);
   });
 
   it('the projection: attempts 8 is error; the same code alone is not', () => {
