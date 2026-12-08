@@ -624,7 +624,7 @@ flowchart LR
   W2 --> M28["M28 — remaining<br/>28.1 (after #505/#506) · 28.3 · 28.5"]
   M29 -. "before an orchestra-run M28" .-> M28
   M28 --> R["28.6 — 0.10.0"]
-  M36["M36 — S24 spike"] -. "parallel, no gate" .-> R
+  M36["M36 — S25 spike"] -. "parallel, no gate" .-> R
   M38["M38 — upstream tracker"] -. "no execution slot" .-> R
 ```
 
