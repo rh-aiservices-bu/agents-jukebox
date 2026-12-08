@@ -67,7 +67,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   7.033 s from the session row to `lifecycle started` on ocbox (harness
   spawn + ACP `initialize` + `session/new`), so the host now opens one empty
   ACP session when its hello goes out and the first `session_new` binds the
-  ordinary `started` event to it instead of paying a second round trip. One
+  ordinary `started` event to it instead of paying a second round trip.
+  The session host is re-pinned to `0.1.0-30` and the harness images are
+  rebuilt so the warm code reaches ocbox and hmbox. One
   attempt per host incarnation (a reconnect never retries), one synchronous
   claim (a second concurrent open gets its own session), and a failed
   warm-up is a code-only `acp_warm_failed` log: the console sees nothing and
