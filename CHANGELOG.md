@@ -49,9 +49,24 @@ The M27 Everyone release. A person who is not a developer creates the
 data-analysis agent from its offering file, drops a file into its chat and
 gets a report with a chart back, never opening a terminal: the sixth harness
 (Hermes, `hmbox`), Files over the agent's authenticated session channel, the
-My agents home, git-backed save points with an archive and a plain git remote,
+My agents home, git-backed save points with an archive and a remote definition,
 exact-username sharing with display names, and the first non-coding offering.
-GATE_PLACEHOLDER
+
+**Gate (0.9.0 re-run, 2026-12-08, an independent verifier).** The M27 live
+gate re-ran on the release tree (`dev` `91f3273d3`, console
+`dev-91f3273@sha256:438fb015…`): rows 0, 1, 2, 3, 4, 7, 8, 10 **PASS**;
+row 5 wake PASS, the idle→sleeping leg OWED (`idleStopMinutes: 120`);
+row 6 OWED — a save-point push answers `502 {"code":"network"}` because the
+bundled policy opens `curl`/`hermes` only for the remote host and denies
+`git` (#514); every other save-point sub-check passes; row 9 PASS for four
+of five harnesses (ompbox OWED on the namespace PVC quota, 34/34). M33's
+old-way-agent row PASS (the console accepts a skills-free host with zero
+install frames).
+
+**Known limits in this release:** the save-point git push above (#514);
+multi-replica is not supported (one console replica); the M29 live items
+(#400 stable deploy, #402 the GitHub App, #405 the second-instance bring-up)
+are OWED.
 
 ### Added
 
