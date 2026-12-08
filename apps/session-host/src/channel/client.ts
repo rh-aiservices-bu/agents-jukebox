@@ -91,8 +91,10 @@ export class ChannelClient {
     const payload = JSON.stringify(frame);
     const { promise, resolve } = Promise.withResolvers<boolean>();
     try {
-      socket.send(payload, (err?: Error) => {
-        resolve(err === undefined && this.socket === socket);
+      // #488 — Node's write callback reports success as `null`; ws forwards
+      // it verbatim, so `=== undefined` read every flushed chunk as a failure.
+      socket.send(payload, (err?: Error | null) => {
+        resolve(err == null && this.socket === socket);
       });
     } catch {
       resolve(false);
