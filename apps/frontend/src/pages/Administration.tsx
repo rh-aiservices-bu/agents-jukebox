@@ -12,6 +12,7 @@ import { KeptVolumesSection } from '../components/KeptVolumesSection';
 import { QuotasSection } from '../components/QuotasSection';
 import { SharedProvidersSection } from '../components/SharedProvidersSection';
 import { SharedVolumesSection } from '../components/SharedVolumesSection';
+import { UsageSection } from '../components/UsageSection';
 
 export function Administration() {
   return (
@@ -38,6 +39,8 @@ export function Administration() {
           <AdvisorIndicator />
           <GlobalNetworkPolicySection />
           <QuotasSection />
+          {/* #388 — the admin usage rollup (counts only, CSV export). */}
+          <UsageSection />
           {/* #143 — every owner's kept volumes: list + by-name purge. */}
           <KeptVolumesSection mode="admin" />
         </Stack>
