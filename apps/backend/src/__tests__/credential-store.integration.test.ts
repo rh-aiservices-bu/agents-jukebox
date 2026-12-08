@@ -59,7 +59,10 @@ function newCredentialInput(
     name: 'my-credential',
     providerName: `aj-${randomUUID()}`,
     hosts: ['maas.example.com'],
-    envVar: 'OPENAI_API_KEY',
+    // #444 — the database now refuses two credentials with one env var per
+    // agent (the route guard's cross-replica backstop), so a test that
+    // inserts several rows for one agent needs a distinct name per row.
+    envVar: `KEY_${randomUUID().replaceAll('-', '').slice(0, 16).toUpperCase()}`,
     ...overrides,
   };
 }
@@ -89,7 +92,7 @@ describeWithDatabase('agent credential store (integration)', () => {
          VALUES ($1, 'cred-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
         [agentId, `agent-${agentId}`],
       );
-      const input = newCredentialInput({ agentId });
+      const input = newCredentialInput({ agentId, envVar: 'OPENAI_API_KEY' });
       const row = await insertAgentCredential(pool, input);
       expect(row).toEqual({
         id: input.id,
