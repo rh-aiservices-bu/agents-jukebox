@@ -55,6 +55,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(reconciler): the idle sweep stops a past-due agent again (#510) — the
+  guarded stop compared the raw microsecond `agent_status.last_activity_at`
+  and `agent_runtime.running_since` columns against the sweep's
+  millisecond-precision evidence, so a row whose value *was* the stamp read
+  as "moved" on every sweep and the stop rolled back silently (`stopped 0`
+  for hours, past-due agents holding their CPU requests). Both sides are now
+  compared at the sweep's precision; a DB test reproduces a sub-millisecond
+  evidence row and fails on the 0.9.0 code.
 - fix(offerings): a same-key retry never reports ready without its `hosts`
   entry or starts past an unresolved host/attach failure, and a lost attempt
   holder is never recorded as a `start_failed`/`hosts` failure on the
