@@ -102,7 +102,225 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   worst 12 s with the adopted changes) and follow-ups #505–#510. Cold-image
   rows are OWED (no uncached pin; no eviction path).
 
+### Changed
+
 ### Fixed
+
+## [0.9.0] — 2026-12-08
+
+The M27 Everyone release. A person who is not a developer creates the
+data-analysis agent from its offering file, drops a file into its chat and
+gets a report with a chart back, never opening a terminal: the sixth harness
+(Hermes, `hmbox`), Files over the agent's authenticated session channel, the
+My agents home, git-backed save points with an archive and a plain git remote,
+exact-username sharing with display names, and the first non-coding offering.
+GATE_PLACEHOLDER
+
+### Added
+
+- feat(chat): redesign the chat surface — a fill-height two-pane layout,
+  a compact session rail (a drawer below 60rem) with a per-row kebab and
+  confirmation, role-aware message rows (agent full-width, user right bubble),
+  a capped transcript measure and a pinned composer, inline tool rows, and a
+  Files drawer; the transcript also folds harness reasoning (`kind:
+  'thinking'`) into the same compact, collapsed row shape. The session host
+  maps ACP `agent_thought_chunk` to an additive `kind: 'thinking'` message;
+  older consoles render it as ordinary agent text. The chat now fills the
+  remaining viewport instead of a fixed `70vh` pane.
+
+- feat(m27): publish the first non-coding example offering, a data-analysis
+  assistant on Hermes (`#382`, M27) — `examples/offerings/data-analysis/`
+  (chat-only, no network opening, one organization model binding
+  `org-model-default`) with two commit-pinned skills (CSV/XLSX profiling and
+  a self-contained HTML report with a matplotlib chart); the hmbox image
+  gains a pinned pandas/matplotlib/openpyxl venv
+  (`/usr/local/bin/data-python`); the document is validated and provisioned
+  through `POST /api/agents/from-offering` in tests.
+
+- feat(m27): add save points, the memory remote and memory archives
+  (`#381`, M27) — hmbox's `$HERMES_HOME` is one git repository that the
+  session host commits after each changing turn; the console lists, reverts
+  (history kept), tags and pushes it to a plain git remote, and exports or
+  imports the directory as a validated tar (regular files/directories only,
+  size cap both ways). Six owner-only/read-matrix routes, the
+  `agent_memory_remote` row and four audit events; a push credential is
+  relayed once and never stored.
+
+- feat(m27): share an agent by exact Keycloak username and show names
+  for owners and share principals (`#135`, M27) — an owner/admin
+  `GET /api/agents/:id/user-lookup?username=` (exact, case-sensitive,
+  10/min, no listing; zero or multiple matches answer one 404
+  `user_not_found`), `ownerName` on agent summaries and `principalName`
+  on user shares resolved in one batch per response for principals the
+  caller can already read (never a group, never a per-UUID endpoint), and
+  a Sharing tab that accepts a username or a sub and explains the
+  never-signed-in case.
+
+- feat(m27): add the Hermes harness (`hmbox`, #378, M27) — a new
+  repository-built image (`images/hmbox`) with `hermes-agent[acp]==0.19.0`
+  in a Python 3.12 venv and the session host, a templated
+  `$HERMES_HOME/config.yaml` under `/sandbox/home/.hermes` that references
+  `${OPENAI_BASE_URL}`/`${OPENAI_MODEL}`/`${OPENAI_API_KEY}` (no credential
+  value on disk), the `hmbox` catalog/provider/presence/terminal tables,
+  and a session-host ACP adapter that offers only allow once, allow for this
+  session and deny, never a permanent allow. The messaging gateway and cron
+  scheduler are not started.
+
+- feat(m27): upload and download files through the session channel
+  (#379, M27) — the chat gains a Files panel: a file dropped there is streamed
+  over the agent's authenticated session channel (never the gRPC exec stream)
+  into the agent home's `uploads/` in 128 KiB chunks, staged beside the target,
+  SHA-256 verified and renamed atomically, and the agent is told about it with
+  one fixed notification message; an agent's products in `outputs/` download
+  as `Content-Disposition: attachment` with a generic content type, so an
+  agent-authored HTML file is never rendered on the console origin. Path
+  confinement is enforced in the session host (`realpath`, symlinks followed,
+  anything outside the agent home refused) and validated again in the console;
+  one transfer at a time per agent, downloads keep four unacked chunks
+  (backpressure) and the console never holds a whole file. The new
+  `SESSION_FILES_MAX_BYTES` (100 MiB), `SESSION_FILES_MAX_PER_REQUEST` (20) and
+  `SESSION_FILES_RATE_PER_MINUTE` (60) deployment settings bound a transfer
+  with `413`/`429`, and every committed upload writes one `file.upload` audit
+  line carrying sizes and counts only — never the file name.
+
+- feat(m27): the Agents home and the Record Store create action (#380, M27) —
+  the Agents page is now a home for people who are not developers: cards
+  grouped as *Mine* / *Shared with me* (admins also see *Other users'
+  agents*) show the offering's recorded name and role (harness and
+  description fallbacks for rows created before the labels), a
+  presence-first status (Working / Needs you / Done / Error / Idle, or the
+  pod phase when no live presence is fresh) and last activity, and their
+  primary *Open* leads to the agent's primary interface — the chat or
+  terminal page, or the server-computed proxied app path for a running
+  web-declared agent. A secondary actions menu offers Start/Stop, Share,
+  Configure (`?tab=` deep links; Sharing falls back to Terminal for a
+  caller who cannot manage the agent) and Delete. Administrators keep
+  today's dense card view as an *All agents* option and default to it (the
+  owner filter lives there; switching to Home clears it). When the new
+  non-secret `console.recordStoreUrl` (`RECORD_STORE_URL`, validated as an
+  absolute https URL — http on loopback only — with no credentials, query
+  or fragment, and served publicly by `GET /api/auth/info` only when set)
+  the header and empty state offer a primary *New agent* link to the Record
+  Store in a new tab, with *Create manually* and *Create from file* beside
+  it; unset, exactly today's manual create stays. The offering labels are
+  recorded at provisioning in migration `037`
+  (`offering_name`/`offering_role`, a pair CHECK that rejects half-filled
+  labels and labels without an offering; pre-037 rows legitimately carry
+  none and are never backfilled). The list route now carries
+  `primaryInterface` and, only for a web primary, the `appPath`.
+
+- feat(offerings): a ceiling-refused network opening is actionable on the
+  setup page (#456) — the `network-opening` entry names the host, explains
+  that the gateway turns the agent's first attempt into a network request,
+  and offers *Open network requests* to the agent's Configuration tab. The
+  console still cannot create a gateway draft chunk (the SDK has no create
+  RPC; `ApproveDraftChunkRequest` carries no rule payload), and a host the
+  administrator's policy blocks needs an administrator — approval never
+  overrides the ceiling.
+
+- docs(spike): S23 cold-start latency measured on `aj-dev` (#496, M35) —
+  warm/wake timelines for ocbox and hmbox (start → running 7.1–13.9 s, the
+  reconciler's 20 s channel grace 61–75 % of running → channel, host boot
+  0.26–0.50 s, ACP initialise 7.0 s, first answer 3.3 s), per-candidate
+  adopt/reject/needs-upstream verdicts, a wake → chat-ready budget (p50 8 s,
+  worst 12 s with the adopted changes) and follow-ups #505–#510. Cold-image
+  rows are OWED (no uncached pin; no eviction path).
+
+- feat(orchestra): the seats' model-profile contract and the implementer's
+  model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
+  standard launch profile, `worker/omp-1…3` the free one; the loop starts
+  every session with `--config <seat overlay>` and the profiles stay
+  outside the repository (which is profile-agnostic and gated against
+  model ids). An implementer never edits its model configuration to
+  recover from a model error: it stops and reports. The read-only provider
+  configuration is recorded as OWED (sandbox-image policy, owner/infra).
+
+- feat(orchestra): distributed mode for the milestone skills and rules
+  (#403, M29 29.5) — `implement-milestone` gains the pilot's distributed
+  mode (tracking-issue state, labels, per-wave number reservations,
+  review-and-merge over GitHub) and `implement` gains the orchestrated
+  implementer mode. New `scripts/orchestra/worker-loop.sh` (the seat's next
+  issue + one fresh `omp -p` session per issue, the pilot's change-polling
+  wake, and the development namespace's cluster-lock Lease),
+  `docs/development/coding-orchestra.md`, and `.omp/RULES.md` § The coding
+  orchestra (implementers push/PR without asking; the pilot merges into
+  `milestone/*` and deploys to the development namespace). The tool guard
+  gains the pilot-seat exception (dev namespace only, gate-prefixed
+  agents only, evaluated per simple command, with `oc` treated like
+  `kubectl`, and revoked by a `--context`/`--kubeconfig` redirection).
+
+- feat(volumes): agent home volumes on single-attach storage (#401, M29
+  29.3) — the claim's access mode is a setting (`agentVolumes.accessMode` /
+  `AGENT_VOLUME_ACCESS_MODE`, default `ReadWriteOnce`) and the class's
+  binding mode is too (`agentVolumes.bindingMode` /
+  `AGENT_VOLUME_BINDING_MODE`; the console's namespaced Role cannot read
+  StorageClass). With `WaitForFirstConsumer` the create no longer waits for
+  `Bound` before the sandbox exists: it answers with the claim Pending and
+  the first start waits after the sandbox is created, recording the named
+  `volume_provision_failed` state on a timeout and leaving the sandbox for a
+  Recreate (the pinned gateway deletes by name only), so a pod that cannot
+  schedule for the volume is never a silent pending.
+  The create leg also waits (bounded by `agentRuntime.deleteTimeoutMs`) while
+  the gateway reports the previous sandbox's workload Pod still holds the
+  volume, so a single-attach claim is never mounted by two pods. The
+  reconciler's lease envelope prices both new waits. dev-install gains
+  `AGENT_VOLUME_STORAGE_CLASS`/`AGENT_VOLUME_ACCESS_MODE`/
+  `AGENT_VOLUME_BINDING_MODE`, makes `STORAGE_CLASS_RWX` optional, keeps the
+  development instance's shared pairing by default and points the stable
+  example at single-attach storage; `docs/architecture/deployment.md` §
+  Storage classes describes both class types and that shared volumes still
+  need shared storage. **Live rows OWED** (owner-run deploy): create, stop,
+  start, recreate and delete on the dev cluster's default
+  `WaitForFirstConsumer` class, and an agent created before this change
+  still starting.
+
+- spike(s22): record the 0.1.11 short-lived-credential surface (#399, M29) —
+  the CLI lists `github-app-installation` refresh and `provider update`, and
+  the pinned SDK exposes `configureProviderRefresh`/`getProviderRefreshStatus`
+  (enum value 7), so the console can configure and monitor refresh without a
+  CLI step; a live read-only probe with the console's service credential
+  listed nine static providers and no refresh metadata, and the renewal rows
+  are owner-gated on a throwaway GitHub App key.
+
+- feat(dev-install): a second, independent instance on one cluster (#400,
+  M29 29.2) — `CLIENT_ID_SUFFIX` scopes the console/console-web/gateway
+  OIDC clients (and their audience mapper) to the instance, so a stable
+  instance shares the realm, the controller and the cluster without
+  reconciling the development instance's clients; `params.stable.env.example`
+  documents the second params file, `stable-commands.sh` prints the
+  owner-run install steps (no `controller`, digest-pinned image required)
+  and `check-stable.sh` runs the recipe's verify against it;
+  `docs/architecture/deployment.md` § Two instances on one cluster records
+  what is shared and what each instance owns.
+
+### Fixed
+
+- fix(ci): the backend database integration suites run serially (#487) —
+  they share one CI postgres; the migration advisory lock and the
+  schema-wide `information_schema` counts raced under parallel test files,
+  failing unrelated tests at random. The integration files now run in a
+  second vitest invocation with `--no-file-parallelism`; unit files keep
+  their parallel run. (Dev also scopes the counts and tolerates a concurrent
+  lock — `115a86a0a` — so the two together remove the flake.)
+
+- fix(sessions): close the claimed-stop/wake interleavings (#462, M26) — a
+  durable `agent_runtime.stop_intent` token is written under the agents row
+  lock before `stopSandbox` and read as `stopping` by the message accept's
+  locked projection, so a wake that lands after the stop's pre-dispatch check
+  can no longer flush a prompt into the host being cut; the token is cleared
+  by its claim's finish (or by the next claim after a crash) and a failed
+  observation on a stop claim drains the queued prompt instead of stranding
+  its 202 (migration `036`; ADR-018 amendment).
+
+- fix(frontend): a Retry or message response that settles after its session
+  was deleted no longer restores the wake banner in another conversation
+  (#461, M26).
+
+- fix(dev-install): a failed latest Helm revision is never reported as
+  `unchanged` (#323, M29 29.8) — `helm_converge` reads `helm status -o json`,
+  compares the **deployed** revision's values (`--revision <n>`) and its
+  chart, and falls through to the converge when the latest revision is not
+  deployed; a new shell case drives the failed-then-retried history.
 
 - fix(session): file transfers no longer report a flushed frame as failed
   (#488) — the channel registry and the session host resolved a `ws` write
@@ -134,136 +352,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   exit between the two writes leaves no orphan and the same idempotency key
   resumes on the same agent instead of answering `409 agent_name_taken` for
   its own row.
-
-- fix(ci): the backend database integration suites run serially (#487) —
-  they share one CI postgres; the migration advisory lock and the
-  schema-wide `information_schema` counts raced under parallel test files,
-  failing unrelated tests at random. The integration files now run in a
-  second vitest invocation with `--no-file-parallelism`; unit files keep
-  their parallel run. (Dev also scopes the counts and tolerates a
-  concurrent lock — `115a86a0a` — so the two together remove the flake.)
-
-## [0.9.0] — 2026-12-07
-
-The M27 Everyone release. A person who is not a developer creates the
-data-analysis agent from its offering file, drops a file into its chat and
-gets a report with a chart back, never opening a terminal: the sixth harness
-(Hermes, `hmbox`), Files over the agent's authenticated session channel, the
-My agents home, git-backed save points with an archive and a plain git remote,
-exact-username sharing with display names, and the first non-coding offering.
-The M27 live gate rows remain owed by the deployment owner
-(`docs/development/m27-gate.md`); the 0.9.0 tag is cut after them.
-
-### Added
-
-- feat(chat): redesign the chat surface — a fill-height two-pane layout,
-  a compact session rail (a drawer below 60rem) with a per-row kebab and
-  confirmation, role-aware message rows (agent full-width, user right bubble),
-  a capped transcript measure and a pinned composer, inline tool rows, and a
-  Files drawer; the transcript also folds harness reasoning (`kind:
-  'thinking'`) into the same compact, collapsed row shape. The session host
-  maps ACP `agent_thought_chunk` to an additive `kind: 'thinking'` message;
-  older consoles render it as ordinary agent text. The chat now fills the
-  remaining viewport instead of a fixed `70vh` pane.
-- feat(m27): publish the first non-coding example offering, a data-analysis
-  assistant on Hermes (`#382`, M27) — `examples/offerings/data-analysis/`
-  (chat-only, no network opening, one organization model binding
-  `org-model-default`) with two commit-pinned skills (CSV/XLSX profiling and
-  a self-contained HTML report with a matplotlib chart); the hmbox image
-  gains a pinned pandas/matplotlib/openpyxl venv
-  (`/usr/local/bin/data-python`); the document is validated and provisioned
-  through `POST /api/agents/from-offering` in tests.
-- feat(m27): add save points, the memory remote and memory archives
-  (`#381`, M27) — hmbox's `$HERMES_HOME` is one git repository that the
-  session host commits after each changing turn; the console lists, reverts
-  (history kept), tags and pushes it to a plain git remote, and exports or
-  imports the directory as a validated tar (regular files/directories only,
-  size cap both ways). Six owner-only/read-matrix routes, the
-  `agent_memory_remote` row and four audit events; a push credential is
-  relayed once and never stored.
-- feat(m27): share an agent by exact Keycloak username and show names
-  for owners and share principals (`#135`, M27) — an owner/admin
-  `GET /api/agents/:id/user-lookup?username=` (exact, case-sensitive,
-  10/min, no listing; zero or multiple matches answer one 404
-  `user_not_found`), `ownerName` on agent summaries and `principalName`
-  on user shares resolved in one batch per response for principals the
-  caller can already read (never a group, never a per-UUID endpoint), and
-  a Sharing tab that accepts a username or a sub and explains the
-  never-signed-in case.
-- feat(m27): add the Hermes harness (`hmbox`, #378, M27) — a new
-  repository-built image (`images/hmbox`) with `hermes-agent[acp]==0.19.0`
-  in a Python 3.12 venv and the session host, a templated
-  `$HERMES_HOME/config.yaml` under `/sandbox/home/.hermes` that references
-  `${OPENAI_BASE_URL}`/`${OPENAI_MODEL}`/`${OPENAI_API_KEY}` (no credential
-  value on disk), the `hmbox` catalog/provider/presence/terminal tables,
-  and a session-host ACP adapter that offers only allow once, allow for this
-  session and deny, never a permanent allow. The messaging gateway and cron
-  scheduler are not started.
-- feat(m27): upload and download files through the session channel
-  (#379, M27) — the chat gains a Files panel: a file dropped there is streamed
-  over the agent's authenticated session channel (never the gRPC exec stream)
-  into the agent home's `uploads/` in 128 KiB chunks, staged beside the target,
-  SHA-256 verified and renamed atomically, and the agent is told about it with
-  one fixed notification message; an agent's products in `outputs/` download
-  as `Content-Disposition: attachment` with a generic content type, so an
-  agent-authored HTML file is never rendered on the console origin. Path
-  confinement is enforced in the session host (`realpath`, symlinks followed,
-  anything outside the agent home refused) and validated again in the console;
-  one transfer at a time per agent, downloads keep four unacked chunks
-  (backpressure) and the console never holds a whole file. The new
-  `SESSION_FILES_MAX_BYTES` (100 MiB), `SESSION_FILES_MAX_PER_REQUEST` (20) and
-  `SESSION_FILES_RATE_PER_MINUTE` (60) deployment settings bound a transfer
-  with `413`/`429`, and every committed upload writes one `file.upload` audit
-  line carrying sizes and counts only — never the file name.
-- feat(m27): the Agents home and the Record Store create action (#380, M27) —
-  the Agents page is now a home for people who are not developers: cards
-  grouped as *Mine* / *Shared with me* (admins also see *Other users'
-  agents*) show the offering's recorded name and role (harness and
-  description fallbacks for rows created before the labels), a
-  presence-first status (Working / Needs you / Done / Error / Idle, or the
-  pod phase when no live presence is fresh) and last activity, and their
-  primary *Open* leads to the agent's primary interface — the chat or
-  terminal page, or the server-computed proxied app path for a running
-  web-declared agent. A secondary actions menu offers Start/Stop, Share,
-  Configure (`?tab=` deep links; Sharing falls back to Terminal for a
-  caller who cannot manage the agent) and Delete. Administrators keep
-  today's dense card view as an *All agents* option and default to it (the
-  owner filter lives there; switching to Home clears it). When the new
-  non-secret `console.recordStoreUrl` (`RECORD_STORE_URL`, validated as an
-  absolute https URL — http on loopback only — with no credentials, query
-  or fragment, and served publicly by `GET /api/auth/info` only when set)
-  the header and empty state offer a primary *New agent* link to the Record
-  Store in a new tab, with *Create manually* and *Create from file* beside
-  it; unset, exactly today's manual create stays. The offering labels are
-  recorded at provisioning in migration `037`
-  (`offering_name`/`offering_role`, a pair CHECK that rejects half-filled
-  labels and labels without an offering; pre-037 rows legitimately carry
-  none and are never backfilled). The list route now carries
-  `primaryInterface` and, only for a web primary, the `appPath`.
-
-### Fixed
-
-- fix(ci): the backend database integration suites run serially (#487) —
-  they share one CI postgres and the migration advisory lock plus the
-  schema-wide `information_schema` counts race under parallel test files,
-  failing unrelated tests at random. Unit files still run in parallel.
-
-- fix(sessions): close the claimed-stop/wake interleavings (#462, M26) — a
-  durable `agent_runtime.stop_intent` token is written under the agents row
-  lock before `stopSandbox` and read as `stopping` by the message accept's
-  locked projection, so a wake that lands after the stop's pre-dispatch check
-  can no longer flush a prompt into the host being cut; the token is cleared
-  by its claim's finish (or by the next claim after a crash) and a failed
-  observation on a stop claim drains the queued prompt instead of stranding
-  its 202 (migration `036`; ADR-018 amendment).
-- fix(frontend): a Retry or message response that settles after its session
-  was deleted no longer restores the wake banner in another conversation
-  (#461, M26).
-- fix(dev-install): a failed latest Helm revision is never reported as
-  `unchanged` (#323, M29 29.8) — `helm_converge` reads `helm status -o json`,
-  compares the **deployed** revision's values (`--revision <n>`) and its
-  chart, and falls through to the converge when the latest revision is not
-  deployed; a new shell case drives the failed-then-retried history.
 
 ## [0.8.1] — 2026-12-07
 
