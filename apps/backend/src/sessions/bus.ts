@@ -34,8 +34,13 @@ export interface SessionEventReader {
 }
 
 export interface PostgresSessionBus extends SessionBus {
-  /** Resolves once the pod is subscribed to `jukebox_session_events`. */
+  /** Resolves once the pod is subscribed to `jukebox_session_events` (or
+   *  immediately when another owner LISTENs for it, `ownListener: false`). */
   ready: Promise<void>;
+  /** The `jukebox_session_events` payload handler. Exposed for the shared
+   *  listener set (#271): the pod runs ONE LISTEN connection for all three
+   *  channels, so app.ts dispatches this channel here. */
+  handleNotice(payload: string): void;
   /** Deliver an event the receiver already loaded (the notification path).
    *  Exposed for tests; the listener uses it internally. */
   deliver(sessionId: string, event: SessionEvent): void;
@@ -122,6 +127,10 @@ export interface PostgresSessionBusDeps {
   log: Pick<FastifyBaseLogger, 'warn' | 'info'>;
   /** Test seam: first reconnect delay. */
   retryMs?: number;
+  /** #271 — false when the caller owns the pod's single LISTEN connection
+   *  (app.ts dispatches `handleNotice` from it). Default true: a standalone
+   *  bus subscribes itself. */
+  ownListener?: boolean;
 }
 
 /**
@@ -159,18 +168,23 @@ export function createPostgresSessionBus(deps: PostgresSessionBusDeps): Postgres
     chains.set(sessionId, next);
   }
 
-  const handlers: Parameters<typeof createPgListeners>[0]['handlers'] = {};
-  handlers[NOTIFY_CHANNELS.sessionEvents] = (payload) => {
+  const handleNotice = (payload: string): void => {
     const notice = parseSessionEventNotice(payload);
     if (notice === undefined || notice.podId === podId) return;
     deliverFromStore(notice.sessionId, notice.seq);
   };
-  const listeners = createPgListeners({
-    pool: deps.pool,
-    log: deps.log,
-    retryMs: deps.retryMs,
-    handlers,
-  });
+  const ownListener = deps.ownListener !== false;
+  let listeners: ReturnType<typeof createPgListeners> | undefined;
+  if (ownListener) {
+    const handlers: Parameters<typeof createPgListeners>[0]['handlers'] = {};
+    handlers[NOTIFY_CHANNELS.sessionEvents] = handleNotice;
+    listeners = createPgListeners({
+      pool: deps.pool,
+      log: deps.log,
+      retryMs: deps.retryMs,
+      handlers,
+    });
+  }
 
   return {
     publish(sessionId, event) {
@@ -184,9 +198,10 @@ export function createPostgresSessionBus(deps: PostgresSessionBusDeps): Postgres
     },
     subscribe: delivery.subscribe,
     deliver: delivery.deliver,
-    ready: listeners.ready,
+    handleNotice,
+    ready: listeners?.ready ?? Promise.resolve(),
     async close() {
-      await listeners.close();
+      await listeners?.close();
       chains.clear();
     },
   };

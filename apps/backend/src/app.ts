@@ -110,6 +110,7 @@ import {
   type FileLimits,
   type FileTransfers,
   type MemoryBroker,
+  type PostgresSessionBus,
   registerSessionChannelRoutes,
   registerSessionRoutes,
   type SessionApiStores,
@@ -589,11 +590,14 @@ export async function registerRoutes(
   // `wire` hands the built instances back to the bootstrap for the
   // reconciler and the sweeper, which are wired after `createApp`.
   let crossPodBusClose: (() => Promise<void>) | undefined;
+  let crossPodSessionBus: PostgresSessionBus | undefined;
   let sessionBus: SessionBus | undefined;
   if (sessionApi !== undefined) {
     if (sessionsOptions?.bus !== undefined) {
       sessionBus = sessionsOptions.bus;
     } else if (crossPod !== undefined) {
+      // #271 — one LISTEN connection per pod: the bus does not subscribe
+      // itself; the listener set built below dispatches its channel.
       const pgBus = createPostgresSessionBus({
         pool: crossPod.pool,
         reader: {
@@ -601,8 +605,10 @@ export async function registerRoutes(
             getSessionEvent(crossPod.pool, sessionId, seq),
         },
         log: app.log,
+        ownListener: false,
       });
       sessionBus = pgBus;
+      crossPodSessionBus = pgBus;
       crossPodBusClose = () => pgBus.close();
     } else {
       sessionBus = createSessionBus();
@@ -725,6 +731,10 @@ export async function registerRoutes(
     crossPodRelay !== undefined
   ) {
     const handlers: Parameters<typeof createPgListeners>[0]['handlers'] = {};
+    if (crossPodSessionBus !== undefined) {
+      handlers[NOTIFY_CHANNELS.sessionEvents] = (payload) =>
+        crossPodSessionBus?.handleNotice(payload);
+    }
     handlers[NOTIFY_CHANNELS.channel] = (payload) => {
       const notice = parseChannelNotice(payload);
       if (notice === undefined) return;
