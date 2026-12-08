@@ -14,6 +14,46 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Fixed
 
+- fix(offerings): a same-key retry never reports ready without its `hosts`
+  entry or starts past an unresolved host/attach failure, and a lost attempt
+  holder is never recorded as a `start_failed`/`hosts` failure on the
+  takeover winner (#458) — the resumed-start decision now uses the resolved
+  partial state, holder rejection is rethrown from the host/start steps, the
+  holder is re-checked before clearing a recorded failure, and both setup
+  surfaces have a sentinel test proving no credential value or placeholder
+  is emitted.
+
+- fix(session): file transfers no longer report a flushed frame as failed
+  (#488) — the channel registry and the session host resolved a `ws` write
+  callback with `err === undefined`, but Node reports success as `null`; on a
+  healthy channel every `file_list`/`file_put_begin`/`file_chunk` send
+  therefore resolved false. The routes answered `502 file_transfer_failed`
+  while the host had in fact received the frame, and the host's answer then
+  hit the console's file branch with no pending request and closed the whole
+  channel with `4410 unexpected_frame` — taking the chat, the terminal
+  session tier and every file route down while the agent still reported
+  running. Both predicates now accept `null` as success; a genuinely refused
+  send keeps its pending answer for a one-second grace (the frame may have
+  flushed), a stale host file frame is consumed and logged as
+  `file_frame_stale` (type only) instead of closing the channel, and the
+  close line names the offending frame type.
+
+- fix(images): rebuild `ocbox` and `hmbox` on the current CentOS Stream 10
+  base (#488) — the 2026-12-01 base digest was garbage collected when the
+  `stream10` tag moved on 2026-12-08 (an authenticated manifest fetch
+  answers 404) and every harness-images build failed at the base job. The
+  base is re-pinned to `fa5985a9…` (amd64 member `c6855b54…`), the session
+  host to `0.1.0-28` (the #488 null-success predicate), and the catalog plus
+  the data-analysis offering to `ocbox 1.19.3-37@sha256:9340b337…` and
+  `hmbox 0.19.0-38@sha256:de70c3c2…`.
+
+- fix(offerings): record the intended agent id before the agent insert
+  (#457) — `POST /api/agents/from-offering` writes the fenced
+  `intended_agent_id` first and creates the row with that id, so a process
+  exit between the two writes leaves no orphan and the same idempotency key
+  resumes on the same agent instead of answering `409 agent_name_taken` for
+  its own row.
+
 ## [0.9.0] — 2026-12-08
 
 The M27 Everyone release. A person who is not a developer creates the
