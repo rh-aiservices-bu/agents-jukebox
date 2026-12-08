@@ -23,6 +23,7 @@ import type { Queryable, TransactionalDb } from '../connection.js';
 import { AgentNotFoundError } from './agent-store.js';
 import { type EnqueueOutboxInput, enqueueOutbox } from './session-outbox-store.js';
 import { setSessionTitleIfEmpty } from './session-store.js';
+import { recordSessionUsage } from './usage-store.js';
 
 export class SessionNotFoundError extends Error {
   constructor(sessionId: string) {
@@ -181,6 +182,12 @@ export async function appendSessionEventTo(
   );
   const row = inserted.rows[0];
   if (row !== undefined) {
+    // #388 — the usage rollup commits with the event (new-row branch only: a
+    // duplicate host_event_id rolls the whole transaction back and never
+    // reaches this upsert). Reads only token counts and the model id.
+    if (draft.type === 'usage') {
+      await recordSessionUsage(client, draft);
+    }
     return { seq: Number(row.seq), duplicate: false };
   }
   const existing = await client.query<{ seq: string | number }>(

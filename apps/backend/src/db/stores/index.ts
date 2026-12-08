@@ -260,6 +260,13 @@ export {
   insertTermTicket,
 } from './term-ticket-store.js';
 export {
+  ingestUsageBatch,
+  listAdminUsage,
+  listOwnUsage,
+  recordSessionUsage,
+  type SessionUsageDraft,
+} from './usage-store.js';
+export {
   bindUserDirectory,
   findUsersByUsername,
   getUser,
