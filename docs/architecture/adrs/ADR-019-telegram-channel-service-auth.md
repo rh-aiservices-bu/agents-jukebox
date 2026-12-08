@@ -121,7 +121,7 @@ columns cannot hold content.
 ## Follow-up
 
 "Telegram full-conversation mode" (a follow-up issue to be filed when this
-lands): migration 046 (`channel_approval_nonces`, `channel_receipts`), the
+lands): migration 047 (`channel_approval_nonces`, `channel_receipts`), the
 three content routes, the mode gate (`403 channel_mode_notifications`), the
 bot's message/event loop and keyboards, the L9 live rows, and a second
 security review for content egress.
@@ -134,4 +134,4 @@ security review for content egress.
   (audit), ADR-016 (session layer), ADR-017 (delegated identity)
 - Code: `apps/backend/src/channels/telegram/`,
   `apps/backend/src/telegram-bot/`, `apps/backend/src/auth/plugin.ts`,
-  `apps/backend/src/db/migrations/045-telegram-channel.sql`
+  `apps/backend/src/db/migrations/046-agent-telegram-channel.sql`

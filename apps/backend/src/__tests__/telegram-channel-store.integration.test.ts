@@ -1,5 +1,5 @@
 // #390 — the Telegram channel's SQL against a real PostgreSQL: migration
-// 045 idempotency, the hash-only code, the atomic single-use claim under two
+// 046 idempotency, the hash-only code, the atomic single-use claim under two
 // pools, the caps and partial uniques, confirm/deny/unlink, the cascades and
 // the content-free notification projection.
 //
@@ -33,7 +33,7 @@ import {
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
 import { createTestSchema, describeWithDatabase } from './helpers/test-database.js';
 
-const MIGRATION = '045-telegram-channel.sql';
+const MIGRATION = '046-agent-telegram-channel.sql';
 const CLAIM_TTL = 900;
 const MAX_PENDING = 3;
 
@@ -110,7 +110,7 @@ async function linkAccount(pool: Pool, agentId: string, telegramUserId: string) 
 }
 
 describeWithDatabase('telegram channel store (#390)', () => {
-  it('migration 045 re-runs as a no-op, twice, when submitted directly', async () => {
+  it('migration 046 re-runs as a no-op, twice, when submitted directly', async () => {
     const s = await createTestSchema();
     try {
       const pool = s.createPool(1);

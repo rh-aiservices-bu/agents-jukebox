@@ -1,5 +1,5 @@
 // The Telegram notifications channel's SQL (#390, M28 28.5; ADR-019;
-// migration `045-telegram-channel.sql`). Every statement over the four
+// migration `046-agent-telegram-channel.sql`). Every statement over the four
 // channel tables lives here.
 //
 // Invariant 3: a link code is stored as sha256(code) only — the plaintext

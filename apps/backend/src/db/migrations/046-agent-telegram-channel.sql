@@ -1,4 +1,4 @@
--- 045: the Telegram notifications channel (#390, M28 28.5; spike S24,
+-- 046: the Telegram notifications channel (#390, M28 28.5; spike S24,
 -- ADR-019). Four additive, Telegram-specific tables: the one-time link code
 -- (sha256 only, 600 s), the pending claim the bot creates (one per Telegram
 -- account per agent, 900 s), the active links (one per agent *and*

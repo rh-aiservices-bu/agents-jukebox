@@ -569,7 +569,7 @@ live-tested issue), and notifications-only needs no content route, no
 approval nonce, and no inbound-message idempotency. It is one migration,
 one auth branch, eight routes and one small binary.
 
-**Follow-up issue = full conversation**: migration 046 for
+**Follow-up issue = full conversation**: migration 047 for
 `channel_approval_nonces` and `channel_receipts`; the three content
 routes; the bot's message/event loop and inline keyboards; the mode
 gate's live proof; a second security review for content egress; per-chat

@@ -34,7 +34,7 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   grace (~20 s) is visible instead of an offer to start.
 
 - feat(channels): a Telegram notifications channel for an agent's owner
-  (#390, M28 28.5; migration 045, ADR-019) — the owner mints a one-time
+  (#390, M28 28.5; migration 046, ADR-019) — the owner mints a one-time
   code on the agent page and sends it to the bot in a direct message; the
   bot claims it with a service credential, the console shows the exact
   Telegram account and the owner confirms or denies, binding
