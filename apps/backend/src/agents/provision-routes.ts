@@ -354,6 +354,12 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     if (sharedRegistry === undefined) {
       return undefined;
     }
+    // #454 — the logical binding name first, then the M25 provider-name
+    // fallback for a registration that predates migration 041.
+    const bound = await sharedRegistry.getSharedProvidersByBindingRefs([bindingRef]);
+    if (bound[0] !== undefined) {
+      return bound[0].providerName;
+    }
     const rows = await sharedRegistry.getSharedProvidersByNames([bindingRef]);
     return rows[0]?.providerName;
   }

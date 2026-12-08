@@ -16,6 +16,7 @@ import {
   createAgentWithSharedVolume,
   deleteSharedProviderGuarded,
   deleteSharedVolumeGuarded,
+  getSharedProvidersByBindingRefs,
   getSharedProvidersByNames,
   getSharedVolume,
   insertSharedProvider,
@@ -27,6 +28,7 @@ import {
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,
   replaceAgentSharedProviders,
+  SharedBindingTakenError,
   SharedProviderMissingError,
   SharedRegistryConflictError,
   SharedVolumeRegistryMissingError,
@@ -87,6 +89,43 @@ describeWithDatabase('shared registry store (integration)', () => {
     } finally {
       await s.drop();
     }
+  });
+
+  it('logical binding names: stored, listed, resolved, unique, and rolled back with a refused registration (#454)', async () => {
+    await withSchema(async (pool) => {
+      const bound = await insertSharedProvider(pool, {
+        ...PROVIDER,
+        bindingRefs: ['org-model-default', 'org-model-fallback'],
+      });
+      expect(bound.bindingRefs).toEqual(['org-model-default', 'org-model-fallback']);
+
+      const byBinding = await getSharedProvidersByBindingRefs(pool, ['org-model-fallback']);
+      expect(byBinding.map((row) => row.providerName)).toEqual(['m8-ccbox-claude-maas']);
+      const listed = await listSharedProviders(pool);
+      expect(listed[0]?.bindingRefs).toEqual(['org-model-default', 'org-model-fallback']);
+
+      // A different instance may not claim an owned logical name, and the
+      // refused row leaves nothing behind (the one transaction rolls back).
+      await expect(
+        insertSharedProvider(pool, {
+          ...PROVIDER,
+          providerName: 'other-instance',
+          displayName: 'Other shared',
+          bindingRefs: ['org-model-default'],
+        }),
+      ).rejects.toBeInstanceOf(SharedBindingTakenError);
+      expect(await getSharedProvidersByNames(pool, ['other-instance'])).toEqual([]);
+
+      // A pre-041 registration has no bindings and still resolves by name.
+      const legacy = await insertSharedProvider(pool, {
+        ...PROVIDER,
+        providerName: 'legacy-instance',
+        displayName: 'Legacy shared',
+      });
+      expect(legacy.bindingRefs).toEqual([]);
+
+      await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+    });
   });
 
   it('provider/volume CRUD round-trips; the display_name unique refuses a duplicate', async () => {

@@ -28,6 +28,7 @@ import {
   deleteSharedVolumeGuarded,
   getHarness,
   getQuotas,
+  getSharedProvidersByBindingRefs,
   getSharedProvidersByNames,
   getSharedVolume,
   insertHarness,
@@ -100,6 +101,8 @@ export function bindQuotasStore(db: Queryable): QuotasStore {
 export interface SharedRegistryStore {
   listSharedProviders(): Promise<SharedProvider[]>;
   getSharedProvidersByNames(names: readonly string[]): Promise<SharedProvider[]>;
+  /** #454 — logical binding-name lookup (tried before the name fallback). */
+  getSharedProvidersByBindingRefs(bindingRefs: readonly string[]): Promise<SharedProvider[]>;
   insertSharedProvider(input: CreateSharedProviderRowInput): Promise<SharedProvider>; // SharedRegistryConflictError on 23505
   deleteSharedProviderGuarded(
     providerName: string,
@@ -122,6 +125,8 @@ export function bindSharedRegistryStore(db: TransactionalDb): SharedRegistryStor
   return {
     listSharedProviders: () => listSharedProviders(db),
     getSharedProvidersByNames: (names) => getSharedProvidersByNames(db, names),
+    getSharedProvidersByBindingRefs: (bindingRefs) =>
+      getSharedProvidersByBindingRefs(db, bindingRefs),
     insertSharedProvider: (input) => insertSharedProvider(db, input),
     deleteSharedProviderGuarded: (providerName) => deleteSharedProviderGuarded(db, providerName),
     listSharedVolumesWithUsage: () => listSharedVolumesWithUsage(db),

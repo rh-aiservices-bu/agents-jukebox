@@ -584,6 +584,52 @@ describe('#367 provisioning and setup', () => {
     await app.close();
   });
 
+  it('resolves a bindingRef by the registered logical binding name (#454)', async () => {
+    const registry = createMemorySharedRegistryStore();
+    await registry.insertSharedProvider({
+      providerName: 'shared-model-instance',
+      displayName: 'Shared model',
+      harness: null,
+      hosts: [],
+      envVar: 'ORG_MODEL_KEY',
+      createdBy: 'admin',
+      bindingRefs: ['org-model-default'],
+    });
+    await registry.insertSharedProvider({
+      providerName: 'org-gitlab',
+      displayName: 'GitLab',
+      harness: null,
+      hosts: [],
+      envVar: 'ORG_GITLAB_TOKEN',
+      createdBy: 'admin',
+    });
+    const app = await buildApp({
+      store: ctx.store,
+      volumes: ctx.volumes,
+      runtime: ctx.runtime,
+      registry,
+      requests: memoryRequests(),
+      lines: [],
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/agents/from-offering',
+        headers: sessionHeaders(app, OWNER),
+        payload: body('paul-agent', 'idem-key-0454'),
+      });
+      expect(res.statusCode).toBe(201);
+      const payload = res.json() as { agent: { id: string } };
+      const attached = await registry.listAttachedSharedProviders(payload.agent.id);
+      expect(attached.map((row) => row.providerName).sort()).toEqual([
+        'org-gitlab',
+        'shared-model-instance',
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('both or neither of document/reference answers 400', async () => {
     const headers = sessionHeaders(ctx.app, OWNER);
     const both = await ctx.app.inject({

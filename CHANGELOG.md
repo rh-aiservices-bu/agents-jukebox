@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(offerings): a shared-provider registration carries logical binding
+  names (#454, migration 041) — `shared_provider_bindings` maps each
+  `bindingRef` to a registered provider instance (one name per registration
+  is the minimum, several are allowed and a name is unique across the
+  registry); provisioning resolves the logical name first and keeps
+  `provider_name` as the fallback for pre-041 rows, which are never
+  backfilled. The admin POST accepts `bindingRefs` (409 `binding_ref_taken`
+  on a duplicate) and every list response carries them; `api.md` and the
+  ADR-017 §5 amendment record the mapping. The Telegram spike is S24 in the
+  phase plan (S23 is the cold-start spike, #496).
+
 - feat(orchestra): the seats' model-profile contract and the implementer's
   model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
   standard launch profile, `worker/omp-1…3` the free one; the loop starts

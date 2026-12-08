@@ -805,7 +805,16 @@ export function parseUpdateQuotasBody(body: unknown): Validated<UpdateQuotasRequ
 // follows the PUT-config precedent (a stored wildcard would brick every
 // composition). One 400 code per route; the message disambiguates.
 
-const SHARED_PROVIDER_KEYS = ['providerName', 'displayName', 'harness', 'hosts', 'envVar'] as const;
+const SHARED_PROVIDER_KEYS = [
+  'providerName',
+  'displayName',
+  'harness',
+  'hosts',
+  'envVar',
+  'bindingRefs',
+] as const;
+/** #454 — the logical binding names one registration may answer. */
+export const SHARED_PROVIDER_BINDING_REFS_MAX = 8;
 const SHARED_VOLUME_KEYS = ['pvcName', 'displayName', 'description'] as const;
 
 export interface ParsedSharedProviderBody {
@@ -814,6 +823,8 @@ export interface ParsedSharedProviderBody {
   harness: string | null;
   hosts: string[];
   envVar: string;
+  /** #454 — logical binding names (absent when none were supplied). */
+  bindingRefs?: string[];
 }
 
 export interface ParsedSharedVolumeBody {
@@ -900,12 +911,39 @@ export function parseCreateSharedProviderBody(
       `envVar must match ^[A-Z_][A-Z0-9_]*$ and be at most ${AGENT_ENV_NAME_MAX_LENGTH} characters`,
     );
   }
+  let bindingRefs: string[] | undefined;
+  if (body.bindingRefs !== undefined) {
+    if (
+      !Array.isArray(body.bindingRefs) ||
+      body.bindingRefs.length === 0 ||
+      body.bindingRefs.length > SHARED_PROVIDER_BINDING_REFS_MAX
+    ) {
+      return fail(
+        'invalid_shared_provider',
+        `bindingRefs must be a non-empty array of at most ${SHARED_PROVIDER_BINDING_REFS_MAX} names`,
+      );
+    }
+    bindingRefs = [];
+    for (const member of body.bindingRefs) {
+      if (!isBoundedText(member, SHARED_REGISTRY_TEXT_MAX_LENGTH)) {
+        return fail(
+          'invalid_shared_provider',
+          'bindingRefs entries must be 1-255 characters without control characters',
+        );
+      }
+      const ref = member.trim();
+      if (!bindingRefs.includes(ref)) {
+        bindingRefs.push(ref);
+      }
+    }
+  }
   return ok({
     providerName: body.providerName,
     displayName: body.displayName,
     harness,
     hosts,
     envVar: body.envVar,
+    ...(bindingRefs !== undefined ? { bindingRefs } : {}),
   });
 }
 

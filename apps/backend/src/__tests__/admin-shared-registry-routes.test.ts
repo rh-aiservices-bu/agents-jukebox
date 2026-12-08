@@ -354,6 +354,7 @@ describe('GET /api/admin/shared-providers', () => {
     expect(rows.map((row) => row.displayName)).toEqual(['Aardvark shared', 'Claude shared']);
     const row = rows[1] as Record<string, unknown>;
     expect(Object.keys(row).sort()).toEqual([
+      'bindingRefs',
       'createdAt',
       'createdBy',
       'displayName',
@@ -363,6 +364,8 @@ describe('GET /api/admin/shared-providers', () => {
       'platformEnvConflicts',
       'providerName',
     ]);
+    // #454 — no logical binding names were registered with these rows.
+    expect(row.bindingRefs).toEqual([]);
     expect(row.createdBy).toBe(TEST_ADMIN.sub);
     expect(new Date(row.createdAt as string).toString()).not.toBe('Invalid Date');
     // #342 — the computed warning rides every row: the ccbox row collides
@@ -557,6 +560,67 @@ describe('POST /api/admin/shared-providers', () => {
       platformEnvConflicts: ['ccbox'],
       createdBy: TEST_ADMIN.sub,
     });
+  });
+
+  it('registers logical binding names; a second registration cannot claim one (#454)', async () => {
+    const res = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/shared-providers',
+      payload: {
+        ...VALID_PROVIDER_BODY,
+        bindingRefs: ['org-model-default', 'org-model-fallback'],
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    expect((res.json() as { bindingRefs: string[] }).bindingRefs).toEqual([
+      'org-model-default',
+      'org-model-fallback',
+    ]);
+    // A different live instance may not claim the same logical name.
+    const duplicate = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({
+      method: 'POST',
+      url: '/api/admin/shared-providers',
+      payload: {
+        providerName: 'm8-ocbox-opencode-maas',
+        displayName: 'Aardvark shared',
+        hosts: ['ocbox.example.com'],
+        envVar: 'OPENCODE_API_KEY',
+        bindingRefs: ['org-model-default'],
+      },
+    });
+    expect(duplicate.statusCode).toBe(409);
+    expect((duplicate.json() as { error: { code: string } }).error.code).toBe('binding_ref_taken');
+    // The refused registration left no row behind (one provider listed).
+    const listed = await withSession(
+      ctx.app,
+      TEST_ADMIN,
+    )({ method: 'GET', url: '/api/admin/shared-providers' });
+    expect(
+      (listed.json() as Array<{ providerName: string }>).map((row) => row.providerName),
+    ).toEqual(['m8-ccbox-claude-maas']);
+  });
+
+  it('refuses malformed bindingRefs (empty, too many, non-string) (#454)', async () => {
+    for (const bindingRefs of [[], ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'], ['ok', 7]]) {
+      const res = await withSession(
+        ctx.app,
+        TEST_ADMIN,
+      )({
+        method: 'POST',
+        url: '/api/admin/shared-providers',
+        payload: { ...VALID_PROVIDER_BODY, bindingRefs },
+      });
+      expect(res.statusCode).toBe(400);
+      expect((res.json() as { error: { code: string } }).error.code).toBe(
+        'invalid_shared_provider',
+      );
+    }
   });
 
   // #342 — a variable in no harness's platform/consumed table warns about

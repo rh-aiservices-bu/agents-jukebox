@@ -481,8 +481,9 @@ and only the channel's confirmation clears the typed error. A same-key
 provision retry uses the same guarded clear: it never removes a typed skill
 failure and keeps answering not-ready until the confirmation row exists. An organization
 connection is satisfied when its `bindingRef` resolves to a registered
-shared provider that is attached to the agent (a missing registration is
-`kind: 'shared-provider'`); a user connection is satisfied when a relayed
+shared provider that is attached to the agent — the logical `bindingRefs`
+match first, `providerName` second for a pre-041 row (a missing
+registration is `kind: 'shared-provider'`); a user connection is satisfied when a relayed
 credential whose name is the connection id exists (the agent-credentials
 table has no connection-id column; the reference client uses the
 convention). Names, ids and refs only — never a credential value.
@@ -2631,7 +2632,16 @@ provider instance name — the registry key; ≤ 255 characters),
 `displayName` (≤ 63),
 `harness` (absent or null = any harness, else one of the fixed five),
 `hosts` (1..100 exact hostnames — `*.domain` wildcards refused;
-normalized and deduped) and `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128).
+normalized and deduped), `envVar` (`^[A-Z_][A-Z0-9_]*$`, ≤ 128) and the
+optional `bindingRefs` (#454, migration 041: 1..8 logical binding names,
+each 1–255 characters, deduped). The logical binding names are what an
+offering's `bindingRef` resolves against — exact match first, then
+`providerName` as the fallback for a row registered before migration 041.
+A logical name is unique across the registry: a second registration
+claiming one answers 409 `binding_ref_taken` and leaves no row (the
+registration and its bindings are one transaction). No backfill: an
+existing row carries none. Every list response carries `bindingRefs`
+(empty for a legacy row).
 
 The backend resolves the named provider instance on the gateway and
 validates against the profile that instance was created from: an
@@ -2667,13 +2677,15 @@ Success: 201 the created `SharedProvider` (with the computed
 `platformEnvConflicts` warning list).
 
 Errors (check order): 401; 403 `origin_mismatch`; 403 `forbidden`; 400
-`invalid_body` / `invalid_shared_provider` (the parser's bounds); 400
+`invalid_body` / `invalid_shared_provider` (the parser's bounds, including
+a malformed `bindingRefs`); 400
 `invalid_shared_provider` (no provider instance with this name exists
 on the gateway); 409 `shared_provider_unknown` (the instance's type has
 no matching platform profile); 400 `invalid_shared_provider` (a host
 that is not an endpoint host of the profile on port 443, or an env var
 its credentials do not carry); 409 `shared_provider_exists` (either
-unique constraint — provider name or display name); 500.
+unique constraint — provider name or display name); 409
+`binding_ref_taken` (a logical binding name is already registered); 500.
 
 ### `DELETE /api/admin/shared-providers/:providerName` (#92)
 

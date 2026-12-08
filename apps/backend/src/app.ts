@@ -637,6 +637,11 @@ export async function registerRoutes(
                 if (registry === undefined) {
                   return undefined;
                 }
+                // #454 — logical binding name first, provider name fallback.
+                const bound = await registry.getSharedProvidersByBindingRefs([bindingRef]);
+                if (bound[0] !== undefined) {
+                  return bound[0].providerName;
+                }
                 const rows = await registry.getSharedProvidersByNames([bindingRef]);
                 return rows[0]?.providerName;
               },
@@ -1039,6 +1044,13 @@ export async function registerRoutes(
               resolveBinding: async (bindingRef) => {
                 if (sharedRegistryStore === undefined) {
                   return undefined;
+                }
+                // #454 — logical binding name first, provider name fallback.
+                const bound = await sharedRegistryStore.getSharedProvidersByBindingRefs([
+                  bindingRef,
+                ]);
+                if (bound[0] !== undefined) {
+                  return bound[0].providerName;
                 }
                 const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
                 return providers[0]?.providerName;
