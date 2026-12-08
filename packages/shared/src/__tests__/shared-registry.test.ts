@@ -67,6 +67,7 @@ describe('SharedProviderSummary wire shape (invariant 3)', () => {
 
   it('carries exactly the providerName/displayName/harness/hosts/envVar/platformEnvConflicts/bindingRefs keys', () => {
     expect(Object.keys(summary).sort()).toEqual([
+      'bindingRefs',
       'displayName',
       'envVar',
       'harness',
