@@ -354,15 +354,20 @@ describeWithDatabase('#271 cross-pod delivery', () => {
       log,
     });
     try {
-      const first = { type: 'memory_remote_set', url: null, credentialName: null } as SessionFrame;
-      const second = { type: 'memory_remote_set', url: null, credentialName: null } as SessionFrame;
+      const first = {
+        type: 'revoked',
+        sessionId: randomUUID(),
+        reason: 'session_deleted',
+      } as unknown as SessionFrame;
+      const second = {
+        type: 'revoked',
+        sessionId: randomUUID(),
+        reason: 'session_deleted',
+      } as unknown as SessionFrame;
       await enqueueChannelFrame(pool, { agentId, frame: first });
       await enqueueChannelFrame(pool, { agentId, frame: second });
       await relay.drain(agentId);
-      expect(sent.map((frame) => (frame as { type: string }).type)).toEqual([
-        'memory_remote_set',
-        'memory_remote_set',
-      ]);
+      expect(sent.map((frame) => (frame as { type: string }).type)).toEqual(['revoked', 'revoked']);
       expect(sent[0]).toEqual(first);
       expect(sent[1]).toEqual(second);
     } finally {

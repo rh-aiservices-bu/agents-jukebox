@@ -79,17 +79,23 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
   let closed = false;
   let client: PoolClient | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let reconnectScheduled = false;
+  let destroyCurrent: (() => void) | undefined;
   let markReady: () => void = () => {};
   const readyDone = new Promise<void>((resolve) => {
     markReady = resolve;
   });
 
   function scheduleReconnect(): void {
-    if (closed) return;
+    // One pending reconnect per listener set: the 'end' handler and the
+    // subscribe-failure catch can both fire for one connection.
+    if (closed || reconnectScheduled) return;
+    reconnectScheduled = true;
     const delay = retryMs;
     retryMs = Math.min(retryMs * 2, 30_000);
     timer = setTimeout(() => {
       timer = undefined;
+      reconnectScheduled = false;
       void connect();
     }, delay);
     timer.unref();
@@ -110,6 +116,17 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       return;
     }
     client = next;
+    let released = false;
+    const destroy = (): void => {
+      if (released) return;
+      released = true;
+      try {
+        next.release(true);
+      } catch {
+        // Already destroyed.
+      }
+    };
+    destroyCurrent = destroy;
     next.on('notification', (message) => {
       const handler = deps.handlers[message.channel as NotifyChannel];
       if (handler === undefined || message.payload === undefined) return;
@@ -126,6 +143,9 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
     });
     next.on('end', () => {
       if (client === next) client = undefined;
+      // A server-closed connection is dead: destroy its pool slot so the
+      // pool does not keep counting a client it will never hand out.
+      destroy();
       if (closed) return;
       deps.log.warn('cross-pod listener connection ended; reconnecting');
       scheduleReconnect();
@@ -139,8 +159,9 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       markReady();
     } catch {
       deps.log.warn('cross-pod listener could not subscribe; retrying');
-      next.release(true);
+      destroy();
       if (client === next) client = undefined;
+      destroyCurrent = undefined;
       scheduleReconnect();
     }
   }
@@ -154,9 +175,17 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       closed = true;
       markReady();
       if (timer !== undefined) clearTimeout(timer);
-      const current = client;
+      // The one teardown path: the same guard the 'end' handler uses. When a
+      // client was checked out, destroyCurrent owns the single release.
+      if (destroyCurrent !== undefined) {
+        destroyCurrent();
+        destroyCurrent = undefined;
+      } else {
+        const current = client;
+        client = undefined;
+        current?.release(true);
+      }
       client = undefined;
-      current?.release(true);
     },
   };
 }

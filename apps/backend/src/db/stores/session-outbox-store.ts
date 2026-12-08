@@ -177,6 +177,16 @@ export async function enqueueOutboxForActiveSession(
  *  order is per session, so the channel walks each session's keyset
  *  separately. Session ids are uuids, hence a deterministic (if arbitrary)
  *  cross-session order. */
+/** #271 — the agents with at least one undelivered command: the
+ *  multi-replica poll's work list, so a lost `drain:<agentId>` notice cannot
+ *  leave a queued prompt undelivered indefinitely. */
+export async function listOutboxAgents(db: Queryable): Promise<string[]> {
+  const result = await db.query<{ agent_id: string }>(
+    'SELECT DISTINCT agent_id FROM session_outbox WHERE delivered_at IS NULL',
+  );
+  return result.rows.map((row) => row.agent_id);
+}
+
 export async function listUndeliveredOutboxSessions(
   db: Queryable,
   agentId: string,

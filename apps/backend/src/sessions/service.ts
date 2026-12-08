@@ -328,8 +328,14 @@ export function createSessionService(deps: {
   function flushCommand(agentId: string, command: { id: string; payload: SessionCommand }): void {
     // #368 — a live channel whose offering skills are not confirmed yet must
     // not execute anything: the row stays queued and the channel's flush
-    // delivers it after the confirmations.
-    if (!channels.has(agentId) || !channels.canExecute(agentId)) return;
+    // delivers it after the confirmations. #271 — when the channel is not
+    // local (another replica holds it) the committed row is delivered by
+    // that pod only if it is told: announce the agent instead of dropping
+    // the nudge.
+    if (!channels.has(agentId) || !channels.canExecute(agentId)) {
+      channels.requestDrain(agentId);
+      return;
+    }
     try {
       channels.send(agentId, { type: 'command', id: command.id, command: command.payload });
     } catch (err) {

@@ -78,7 +78,8 @@ import {
   recordPushOutcome,
   setMemoryRemote,
 } from './db/stores/memory-remote-store.js';
-import { getSessionEvent } from './db/stores/session-event-store.js';
+import { getSessionEvent, maxSessionEventSeq } from './db/stores/session-event-store.js';
+import { listOutboxAgents } from './db/stores/session-outbox-store.js';
 import type { GatewayClient } from './gateway/client.js';
 import type { Offerings } from './offerings/index.js';
 import type { ProvisionRequestStore } from './offerings/provision.js';
@@ -109,6 +110,7 @@ import {
   type FileLimits,
   type FileTransfers,
   type MemoryBroker,
+  type PostgresSessionBus,
   registerSessionChannelRoutes,
   registerSessionRoutes,
   type SessionApiStores,
@@ -285,6 +287,9 @@ export interface CreateAppOptions {
     bus?: SessionBus;
     registry?: ChannelRegistry;
     streamHeartbeatMs?: number;
+    /** #271 — the heartbeat's repair check (the highest stored seq); absent =
+     *  the DB-backed read when `options.db` exists, none in DB-free apps. */
+    streamMaxSeq?: (sessionId: string) => Promise<number | undefined>;
     permissions: SessionPermissionStore;
     permissionTimeoutS: number;
     /** #376 — the harness catalog's `sessionResume` for the connect gate
@@ -585,11 +590,14 @@ export async function registerRoutes(
   // `wire` hands the built instances back to the bootstrap for the
   // reconciler and the sweeper, which are wired after `createApp`.
   let crossPodBusClose: (() => Promise<void>) | undefined;
+  let crossPodSessionBus: PostgresSessionBus | undefined;
   let sessionBus: SessionBus | undefined;
   if (sessionApi !== undefined) {
     if (sessionsOptions?.bus !== undefined) {
       sessionBus = sessionsOptions.bus;
     } else if (crossPod !== undefined) {
+      // #271 — one LISTEN connection per pod: the bus does not subscribe
+      // itself; the listener set built below dispatches its channel.
       const pgBus = createPostgresSessionBus({
         pool: crossPod.pool,
         reader: {
@@ -597,8 +605,10 @@ export async function registerRoutes(
             getSessionEvent(crossPod.pool, sessionId, seq),
         },
         log: app.log,
+        ownListener: false,
       });
       sessionBus = pgBus;
+      crossPodSessionBus = pgBus;
       crossPodBusClose = () => pgBus.close();
     } else {
       sessionBus = createSessionBus();
@@ -690,6 +700,15 @@ export async function registerRoutes(
             maxPerUser: SESSION_MAX_STREAMS_PER_USER_DEFAULT,
           },
           heartbeatMs: sessionsOptions?.streamHeartbeatMs,
+          // #271 — the cross-pod repair check on the heartbeat: a stream that
+          // missed the last event's notice reads the gap on the next tick.
+          ...(sessionsOptions?.streamMaxSeq !== undefined
+            ? { maxSeq: sessionsOptions.streamMaxSeq }
+            : options?.db === undefined
+              ? {}
+              : {
+                  maxSeq: (sessionId: string) => maxSessionEventSeq(options.db as Pool, sessionId),
+                }),
           log: app.log,
         })
       : undefined;
@@ -712,6 +731,10 @@ export async function registerRoutes(
     crossPodRelay !== undefined
   ) {
     const handlers: Parameters<typeof createPgListeners>[0]['handlers'] = {};
+    if (crossPodSessionBus !== undefined) {
+      handlers[NOTIFY_CHANNELS.sessionEvents] = (payload) =>
+        crossPodSessionBus?.handleNotice(payload);
+    }
     handlers[NOTIFY_CHANNELS.channel] = (payload) => {
       const notice = parseChannelNotice(payload);
       if (notice === undefined) return;
@@ -725,6 +748,7 @@ export async function registerRoutes(
       };
     }
     crossPodListeners = createPgListeners({ pool: crossPod.pool, handlers, log: app.log });
+    if (crossPod.wire !== undefined) crossPod.wire.listenersReady = crossPodListeners.ready;
     crossPodRelay.start();
     // #271 — the revocation safety net: a lost `access:<agentId>` notice (a
     // listener reconnect, a failed notify) must not leave a revoked socket
@@ -739,8 +763,22 @@ export async function registerRoutes(
             }
           }, 30_000);
     revocationPoll?.unref();
+    // #271 — a lost `drain:<agentId>` notice cannot strand a queued prompt:
+    // every 30 s each pod looks for undelivered outbox rows and nudges the
+    // channel (the holding pod's walk delivers; elsewhere it is a no-op).
+    const outboxPoll = setInterval(() => {
+      void listOutboxAgents(crossPod.pool)
+        .then((agents) => {
+          for (const agentId of agents) registryInner.requestDrain(agentId);
+        })
+        .catch(() => {
+          app.log.warn({}, 'outbox drain poll failed');
+        });
+    }, 30_000);
+    outboxPoll.unref();
     app.addHook('onClose', async () => {
       if (revocationPoll !== undefined) clearInterval(revocationPoll);
+      clearInterval(outboxPoll);
       crossPodRelay?.stop();
       await crossPodListeners?.close();
     });
