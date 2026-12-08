@@ -14,9 +14,9 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   names (#454, migration 041) — `shared_provider_bindings` maps each
   `bindingRef` to a registered provider instance (one name per registration
   is the minimum, several are allowed and a name is unique across the
-  registry); provisioning resolves the logical name first and keeps
-  `provider_name` as the fallback for pre-041 rows, which are never
-  backfilled. The admin POST accepts `bindingRefs` (409 `binding_ref_taken`
+  registry); provisioning and both setup resolvers resolve the logical name
+  first and keep `provider_name` as the fallback only for a registration
+  with no binding names (pre-041 rows), which are never backfilled. The admin POST accepts `bindingRefs` (409 `binding_ref_taken`
   on a duplicate) and every list response carries them; `api.md` and the
   ADR-017 §5 amendment record the mapping. The Telegram spike is S24 in the
   phase plan (S23 is the cold-start spike, #496).
