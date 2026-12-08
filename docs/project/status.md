@@ -6,7 +6,8 @@ History lives in git and `CHANGELOG.md`; durable facts in
 
 Updated: 2026-12-08 (**0.9.0 is released — the stable step: M27 Everyone,
 M29 Coding orchestra, and the #488 session-channel repair with rebuilt
-images**). `main` carries tag **`v0.9.0`** (the release merge of `dev` `3858ff56f`);
+images**). M35 — the offerings residuals and the cold-start spike —
+delivered after the release (below). `main` carries tag **`v0.9.0`** (the release merge of `dev` `3858ff56f`);
 `dev` = `3858ff56f`.
 
 ## 0.9.0 — the stable step
@@ -36,6 +37,46 @@ images**). `main` carries tag **`v0.9.0`** (the release merge of `dev` `3858ff56
   `ocbox 1.19.3-37`, `hmbox 0.19.0-38`.
 - Also in the tree: the offering provisioning race fixes (#456/#457), the
   network-opening actionability fix (#503), the cold-start spike S23.
+
+## M35 — Offerings residuals and cold-start insight (delivered 2026-12-08)
+
+Six items, each a single-issue PR to `dev` (lane B):
+
+- **#457 — the provisioning crash window closes.** The ledger's advisory-locked
+  intended id is written before the agent row; a crash between the two resumes
+  on the intended id (fenced insert, retry sweep), so a same-key retry no longer
+  answers 409 `agent_name_taken` for an orphan it cannot see.
+- **#458 — the retry/fencing edges.** A persistent host-write failure keeps the
+  setup not-ready with its `hosts` entry (never `ready: true`), a lost holder is
+  control flow (nothing recorded on the winner), and both response surfaces are
+  sentinel-clean.
+- **#455 — credentials link to their connection.** Migration 040 adds
+  `agent_credentials.connection_id` (partial unique per agent); the POST accepts
+  `connectionId` naming a declared user connection (409
+  `credential_connection_taken`, 400 `invalid_connection_link`); the setup
+  computation prefers the link with the name convention as the pre-040
+  fallback; rotation keeps the link and the credential row shows it.
+- **#454 — logical binding names.** Migration 041 stores
+  `shared_provider_bindings` (globally unique ref → provider, 1–8 per
+  registration, 409 `binding_ref_taken`, one transaction, no backfill);
+  provisioning and both setup resolvers match the logical name first and fall
+  back to `provider_name` only for a registration with no bindings; an
+  unresolved required binding stays 422 `binding_unresolved`.
+- **#456 — a refused network opening is actionable.** The setup page lists the
+  refused host as a `network-opening` entry with a route to the agent's network
+  requests; the console cannot create a gateway draft chunk (no create RPC) and
+  a ceiling-blocked host still needs an administrator — both recorded in
+  `api.md`.
+- **#496 — spike S23.** `docs/project/spikes/S23-cold-start-latency.md` times
+  the cold path (ocbox/hmbox first start and wake): the reconciler's 20 s
+  post-grace exec is 61–75 % of running → channel, host boot is 0.26–0.50 s, ACP
+  initialise 7.0 s; the adopted candidates are filed as #505–#510 and the
+  wake → chat-ready budget with them is p50 8 s / worst 12 s. Cold-image rows
+  are OWED (no uncached pin).
+- **#393 — the policy-advisor API defect is still upstream on 0.1.11**
+  (approvals merge a rule with no binary or `any_binary`); re-tested
+  2026-12-08 with dated evidence on the issue, kept open as the upstream
+  tracker and unmilestoned from M35.
 
 ## M27 live gate on the release build
 
