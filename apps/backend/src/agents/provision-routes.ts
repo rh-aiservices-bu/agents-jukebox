@@ -66,6 +66,7 @@ import { composeAgentPolicy } from '../policy/filesystem.js';
 import { adminCeilingAllows } from '../policy/network.js';
 import { type NetworkCeilingProvider, resolveCeiling } from '../policy/network-ceiling.js';
 import { computeAgentSetup } from './agent-setup.js';
+import type { CredentialLink } from './offering-setup.js';
 import { checkRunningCap } from './running-cap.js';
 
 export interface ProvisionRouteDeps {
@@ -336,6 +337,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     networkCeiling,
     harnessStore,
     sharedRegistry,
+    credentials,
     listCredentialEnvVars,
     platformProviders,
     providerEnvVars,
@@ -356,6 +358,22 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
     }
     const rows = await sharedRegistry.getSharedProvidersByNames([bindingRef]);
     return rows[0]?.providerName;
+  }
+
+  /** #455 — the agent's relayed credentials as the setup computation needs
+   *  them; a store-less test wiring falls back to names only (the pre-040
+   *  convention). */
+  async function credentialLinks(agentId: string): Promise<readonly CredentialLink[]> {
+    if (credentials !== undefined) {
+      return (await credentials.store.list(agentId)).map((row) => ({
+        name: row.name,
+        ...(row.connectionId !== undefined ? { connectionId: row.connectionId } : {}),
+      }));
+    }
+    if (listCredentialEnvVars === undefined) {
+      return [];
+    }
+    return (await listCredentialEnvVars(agentId)).map((row) => ({ name: row.name }));
   }
 
   async function listAttachedProviderNames(agentId: string): Promise<readonly string[]> {
@@ -427,10 +445,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
           });
         },
         listAttachedProviderNames,
-        listCredentialNames: async (agentId) =>
-          listCredentialEnvVars === undefined
-            ? []
-            : (await listCredentialEnvVars(agentId)).map((row) => row.name),
+        listCredentials: credentialLinks,
         ceilingAllows: (host) => adminCeilingAllows(ceiling.globalAllow, host, ceiling.globalBlock),
         provisionVolume: async (input) => {
           await volumes.provision(input);
@@ -501,10 +516,7 @@ export function registerProvisionRoutes(app: FastifyInstance, deps: ProvisionRou
       const setup = await computeAgentSetup(lookup.agent, {
         resolveBinding,
         attachedProviderNames: () => listAttachedProviderNames(lookup.agent.id),
-        credentialNames: async () =>
-          listCredentialEnvVars === undefined
-            ? []
-            : (await listCredentialEnvVars(lookup.agent.id)).map((row) => row.name),
+        credentials: credentialLinks,
         ...(skillInstalls === undefined ? {} : { skillInstalls }),
       });
       return reply.code(200).send(setup);

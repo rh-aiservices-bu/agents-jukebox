@@ -355,6 +355,9 @@ holder-loss cases), `packages/shared/src/offerings.ts`
 
 ### 5. The binding mapping (#367)
 
+> Amendment 2026-12-08 (#455): the user-connection half is now an explicit
+> `agent_credentials.connection_id` link (migration 040); see point 4.
+
 1. **An offering names a logical binding.** A `model` connection with
    `source: organization` carries a `bindingRef` (the contract's logical
    name; `connectionId` is the connection's own id). Nothing in the
@@ -385,9 +388,11 @@ holder-loss cases), `packages/shared/src/offerings.ts`
    `provider` setup entry (the provider names and the typed code) and the
    resolved-but-unattached bindings as `binding` entries, and the same key
    resumes the attach. A user connection's `connection` entry matches a
-   credential by name today (a credential whose name equals the connection
-   id, because `agent_credentials` has no connection column); #455 replaces
-   that convention with a real link. The setup response carries ids, names
+   credential by its explicit `connectionId` (amendment 2026-12-08, #455:
+   migration 040 adds `agent_credentials.connection_id`, one credential per
+   connection by a partial unique index; the name-equals-connection-id
+   convention remains the fallback for pre-040 rows, which are never
+   backfilled). The setup response carries ids, names
    and binding refs — never a value.
    Evidence: `shared-registry-store.test.ts`, `provision-routes.test.ts`.
 

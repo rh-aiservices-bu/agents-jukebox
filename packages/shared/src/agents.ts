@@ -377,6 +377,11 @@ export interface AgentCredential {
   envVar: string; // placeholder env var the harness sees
   hosts: string[]; // exact hostnames, lowercase
   createdAt: string; // ISO
+  /** #455 — the offering connection this credential satisfies, when linked.
+   *  Absent for a row created before migration 040 or an unlinked one (the
+   *  setup computation then keeps the name-equals-connection-id convention
+   *  as the fallback). */
+  connectionId?: string;
   /** #191 — present on the LIST response when the derivation ran: `true` = the
    *  live platform profile no longer matches the current regeneration (drifted
    *  or missing), so the credential cannot work and the user must replace it
@@ -391,4 +396,8 @@ export interface CreateCredentialRequest {
   envVar: string;
   hosts: string[];
   value: string; // write-only; never in any response type
+  /** #455 — optional explicit link to a declared user connection of the
+   *  agent's offering. The route refuses an unknown or organization
+   *  connection (`invalid_connection_link`). */
+  connectionId?: string;
 }

@@ -483,9 +483,10 @@ failure and keeps answering not-ready until the confirmation row exists. An orga
 connection is satisfied when its `bindingRef` resolves to a registered
 shared provider that is attached to the agent (a missing registration is
 `kind: 'shared-provider'`); a user connection is satisfied when a relayed
-credential whose name is the connection id exists (the agent-credentials
-table has no connection-id column; the reference client uses the
-convention). Names, ids and refs only — never a credential value.
+credential's `connectionId` equals the connection id (#455, migration 040),
+or — for a pre-040 row with no link — when the credential's name equals the
+connection id (the M25 convention, still used by the reference client).
+Names, ids and refs only — never a credential value.
 
 Errors: 401; 404 `agent_not_found`; 500. A plain agent created the old way
 answers `{ ready: true, missing: [] }`.
@@ -496,7 +497,8 @@ state (#369 r8): a satisfied one (a user connection with no missing entry, or
 an organization binding with no `shared-provider`/`binding` entry) renders
 read-only "Ready" with its name and kind; a missing user connection opens the
 shared credential form with the connection id as its prefilled read-only name
-and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
+and posts the existing `POST /api/agents/:id/credentials` body with the
+connection id in `connectionId` (#455; `envVar`,
 `hosts`, `value` — the value never echoes); an unattached or unregistered
 organization binding shows its provider/binding copy with no form. Other
 missing kinds (a provider attach failure, a host write, a network opening, a
@@ -1869,8 +1871,17 @@ Errors: 401; 404 `agent_not_found`; 500.
 Who: owner or admin. `loadAgentForUser(req, id, { requireOwner: true })`
 — authorization precedes validation.
 
-Request JSON: `{ name, envVar, hosts[], value }`
-(`CreateCredentialRequest`). `name` follows
+Request JSON: `{ name, envVar, hosts[], value, connectionId? }`
+(`CreateCredentialRequest`). `connectionId` (#455, migration 040) explicitly
+links the credential to a declared `source: 'user'` connection of the
+agent's offering; anything else (an unknown id, an organization connection
+or a non-string) answers `400 invalid_connection_link`. A credential serves
+at most one connection: a second link to the same connection answers
+`409 credential_connection_taken` (the partial unique index on
+`(agent_id, connection_id)`). The response and the list carry `connectionId`
+when linked; a row created before migration 040 keeps `NULL` and is never
+backfilled — the setup computation falls back to the name-equals-connection
+convention for it. `name` follows
 `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` — except #369 r4: a name equal to one of
 the agent offering's DECLARED connection ids follows the schema's id pattern
 (`^[a-z][a-z0-9-]{0,62}$`, which may end in `-`), so the setup page's

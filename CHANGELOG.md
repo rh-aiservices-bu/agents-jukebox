@@ -10,6 +10,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(credentials): link a relayed credential to an offering connection
+  (#455, migration 040) — `agent_credentials.connection_id` records the
+  declared user connection a credential satisfies, one credential per
+  connection by a partial unique index, and the credential POST/list carry
+  `connectionId`; the setup computation prefers the link and keeps the
+  name-equals-connection-id convention for pre-040 rows, which are never
+  backfilled. The setup page sends the link when it opens the credential
+  form for a connection.
+
 - feat(orchestra): the seats' model-profile contract and the implementer's
   model rule (#404, M29 29.6) — the pilot and `worker/strong` run the
   standard launch profile, `worker/omp-1…3` the free one; the loop starts

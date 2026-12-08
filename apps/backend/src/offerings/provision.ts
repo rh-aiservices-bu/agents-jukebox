@@ -33,7 +33,7 @@ import {
 } from '@agents-jukebox/shared';
 
 import type { AgentErrorBody } from '../agents/access.js';
-import { computeOfferingSetup } from '../agents/offering-setup.js';
+import { type CredentialLink, computeOfferingSetup } from '../agents/offering-setup.js';
 import { AgentRuntimeError } from '../agents/runtime.js';
 import { SharedProviderAttachRefusal } from '../agents/shared-provider-attach.js';
 import type { AgentStore } from '../agents/store.js';
@@ -136,7 +136,7 @@ export interface ProvisionDeps {
   /** Attach through the #342 guard (throws SharedProviderAttachRefusal). */
   attachSharedProviders(agentId: string, providerNames: readonly string[]): Promise<void>;
   listAttachedProviderNames(agentId: string): Promise<readonly string[]>;
-  listCredentialNames(agentId: string): Promise<readonly string[]>;
+  listCredentials(agentId: string): Promise<readonly CredentialLink[]>;
   ceilingAllows(host: string): boolean;
   provisionVolume(input: { agentId: string; volumeName: string; size: string }): Promise<void>;
   removeVolume(volumeName: string): Promise<void>;
@@ -538,7 +538,7 @@ async function setupForAgent(
     connections,
     resolveBinding: deps.resolveBinding,
     attachedProviderNames: await deps.listAttachedProviderNames(agent.id),
-    credentialNames: await deps.listCredentialNames(agent.id),
+    credentials: await deps.listCredentials(agent.id),
   });
   const pending = await pendingSkillCount(deps, agent);
   return {

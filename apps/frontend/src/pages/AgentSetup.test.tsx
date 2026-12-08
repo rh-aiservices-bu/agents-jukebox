@@ -173,6 +173,8 @@ describe('AgentSetup', () => {
         envVar: 'GITLAB_TOKEN',
         hosts: ['gitlab.com'],
         value: SENTINEL,
+        // #455 — the setup page links the credential to the connection id.
+        connectionId: 'gitlab',
       });
     });
     // The value never stays in the DOM (the modal unmounts after the save).

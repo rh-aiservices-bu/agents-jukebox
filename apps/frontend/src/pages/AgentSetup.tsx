@@ -377,7 +377,7 @@ export function AgentSetup() {
       {credentialFor !== null && (
         <CredentialModal
           agentId={agent.id}
-          mode={{ kind: 'add', fixedName: credentialFor }}
+          mode={{ kind: 'add', fixedName: credentialFor, connectionId: credentialFor }}
           onClose={() => setCredentialFor(null)}
           onSaved={() => {
             setCredentialFor(null);
