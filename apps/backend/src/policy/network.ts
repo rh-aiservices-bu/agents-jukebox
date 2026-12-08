@@ -41,6 +41,7 @@ import {
   type Harness,
   harnessNetworkBaseline,
   isConsoleChannelHost,
+  MEMORY_PUSH_BINARIES,
   type NetworkHostSource,
   type NetworkPolicyRule,
   normalizeAgentHost,
@@ -156,6 +157,14 @@ export function composeEffectiveNetworkPolicy(input: {
   // 443 at the policy layer. Omitted = `[]` (byte-identical to
   // pre-#177).
   credentialHosts?: readonly string[];
+  // #514 — the save-point remote's push endpoints (host + port), read from
+  // the owner's stored remote. Admitted like every other source (admin
+  // ceiling, deny precedence, console-host drop) and composed as ONE rule per
+  // endpoint with MEMORY_PUSH_BINARIES (git's HTTPS helper), never the
+  // harness binaries: the push is a git action, not an inference call. The
+  // rule names only the host/port the owner's remote names — no baseline is
+  // widened. Omitted = byte-identical to pre-#514.
+  pushHosts?: readonly { host: string; port: number }[];
   binaries?: readonly string[]; // default HARNESS_BINARIES[harness]
   // #171 — receives every dropped `approved` row: the RAW host (the only
   // representation that exists for an unnormalizable one), its port as
@@ -231,6 +240,17 @@ export function composeEffectiveNetworkPolicy(input: {
   }
   for (const host of input.credentialHosts ?? []) {
     collect(host, 'credential');
+  }
+  // #514 — the push endpoints. Provenance is its own source so the report
+  // explains why git's helper is allowed to this host; the rule binary list
+  // comes from the push set below, not the harness table.
+  const pushEndpoints: Array<{ host: string; port: number }> = [];
+  for (const endpoint of input.pushHosts ?? []) {
+    collect(endpoint.host, 'memory-remote');
+    const normalized = normalizeAgentHost(endpoint.host);
+    if (normalized !== undefined && !normalized.startsWith('*.')) {
+      pushEndpoints.push({ host: normalized, port: endpoint.port });
+    }
   }
   for (const rule of input.approvedRules) {
     // #171: a stored approved row that cannot be represented is dropped
@@ -385,6 +405,31 @@ export function composeEffectiveNetworkPolicy(input: {
       byKey.set(key, composed);
       rules.push(composed);
     }
+  }
+  // 4c. #514 — the save-point push rule(s): one per admitted remote endpoint,
+  // merged by (host, port) with any rule already present (a baseline host
+  // such as github.com keeps the harness binaries and gains git's HTTPS
+  // helper). A ceiling-blocked host stays a `blockedByAdmin` report entry and
+  // composes nothing.
+  for (const endpoint of pushEndpoints) {
+    if (byHost.get(endpoint.host)?.allowed !== true) {
+      continue;
+    }
+    const key = `${endpoint.host}\u0000${endpoint.port}`;
+    const existing = byKey.get(key);
+    if (existing !== undefined) {
+      (existing.binaries as string[]) = Array.from(
+        new Set([...existing.binaries, ...MEMORY_PUSH_BINARIES]),
+      ).sort();
+      continue;
+    }
+    const composed: NetworkPolicyRule = {
+      host: endpoint.host,
+      port: endpoint.port,
+      binaries: [...MEMORY_PUSH_BINARIES].sort(),
+    };
+    byKey.set(key, composed);
+    rules.push(composed);
   }
   if (rules.length > MAX_RULES) {
     throw new Error(`composed network policy exceeds ${MAX_RULES} rules (${rules.length})`);

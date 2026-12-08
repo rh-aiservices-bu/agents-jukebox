@@ -8,6 +8,10 @@ export type NetworkHostSource =
   | 'advisor'
   | 'shared-provider'
   | 'credential'
+  // #514 — the owner's save-point remote host. The only source that composes
+  // a rule with the push executables (git's HTTPS helper) instead of the
+  // harness binaries; admission is still the admin ceiling.
+  | 'memory-remote'
   // #354 — the console's own session-channel endpoint, composed in addition
   // to the admin ceiling. Always last, always allowed, never removable.
   | 'platform';

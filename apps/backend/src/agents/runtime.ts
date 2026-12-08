@@ -26,6 +26,7 @@ import {
   channelUrlFor,
   isChatCatalogDeclared,
   isReservedAgentEnvName,
+  memoryRemotePushEndpoint,
   NAME_MAX_LENGTH,
   NAME_PATTERN,
   SESSION_CHANNEL_UNAVAILABLE_CODE,
@@ -910,6 +911,11 @@ export function createAgentRuntime(deps: {
   // shipped default so DB-free tests and old call sites stay unchanged;
   // production wires the operator's setting.
   approvedRegistries?: readonly string[];
+  // #514 — the stored save-point remote (the push endpoint the composed
+  // policy must allow git's HTTPS helper to reach). Optional: a DB-free test
+  // or a pre-#514 call site composes no push rule; a failed read never fails
+  // the create (the push is secondary and the next live apply converges).
+  memoryRemote?: { get(agentId: string): Promise<{ url: string | null } | undefined> };
 }): AgentRuntime {
   const {
     gateway,
@@ -932,6 +938,7 @@ export function createAgentRuntime(deps: {
     warn = (message: string): void => console.warn(message),
     appExposure,
     approvedRegistries = DEFAULT_OFFERINGS_CONFIG.approvedRegistries,
+    memoryRemote,
   } = deps;
 
   async function getSandboxOrNull(name: string): Promise<SandboxSummary | null> {
@@ -1208,6 +1215,27 @@ export function createAgentRuntime(deps: {
     } catch (err) {
       throw new AgentRuntimeError('agent_runtime_failed', err);
     }
+    // #514 — the save-point push endpoint from the stored remote (http(s)
+    // only). Read beside the other policy sources; a read failure warns and
+    // composes no push rule rather than failing a create over a secondary
+    // feature.
+    let pushHosts: Array<{ host: string; port: number }> = [];
+    if (memoryRemote !== undefined) {
+      try {
+        const remote = await memoryRemote.get(agent.id);
+        const endpoint =
+          remote?.url === null || remote?.url === undefined
+            ? undefined
+            : memoryRemotePushEndpoint(remote.url);
+        if (endpoint !== undefined) {
+          pushHosts = [endpoint];
+        }
+      } catch {
+        warn(
+          `agent create: memory remote read failed for agent ${agent.id}; no push rule composed`,
+        );
+      }
+    }
     let networkRules: readonly NetworkPolicyRule[];
     try {
       const effective: Omit<EffectivePolicy, 'harness' | 'apply'> & { harness: Harness } =
@@ -1223,6 +1251,8 @@ export function createAgentRuntime(deps: {
           // #92: the attached shared providers' declared hosts — the
           // composer's fourth source, treated exactly like 'agent' (D4).
           sharedHosts,
+          // #514 — the owner's save-point push endpoint.
+          pushHosts,
           globalAllow: ceiling.globalAllow,
           globalBlock: ceiling.globalBlock,
           // #354 — endpoint exclusivity + the chat-declared platform rule

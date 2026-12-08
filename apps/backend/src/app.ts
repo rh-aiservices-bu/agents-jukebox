@@ -333,6 +333,10 @@ export interface CreateAppOptions {
     };
     /** #381 — test seam: the credential-value relay lookup. */
     credentialValue?: (agentId: string, name: string) => string | undefined;
+    /** #514 — recompose + live-apply after a save-point remote change (the
+     *  app wires the same expression every other live apply uses). Absent =
+     *  no live apply (a DB-free test app). */
+    applyMemoryRemotePolicy?: (agentId: string) => Promise<void>;
     /** #361 — the channel's session presence tier writer/clearer. */
     upsertSession: (
       agentId: string,
@@ -1005,6 +1009,8 @@ export async function registerRoutes(
       // #177 — the credential hosts' producer (the report's source
       // 'credential'); absent when the credential block is not wired.
       listCredentialHosts,
+      // #514 — the save-point remote's push host (source 'memory-remote').
+      ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
       // #342 — the attachment guard's credential and platform sources
       // (names only). `DEFAULT_PROVIDERS` is the stock config.providers
       // default (#334's credential block uses the same fallback).
@@ -1161,6 +1167,9 @@ export async function registerRoutes(
         files: fileTransfers,
         ...(memoryBroker === undefined ? {} : { memory: memoryBroker }),
         ...(memoryRemoteStore === undefined ? {} : { memoryRemote: memoryRemoteStore }),
+        ...(options.sessions.applyMemoryRemotePolicy === undefined
+          ? {}
+          : { applyMemoryRemotePolicy: options.sessions.applyMemoryRemotePolicy }),
         ...(credentialValue === undefined ? {} : { credentialValue }),
         ...(options.sessions.firstTasks === undefined
           ? {}

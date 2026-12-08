@@ -7,6 +7,8 @@ import {
   HARNESS_BINARIES,
   HARNESS_NETWORK_BASELINE,
   type Harness,
+  MEMORY_PUSH_BINARIES,
+  memoryRemotePushEndpoint,
 } from '@agents-jukebox/shared';
 import { describe, expect, it } from 'vitest';
 
@@ -544,6 +546,68 @@ describe('credential hosts (#177)', () => {
     expect(without.network.hosts.every((h) => !h.sources.includes('credential'))).toBe(true);
     expect(withEmpty.network.hosts.every((h) => !h.sources.includes('credential'))).toBe(true);
     expect(without.network.hosts).toEqual(withEmpty.network.hosts);
+  });
+});
+
+// #514 — the save-point push endpoint: one rule with git's HTTPS helper for
+// the exact host/port the owner's remote names, admitted by the ceiling.
+describe('memory-remote push host (#514)', () => {
+  it('a push host on a baseline host merges the git helper into the one rule and keeps provenance', () => {
+    const result = base({ pushHosts: [{ host: 'github.com', port: 443 }] });
+    const host = result.network.hosts.find((entry) => entry.host === 'github.com');
+    expect(host).toMatchObject({ sources: ['baseline', 'memory-remote'], allowed: true });
+    const rule = result.network.rules.find((entry) => entry.host === 'github.com');
+    expect(rule).toMatchObject({ host: 'github.com', port: 443 });
+    expect(rule?.binaries).toEqual(
+      [...new Set([...HARNESS_BINARIES.ccbox, ...MEMORY_PUSH_BINARIES])].sort(),
+    );
+  });
+
+  it('a push-only host composes exactly one rule with the push binaries on its own port', () => {
+    const result = base({ pushHosts: [{ host: 'git.example.com', port: 8443 }] });
+    const host = result.network.hosts.find((entry) => entry.host === 'git.example.com');
+    expect(host).toMatchObject({ sources: ['memory-remote'], allowed: true });
+    const rules = result.network.rules.filter((entry) => entry.host === 'git.example.com');
+    expect(rules).toHaveLength(1);
+    expect(rules[0]).toMatchObject({ port: 8443 });
+    expect(rules[0]?.binaries).toEqual([...MEMORY_PUSH_BINARIES].sort());
+    // Nothing else was widened: no other host gained a push binary.
+    const widened = result.network.rules.filter(
+      (entry) =>
+        entry.host !== 'git.example.com' &&
+        entry.binaries.some((binary) =>
+          (MEMORY_PUSH_BINARIES as readonly string[]).includes(binary),
+        ),
+    );
+    expect(widened).toEqual([]);
+  });
+
+  it('ceiling: a push host outside the allowlist is blockedByAdmin and composes no rule', () => {
+    const result = base({
+      pushHosts: [{ host: 'git.example.com', port: 443 }],
+      globalAllow: ['github.com'],
+    });
+    const host = result.network.hosts.find((entry) => entry.host === 'git.example.com');
+    expect(host).toMatchObject({
+      sources: ['memory-remote'],
+      allowed: false,
+      blockedByAdmin: true,
+    });
+    expect(result.network.rules.find((entry) => entry.host === 'git.example.com')).toBeUndefined();
+  });
+
+  it('parser: http(s) only, default and explicit ports, ssh/scp compose no endpoint', () => {
+    expect(memoryRemotePushEndpoint('https://github.com/o/r.git')).toEqual({
+      host: 'github.com',
+      port: 443,
+    });
+    expect(memoryRemotePushEndpoint('http://git.internal:8080/o/r.git')).toEqual({
+      host: 'git.internal',
+      port: 8080,
+    });
+    expect(memoryRemotePushEndpoint('ssh://git@github.com/o/r.git')).toBeUndefined();
+    expect(memoryRemotePushEndpoint('git@github.com:o/r.git')).toBeUndefined();
+    expect(memoryRemotePushEndpoint(null)).toBeUndefined();
   });
 });
 

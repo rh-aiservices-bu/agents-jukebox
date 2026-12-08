@@ -1196,6 +1196,18 @@ both match, so a remote the owner changed meanwhile never lends an older URL
 a newer credential (a mismatch returns no value and the push reports
 `credential_unavailable`).
 
+**Push egress (#514).** The composed sandbox policy carries one rule for the
+remote's own host/port with git's HTTPS helper
+(`MEMORY_PUSH_BINARIES`: `/usr/libexec/git-core/git-remote-http`, its `https`
+name and `/usr/bin/git` — the supervisor matches the resolved real path, so
+git's separate transport process is the binary to name) and nothing else; the
+rule's provenance is `memory-remote` in the effective-policy report. The
+admin ceiling still decides: a remote host outside it is reported
+`blockedByAdmin` and composes no rule (the push then fails `network`). The
+rule is composed at create/recreate and live-applied when `PUT /memory-remote`
+changes the remote, so a running agent does not need a recreate. An
+`ssh`/scp remote composes no rule: the relayed value is HTTP basic auth only.
+
 **Archives.** One directory under the home travels as a ustar stream over
 the #379 file channel (`file_export` → `file_export_begin` → chunks →
 `file_end`; import mirrors it with `file_import_begin` and
