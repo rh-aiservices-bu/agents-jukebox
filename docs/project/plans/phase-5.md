@@ -46,8 +46,12 @@ owner to close it. Items 24.7, 24.8, 27.7, 29.8 and 30.1 to 30.3 are
 issues that existed before the phase and were scheduled into it on
 2026-12-03; like 28.2, their titles and bodies are unchanged and a spec
 comment places them in the plan. With them, every open issue of the
-repository belongs to a milestone, except #393: it only tracks an
-upstream OpenShell fix (see [Tracked, not scheduled](#tracked-not-scheduled)).
+repository belongs to a milestone. #393 only tracks an upstream OpenShell
+fix and sits in the tracker milestone M38 (created 2026-12-08; see
+[Tracked, not scheduled](#tracked-not-scheduled)).
+
+Milestones added after this plan was mirrored (M34–M36) are recorded on
+the tracker and in `status.md`; M37 and M38 are below.
 
 Read with:
 [`../../architecture/target-architecture.md`](../../architecture/target-architecture.md)
@@ -517,7 +521,41 @@ the first features that build on the session layer.
 | 28.5 | **First messaging channel: Telegram.** Spike S24 on identity and security, then a Telegram client of the session API limited to direct messages with the agent's owner, linked by a one-time code from the console. Two modes: notifications only (default, no conversation content) and full conversation (an administrator's choice). | Per the spike's verdict. | Live. |
 | 28.6 | **Documentation and stable step 0.10.0.** | The stable step is deployed and its scenario passes. | Docs gate; live. |
 
+### M37 — Cold start and idle sweep (S23 follow-ups)
+
+Added 2026-12-08 from spike S23 (#496). The warm cold path runs 21.1–21.8 s
+from `running` to the channel, of which the reconciler's 20 s post-grace
+exec is 20.5 s and the host boot is 0.26–0.50 s; start POST → channel is
+35.0–35.2 s (first start) and 28.8 s (wake), and the first ACP session
+costs 7.0 s. The six follow-ups are #505–#510.
+
+Order: #510 first (diagnose the idle sweep on a released image), then #505
+(start the host from the image; keep the grace for a dropped channel
+only), #506 (warm ACP at hello), #507 (1 s pending interval or
+wake-on-intent), #508 (a connecting state), #509 (pre-pull on pin change;
+owner-run Helm). #506 and #509 follow #505; #507 and #508 are independent.
+
+Gate: S23 rows A–D re-run on `aj-dev` after the egress preflight — wake →
+chat ready p50 ≤ 12 s, the first prompt loses ≈7 s of ACP init, the
+terminal unchanged on ocbox and hmbox; a live idle sweep stops a past-due
+agent. #509's live cold row stays OWED unless a fresh node is available.
+No release: it feeds the 0.10.0 step that M28 owns.
+
+### M38 — Upstream trackers (not scheduled)
+
+A tracker, not a delivery increment: no gate, no release, no milestone
+branch, and it never blocks another milestone. Issues whose only remaining
+work is an upstream fix or an external release live here. Member: #393
+(OpenShell 0.1.11 accepts an advisor proposal with no binary, so the
+approved rule matches no process; upstream
+ai-openshell/openshell#6212). Close an issue when the upstream fix lands
+and its re-test passes; close the milestone when empty.
+
 ### Tracked, not scheduled
+
+From 2026-12-08 these sit in **M38 — Upstream trackers (not scheduled)**,
+which carries no gate. The rule stays: never put an external release on a
+delivery milestone's gate.
 
 - **#393 — policy-advisor API proposals approve to an inert rule.** An
   OpenShell 0.1.11 limit, filed upstream (ai-openshell/openshell#6212)
@@ -571,6 +609,46 @@ runs, the work is done from the owner's workstation as before.
 - 25.5 and 25.6 depend on S19's skill-discovery and session findings.
 - 29.3 must land before the orchestra moves to a cluster without shared
   storage.
+
+### Order of the open milestones (2026-12-08)
+
+The phase plan above gives the original track order. With 0.9.0 released,
+the open milestones follow this order; `status.md` holds the live state.
+
+```mermaid
+flowchart LR
+  S((now)) --> M34["M34 — close 0.9.x<br/>fix #514 · decide #423"]
+  S --> W1["M37 wave 1<br/>#510 → #505 · #507 · #508"]
+  S -.-> M29["M29 — owner-run completion<br/>#389 · #400 · #402 · #405"]
+  W1 --> W2["M37 wave 2<br/>#506 · #509"]
+  W2 --> M28["M28 — remaining<br/>28.1 (after #505/#506) · 28.3 · 28.5"]
+  M29 -. "before an orchestra-run M28" .-> M28
+  M28 --> R["28.6 — 0.10.0"]
+  M36["M36 — S24 spike"] -. "parallel, no gate" .-> R
+  M38["M38 — upstream tracker"] -. "no execution slot" .-> R
+```
+
+Hard edges, not preferences:
+
+- **#510 before any cluster-heavy milestone.** It frees the 12 CPU
+  requests the past-due agents held; without it every live gate fights
+  the node.
+- **#505 and #506 before M28 28.1.** #505 moves the session-host start
+  into the image entrypoint and #506 defines the hello/ACP warm-up;
+  building the four new adapters first would make them rebase onto both.
+- **#509 after #505, ideally after 28.1.** The pre-pull DaemonSet should
+  render every catalog pin, including the four new harness images.
+- **M29 is owner-run and conditional.** Its gate is the 24-hour five-agent
+  run; it must close before the orchestra executes M28, but it does not
+  block manual M28 work.
+- **M36 is unsequenced.** Run it when the cluster and owner have capacity
+  (ideally after #510); it has no release and does not gate 0.10.0.
+- **M38 is not a step.** It stays open as the upstream tracker for
+  OpenShell #6212 and closes on a passing re-test.
+- **M28 is smaller than its issue count.** 28.2 (multi-replica, #271) is
+  merged on `dev` (PR #521); the remaining work is 28.1, 28.3, 28.5, then
+  28.6. 0.10.0 is the only release in this set; M34, M37 and M36 carry
+  none.
 
 ## Cross-repository work
 
