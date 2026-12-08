@@ -6,14 +6,13 @@
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 
-import { USAGE_GROUP_BYS, type UsageRow } from '@agents-jukebox/shared';
+import { USAGE_GROUP_BYS, USAGE_MAX_TURNS, type UsageRow } from '@agents-jukebox/shared';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { createApp } from '../app.js';
 import type { SessionClaims } from '../auth/session.js';
 import { buildLoggerOptions } from '../logging.js';
-import { USAGE_MAX_TURNS } from '../usage/validation.js';
 import { TEST_ADMIN, TEST_USER, testAuthDeps, withSession } from './helpers/auth.js';
 import { createMemoryUsageStore, type MemoryUsageStore } from './helpers/usage.js';
 

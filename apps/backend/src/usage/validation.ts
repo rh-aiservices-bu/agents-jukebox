@@ -9,6 +9,7 @@ import {
   USAGE_GROUP_BYS,
   USAGE_INGEST_MAX_COUNTS,
   USAGE_MAX_RANGE_DAYS,
+  USAGE_MAX_TURNS,
   USAGE_MODEL_MAX_LENGTH,
   type UsageIngestCount,
   type UsageIngestRequest,
@@ -54,17 +55,13 @@ function isRealDay(value: unknown): value is string {
   return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
 }
 
+/** A wire count is non-negative and exactly representable, so the three
+ *  token counters need no separate clamp (`USAGE_MAX_COUNT` IS
+ *  `Number.MAX_SAFE_INTEGER`); a fractional/negative/unsafe value is a shape
+ *  violation. */
 function isSafeCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
-
-/** PostgreSQL `integer`'s maximum — the rollup's `turns` column. A larger
- *  wire value is clamped (the never-fail choice for a column bound: a 400
- *  would make the proxy retry the same batch forever), while a
- *  fractional/negative/unsafe value is still a shape violation. The three
- *  token counters need no clamp here: `isSafeCount` already bounds them at
- *  `Number.MAX_SAFE_INTEGER`, the same maximum the store clamps to. */
-export const USAGE_MAX_TURNS = 2_147_483_647;
 
 /** from/to required, strict YYYY-MM-DD, real calendar dates, from <= to,
  *  inclusive span <= USAGE_MAX_RANGE_DAYS. 400 invalid_date_range. */

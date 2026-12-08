@@ -265,6 +265,7 @@ export {
   listOwnUsage,
   recordSessionUsage,
   type SessionUsageDraft,
+  saturatingCount,
 } from './usage-store.js';
 export {
   bindUserDirectory,

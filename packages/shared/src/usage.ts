@@ -26,6 +26,17 @@ export const USAGE_MODEL_MAX_LENGTH = 200;
 export const USAGE_INGEST_PATH = '/internal/usage/maas';
 /** One batch's bound; the proxy aggregates at most this many (day, model) keys. */
 export const USAGE_INGEST_MAX_COUNTS = 256;
+/** The largest exactly representable count — the ONE bound every feed writes,
+ *  every stored accumulation saturates to (`LEAST(..., USAGE_MAX_COUNT)` in
+ *  the rollup upserts) and every read converts to (a saturating conversion,
+ *  never a throwing one). The rollup's token columns are `bigint`, but a
+ *  durable row or a summed read outside this range cannot be represented
+ *  exactly as a JavaScript number. */
+export const USAGE_MAX_COUNT = Number.MAX_SAFE_INTEGER;
+/** PostgreSQL `integer`'s maximum — the rollup's `turns` column. An
+ *  accumulated `turns` saturates here at write, and the ingest parser clamps
+ *  a wire value here, so the column bound is never exceeded. */
+export const USAGE_MAX_TURNS = 2_147_483_647;
 
 /** One response's observed counts — the proxy's metering input and the
  *  responses-path translator's callback payload. */

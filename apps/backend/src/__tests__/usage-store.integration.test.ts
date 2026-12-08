@@ -11,6 +11,8 @@ import { join } from 'node:path';
 import {
   type Harness,
   type SessionEventDraft,
+  USAGE_MAX_COUNT,
+  USAGE_MAX_TURNS,
   USAGE_MODEL_MAX_LENGTH,
 } from '@agents-jukebox/shared';
 import type { Pool } from 'pg';
@@ -20,6 +22,7 @@ import {
   appendSessionEvent,
   appendSessionEventWithEffect,
   createAgent,
+  saturatingCount,
   upsertUser,
 } from '../db/index.js';
 import { MIGRATIONS_DIR, runMigrations } from '../db/migrate.js';
@@ -240,6 +243,124 @@ describeWithDatabase('#388 usage metering store (integration)', () => {
         turns: 1,
       });
     });
+  });
+
+  it('saturates accumulated counters at write: two safe-maximum contributions never overflow', async () => {
+    await withSchema(async (s) => {
+      const { pool, sessionId } = await base(s);
+      // Primary feed: each event's counts are individually in range, their
+      // sum is not — the LEAST in the upsert keeps the stored value at the
+      // bound instead of failing the event's transaction.
+      for (const hostEventId of [randomUUID(), randomUUID()]) {
+        await appendSessionEvent(
+          pool,
+          usageDraft(sessionId, {
+            hostEventId,
+            payload: {
+              inputTokens: USAGE_MAX_COUNT,
+              outputTokens: USAGE_MAX_COUNT,
+              totalTokens: USAGE_MAX_COUNT,
+              model: 'saturating-session',
+            },
+          }),
+        );
+      }
+      // Secondary feed: two batches already at the turns column bound (the
+      // upsert's `::bigint` cast is what keeps the intermediate addition from
+      // erroring) and at the token bound.
+      const store = bindUsageStore(pool);
+      const counts = [
+        {
+          day: '2026-03-05',
+          model: 'saturating-proxy',
+          inputTokens: USAGE_MAX_COUNT,
+          outputTokens: USAGE_MAX_COUNT,
+          totalTokens: USAGE_MAX_COUNT,
+          turns: USAGE_MAX_TURNS,
+        },
+      ];
+      expect(await store.ingestUsageBatch(randomUUID(), counts)).toBe(1);
+      expect(await store.ingestUsageBatch(randomUUID(), counts)).toBe(1);
+
+      const all = await rows(pool);
+      expect(all.find((row) => row.model === 'saturating-session')).toMatchObject({
+        input_tokens: String(USAGE_MAX_COUNT),
+        output_tokens: String(USAGE_MAX_COUNT),
+        total_tokens: String(USAGE_MAX_COUNT),
+        turns: 2,
+      });
+      expect(all.find((row) => row.model === 'saturating-proxy')).toMatchObject({
+        input_tokens: String(USAGE_MAX_COUNT),
+        output_tokens: String(USAGE_MAX_COUNT),
+        total_tokens: String(USAGE_MAX_COUNT),
+        turns: USAGE_MAX_TURNS,
+      });
+    });
+  });
+
+  it('admin groupings sum turns past the integer range and convert oversized sums saturating', async () => {
+    await withSchema(async (s) => {
+      const pool = await migratedPool(s);
+      const alice = await seedAgent(pool, 'alice');
+      const insert = (model: string, inputTokens: string, turns: number): Promise<unknown> =>
+        pool.query(
+          `INSERT INTO agent_usage_daily
+             (day, source, agent_key, agent_id, owner_sub, harness, model,
+              input_tokens, output_tokens, total_tokens, turns)
+           VALUES ('2026-03-05', 'session', $1, $1, 'alice', 'ccbox', $2, $3, 0, $3, $4)`,
+          [alice.agentId, model, inputTokens, turns],
+        );
+      // Two rows each within the integer column bound whose grouped sum
+      // (4e9) is not: the read must sum and return bigint, never narrow to int.
+      await insert('turns-a', String(USAGE_MAX_COUNT), 2_000_000_000);
+      await insert('turns-b', String(USAGE_MAX_COUNT), 2_000_000_000);
+      // A durable row above 2^53 (the bigint column allows it): both reads
+      // convert it saturating — no throw, no off-by-one float.
+      await insert('above-2^53', '9007199254740993', 0);
+
+      const store = bindUsageStore(pool);
+      expect(await store.listAdminUsage('user', FROM, TO)).toEqual([
+        {
+          key: 'alice',
+          source: 'session',
+          inputTokens: USAGE_MAX_COUNT,
+          outputTokens: 0,
+          totalTokens: USAGE_MAX_COUNT,
+          turns: 4_000_000_000,
+        },
+      ]);
+      expect(await store.listAdminUsage('day', FROM, TO)).toEqual([
+        {
+          key: '2026-03-05',
+          day: '2026-03-05',
+          source: 'session',
+          inputTokens: USAGE_MAX_COUNT,
+          outputTokens: 0,
+          totalTokens: USAGE_MAX_COUNT,
+          turns: 4_000_000_000,
+        },
+      ]);
+      const own = await store.listOwnUsage('alice', FROM, TO);
+      expect(own.find((row) => row.model === 'above-2^53')).toMatchObject({
+        inputTokens: USAGE_MAX_COUNT,
+        totalTokens: USAGE_MAX_COUNT,
+      });
+      expect(own.find((row) => row.model === 'turns-a')).toMatchObject({
+        inputTokens: USAGE_MAX_COUNT,
+        turns: 2_000_000_000,
+      });
+    });
+  });
+
+  it('the saturating converter maps any text at or above 2^53 onto the safe maximum', () => {
+    // Number('9007199254740993') rounds to 2^53 (one past the maximum); the
+    // clamp still lands exactly on it — exactness is lost, saturation is not.
+    expect(saturatingCount('9007199254740993')).toBe(USAGE_MAX_COUNT);
+    expect(saturatingCount('9007199254740992')).toBe(USAGE_MAX_COUNT);
+    expect(saturatingCount('999999999999999999999999999999')).toBe(USAGE_MAX_COUNT);
+    expect(saturatingCount(String(USAGE_MAX_COUNT))).toBe(USAGE_MAX_COUNT);
+    expect(saturatingCount('42')).toBe(42);
+    expect(saturatingCount('NaN')).toBe(USAGE_MAX_COUNT);
   });
 
   it('replaying the same host_event_id changes nothing (event and counters)', async () => {

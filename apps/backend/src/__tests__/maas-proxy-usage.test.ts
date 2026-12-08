@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   USAGE_INGEST_MAX_COUNTS,
+  USAGE_MAX_COUNT,
   USAGE_MODEL_MAX_LENGTH,
   type UsageCounts,
   type UsageIngestCount,
@@ -18,7 +19,6 @@ import {
   createUsageSniffer,
   USAGE_AGGREGATE_MAX_KEYS,
   USAGE_JSON_MAX_BYTES,
-  USAGE_MAX_COUNT,
   USAGE_SSE_MAX_LINE_BYTES,
   UsageAggregator,
 } from '../maas-proxy/usage.js';

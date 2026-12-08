@@ -7,6 +7,7 @@
 // dropped by `finish()`.
 
 import {
+  USAGE_MAX_COUNT,
   USAGE_MODEL_MAX_LENGTH,
   type UsageCounts,
   type UsageIngestCount,
@@ -30,10 +31,6 @@ export interface UsageSniffer {
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
-/** The largest count either ingest feed accepts (`isSafeCount` in the
- *  console's `usage/validation.ts` and the session store's clamp). */
-export const USAGE_MAX_COUNT = Number.MAX_SAFE_INTEGER;
 
 /** A wire count never breaks metering: non-finite/absent values become 0,
  *  negative/fractional values truncate to a non-negative integer, and an

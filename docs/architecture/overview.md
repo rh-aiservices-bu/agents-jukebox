@@ -837,9 +837,13 @@ list).
   read, never from the event payload; the payload contributes only the token
   counts and the model id (`unknown` when absent). Fractional/negative wire
   values are truncated and every count is clamped to the bigint-safe maximum
-  (`Number.MAX_SAFE_INTEGER`) in TypeScript, so a malformed or hostile count
-  (a finite `1e21`, say) can never fail the insert and roll back the event
-  that carried it; `turns` is the literal 1 (one event = one turn).
+  (`USAGE_MAX_COUNT`, `Number.MAX_SAFE_INTEGER`) in TypeScript, and the
+  upsert SATURATES every stored accumulation — `LEAST(column +
+  EXCLUDED.column, bound)`, tokens at the safe maximum, `turns` at the
+  PostgreSQL `integer` maximum — so neither a malformed or hostile count (a
+  finite `1e21`, say) nor two individually valid contributions can fail the
+  insert, roll back the event that carried it, or push a stored counter past
+  the documented range; `turns` is the literal 1 (one event = one turn).
 - **Secondary feed (MaaS proxy).** The translating proxy sniffs the upstream
   body it already relays (messages path: non-streaming JSON and SSE, a
   passive read that never alters the bytes; responses path: the translator's
@@ -851,12 +855,15 @@ list).
   65,536 bytes of UTF-8 JSON each (`USAGE_INGEST_MAX_BATCH_BYTES`, half the
   console's 128 KiB parser limit) and each with its own batch id — so a batch
   can never exceed the body limit and be retried forever; the 256-count cap
-  stays the second bound. Every count is clamped to `Number.MAX_SAFE_INTEGER`
-  at the sniffer, the responses callback and the aggregate (a sum included),
-  so a hostile finite `1e21` cannot serialize as `1e+21` and be rejected by
-  the parser with a 400; the batch id is the retry key: a failed flush is
-  retried unchanged and a duplicate id commits nothing (`{ accepted: 0 }`),
-  so a lost HTTP response cannot double-count. Completion is model-level and
+  stays the second bound. Every count is clamped to `USAGE_MAX_COUNT` at the
+  sniffer, the responses callback and the aggregate (a sum included), and the
+  ingest upsert saturates the stored sums the same way (`LEAST`; `turns` at
+  the `integer` maximum), so a hostile finite `1e21` cannot serialize as
+  `1e+21` and be rejected by the parser with a 400, and two individually
+  valid batches cannot overflow a row; the batch id is the retry key: a
+  failed flush is retried unchanged and a duplicate id commits nothing
+  (`{ accepted: 0 }`), so a lost HTTP response cannot double-count.
+  Completion is model-level and
   **unattributed** (D1: `agent_key = ''`, no agent/owner/harness) — per-agent
   proxy attribution needs a per-agent proxy URL and is a follow-up.
 - **History after deletion.** `agent_id` is `ON DELETE SET NULL`;
@@ -868,9 +875,13 @@ list).
   `GET /api/admin/usage` (administrator) aggregates by user, agent, harness,
   model or day over at most 366 inclusive days, and includes the
   unattributed proxy rows only for the model and day groupings where they
-  are meaningful. The Administration page's *Usage* panel renders the
-  admin read (both themes), with a totals line, a compact proportional bar
-  chart beside the row list (decorative, `aria-hidden`; the list is the
+  are meaningful. Both reads are saturation-safe: the admin groupings sum
+  `turns` as `bigint` (never back to `int`) and token sums as `numeric`, and
+  every returned count — own rows included — goes through ONE saturating
+  `Number(text)`-then-clamp converter, so a large durable row or aggregate
+  can never throw a read. The Administration page's *Usage* panel renders
+  the admin read (both themes), with a totals line, a compact proportional
+  bar chart beside the row list (decorative, `aria-hidden`; the list is the
   accessible rendering), a client-side CSV export and an "unattributed
   (MaaS proxy)" hint.
 - **Audit.** The internal ingest is the fourth ADR-015 exemption class (a
