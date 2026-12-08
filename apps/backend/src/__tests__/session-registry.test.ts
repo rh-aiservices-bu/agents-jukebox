@@ -11,7 +11,7 @@ interface FakeSocket {
   readyState: number;
   sent: string[];
   failNext: boolean;
-  send(data: string, callback?: (err?: Error) => void): void;
+  send(data: string, callback?: (err?: Error | null) => void): void;
 }
 
 function fakeSocket(readyState = 1): FakeSocket {
@@ -19,14 +19,16 @@ function fakeSocket(readyState = 1): FakeSocket {
     readyState,
     sent: [],
     failNext: false,
-    send(data: string, callback?: (err?: Error) => void) {
+    send(data: string, callback?: (err?: Error | null) => void) {
       if (this.failNext) {
         this.failNext = false;
         callback?.(new Error('write failed'));
         return;
       }
       this.sent.push(data);
-      callback?.();
+      // Node's `socket.write` callback passes `null` on success (ws forwards
+      // it verbatim) — #488: `undefined` masked the production failure.
+      callback?.(null);
     },
   };
 }

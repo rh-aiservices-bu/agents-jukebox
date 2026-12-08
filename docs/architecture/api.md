@@ -501,7 +501,11 @@ and posts the existing `POST /api/agents/:id/credentials` body (`envVar`,
 `hosts`, `value` — the value never echoes); an unattached or unregistered
 organization binding shows its provider/binding copy with no form. Other
 missing kinds (a provider attach failure, a host write, a network opening, a
-typed start error) stay a separate issue list. When `ready`, "Start and
+typed start error) stay a separate issue list; a `network-opening` entry
+carries an *Open network requests* action to the agent's Configuration tab
+(the gateway's denial request appears there after the agent's first attempt —
+the console cannot create one, #456, and a policy-blocked host needs an
+administrator). When `ready`, "Start and
 open chat" posts the start route (a 409 shows the route's own cap copy) and
 navigates to the agent page, whose Chat tab is the default for a declared
 harness; "Finish later" leaves the agent stopped and returns to the agent

@@ -550,6 +550,7 @@ export async function registerRoutes(
         createFileTransfers({
           send: (agentId, frame) => channelRegistry.sendAsync(agentId, frame),
           limits: sessionsOptions?.fileLimits ?? FILE_LIMITS_DEFAULT,
+          log: (fields, message) => app.log.warn(fields, message),
         }));
   // #381 — the save-point broker: routes ask the agent's host over the same
   // channel; result frames are routed back here by the channel handler below.
