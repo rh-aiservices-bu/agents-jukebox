@@ -151,6 +151,50 @@ export function parseMemoryRemoteUrl(value: unknown): string | undefined {
   return url;
 }
 
+/** #514 — the egress executables a save-point push needs. git's HTTPS
+ *  transport runs as a separate helper process, and the supervisor matches
+ *  the RESOLVED real path (`/usr/libexec/git-core/git-remote-http`, verified
+ *  live: OCSF `DENIED /usr/libexec/git-core/git-remote-http(...) ->
+ *  github.com:443`), not argv[0]. `/usr/bin/git` never opens the connection
+ *  itself but is kept beside the helper so the rule survives a git layout
+ *  where the helper resolves differently. The list is scoped by the composed
+ *  rule to the ONE host/port the owner's remote names — never a baseline. */
+export const MEMORY_PUSH_BINARIES = [
+  '/usr/bin/git',
+  '/usr/libexec/git-core/git-remote-http',
+  '/usr/libexec/git-core/git-remote-https',
+] as const;
+
+/** #514 — the push endpoint a memory remote names: an http(s) URL's host and
+ *  port (443/80 default). An `ssh`/scp remote composes no rule: the relayed
+ *  value is HTTP basic auth only (the host refuses a credential for a
+ *  non-http URL), so a push there cannot use it. */
+export function memoryRemotePushEndpoint(
+  url: string | null | undefined,
+): { host: string; port: number } | undefined {
+  if (typeof url !== 'string' || url.length === 0) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  const scheme = parsed.protocol.toLowerCase();
+  if (scheme !== 'https:' && scheme !== 'http:') {
+    return undefined;
+  }
+  if (parsed.hostname === '') {
+    return undefined;
+  }
+  const port = parsed.port === '' ? (scheme === 'https:' ? 443 : 80) : Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return undefined;
+  }
+  return { host: parsed.hostname, port };
+}
+
 export interface MemoryRemote {
   url: string | null;
   credentialName: string | null;

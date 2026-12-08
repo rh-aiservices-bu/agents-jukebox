@@ -31,6 +31,7 @@ import {
   type Harness,
   type HarnessCatalogEntry,
   isChatCatalogDeclared,
+  memoryRemotePushEndpoint,
   type PolicyAuditEntry,
 } from '@agents-jukebox/shared';
 import type { FastifyInstance } from 'fastify';
@@ -102,6 +103,9 @@ export interface PolicyRouteDeps {
   // #354 — the console's public origin (endpoint exclusivity + platform
   // rule). Optional: absent = no platform rule and no drop.
   sessionChannel?: { publicOrigin: string };
+  // #514 — the stored save-point remote, so the admin report composes the
+  // same push rule the create would (provenance parity).
+  memoryRemote?: { get(agentId: string): Promise<{ url: string | null } | undefined> };
 }
 
 /** The free-text bound the review list uses (network-requests.ts): the
@@ -157,6 +161,15 @@ export function registerPolicyRoutes(app: FastifyInstance, deps: PolicyRouteDeps
             deps.listCredentialHosts === undefined
               ? []
               : await deps.listCredentialHosts(lookup.agent.id),
+          // #514 — the push endpoint named by the stored save-point remote.
+          pushHosts: await (async (): Promise<Array<{ host: string; port: number }>> => {
+            const remote = await deps.memoryRemote?.get(lookup.agent.id);
+            const endpoint =
+              remote?.url === null || remote?.url === undefined
+                ? undefined
+                : memoryRemotePushEndpoint(remote.url);
+            return endpoint === undefined ? [] : [endpoint];
+          })(),
           globalAllow: resolved.globalAllow,
           globalBlock: resolved.globalBlock,
           // #354 — the platform console-channel rule for a chat-declared

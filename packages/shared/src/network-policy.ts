@@ -8,6 +8,10 @@ export type NetworkHostSource =
   | 'advisor'
   | 'shared-provider'
   | 'credential'
+  // #514 — the owner's save-point remote host. The only source that composes
+  // a rule with the push executables (git's HTTPS helper) instead of the
+  // harness binaries; admission is still the admin ceiling.
+  | 'memory-remote'
   // #354 — the console's own session-channel endpoint, composed in addition
   // to the admin ceiling. Always last, always allowed, never removable.
   | 'platform';
@@ -36,7 +40,7 @@ export interface ApprovedNetworkRule {
 
 export interface EffectiveNetworkHost {
   host: string;
-  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → credential → approved/advisor → platform (platform is always last, allowed: true, blockedByAdmin: false)
+  sources: readonly NetworkHostSource[]; // every contributor, order baseline → agent → shared-provider → credential → memory-remote → approved/advisor → platform (platform is always last, allowed: true, blockedByAdmin: false)
   allowed: boolean; // false = excluded from rules; true = admitted by the ceiling (a 'credential'-only host is admitted but composes no rule)
   blockedByAdmin: boolean; // true iff the ceiling is the cause
 }

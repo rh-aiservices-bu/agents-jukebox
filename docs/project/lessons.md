@@ -2581,3 +2581,14 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   channel bearer substituted (substitution is endpoint-scoped, S18). Browser
   rows run on the workstation browser; #423 records the decision
   (2026-12-08).
+- **A `git push https://…` connects as `git-remote-http`, not `git`.** git
+  runs its transport helper as a separate process
+  (`GIT_TRACE`: `run_command: git-remote-https …`), and the supervisor
+  matches the **resolved real path** — live OCSF on `aj-dev` (0.9.0,
+  2026-12-08): `DENIED /usr/libexec/git-core/git-remote-http(...) ->
+  github.com:443 [reason:transparent_tcp_policy_denied]` while `curl` to the
+  same host was allowed. A composed rule that lists only the harness's
+  binaries therefore denies a save-point push even though `curl` works.
+  #514 composes one rule for the memory remote's own host/port with
+  `MEMORY_PUSH_BINARIES` (source `memory-remote`), at create/recreate and on
+  `PUT /memory-remote` (live apply); the admin ceiling still applies.

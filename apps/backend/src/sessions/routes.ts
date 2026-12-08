@@ -141,6 +141,12 @@ export interface SessionRouteDeps {
   };
   /** #381 — the bounded in-memory relay the credential create route fills. */
   credentialValue?: (agentId: string, name: string) => string | undefined;
+  /** #514 — recompose + live-apply the agent's policy after the remote
+   *  changes, so a running agent's push endpoint (git's HTTPS helper, the
+   *  named host only) is allowed without a recreate. Absent = DB-free test
+   *  apps; a failure only warns (the row is saved and the next recreate
+   *  composes the rule). */
+  applyMemoryRemotePolicy?: (agentId: string) => Promise<void>;
   /** #369 r6 — the readiness-recovery delivery attempt (live executable
    *  channel only). Absent = no attempt (test apps). */
   firstTasks?: FirstTaskStore;
@@ -737,6 +743,22 @@ export function registerSessionRoutes(
     },
   );
 
+  /** #514 — a failed live apply never fails the PUT (the row is durable and
+   *  the next recreate converges); the cause is logged once, sanitized. */
+  const applyMemoryPolicy = async (agentId: string): Promise<void> => {
+    if (deps.applyMemoryRemotePolicy === undefined) {
+      return;
+    }
+    try {
+      await deps.applyMemoryRemotePolicy(agentId);
+    } catch {
+      app.log.warn(
+        { agentId },
+        'memory remote: live policy apply failed; the next recreate converges',
+      );
+    }
+  };
+
   app.get<{ Params: { id: string } }>(
     '/api/agents/:id/memory-remote',
     { errorHandler: filesRouteErrorHandler },
@@ -798,6 +820,7 @@ export function registerSessionRoutes(
       if (url === null) {
         await store.clear(agentId);
         deps.memory?.setRemote(agentId, null);
+        await applyMemoryPolicy(agentId);
         auditWrite(req, AUDIT_EVENTS.memoryRemoteSet, {
           agentId,
           haveUrl: false,
@@ -812,6 +835,7 @@ export function registerSessionRoutes(
       // A live host pushes after every commit; it holds only the URL and the
       // credential NAME (the value is requested frame-by-frame at push time).
       deps.memory?.setRemote(agentId, { url, credentialName });
+      await applyMemoryPolicy(agentId);
       auditWrite(req, AUDIT_EVENTS.memoryRemoteSet, {
         agentId,
         haveUrl: true,

@@ -63,6 +63,15 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   for hours, past-due agents holding their CPU requests). Both sides are now
   compared at the sweep's precision; a DB test reproduces a sub-millisecond
   evidence row and fails on the 0.9.0 code.
+- fix(memory): a save-point push reaches the owner's git remote (#514) — the
+  composed sandbox policy carried only the harness's egress binaries, while a
+  `git push https://…` connects as git's separate HTTPS helper
+  (`/usr/libexec/git-core/git-remote-http`, verified live in the supervisor's
+  OCSF log). One rule is now composed for the remote's own host/port with the
+  push executables (source `memory-remote`), at create/recreate and live on
+  `PUT /memory-remote` so a running agent needs no recreate. Admission is
+  still the administrator's ceiling (a blocked host composes no rule and the
+  report says `blockedByAdmin`); nothing outside the named host/port widens.
 - fix(offerings): a same-key retry never reports ready without its `hosts`
   entry or starts past an unresolved host/attach failure, and a lost attempt
   holder is never recorded as a `start_failed`/`hosts` failure on the
