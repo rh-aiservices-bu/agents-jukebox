@@ -212,6 +212,7 @@ export function createClusterRevocation(inner: TermRevocation, notify: Notifier)
     register: (agentId, principal, ws, surface) => inner.register(agentId, principal, ws, surface),
     registerStream: (agentId, principal, connection) =>
       inner.registerStream(agentId, principal, connection),
+    attached: () => inner.attached(),
     async redecide(agentId) {
       const closed = await inner.redecide(agentId);
       notify.notify(NOTIFY_CHANNELS.access, encodeAccessNotice(agentId));

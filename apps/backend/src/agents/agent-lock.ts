@@ -112,6 +112,56 @@ export function configureAgentLockPool(pool: Pick<Pool, 'connect'> | undefined):
 }
 
 const ADVISORY_POLL_MS = 40;
+// At most four lock acquisitions hold a pool connection on this pod; the
+// fifth waits in-process for a slot (still bounded by waitMs). Without this
+// a burst of lock-taking requests could pin every pool connection and starve
+// the pod's other queries (the in-process chain had no such cost).
+const ADVISORY_WAITERS_MAX = 4;
+let advisoryWaiters = 0;
+const advisoryQueue: Array<() => void> = [];
+
+/** A slot guards one pool connection while the advisory lock is acquired.
+ *  The caller's waitMs bounds the slot wait too; a caller that gives up is
+ *  removed from the queue, never run later. */
+function acquireAdvisorySlot(waitMs: number): Promise<() => void> {
+  const release = (): void => {
+    const next = advisoryQueue.shift();
+    if (next === undefined) {
+      advisoryWaiters -= 1;
+    } else {
+      next();
+    }
+  };
+  if (advisoryWaiters < ADVISORY_WAITERS_MAX) {
+    advisoryWaiters += 1;
+    return Promise.resolve(release);
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const at = advisoryQueue.indexOf(grant);
+      if (at >= 0) advisoryQueue.splice(at, 1);
+      reject(new AgentLockWaitTimeoutError(waitMs));
+    }, waitMs);
+    timer.unref();
+    const grant = (): void => {
+      if (settled) {
+        // The slot was granted after the caller gave up: hand it on.
+        const next = advisoryQueue.shift();
+        if (next === undefined) advisoryWaiters -= 1;
+        else next();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      advisoryWaiters += 1;
+      resolve(release);
+    };
+    advisoryQueue.push(grant);
+  });
+}
 
 /** The cross-replica path: a session advisory lock on a checked-out
  *  connection, acquired by polling until `waitMs` expires. The lock is
@@ -123,32 +173,38 @@ async function withAdvisoryLock<T>(
   waitMs: number,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const client = await pool.connect();
-  let destroy = false;
+  const startedAt = Date.now();
+  const releaseSlot = await acquireAdvisorySlot(waitMs);
+  const deadline = startedAt + waitMs;
   try {
-    const deadline = Date.now() + waitMs;
-    for (;;) {
-      const result = await client.query<{ ok: boolean }>(
-        'SELECT pg_try_advisory_lock(hashtext($1)::bigint) AS ok',
-        [key],
-      );
-      if (result.rows[0]?.ok === true) break;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new AgentLockWaitTimeoutError(waitMs);
-      await new Promise((resolve) => setTimeout(resolve, Math.min(ADVISORY_POLL_MS, remaining)));
-    }
+    const client = await pool.connect();
+    let destroy = false;
     try {
-      return await fn();
-    } finally {
-      try {
-        await client.query('SELECT pg_advisory_unlock(hashtext($1)::bigint)', [key]);
-      } catch {
-        // A broken connection ends the session and the lock with it.
-        destroy = true;
+      for (;;) {
+        const result = await client.query<{ ok: boolean }>(
+          'SELECT pg_try_advisory_lock(hashtext($1)::bigint) AS ok',
+          [key],
+        );
+        if (result.rows[0]?.ok === true) break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new AgentLockWaitTimeoutError(waitMs);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(ADVISORY_POLL_MS, remaining)));
       }
+      try {
+        return await fn();
+      } finally {
+        try {
+          await client.query('SELECT pg_advisory_unlock(hashtext($1)::bigint)', [key]);
+        } catch {
+          // A broken connection ends the session and the lock with it.
+          destroy = true;
+        }
+      }
+    } finally {
+      client.release(destroy);
     }
   } finally {
-    client.release(destroy);
+    releaseSlot();
   }
 }
 

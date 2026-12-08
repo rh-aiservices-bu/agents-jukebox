@@ -201,10 +201,10 @@ async function run(): Promise<void> {
   // decision route, the sweeper and the channel all read: the in-process
   // event bus and the live-channel registry (built once, not per surface).
   const sessionPermissions = bindSessionPermissionStore(db);
-  // #271 — `sessionBus` stays the single-pod fallback; when `crossPod` is
-  // wired, app.ts replaces it with the Postgres bus and the cluster
-  // registry and reports both through this object (read after createApp).
-  const sessionBus = createSessionBus();
+  // #271 — app.ts builds the Postgres bus and the cluster registry from
+  // `crossPod` (it owns their LISTEN connections' lifetime) and reports
+  // both through this object; the locals below are only the fallback for a
+  // test app without the seam.
   const channelRegistry = createChannelRegistry();
   const crossPodWire: CrossPodWire = {};
   // #374 — the one in-process terminal-attachment registry: the term routes'
@@ -538,7 +538,6 @@ async function run(): Promise<void> {
     sessions: {
       ...sessionStores,
       api: sessionApiStores,
-      bus: sessionBus,
       // #271 — the app builds the cross-pod bus, the cluster registry and
       // the LISTEN connections over this pool, and hands them back through
       // `wire` for the reconciler and the sweeper below.
@@ -656,7 +655,7 @@ async function run(): Promise<void> {
   // line with option `expired` per expiry (the documented non-route emitter).
   const permissionSweeper = createPermissionSweeper({
     stores: sessionPermissions,
-    bus: crossPodWire.bus ?? sessionBus,
+    bus: crossPodWire.bus ?? createSessionBus(),
     channels: crossPodWire.registry ?? channelRegistry,
     timeoutS: config.sessionPermissionTimeoutS ?? SESSION_PERMISSION_TIMEOUT_S_DEFAULT,
     log: app.log,

@@ -62,6 +62,12 @@ export interface TermRevocation {
    *  and closes (4403) the ones that no longer pass. Resolves with the
    *  number closed; never throws (fail-open, one warn record). */
   redecide(agentId: string): Promise<number>;
+  /** #271 — the agents with at least one connection registered ON THIS POD.
+   *  The multi-replica safety net re-decides them periodically, so a lost
+   *  `access:<agentId>` notice still closes a revoked socket within the
+   *  poll bound (a single replica needs no timer: the two checkpoints see
+   *  every access-relevant event). Empty in a DB-free app. */
+  attached(): string[];
 }
 
 interface WatchedEntry {
@@ -169,6 +175,9 @@ export function createTermRevocation(deps: {
       addEntry(agentId, principal, 'stream', connection);
     },
 
+    attached() {
+      return [...sockets.keys()];
+    },
     async redecide(agentId) {
       const set = sockets.get(agentId);
       if (set === undefined || set.size === 0) return 0;

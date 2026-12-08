@@ -722,7 +722,21 @@ export async function registerRoutes(
     }
     crossPodListeners = createPgListeners({ pool: crossPod.pool, handlers, log: app.log });
     crossPodRelay.start();
+    // #271 — the revocation safety net: a lost `access:<agentId>` notice (a
+    // listener reconnect, a failed notify) must not leave a revoked socket
+    // open on this pod. Re-deciding only locally attached agents is a small
+    // read per agent per interval.
+    const revocationPoll =
+      revocationInner === undefined
+        ? undefined
+        : setInterval(() => {
+            for (const agentId of revocationInner.attached()) {
+              void revocationInner.redecide(agentId);
+            }
+          }, 30_000);
+    revocationPoll?.unref();
     app.addHook('onClose', async () => {
+      if (revocationPoll !== undefined) clearInterval(revocationPoll);
       crossPodRelay?.stop();
       await crossPodListeners?.close();
     });
