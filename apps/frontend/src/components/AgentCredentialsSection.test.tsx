@@ -133,6 +133,18 @@ describe('AgentCredentialsSection', () => {
     expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
   });
 
+  it('a linked credential shows its connection id, and an unlinked one does not (#455)', async () => {
+    stubApi({
+      [`GET /api/agents/${AGENT_ID}/credentials`]: {
+        status: 200,
+        body: [{ ...CRED, connectionId: 'github' }],
+      },
+    });
+    renderSection();
+    const link = await screen.findByText('github');
+    expect(link.closest('.pf-v6-c-label')).not.toBeNull();
+  });
+
   it('hosts render as compact Labels', async () => {
     stubApi({ [`GET /api/agents/${AGENT_ID}/credentials`]: { status: 200, body: [CRED] } });
     renderSection();

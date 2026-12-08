@@ -241,6 +241,8 @@ export function makeSharedProvider(over: Partial<SharedProvider> = {}): SharedPr
     createdBy: 'admin-1',
     createdAt: '2026-11-06T00:00:00.000Z',
     ...over,
+    // #454 — after the spread so the optional override cannot widen the type.
+    bindingRefs: over.bindingRefs ?? [],
   };
 }
 

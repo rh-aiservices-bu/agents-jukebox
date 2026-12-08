@@ -638,8 +638,14 @@ export async function registerRoutes(
                 if (registry === undefined) {
                   return undefined;
                 }
+                // #454 — logical binding name first, then the provider-name
+                // fallback only for a registration with no explicit bindings.
+                const bound = await registry.getSharedProvidersByBindingRefs([bindingRef]);
+                if (bound[0] !== undefined) {
+                  return bound[0].providerName;
+                }
                 const rows = await registry.getSharedProvidersByNames([bindingRef]);
-                return rows[0]?.providerName;
+                return rows.find((row) => row.bindingRefs.length === 0)?.providerName;
               },
               attachedProviderNames: async (agentId) => {
                 const registry = agentsBlock.sharedRegistry;
@@ -649,13 +655,15 @@ export async function registerRoutes(
                       (row) => row.providerName,
                     );
               },
-              credentialNames: async (agentId) => {
+              credentials: async (agentId) => {
                 const credentialStore = agentsBlock.credentials?.store;
-                return credentialStore === undefined
-                  ? []
-                  : (await deriveCredentialEnvVars(credentialStore)(agentId)).map(
-                      (row) => row.name,
-                    );
+                if (credentialStore === undefined) {
+                  return [];
+                }
+                return (await credentialStore.list(agentId)).map((row) => ({
+                  name: row.name,
+                  ...(row.connectionId !== undefined ? { connectionId: row.connectionId } : {}),
+                }));
               },
               ...(agentsBlock.skillInstalls === undefined
                 ? {}
@@ -1041,8 +1049,16 @@ export async function registerRoutes(
                 if (sharedRegistryStore === undefined) {
                   return undefined;
                 }
+                // #454 — logical binding name first, then the provider-name
+                // fallback only for a registration with no explicit bindings.
+                const bound = await sharedRegistryStore.getSharedProvidersByBindingRefs([
+                  bindingRef,
+                ]);
+                if (bound[0] !== undefined) {
+                  return bound[0].providerName;
+                }
                 const providers = await sharedRegistryStore.getSharedProvidersByNames([bindingRef]);
-                return providers[0]?.providerName;
+                return providers.find((row) => row.bindingRefs.length === 0)?.providerName;
               },
               attachedProviderNames:
                 sharedRegistryStore === undefined
@@ -1050,7 +1066,10 @@ export async function registerRoutes(
                   : (await sharedRegistryStore.listAttachedSharedProviders(agentId)).map(
                       (provider) => provider.providerName,
                     ),
-              credentialNames: (await credentials.store.list(agentId)).map((entry) => entry.name),
+              credentials: (await credentials.store.list(agentId)).map((entry) => ({
+                name: entry.name,
+                ...(entry.connectionId !== undefined ? { connectionId: entry.connectionId } : {}),
+              })),
             });
             if (!setup.ready) {
               return;

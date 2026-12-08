@@ -139,6 +139,11 @@ const CREDENTIAL_NAME_TAKEN: AgentErrorBody = agentError(
   'credential_name_taken',
   'an agent credential with this name already exists',
 );
+// #455 — one credential per connection (the partial unique index).
+const CREDENTIAL_CONNECTION_TAKEN: AgentErrorBody = agentError(
+  'credential_connection_taken',
+  'another credential is already linked to this connection; delete or unlink it first',
+);
 const CREDENTIAL_NOT_FOUND: AgentErrorBody = agentError(
   'credential_not_found',
   'agent credential not found',
@@ -317,7 +322,7 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
       const connections = lookup.agent.offering?.connections;
       const parsed = parseCreateCredentialBody(
         req.body,
-        connections === undefined ? undefined : { connectionIds: connections.map((c) => c.id) },
+        connections === undefined ? undefined : { connections },
       );
       if (!parsed.ok) {
         return reply.code(400).send(parsed.body);
@@ -474,6 +479,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
                       providerName,
                       hosts: fields.hosts,
                       envVar: fields.envVar,
+                      ...(fields.connectionId !== undefined
+                        ? { connectionId: fields.connectionId }
+                        : {}),
                     })
                   : await store.insertWithinLimit(
                       {
@@ -483,6 +491,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
                         providerName,
                         hosts: fields.hosts,
                         envVar: fields.envVar,
+                        ...(fields.connectionId !== undefined
+                          ? { connectionId: fields.connectionId }
+                          : {}),
                       },
                       credentialMaxPerAgent,
                     );
@@ -492,6 +503,9 @@ export function registerCredentialRoutes(app: FastifyInstance, deps: CredentialR
               }
               if (err instanceof Error && err.name === 'AgentCredentialLimitError') {
                 return reply.code(409).send(CREDENTIAL_LIMIT_REACHED);
+              }
+              if (err instanceof Error && err.name === 'AgentCredentialConnectionTakenError') {
+                return reply.code(409).send(CREDENTIAL_CONNECTION_TAKEN);
               }
               throw err;
             }

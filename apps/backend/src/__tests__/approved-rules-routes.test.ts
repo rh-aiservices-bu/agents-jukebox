@@ -431,6 +431,7 @@ describe('DELETE /api/agents/:id/approved-rules/:host/:port', () => {
         hosts: ['*.bad'],
         envVar: 'BAD_TOKEN',
         platformEnvConflicts: [],
+        bindingRefs: [],
       },
     ];
     const { store, app, agentA } = await setup({ sharedRegistry: registry });
@@ -545,6 +546,7 @@ describe('DELETE /api/agents/:id/approved-rules/:host/:port', () => {
           hosts: ['*.bad'],
           envVar: 'BAD_TOKEN',
           platformEnvConflicts: [],
+          bindingRefs: [],
         },
       ];
       const { store, app, agentA } = await setup({ sharedRegistry: registry, logStream: stream });

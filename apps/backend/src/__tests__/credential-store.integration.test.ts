@@ -6,6 +6,8 @@
 // "no column named value" (invariant 3: never at rest). Skips without
 // TEST_DATABASE_URL; CI's postgres job is the evidence.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { Pool } from 'pg';
 import { expect, it } from 'vitest';
@@ -15,10 +17,12 @@ import type { SessionClaims } from '../auth/session.js';
 import { bindCredentialStore } from '../credentials/index.js';
 import type { AgentCredentialRowInput } from '../db/index.js';
 import {
+  AgentCredentialConnectionTakenError,
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
   insertAgentCredential,
   insertAgentCredentialWithinLimit,
+  listAgentCredentials,
   listAgentCredentialsWithHarness,
   listAllAgentCredentialProviderNames,
   upsertUser,
@@ -96,6 +100,49 @@ describeWithDatabase('agent credential store (integration)', () => {
       });
       // No value column exists at all: the wire type has five keys.
       expect(Object.keys(row).sort()).toEqual(['createdAt', 'envVar', 'hosts', 'id', 'name']);
+    });
+  });
+
+  it('stores the #455 connection link; one credential per connection; NULL links stay unlimited', async () => {
+    await withCredentialsDb(async (pool) => {
+      const agentId = randomUUID();
+      await pool.query(
+        `INSERT INTO agents (id, name, description, owner_sub, harness, storage_mode, volume_name)
+         VALUES ($1, 'link-agent', '', 'owner-sub', 'ccbox', 'private', $2)`,
+        [agentId, `agent-${agentId}`],
+      );
+      const linked = await insertAgentCredential(
+        pool,
+        newCredentialInput({ agentId, name: 'github-link', connectionId: 'github' }),
+      );
+      expect(linked.connectionId).toBe('github');
+      await expect(
+        insertAgentCredential(
+          pool,
+          newCredentialInput({ agentId, name: 'github-second', connectionId: 'github' }),
+        ),
+      ).rejects.toBeInstanceOf(AgentCredentialConnectionTakenError);
+      // Pre-040 rows carry NULL: the partial index leaves them unlimited.
+      const unlinkedA = await insertAgentCredential(
+        pool,
+        newCredentialInput({ agentId, name: 'unlinked-a' }),
+      );
+      const unlinkedB = await insertAgentCredential(
+        pool,
+        newCredentialInput({ agentId, name: 'unlinked-b' }),
+      );
+      expect(unlinkedA.connectionId).toBeUndefined();
+      expect(unlinkedB.connectionId).toBeUndefined();
+      const rows = await listAgentCredentials(pool, agentId);
+      expect(rows.find((row) => row.name === 'github-link')?.connectionId).toBe('github');
+      expect(rows.find((row) => row.name === 'unlinked-a')?.connectionId).toBeUndefined();
+      expect(rows.find((row) => row.name === 'unlinked-b')?.connectionId).toBeUndefined();
+      // Migration 040 is re-runnable: the runner records versions and skips
+      // them, so submit the raw SQL a second time on the migrated schema.
+      const noop = await runMigrations(pool, { dir: MIGRATIONS_DIR, log: () => {} });
+      expect(noop.applied).toEqual([]);
+      const sql = readFileSync(join(MIGRATIONS_DIR, '040-agent-credential-connection.sql'), 'utf8');
+      await expect(pool.query(sql)).resolves.toBeDefined();
     });
   });
 

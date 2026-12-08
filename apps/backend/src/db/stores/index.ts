@@ -6,6 +6,7 @@ export {
   replaceAgentConfig,
 } from './agent-config-store.js';
 export {
+  AgentCredentialConnectionTakenError,
   AgentCredentialLimitError,
   AgentCredentialNameTakenError,
   type AgentCredentialRefreshRow,
@@ -232,6 +233,7 @@ export {
   type CreateSharedVolumeRowInput,
   deleteSharedProviderGuarded,
   deleteSharedVolumeGuarded,
+  getSharedProvidersByBindingRefs,
   getSharedProvidersByNames,
   getSharedVolume,
   insertSharedProvider,
@@ -243,6 +245,7 @@ export {
   listSharedVolumesForUser,
   listSharedVolumesWithUsage,
   replaceAgentSharedProviders,
+  SharedBindingTakenError,
   SharedProviderMissingError,
   SharedRegistryConflictError,
 } from './shared-registry-store.js';

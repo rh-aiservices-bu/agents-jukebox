@@ -60,6 +60,10 @@ export interface SharedProviderSummary {
   // `shared_provider_env_var_conflict`), because its platform provider
   // already supplies the name.
   platformEnvConflicts: Harness[];
+  /** #454 — the offering logical binding names this registration answers
+   *  (`bindingRef` resolution tries them before `providerName`). Empty for a
+   *  row registered before migration 041. */
+  bindingRefs: string[];
 }
 
 export interface SharedProvider extends SharedProviderSummary {
@@ -113,6 +117,9 @@ export interface CreateSharedProviderRequest {
   harness?: Harness | null; // absent/null = any harness
   hosts: string[];
   envVar: string;
+  /** #454 — optional logical binding names this registration answers (1–8,
+   *  unique across the registry). */
+  bindingRefs?: string[];
 }
 
 export interface CreateSharedVolumeRequest {

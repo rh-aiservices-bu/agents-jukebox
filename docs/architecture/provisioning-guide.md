@@ -211,9 +211,12 @@ The POST response carries the agent and `setup: { ready, missing }`
 ```
 
 - `connection` — a required connection the user must satisfy by providing a
-  credential under the connection's id (the setup page pre-fills that name,
-  the documented convention). `shared-provider` and `binding` name an
-  organization binding with no registered provider.
+  credential. The setup page pre-fills the connection's id as the name and
+  sends it as `connectionId` (#455, migration 040); a credential whose
+  `connectionId` equals the connection id satisfies it. A pre-040 credential
+  with no link still satisfies it when its name equals the connection id —
+  the M25 convention the reference client keeps. `shared-provider` and
+  `binding` name an organization binding with no registered provider.
 - `network-opening` — a host the admin ceiling refused. It does **not** keep
   `ready` false: the agent starts and the gateway's denial/advisor flow turns
   the need into a network request. The console never grants a refused host

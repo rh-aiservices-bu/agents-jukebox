@@ -8,19 +8,25 @@ import type {
   OfferingConnection,
 } from '@agents-jukebox/shared';
 
+/** One relayed credential as the setup computation needs it: its label and,
+ *  when linked (#455), the offering connection it satisfies. */
+export interface CredentialLink {
+  name: string;
+  connectionId?: string;
+}
+
 export interface OfferingSetupInput {
   connections: readonly OfferingConnection[];
   /** Logical bindingRef -> registered provider name, or undefined. */
   resolveBinding(bindingRef: string): Promise<string | undefined>;
   attachedProviderNames: readonly string[];
-  credentialNames: readonly string[];
+  credentials: readonly CredentialLink[];
 }
 
 /** `ready` is true when no required connection is missing; declaring the
  *  offering's connections is the caller's job (the agent row records them). */
 export async function computeOfferingSetup(input: OfferingSetupInput): Promise<AgentSetupResponse> {
   const attached = new Set(input.attachedProviderNames);
-  const credentials = new Set(input.credentialNames);
   const missing: AgentSetupMissingItem[] = [];
   for (const connection of input.connections) {
     if (!connection.required) {
@@ -47,9 +53,14 @@ export async function computeOfferingSetup(input: OfferingSetupInput): Promise<A
           sharedProvider: provider,
         });
       }
-    } else if (!credentials.has(connection.id)) {
-      // `agent_credentials` has no connectionId column; the documented
-      // convention is a credential whose name is the connection id.
+    } else if (
+      !input.credentials.some(
+        (credential) =>
+          credential.connectionId === connection.id ||
+          // The pre-040 convention: a credential named after the connection.
+          (credential.connectionId === undefined && credential.name === connection.id),
+      )
+    ) {
       missing.push({ kind: 'connection', name: connection.id });
     }
   }
