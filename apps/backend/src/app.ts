@@ -126,6 +126,7 @@ import { createTermAttachments, type TermAttachments } from './term/attachments.
 import { createTermRevocation } from './term/revocation.js';
 import { registerTermRoutes } from './term/term.js';
 import { installUpgradeDispatcher, type UpgradeRoute } from './upgrade.js';
+import { registerUsageRoutes, type UsageRouteDeps } from './usage/index.js';
 
 export interface CreateAppOptions {
   term?: { gateway: GatewayClient; config: BackendConfig; attachments?: TermAttachments };
@@ -384,6 +385,10 @@ export interface CreateAppOptions {
     };
   };
   auth?: AuthDeps; // #74 — Keycloak OIDC login; absent = every non-public /api/* route 401s (fail-closed)
+  /** #388 — usage metering: present = GET /api/usage, GET /api/admin/usage and
+   *  the internal POST /internal/usage/maas register. `ingestSecret` absent =
+   *  the ingest route answers 404 (D2). Production always wires it (index.ts). */
+  usage?: UsageRouteDeps;
   logger?: FastifyServerOptions['logger']; // default false, preserving test silence
 }
 
@@ -1172,6 +1177,13 @@ export async function registerRoutes(
         },
       });
     }
+  }
+
+  // #388 — usage metering: the two read routes and the internal MaaS-proxy
+  // ingest. Independent of the agents block (the ingest must register on a
+  // console that serves no agent routes too); `usage` absent = no routes.
+  if (options?.usage !== undefined) {
+    registerUsageRoutes(app, options.usage);
   }
 
   // #87 — one `loadAgentForUser` instance, not a second (ADR-012 § Design 9):
