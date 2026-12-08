@@ -10,6 +10,14 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(offerings): a ceiling-refused network opening is actionable on the
+  setup page (#456) — the `network-opening` entry names the host, explains
+  that the gateway turns the agent's first attempt into a network request,
+  and offers *Open network requests* to the agent's Configuration tab. The
+  console still cannot create a gateway draft chunk (the SDK has no create
+  RPC; `ApproveDraftChunkRequest` carries no rule payload), and a host the
+  administrator's policy blocks needs an administrator — approval never
+  overrides the ceiling.
 - docs(spike): S23 cold-start latency measured on `aj-dev` (#496, M35) —
   warm/wake timelines for ocbox and hmbox (start → running 7.1–13.9 s, the
   reconciler's 20 s channel grace 61–75 % of running → channel, host boot
