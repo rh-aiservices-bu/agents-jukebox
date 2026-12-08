@@ -182,6 +182,11 @@ async function createStreamFixture(opts?: {
       registry: fake.registry,
       streamLimits: opts?.streamLimits ?? { maxPerAgent: 3, maxPerUser: 8 },
       streamHeartbeatMs: opts?.heartbeatMs,
+      streamMaxSeq: async (sessionId) =>
+        (memory.eventsBySession.get(sessionId) ?? []).reduce(
+          (max, event) => Math.max(max, event.seq),
+          0,
+        ) || undefined,
     },
     logger: buildLoggerOptions('info', logs.stream),
   });
@@ -441,6 +446,23 @@ describe('#355 session stream', () => {
       f.bus.publish(session.id, liveEvent(session.id, 6, 'six'));
       await conn.waitFor((frames) => frameIds(frames).includes(6));
       expect(frameIds(conn.frames)).toEqual([1, 2, 3, 4, 5, 6]);
+      conn.close();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('repairs a missing LAST notice on the heartbeat (#271)', async () => {
+    const f = await createStreamFixture({ heartbeatMs: 20 });
+    try {
+      const session = await createSession(f.memory, f.agentA.id);
+      const conn = await openSse(streamUrl(f.base, f.agentA.id, session.id), f.cookieFor(OWNER));
+      await conn.waitFor((frames) => frames.some((frame) => frame.includes('keep-alive')));
+      // Event 1 is stored but its notice never arrives; the heartbeat's
+      // max-seq check must fill it without a later event.
+      await seedEvents(f.memory, f.agentA.id, session.id, ['one']);
+      await conn.waitFor((frames) => frameIds(frames).includes(1));
+      expect(frameIds(conn.frames)).toEqual([1]);
       conn.close();
     } finally {
       await f.close();

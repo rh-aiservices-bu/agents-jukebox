@@ -110,6 +110,16 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       return;
     }
     client = next;
+    let released = false;
+    const destroy = (): void => {
+      if (released) return;
+      released = true;
+      try {
+        next.release(true);
+      } catch {
+        // Already destroyed.
+      }
+    };
     next.on('notification', (message) => {
       const handler = deps.handlers[message.channel as NotifyChannel];
       if (handler === undefined || message.payload === undefined) return;
@@ -128,11 +138,7 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       if (client === next) client = undefined;
       // A server-closed connection is dead: destroy its pool slot so the
       // pool does not keep counting a client it will never hand out.
-      try {
-        next.release(true);
-      } catch {
-        // Already released/destroyed; nothing to do.
-      }
+      destroy();
       if (closed) return;
       deps.log.warn('cross-pod listener connection ended; reconnecting');
       scheduleReconnect();
@@ -146,7 +152,7 @@ export function createPgListeners(deps: PgListenersDeps): PgListeners {
       markReady();
     } catch {
       deps.log.warn('cross-pod listener could not subscribe; retrying');
-      next.release(true);
+      destroy();
       if (client === next) client = undefined;
       scheduleReconnect();
     }

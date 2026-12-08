@@ -47,6 +47,9 @@ export interface SessionStreamLimits {
 
 export interface SessionStreamDeps {
   listEvents(sessionId: string, afterSeq?: number, limit?: number): Promise<SessionEvent[]>;
+  /** #271 — the highest stored seq (the heartbeat's repair check); absent in
+   *  fixtures that do not exercise the cross-pod repair. */
+  maxSeq?: (sessionId: string) => Promise<number | undefined>;
   bus: Pick<SessionBus, 'subscribe'>;
   revocation?: Pick<TermRevocation, 'registerStream'>;
   /** #362 — the post-registration existence re-check. A delete can commit
@@ -286,14 +289,17 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
     } finally {
       entry.fillingGap = false;
       entry.backlogDone = true;
-      entry.buffered.sort((a, b) => a.seq - b.seq);
-      const buffered = entry.buffered.splice(0);
-      entry.bufferedBytes = 0;
-      for (const event of buffered) emit(entry, event);
+      if (failed) {
+        // Never send a newer event past a gap: end the stream and let the
+        // client resume from its Last-Event-ID (the documented contract).
+        destroy(entry);
+      } else {
+        entry.buffered.sort((a, b) => a.seq - b.seq);
+        const buffered = entry.buffered.splice(0);
+        entry.bufferedBytes = 0;
+        for (const event of buffered) emit(entry, event);
+      }
     }
-    // A failed fill leaves the gap; the next live event retries it (the
-    // client's Last-Event-ID resume is the backstop if the stream ends).
-    void failed;
   }
 
   function resetHeartbeat(entry: StreamEntry): void {
@@ -301,6 +307,21 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
     const timer = setTimeout(() => {
       entry.timer = undefined;
       if (entry.closed) return;
+      // #271 — the last event's notice can be the one lost: compare the
+      // store's highest seq with the cursor on every heartbeat and repair.
+      if (deps.maxSeq !== undefined && !entry.fillingGap) {
+        const sessionId = entry.sessionId;
+        void deps
+          .maxSeq(sessionId)
+          .then((max) => {
+            if (!entry.closed && max !== undefined && max > entry.lastSeq) {
+              void fillGap(entry, sessionId);
+            }
+          })
+          .catch(() => {
+            // A read failure: the next heartbeat retries.
+          });
+      }
       enqueue(entry, ': keep-alive\n\n');
       resetHeartbeat(entry);
     }, heartbeatMs);
@@ -444,7 +465,16 @@ export function createSessionStreams(deps: SessionStreamDeps): SessionStreams {
       entry.buffered.sort((a, b) => a.seq - b.seq);
       const buffered = entry.buffered.splice(0);
       entry.bufferedBytes = 0;
-      for (const event of buffered) emit(entry, event);
+      for (const event of buffered) {
+        // #271 — a buffered event that skips a seq means the notice for the
+        // one before it was lost during the backlog window. End the stream
+        // (the client resumes from Last-Event-ID) rather than skip an event.
+        if (event.seq > entry.lastSeq + 1) {
+          destroy(entry);
+          return { ok: true };
+        }
+        emit(entry, event);
+      }
       return { ok: true };
     },
 

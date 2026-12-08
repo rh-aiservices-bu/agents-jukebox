@@ -378,6 +378,21 @@ export async function getSessionEvent(
   return row === undefined ? undefined : toEvent(row);
 }
 
+/** #271 — the stream heartbeat's repair check: the highest stored seq for a
+ *  session (undefined when it has none). A stream whose cursor is behind it
+ *  missed a notice and fills the gap. */
+export async function maxSessionEventSeq(
+  db: Queryable,
+  sessionId: string,
+): Promise<number | undefined> {
+  const result = await db.query<{ max: string | null }>(
+    'SELECT max(seq)::text AS max FROM session_events WHERE session_id = $1',
+    [sessionId],
+  );
+  const value = result.rows[0]?.max;
+  return value === null || value === undefined ? undefined : Number(value);
+}
+
 export async function countSessionEvents(db: Queryable, sessionId: string): Promise<number> {
   const result = await db.query<{ n: number }>(
     'SELECT count(*)::int AS n FROM session_events WHERE session_id = $1',
