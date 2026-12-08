@@ -10,6 +10,17 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
 
 ### Added
 
+- feat(chart): an opt-in pre-pull of the harness catalog pins (#509, M37) —
+  `prepull.enabled=true` with `prepull.images` renders one DaemonSet
+  `<release>-prepull` that caches every listed digest-pinned ref on every node
+  (`imagePullPolicy: IfNotPresent`, one no-op initContainer per pin, and a
+  hold container on the first pin; no volumes, no host namespaces, no
+  privileges, no ServiceAccount token, all taints tolerated), so a pin change
+  or a fresh node no longer pays the pull inside a user's start. Off by
+  default, so the default render is unchanged; the six shipped pins and the
+  owner-run steps are in `docs/architecture/deployment.md` § Pre-pulling the
+  catalog pins, and the render fails on an empty list or an unpinned ref.
+
 - feat(console): a connecting chat state between `running` and channel-ready
   (#508, M37) — the agent reads now carry the reconciler's resettable
   `channelState` (the five-word allow-list, `null` = an absence just began,
@@ -101,7 +112,6 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `next_attempt_at` and the wake signal still coalesces, so the shorter
   cadence adds claim queries only; each due row is observed once, leases stay
   per agent, and no gateway watch is added (SDK 0.1.11 has none).
-
 
 ### Fixed
 

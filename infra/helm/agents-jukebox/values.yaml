@@ -212,6 +212,28 @@ maasProxy:
   requestTimeoutMs: 120000
   maxInflight: 32
   resources: {}
+# #509 — OPT-IN pre-pull of the harness catalog pins on EVERY sandbox node.
+# A new pin, or a fresh node, otherwise pays the image pull inside the user's
+# start; the warm path never touches it (spike S23). When enabled, one
+# DaemonSet `<release>-prepull` renders: each listed pin is an initContainer
+# with `imagePullPolicy: IfNotPresent` and a no-op command (the kubelet pulls
+# it before running it), and one hold container keeps the pod Running on the
+# first pin, so no image other than the pins is introduced. The pod carries no
+# host mounts, no host namespaces, no privileges and no ServiceAccount token,
+# and tolerates every node taint — a single-node cluster whose only node is the
+# control plane is covered too. A changed pin rolls the pods (RollingUpdate);
+# kubelet then pulls the new pin on every node again.
+# Node disk budget: the six shipped pins are 321-471 MiB compressed each
+# (~2.5 GiB resident on every node) and are never removed by this chart.
+# `images` is the operator's list of FULL digest-pinned refs (invariant 5).
+# The shipped catalog defaults live in apps/backend/src/config.ts
+# (DEFAULT_HARNESS_CATALOG) and docs/architecture/deployment.md
+# § Pre-pulling the catalog pins names the current six and the re-read
+# command; the chart never guesses them, so a catalog change means rendering
+# with the new pins. Empty while `enabled=true` fails the render.
+prepull:
+  enabled: false
+  images: []
 # Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
 # per agent, created by the backend. `accessMode` is the claim's access
 # mode — ReadWriteOnce, the single-attach default, because an agent's home
