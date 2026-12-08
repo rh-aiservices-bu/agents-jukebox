@@ -465,7 +465,9 @@ matters for anything that *does* have Unix write permission under it
 | `db/` | `pg` pool + env loader (`connection.ts`), advisory-locked runner (`migrate.ts`) applying `migrations/NNN-name.sql` at startup, one store module per aggregate under `stores/` (agents, shares, config, credentials refs, users, catalog, kept volumes — `kept-volume-store.ts` over `agent_kept_volumes`, #143; the lifecycle projection and its lease — `agent-runtime-store.ts` over `026-agent-runtime.sql`, with `028-agent-runtime-intent-version.sql` (`chat_composed`, `intent_version`), `029-idle-stop.sql` (`stop_reason`, `idle_stop_at` and the three quota defaults) and `031-idle-baseline.sql` (`running_since`), plus `idle-store.ts`'s candidate/evidence read and deadline write; sessions — `session-store.ts`, `session-event-store.ts` and `session-outbox-store.ts` over `018-sessions.sql`/`019-session-events.sql`/`020-session-outbox.sql`, #351: `appendSessionEvent` bumps `sessions.next_seq` and inserts in one transaction, `seq` is gap-free per session and idempotent on `host_event_id`, and the outbox row is delivered only on `command_ack` and rejoins the replay in per-session acceptance order — `session_outbox.accept_seq` over `030-session-outbox-accept-seq.sql` (#375): the accepting event's `seq`, or the next number of the session's own `outbox_seq` counter for a command without an event, assigned under the session row lock the accepting transaction already holds, so the sequence is the commit order (the `202` follows it), the write adds no second lock, and the transaction-start `created_at` never decides delivery; `deleteSessionContent` (#362) keeps the row and `next_seq` while deleting events, outbox and permission rows and clearing the title, and `deleteSession` is the owner-only agent-scoped row delete (the schema's cascade removes the content); channel keys — `channel-key-store.ts` over `021-agent-channel-keys.sql`, #353: one hash-only row per agent, keyed to the sandbox generation) and M33 — `skill-install-store.ts` over `032-agent-skill-installs.sql` (#368: one confirmation row per agent, generation and skill) and `first-task-store.ts` over `033-first-tasks.sql` (#369: the request's first task written once at provisioning and delivered exactly once from the channel's executable welcome after the skills confirm and the setup is ready — the user message plus `session_new`/`prompt`, dispatched on the live socket, never logged or audited, its text cleared by the originating session's content retention or owner delete under `034-first-tasks-content-deletion.sql`/`035-first-tasks-session.sql`, both taking the session row first) |
 | `kube/` | The single Kubernetes REST seam (#185): `request.ts` on `node:https` (no client library) with a 4 MiB response cap, a 10 s timeout, the pod-lifetime CA cache and a per-request ServiceAccount-token re-read; used by `shared-env.ts` (one ConfigMap GET) and `agents/volumes.ts` (the PVC lifecycle). `db/connection.ts` keeps its own `withResolvers` — the documented DB-boundary exception |
 | `auth/` | OIDC code flow (`oidc.ts`, `routes.ts`), session JWT cookie (`session.ts`), the global gate and `authenticate` / `requireAdmin` (`plugin.ts`), `/term` tickets (`tickets.ts` over the shared `term_tickets` table — `db/stores/term-ticket-store.ts`, migration `016`: only `sha256(ticket)` is stored and single use is one atomic `DELETE … RETURNING`) — a single-variant `kind: 'agent'` binding, minted only at `POST /api/agents/:id/term/ticket` — see § Console authentication |
-| `audit.ts` | The audit seam (#194, ADR-015): the 32-event vocabulary, the reserved-key `auditWrite` emitter and `auditSystem` (#374's request-less system actor, written last as the literal `system`); the request actor is bound by the gate (§ Console authentication). |
+| `channels/telegram/` | #390 (M28 28.5, ADR-019) — the Telegram notifications channel's console side: the five owner-only link routes (mint a one-time code, read state, confirm/deny a pending claim, unlink), the three service routes the bot reaches with `Authorization: Jukebox-Channel`, the hash-only link store and the console env loader. The content-free `channel_notifications` projection is written in the session event's transaction (`sessions/index.ts`); the feed joins the permission row and drops a non-`requested` ask, advancing each link's cursor (at-most-once). |
+| `telegram-bot/` | #390 — the bot's second entrypoint (`node apps/backend/dist/telegram-bot.js`): its own env loader (token files by PATH only), a plain-`fetch` Bot API client, the console service client, the fixed message vocabulary and the two loops (long-poll `getUpdates`, feed sends with one `retry_after` retry). No DB, no gateway, no listener, no ServiceAccount token; the `telegram-bot.ts` entrypoint runs it as one singleton Deployment. |
+| `audit.ts` | The audit seam (#194, ADR-015): the 44-event vocabulary, the reserved-key `auditWrite` emitter and `auditSystem` (#374's request-less system actor, written last as the literal `system`); the request actor is bound by the gate (§ Console authentication). |
 | `apps/` | #113 (10.7) — the proxied-app surface: `prefix.ts` (the `/apps` path vocabulary + the raw target split), `exposure.ts` (the catalog → cached-status → endpoint decision, the per-agent decision cache, and the create/start warm-up adoption), `proxy.ts` (`node:https` + `ws` forwarding: session-cookie filtering, `Set-Cookie` path forcing, bare-hostname SNI/`Host`, Host-authority always `config.gateway`, no redirect following, no body rewriting) and `routes.ts` (the encapsulated `/apps/:agentId/*` plugin: streaming catch-all parser, per-request authorization, the 308 slash redirect, the per-agent in-flight cap and the websocket caps). |
 | `upgrade.ts` | #113 — the ONE raw `'upgrade'` listener (moved out of `term/`): socket error handler, URL parse, decoded pathname, GET-only, table match, destroy for unknown prefixes, then the shared Origin rule; `/term/`, `/apps/` and (since #353) `/agent-channel/` push their entries; installed once by `registerRoutes` after every surface. Also the raw rejection helper (401/403/404/409/500/502/503), `REASON_PHRASES` and the bounded fresh-row lookup. |
 | `security-headers.ts` | The console's security headers (#266): one app-wide `onSend` hook (registered in `createApp` before any route) sets the CSP, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY` on every reply — API, SPA document, `/assets` and the unified 404; the CSP is console-scoped so #113's proxied harness UI can get its own per-path policy; HSTS is the Route's (edge TLS). |
@@ -718,6 +720,16 @@ delegated bearer request adds `via` (the calling client's `azp`, #364) and
 always binds `admin: false`. A refusal
 that committed nothing emits nothing: its answer and its existing warn/error
 lines stand.
+The Telegram channel adds five audited events (#390): `channel.link_code`
+`{agentId}`, `channel.link_claim` `{claimId, agentId, userSub,
+telegramUserId}`, `channel.link_confirm` `{agentId, claimId,
+telegramUserId}`, `channel.link_deny` `{agentId, claimId}` and
+`channel.unlink` `{agentId, linkId}` (only when the DELETE removed a row).
+The service claim's line carries the gate's service actor binding
+(`actor: 'service:telegram-channel'`, `admin: false`, `via:
+'telegram-channel'`). The code, the bot token, the service token, the
+Telegram username and every message never enter a line (invariants 3 and 9).
+
 A **committed** mutation whose live half failed still audits — the durable
 write is the thing being recorded: `network.revoke` (the stored row is
 deleted before the apply, so the revocation is durable even when the sandbox
@@ -873,6 +885,15 @@ amendment; realm setup in
   credential); off-list routes answer 403 `route_not_delegable` and an
   invalid token 401. With the settings unset the header is ignored exactly
   as before (`api.md` § Authentication).
+  A **third principal** exists for the Telegram channel (#390): the bot
+  presents `Authorization: Jukebox-Channel <token>` (≥43 characters from a
+  mounted Secret, `sha256`-compared with `timingSafeEqual`) and may reach
+  only the three `CHANNEL_SERVICE_ROUTES`; its principal is
+  `service:telegram-channel` with `via: 'telegram-channel'`, it is never an
+  administrator, never upserted into `users`, and the backend resolves the
+  acting user from the link row on every request. An off-list route answers
+  403 `route_not_delegable`; a wrong token 401. ADR-019 records the threats
+  and residuals.
 - **Websocket** — a shared, single-use, 30 s ticket store: PostgreSQL
   `term_tickets` (migration `016`, `db/stores/term-ticket-store.ts` behind
   `auth/tickets.ts`), so a mint on any replica is consumed on any other and
@@ -1229,6 +1250,14 @@ session: it lives only in the HttpOnly `aj_session` cookie, sent with
   ConfigMap, RBAC for PVC management, and — with the in-cluster database —
   the default-on `agents-jukebox-postgresql` Ingress NetworkPolicy
   admitting 5432/TCP from the console pod only (#100).
+- With `channels.telegram.enabled`, ONE more dial-out Deployment of the
+  console image runs `apps/backend/dist/telegram-bot.js`: a hard-coded
+  singleton (`replicas: 1`, `strategy: Recreate` — Telegram's `getUpdates`
+  is exclusive) with no Service, no Route, no database, no gateway and no
+  ServiceAccount token. Both channel tokens live in one existing Secret;
+  the console projects ONLY the service key, the bot both. The channel is
+  off by default and the rendered object set is byte-identical then
+  (`deployment.md` § Telegram notifications channel).
 - Per-agent PVCs created by the console with the admission labels
   (`openshell.ai/sandbox-attachable=true` + workspace label), on the
   configured class and access mode (`agentVolumes.storageClass`,

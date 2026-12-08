@@ -57,6 +57,33 @@ unsafe requests. When a request carries both the session cookie and an
 ignored. With the two settings unset the bearer path is off: every
 `Authorization: Bearer` header is ignored, exactly as before.
 
+**Telegram channel service credential (#390).** When the console is
+configured with `TELEGRAM_CHANNEL_SERVICE_TOKEN_PATH` (chart
+`channels.telegram.enabled`), the Telegram bot authenticates with
+`Authorization: Jukebox-Channel <token>` on exactly three reviewed service
+routes (`CHANNEL_SERVICE_ROUTES` in `auth/plugin.ts`):
+
+| Route | What the bot can do |
+|---|---|
+| `POST /api/channels/telegram/service/link-claims` | claim a one-time link code for the sending Telegram account |
+| `GET /api/channels/telegram/service/link-status` | read whether one Telegram account has a link or an unexpired pending claim |
+| `GET /api/channels/telegram/service/feed` | read the content-free notification feed |
+
+The token is at least 43 characters (32 random bytes in base64) from the
+existing Secret `channels.telegram.existingSecret` / `serviceTokenKey`; both
+sides `sha256`-hash it and compare with `timingSafeEqual`, so there is no
+length oracle and no credential value in a chart value, a database row or a
+log line. A wrong or absent token answers 401 `unauthenticated`; a valid
+token on any other route — a 404, an encoded path the router still matches,
+or even the channel's own cookie routes — answers 403 `route_not_delegable`.
+The principal is `service:telegram-channel` with `via: 'telegram-channel'`,
+never an administrator (`isAdmin` answers false for any `via`), never a
+console session and never upserted into `users`; a channel request carries
+no browser Origin, so the Origin rule does not apply. The backend resolves
+the acting user from the link row on every request (ADR-019). With the env
+unset the scheme is not recognized and every request without a cookie
+answers 401.
+
 ## Conventions
 
 Every route below requires the session cookie unless [§ Authentication](#authentication)
@@ -69,7 +96,7 @@ audited unsafe route writes exactly one structured `audit` line after its
 commit — on its success path, or on a committed-then-502 path
 (`network.revoke`; the config PUT's failed live apply; the recreate's failed
 create after the generation bump). A post-commit failure that pre-empts the
-line is a bug (#275), not a sanctioned exception. The vocabulary is 25
+line is a bug (#275), not a sanctioned exception. The vocabulary is 44
 events plus the two documented exemptions (logout, term-ticket mint); a
 refusal that committed nothing emits nothing; see
 [`overview.md`](overview.md#audit-logging).
@@ -129,6 +156,13 @@ anything else, in this order:
 them, whatever groups their token carries — their caller is resolved with
 `admin: false`, so the admin-only `owner` filter and the non-owner-admin
 role are unreachable.
+
+**The Telegram channel routes are owner-gated** through the same table with
+`requireOwner: true`, so an administrator passes exactly as on every other
+agent route while the SPA hides the section from non-owners; the channel's
+service claim re-decides the code's agent owner through the same table with
+`admin: false` and is never an administrator (§
+[Telegram channel](#telegram-channel-390)).
 
 Owner-only routes (`requireOwner: true`): `PATCH /api/agents/:id`,
 `DELETE /api/agents/:id`, `PUT /api/agents/:id/shares`,
@@ -3011,3 +3045,60 @@ the deadline; the guard re-reads the activity stamp, the delivered-prompt
 ack and the attachment registry under the lock, so a warning that is up to
 30 s stale cannot cause a stop during a just-started turn or a just-attached
 terminal.
+
+### Telegram channel (#390)
+
+A per-agent notifications channel (M28 28.5; ADR-019). A link binds
+`(telegram_user_id, user_sub, agent_id)`: one agent may be followed by
+several Telegram accounts and one account may follow several agents of the
+same owner. Every cookie route below resolves the agent first with
+`requireOwner: true` and answers that decision's 404/403 body unchanged.
+
+| Method + path | Success | Errors | Rate |
+|---|---|---|---|
+| `POST /api/agents/:id/channels/telegram/link-codes` | 201 `TelegramLinkCode` `{code, expiresAt, botUsername}` | 403 `agent_owner_required`, 404 `agent_not_found` | 5 / 10 min |
+| `GET /api/agents/:id/channels/telegram` | 200 `TelegramChannelState` | 403 / 404 as above | 30 / min |
+| `POST /api/agents/:id/channels/telegram/claims/:claimId/confirm` | 200 `{link: TelegramChannelLink}` | 404 `claim_not_found`, 409 `telegram_link_exists` | 30 / min |
+| `POST /api/agents/:id/channels/telegram/claims/:claimId/deny` | 204 | 404 `claim_not_found` | 30 / min |
+| `DELETE /api/agents/:id/channels/telegram/links/:linkId` | 204 | 404 `link_not_found` | 30 / min |
+
+The three service routes (the `Jukebox-Channel` credential above):
+
+| Method + path | Body/query | Success | Errors | Rate |
+|---|---|---|---|---|
+| `POST /api/channels/telegram/service/link-claims` | `{telegramUserId, telegramUsername?, code}` | 200 `{claimId}` | 400 `invalid_body` / `invalid_telegram_user`, 404 `link_code_not_found`, 409 `telegram_link_exists` / `telegram_claim_limit` | 10 / min |
+| `GET /api/channels/telegram/service/link-status` | `?telegramUserId=` | 200 `{pending, linked}` | 400 `invalid_telegram_user` | 30 / min |
+| `GET /api/channels/telegram/service/feed` | `?limit=` (1..100, default 20) | 200 `TelegramFeedResponse` | 400 `invalid_limit` | 60 / min |
+
+`TelegramChannelState` is `{mode: 'notifications', botUsername: string |
+null, links: TelegramChannelLink[], pendingClaims: TelegramPendingClaim[]}`
+(links newest first; at most three unexpired pending claims).
+`TelegramChannelLink` is `{id, telegramUserId, telegramUsername,
+createdAt}`; `TelegramPendingClaim` adds `expiresAt`.
+
+**The link state machine.** The owner mints a 10-character Crockford base32
+code (50 bits; `sha256` at rest only) valid 600 s; a second mint replaces it.
+The user sends the code to the bot in a direct message (never a URL); the
+bot claims it with the service credential, which creates a *pending claim*
+(900 s, one per account per agent, at most three per agent) after the
+backend re-decides the code's agent owner with `admin: false`. The console
+shows the exact Telegram account and the owner confirms or denies it — the
+second identity proof and the anti-forwarding control. Confirming inserts
+the link; denying marks the claim `denied`; unlinking is an immediate
+DELETE. The claim answer is one body for unknown/expired/already-consumed
+codes (`link_code_not_found`), never an oracle.
+
+**The feed** is content-free by construction:
+`{chats: [{telegramUserId, cursor, items: [{kind, notificationId,
+agentId, agentName, sessionId, requestId?, consoleUrl}]}]}` where `kind` is
+`permission_requested` or `turn_finished` and `requestId` is present exactly
+for a permission. A permission whose request row is no longer `requested`
+is filtered out; every link's cursor advances past everything the read
+considered, so delivery is at-most-once (the console is the truth — a crash
+after the cursor advance loses one notification, never duplicates it). The
+projection table has no column that could hold message text, thinking, a
+tool name/input/output, a file path, a session title or a permission
+description. `mode: full` (conversation in and out, approvals over
+Telegram) is not implemented; the chart accepts only `notifications` and the
+bot refuses to boot otherwise. The service credential, its threats and its
+residual risks are ADR-019.
