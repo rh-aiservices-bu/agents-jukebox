@@ -6,7 +6,8 @@ History lives in git and `CHANGELOG.md`; durable facts in
 
 Updated: 2026-12-08 (**0.9.0 is released — the stable step: M27 Everyone,
 M29 Coding orchestra, and the #488 session-channel repair with rebuilt
-images**). `main` = `MAIN_SHA` with tag **`v0.9.0`**; `dev` = `DEV_SHA`.
+images**). `main` carries tag **`v0.9.0`** (the release merge of `dev` `3858ff56f`);
+`dev` = `3858ff56f`.
 
 ## 0.9.0 — the stable step
 
