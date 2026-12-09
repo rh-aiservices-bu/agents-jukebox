@@ -852,10 +852,10 @@ check_browser_smoke() {
   return "$rc"
 }
 
-# 15. ocbox, hmbox, cxbox, ccbox and qcbox (#357, #378, #384, #385, #386):
-#     the session host is the SEA copied from the digest-pinned #352 image,
-#     root-owned 0755, and its installed bytes match the published checksum.
-#     The size and hash are the evidence.
+# 15. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#357, #378, #384, #385,
+#     #386, #387): the session host is the SEA copied from the digest-pinned
+#     #352 image, root-owned 0755, and its installed bytes match the
+#     published checksum. The size and hash are the evidence.
 check_session_host() {
   local rc=0 expected actual bytes mode
   if [ ! -x "$SESSION_HOST" ]; then
@@ -899,11 +899,11 @@ check_session_host() {
   return "$rc"
 }
 
-# 16. ocbox, hmbox, cxbox, ccbox and qcbox (#505, #384, #385, #386): the
-#     canonical-main-process wrapper is present at the shared constant's
-#     path, root-owned 0755, a parseable POSIX shell script, and names the
-#     session host it starts. A chat sandbox's create spec runs it in the
-#     image (ADR-016 §7).
+# 16. ocbox, hmbox, cxbox, ccbox, qcbox and ompbox (#505, #384, #385, #386,
+#     #387): the canonical-main-process wrapper is present at the shared
+#     constant's path, root-owned 0755, a parseable POSIX shell script, and
+#     names the session host it starts. A chat sandbox's create spec runs it
+#     in the image (ADR-016 §7).
 check_session_host_main() {
   local rc=0 mode bytes
   if [ ! -x "$SESSION_HOST_MAIN" ]; then
@@ -951,7 +951,7 @@ run_harness_stage() {
     run_check grammars check_grammars
   fi
   if [ "$ROW_CLI" = opencode ] || [ "$ROW_CLI" = hermes ] || [ "$ROW_CLI" = codex ] ||
-    [ "$ROW_CLI" = claude ] || [ "$ROW_CLI" = qwen ]; then
+    [ "$ROW_CLI" = claude ] || [ "$ROW_CLI" = qwen ] || [ "$ROW_CLI" = omp ]; then
     run_check session_host check_session_host
     run_check session_host_main check_session_host_main
   fi
