@@ -378,9 +378,9 @@ export function registerTermRoutes(app: FastifyInstance, deps: TermDeps): void {
         return;
       }
       // #184 — connection caps (raw pre-handshake rejection; the browser
-      // cannot read it and the frontend's reconnect budget applies).
-      // Admin exempt from the per-user bound ONLY (ADR-011, D2); the
-      // per-agent cap applies to admins too.
+      // cannot read it and the frontend's reconnect budget applies). #581
+      // admits no administrator, so both caps apply to every attach; the
+      // per-agent cap is checked first and stays exact.
       const attached = deps.attachments.count(lookup.agent.id);
       if (attached >= config.termMaxSocketsPerAgent) {
         rejectUpgrade(socket, 503, 'terminal_limit_reached');

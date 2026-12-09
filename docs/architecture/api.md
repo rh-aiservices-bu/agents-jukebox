@@ -1220,7 +1220,7 @@ work happens in the session host; the backend only carries frames
 
 | Method and path | Query / body | Access | Success |
 |---|---|---|---|
-| `GET /api/agents/:id/save-points` | — | owner, shared, admin (metadata) | `200 { savePoints: [{ id, time, sessionId, turn, filesChanged, tags }], memory: { ready, lastErrorCode } }` |
+| `GET /api/agents/:id/save-points` | — | owner, shared; non-owner admin `403 admin_metadata_only` (#581: tags and file counts are content) | `200 { savePoints: [{ id, time, sessionId, turn, filesChanged, tags }], memory: { ready, lastErrorCode } }` |
 | `POST /api/agents/:id/save-points/:commit/revert` | — | owner only | `200 { commit, savePoint? }` (the new revert commit) |
 | `POST /api/agents/:id/save-points/:commit/tag` | `{ name }` | owner only | `200 { commit, tag }` |
 | `GET /api/agents/:id/memory-remote` | — | owner, shared | `200 MemoryRemote` |

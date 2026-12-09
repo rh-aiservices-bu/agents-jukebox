@@ -136,19 +136,15 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
     }
   }
 
-  function reserveSocketSlot(agentId: string, sub: string, admin: boolean): () => void {
+  function reserveSocketSlot(agentId: string, sub: string): () => void {
     pendingByAgent.set(agentId, (pendingByAgent.get(agentId) ?? 0) + 1);
-    if (!admin) {
-      pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
-    }
+    pendingBySub.set(sub, (pendingBySub.get(sub) ?? 0) + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       unreserve(pendingByAgent, agentId);
-      if (!admin) {
-        unreserve(pendingBySub, sub);
-      }
+      unreserve(pendingBySub, sub);
     };
   }
 
@@ -375,7 +371,7 @@ export async function appProxyPlugin(scope: FastifyInstance, deps: AppProxyDeps)
           return;
         }
       }
-      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub, principal.admin);
+      releaseSlot = reserveSocketSlot(lookup.agent.id, principal.sub);
       socket.once('close', releaseSlot);
       // 5. The same exposure decision as the HTTP path (raw rejection: a
       // stopped agent reconnecting an open tab sees the console's 409, not

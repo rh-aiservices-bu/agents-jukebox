@@ -421,7 +421,9 @@ reading #355 used. The rule is now one rule:
   policy, network decisions, sharing visibility and session **metadata**
   (the list and each `SessionSummary`). Every content surface refuses them
   with `403 admin_metadata_only`: session events/stream/messages/files/
-  memory/permissions (unchanged), plus `POST /api/agents/:id/term/ticket`,
+  memory/permissions (unchanged), `GET /api/agents/:id/save-points` (its
+  tags and file counts are the owner's own content — the #381
+  metadata ruling is narrowed), plus `POST /api/agents/:id/term/ticket`,
   the `/term/:agentId` upgrade (a raw pre-handshake 403) and
   `/apps/:agentId/*` on both legs (HTTP 403 and a raw upgrade 403).
 - **One predicate.** `contentDeniedFor(role)` in

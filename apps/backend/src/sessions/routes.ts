@@ -51,6 +51,7 @@ import {
   type AgentErrorBody,
   agentError,
   callerFromRequest,
+  contentDeniedFor,
   INVALID_BODY,
   type LoadAgentForUser,
   RATE_LIMIT_BODY,
@@ -636,6 +637,12 @@ export function registerSessionRoutes(
       const lookup = await deps.loadAgentForUser(req, req.params.id, { requireOwner: false });
       if (!lookup.ok) {
         return reply.code(lookup.status).send(lookup.body);
+      }
+      // #581 — a save point carries file counts and the owner's own tags:
+      // content, so the non-owner administrator is refused like every other
+      // content read.
+      if (contentDeniedFor(lookup.role)) {
+        return reply.code(403).send(ADMIN_METADATA_ONLY);
       }
       const agentId = lookup.agent.id;
       if (!deps.channels.has(agentId)) {

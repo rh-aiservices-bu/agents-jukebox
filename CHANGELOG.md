@@ -230,7 +230,8 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   and session metadata, while the two remaining content doors now refuse
   them like the session API already did: `POST …/term/ticket`, the
   `/term/:agentId` upgrade and `/apps/:agentId/*` (HTTP and websocket)
-  answer `403 admin_metadata_only`. One predicate,
+  answer `403 admin_metadata_only`; `GET …/save-points` joins them (its tags
+  and file counts are content, narrowing the #381 metadata ruling). One predicate,
   `contentDeniedFor(role)`, spells the rule; the terminal's per-user socket
   exemption had no reachable caller and is removed. The classic console and
   console-next stop offering Chat/Terminal/Open app to a non-owner admin
