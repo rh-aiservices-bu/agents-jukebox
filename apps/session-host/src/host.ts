@@ -735,6 +735,7 @@ export class SessionHost {
         this.emitStatus(sessionId, 'error', 'session_new_failed', commandId);
         return;
       }
+      await this.applyInitialMode(acp, harnessSessionId);
     }
     this.bindHarness(state, harnessSessionId);
     this.emit(
@@ -782,6 +783,9 @@ export class SessionHost {
       // non-error empty object (Hermes `session/load` → `{}`); only the
       // adapter knows. Absent hook = every non-throwing response is a load.
       loaded = this.adapter.isLoadResultValid?.(result) ?? true;
+      if (loaded) {
+        await this.applyInitialMode(acp, harnessSessionId);
+      }
       if (!loaded) {
         this.log({ level: 'warn', code: 'session_load_failed', sessionId });
       }
@@ -978,6 +982,9 @@ export class SessionHost {
           mcpServers: [],
         });
         const harnessSessionId = stringField(result, 'sessionId');
+        if (harnessSessionId !== undefined) {
+          await this.applyInitialMode(client, harnessSessionId);
+        }
         if (harnessSessionId === undefined) {
           if (this.warm === slot) {
             this.log({ level: 'warn', code: 'acp_warm_failed' });
@@ -1048,6 +1055,23 @@ export class SessionHost {
       }
       throw error;
     });
+  }
+
+  /** #386 — a harness that declares an initial ACP mode gets
+   *  `session/set_mode {sessionId, modeId}` once per harness session (new,
+   *  warm or loaded), before any prompt. Undeclared = no call; a refusal is
+   *  a code-only warning, never a command failure (the harness keeps its own
+   *  default mode). */
+  private async applyInitialMode(acp: AcpClient, harnessSessionId: string): Promise<void> {
+    const modeId = this.adapter.initialModeId?.();
+    if (modeId === undefined || modeId.length === 0) {
+      return;
+    }
+    try {
+      await acp.request('session/set_mode', { sessionId: harnessSessionId, modeId });
+    } catch {
+      this.log({ level: 'warn', code: 'session_set_mode_failed' });
+    }
   }
 
   /** Spawn the harness and initialize ACP; the one place that owns the

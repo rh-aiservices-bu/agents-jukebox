@@ -269,6 +269,12 @@ async function handle(message) {
     }
     return respond(message.id, {});
   }
+  if (message.method === 'session/set_mode') {
+    // #386 — the host selects a harness-declared ACP mode after session/new
+    // (or load); record it so a test can assert both the call and its modeId.
+    handshake('session/set_mode', message.params?.modeId ?? '');
+    return respond(message.id, {});
+  }
   if (message.method === 'session/new') {
     handshake('session/new');
     sessionCounter += 1;
