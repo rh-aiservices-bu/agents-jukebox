@@ -217,9 +217,10 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Four rows declare chat: ocbox and hmbox natively, cxbox through the pinned
-// Codex ACP adapter its image carries (#384) and qcbox through Qwen Code's
-// own `--acp` server (#386); ccbox and ompbox are terminal-only. ccbox's image carries the pinned Claude Code ACP adapter
+// Five rows declare chat: ocbox and hmbox natively, cxbox through the pinned
+// Codex ACP adapter its image carries (#384), qcbox through Qwen Code's own
+// `--acp` server (#386) and ompbox through omp's ACP server (#387); ccbox is
+// terminal-only while its Agent SDK turn is blocked upstream (#385). ccbox's image carries the pinned Claude Code ACP adapter
 // (#385), but its Agent SDK turn hangs under the MaaS proxy (system init, no
 // turn), so the chat row stays undeclared until that clears.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
@@ -277,13 +278,16 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   ompbox: {
+    // #387 — chat through omp's own ACP server; the `ompbox-session` wrapper
+    // adds the model flag omp requires (`omp acp` alone yields an empty
+    // turn). Wire record: logs/m28/387-wire/README.md.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-5@sha256:92a3ea2a842c0fb5bda7adf6f72fd0decaf8e2ea6df7b8b78910c1ec6b914284',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/ompbox:18.12.2-48@sha256:193f112a80191e76e4b37b23de101f4783b501707614704601f51b2fc7c8dad6',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/ompbox-session'],
+    sessionResume: true,
     memoryDir: null,
   },
   hmbox: {
