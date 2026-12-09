@@ -484,6 +484,19 @@ PatternFly-compliant. The prototype's advantage is information
 architecture, visual range and the observation surface (Preview). Its
 weakness is that the chat/terminal UI is a rewrite, not a restyle.
 
+### Live comparison on real agents — OWED
+
+No console-next image is deployed, and this run's assignment barred
+cluster commands, so the live comparison was not run. It is not simulated
+here. The commissioned row must compare the two frontends on the same
+agents and record: chat stream and reconnect states on a real `ocbox`
+session, terminal rendering and input on Claude Code and Oh My Pi, the
+data-analysis journey from the gallery through upload, chat and HTML
+preview, drop-to-wake and message-to-wake, both themes and the
+independent terminal mode, and the hostile-HTML test against the real
+API. Until that row passes, the verdict below is conditional. The reason
+is recorded in [What remains OWED](#what-remains-owed).
+
 ## Verdict
 
 **Adopt with changes.**
