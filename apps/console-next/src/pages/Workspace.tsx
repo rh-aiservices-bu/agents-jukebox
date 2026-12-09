@@ -72,10 +72,22 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
   }
 
   const views = viewsFor(agent, interfaces);
-  const terminalPathActive = location.pathname.endsWith('/terminal');
+  const terminalPathActive = /^\/agents\/[^/]+\/terminal$/.test(location.pathname);
+  const chatPathActive = /^\/agents\/[^/]+\/chat$/.test(location.pathname);
   const defaultView =
     agent.primaryInterface === 'terminal' && views.includes('terminal') ? 'terminal' : 'chat';
-  const view = terminalPathActive ? 'terminal' : settingsOpen ? 'settings' : defaultView;
+  // A session deep link is a conversation link, and the explicit /chat path
+  // wins over a terminal primary interface: any agent that declares chat can
+  // open it (#522 acceptance), whatever its primary interface.
+  let view: 'chat' | 'terminal' | 'settings' = terminalPathActive
+    ? 'terminal'
+    : settingsOpen
+      ? 'settings'
+      : sessionId !== undefined || chatPathActive
+        ? 'chat'
+        : defaultView;
+  if (view === 'chat' && !views.includes('chat') && views.includes('terminal')) view = 'terminal';
+  if (view === 'terminal' && !views.includes('terminal') && views.includes('chat')) view = 'chat';
   const endsIn = minutesUntil(agent.keepRunningUntil);
   const canAct = agent.role !== 'shared';
 
@@ -83,7 +95,7 @@ export function Workspace({ settingsOpen = false }: WorkspaceProps): ReactElemen
     if (next === 'chat') {
       navigate(
         sessionId === undefined
-          ? `/agents/${encodeURIComponent(agentId)}`
+          ? `/agents/${encodeURIComponent(agentId)}/chat`
           : `/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}`,
       );
       return;

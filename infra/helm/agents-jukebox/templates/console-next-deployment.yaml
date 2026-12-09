@@ -56,7 +56,7 @@ spec:
               mountPath: /tmp
             {{- if $cn.extraThemes }}
             - name: extra-themes
-              mountPath: /usr/share/nginx/html/themes/extra
+              mountPath: /usr/share/nginx/html/next/themes/extra
               readOnly: true
             {{- end }}
           resources:

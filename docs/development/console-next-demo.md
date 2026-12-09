@@ -121,9 +121,10 @@ pass.
     `tmux show-options -s terminal-features` (the `xterm*:RGB` feature).
     Open a terminal-only agent: a complete workspace with no empty chat.
 1. **Wake-on-action:** with the agent stopped, opening Files/Preview/Terminal
-    starts nothing; Start and Send each start it. Dropping or attaching a
-    file on the stopped agent is refused with `agent_not_running` (chat and
-    Files, same copy) and nothing streams — the Start button is the wake.
+    starts nothing; Start and Send each start it, and so does an explicit file
+    gesture: dropping or attaching a file starts the agent, waits for the
+    session channel, then uploads (chat and Files, same rule). Rendering or
+    re-opening a pane never starts anything.
 1. **Classic regression:** `/` → sign in, agents, chat, terminal, Files —
     unchanged. **Rollback:** `consoleNext.enabled=false` upgrade removes the
     three objects; `/next/*` now reaches the console Route (its 404); `/` is

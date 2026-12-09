@@ -1,16 +1,16 @@
 /**
  * The dock's Files panel (#522). Scope is the existing session Files API:
  * `uploads/` in and `outputs/` out. Opening the pane never starts the agent
- * and never fetches while it is stopped; a drop or a picked file is refused
- * on a stopped agent (`agent_not_running`, like the composer) — the Start
- * button is the only wake. Limits come from the list response; every failure
- * goes through the shared mapper, and a `files_unsupported` 409 hides the
- * entry for the agent.
+ * and never fetches while it is stopped. A drop or a picked file is an
+ * explicit action: on a stopped agent it starts the agent, waits for the
+ * session channel (useWakeUpload), then uploads; rendering never starts
+ * anything. Limits come from the list response; every failure goes through
+ * the shared mapper, and a `files_unsupported` 409 hides the entry for the
+ * agent.
  */
 import { startAgent } from '@agents-jukebox/client-logic/agentApi';
 import { ApiError } from '@agents-jukebox/client-logic/api';
 import {
-  AGENT_NOT_RUNNING_MESSAGE,
   createSession,
   downloadFileUrl,
   FILE_TOO_LARGE_MESSAGE,
@@ -35,6 +35,7 @@ import {
   useState,
 } from 'react';
 import { useAgentsContext } from '../data/agents';
+import { useWakeUpload, WAKE_UPLOAD_COPY } from '../lib/useWakeUpload';
 
 export interface FilesPaneProps {
   agent: AgentSummary;
@@ -50,7 +51,7 @@ export interface FilesPaneProps {
 }
 
 const STOPPED_COPY =
-  'Files live in the session host. Start the agent to list them; opening this pane does not start it.';
+  'Files live in the session host. Opening this pane does not start the agent — Start, or dropping a file, does.';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -126,22 +127,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
 
   const limits = uploads?.limits ?? outputs?.limits;
 
-  const uploadFiles = async (files: File[]): Promise<void> => {
-    if (files.length === 0 || busy) return;
-    setActionError(null);
-    setNote(null);
-    if (!running) {
-      setActionError(AGENT_NOT_RUNNING_MESSAGE);
-      return;
-    }
-    if (limits !== undefined && files.length > limits.maxPerRequest) {
-      setActionError(TOO_MANY_FILES_MESSAGE);
-      return;
-    }
-    if (limits !== undefined && files.some((file) => file.size > limits.maxFileBytes)) {
-      setActionError(FILE_TOO_LARGE_MESSAGE);
-      return;
-    }
+  const transfer = async (files: File[]): Promise<void> => {
     setBusy(true);
     try {
       const targetSession = sessionId ?? (await createSession(agentId)).id;
@@ -170,9 +156,33 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
     }
   };
 
+  const wake = useWakeUpload({
+    agentId,
+    running,
+    channelState: agent.channelState,
+    onUpload: transfer,
+  });
+
+  const requestUpload = (files: File[]): void => {
+    if (files.length === 0 || busy || wake.waking) return;
+    setActionError(null);
+    setNote(null);
+    wake.clear();
+    if (limits !== undefined && files.length > limits.maxPerRequest) {
+      setActionError(TOO_MANY_FILES_MESSAGE);
+      return;
+    }
+    if (limits !== undefined && files.some((file) => file.size > limits.maxFileBytes)) {
+      setActionError(FILE_TOO_LARGE_MESSAGE);
+      return;
+    }
+    wake.request(files);
+  };
+
   const start = async (): Promise<void> => {
     setBusy(true);
     setActionError(null);
+    wake.clear();
     try {
       await startAgent(agentId);
       await refreshAgents();
@@ -186,13 +196,13 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
   const onDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault();
     setDragging(false);
-    void uploadFiles([...event.dataTransfer.files]);
+    requestUpload([...event.dataTransfer.files]);
   };
 
   const onPick = (event: ChangeEvent<HTMLInputElement>): void => {
     const files = [...(event.target.files ?? [])];
     event.target.value = '';
-    void uploadFiles(files);
+    requestUpload(files);
   };
 
   const renderSection = (
@@ -249,6 +259,8 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
     ];
   };
 
+  const shownError = actionError ?? wake.error;
+
   return (
     <div className="files-pane">
       <div className="preview-toolbar">
@@ -257,7 +269,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
         <button
           type="button"
           className="btn btn-quiet btn-small"
-          disabled={busy || !running || unsupported}
+          disabled={busy || wake.waking || !running || unsupported}
           onClick={() => setNonce((value) => value + 1)}
         >
           Refresh
@@ -274,14 +286,18 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
               {listError}
             </div>
           ) : null}
-          {actionError !== null ? (
+          {shownError !== null ? (
             <div className="error-banner" role="alert">
-              {actionError}
+              {shownError}
             </div>
           ) : null}
           {note !== null ? (
             <p className="muted" role="status">
               {note}
+            </p>
+          ) : wake.waking ? (
+            <p className="muted" role="status">
+              {WAKE_UPLOAD_COPY}
             </p>
           ) : null}
           {running ? (
@@ -296,7 +312,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
               <button
                 type="button"
                 className="btn btn-primary btn-small"
-                disabled={busy}
+                disabled={busy || wake.waking}
                 onClick={() => void start()}
               >
                 Start
@@ -319,7 +335,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
             Drop a file to upload to uploads/
             <br />
             <span className="muted">
-              {running ? 'or' : 'start the agent above first — a drop does not start it'}
+              {running ? 'or' : 'a drop starts the agent, waits for its channel, then uploads'}
             </span>
             <br />
             <label className="btn btn-quiet btn-small">
@@ -330,7 +346,7 @@ export function FilesPane(props: FilesPaneProps): ReactElement {
                 multiple
                 hidden
                 aria-label="Choose files to upload"
-                disabled={busy}
+                disabled={busy || wake.waking}
                 onChange={onPick}
               />
             </label>

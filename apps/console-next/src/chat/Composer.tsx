@@ -3,18 +3,19 @@
  * newline, an IME-composing Enter never sends. Send is disabled while the
  * session is not live, a send is in flight, or the draft is empty; Cancel
  * appears only while a turn runs. Attach (button or drop) uploads to
- * `uploads/` through the shared XHR path — a stopped agent shows the mapped
- * `agent_not_running` copy and is never started from here (the wake-on-action
- * rule: a render or an attach is not a Start).
+ * `uploads/` through the shared XHR path. A stopped agent starts only from
+ * an explicit gesture: the attach starts it, waits for the session channel
+ * and then uploads (useWakeUpload); rendering the composer never starts
+ * anything.
  */
 import {
-  AGENT_NOT_RUNNING_MESSAGE,
   FILE_TOO_LARGE_MESSAGE,
   FILE_TRANSFER_BUSY_MESSAGE,
   mapSessionError,
   TOO_MANY_FILES_MESSAGE,
   uploadFile,
 } from '@agents-jukebox/client-logic/sessionApi';
+import type { AgentChannelState } from '@agents-jukebox/shared';
 import {
   type DragEvent,
   type KeyboardEvent,
@@ -23,6 +24,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useWakeUpload, WAKE_UPLOAD_COPY } from '../lib/useWakeUpload';
 
 export interface ComposerProps {
   agentId: string;
@@ -36,6 +38,8 @@ export interface ComposerProps {
   turnRunning: boolean;
   cancelling: boolean;
   running: boolean;
+  /** The agent's chat-channel phase (#508); `undefined` = not carried. */
+  channelState?: AgentChannelState | null;
   /** Bumped after a successful upload so the Files pane refetches. */
   onUploaded?: () => void;
   /** The deployment limits from the last files list, when known. */
@@ -58,6 +62,7 @@ export function Composer(props: ComposerProps): ReactElement {
     turnRunning,
     cancelling,
     running,
+    channelState,
     onUploaded,
     maxFileBytes,
     maxPerRequest,
@@ -65,6 +70,7 @@ export function Composer(props: ComposerProps): ReactElement {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wasSendingRef = useRef(false);
+  const pendingSessionRef = useRef<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadNote, setUploadNote] = useState<string | null>(null);
@@ -91,24 +97,12 @@ export function Composer(props: ComposerProps): ReactElement {
     }
   };
 
-  const upload = async (files: File[]): Promise<void> => {
-    if (files.length === 0 || uploading) return;
-    setUploadError(null);
-    setUploadNote(null);
-    if (sessionId === undefined) {
+  const transfer = async (files: File[]): Promise<void> => {
+    // The session the gesture happened in: a later navigation must never
+    // retarget a pending upload to another conversation.
+    const targetSession = pendingSessionRef.current;
+    if (targetSession === undefined) {
       setUploadError(NO_SESSION_MESSAGE);
-      return;
-    }
-    if (!running) {
-      setUploadError(AGENT_NOT_RUNNING_MESSAGE);
-      return;
-    }
-    if (maxPerRequest !== undefined && files.length > maxPerRequest) {
-      setUploadError(TOO_MANY_FILES_MESSAGE);
-      return;
-    }
-    if (maxFileBytes !== undefined && files.some((file) => file.size > maxFileBytes)) {
-      setUploadError(FILE_TOO_LARGE_MESSAGE);
       return;
     }
     setUploading(true);
@@ -117,7 +111,7 @@ export function Composer(props: ComposerProps): ReactElement {
         await uploadFile({
           agentId,
           path: file.name,
-          sessionId,
+          sessionId: targetSession,
           count: files.length,
           file,
           onProgress: (loaded, total) => {
@@ -136,13 +130,42 @@ export function Composer(props: ComposerProps): ReactElement {
     }
   };
 
+  const wake = useWakeUpload({
+    agentId,
+    running,
+    channelState,
+    onUpload: transfer,
+  });
+
+  const upload = (files: File[]): void => {
+    if (files.length === 0 || uploading || wake.waking) return;
+    setUploadError(null);
+    setUploadNote(null);
+    wake.clear();
+    if (sessionId === undefined) {
+      setUploadError(NO_SESSION_MESSAGE);
+      return;
+    }
+    if (maxPerRequest !== undefined && files.length > maxPerRequest) {
+      setUploadError(TOO_MANY_FILES_MESSAGE);
+      return;
+    }
+    if (maxFileBytes !== undefined && files.some((file) => file.size > maxFileBytes)) {
+      setUploadError(FILE_TOO_LARGE_MESSAGE);
+      return;
+    }
+    pendingSessionRef.current = sessionId;
+    wake.request(files);
+  };
+
   const onDrop = (event: DragEvent<HTMLFormElement>): void => {
     event.preventDefault();
     setDragging(false);
-    void upload([...event.dataTransfer.files]);
+    upload([...event.dataTransfer.files]);
   };
 
-  const busy = uploading || sending;
+  const busy = uploading || sending || wake.waking;
+  const shownError = uploadError ?? wake.error;
   return (
     <form
       className={`composer${dragging ? ' composer-drop' : ''}`}
@@ -179,13 +202,13 @@ export function Composer(props: ComposerProps): ReactElement {
         onChange={(event) => {
           const files = [...(event.target.files ?? [])];
           event.target.value = '';
-          void upload(files);
+          upload(files);
         }}
       />
       <button
         type="button"
         className="btn btn-quiet btn-small"
-        disabled={uploading}
+        disabled={uploading || wake.waking}
         onClick={() => fileInputRef.current?.click()}
       >
         Attach
@@ -209,14 +232,19 @@ export function Composer(props: ComposerProps): ReactElement {
         Send
       </button>
       {uploading ? <span className="composer-status">{FILE_TRANSFER_BUSY_MESSAGE}</span> : null}
+      {uploading ? null : wake.waking ? (
+        <span className="composer-status" role="status">
+          {WAKE_UPLOAD_COPY}
+        </span>
+      ) : null}
       {uploadNote !== null ? (
         <span className="composer-status" role="status">
           {uploadNote}
         </span>
       ) : null}
-      {uploadError !== null ? (
+      {shownError !== null ? (
         <span className="composer-status warn-line" role="alert">
-          {uploadError}
+          {shownError}
         </span>
       ) : null}
     </form>

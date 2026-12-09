@@ -1,5 +1,4 @@
 import {
-  AGENT_NOT_RUNNING_MESSAGE,
   FILE_TOO_LARGE_MESSAGE,
   FILES_UNSUPPORTED_MESSAGE,
 } from '@agents-jukebox/client-logic/sessionApi';
@@ -231,6 +230,7 @@ describe('FilesPane', () => {
     renderPane({ agent: agentWith('off') });
     expect(await screen.findByText(/Agent is stopped/)).toBeInTheDocument();
     expect(mock.mock.calls.some(([url]) => String(url).includes('/files/list'))).toBe(false);
+    expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: 'Start' }));
     await waitFor(() => {
@@ -239,24 +239,29 @@ describe('FilesPane', () => {
     expect(mock.mock.calls.some(([url]) => String(url).includes('/files/list'))).toBe(false);
   });
 
-  it('refuses a drop on a stopped agent and starts nothing; Start is the explicit wake', async () => {
+  it('a drop on a stopped agent starts it, waits for the channel, then uploads', async () => {
     const mock = stubApi(defaultHandlers());
     vi.stubGlobal('XMLHttpRequest', FakeXhr);
-    renderPane({ agent: agentWith('off') });
+    const pane = renderPane({ agent: agentWith('off') });
     const dropzone = (await screen.findByText(/Drop a file/)).closest('.dropzone');
     expect(dropzone).not.toBeNull();
     fireEvent.drop(dropzone as Element, {
       dataTransfer: { files: [new File(['abc'], 'notes.txt')] },
     });
-    expect(await screen.findByText(AGENT_NOT_RUNNING_MESSAGE)).toBeInTheDocument();
-    expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(false);
-    expect(FakeXhr.instances).toHaveLength(0);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
     await waitFor(() => {
       expect(mock.mock.calls.some(([url]) => String(url) === '/api/agents/a1/start')).toBe(true);
     });
+    // The gesture started the agent; the upload waits for `running` plus a
+    // connected session channel.
     expect(FakeXhr.instances).toHaveLength(0);
+    act(() => pane.setAgent(agentWith('starting', 'connecting')));
+    expect(FakeXhr.instances).toHaveLength(0);
+    act(() => pane.setAgent(agentWith('running', 'connected')));
+    await waitFor(() => {
+      expect(FakeXhr.instances).toHaveLength(1);
+    });
+    expect(FakeXhr.instances[0]?.openUrl).toContain('path=notes.txt');
+    expect(FakeXhr.instances[0]?.openUrl).toContain('sessionId=s1');
   });
 
   it('uploads a drop once the agent is running', async () => {

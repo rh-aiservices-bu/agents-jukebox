@@ -405,6 +405,7 @@ export function ChatView(props: ChatViewProps): ReactElement {
         turnRunning={turnRunning}
         cancelling={cancelling}
         running={agent.status === 'running'}
+        channelState={agent.channelState}
         maxFileBytes={maxFileBytes}
         maxPerRequest={maxPerRequest}
         onUploaded={() => {

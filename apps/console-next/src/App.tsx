@@ -17,13 +17,16 @@ export function App(): ReactElement {
         <Routes>
           <Route path="/" element={<Home onNewAgent={() => setNewAgentOpen(true)} />} />
           <Route path="/agents/:agentId" element={<Workspace />} />
+          <Route path="/agents/:agentId/chat" element={<Workspace />} />
           <Route path="/agents/:agentId/terminal" element={<Workspace />} />
           <Route path="/agents/:agentId/sessions/:sessionId" element={<Workspace />} />
           <Route path="/agents/:agentId/settings" element={<Workspace settingsOpen />} />
           <Route path="*" element={<NotFound />} />
         </Routes>
+        {/* The dialog reads the agent context, so it must render inside
+         *  Shell's providers (a sibling of Shell throws on open). */}
+        {newAgentOpen ? <NewAgentDialog onClose={() => setNewAgentOpen(false)} /> : null}
       </Shell>
-      {newAgentOpen ? <NewAgentDialog onClose={() => setNewAgentOpen(false)} /> : null}
     </AuthGate>
   );
 }

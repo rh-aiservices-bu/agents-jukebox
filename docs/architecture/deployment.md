@@ -1348,7 +1348,7 @@ and the three templates).
 | `consoleNext.image.repository` | `quay.io/rh-aiservices-bu/agents-jukebox-console-next` (the image workflow's image). |
 | `consoleNext.image.tag`, `.digest` | Both required when enabled; the image ref is always `repo:tag@sha256:…`. The schema's digest pattern rejects a non-digest value even while the demo is off. |
 | `consoleNext.host` | Required when enabled: the console Route's host **verbatim** (`oc get route agents-jukebox -o jsonpath='{.spec.host}'`). A different host is cross-origin and breaks the session cookie and the Origin checks; the render fails on a URL, a path or a port. |
-| `consoleNext.extraThemes` | Optional existing ConfigMap in the release namespace, mounted read-only at `/usr/share/nginx/html/themes/extra` (`optional: true`, so deleting it leaves the pod running). Its keys are theme files; `index.json` adds themes to the picker without a rebuild. |
+| `consoleNext.extraThemes` | Optional existing ConfigMap in the release namespace, mounted read-only at `/usr/share/nginx/html/next/themes/extra` — the directory nginx serves as `/next/themes/extra/` (`optional: true`, so deleting it leaves the pod running). Its keys are theme files; `index.json` adds themes to the picker without a rebuild. |
 | `consoleNext.resources` | Container resources; default `{}`. |
 
 The render fails loud when the demo is enabled without `route.enabled`

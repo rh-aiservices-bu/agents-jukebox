@@ -1,10 +1,9 @@
 import {
-  AGENT_NOT_RUNNING_MESSAGE,
   FILE_TOO_LARGE_MESSAGE,
   TOO_MANY_FILES_MESSAGE,
 } from '@agents-jukebox/client-logic/sessionApi';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { Composer, type ComposerProps } from './Composer';
 
 class FakeXhr {
@@ -60,6 +59,16 @@ function props(over: Partial<ComposerProps> = {}): ComposerProps {
 
 function file(name: string, size = 3): File {
   return new File([new Uint8Array(size)], name, { type: 'text/plain' });
+}
+
+function stubStart(): Mock {
+  const mock = vi.fn(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ id: 'a1', status: 'starting' }),
+  }));
+  vi.stubGlobal('fetch', mock);
+  return mock;
 }
 
 /** A file of the given byte size without allocating that many bytes: the
@@ -126,24 +135,50 @@ describe('Composer buttons', () => {
 });
 
 describe('Composer uploads', () => {
-  it('refuses an attach on a stopped agent with the mapped copy and starts nothing', async () => {
-    render(<Composer {...props({ running: false })} />);
-    const input = screen.getByLabelText('Attach files');
-    fireEvent.change(input, { target: { files: [file('a.txt')] } });
-    expect(await screen.findByText(AGENT_NOT_RUNNING_MESSAGE)).toBeInTheDocument();
+  it('starts a stopped agent on an explicit attach, waits for the channel, then uploads', async () => {
+    const start = stubStart();
+    const { rerender } = render(<Composer {...props({ running: false })} />);
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Attach files'), {
+      target: { files: [file('a.txt')] },
+    });
+    await waitFor(() => {
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+    expect(String(start.mock.calls[0]?.[0])).toBe('/api/agents/a1/start');
+    // The gesture started the agent; the upload waits for `running` plus a
+    // connected session channel.
     expect(FakeXhr.instances).toHaveLength(0);
+    rerender(<Composer {...props({ running: true, channelState: 'connecting' })} />);
+    expect(FakeXhr.instances).toHaveLength(0);
+    rerender(<Composer {...props({ running: true, channelState: 'connected' })} />);
+    await waitFor(() => {
+      expect(FakeXhr.instances).toHaveLength(1);
+    });
+    expect(FakeXhr.instances[0]?.open).toHaveBeenCalledWith(
+      'POST',
+      '/api/agents/a1/files?path=a.txt&sessionId=s1&count=1',
+    );
   });
 
-  it('refuses a drop on a stopped agent without starting it', async () => {
-    render(<Composer {...props({ running: false })} />);
+  it('starts a stopped agent on an explicit drop and never on render', async () => {
+    const start = stubStart();
+    const { rerender } = render(<Composer {...props({ running: false })} />);
+    expect(start).not.toHaveBeenCalled();
+    expect(FakeXhr.instances).toHaveLength(0);
     const form = screen.getByLabelText('Message the agent').closest('form');
     expect(form).not.toBeNull();
     if (form === null) return;
     fireEvent.drop(form, {
       dataTransfer: { files: [file('a.txt')] },
     });
-    expect(await screen.findByText(AGENT_NOT_RUNNING_MESSAGE)).toBeInTheDocument();
-    expect(FakeXhr.instances).toHaveLength(0);
+    await waitFor(() => {
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+    rerender(<Composer {...props({ running: true, channelState: 'connected' })} />);
+    await waitFor(() => {
+      expect(FakeXhr.instances).toHaveLength(1);
+    });
   });
 
   it('posts an attach through the upload route with the session and count', async () => {

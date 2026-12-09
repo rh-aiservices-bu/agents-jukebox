@@ -32,6 +32,8 @@ const AGENT: AgentSummary = {
   pendingNetworkRequests: 2,
 };
 
+const TERMINAL_AGENT: AgentSummary = { ...AGENT, primaryInterface: 'terminal' };
+
 const SESSION: SessionSummary = {
   id: 's1',
   agentId: 'a1',
@@ -155,6 +157,33 @@ describe('App routes', () => {
     expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
     const link = await screen.findByRole('link', { name: /Q4 report/ });
     expect(link).toHaveAttribute('href', '/next/agents/a1/sessions/s1');
+  });
+
+  it('opens the New agent dialog from the shell providers', async () => {
+    installFetch({ me: 'signed-in', agents: [AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/'] });
+    fireEvent.click(await screen.findByRole('button', { name: 'New agent' }));
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+  });
+
+  it('opens Chat by its explicit path for a terminal-first agent with both interfaces', async () => {
+    installFetch({ me: 'signed-in', agents: [TERMINAL_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1/chat'] });
+    expect(
+      await screen.findByText('Pick a session above, or start a new one.'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Terminal' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+  });
+
+  it('resolves a session deep link to Chat for a terminal-first agent', async () => {
+    installFetch({ me: 'signed-in', agents: [TERMINAL_AGENT], sessions: [SESSION] });
+    renderWithUi(<App />, { entries: ['/next/agents/a1/sessions/s1'] });
+    expect(await screen.findByRole('heading', { name: 'Q4 report' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Chat' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('renders NotFound for an unknown route', async () => {

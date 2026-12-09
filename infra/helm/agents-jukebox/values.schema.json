@@ -563,7 +563,7 @@
         },
         "extraThemes": {
           "type": "string",
-          "description": "Optional existing ConfigMap in the release namespace, mounted read-only at /usr/share/nginx/html/themes/extra. Keys become theme files; index.json is merged into the picker without a rebuild."
+          "description": "Optional existing ConfigMap in the release namespace, mounted read-only at /usr/share/nginx/html/next/themes/extra (nginx serves it as /next/themes/extra/). Keys become theme files; index.json is merged into the picker without a rebuild."
         },
         "resources": {
           "type": "object",

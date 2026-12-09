@@ -207,9 +207,20 @@ check "the extra-themes ConfigMap is optional" \
   "$(printf '%s' "$dep_themes" | yq ea '.spec.template.spec.volumes[] | select(.name == "extra-themes") | .configMap.optional')" 'true'
 check "the extra-themes ConfigMap name is the value" \
   "$(printf '%s' "$dep_themes" | yq ea '.spec.template.spec.volumes[] | select(.name == "extra-themes") | .configMap.name')" 'my-themes'
-check "the extra-themes mount is read-only at the themes/extra path" \
-  "$(printf '%s' "$dep_themes" | yq ea '.spec.template.spec.containers[0].volumeMounts[] | select(.name == "extra-themes") | "\(.mountPath)/\(.readOnly)"')" \
-  '/usr/share/nginx/html/themes/extra/true'
+# The mount must sit where nginx serves it: the container's root directive
+# plus the app's /next/ base (the Containerfile copies dist to html/next), so
+# the loader's themes/extra/index.json request lands inside this directory.
+nginx_root=$(sed -nE 's/^[[:space:]]*root[[:space:]]+([^;]+);.*/\1/p' "$ROOT/apps/console-next/nginx.conf")
+if [ -z "$nginx_root" ]; then
+  echo "FAIL: no nginx root directive found in apps/console-next/nginx.conf" >&2
+  fail=1
+fi
+check "the extra-themes mount is the nginx-served themes/extra directory" \
+  "$(printf '%s' "$dep_themes" | yq ea '.spec.template.spec.containers[0].volumeMounts[] | select(.name == "extra-themes") | .mountPath')" \
+  "$nginx_root/next/themes/extra"
+check "the extra-themes mount is read-only" \
+  "$(printf '%s' "$dep_themes" | yq ea '.spec.template.spec.containers[0].volumeMounts[] | select(.name == "extra-themes") | .readOnly')" \
+  'true'
 
 # 5. the fail-loud guards.
 expect_fail() {

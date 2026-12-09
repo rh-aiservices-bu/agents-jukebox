@@ -774,7 +774,8 @@ consoleNext:
   # A different host is cross-origin and breaks the session cookie and the
   # Origin checks (docs/development/console-next-demo.md).
   host: ""
-  # Optional existing ConfigMap mounted at /usr/share/nginx/html/themes/extra;
-  # its keys are theme files and may include index.json. Absent = built-ins only.
+  # Optional existing ConfigMap mounted at /usr/share/nginx/html/next/themes/extra
+  # (the nginx-served /next/themes/extra/ path); its keys are theme files and
+  # may include index.json. Absent = built-ins only.
   extraThemes: ""
   resources: {}

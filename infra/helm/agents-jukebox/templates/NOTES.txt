@@ -22,7 +22,7 @@ console-next (#522):
   The host MUST be the console Route's host verbatim (oc get route {{ .Values.route.name }} -o jsonpath='{.spec.host}'):
   a different host makes the app cross-origin and breaks the session cookie and the Origin checks.
 {{- if .Values.consoleNext.extraThemes }}
-  Extra themes from ConfigMap {{ .Values.consoleNext.extraThemes }} (mounted at /usr/share/nginx/html/themes/extra).
+  Extra themes from ConfigMap {{ .Values.consoleNext.extraThemes }} (mounted at /usr/share/nginx/html/next/themes/extra).
 {{- end }}
 {{- end }}
 {{- if .Values.channels.telegram.enabled }}
