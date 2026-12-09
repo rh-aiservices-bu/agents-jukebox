@@ -25,8 +25,8 @@ if [ -z "$base" ]; then
   exit 78
 fi
 if [ ! -f "$HOME/.codex/config.toml" ]; then
-  mkdir -p "$HOME/.codex"
   umask 077
+  mkdir -p "$HOME/.codex"
   {
     echo 'model_provider = "maas"'
     printf 'model = "%s"\n' "$JUKEBOX_LLM_MODEL"
