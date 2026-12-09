@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Preview sandbox</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 16px;
+        font-family: system-ui, sans-serif;
+        font-size: 14px;
+        line-height: 1.45;
+      }
+    </style>
+  </head>
+  <body>
+    <p>Sandbox shell — the app posts document HTML to this frame.</p>
+    <script>
+      // window listeners survive document.open()/write(); a document listener
+      // would be replaced by the written report (the spike's caveat).
+      addEventListener('message', (event) => {
+        if (event.source !== window.parent) return;
+        if (!event.data || event.data.type !== 'render' || typeof event.data.html !== 'string') return;
+        document.open();
+        document.write(event.data.html);
+        document.close();
+      });
+      addEventListener('securitypolicyviolation', () => {
+        // Directive only — never the blocked URL (invariant 9). A report that
+        // needs a CDN is blocked by default-src 'none'.
+        parent.postMessage({ type: 'preview-blocked-external' }, '*');
+      });
+      parent.postMessage({ type: 'preview-ready' }, '*');
+    </script>
+  </body>
+</html>

@@ -1,0 +1,40 @@
+{
+  "id": "daylight",
+  "name": "Daylight",
+  "mode": "light",
+  "color": {
+    "bg": "#f2f2f2", "surface": "#ffffff", "surfaceAlt": "#eeeeee",
+    "raised": "#ffffff", "line": "#d2d2d2", "controlLine": "#b8b8b8",
+    "text": "#151515", "textMuted": "#4d4d4d",
+    "accent": "#4338ca", "accentMark": "#4338ca", "onAccent": "#ffffff",
+    "link": "#4338ca", "selectedBg": "#e6e2fb", "selectedEdge": "#4338ca",
+    "okBg": "#e7f3e7", "okText": "#1e4620",
+    "warnBg": "#fff4e0", "warnLine": "#8a5d00",
+    "dangerText": "#a60000", "idle": "#5c6066"
+  },
+  "font": {
+    "text": "'Plus Jakarta Sans', system-ui, sans-serif",
+    "display": "'Plus Jakarta Sans', system-ui, sans-serif",
+    "mono": "'JetBrains Mono', ui-monospace, monospace",
+    "baseSize": "14px"
+  },
+  "shape": {
+    "control": "10px", "item": "10px", "card": "20px",
+    "cardShadow": "0 1px 2px rgba(21, 21, 21, 0.08), 0 4px 12px rgba(21, 21, 21, 0.06)",
+    "workspaceInset": "14px"
+  },
+  "terminal": {
+    "dark": {
+      "background": "#151515", "foreground": "#f2f2f2", "cursor": "#ee0000", "selection": "#4d4d4d",
+      "ansi": ["#151515", "#f0561d", "#7fb35d", "#f5c12e", "#73bcf7", "#b58be0", "#63bdbd", "#e0e0e0",
+               "#707070", "#f89b9b", "#afdc8f", "#ffe072", "#a6d6ff", "#d0b6f2", "#9ad8d8", "#ffffff"]
+    },
+    "light": {
+      "background": "#ffffff", "foreground": "#151515", "cursor": "#c00000", "selection": "#e0e0e0",
+      "ansi": ["#151515", "#b1380b", "#3d7317", "#96640f", "#0066cc", "#5e40be", "#147878", "#4d4d4d",
+               "#707070", "#c00000", "#63993d", "#b98412", "#4394e5", "#876fd4", "#37a3a3", "#151515"]
+    }
+  },
+  "syntax": { "keyword": "#4338ca", "string": "#1e4620", "number": "#8a5d00", "comment": "#6a6e73", "function": "#0066cc" },
+  "avatar": ["#4338ca", "#1e4620", "#0066cc", "#8a5d00", "#5e40be", "#147878"]
+}
