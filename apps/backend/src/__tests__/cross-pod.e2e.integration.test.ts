@@ -184,10 +184,17 @@ describeWithDatabase('#271 two application instances', () => {
       on: () => {},
       once: () => {},
     };
+    // The registry fires the walk detached. Keep its promise and a stop flag
+    // so the test can finish the walk before the pools close: a late tick
+    // after `schema.drop()` ended the pool is an unhandled rejection that
+    // fails the whole suite (seen on the 0.10.0 release run, 2026-12-09).
+    let walking: Promise<void> | undefined;
+    let stopped = false;
     const walk = async (): Promise<void> => {
       for (;;) {
+        if (stopped) return;
         const rows = await listUndeliveredOutbox(poolA, agent.id, sessionId, 10);
-        if (rows.length === 0) return;
+        if (stopped || rows.length === 0) return;
         let sentAny = false;
         for (const row of rows) {
           if (registryA.send(agent.id, { type: 'command', id: row.id, command: row.payload })) {
@@ -198,7 +205,9 @@ describeWithDatabase('#271 two application instances', () => {
         if (!sentAny) return;
       }
     };
-    registryA.register(agent.id, socket as unknown as import('ws').WebSocket, () => void walk());
+    registryA.register(agent.id, socket as unknown as import('ws').WebSocket, () => {
+      walking = walk().catch(() => undefined);
+    });
     registryA.markReady(agent.id, socket as unknown as import('ws').WebSocket);
 
     const wireA: CrossPodWire = {};
@@ -229,8 +238,10 @@ describeWithDatabase('#271 two application instances', () => {
         command: expect.objectContaining({ kind: 'prompt', text: 'hello from pod B' }),
       });
     } finally {
+      stopped = true;
       await appA.close();
       await appB.close();
+      await walking;
     }
   });
 
