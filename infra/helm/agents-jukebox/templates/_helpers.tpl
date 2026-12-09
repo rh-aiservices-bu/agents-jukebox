@@ -12,6 +12,12 @@
 {{- printf "%s-maas-proxy" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- /* #389 — the token service's object name, same 53-char release-name
+       overflow guard as the maas-proxy helper above. */}}
+{{- define "agents-jukebox.tokenService.fullname" -}}
+{{- printf "%s-token-service" (include "agents-jukebox.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- /* #256 — the console PVC write boundary's object name. Both kinds are
        cluster-scoped, so the release namespace is part of the name: two
        releases in two namespaces must not collide. metadata.name is a DNS

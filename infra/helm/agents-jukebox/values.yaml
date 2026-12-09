@@ -223,6 +223,47 @@ usage:
     secretName: ""
     secretKey: ingest-secret # e.g. oc create secret generic agents-jukebox-usage --from-literal=ingest-secret="$(openssl rand -base64 48)"
   mountPath: /etc/agents-jukebox-usage
+# GitHub App token service (#389, M29 28.4) — OPT-IN, default OFF. A second
+# Deployment of the SAME image runs `apps/backend/dist/token-service.js` in
+# the release namespace: it mints ≤1 h GitHub App installation tokens from the
+# Apps' private keys (ONE existing Secret, mounted by this pod only) and
+# delivers them into one OpenShell provider instance per connection, renewing
+# before expiry. No DB, no ServiceAccount token, no Service, no Route, no
+# console API. `false` keeps the rendered object set byte-identical
+# (CONTRIBUTING § Quality gate). Enabling it requires the `github-https` (or
+# `profile`) provider profile imported platform-scoped and the gateway to
+# admit credentialed github.com:443 rules (deployment.md § Credentialed hosts
+# and L4-only rules).
+tokenService:
+  enabled: false
+  port: 8090
+  # OpenShell profile id used for every provider instance this service creates.
+  profile: github-https
+  apiBaseUrl: https://api.github.com
+  # TOKEN_SERVICE_POLL_MS / TOKEN_SERVICE_RENEW_BEFORE_MS /
+  # TOKEN_SERVICE_MINT_TIMEOUT_MS (the service refuses to boot outside the
+  # ranges in values.schema.json).
+  pollMs: 60000
+  renewBeforeMs: 1200000
+  mintTimeoutMs: 10000
+  # Existing Secret in the release namespace, one key per connection's
+  # keyFile; mounted name-only (the value never enters the chart or env).
+  # e.g. oc -n "$NS" create secret generic agents-jukebox-github-apps \
+  #        --from-file=pilot.pem=/secure/pilot.pem
+  githubAppSecretName: ""
+  keyDir: /etc/agents-jukebox-github-apps
+  # One entry per GitHub App installation. `keyFile` defaults to `<name>.pem`;
+  # `credentialKeys` defaults to ["GIT_TOKEN"] and must match the profile's
+  # env_vars (two keys deliver one token under two names, e.g. GIT_TOKEN and
+  # GH_TOKEN). appId/installationId are non-secret ids (strings).
+  connections: []
+  #  - name: pilot
+  #    appId: "123456"
+  #    installationId: "78901234"
+  #    provider: github-app-pilot
+  #    keyFile: pilot.pem
+  #    credentialKeys: ["GIT_TOKEN"]
+  resources: {}
 # Per-agent volumes (#79, ADR-010 as amended; #401): one PVC `agent-<id>`
 # per agent, created by the backend. `accessMode` is the claim's access
 # mode — ReadWriteOnce, the single-attach default, because an agent's home
