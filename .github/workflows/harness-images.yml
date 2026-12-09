@@ -422,9 +422,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The shared session-host pin for every chat carrier (ocbox, hmbox and
-      # cxbox). It is refreshed from a session-host.yml run before an hmbox
-      # dispatch.
+      # The shared session-host pin for every image that carries the host
+      # (ocbox, hmbox, cxbox, ccbox and qcbox). It is refreshed from a
+      # session-host.yml run before a dispatch.
       - name: Read the session host pin
         id: session_host
         run: |

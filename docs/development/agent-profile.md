@@ -227,8 +227,8 @@ chains. Skills, agent definitions and briefs refer to **role aliases** only
   `apps/backend/`, shared package `packages/shared` (agent/harness/config
   types shared by both apps), shared tsconfig in `packages/tsconfig`, Helm
   chart in `infra/helm/agents-jukebox`, harness images in `images/<box>/`
-  (ocbox and hmbox carry the shared session host; ocbox also the `aj-hold`
-  command), docs in
+  (ocbox, hmbox, cxbox, ccbox and qcbox carry the shared session host;
+  ocbox also the `aj-hold` command), docs in
   `docs/` (plan, lessons, ADRs, spikes), agent config in `.omp/`, e2e
   scenarios in `dev-tools/e2e-scenarios/`.
 

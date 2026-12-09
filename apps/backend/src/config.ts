@@ -219,9 +219,17 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // `sessionResume` records that the host can reload a harness session (S19).
 // Three rows declare chat: ocbox and hmbox natively, cxbox through the
 // pinned Codex ACP adapter its image carries (#384); ccbox, qcbox and ompbox
-// are terminal-only.
+// are terminal-only. ccbox's image carries the pinned Claude Code ACP adapter
+// (#385), but its Agent SDK turn hangs under the MaaS proxy (system init, no
+// turn), so the chat row stays undeclared until that clears.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
+    // #385 — the image carries the pinned Claude Code ACP adapter
+    // (@zed-industries/claude-code-acp 0.16.2) and the session host, but the
+    // row stays terminal-only: the adapter's Agent SDK turn yields `system
+    // init` and then no turn under the MaaS proxy (the image's own CLI
+    // answers), so declaring chat would hang the console. The tag@digest
+    // moves to the rebuilt image once the blocker clears.
     image:
       'quay.io/rh-aiservices-bu/agents-jukebox-images/ccbox:2.1.303-4@sha256:7c7eb7c3fc950e474348053238a2e8a2fa63fdc9ef56cd88cc380da3340ef40b',
     cpu: '2',
