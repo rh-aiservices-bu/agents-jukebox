@@ -202,9 +202,10 @@ M27 (Everyone — #378, #379, #380, #381, #382, #135 and #383) shipped in
 0.9.0; M34, M35 and M37 closed the 0.9.x hardening and the cold-start/idle
 work; M28 (Scale out) delivered multi-replica (#271),
 usage metering (#388), short-lived GitHub App tokens (#389), the Telegram
-channel (#390) and chat for `cxbox` and `qcbox`, with `ccbox`/`ompbox`
-chat tracked by #385/#387. M36's console-next spike (S25) landed beside
-the console at `/next/`. Migrations end at 046 and ADRs at 020.
+channel (#390) and chat for all four coding harnesses (cxbox #384,
+ccbox #385, qcbox #386, ompbox #387). M36's console-next spike (S25)
+landed beside the console at `/next/`. Migrations end at 046 and ADRs at
+020.
 
 **Outstanding after the phase, tracked outside 0.10.0:** M29's owner-run
 completion rows (#400, #402, #405); #537 (MaaS proxy usage attribution to
