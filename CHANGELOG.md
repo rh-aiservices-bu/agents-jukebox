@@ -21,6 +21,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   `useTransitionRefresh` hook used by the classic `AgentPage` and the
   console-next `Workspace`; the 500 ms list poll (#361) is unchanged (#586).
   The status-push design is issue #589.
+- perf(frontend): opening an agent page (or its Chat tab) no longer starts a
+  stopped agent — both consoles wake on intent only (composer focus/first
+  keystroke, choosing/creating a session, the explicit Start), never for a
+  metadata-only administrator; the typed draft survives the wake and
+  "Starting the agent…" is shown (#587). The from-offering provision already
+  starts a startable agent at the backend (pinned by tests).
 
 ## [0.10.0] — 2026-12-09
 

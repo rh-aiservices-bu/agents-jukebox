@@ -91,13 +91,16 @@ function renderChat(
     onFileActivity?: () => void;
     maxFileBytes?: number;
     maxPerRequest?: number;
+    /** #587 — a stopped/starting agent for the wake tests. */
+    agent?: AgentSummary;
   } = {},
 ) {
   const refreshAgent = options.refreshAgent ?? vi.fn(async () => undefined);
+  const agent = options.agent ?? AGENT;
   return renderWithUi(
     <AgentsContext.Provider
       value={{
-        agents: [AGENT],
+        agents: [agent],
         loading: false,
         truncated: false,
         interfaces: { ocbox: ['chat', 'terminal'] },
@@ -108,7 +111,7 @@ function renderChat(
         value={sessionsValue(options.sessions ?? [SESSION, SECOND], refreshAgent)}
       >
         <ChatView
-          agent={AGENT}
+          agent={agent}
           agentId="a1"
           sessionId={options.sessionId ?? 's1'}
           session={SESSION}
@@ -134,6 +137,61 @@ async function openStream(streams: ReturnType<typeof fakeStreams>) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('ChatView wake on intent (#587)', () => {
+  it('does not start on mount; the first composer focus starts once', async () => {
+    const mock = stubChatApi({
+      'GET /api/agents/a1/sessions/s1/events': { status: 200, body: { events: [], nextSeq: 0 } },
+      'POST /api/agents/a1/start': { status: 200, body: { ...AGENT, status: 'starting' } },
+    });
+    const streams = fakeStreams();
+    renderChat(streams.factory, { agent: { ...AGENT, status: 'off' } });
+    await openStream(streams);
+    expect(await screen.findByText('No messages yet.')).toBeInTheDocument();
+    const startCalls = (): number =>
+      mock.mock.calls.filter(
+        ([input, init]) =>
+          `${init?.method ?? 'GET'} ${new URL(String(input), 'http://localhost').pathname}` ===
+          'POST /api/agents/a1/start',
+      ).length;
+    expect(startCalls()).toBe(0);
+
+    const composer = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.focus(composer);
+    await waitFor(() => expect(startCalls()).toBe(1));
+
+    fireEvent.change(composer, { target: { value: 'hello' } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(startCalls()).toBe(1);
+  });
+
+  it('keeps the typed draft through the gesture wake', async () => {
+    stubChatApi({
+      'GET /api/agents/a1/sessions/s1/events': { status: 200, body: { events: [], nextSeq: 0 } },
+      'POST /api/agents/a1/start': { status: 200, body: { ...AGENT, status: 'starting' } },
+    });
+    const streams = fakeStreams();
+    renderChat(streams.factory, { agent: { ...AGENT, status: 'off' } });
+    await openStream(streams);
+    const composer = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(composer, { target: { value: 'keep me' } });
+    fireEvent.focus(composer);
+    await waitFor(() => expect(composer).toHaveValue('keep me'));
+  });
+
+  it('shows the honest starting state while the agent starts', async () => {
+    stubChatApi({
+      'GET /api/agents/a1/sessions/s1/events': { status: 200, body: { events: [], nextSeq: 0 } },
+    });
+    const streams = fakeStreams();
+    renderChat(streams.factory, {
+      agent: { ...AGENT, status: 'starting', channelState: 'connecting' },
+    });
+    expect(await screen.findByText('Starting the agent…')).toBeInTheDocument();
+  });
 });
 
 describe('ChatView transcript', () => {

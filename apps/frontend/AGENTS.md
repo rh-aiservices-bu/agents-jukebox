@@ -106,6 +106,11 @@
 - Chat: `chat/` (`Chat`, `MessageList`, `Message`, `Thinking`,
   `ToolActivity`, `Composer`, `SessionList`, `FilesPanel`, `useSessionStream`,
   `useIsNarrow`, `ApprovalPrompt`) is the AgentPage Chat tab (#359/#361).
+  **Wake on intent (#587):** mounting the page or the Chat tab starts
+  nothing; a stopped agent wakes on the composer's first focus/keystroke,
+  choosing/creating a session, or the explicit lifecycle Start. The status is
+  read at the gesture, never watched (an idle stop stays stopped), and the
+  typed draft survives the wake.
   The surface fills the remaining viewport: a two-pane rail/transcript layout
   (the rail becomes a left `Drawer` at `60rem`, the Files panel is a header
   `Drawer`), a transcript capped at `48rem`, and a pinned composer. Message

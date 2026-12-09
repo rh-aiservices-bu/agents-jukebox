@@ -1216,7 +1216,7 @@ describe('Chat', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
-  it('a wake-on-open failure is replaced by a cap refusal, not shown twice', async () => {
+  it('a gesture wake failure is replaced by a cap refusal, not shown twice', async () => {
     const openCopy = 'The maximum number of running agents has been reached (1).';
     const messageCopy =
       'the agent owner has the maximum of 1 agents running; stop one to start another';
@@ -1244,9 +1244,10 @@ describe('Chat', () => {
         streamFactory={streams.factory}
       />,
     );
-    expect(await screen.findByText(openCopy)).toBeInTheDocument();
     await openStream(streams);
     const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.focus(textarea);
+    expect(await screen.findByText(openCopy)).toBeInTheDocument();
     fireEvent.change(textarea, { target: { value: 'Capped message' } });
     fireEvent.keyDown(textarea, { key: 'Enter' });
 
@@ -1255,7 +1256,7 @@ describe('Chat', () => {
     expect(screen.getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
   });
 
-  it('an accepted send clears a wake-on-open failure and enters the waking state', async () => {
+  it('an accepted send clears a gesture wake failure and enters the waking state', async () => {
     const openCopy = 'The maximum number of running agents has been reached (1).';
     stubApi(
       handlers({
@@ -1278,9 +1279,10 @@ describe('Chat', () => {
         streamFactory={streams.factory}
       />,
     );
-    expect(await screen.findByText(openCopy)).toBeInTheDocument();
     await openStream(streams);
     const textarea = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.focus(textarea);
+    expect(await screen.findByText(openCopy)).toBeInTheDocument();
     fireEvent.change(textarea, { target: { value: 'Answer me' } });
     fireEvent.keyDown(textarea, { key: 'Enter' });
 
@@ -1289,11 +1291,12 @@ describe('Chat', () => {
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
-  it('a wake-on-open failure raised before load ignores history and clears on a new event', async () => {
+  it('a gesture wake failure raised before load ignores history and clears on a new event', async () => {
     const openCopy = 'The maximum number of running agents has been reached (1).';
     const backlog = deferred<Response>();
     const startReply = stubApi(
       handlers({
+        [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [SESSION] } },
         [`POST ${START_PATH}`]: {
           status: 409,
           body: { error: { code: 'running_limit_reached', message: openCopy } },
@@ -1310,15 +1313,10 @@ describe('Chat', () => {
       }),
     );
     const streams = fakeStreams();
-    renderChat(
-      <Chat
-        agentId={AGENT_ID}
-        sessionId={SESSION_ID}
-        agentStatus="off"
-        streamFactory={streams.factory}
-      />,
-    );
-    // The failure lands while the backlog is still loading: no position yet.
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="off" streamFactory={streams.factory} />);
+    // #587 — choosing a session is intent: the wake fires while that
+    // conversation's backlog is still loading (no position yet).
+    fireEvent.click(await within(sessionNav()).findByText('Conversation'));
     expect(await screen.findByText(openCopy)).toBeInTheDocument();
     await act(async () => {
       backlog.resolve(
@@ -1337,9 +1335,10 @@ describe('Chat', () => {
     await waitFor(() => expect(screen.queryByText(openCopy)).toBeNull());
   });
 
-  // #375 — wake on open: one start per Chat mount when the status at open is
-  // off/error; never on a later transition, never for a metadata-only admin.
-  it('wakes once when opened on a stopped agent and not again on a transition', async () => {
+  // #375/#587 — no wake on mount: one start per Chat mount, and only from a
+  // user gesture (composer focus/keystroke, a session choice); never on a
+  // later transition, never for a metadata-only admin.
+  it('does not start on mount; the first composer focus wakes once and a keystroke does not', async () => {
     const mock = stubApi(handlers());
     const streams = fakeStreams();
     const startCalls = (): number =>
@@ -1352,7 +1351,17 @@ describe('Chat', () => {
         streamFactory={streams.factory}
       />,
     );
+    await drainPromises();
+    expect(startCalls()).toBe(0);
+
+    await openStream(streams);
+    const composer = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.focus(composer);
     await waitFor(() => expect(startCalls()).toBe(1));
+
+    fireEvent.change(composer, { target: { value: 'hello' } });
+    await drainPromises();
+    expect(startCalls()).toBe(1);
 
     for (const status of ['starting', 'running'] as const) {
       rerender(
@@ -1370,7 +1379,37 @@ describe('Chat', () => {
     expect(startCalls()).toBe(1);
   });
 
-  it('does not wake on open for stopping, running or a metadata-only admin', async () => {
+  it('the typed draft survives a gesture wake', async () => {
+    stubApi(handlers());
+    const streams = fakeStreams();
+    renderChat(
+      <Chat
+        agentId={AGENT_ID}
+        sessionId={SESSION_ID}
+        agentStatus="off"
+        streamFactory={streams.factory}
+      />,
+    );
+    await openStream(streams);
+    const composer = screen.getByRole('textbox', { name: 'Message the agent' });
+    fireEvent.change(composer, { target: { value: 'draft survives' } });
+    fireEvent.focus(composer);
+    await waitFor(() => expect(composer).toHaveValue('draft survives'));
+  });
+
+  it('selecting a session wakes a stopped agent', async () => {
+    const mock = stubApi(
+      handlers({ [`GET ${SESSIONS_PATH}`]: { status: 200, body: { sessions: [SESSION] } } }),
+    );
+    const streams = fakeStreams();
+    renderChat(<Chat agentId={AGENT_ID} agentStatus="off" streamFactory={streams.factory} />);
+    fireEvent.click(await within(sessionNav()).findByText('Conversation'));
+    await waitFor(() =>
+      expect(mock.mock.calls.filter(([input]) => String(input) === START_PATH)).toHaveLength(1),
+    );
+  });
+
+  it('a composer gesture never wakes for stopping, running or a metadata-only admin', async () => {
     for (const props of [
       { agentStatus: 'stopping' as const, wakeOnOpen: true },
       { agentStatus: 'running' as const, wakeOnOpen: true },
@@ -1387,6 +1426,8 @@ describe('Chat', () => {
           streamFactory={streams.factory}
         />,
       );
+      await openStream(streams);
+      fireEvent.focus(screen.getByRole('textbox', { name: 'Message the agent' }));
       await drainPromises();
       expect(
         mock.mock.calls.filter(([input]) => String(input) === START_PATH),
@@ -1397,7 +1438,7 @@ describe('Chat', () => {
     }
   });
 
-  it('a refused open wake shows the mapped copy and Retry starts again', async () => {
+  it('a refused gesture wake shows the mapped copy and Retry starts again', async () => {
     const capCopy = 'The maximum number of running agents has been reached (1).';
     const mock = stubApi(
       handlers({
@@ -1416,6 +1457,8 @@ describe('Chat', () => {
         streamFactory={streams.factory}
       />,
     );
+    await openStream(streams);
+    fireEvent.focus(screen.getByRole('textbox', { name: 'Message the agent' }));
     expect(await screen.findByText(capCopy)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() =>
