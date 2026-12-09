@@ -2709,3 +2709,17 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   egress set is already node (`/usr/bin/node-24`, `/usr/local/bin/node`)
   plus `/usr/local/lib/node_modules/@qwen-code/**`, so the allowlist needs
   no change. Record: `logs/m28/386-wire/`.
+- **omp's ACP server needs the model flag, and its file writes go through
+  the client.** (2026-12-09, #387) `omp acp` alone answers `end_turn` with no
+  frames — omp selects no model unless `--model` is given, so the catalog
+  command is the `ompbox-session` wrapper running `omp --allow-home --model
+  "aiand/$JUKEBOX_LLM_MODEL" acp` (the terminal shim's form; the catalog
+  cannot expand the env). `initialize` reports one authMethod, `agent`
+  ("Use existing local credentials" — the provider env is present, so no
+  `authenticate` call), `session/new` answers `{sessionId,
+  configOptions:[mode]}` with `currentValue:'default'`, `session/load`
+  reports `default` as "Standard ACP headless mode" (no other mode to pick,
+  so no `session/set_mode`), file writes arrive as a CLIENT
+  `fs/write_text_file` request (the host already answers it), `usage_update`
+  carries context-window used/size and `stopReason` is
+  `end_turn`/`cancelled`. Record: `logs/m28/387-wire/`.

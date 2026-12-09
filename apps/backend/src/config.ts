@@ -254,7 +254,7 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     // image also carries session host 0.1.0-31. Wire record:
     // logs/m28/386-wire/README.md.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-46@sha256:bbf091cdbf9739fa3c9b7388506b359800375bc3bd190b78d37d3d76bd5c7b21',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/qcbox:0.29.6-47@sha256:5c81b1434e24fc57b3b3b97279a1c6b5888a1ddf3019507ccc4c0a1ed9bb45aa',
     cpu: '2',
     memory: '4Gi',
     interfaces: ['terminal', 'chat'],

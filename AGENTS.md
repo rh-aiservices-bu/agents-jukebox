@@ -47,8 +47,8 @@ task needs, don't guess.
    administrator's choice. All six shipped defaults are built in this
    repository (`images/<key>`, published to
    `quay.io/rh-aiservices-bu/agents-jukebox-images/<key>`); ocbox, hmbox,
-   cxbox and qcbox also carry the session host (#357, #378, #384, #386). A
-   catalog image change is
+   cxbox, ccbox, qcbox and ompbox also carry the session host (#357, #378,
+   #384, #385, #386, #387). A catalog image change is
    security-sensitive: it is audited (#194) and never shipped unpinned.
 6. Secrets never go through `--env` or volume mounts in a sandbox create
    spec; the Kubernetes driver does not support caller-selected

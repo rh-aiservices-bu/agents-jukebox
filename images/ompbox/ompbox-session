@@ -1,0 +1,25 @@
+#!/bin/bash
+# images/ompbox/ompbox-session — the catalog session command (#387, M28 28.1d).
+#
+# `omp acp` alone selects no model and answers `end_turn` with no frames
+# (wire record, logs/m28/387-wire/README.md): the model flag is REQUIRED.
+# The catalog session command cannot expand an env var, so this wrapper
+# expands JUKEBOX_LLM_MODEL into the same `aiand/<model>` form the terminal
+# shim passes (apps/backend/src/term/bootstrap.ts, #70), and `--allow-home`
+# keeps omp's work inside the mounted /sandbox/home (#81). The provider base
+# URL and keys are already in the sandbox environment; omp's only authMethod
+# (`agent`, "Use existing local credentials") needs no `authenticate` call.
+#
+# Failure prints only a NAME, never a value: exit 78 when HOME or
+# JUKEBOX_LLM_MODEL is empty. Finally execs omp at its fixed image path as an
+# ACP server.
+set -euo pipefail
+if [ -z "${HOME:-}" ]; then
+  printf 'ompbox-session: %s is not set\n' HOME >&2
+  exit 78
+fi
+if [ -z "${JUKEBOX_LLM_MODEL:-}" ]; then
+  printf 'ompbox-session: %s is not set\n' JUKEBOX_LLM_MODEL >&2
+  exit 78
+fi
+exec /usr/local/bin/omp --allow-home --model "aiand/$JUKEBOX_LLM_MODEL" acp

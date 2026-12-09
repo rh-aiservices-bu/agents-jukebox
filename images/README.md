@@ -24,7 +24,7 @@ images/
   session-host-main    canonical main-process wrapper for chat sandboxes
                        (#505, contract entry 16), copied into every
                        session-host carrier (ocbox, hmbox, cxbox, ccbox,
-                       qcbox)
+                       qcbox, ompbox)
   README.md            this file
   <key>/Containerfile  one per harness image: ccbox, ocbox, qcbox, cxbox,
                        ompbox and hmbox today (#398, #357, #378)
@@ -48,17 +48,18 @@ images/
 | ocbox | `opencode` | 1.19.3 | npm registry SRI — `opencode-ai@<version>`; the session host is copied from the digest-pinned #352 OCI image (`images/ocbox/session-host.pin`) and checksum-verified (#357) | `/sandbox/.config/opencode`, `/sandbox/.local/share/opencode`, `/sandbox/.local/state/opencode`, `/sandbox/.cache/opencode` |
 | qcbox | `qwen` | 0.29.6 | npm registry SRI — `@qwen-code/qwen-code@<version>`; qwen itself is the ACP server (`qwen --acp`, guarded at build), so there is no separate adapter package; the session host is copied from the shared pin and checksum-verified (#386) | `/sandbox/.qwen` |
 | cxbox | `codex` | 0.163.0 | npm registry SRI — `@openai/codex@<version>`; the pinned Codex ACP adapter and its linux-x64 platform package (`@zed-industries/codex-acp@0.16.0`, npm registry SRI) plus the shared session host and carrier wrapper (#384) | `/sandbox/.codex` |
-| ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117) | `/sandbox/.omp` |
+| ompbox | `omp` | 18.12.2 | GitHub release; `SHA256SUMS.txt` is verified before install; 39 tree-sitter grammars pre-baked from the addon-pinned release (#117); omp speaks ACP itself (`omp acp`) behind the `ompbox-session` wrapper that carries the model flag, and the image adds the shared session host and entry-16 main wrapper (#387) | `/sandbox/.omp` |
 | hmbox | `hermes` | 0.19.0 | PyPI wheel `hermes-agent[acp]` (pip index hash + `--only-binary=:all:` in a Python 3.12 `--copies` venv); the session host is copied from the same digest-pinned pin as ocbox and checksum-verified (#378); a data-analysis venv at `/usr/local/bin/data-python` carries pandas 3.1.2, NumPy 2.5.5, Matplotlib 3.11.2 and openpyxl 3.1.5 (inventory `images/hmbox/software.lock.yaml`, #382) | `/sandbox/home/.hermes` (under the agent volume) |
 
-ocbox, hmbox, cxbox, ccbox and qcbox carry the same digest-pinned session host
-(`/usr/local/bin/jukebox-session-host`): `COPY --from` the #352 OCI image
+ocbox, hmbox, cxbox, ccbox, qcbox and ompbox carry the same
+digest-pinned session host (`/usr/local/bin/jukebox-session-host`):
+`COPY --from` the #352 OCI image
 recorded in `images/ocbox/session-host.pin` (the shared pin), with the
 published SHA-256 verified in the build. It is deliberately absent from
 `HARNESS_BINARIES` and the MaaS profile; #353's channel provider profile is
 the only allow-list.
 
-All five also install `images/session-host-main` as
+All six also install `images/session-host-main` as
 `/usr/local/bin/jukebox-session-host-main` (contract entry 16, #505): the
 canonical main process a chat-composed sandbox's create spec runs
 (`SandboxSpec.command`). It starts the same tmux host as the reconciler's
@@ -95,8 +96,8 @@ docker build -f images/<key>/Containerfile \
   --build-arg HARNESS_VERSION=$(cat images/<key>/version) \
   -t agents-jukebox-<key> .
 
-# ocbox, hmbox, cxbox, ccbox and qcbox additionally require the shared
-# session-host pin:
+# ocbox, hmbox, cxbox, ccbox, qcbox and ompbox additionally require the
+# shared session-host pin:
 #   --build-arg SESSION_HOST_IMAGE=$(cat images/ocbox/session-host.pin)
 
 # browser variant: the plain image above is the base, by digest in CI
