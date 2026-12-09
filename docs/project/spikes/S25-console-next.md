@@ -8,11 +8,15 @@ prototype was built; findings, verdict and follow-ups follow.
 
 Related: [issue #522](https://github.com/rh-aiservices-bu/agents-jukebox/issues/522)
 (M36), ADR-013 and its 2026-11-27 amendment (PatternFly-only console),
-ADR-011 (login handled by the backend), ADR-012 amendment 2026-11-30
-(agent-authored HTML never renders on the console origin), ADR-016
-(session layer), invariants 3, 4, 7 and 9 in `AGENTS.md`,
-`docs/project/plans/phase-5.md` § Order of the open milestones
-(2026-12-08).
+ADR-011 (login handled by the backend), the agent-authored HTML rule
+(`docs/architecture/api.md:1146-1154`; the issue attributes it to
+ADR-012), ADR-016 (session layer), invariants 3, 4, 7 and 9 in
+`AGENTS.md`, `docs/project/plans/phase-5.md` § Order of the open
+milestones (2026-12-08).
+
+Numbering: the issue body still says S24; the 2026-12-08 correction
+(issue comment) makes this spike **S25**, and S24 stays the 28.5 Telegram
+spike (#390). The milestone title and the plan carry S25.
 
 ## Question
 
@@ -124,7 +128,7 @@ timeboxed run; this spike builds no workspace, no image and no chart.
 | Throwaway prototype | Static page under `/tmp/s25-console-next/`, no repository workspace, no dependency: one DOM, theme files applied as CSS custom properties, grouping switch, workspace, Files/Preview dock, terminal sample | [Prototype artifacts](#prototype-artifacts-and-reproducibility) |
 | Browser run | Chromium at 1440x900 and 1024x768: Red Hat and Daylight switching, third theme mounted after boot, grouping (*By agent* / *Recent*), stopped and running agents, drop-to-wake, message-to-wake, Files/Preview, hostile-HTML probe, keyboard check | measurements below |
 | Theme checks | A token lint (no colour/font/pixel-radius literals outside theme data; every used token supplied) and a text-pair contrast check, both run; the lint was proven to fail on an injected violation | [Finding 5](#5-theme-as-data-works-the-token-contract-needs-textfill-roles) |
-| Not run | Live agents, the same-host path Route on a real router, Helm rendering, the image build, `tmux info`, real Keycloak round trip, Firefox/Safari | [What remains OWED](#what-remains-owed) |
+| Not run | Live agents, the same-host path Route on a real router, Helm rendering, the image build, `tmux info`, real Keycloak round trip, the examples gallery through the real route (code judgement only), real uploads/downloads, Firefox/Safari | [What remains OWED](#what-remains-owed) |
 
 The prototype is deliberately not product code: it has no backend calls
 except a stub `/api/auth/me` used to test the origin boundary, no real
@@ -226,7 +230,19 @@ Nothing blocks the data behind the switch: `AgentSummary.primaryInterface`
 is computed by the list route (`packages/shared/src/agents.ts:250`), and
 `GET /api/harnesses` is available to any session, not only admins
 (`docs/architecture/api.md:2246-2250`), so the declared `interfaces` can
-drive the Chat/Terminal switch without a new backend route.
+drive the Chat/Terminal switch without a new backend route. An agent
+whose primary is `web` gets an "Open app" link to its `/apps/:id/` path;
+the proxied-app surface already exists (ADR-011's 2026-11-30 amendment),
+so that is a link, not new code.
+
+One part of the issue's surface was not prototyped: the bundled examples
+gallery. The judgement rests on code: `examples/offerings/data-analysis/`
+is a tracked 44 kB offering (agent document, instructions, two skills and
+a sample CSV) and `POST /api/agents/from-offering` accepts
+`offering.document` with a name (`docs/architecture/api.md:325-345`), so
+the gallery is a static index plus the existing call. It is a first-run
+gain, not a technical risk; the live journey through it is part of the
+gate.
 
 One specification ambiguity surfaced: a terminal is one persistent tmux
 session per agent and has no date (the console keeps no terminal session
@@ -297,13 +313,13 @@ fall back); the prototype's merge only covers missing keys. Fonts are
 bundled and loaded before the terminal fits, never fetched; the prototype
 used system fallbacks because it ships no font files.
 
-The terminal setting is independent of the app theme, as specified: a
-light terminal stayed light while the Red Hat dark theme was applied,
-and a dark terminal stayed dark in Daylight. The switch writes the
-terminal palette custom properties without recreating the terminal; the
-real engine must call its in-place `setTheme`, never remount, for the
-same reason as ADR-013's 2026-11-27 amendment (no scrollback loss, no
-socket reconnect).
+The terminal setting is independent of the app theme, as specified: in
+the prototype's terminal sample a light terminal stayed light while the
+Red Hat dark theme was applied, and a dark terminal stayed dark in
+Daylight. The switch writes the terminal palette custom properties
+without recreating the sample; the real engine must call its in-place
+`setTheme`, never remount, for the same reason as ADR-013's 2026-11-27
+amendment (no scrollback loss, no socket reconnect).
 
 ### 6. The Preview sandbox construction works in Chromium
 
@@ -340,8 +356,9 @@ the frame could not read a response. Second, `document.write` replaces
 the shell document (and its listener); that is acceptable for a one-shot
 report, but a report that needs to stream updates must post to the parent
 directly. The issue's rule stands: agent-authored HTML is never rendered
-on the console origin (`docs/architecture/api.md:1146-1154`); the frame
-satisfies it.
+on the console origin (`docs/architecture/api.md:1146-1154`; the issue
+attributes this to an ADR-012 amendment, but the authoritative text is
+this API rule); the frame satisfies it.
 
 ### 7. Login: the new-tab workaround is needed without a console or backend change; the clean fix is small
 
@@ -389,7 +406,7 @@ in-place theme) is a real upgrade path over that, and it keeps the
 existing ticket/WebSocket semantics (`Terminal.tsx:405-441`).
 
 Engine B, `ghostty-web`, is a real package (npm 0.4.0, `coder/ghostty-web`,
-2.2 MB unpacked, last published 2026-11-18) that puts Ghostty's parser in
+2.2 MB unpacked, npm metadata modified 2026-11-18) that puts Ghostty's parser in
 WebAssembly. It needs `'wasm-unsafe-eval'` in the app's `script-src`,
 adds a new dependency and has no in-repo usage. Verdict: **xterm 6 with
 the engine seam**; trial ghostty-web behind `src/term/engine.ts` only if
@@ -544,6 +561,9 @@ image. None of them is a fabricated result.
 - **Preview with large files.** The 5 MiB cap, CSV table rendering,
   Markdown and images were prototyped with small fixtures; the limits,
   abort behavior and a real report are OWED.
+- **Examples gallery and real file transfers.** The from-offering route
+  and the tracked example document were read, not exercised; real
+  uploads, downloads and the gallery journey need a live agent.
 - **Theme ConfigMap mount.** The chart's `extraThemes` mount and the
   `themes/extra/index.json` merge on a cluster are OWED; the prototype
   proved the merge from a second directory.
