@@ -19,6 +19,12 @@ Update `[Unreleased]` before every commit (see `CONTRIBUTING.md`).
   placeholder; removing the connection ends access at the token's own expiry
   (≤1 h). Owner-gated live rows OWED.
 
+- feat(cxbox): cxbox is chat-declared (#384, M28 28.1a) — the catalog row
+  carries the pinned adapter image `0.163.0-44`, `interfaces: ['terminal',
+  'chat']`, the `cxbox-session` wrapper as the session command and
+  `sessionResume: true`. The wire record (permission `approved`/`allow_once`,
+  `end_turn`/`cancelled`, `session/load` → modes/configOptions) is
+  `logs/m28/384-wire2/`; live rows follow the deployed image.
 - feat(cxbox): the session host supports a per-harness ACP `authenticate`
   step (#384, M28 28.1a) — after `initialize` and before any `session/new`
   the host sends the method the adapter declares and fails the open like an

@@ -2659,3 +2659,27 @@ v24.18.0). Full evidence in `docs/project/spikes/S18-session-channel.md`.
   `self.origin` is `null`, `parent.document`, `document.cookie`,
   `fetch('/api/...', {credentials:'include'})` and `top.location` are all
   blocked, while the report's inline scripts run (S25 prototype).
+- **cxbox chat needs two facts the terminal hid.** (2026-12-09, #384) The
+  Codex ACP adapter (`@zed-industries/codex-acp`) refuses `session/new` with
+  `-32000 Authentication required` until the client sends `authenticate
+  {methodId:'codex-api-key'}` after `initialize`; the env var alone is not
+  enough. Codex also needs `$HOME/.codex/config.toml` with
+  `model_provider=maas`, `[model_providers.maas] base_url` from
+  `JUKEBOX_ANTHROPIC_BASE_URL` (fallback `JUKEBOX_LLM_BASE_URL`),
+  `env_key=CODEX_API_KEY`, `wire_api=responses` — the `cxbox-session`
+  wrapper writes it references-only and never overwrites an existing file.
+  Its permission request offers ONE option `{optionId:'approved', kind:
+  'allow_once'}` (deny is the client's `cancelled` outcome), `session/load`
+  answers `{modes,configOptions}` without a `sessionId`, and `usage_update`
+  carries context-window used/size, not tokens. Record:
+  `logs/m28/384-wire2/`.
+- **A platform provider's binaries live on the gateway profile, not only in
+  the console.** (2026-12-09, #384) After a `HARNESS_BINARIES` change the
+  console's composed rules are current, but a host bound to a platform
+  provider (the MaaS endpoints) is gated by the PROVIDER profile's
+  `binaries:` list, refreshed only by
+  `./infra/dev-install/install.sh -p <params> profiles` (this updated
+  `m8-cxbox-codex-maas`). `credential-profiles` does not cover platform
+  providers (it reported `updated 0`). A sandbox's policy is fixed at
+  create, so the visible proof is a FRESH agent after the refresh; an
+  existing sandbox keeps the old allowlist forever.

@@ -217,7 +217,9 @@ export interface HarnessCatalogDefault extends HarnessRuntimeConfig {
 // used (`web` is accepted, unused in M23), `sessionCommand` is the argv the
 // session host runs (delivered as JSON in `JUKEBOX_SESSION_COMMAND`), and
 // `sessionResume` records that the host can reload a harness session (S19).
-// Only ocbox and hmbox declare chat; the other four rows are terminal-only.
+// Three rows declare chat: ocbox and hmbox natively, cxbox through the
+// pinned Codex ACP adapter its image carries (#384); ccbox, qcbox and ompbox
+// are terminal-only.
 export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
   ccbox: {
     image:
@@ -250,13 +252,17 @@ export const DEFAULT_HARNESS_CATALOG: Record<Harness, HarnessCatalogDefault> = {
     memoryDir: null,
   },
   cxbox: {
+    // #384 — chat through the pinned ACP adapter (codex-acp 0.16.0) the image
+    // carries; the `cxbox-session` wrapper writes the references-only Codex
+    // provider config and execs the adapter (the wire record is
+    // logs/m28/384-wire2/). The image also carries session host 0.1.0-31.
     image:
-      'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-4@sha256:1b337d4092078b70ca5ede01ab3146e1770fd400beaab80495c1260ee18c8061',
+      'quay.io/rh-aiservices-bu/agents-jukebox-images/cxbox:0.163.0-44@sha256:a6ee6fd0a7929b25005168b5448f975eba23983b2b257c1bad0d9505aa5fb63e',
     cpu: '2',
     memory: '4Gi',
-    interfaces: ['terminal'],
-    sessionCommand: [],
-    sessionResume: false,
+    interfaces: ['terminal', 'chat'],
+    sessionCommand: ['/usr/local/bin/cxbox-session'],
+    sessionResume: true,
     memoryDir: null,
   },
   ompbox: {
